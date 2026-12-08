@@ -53,7 +53,11 @@ pub(super) fn lower(
                 ("+" | "-" | "*" | "/" | "%", Ty::Number, Ty::Number) => Ty::Number,
                 ("<" | ">" | "<=" | ">=", Ty::Number, Ty::Number)
                 | ("&&" | "||", Ty::Boolean, Ty::Boolean) => Ty::Boolean,
-                ("===" | "!==", lhs, rhs) if lhs == rhs => Ty::Boolean,
+                ("===" | "!==", lhs, rhs)
+                    if lhs == rhs && matches!(lhs, Ty::Number | Ty::Boolean) =>
+                {
+                    Ty::Boolean
+                }
                 _ => {
                     return fail(
                         node,
@@ -93,6 +97,30 @@ pub(super) fn lower(
             if target.kind() == "member_expression" {
                 let receiver = field(target, "object")?;
                 let property = field(target, "property")?;
+                let receiver_name = text(receiver, source)?;
+                if receiver.kind() == "identifier"
+                    && let Some(binding) = locals
+                        .get(receiver_name)
+                        .or_else(|| globals.get(receiver_name))
+                    && let Shape::Decoder(decoder) = binding.shape
+                {
+                    if text(property, source)? != "decode"
+                        || children(target) != [receiver, property]
+                        || super::has_token(target, "?.")
+                    {
+                        return fail(target, "decoder supports only direct .decode calls");
+                    }
+                    let arg = single_child(args_node)?;
+                    let (ty, input) = visit(arg)?;
+                    if ty != Ty::Bytes {
+                        return fail(arg, "decoder requires a Uint8Array argument");
+                    }
+                    return Ok((
+                        Ty::Text,
+                        json!({"kind": "decodetext", "encoding": decoder.encoding,
+                        "keep_bom": decoder.keep_bom, "input": input}),
+                    ));
+                }
                 if receiver.kind() != "identifier"
                     || text(receiver, source)? != "Math"
                     || locals.contains_key("Math")

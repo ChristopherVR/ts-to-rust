@@ -754,3 +754,126 @@ fn scalar_semantic_failures_do_not_create_or_overwrite_rust_output() {
         );
     }
 }
+
+#[test]
+fn native_text_decoders_are_private_static_bindings() {
+    let fixture = Fixture::create(&[
+        ("tsconfig.json", r#"{"files":["main.ts"]}"#),
+        (
+            "main.ts",
+            r#"
+            const UTF8 = new TextDecoder('utf-8', {ignoreBOM: true});
+            const LE = new TextDecoder('utf-16le', {fatal: false});
+            const BE = new TextDecoder('utf-16be');
+            export function decode8(bytes: Uint8Array): string { return UTF8.decode(bytes); }
+            export const decodeLe = (bytes: Uint8Array): string => LE.decode(bytes);
+            export function decodeBe(bytes: Uint8Array): string { return BE.decode(bytes); }
+        "#,
+        ),
+    ]);
+    let run = || {
+        fixture
+            .command("tsconfig.json")
+            .args(["--entry", "main.ts"])
+            .output()
+            .unwrap()
+    };
+    let output = run();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(output.stdout, run().stdout);
+    let mut generated = String::from_utf8(output.stdout).unwrap();
+    generated.push_str(
+        r#"
+        fn main() {
+            assert_eq!(decode8(&[0xef, 0xbb, 0xbf, 0x61, 0xff]), [0xfeff, 0x61, 0xfffd]);
+            assert_eq!(decode_le(&[0xff, 0xfe, 0x3d, 0xd8, 0x00, 0xde]), [0xd83d, 0xde00]);
+            assert_eq!(decode_be(&[0xfe, 0xff, 0xd8, 0x3d, 0x00]), [0xfffd]);
+            assert_eq!(decode_be(&[0, 0x61]), [0x61]);
+        }
+    "#,
+    );
+    let source = fixture.0.join("generated.rs");
+    let executable = fixture
+        .0
+        .join(if cfg!(windows) { "smoke.exe" } else { "smoke" });
+    fs::write(&source, generated).unwrap();
+    let compile = Command::new("rustc")
+        .args(["--edition=2024", "-Dwarnings"])
+        .arg(source)
+        .arg("-o")
+        .arg(&executable)
+        .output()
+        .unwrap();
+    assert!(
+        compile.status.success(),
+        "{}",
+        String::from_utf8_lossy(&compile.stderr)
+    );
+    assert!(Command::new(executable).status().unwrap().success());
+}
+
+#[test]
+fn native_decoder_rejects_unmodelled_initialization_and_calls() {
+    let cases = [
+        (
+            "export const DEC = new TextDecoder('utf-8');",
+            "must be private",
+        ),
+        (
+            "const DEC = new TextDecoder('utf-8', {fatal: true});",
+            "exception propagation",
+        ),
+        (
+            "const DEC = new TextDecoder('utf-8', {ignoreBOM: Boolean(1)});",
+            "literal booleans",
+        ),
+        (
+            "const DEC = new TextDecoder('utf-8', {...opts});",
+            "literal properties",
+        ),
+        (
+            "const DEC = new TextDecoder('utf-8', {ignoreBOM: true, ignoreBOM: false});",
+            "duplicate",
+        ),
+        (
+            "const DEC = new TextDecoder('utf-8'); const TextDecoder = true;",
+            "unshadowed global",
+        ),
+        (
+            "const DEC = new TextDecoder('windows-1252');",
+            "unsupported native",
+        ),
+        (
+            "const DEC = new TextDecoder('utf-8'); export function parse(bytes: Uint8Array): string { return DEC.decode(bytes, {stream: true}); }",
+            "expected a single supported syntax item",
+        ),
+        (
+            "const DEC = new TextDecoder('utf-8'); export function parse(bytes: Uint8Array): string { return DEC?.decode(bytes); }",
+            "direct .decode",
+        ),
+        (
+            "const DEC = new TextDecoder('utf-8'); export function parse(bytes: Uint8Array): string { return DEC; }",
+            "outside the scalar",
+        ),
+    ];
+    for (source, diagnostic) in cases {
+        let source = format!("{source}\nexport const alive = true;");
+        let fixture = Fixture::create(&[
+            ("tsconfig.json", r#"{"files":["main.ts"]}"#),
+            ("main.ts", &source),
+        ]);
+        let output = fixture
+            .command("tsconfig.json")
+            .args(["--entry", "main.ts", "--output", "missing.rs"])
+            .output()
+            .unwrap();
+        let error = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(output.status.code(), Some(2), "{source}: {error}");
+        assert!(error.contains(diagnostic), "{source}: {error}");
+        assert!(!fixture.0.join("missing.rs").exists());
+    }
+}

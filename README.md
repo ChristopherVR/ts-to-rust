@@ -16,7 +16,22 @@ Pass `--project path/to/tsconfig.json` if module resolution needs it. Supply one
 
 See [module-resolution parity](docs/module-resolution.md) for matched browser and Node configurations and the tested bundler scope.
 
-## Contract
+## Native source frontend
+
+The standalone Rust graph binary also accepts a checked TypeScript entry without Node:
+
+```sh
+cargo build --locked --bin ts-to-rust-graph
+target/debug/ts-to-rust-graph --root . --project tsconfig.json --entry example.ts --output example.rs
+```
+
+Native entry lowering is still narrower than the reference frontend below. It includes
+checked numeric/boolean declarations and cross-module calls, plus private module-constant
+`TextDecoder` bindings for non-streaming replacement UTF-8 and UTF-16LE/BE with literal
+BOM options. Decoding takes a borrowed byte slice and returns UTF-16 units. Fatal decode,
+decoder values escaping their binding and other unmodelled constructs fail closed.
+
+## Reference frontend contract
 
 - Required parameters typed as the built-in `Uint8Array` accept Rust byte slices (`&[u8]`). The compiler supports read-only length, numeric indexing, relative read-only subarray windows, and fixed-position `const` destructuring of a byte binding. Missing bytes compare as JavaScript `undefined` against numeric values or other byte reads, and work with numeric `??` defaults. Inputs are plain byte sequences, without JavaScript subclassing, custom iteration, resizing or detachment. Array construction, mutation, identity and returning borrowed byte arrays are unsupported.
 - Built-in `DataView` parameters are borrowed byte slices covering only the view's visible bytes. A checked constructor also accepts the exact idiom `new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength)` for one `Uint8Array` binding. Signed/unsigned 8-, 16- and 32-bit integer reads support numeric offsets and little-endian flags (default big endian); out-of-window reads return a typed error. A module with these reads uses a shared `ReadError` for propagated range and strict text decode errors. Arbitrary ArrayBuffer construction, DataView writes, floating-point and BigInt reads, and view identity are not supported.

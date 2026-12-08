@@ -1,3 +1,4 @@
+mod decoders;
 mod expressions;
 
 use super::config::{self, Config};
@@ -16,6 +17,8 @@ const INTERNAL: &str = "tsn_internal_";
 enum Ty {
     Number,
     Boolean,
+    Bytes,
+    Text,
 }
 
 impl Ty {
@@ -23,6 +26,8 @@ impl Ty {
         match self {
             Self::Number => "f64",
             Self::Boolean => "bool",
+            Self::Bytes => "bytes",
+            Self::Text => "text",
         }
     }
 }
@@ -30,6 +35,7 @@ impl Ty {
 #[derive(Clone)]
 enum Shape {
     Value(Option<Ty>),
+    Decoder(decoders::Decoder),
     Function {
         params: Vec<(String, Ty)>,
         result: Ty,
@@ -287,6 +293,14 @@ impl Frontend<'_> {
                 return fail(item, "native scalar declaration limit exceeded");
             }
         }
+        if declarations
+            .iter()
+            .any(|item| matches!(item.shape, Shape::Decoder(_)))
+            && (imported.contains_key("TextDecoder")
+                || declarations.iter().any(|item| item.name == "TextDecoder"))
+        {
+            return Err("native TextDecoder initialization requires the unshadowed global".into());
+        }
         // Only imported values and earlier module consts are initialized here.
         // Function bodies are checked later against the full lexical scope.
         for declaration in &mut declarations {
@@ -319,7 +333,10 @@ impl Frontend<'_> {
                 ir_name,
                 shape: declaration.shape.clone(),
             };
-            if matches!(declaration.shape, Shape::Function { .. }) {
+            if matches!(
+                declaration.shape,
+                Shape::Function { .. } | Shape::Decoder(_)
+            ) {
                 insert(
                     &mut imported,
                     &declaration.name,
@@ -337,6 +354,7 @@ impl Frontend<'_> {
                 .ok_or("missing registered declaration")?;
             let exported = declaration.public && dependency_id.is_none();
             let ir = match &symbol.shape {
+                Shape::Decoder(_) => continue,
                 Shape::Value(_) => {
                     let (ty, value) = self
                         .constants
@@ -512,7 +530,17 @@ fn parse_declaration<'a>(
                     output.push(Declaration {
                         name,
                         public,
-                        shape: Shape::Value(ty),
+                        shape: if value.kind() == "new_expression" {
+                            if public || ty.is_some() {
+                                return fail(
+                                    value,
+                                    "decoder bindings must be private and inferred",
+                                );
+                            }
+                            Shape::Decoder(decoders::parse(value, source)?)
+                        } else {
+                            Shape::Value(ty)
+                        },
                         node: item,
                     });
                 }
@@ -541,6 +569,12 @@ fn function_declaration<'a>(
         );
     }
     let result = annotation(field(node, "return_type")?, source)?;
+    if result == Ty::Bytes {
+        return fail(
+            node,
+            "returning byte views needs explicit ownership semantics",
+        );
+    }
     let params = children(field(node, "parameters")?)
         .into_iter()
         .map(|parameter| {
@@ -695,7 +729,12 @@ fn annotation(node: Node<'_>, source: &str) -> Result<Ty> {
     match (inner.kind(), text(inner, source)?) {
         ("predefined_type", "number") => Ok(Ty::Number),
         ("predefined_type", "boolean") => Ok(Ty::Boolean),
-        _ => fail(node, "expected an explicit number or boolean annotation"),
+        ("predefined_type", "string") => Ok(Ty::Text),
+        ("type_identifier", "Uint8Array") => Ok(Ty::Bytes),
+        _ => fail(
+            node,
+            "expected an explicit number, boolean, string or Uint8Array annotation",
+        ),
     }
 }
 
