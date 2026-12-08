@@ -45,6 +45,21 @@ pub(super) fn lower(
             }
             Ok((ty, json!({"kind": "unary", "op": op, "value": value})))
         }
+        "member_expression" => {
+            let receiver = field(node, "object")?;
+            let property = field(node, "property")?;
+            if text(property, source)? != "length"
+                || children(node) != [receiver, property]
+                || super::has_token(node, "?.")
+            {
+                return fail(node, "only direct byte length is supported");
+            }
+            let (ty, input) = visit(receiver)?;
+            if ty != Ty::Bytes {
+                return fail(receiver, "length requires a Uint8Array");
+            }
+            Ok((Ty::Number, json!({"kind": "bytelength", "input": input})))
+        }
         "subscript_expression" => {
             let receiver = field(node, "object")?;
             let index = field(node, "index")?;

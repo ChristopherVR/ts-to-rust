@@ -40,8 +40,9 @@ parameter takes the visible slice only, or construct a view from one byte bindin
 window, match default big-endian behavior, and propagate typed range errors. Views cannot
 escape through return values; writes, identity and arbitrary backing buffers are unsupported.
 Numeric radix literals support exact integers through 2^53. A function body can use
-boolean guards with early returns before its final return; mutation and general branches
-are outside this native boundary.
+byte lengths, boolean guards, while loops and standalone ++/-- on local numeric counters.
+Nested blocks keep their own bindings. Assignments, using an update as a value, and
+general branches are outside this native boundary.
 
 ## Reference frontend contract
 

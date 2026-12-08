@@ -947,8 +947,8 @@ fn native_byte_patterns_fail_closed_for_nonprimitive_operations() {
         ("const [first] = [42]; return first;", "unsupported native"),
         ("const [bytes] = bytes; return bytes ?? 0;", "shadowing"),
         (
-            "if (bytes[0] === 1) { const n = 1; return n; } return 0;",
-            "single supported",
+            "if (bytes[0] === 1) { const n = 1; return n; } return n;",
+            "unknown scalar binding",
         ),
         (
             "if (bytes[0] === 1) return 1; else return 2; return 0;",
@@ -1163,6 +1163,103 @@ fn native_byte_views_reject_unsupported_ownership_writes_and_constructors() {
         let fixture = Fixture::create(&[
             ("tsconfig.json", r#"{"files":["main.ts"]}"#),
             ("main.ts", source),
+        ]);
+        let output = fixture
+            .command("tsconfig.json")
+            .args(["--entry", "main.ts", "--output", "failed.rs"])
+            .output()
+            .unwrap();
+        let error = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(output.status.code(), Some(2), "{source}: {error}");
+        assert!(error.contains(diagnostic), "{source}: {error}");
+        assert!(!fixture.0.join("failed.rs").exists());
+    }
+}
+
+#[test]
+fn native_nested_control_flow_preserves_counter_and_block_bindings() {
+    let fixture = Fixture::create(&[
+        ("tsconfig.json", r#"{"files":["main.ts"]}"#),
+        (
+            "main.ts",
+            r#"
+            export function pick(bytes: Uint8Array, needle: number): number {
+                let i = bytes.length;
+                while (i > 0) {
+                    --i;
+                    const unused = i;
+                    if (bytes[i] === needle && i >= 1) {
+                        const previous = i - 1;
+                        if (bytes[previous] === 0x40) return i;
+                    }
+                }
+                return -1;
+            }
+            "#,
+        ),
+    ]);
+    let output = fixture
+        .command("tsconfig.json")
+        .args(["--entry", "main.ts"])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let mut generated = String::from_utf8(output.stdout).unwrap();
+    generated.push_str(
+        r#"
+        fn main() {
+            assert_eq!(pick(&[], 50.0), -1.0);
+            assert_eq!(pick(&[50], 50.0), -1.0);
+            assert_eq!(pick(&[0x40, 50, 0x40, 50], 50.0), 3.0);
+            assert_eq!(pick(&[0x40, 50, 0, 50], 50.0), 1.0);
+            assert_eq!(pick(&[0x40, 50], f64::NAN), -1.0);
+        }
+        "#,
+    );
+    run_rust_probe(&fixture, &generated);
+}
+
+#[test]
+fn native_counter_boundary_rejects_nonlocal_non_numeric_or_value_updates() {
+    let cases = [
+        (
+            "const i = 2; while (i > 0) { i--; } return i;",
+            "mutable numeric local",
+        ),
+        (
+            "let i = true; while (i) { i--; } return 0;",
+            "numeric counters",
+        ),
+        (
+            "let i = 2; while (i > 0) { const x = i--; } return i;",
+            "unsupported native scalar expression",
+        ),
+        (
+            "let i = 2; while (i) { i--; } return i;",
+            "boolean condition",
+        ),
+        (
+            "let i = 2; while (i > 0) { i = 0; } return i;",
+            "standalone numeric counter updates",
+        ),
+        (
+            "let i = 2; while (i > 0) { const i = 0; return i; } return i;",
+            "shadowing",
+        ),
+        (
+            "while (false) { let i = 2; i--; } return i;",
+            "unknown scalar binding",
+        ),
+    ];
+    for (body, diagnostic) in cases {
+        let source = format!("export function run(): number {{ {body} }}");
+        let fixture = Fixture::create(&[
+            ("tsconfig.json", r#"{"files":["main.ts"]}"#),
+            ("main.ts", &source),
         ]);
         let output = fixture
             .command("tsconfig.json")

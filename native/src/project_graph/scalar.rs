@@ -384,15 +384,9 @@ impl Frontend<'_> {
                     }
                     let block = field(declaration.node, "body")?;
                     let mut body =
-                        lower_function_body(block, source, &mut locals, &imported, *result)?;
-                    let referenced = references(&body);
-                    let unused: BTreeSet<_> = body
-                        .iter()
-                        .filter(|stmt| stmt["kind"] == "let")
-                        .filter_map(|stmt| stmt["name"].as_str())
-                        .filter(|name| !referenced.contains(name))
-                        .map(str::to_owned)
-                        .collect();
+                        FunctionBody::new(source, &imported, *result).lower(block, &mut locals)?;
+                    let referenced: BTreeSet<String> =
+                        references(&body).into_iter().map(str::to_owned).collect();
                     for parameter in &mut ir_params {
                         if let Some(name) = parameter["name"].as_str()
                             && !referenced.contains(name)
@@ -400,13 +394,7 @@ impl Frontend<'_> {
                             parameter["name"] = json!(format!("_{name}"));
                         }
                     }
-                    for statement in &mut body {
-                        if let Some(name) = statement["name"].as_str()
-                            && unused.contains(name)
-                        {
-                            statement["name"] = json!(format!("_{name}"));
-                        }
-                    }
+                    mark_unused_locals(&mut body, &referenced);
                     json!({"kind": "function", "name": symbol.ir_name, "params": ir_params, "result": result.name(),
                         "body": body, "exported": exported})
                 }
@@ -417,77 +405,194 @@ impl Frontend<'_> {
     }
 }
 
-fn lower_function_body(
-    block: Node<'_>,
-    source: &str,
-    locals: &mut Symbols,
-    globals: &Symbols,
-    result: Ty,
-) -> Result<Vec<Value>> {
-    if block.kind() != "statement_block" {
-        let (actual, value) = expressions::lower(block, source, locals, globals, 0)?;
-        if actual != result {
-            return fail(
-                block,
-                "return expression does not match its scalar annotation",
-            );
+fn mark_unused_locals(body: &mut [Value], referenced: &BTreeSet<String>) {
+    for statement in body {
+        match statement["kind"].as_str() {
+            Some("let" | "assign") => {
+                if let Some(name) = statement["name"].as_str()
+                    && !referenced.contains(name)
+                {
+                    statement["name"] = json!(format!("_{name}"));
+                }
+            }
+            Some("if" | "while") => {
+                let key = if statement["kind"] == "if" {
+                    "yes"
+                } else {
+                    "body"
+                };
+                if let Some(branch) = statement[key].as_array_mut() {
+                    mark_unused_locals(branch, referenced);
+                }
+            }
+            _ => {}
         }
-        return Ok(vec![json!({"kind": "return", "value": value})]);
     }
-    let items = children(block);
-    let Some((last, declarations)) = items.split_last() else {
-        return fail(block, "scalar functions require a final return statement");
-    };
-    if last.kind() != "return_statement" || declarations.len() > 32 {
-        return fail(
-            block,
-            "scalar functions require up to 32 statements and a final return",
-        );
+}
+struct FunctionBody<'a> {
+    source: &'a str,
+    globals: &'a Symbols,
+    result: Ty,
+    locals: usize,
+    counters: BTreeSet<String>,
+    updated: BTreeSet<String>,
+}
+
+impl<'a> FunctionBody<'a> {
+    fn new(source: &'a str, globals: &'a Symbols, result: Ty) -> Self {
+        Self {
+            source,
+            globals,
+            result,
+            locals: 0,
+            counters: BTreeSet::new(),
+            updated: BTreeSet::new(),
+        }
     }
 
-    let mut body = Vec::new();
-    for &statement in declarations {
-        if statement.kind() == "if_statement" {
-            let test = field(statement, "condition")?;
-            let (ty, test_value) = expressions::lower(test, source, locals, globals, 0)?;
-            if ty != Ty::Boolean || statement.child_by_field_name("alternative").is_some() {
+    fn lower(mut self, block: Node<'_>, locals: &mut Symbols) -> Result<Vec<Value>> {
+        if block.kind() != "statement_block" {
+            let (actual, value) = self.expression(block, locals)?;
+            if actual != self.result {
                 return fail(
-                    statement,
-                    "early return requires a boolean condition and no else",
+                    block,
+                    "return expression does not match its scalar annotation",
                 );
             }
-            let arm = field(statement, "consequence")?;
-            let arm = if arm.kind() == "statement_block" {
-                single_child(arm)?
-            } else {
-                arm
-            };
-            let returned = lower_return(arm, source, locals, globals, result)?;
-            body.push(json!({"kind": "if", "test": test_value, "yes": [returned]}));
-            continue;
+            return Ok(vec![json!({"kind": "return", "value": value})]);
         }
-        if statement.kind() != "lexical_declaration"
-            || text(field(statement, "kind")?, source)? != "const"
+        let items = children(block);
+        if !items
+            .last()
+            .is_some_and(|last| last.kind() == "return_statement")
         {
+            return fail(block, "scalar functions require a final return statement");
+        }
+        let body = self.statements(items, locals, 0)?;
+        if self.counters != self.updated {
             return fail(
-                statement,
-                "only scalar const declarations or guarded returns may precede the return",
+                block,
+                "only scalar const declarations or updated numeric let counters are supported",
             );
         }
+        Ok(body)
+    }
+
+    fn expression(&self, node: Node<'_>, locals: &Symbols) -> Result<(Ty, Value)> {
+        expressions::lower(node, self.source, locals, self.globals, 0)
+    }
+
+    fn statements(
+        &mut self,
+        items: Vec<Node<'_>>,
+        locals: &mut Symbols,
+        depth: usize,
+    ) -> Result<Vec<Value>> {
+        let mut body = Vec::new();
+        if depth >= 32 {
+            return Err("native scalar statement nesting limit exceeded".into());
+        }
+        for statement in items {
+            if body.len() >= 32 {
+                return fail(statement, "native scalar block statement limit exceeded");
+            }
+            match statement.kind() {
+                "return_statement" => body.push(lower_return(
+                    statement,
+                    self.source,
+                    locals,
+                    self.globals,
+                    self.result,
+                )?),
+                "if_statement" | "while_statement" => {
+                    let is_if = statement.kind() == "if_statement";
+                    let condition = field(statement, "condition")?;
+                    let (ty, test) = self.expression(condition, locals)?;
+                    if ty != Ty::Boolean || statement.child_by_field_name("alternative").is_some() {
+                        return fail(
+                            statement,
+                            "scalar control flow needs a boolean condition and no else",
+                        );
+                    }
+                    let arm = field(statement, if is_if { "consequence" } else { "body" })?;
+                    let flow = if arm.kind() == "statement_block" {
+                        children(arm)
+                    } else {
+                        vec![arm]
+                    };
+                    let branch = self.statements(flow, &mut locals.clone(), depth + 1)?;
+                    body.push(if is_if {
+                        json!({"kind": "if", "test": test, "yes": branch})
+                    } else {
+                        json!({"kind": "while", "test": test, "body": branch})
+                    });
+                }
+                "expression_statement" => {
+                    let item = single_child(statement)?;
+                    if item.kind() != "update_expression" {
+                        return fail(
+                            item,
+                            "only standalone numeric counter updates are supported",
+                        );
+                    }
+                    let argument = field(item, "argument")?;
+                    let name = identifier(argument, self.source)?;
+                    let binding = locals
+                        .get(name)
+                        .filter(|binding| self.counters.contains(&binding.ir_name))
+                        .ok_or_else(|| {
+                            located(argument, "counter update requires a mutable numeric local")
+                        })?;
+                    let operator = match text(field(item, "operator")?, self.source)? {
+                        "++" => "+=",
+                        "--" => "-=",
+                        _ => return fail(item, "expected a numeric increment or decrement"),
+                    };
+                    self.updated.insert(binding.ir_name.clone());
+                    body.push(
+                        json!({"kind": "assign", "name": binding.ir_name, "op": operator,
+                        "value": literal(Ty::Number, "1".to_owned()).1}),
+                    );
+                }
+                "lexical_declaration" => self.declare(statement, locals, &mut body)?,
+                _ => return fail(statement, "unsupported native scalar statement"),
+            }
+        }
+        Ok(body)
+    }
+
+    fn declare(
+        &mut self,
+        statement: Node<'_>,
+        locals: &mut Symbols,
+        body: &mut Vec<Value>,
+    ) -> Result<()> {
+        let mutable = match text(field(statement, "kind")?, self.source)? {
+            "const" => false,
+            "let" => true,
+            _ => return fail(statement, "expected scalar const or numeric let counter"),
+        };
         let item = single_child(statement)?;
         if item.kind() != "variable_declarator" {
-            return fail(item, "unsupported local scalar const");
+            return fail(item, "unsupported local scalar declaration");
         }
         let pattern = field(item, "name")?;
         let initializer = field(item, "value")?;
-        let (ty, value) = expressions::lower(initializer, source, locals, globals, 0)?;
+        let (ty, value) = self.expression(initializer, locals)?;
         if let Some(declared) = item.child_by_field_name("type")
-            && annotation(declared, source)? != ty
+            && annotation(declared, self.source)? != ty
         {
             return fail(
                 item,
-                "local const annotation does not match its initializer",
+                if mutable {
+                    "local counter annotation does not match its initializer"
+                } else {
+                    "local const annotation does not match its initializer"
+                },
             );
+        }
+        if mutable && (ty != Ty::Number || pattern.kind() != "identifier") {
+            return fail(item, "only simple numeric counters can be mutable");
         }
         if pattern.kind() == "array_pattern" {
             if ty != Ty::Bytes || initializer.kind() != "identifier" {
@@ -496,24 +601,46 @@ fn lower_function_body(
             for (index, name) in byte_binding_pattern(pattern)?.into_iter().enumerate() {
                 let index = literal(Ty::Number, index.to_string()).1;
                 let read = json!({"kind": "byteat", "input": value, "index": index});
-                bind_local(
-                    name,
-                    source,
-                    locals,
-                    globals,
-                    &mut body,
-                    Ty::OptionalNumber,
-                    read,
-                )?;
+                self.bind_local(name, locals, body, (Ty::OptionalNumber, read), false)?;
             }
         } else {
-            bind_local(pattern, source, locals, globals, &mut body, ty, value)?;
+            self.bind_local(pattern, locals, body, (ty, value), mutable)?;
         }
+        Ok(())
     }
-    body.push(lower_return(*last, source, locals, globals, result)?);
-    Ok(body)
-}
 
+    fn bind_local(
+        &mut self,
+        node: Node<'_>,
+        locals: &mut Symbols,
+        body: &mut Vec<Value>,
+        (ty, value): (Ty, Value),
+        mutable: bool,
+    ) -> Result<()> {
+        let name = identifier(node, self.source)?;
+        if name == "Math" || self.globals.contains_key(name) || locals.contains_key(name) {
+            return fail(
+                node,
+                "shadowing bindings with local declarations is not supported",
+            );
+        }
+        let ir_name = format!("{INTERNAL}local_{}", self.locals);
+        self.locals += 1;
+        if mutable {
+            self.counters.insert(ir_name.clone());
+        }
+        body.push(json!({"kind": "let", "name": ir_name, "type": ty.name(), "mutable": mutable, "value": value}));
+        insert(
+            locals,
+            name,
+            Symbol {
+                ir_name,
+                shape: Shape::Value(Some(ty)),
+            },
+            node,
+        )
+    }
+}
 fn byte_binding_pattern(pattern: Node<'_>) -> Result<Vec<Node<'_>>> {
     let mut cursor = pattern.walk();
     let mut result = Vec::new();
@@ -538,32 +665,6 @@ fn byte_binding_pattern(pattern: Node<'_>) -> Result<Vec<Node<'_>>> {
         return fail(pattern, "byte destructuring requires 1 to 32 bindings");
     }
     Ok(result)
-}
-
-fn bind_local(
-    node: Node<'_>,
-    source: &str,
-    locals: &mut Symbols,
-    globals: &Symbols,
-    body: &mut Vec<Value>,
-    ty: Ty,
-    value: Value,
-) -> Result<()> {
-    let name = identifier(node, source)?;
-    if name == "Math" || globals.contains_key(name) || locals.contains_key(name) {
-        return fail(node, "shadowing bindings with local const is not supported");
-    }
-    let ir_name = format!("{INTERNAL}local_{}", body.len());
-    body.push(json!({"kind": "let", "name": ir_name, "type": ty.name(), "mutable": false, "value": value}));
-    insert(
-        locals,
-        name,
-        Symbol {
-            ir_name,
-            shape: Shape::Value(Some(ty)),
-        },
-        node,
-    )
 }
 
 fn lower_return(
