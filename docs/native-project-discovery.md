@@ -34,7 +34,30 @@ package metadata fallbacks, built-in/runtime modules, or non-source assets. The
 report conservatively blocks unsupported or unresolved edges instead of treating
 declarations as executable implementations.
 
-**This is discovery, not native compilation.** The separate project audit still
-uses the TypeScript checker and lowering in Node, and the Rust backend still emits
-from checked IR. A discovered graph is not proof that it can emit an assembled
-Rust crate or pass Cargo.
+Discovery mode does not type-check or emit. The general project audit still
+uses the TypeScript checker and lowering in Node. A discovered graph is not
+proof that it can emit an assembled Rust crate or pass Cargo.
+
+## Native scalar compilation
+
+Pass `--entry` to type-check, link and emit an explicitly bounded scalar module
+graph completely in the Rust executable. Provide one project configuration and
+one ESM TypeScript entry; imported modules are found by the same native resolver.
+The output is one Rust module with the entry's public exports. Dependency-only
+bindings remain private, and unreachable private declarations are validated
+before omission.
+
+```sh
+target/debug/ts-to-rust-graph --root /path/to/repo --project tsconfig.json \
+  --entry src/index.ts --output new-generated.rs
+```
+
+This mode currently accepts decimal number/boolean constants (with or without a matching
+annotation), functions with required named scalar parameters and one return expression, named
+runtime imports, scalar unary/arithmetic/comparison/boolean operators, ternaries,
+and direct typed calls. Constants have literal initializers. Conditions must
+be boolean; the compiler does not infer JavaScript coercions. Unsupported syntax,
+types, dependencies, project references, and cycles fail before writing output.
+The intentionally bounded entry mode is not the whole-project audit or a
+replacement for the full TypeScript checker. Multi-crate linking and Cargo
+package validation remain separate work.

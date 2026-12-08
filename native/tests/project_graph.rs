@@ -320,3 +320,195 @@ fn node_esm_requires_relative_runtime_extensions_and_cyclic_configs_are_diagnose
         "cyclic or excessively deep tsconfig extends"
     );
 }
+
+#[test]
+fn compiles_and_links_explicit_cross_module_scalar_symbols_without_node() {
+    let fixture = Fixture::create(&[
+        (
+            "tsconfig.json",
+            r##"{"files":["main.ts"],"compilerOptions":{"moduleResolution":"Bundler","paths":{"#weather/*":["./weather/*"]}}}"##,
+        ),
+        (
+            "main.ts",
+            r##"
+            import { multiplier as convert, freezing as initial } from '#weather/formula';
+            export const rangeLimit: number = 230;
+            export function outlook(value: number, enabled: boolean): number {
+              return enabled && value >= 0 ? convert(value) + initial : -value;
+            }
+            export function wet(value: number): boolean { return outlook(value, true) !== initial; }
+            export function always(value: number): boolean { return true; }
+        "##,
+        ),
+        (
+            "weather/formula.ts",
+            r#"
+            import { slope as factor } from './constants.js';
+            export const freezing: number = 32;
+            export function multiplier(value: number): number { return (value * factor) / 5; }
+            export function unused(value: number): number { return value; }
+        "#,
+        ),
+        ("weather/constants.ts", "export const slope = 9e0;"),
+        (
+            "harness.rs",
+            r#"mod generated;
+            fn main() {
+                assert_eq!(generated::RANGE_LIMIT, generated::rangeLimit);
+                assert!(!generated::wet(0.0));
+                assert!(generated::always(123.0));
+                assert!(generated::wet(100.0));
+                for value in 0..=100 {
+                    let value = f64::from(value);
+                    assert_eq!(generated::outlook(value, true), value * 9.0 / 5.0 + 32.0);
+                    assert_eq!(generated::outlook(value, false), -value);
+                }
+                assert!(generated::outlook(0.0, false).is_sign_negative());
+                assert_eq!(generated::outlook(f64::INFINITY, true), f64::INFINITY);
+                assert!(generated::outlook(f64::NAN, true).is_nan());
+            }"#,
+        ),
+    ]);
+    let mut graph = fixture.command("tsconfig.json");
+    graph.args(["--entry", "main.ts", "--output", "generated.rs"]);
+    let output = graph.output().unwrap();
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(output.stdout.is_empty());
+    let second = fixture
+        .command("tsconfig.json")
+        .args(["--entry", "main.ts"])
+        .output()
+        .unwrap();
+    assert_eq!(
+        second.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&second.stderr)
+    );
+    let source = fs::read(fixture.0.join("generated.rs")).unwrap();
+    assert_eq!(source, second.stdout);
+    let source = String::from_utf8(source).unwrap();
+    assert!(!source.contains("#[allow("));
+    assert!(!source.contains("pub fn tsn_internal"));
+    assert!(!source.contains("pub const TSN_INTERNAL"));
+    assert!(!source.contains("unused"));
+    let native_path = fixture.0.join(if cfg!(windows) {
+        "harness.exe"
+    } else {
+        "harness"
+    });
+    let rustc = Command::new("rustc")
+        .current_dir(&fixture.0)
+        .args(["--edition=2024", "-D", "warnings", "harness.rs", "-o"])
+        .arg(&native_path)
+        .output()
+        .unwrap();
+    assert_eq!(
+        rustc.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&rustc.stderr)
+    );
+    assert!(
+        Command::new(native_path)
+            .env("PATH", fixture.0.join("no-node"))
+            .status()
+            .unwrap()
+            .success()
+    );
+}
+
+#[test]
+fn scalar_semantic_failures_do_not_create_or_overwrite_rust_output() {
+    let cases = [
+        (
+            "type mismatch",
+            "export function wrong(a: boolean): number { return a; }",
+            "",
+            "return expression does not match",
+        ),
+        (
+            "JS coercion",
+            "export function wrong(a: boolean): number { return a + 2; }",
+            "",
+            "mismatched scalar operands",
+        ),
+        (
+            "wrong arity",
+            "import { scale } from './other.js'; export function wrong(): number { return scale(); }",
+            "export function scale(a: number): number { return a; }",
+            "argument count",
+        ),
+        (
+            "wrong argument type",
+            "import { scale } from './other.js'; export function wrong(): number { return scale(false); }",
+            "export function scale(a: number): number { return a; }",
+            "argument type",
+        ),
+        (
+            "missing export",
+            "import { scale } from './other.js'; export function wrong(): number { return scale(1); }",
+            "function scale(a: number): number { return a; }",
+            "does not export scale",
+        ),
+        (
+            "unsupported dependency side effect",
+            "import { scale } from './other.js'; export function wrong(): number { return scale(1); }",
+            "export function scale(a: number): number { return a; } warmup();",
+            "at module scope",
+        ),
+        (
+            "cyclic value import",
+            "import { scale } from './other.js'; export function wrong(): number { return scale(1); }",
+            "import { wrong } from './main.js'; export function scale(a: number): number { return a + wrong(); }",
+            "cyclic value",
+        ),
+        (
+            "unhandled syntax",
+            "export function wrong(a: number): number { const n: number = 1; return n + a; }",
+            "",
+            "exactly one return",
+        ),
+        (
+            "unsupported async",
+            "export async function wrong(a: number): Promise<number> { return a; }",
+            "",
+            "async",
+        ),
+    ];
+    for (label, main, other, diagnostic) in cases {
+        let fixture = Fixture::create(&[
+            ("tsconfig.json", r#"{"files":["main.ts"]}"#),
+            ("main.ts", main),
+            ("other.ts", other),
+            ("kept.rs", "existing output"),
+        ]);
+        let mut graph = fixture.command("tsconfig.json");
+        graph.args(["--entry", "main.ts", "--output", "missing.rs"]);
+        let result = graph.output().unwrap();
+        assert_eq!(result.status.code(), Some(2), "{label}");
+        let diagnostic_text = String::from_utf8_lossy(&result.stderr);
+        assert!(
+            diagnostic_text.contains(diagnostic),
+            "{label}: {diagnostic_text}"
+        );
+        assert!(result.stdout.is_empty(), "{label}");
+        assert!(!fixture.0.join("missing.rs").exists(), "{label}");
+        let result = fixture
+            .command("tsconfig.json")
+            .args(["--entry", "main.ts", "--output", "kept.rs"])
+            .output()
+            .unwrap();
+        assert_eq!(result.status.code(), Some(2), "{label}");
+        assert_eq!(
+            fs::read_to_string(fixture.0.join("kept.rs")).unwrap(),
+            "existing output",
+            "{label}"
+        );
+    }
+}

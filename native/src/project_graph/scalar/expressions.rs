@@ -1,0 +1,129 @@
+use super::{
+    Result, Shape, Symbols, Ty, children, fail, field, identifier, literal, located, number,
+    single_child, text,
+};
+use serde_json::{Value, json};
+use tree_sitter::Node;
+
+pub(super) fn lower(
+    node: Node<'_>,
+    source: &str,
+    locals: &Symbols,
+    globals: &Symbols,
+    depth: usize,
+) -> Result<(Ty, Value)> {
+    if depth >= 96 {
+        return fail(node, "native scalar expression nesting limit exceeded");
+    }
+    let visit = |node| lower(node, source, locals, globals, depth + 1);
+    match node.kind() {
+        "number" => Ok(literal(Ty::Number, number(node, source)?)),
+        "true" | "false" => Ok(literal(Ty::Boolean, text(node, source)?.to_string())),
+        "parenthesized_expression" => visit(single_child(node)?),
+        "identifier" => {
+            let name = identifier(node, source)?;
+            let symbol = locals
+                .get(name)
+                .or_else(|| globals.get(name))
+                .ok_or_else(|| located(node, &format!("unknown scalar binding: {name}")))?;
+            let Shape::Value(ty) = symbol.shape else {
+                return fail(
+                    node,
+                    "function values are outside the scalar compiler boundary",
+                );
+            };
+            Ok((ty, json!({"kind": "variable", "name": symbol.ir_name})))
+        }
+        "unary_expression" => {
+            let op = text(field(node, "operator")?, source)?;
+            let (ty, value) = visit(field(node, "argument")?)?;
+            if !matches!((op, ty), ("-" | "+", Ty::Number) | ("!", Ty::Boolean)) {
+                return fail(
+                    node,
+                    "unary operator does not support these scalar operands",
+                );
+            }
+            Ok((ty, json!({"kind": "unary", "op": op, "value": value})))
+        }
+        "binary_expression" => {
+            let op = text(field(node, "operator")?, source)?;
+            let (left_type, left) = visit(field(node, "left")?)?;
+            let (right_type, right) = visit(field(node, "right")?)?;
+            let result = match (op, left_type, right_type) {
+                ("+" | "-" | "*" | "/" | "%", Ty::Number, Ty::Number) => Ty::Number,
+                ("<" | ">" | "<=" | ">=", Ty::Number, Ty::Number)
+                | ("&&" | "||", Ty::Boolean, Ty::Boolean) => Ty::Boolean,
+                ("===" | "!==", lhs, rhs) if lhs == rhs => Ty::Boolean,
+                _ => {
+                    return fail(
+                        node,
+                        "unsupported binary operator or mismatched scalar operands",
+                    );
+                }
+            };
+            Ok((
+                result,
+                json!({"kind": "binary", "op": op, "left": left, "right": right}),
+            ))
+        }
+        "ternary_expression" => {
+            let (test_type, test) = visit(field(node, "condition")?)?;
+            let (yes_type, yes) = visit(field(node, "consequence")?)?;
+            let (no_type, no) = visit(field(node, "alternative")?)?;
+            if test_type != Ty::Boolean || yes_type != no_type {
+                return fail(
+                    node,
+                    "conditional needs a boolean test and matching scalar branches",
+                );
+            }
+            Ok((
+                yes_type,
+                json!({"kind": "conditional", "test": test, "yes": yes, "no": no}),
+            ))
+        }
+        "call_expression" => {
+            let target = field(node, "function")?;
+            let args_node = field(node, "arguments")?;
+            if args_node.kind() != "arguments"
+                || children(node) != [target, args_node]
+                || super::has_token(node, "?.")
+            {
+                return fail(node, "unsupported generic, optional or dynamic call");
+            }
+            let name = identifier(target, source)?;
+            let binding = locals
+                .get(name)
+                .or_else(|| globals.get(name))
+                .ok_or_else(|| located(target, &format!("unknown scalar function: {name}")))?;
+            let Shape::Function { params, result } = &binding.shape else {
+                return fail(target, "scalar value is not callable");
+            };
+            let arguments = children(args_node);
+            if params.len() != arguments.len() {
+                return fail(
+                    node,
+                    "call argument count does not match its scalar signature",
+                );
+            }
+            let values = arguments
+                .into_iter()
+                .zip(params)
+                .map(|(arg, (_, ty))| {
+                    let (actual, value) = visit(arg)?;
+                    if actual != *ty {
+                        return fail(arg, "argument type does not match its scalar signature");
+                    }
+                    Ok(value)
+                })
+                .collect::<Result<Vec<_>>>()?;
+            Ok((
+                *result,
+                json!({"kind": "call", "name": binding.ir_name, "args": values}),
+            ))
+        }
+        _ => fail(
+            node,
+            &format!("unsupported native scalar expression: {}", node.kind()),
+        ),
+    }
+}

@@ -1,0 +1,592 @@
+mod expressions;
+
+use super::config::{self, Config};
+use super::resolve::Resolver;
+use super::syntax::Kind;
+use super::{Result, is_declaration, read};
+use serde_json::{Value, json};
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs;
+use std::path::{Path, PathBuf};
+use tree_sitter::{Node, Parser};
+
+const INTERNAL: &str = "tsn_internal_";
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Ty {
+    Number,
+    Boolean,
+}
+
+impl Ty {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Number => "f64",
+            Self::Boolean => "bool",
+        }
+    }
+}
+
+#[derive(Clone)]
+enum Shape {
+    Value(Ty),
+    Function {
+        params: Vec<(String, Ty)>,
+        result: Ty,
+    },
+}
+
+#[derive(Clone)]
+struct Symbol {
+    ir_name: String,
+    shape: Shape,
+}
+
+type Symbols = BTreeMap<String, Symbol>;
+
+struct Declaration<'a> {
+    name: String,
+    public: bool,
+    shape: Shape,
+    node: Node<'a>,
+}
+
+struct Frontend<'a> {
+    root: &'a Path,
+    config: Config,
+    resolver: Resolver<'a>,
+    parser: Parser,
+    active: BTreeSet<PathBuf>,
+    compiled: BTreeMap<PathBuf, Symbols>,
+    items: Vec<Value>,
+    module_count: usize,
+}
+
+pub fn compile(root: &Path, project: &Path, entry: &Path) -> Result<String> {
+    let root = fs::canonicalize(root).map_err(|error| format!("invalid --root: {error}"))?;
+    let config = Config::load(&root.join(project), &root)?;
+    if !config.references.is_empty() {
+        return Err(
+            "native scalar compilation does not support project-reference semantics yet".into(),
+        );
+    }
+    let path = config::checked(&root.join(entry), &root)?;
+    let mut frontend = Frontend {
+        root: &root,
+        config,
+        resolver: Resolver::new(&root),
+        parser: Parser::new(),
+        active: BTreeSet::new(),
+        compiled: BTreeMap::new(),
+        items: Vec::new(),
+        module_count: 0,
+    };
+    if frontend.module(&path, true)?.is_empty() {
+        return Err("entry must export at least one supported scalar declaration".into());
+    }
+    // Validate every loaded declaration, not merely the public slice kept for emission.
+    let initial = emit(&frontend.items)?;
+    let used = reachable_items(&frontend.items);
+    if used.len() == frontend.items.len() {
+        return Ok(initial);
+    }
+    let kept: Vec<_> = frontend
+        .items
+        .into_iter()
+        .enumerate()
+        .filter_map(|(index, item)| used.contains(&index).then_some(item))
+        .collect();
+    emit(&kept)
+}
+
+fn emit(items: &[Value]) -> Result<String> {
+    let module = json!({"version": ts_to_rust_emit::IR_VERSION, "items": items});
+    let input = serde_json::to_vec(&module).map_err(|error| error.to_string())?;
+    ts_to_rust_emit::compile(&input).map_err(|error| error.to_string())
+}
+
+fn references(ir: &Value) -> BTreeSet<&str> {
+    let mut found = BTreeSet::new();
+    let mut pending = vec![ir];
+    while let Some(value) = pending.pop() {
+        match value {
+            Value::Array(items) => pending.extend(items),
+            Value::Object(fields) => {
+                if matches!(
+                    fields.get("kind").and_then(Value::as_str),
+                    Some("variable" | "call")
+                ) && let Some(name) = fields.get("name").and_then(Value::as_str)
+                {
+                    found.insert(name);
+                }
+                pending.extend(fields.values());
+            }
+            _ => {}
+        }
+    }
+    found
+}
+
+fn reachable_items(items: &[Value]) -> BTreeSet<usize> {
+    let by_name: BTreeMap<_, _> = items
+        .iter()
+        .enumerate()
+        .filter_map(|(index, item)| {
+            item.get("name")
+                .and_then(Value::as_str)
+                .map(|name| (name, index))
+        })
+        .collect();
+    let mut pending: Vec<_> = items
+        .iter()
+        .enumerate()
+        .filter_map(|(index, item)| {
+            (item.get("exported").and_then(Value::as_bool) == Some(true)).then_some(index)
+        })
+        .collect();
+    let mut used = BTreeSet::new();
+    while let Some(index) = pending.pop() {
+        if used.insert(index) {
+            pending.extend(
+                references(&items[index])
+                    .into_iter()
+                    .filter_map(|name| by_name.get(name).copied()),
+            );
+        }
+    }
+    used
+}
+
+impl Frontend<'_> {
+    fn module(&mut self, path: &Path, entry: bool) -> Result<Symbols> {
+        if let Some(exports) = self.compiled.get(path) {
+            return Ok(exports.clone());
+        }
+        if self.module_count >= 128 || self.active.len() >= 48 {
+            return Err("native scalar module limit exceeded".into());
+        }
+        if !path
+            .extension()
+            .is_some_and(|ext| ext == "ts" || ext == "mts")
+            || is_declaration(path)
+        {
+            return Err("scalar compilation only supports TypeScript ESM implementation files (.ts or .mts)".into());
+        }
+        if !self.active.insert(path.to_path_buf()) {
+            return Err("cyclic value module imports are not supported".into());
+        }
+        let id = self.module_count;
+        self.module_count += 1;
+        let source = read(path, 1024 * 1024)?;
+        self.parser
+            .set_language(&tree_sitter_typescript::LANGUAGE_TYPESCRIPT.into())
+            .map_err(|error| error.to_string())?;
+        let tree = self
+            .parser
+            .parse(&source, None)
+            .ok_or("native TypeScript parser did not return a tree")?;
+        if tree.root_node().has_error() {
+            return Err(format!(
+                "{}: invalid or unsupported TypeScript syntax",
+                super::relative(self.root, path)?
+            ));
+        }
+        let result = self.lower_tree(
+            path,
+            tree.root_node(),
+            &source,
+            if entry { None } else { Some(id) },
+        );
+        let exports = result.map_err(|error| {
+            format!(
+                "{}: {error}",
+                super::relative(self.root, path).unwrap_or_else(|_| "<module>".to_owned())
+            )
+        })?;
+        self.active.remove(path);
+        self.compiled.insert(path.to_path_buf(), exports.clone());
+        Ok(exports)
+    }
+
+    fn lower_tree(
+        &mut self,
+        path: &Path,
+        tree: Node<'_>,
+        source: &str,
+        dependency_id: Option<usize>,
+    ) -> Result<Symbols> {
+        let mut imported = Symbols::new();
+        let mut exports = Symbols::new();
+        let mut cursor = tree.walk();
+        let mut declarations = Vec::new();
+        for item in tree.named_children(&mut cursor) {
+            match item.kind() {
+                "comment" => {
+                    if text(item, source)?.trim_start().starts_with("///")
+                        && text(item, source)?.contains("<reference")
+                    {
+                        return fail(
+                            item,
+                            "triple-slash references are not supported by the scalar compiler",
+                        );
+                    }
+                }
+                "import_statement" => {
+                    let name_node = field(item, "source")?;
+                    let specifier = string_literal(name_node, source)?;
+                    let children = children(item);
+                    if children.len() != 2
+                        || children[0].kind() != "import_clause"
+                        || children[1] != name_node
+                        || has_token(item, "type")
+                    {
+                        return fail(item, "only named runtime imports are supported");
+                    }
+                    let clauses = children_of_import(children[0])?;
+                    let target = self
+                        .resolver
+                        .resolve(path, specifier, Kind::Import, &self.config)
+                        .map_err(|error| {
+                            located(item, &format!("cannot resolve {specifier}: {error}"))
+                        })?;
+                    let public = self.module(&target, false)?;
+                    for spec in clauses {
+                        if spec.kind() != "import_specifier" || has_token(spec, "type") {
+                            return fail(spec, "only named runtime imports are supported");
+                        }
+                        let original = identifier(field(spec, "name")?, source)?;
+                        let alias = spec
+                            .child_by_field_name("alias")
+                            .map(|node| identifier(node, source))
+                            .transpose()?
+                            .unwrap_or(original);
+                        let symbol = public.get(original).cloned().ok_or_else(|| {
+                            located(spec, &format!("dependency does not export {original}"))
+                        })?;
+                        insert(&mut imported, alias, symbol, spec)?;
+                    }
+                }
+                "export_statement" => {
+                    if item.child_by_field_name("source").is_some() || has_token(item, "default") {
+                        return fail(
+                            item,
+                            "default exports and re-exports are not supported in the scalar compiler",
+                        );
+                    }
+                    let declaration = field(item, "declaration")?;
+                    if children(item) != [declaration] {
+                        return fail(item, "unsupported export declaration modifier");
+                    }
+                    parse_declaration(declaration, source, true, &mut declarations)?;
+                }
+                _ => parse_declaration(item, source, false, &mut declarations)?,
+            }
+            if declarations.len() + imported.len() > 256 {
+                return fail(item, "native scalar declaration limit exceeded");
+            }
+        }
+        for declaration in &declarations {
+            let ir_name = dependency_id
+                .map(|id| format!("{INTERNAL}{id}_{}", declaration.name))
+                .unwrap_or_else(|| declaration.name.clone());
+            let symbol = Symbol {
+                ir_name,
+                shape: declaration.shape.clone(),
+            };
+            insert(
+                &mut imported,
+                &declaration.name,
+                symbol.clone(),
+                declaration.node,
+            )?;
+            if declaration.public {
+                exports.insert(declaration.name.clone(), symbol);
+            }
+        }
+        for declaration in declarations {
+            let symbol = imported
+                .get(&declaration.name)
+                .ok_or("missing registered declaration")?;
+            let exported = declaration.public && dependency_id.is_none();
+            let ir = match &symbol.shape {
+                Shape::Value(ty) => {
+                    let literal = constant(field(declaration.node, "value")?, source)?;
+                    if literal.0 != *ty {
+                        return fail(
+                            declaration.node,
+                            "constant annotation does not match its literal",
+                        );
+                    }
+                    json!({"kind": "constant", "name": symbol.ir_name, "type": ty.name(), "value": literal.1, "exported": exported})
+                }
+                Shape::Function { params, result } => {
+                    let mut locals = Symbols::new();
+                    let mut ir_params = Vec::new();
+                    for (index, (name, ty)) in params.iter().enumerate() {
+                        let ir_name = format!("{INTERNAL}arg_{index}");
+                        insert(
+                            &mut locals,
+                            name,
+                            Symbol {
+                                ir_name: ir_name.clone(),
+                                shape: Shape::Value(*ty),
+                            },
+                            declaration.node,
+                        )?;
+                        ir_params.push(json!({"name": ir_name, "type": ty.name()}));
+                    }
+                    let block = field(declaration.node, "body")?;
+                    let items = children(block);
+                    if items.len() != 1 || items[0].kind() != "return_statement" {
+                        return fail(
+                            block,
+                            "scalar functions require exactly one return statement",
+                        );
+                    }
+                    let value = single_child(items[0])?;
+                    let lowered = expressions::lower(value, source, &locals, &imported, 0)?;
+                    if lowered.0 != *result {
+                        return fail(
+                            value,
+                            "return expression does not match its scalar annotation",
+                        );
+                    }
+                    let referenced = references(&lowered.1);
+                    for parameter in &mut ir_params {
+                        if let Some(name) = parameter["name"].as_str()
+                            && !referenced.contains(name)
+                        {
+                            parameter["name"] = json!(format!("_{name}"));
+                        }
+                    }
+                    json!({"kind": "function", "name": symbol.ir_name, "params": ir_params, "result": result.name(),
+                        "body": [{"kind": "return", "value": lowered.1}], "exported": exported})
+                }
+            };
+            self.items.push(ir);
+        }
+        Ok(exports)
+    }
+}
+
+fn parse_declaration<'a>(
+    node: Node<'a>,
+    source: &str,
+    public: bool,
+    output: &mut Vec<Declaration<'a>>,
+) -> Result<()> {
+    match node.kind() {
+        "function_declaration" => {
+            if has_token(node, "async") || node.child_by_field_name("type_parameters").is_some() {
+                return fail(
+                    node,
+                    "async and generic functions are outside the native scalar boundary",
+                );
+            }
+            let name = identifier(field(node, "name")?, source)?.to_owned();
+            let result = annotation(field(node, "return_type")?, source)?;
+            let params = children(field(node, "parameters")?)
+                .into_iter()
+                .map(|parameter| {
+                    if parameter.kind() != "required_parameter"
+                        || parameter.child_by_field_name("value").is_some()
+                        || parameter.child_by_field_name("decorator").is_some()
+                    {
+                        return fail(
+                            parameter,
+                            "only required named scalar parameters are supported",
+                        );
+                    }
+                    let binding = parameter
+                        .child_by_field_name("pattern")
+                        .or_else(|| parameter.child_by_field_name("name"))
+                        .ok_or_else(|| {
+                            located(parameter, "missing required scalar parameter name")
+                        })?;
+                    let annotated = field(parameter, "type")?;
+                    if children(parameter) != [binding, annotated] {
+                        return fail(parameter, "unsupported scalar parameter modifier");
+                    }
+                    let name = identifier(binding, source)?.to_owned();
+                    Ok((name, annotation(annotated, source)?))
+                })
+                .collect::<Result<Vec<_>>>()?;
+            output.push(Declaration {
+                name,
+                public,
+                shape: Shape::Function { params, result },
+                node,
+            });
+        }
+        "lexical_declaration" if text(field(node, "kind")?, source)? == "const" => {
+            for item in children(node) {
+                if item.kind() != "variable_declarator" {
+                    return fail(item, "unsupported const declaration");
+                }
+                let name = identifier(field(item, "name")?, source)?.to_owned();
+                let ty = if let Some(declared) = item.child_by_field_name("type") {
+                    annotation(declared, source)?
+                } else {
+                    constant(field(item, "value")?, source)?.0
+                };
+                output.push(Declaration {
+                    name,
+                    public,
+                    shape: Shape::Value(ty),
+                    node: item,
+                });
+            }
+        }
+        _ => {
+            return fail(
+                node,
+                "only explicit scalar const and function declarations are supported at module scope",
+            );
+        }
+    }
+    Ok(())
+}
+
+fn children_of_import(node: Node<'_>) -> Result<Vec<Node<'_>>> {
+    let group = single_child(node)?;
+    if group.kind() != "named_imports" {
+        return fail(group, "only named imports are supported");
+    }
+    let bindings = children(group);
+    if bindings.is_empty() {
+        return fail(
+            group,
+            "empty imports are outside the scalar compiler boundary",
+        );
+    }
+    Ok(bindings)
+}
+
+fn constant(mut node: Node<'_>, source: &str) -> Result<(Ty, Value)> {
+    let mut depth = 0;
+    while node.kind() == "parenthesized_expression" {
+        depth += 1;
+        if depth >= 96 {
+            return fail(node, "native scalar constant nesting limit exceeded");
+        }
+        node = single_child(node)?;
+    }
+    if node.kind() == "unary_expression" && text(field(node, "operator")?, source)? == "-" {
+        let operand = field(node, "argument")?;
+        if operand.kind() == "number" {
+            return Ok(literal(
+                Ty::Number,
+                format!("-{}", number(operand, source)?),
+            ));
+        }
+    }
+    match node.kind() {
+        "number" => Ok(literal(Ty::Number, number(node, source)?)),
+        "true" | "false" => Ok(literal(Ty::Boolean, text(node, source)?.to_owned())),
+        _ => fail(
+            node,
+            "module constants require a finite numeric or boolean literal",
+        ),
+    }
+}
+
+fn number(node: Node<'_>, source: &str) -> Result<String> {
+    let raw = text(node, source)?;
+    let value: f64 = raw
+        .replace('_', "")
+        .parse()
+        .map_err(|_| located(node, "only decimal numeric literals are supported"))?;
+    if !value.is_finite() {
+        return fail(node, "numeric literal must be finite");
+    }
+    Ok(format!("{value:e}"))
+}
+
+fn literal(ty: Ty, value: String) -> (Ty, Value) {
+    (
+        ty,
+        json!({"kind": "literal", "type": ty.name(), "value": value}),
+    )
+}
+
+fn insert(symbols: &mut Symbols, name: &str, symbol: Symbol, node: Node<'_>) -> Result<()> {
+    if symbols.insert(name.to_owned(), symbol).is_some() {
+        return fail(node, &format!("duplicate scalar binding: {name}"));
+    }
+    Ok(())
+}
+
+fn annotation(node: Node<'_>, source: &str) -> Result<Ty> {
+    let inner = single_child(node)?;
+    match (inner.kind(), text(inner, source)?) {
+        ("predefined_type", "number") => Ok(Ty::Number),
+        ("predefined_type", "boolean") => Ok(Ty::Boolean),
+        _ => fail(node, "expected an explicit number or boolean annotation"),
+    }
+}
+
+fn identifier<'a>(node: Node<'_>, source: &'a str) -> Result<&'a str> {
+    let name = text(node, source)?;
+    if node.kind() != "identifier"
+        || name.starts_with(INTERNAL)
+        || name.len() > 128
+        || !name.bytes().enumerate().all(|(index, character)| {
+            character == b'_'
+                || character.is_ascii_alphabetic()
+                || (index > 0 && character.is_ascii_digit())
+        })
+    {
+        return fail(node, "unsupported identifier spelling");
+    }
+    Ok(name)
+}
+
+fn string_literal<'a>(node: Node<'_>, source: &'a str) -> Result<&'a str> {
+    let raw = text(node, source)?;
+    if node.kind() != "string" || raw.contains('\\') {
+        return fail(node, "expected an unescaped static module specifier");
+    }
+    raw.get(1..raw.len().saturating_sub(1))
+        .ok_or_else(|| located(node, "malformed string literal"))
+}
+
+fn located(node: Node<'_>, error: &str) -> String {
+    let point = node.start_position();
+    format!("{}:{}: {error}", point.row + 1, point.column + 1)
+}
+
+fn fail<T>(node: Node<'_>, error: &str) -> Result<T> {
+    Err(located(node, error))
+}
+
+fn text<'a>(node: Node<'_>, source: &'a str) -> Result<&'a str> {
+    node.utf8_text(source.as_bytes())
+        .map_err(|error| error.to_string())
+}
+
+fn field<'a>(node: Node<'a>, name: &str) -> Result<Node<'a>> {
+    node.child_by_field_name(name)
+        .ok_or_else(|| located(node, &format!("missing supported {name} syntax")))
+}
+
+fn children(node: Node<'_>) -> Vec<Node<'_>> {
+    let mut cursor = node.walk();
+    node.named_children(&mut cursor)
+        .filter(|child| child.kind() != "comment")
+        .collect()
+}
+
+fn single_child(node: Node<'_>) -> Result<Node<'_>> {
+    let children = children(node);
+    if let [only] = children.as_slice() {
+        Ok(*only)
+    } else {
+        fail(node, "expected a single supported syntax item")
+    }
+}
+
+fn has_token(node: Node<'_>, token: &str) -> bool {
+    let mut cursor = node.walk();
+    node.children(&mut cursor)
+        .any(|child| child.kind() == token)
+}

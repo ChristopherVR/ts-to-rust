@@ -1,5 +1,6 @@
 mod config;
 mod resolve;
+pub mod scalar;
 mod syntax;
 
 use config::Config;
