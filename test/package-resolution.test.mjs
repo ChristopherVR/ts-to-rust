@@ -63,10 +63,8 @@ test('resolves exact project imports metadata, without trusting package side eff
   assert.throws(() => run(false), /unsupported top-level syntax or module side effect/);
 });
 
-test('rejects unproven export patterns, CommonJS metadata, and package browser remapping', t => {
+test('rejects ESM into CommonJS metadata and legacy browser remapping', t => {
   const { run, descriptor } = fixture(t);
-  descriptor({ './*': './browser.ts' });
-  assert.throws(run, /requires an explicit exported subpath/);
   descriptor({ './rates': './browser.ts' }, { type: 'commonjs' });
   assert.throws(run, /must declare an ESM type/);
   descriptor({ './rates': './browser.ts' }, { browser: { './browser.ts': './fallback.ts' } });
@@ -103,4 +101,38 @@ test('does not follow package metadata symlinks outside package scope', t => {
     throw error;
   }
   assert.throws(run, /package metadata escapes its package directory/);
+});
+
+test('selects exact entries, longest prefixes, then longest suffixes in export patterns', t => {
+  const { run, descriptor, write, pkg } = fixture(t);
+  descriptor({
+    './*': './missing/*.ts',
+    './api/*': './missing/*.ts',
+    './api/*.js': { browser: './src/*/rate*.ts', default: './missing/*.ts' },
+    './api/literal.js': './exact.ts',
+  });
+  write(pkg + 'src/zone/north/ratezone/north.ts', 'export const rate = 19;');
+  write(pkg + 'exact.ts', 'export const rate = 37;');
+  write('entry.ts', "export { rate } from '@fixtures/metrics/api/zone/north.js';");
+  assert.equal(run().items[0].value.value, '19');
+  write('entry.ts', "export { rate } from '@fixtures/metrics/api/literal.js';");
+  assert.equal(run().items[0].value.value, '37');
+});
+
+test('a null pattern or exact entry blocks wider patterns', t => {
+  const { run, descriptor, write, pkg } = fixture(t);
+  descriptor({ './*': './browser.ts', './private/*': null, './forbidden': null });
+  write(pkg + 'private/secret.ts', 'export const rate = 25;');
+  write('entry.ts', "export { rate } from '@fixtures/metrics/private/secret';");
+  assert.throws(run, /cannot find module|package map blocks this subpath/i);
+  write('entry.ts', "export { rate } from '@fixtures/metrics/forbidden';");
+  assert.throws(run, /cannot find module|package map blocks this subpath/i);
+});
+
+test('rejects wildcard targets when TypeScript and the runtime select different implementations', t => {
+  const { run, descriptor, write, pkg } = fixture(t);
+  descriptor({ './*': { types: './types/*.d.ts', browser: './src/*.ts' } });
+  write(pkg + 'types/rates.d.ts', 'export declare const rate: number;');
+  write(pkg + 'src/rates.ts', 'export const rate = 19;');
+  assert.throws(run, /checker and runtime package targets differ/);
 });

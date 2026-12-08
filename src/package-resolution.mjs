@@ -34,14 +34,36 @@ function selectConditionalEntry(entry, conditions, fail) {
   return undefined;
 }
 
-function exactExport(exports, key, conditions, fail) {
+// Node selects exact entries first, then the longest prefix before the
+// wildcard, then the longest pattern. A selected null never falls through.
+function selectSubpath(map, key, conditions, fail) {
+  if (Object.hasOwn(map, key)) return selectConditionalEntry(map[key], conditions, fail);
+  let best;
+  for (const pattern of Object.keys(map)) {
+    const star = pattern.indexOf('*');
+    if (star < 0 || star !== pattern.lastIndexOf('*')) continue;
+    const prefix = pattern.slice(0, star);
+    const suffix = pattern.slice(star + 1);
+    if (!key.startsWith(prefix) || !key.endsWith(suffix) || key.length < pattern.length) continue;
+    if (!best || star > best.star || star === best.star && pattern.length > best.pattern.length) {
+      best = { pattern, star, capture: key.slice(star, key.length - suffix.length) };
+    }
+  }
+  if (!best) return undefined;
+  if (best.capture.split('/').some(part => !part || part === '.' || part === '..' || part.toLowerCase() === 'node_modules')) {
+    fail('invalid package wildcard capture');
+  }
+  const selected = selectConditionalEntry(map[best.pattern], conditions, fail);
+  return typeof selected === 'string' ? selected.replaceAll('*', () => best.capture) : selected;
+}
+
+function selectExport(exports, key, conditions, fail) {
   if (exports && typeof exports === 'object' && !Array.isArray(exports)) {
     const keys = Object.keys(exports);
     const subpaths = keys.filter(path => path.startsWith('.'));
     if (subpaths.length) {
       if (subpaths.length !== keys.length) fail('mixed package export conditions and subpaths are unsupported');
-      if (!Object.hasOwn(exports, key)) fail('package requires an explicit exported subpath: ' + key);
-      return selectConditionalEntry(exports[key], conditions, fail);
+      return selectSubpath(exports, key, conditions, fail);
     }
   }
   return key === '.' ? selectConditionalEntry(exports, conditions, fail) : undefined;
@@ -67,34 +89,40 @@ export function allowlistedPackages(program, project, allowPackages) {
   }
   const options = program.getCompilerOptions();
   const customConditions = options.customConditions ?? [];
-  const conditions = new Set(['import', ...customConditions]);
+  const importConditions = new Set(['import', ...customConditions]);
+  const requireConditions = new Set(['require', ...customConditions]);
   const packageFiles = new Map();
   const root = project && realpathSync.native(dirname(project));
 
-  function requireBundler(option, file, specifier, fail) {
+  function resolutionProfile(option, file, specifier, fail) {
     if (!root) fail(option + ' requires --project to declare the resolution context.');
     if (options.moduleResolution !== ts.ModuleResolutionKind.Bundler
         || options[option === 'package imports' ? 'resolvePackageJsonImports' : 'resolvePackageJsonExports'] === false) {
       fail(option + ' requires Bundler module resolution with the package metadata enabled.');
     }
-    if (program.getModeForUsageLocation(file, specifier) !== ts.ModuleKind.ESNext) {
-      fail('package requires an ECMAScript import; CommonJS is unsupported');
-    }
+
     for (const condition of customConditions) {
       if (!safeConditions.test(condition) || unsupportedConditions.has(condition)) {
         fail('unsupported runtime package condition: ' + condition);
       }
     }
+    const mode = program.getModeForUsageLocation(file, specifier);
+    if (mode === ts.ModuleKind.ESNext) return { conditions: importConditions, commonjs: false };
+    if (mode === ts.ModuleKind.CommonJS && ts.isExternalModuleReference(specifier.parent)) {
+      return { conditions: requireConditions, commonjs: true };
+    }
+    fail('package requires an ECMAScript import or a static TypeScript import-equals require');
   }
 
-  function descriptor(manifest, fail) {
+  function descriptor(manifest, commonjs, fail) {
     const folder = realpathSync.native(dirname(manifest));
     if (!insideDirectory(root, folder)) fail('package resolves outside the selected project');
     const realManifest = checkedFile(manifest, 'package metadata', fail);
     if (!insideDirectory(folder, realManifest)) fail('package metadata escapes its package directory');
     const data = JSON.parse(readFileSync(realManifest, 'utf8'));
-    if (data.type !== 'module' || Object.hasOwn(data, 'browser')) {
-      fail('package must declare an ESM type without a legacy browser remapping field');
+    if (Object.hasOwn(data, 'browser')) fail('legacy browser remapping is unsupported');
+    if (!commonjs && data.type !== 'module') {
+      fail('package must declare an ESM type');
     }
     return { folder, data };
   }
@@ -107,6 +135,9 @@ export function allowlistedPackages(program, project, allowPackages) {
   }
 
   function proveScope(folder, path, fail) {
+    if (relative(folder, path).split(sep).some(part => part.toLowerCase() === 'node_modules')) {
+      fail('package dependency escapes the allowed package');
+    }
     let current = dirname(path);
     while (insideDirectory(folder, current)) {
       if (relative(folder, current) === '') return;
@@ -118,10 +149,13 @@ export function allowlistedPackages(program, project, allowPackages) {
     fail('package dependency escapes the allowed package');
   }
 
-  function proveExactTarget(folder, runtime, target, fail) {
-    if (typeof runtime !== 'string' || !/^\.\/[A-Za-z0-9_.@\/-]+\.(?:ts|mts)$/u.test(runtime)
-        || runtime.split('/').slice(1).some(part => !part || part === '.' || part === '..' || part === 'node_modules')
-        || /\.d\.(?:ts|mts)$/u.test(runtime)) {
+  function proveExactTarget(folder, runtime, target, commonjs, fail) {
+    if (runtime === null) fail('package map blocks this subpath');
+    if (runtime === undefined) fail('package map has no matching source for this subpath');
+    if (typeof runtime !== 'string' || !/^\.\/[A-Za-z0-9_.@\/-]+\.(?:ts|mts|cts)$/u.test(runtime)
+        || runtime.split('/').slice(1).some(part => !part || part === '.' || part === '..' || part.toLowerCase() === 'node_modules')
+        || /\.d\.(?:ts|mts|cts)$/u.test(runtime)
+        || commonjs !== runtime.endsWith('.cts')) {
       fail('selected package target is not an explicit TypeScript source target');
     }
     const runtimePath = join(folder, runtime);
@@ -137,33 +171,31 @@ export function allowlistedPackages(program, project, allowPackages) {
     const spec = splitPackage(specifier.text);
     if (!spec || !allowed.has(spec.name)) return undefined;
     const source = specifier.getSourceFile();
-    requireBundler('package exports', source, specifier, fail);
+    const { conditions, commonjs } = resolutionProfile('package exports', source, specifier, fail);
     const manifest = locateManifest(realpathSync.native(source.fileName), root, spec.name, fail);
-    const { folder, data } = descriptor(manifest, fail);
+    const { folder, data } = descriptor(manifest, commonjs, fail);
     if (data.name !== spec.name) fail('package metadata name does not match the allowlist: ' + spec.name);
-    proveExactTarget(folder, exactExport(data.exports, spec.key, conditions, fail), target, fail);
+    proveExactTarget(folder, selectExport(data.exports, spec.key, conditions, fail), target, commonjs, fail);
     packageFiles.set(target, folder);
     return folder;
   }
 
   function projectImport(specifier, target, fail) {
     const source = specifier.getSourceFile();
-    requireBundler('package imports', source, specifier, fail);
+    const { conditions, commonjs } = resolutionProfile('package imports', source, specifier, fail);
     let directory = dirname(realpathSync.native(source.fileName));
     while (insideDirectory(root, directory)) {
       const manifest = join(directory, 'package.json');
       if (existsSync(manifest)) {
-        const { folder, data } = descriptor(manifest, fail);
+        const { folder, data } = descriptor(manifest, commonjs, fail);
         const packageScope = packageFiles.get(source);
         if (packageScope ? !insideDirectory(packageScope, folder) : relative(root, folder).split(sep).includes('node_modules')) {
           fail('package imports metadata is outside the current package scope');
         }
-        if (!data.imports || !Object.hasOwn(data.imports, specifier.text)) {
-          fail('package imports requires an exact declared key: ' + specifier.text);
-        }
-        const runtime = selectConditionalEntry(data.imports[specifier.text], conditions, fail);
-        if (typeof runtime !== 'string' || !runtime.startsWith('./')) fail('package imports must target local source');
-        proveExactTarget(folder, runtime, target, fail);
+        const map = data.imports;
+        if (!map || typeof map !== 'object' || Array.isArray(map)) fail('package imports requires a declared subpath map');
+        const runtime = selectSubpath(map, specifier.text, conditions, fail);
+        proveExactTarget(folder, runtime, target, commonjs, fail);
         if (packageScope) packageFiles.set(target, packageScope);
         return;
       }
@@ -177,17 +209,19 @@ export function allowlistedPackages(program, project, allowPackages) {
     const module = specifier.getSourceFile();
     const folder = packageFiles.get(module);
     if (!folder) return false;
-    if (!target || target.isDeclarationFile || !/\.(?:ts|mts)$/u.test(target.fileName)) {
-      fail('relative package dependency must be a TypeScript ESM source file');
+    const commonjs = ts.isExternalModuleReference(specifier.parent);
+    const sourceExtension = commonjs ? /\.cts$/u : /\.(?:ts|mts)$/u;
+    if (!target || target.isDeclarationFile || !sourceExtension.test(target.fileName)) {
+      fail('relative package dependency must be explicit TypeScript source in the matching module format');
     }
     const resolvedFile = checkedFile(target.fileName, 'relative package target', fail);
-    const packagePath = relative(folder, resolvedFile);
-    if (packagePath.split(sep).includes('node_modules')) fail('relative package dependency escapes the allowed package');
+
     proveScope(folder, resolvedFile, fail);
 
     const requested = resolve(dirname(realpathSync.native(module.fileName)), specifier.text);
     let matchingFile = requested;
     if (extname(requested) === '') {
+      if (commonjs) fail('relative CommonJS package dependency must specify a .cts source explicitly');
       // Bundler-specific extension ordering is outside the selected profile. Require
       // one direct .ts implementation and reject competing files or an index directory.
       const alternatives = ['', '.tsx', '.mts', '.cts', '.js', '.jsx', '.mjs', '.cjs', '.json', '.wasm'];
@@ -195,7 +229,7 @@ export function allowlistedPackages(program, project, allowPackages) {
         fail('ambiguous extensionless package dependency; specify a .ts source explicitly');
       }
       matchingFile += '.ts';
-    } else if (!/\.(?:ts|mts)$/u.test(requested)) {
+    } else if (!sourceExtension.test(requested)) {
       fail('relative package dependency requires an explicit TypeScript source, not an extension substitution');
     }
     if (checkedFile(matchingFile, 'runtime relative package target', fail) !== resolvedFile) {

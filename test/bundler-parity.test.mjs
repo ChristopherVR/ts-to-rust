@@ -30,7 +30,8 @@ function run(command, args) {
 
 function fixture(root, conditions) {
   write(root, 'package.json', JSON.stringify({ private: true, type: 'module', imports: {
-    '#private': { browser: './src/private-browser.ts', node: './src/private-node.ts', default: './src/private-fallback.ts' },
+    '#private/*': './src/unreachable/*.ts',
+    '#private/*.js': { browser: './src/private-browser-*.ts', node: './src/private-node-*.ts', default: './src/private-fallback-*.ts' },
   } }));
   write(root, 'tsconfig.json', JSON.stringify({
     compilerOptions: { target: 'ES2022', module: 'ESNext', moduleResolution: 'Bundler',
@@ -39,19 +40,26 @@ function fixture(root, conditions) {
   }));
   write(root, 'src/base.ts', 'export const OFFSET = 5;\n');
   for (const [target, adjustment] of Object.entries({ browser: 11, node: 22, fallback: 33 })) {
-    write(root, 'src/private-' + target + '.ts', 'export const EXTRA = ' + adjustment + ';\n');
+    write(root, 'src/private-' + target + '-extra.ts', 'export const EXTRA = ' + adjustment + ';\n');
   }
   write(root, 'src/entry.ts',
     "import { OFFSET } from '@base';\n"
-    + "import { adjust } from '@fixtures/metrics/score';\n"
-    + "import { EXTRA } from '#private';\n"
-    + 'export function score(value: number): number { return adjust(value) + OFFSET + EXTRA; }\n');
+    + "import { adjust } from '@fixtures/metrics/calc/score.js';\n"
+    + "import { CORRECTION } from '@fixtures/metrics/calc/exact.js';\n"
+    + "import { EXTRA } from '#private/extra.js';\n"
+    + 'export function score(value: number): number { return adjust(value) + OFFSET + EXTRA + CORRECTION - 1; }\n');
   write(root, 'node_modules/@fixtures/metrics/package.json', JSON.stringify({
     name: dependency, type: 'module',
-    exports: { './score': { browser: './browser.ts', node: './node.ts', default: './fallback.ts' } },
+    exports: {
+      './*': './unreachable/*.ts',
+      './calc/*': './unreachable/*.ts',
+      './calc/*.js': { browser: './browser-*.ts', node: './node-*.ts', default: './fallback-*.ts' },
+      './calc/exact.js': './exact.ts',
+    },
   }));
+  write(root, 'node_modules/@fixtures/metrics/exact.ts', 'export const CORRECTION = 1;');
   for (const [target, multiplier] of Object.entries({ browser: 2, node: 3, fallback: 7 })) {
-    write(root, 'node_modules/@fixtures/metrics/' + target + '.ts',
+    write(root, 'node_modules/@fixtures/metrics/' + target + '-score.ts',
       'export function adjust(value: number): number { return value * ' + multiplier + '; }\n');
   }
 }
@@ -127,3 +135,48 @@ for (const { label, platform, conditions, expected } of scenarios) {
     }
   });
 }
+
+test('a static require selects its own wildcard export and private import branches', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'ts-rust-bundler-cjs-'));
+  try {
+    write(root, 'package.json', JSON.stringify({ private: true, type: 'module', imports: {
+      '#private/*': { import: './src/esm/*.ts', require: './src/cjs/*.cts' },
+    } }));
+    write(root, 'tsconfig.json', JSON.stringify({
+      compilerOptions: { target: 'ES2022', module: 'Preserve', moduleResolution: 'Bundler', strict: true },
+      files: ['src/entry.cts'],
+    }));
+    write(root, 'src/entry.cts',
+      "import metrics = require('@fixtures/metrics/calc/score');\n"
+      + "import offset = require('#private/offset');\n"
+      + 'export function score(value: number): number { return metrics.adjust(value) + offset; }\n');
+    write(root, 'src/cjs/offset.cts', 'const offset = 7; export = offset;');
+    write(root, 'src/esm/offset.ts', 'export default 100;');
+    write(root, 'node_modules/@fixtures/metrics/package.json', JSON.stringify({
+      name: dependency, type: 'module',
+      exports: { './calc/*': { import: './esm/*.ts', require: './cjs/*.cts' } },
+    }));
+    write(root, 'node_modules/@fixtures/metrics/esm/score.ts',
+      'export function adjust(value: number): number { return value * 100; }');
+    write(root, 'node_modules/@fixtures/metrics/cjs/score.cts',
+      'export function adjust(value: number): number { return value * 3; }');
+    await esbuild({
+      absWorkingDir: root, entryPoints: ['src/entry.cts'], bundle: true, format: 'cjs',
+      tsconfig: 'tsconfig.json', platform: 'node', outfile: 'esbuild.cjs', logLevel: 'silent',
+    });
+    const expected = require(join(root, 'esbuild.cjs')).score(5);
+    assert.equal(expected, 22);
+    const emitter = process.env.TS_TO_RUST_TEST_EMITTER;
+    run(process.execPath, [cli, '--project', join(root, 'tsconfig.json'), '--allow-package', dependency,
+      ...(emitter ? ['--emitter', emitter] : []),
+      '--input', join(root, 'src/entry.cts'), '--output', join(root, 'generated.rs')]);
+    write(root, 'main.rs', 'mod generated;\nfn main() { println!("{}", generated::score(5.0)); }\n');
+    const exe = join(root, process.platform === 'win32' ? 'check.exe' : 'check');
+    run('rustc', ['--edition=2024', join(root, 'main.rs'), '-o', exe]);
+    assert.equal(Number(run(exe, [])), expected);
+  } finally {
+    assert.equal(dirname(root), tmpdir());
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
