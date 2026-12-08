@@ -5,6 +5,7 @@ import { tmpdir } from 'node:os';
 import { dirname, join, resolve, sep } from 'node:path';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
+import { analyzeFile } from '../src/transpile.mjs';
 
 const cli = fileURLToPath(new URL('../bin/ts-to-rust.mjs', import.meta.url));
 const fixtures = fileURLToPath(new URL('./fixtures/', import.meta.url));
@@ -90,7 +91,7 @@ test('rejects imported runtime side effects, TypeScript errors, and JS coercion'
   writeFileSync(join(dir, 'source.ts'), "import { NUMBER } from './side';\nexport const n = 1;\n");
   let result = compile(dir, 'source.ts');
   assert.equal(result.status, 1);
-  assert.match(result.stderr, /imported module must contain only scalar literal constants/);
+  assert.match(result.stderr, /unsupported top-level syntax or module side effect/);
   writeFileSync(join(dir, 'source.ts'), 'export function f(x: number): boolean { return x; }\n');
   result = compile(dir, 'source.ts');
   assert.equal(result.status, 1);
@@ -154,4 +155,58 @@ test('rejects numeric truthiness, function-parameter writes, and module mutation
     assert.equal(result.status, 1);
     assert.match(result.stderr, diagnostic);
   }
+});
+
+test('resolves configured aliases, namespace references and nested re-exports to native functions', t => {
+  const dir = scratch(t);
+  writeFileSync(join(dir, 'tsconfig.json'), '{"compilerOptions":{"baseUrl":".","paths":{"@calc/*":["./*"]}},"include":["*.ts"]}\n');
+  writeFileSync(join(dir, 'values.ts'), 'export const MULTIPLIER = 2.5;\nexport interface Context { name: string }\n');
+  writeFileSync(join(dir, 'helpers.ts'), "import { MULTIPLIER } from '@calc/values';\nexport function doubleScale(value: number): number { return value * MULTIPLIER; }\n");
+  writeFileSync(join(dir, 'barrel.ts'), "export * from './helpers';\nexport { MULTIPLIER as RATE } from './values';\nexport type { Context } from './values';\n");
+  writeFileSync(join(dir, 'entry.ts'), "import * as Rates from '@calc/barrel';\nimport type { Context } from './values';\nexport { doubleScale as scale } from './barrel';\nexport function convert(input: number): number { return Rates.doubleScale(input) + Rates.RATE; }\n");
+  successful(compile(dir, 'entry.ts', 'native.rs', '--project', 'tsconfig.json'));
+  writeFileSync(join(dir, 'check.rs'), 'mod native; #[test] fn aliases() { assert_eq!(native::scale(4.0), 10.0); assert_eq!(native::convert(4.0), 12.5); }');
+  const exe = join(dir, process.platform === 'win32' ? 'check.exe' : 'check');
+  successful(run('rustc', ['--edition', '2021', '--test', 'check.rs', '-o', exe], dir));
+  successful(run(exe, [], dir));
+});
+
+test('rejects side effects on requested barrels, effects-only imports and value import cycles', t => {
+  const dir = scratch(t);
+  writeFileSync(join(dir, 'leaf.ts'), 'export const LEAF = 5;\n');
+  writeFileSync(join(dir, 'barrel.ts'), "export { LEAF } from './leaf';\nconsole.log('effect that must not be dropped');\n");
+  writeFileSync(join(dir, 'entry.ts'), "import { LEAF } from './barrel';\nexport function f(): number { return LEAF; }\n");
+  let result = compile(dir, 'entry.ts');
+  assert.equal(result.status, 1);
+  assert.match(result.stderr, /barrel\.ts:2:1: unsupported top-level syntax or module side effect/);
+  writeFileSync(join(dir, 'entry.ts'), "import './leaf';\nexport const FLAG = true;\n");
+  result = compile(dir, 'entry.ts');
+  assert.equal(result.status, 1);
+  assert.match(result.stderr, /side-effect-only imports are unsupported/);
+  writeFileSync(join(dir, 'entry.ts'), "import { next } from './cycle';\nexport function origin(): number { return next(); }\n");
+  writeFileSync(join(dir, 'cycle.ts'), "import { origin } from './entry';\nexport function next(): number { return origin(); }\n");
+  result = compile(dir, 'entry.ts');
+  assert.equal(result.status, 1);
+  assert.match(result.stderr, /cyclic value imports\/re-exports are unsupported/);
+});
+
+test('analyzer directly validates the resolved graph and omits explicit type-only exports from IR', t => {
+  const dir = scratch(t);
+  const source = join(dir, 'entry.ts');
+  const tsconfig = join(dir, 'tsconfig.json');
+  writeFileSync(tsconfig, '{"compilerOptions":{"paths":{"@local/*":["./*"]}},"include":["*.ts"]}\n');
+  writeFileSync(join(dir, 'leaf.ts'), 'export const Scalar = 2;\nexport function floorValue(value: number): number { return Math.floor(value); }\n');
+  writeFileSync(join(dir, 'barrel.ts'), "export * from './leaf';\n");
+  writeFileSync(source, "import * as lib from '@local/barrel';\nexport { floorValue as floor } from './barrel';\nexport type { Scalar } from './barrel';\nexport function evaluate(input: number): number { return lib.floorValue(input) + lib.Scalar; }\n");
+  const ir = analyzeFile(source, tsconfig);
+  assert.equal(ir.version, 1);
+  assert.deepEqual(ir.items.filter(item => item.exported).map(item => item.name).sort(), ['evaluate', 'floor']);
+  const call = ir.items.find(item => item.name === 'floor').body[0].value;
+  assert.equal(call.kind, 'call');
+  assert.match(call.name, /^__tsr_m\d+_floorValue$/);
+  writeFileSync(source, "export type * from './leaf';\nexport const enabled = true;\n");
+  assert.deepEqual(analyzeFile(source, tsconfig).items.map(item => item.name), ['enabled']);
+  writeFileSync(join(dir, 'barrel.ts'), "export { Scalar } from './leaf';\nconsole.log('unexpected runtime effect');\n");
+  writeFileSync(source, "import { Scalar } from './barrel';\nexport function evaluate(): number { return Scalar; }\n");
+  assert.throws(() => analyzeFile(source, tsconfig), /barrel\.ts:2:1: unsupported top-level syntax or module side effect/);
 });

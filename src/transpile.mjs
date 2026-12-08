@@ -1,5 +1,6 @@
 import { dirname } from 'node:path';
 import ts from 'typescript';
+import { discoverModules, typeOnlyStatement } from './modules.mjs';
 
 const K = ts.SyntaxKind;
 const NAME = /^[A-Za-z_][A-Za-z0-9_]*$/u;
@@ -8,7 +9,7 @@ const arithmetic = new Map([[K.PlusToken, '+'], [K.MinusToken, '-'], [K.Asterisk
 const comparison = new Map([[K.LessThanToken, '<'], [K.LessThanEqualsToken, '<='], [K.GreaterThanToken, '>'], [K.GreaterThanEqualsToken, '>=']]);
 const assignment = new Map([[K.EqualsToken, '='], [K.PlusEqualsToken, '+='], [K.MinusEqualsToken, '-='],
   [K.AsteriskEqualsToken, '*='], [K.SlashEqualsToken, '/='], [K.PercentEqualsToken, '%=']]);
-const strictEquality = new Map([[K.EqualsEqualsEqualsToken, '=='], [K.ExclamationEqualsEqualsToken, '!=']]);
+const strictEquality = new Map([[K.EqualsEqualsEqualsToken, '==='], [K.ExclamationEqualsEqualsToken, '!==']]);
 const logical = new Map([[K.AmpersandAmpersandToken, '&&'], [K.BarBarToken, '||']]);
 const mathMethods = new Set(['floor', 'ceil', 'abs', 'sqrt', 'trunc']);
 
@@ -20,14 +21,14 @@ function fail(node, message) {
 
 function nameOf(node) {
   if (!node || !ts.isIdentifier(node)) fail(node?.parent ?? node, 'expected a named scalar binding');
-  if (!NAME.test(node.text) || RESERVED.has(node.text)) fail(node, 'identifier cannot be emitted as Rust: ' + node.text);
+  if (!NAME.test(node.text) || RESERVED.has(node.text) || node.text.startsWith("__tsr_m")) fail(node, 'identifier cannot be emitted as Rust: ' + node.text);
   return node.text;
 }
 
 function numeric(text, node) {
   const value = Number(text.replaceAll('_', ''));
   if (!Number.isFinite(value)) fail(node, 'numeric literal is not finite or cannot be represented');
-  return value.toString() + '_f64';
+  return value.toString();
 }
 
 function scalarAnnotation(node, owner) {
@@ -67,16 +68,6 @@ function checkedLiteral(declaration) {
   return literal;
 }
 
-function checkConstantModule(source) {
-  // Importing a TypeScript module runs its top-level code. Only allow modules
-  // whose entire runtime body is literal const declarations before inlining one.
-  for (const statement of source.statements) {
-    if (!ts.isVariableStatement(statement)) fail(statement, 'imported module must contain only scalar literal constants');
-    ensureModifiers(statement, [K.ExportKeyword]);
-    for (const declaration of declarations(statement.declarationList)) checkedLiteral(declaration);
-  }
-}
-
 function formatDiagnostic(diagnostic) {
   const message = ts.flattenDiagnosticMessageText(diagnostic.messageText, '\n');
   if (!diagnostic.file || diagnostic.start === undefined) return 'TS' + diagnostic.code + ': ' + message;
@@ -84,7 +75,7 @@ function formatDiagnostic(diagnostic) {
   return `${diagnostic.file.fileName}:${line + 1}:${character + 1}: TS${diagnostic.code}: ${message}`;
 }
 
-export function transpileFile(input, project) {
+export function analyzeFile(input, project) {
   const defaults = {
     target: ts.ScriptTarget.ES2022,
     module: ts.ModuleKind.ESNext,
@@ -111,101 +102,139 @@ export function transpileFile(input, project) {
   if (diagnostics.length) throw new Error(diagnostics.map(formatDiagnostic).join('\n'));
 
   const checker = program.getTypeChecker();
+  const { numbers: modules, namespaceImports, dependencies } = discoverModules(source, checker, configured.paths, project, fail);
   const symbols = new Map();
   const funcs = new Map();
   const constants = new Map();
 
-  function bind(node, value, map = symbols) {
+  function canonical(symbol) {
+    const visited = new Set();
+    while (symbol && (symbol.flags & ts.SymbolFlags.Alias)) {
+      if (visited.has(symbol)) return undefined;
+      visited.add(symbol);
+      if (symbol.declarations?.some(decl => decl.isTypeOnly
+          || ts.isImportSpecifier(decl) && decl.parent.parent.isTypeOnly
+          || ts.isExportSpecifier(decl) && decl.parent.parent.isTypeOnly)) return undefined;
+      symbol = checker.getImmediateAliasedSymbol(symbol);
+    }
+    return symbol;
+  }
+
+  const exportNames = new Map();
+  function availableValueNames(module) {
+    if (exportNames.has(module)) return exportNames.get(module);
+    const names = new Set();
+    exportNames.set(module, names);
+    for (const statement of module.statements) {
+      if (ts.isExportDeclaration(statement) && !statement.isTypeOnly) {
+        if (statement.exportClause && ts.isNamedExports(statement.exportClause)) {
+          for (const element of statement.exportClause.elements) {
+            if (!element.isTypeOnly) names.add(element.name.text);
+          }
+        } else if (statement.moduleSpecifier) {
+          const target = dependencies.get(statement.moduleSpecifier);
+          for (const name of availableValueNames(target)) if (name !== 'default') names.add(name);
+        }
+      } else if (statement.modifiers?.some(modifier => modifier.kind === K.ExportKeyword)) {
+        if (ts.isFunctionDeclaration(statement)) names.add(statement.name.text);
+        if (ts.isVariableStatement(statement)) {
+          for (const declaration of statement.declarationList.declarations) names.add(declaration.name.text);
+        }
+      }
+    }
+    return names;
+  }
+
+  function bindLocal(node, value, locals) {
     const symbol = checker.getSymbolAtLocation(node);
     const name = nameOf(node);
-    if (!symbol || map.has(symbol)) fail(node, 'duplicate or unresolved binding: ' + name);
-    // Separate lexical symbols can have identical spellings; reject shadowing
-    // before Rust resolves a reference differently from TypeScript.
-    const all = new Set([...symbols.values(), ...funcs.values(), ...map.values()]);
-    if ([...all].some(candidate => candidate.name === name)) fail(node, 'shadowed binding: ' + name);
+    if (!symbol || locals.has(symbol)) fail(node, 'duplicate or unresolved binding: ' + name);
+    // Rust can interpret a local binding as a same-named module constant pattern.
+    if ([...symbols.values(), ...funcs.values(), ...locals.values()].some(candidate => candidate.name === name)) {
+      fail(node, 'shadowed binding: ' + name);
+    }
     const binding = { name, ...value };
-    map.set(symbol, binding);
+    locals.set(symbol, binding);
     return binding;
   }
 
-  function bindImport(node) {
-    const path = node.moduleSpecifier;
-    if (!ts.isStringLiteral(path) || !path.text.startsWith('.')
-        || !/^\.\.?\/[A-Za-z0-9_.\/-]+$/u.test(path.text)
-        || node.attributes
-        || node.importClause?.isTypeOnly !== false
-        || node.importClause.name
-        || !node.importClause.namedBindings
-        || !ts.isNamedImports(node.importClause.namedBindings)
-        || node.importClause.namedBindings.elements.length === 0) {
-      fail(node, 'only named relative imports of scalar literal constants are supported');
-    }
-    for (const alias of node.importClause.namedBindings.elements) {
-      const symbol = checker.getSymbolAtLocation(alias.name);
-      const actual = symbol && checker.getAliasedSymbol(symbol);
-      const declaration = actual?.valueDeclaration;
-      if (alias.isTypeOnly || !declaration || !ts.isVariableDeclaration(declaration) || !declaration.initializer) {
-        fail(alias, 'import must resolve to an exported scalar literal constant');
+  function declare(node, binding, map) {
+    const symbol = checker.getSymbolAtLocation(node);
+    if (!symbol || map.has(symbol)) fail(node, 'duplicate or unresolved binding: ' + node.getText());
+    map.set(symbol, binding);
+  }
+
+  for (const [module, index] of modules) {
+    const root = module === source;
+    for (const statement of module.statements) {
+      if (ts.isImportDeclaration(statement) || ts.isExportDeclaration(statement) || typeOnlyStatement(statement)) continue;
+      if (ts.isVariableStatement(statement)) {
+        const exported = root && statement.modifiers?.some(modifier => modifier.kind === K.ExportKeyword);
+        ensureModifiers(statement, [K.ExportKeyword]);
+        for (const declaration of declarations(statement.declarationList)) {
+          const literal = checkedLiteral(declaration);
+          const name = nameOf(declaration.name);
+          const binding = { ...literal, name, module, exported };
+          declare(declaration.name, binding, symbols);
+          constants.set(declaration, binding);
+        }
+      } else if (ts.isFunctionDeclaration(statement)) {
+        const exported = ensureModifiers(statement, [K.ExportKeyword]) && root;
+        if (!statement.name || !statement.body || statement.typeParameters || statement.asteriskToken) {
+          fail(statement, 'expected a named, non-generic function implementation');
+        }
+        const params = statement.parameters.map(parameter => {
+          if (parameter.modifiers?.length || parameter.dotDotDotToken || parameter.initializer
+              || parameter.questionToken || !ts.isIdentifier(parameter.name) || parameter.name.text === 'this') {
+            fail(parameter, 'only required named scalar parameters are supported');
+          }
+          return scalarAnnotation(parameter.type, parameter);
+        });
+        const name = nameOf(statement.name);
+        declare(statement.name, {
+          name: root ? name : '__tsr_m' + index + '_' + name, module, exported, params,
+          result: scalarAnnotation(statement.type, statement),
+        }, funcs);
+      } else {
+        fail(statement, 'unsupported top-level syntax or module side effect: ' + K[statement.kind]);
       }
-      const imported = declaration.getSourceFile();
-      if (imported === source || imported.isDeclarationFile || !imported.fileName.endsWith('.ts')
-          || !ts.isExternalModule(imported)) {
-        fail(alias, 'import must resolve to a different TypeScript source module');
-      }
-      checkConstantModule(imported);
-      const literal = checkedLiteral(declaration);
-      bind(alias.name, { ...literal, expression: '(' + literal.value + ')' });
     }
   }
 
-  for (const statement of source.statements) {
-    if (ts.isImportDeclaration(statement)) {
-      bindImport(statement);
-    } else if (ts.isVariableStatement(statement)) {
-      const exported = ensureModifiers(statement, [K.ExportKeyword]);
-      for (const declaration of declarations(statement.declarationList)) {
-        const literal = checkedLiteral(declaration);
-        const binding = bind(declaration.name, literal);
-        constants.set(declaration, { ...binding, exported });
-      }
-    } else if (ts.isFunctionDeclaration(statement)) {
-      const exported = ensureModifiers(statement, [K.ExportKeyword]);
-      if (!statement.name || !statement.body || statement.typeParameters || statement.asteriskToken) {
-        fail(statement, 'expected a named, non-generic function implementation');
-      }
-      const params = statement.parameters.map(parameter => {
-        if (parameter.modifiers?.length || parameter.dotDotDotToken || parameter.initializer
-            || parameter.questionToken || !ts.isIdentifier(parameter.name) || parameter.name.text === 'this') {
-          fail(parameter, 'only required named scalar parameters are supported');
-        }
-        return scalarAnnotation(parameter.type, parameter);
-      });
-      bind(statement.name, { exported, params, result: scalarAnnotation(statement.type, statement) }, funcs);
-    } else {
-      fail(statement, 'unsupported top-level syntax: ' + K[statement.kind]);
+  function targetSymbol(node) {
+    if (ts.isIdentifier(node)) return canonical(checker.getSymbolAtLocation(node));
+    if (ts.isPropertyAccessExpression(node) && !node.questionDotToken && ts.isIdentifier(node.expression)
+        && namespaceImports.has(checker.getSymbolAtLocation(node.expression))) {
+      return canonical(checker.getSymbolAtLocation(node.name));
     }
   }
 
   function expression(node, locals) {
     function pair(left, right, type, operator, result = type) {
       if (left.type !== type || right.type !== type) fail(node, 'unsupported operand types for ' + operator);
-      return { type: result, rust: '(' + left.rust + ' ' + operator + ' ' + right.rust + ')' };
+      return { type: result, ir: { kind: 'binary', op: operator, left: left.ir, right: right.ir } };
     }
     if (ts.isNumericLiteral(node) || node.kind === K.TrueKeyword || node.kind === K.FalseKeyword) {
       const literal = leafLiteral(node);
-      return { type: literal.type, rust: literal.value };
+      return { type: literal.type, ir: { kind: 'literal', ...literal } };
     }
-    if (ts.isIdentifier(node)) {
-      const symbol = checker.getSymbolAtLocation(node);
-      const binding = locals.get(symbol) ?? symbols.get(symbol);
-      if (!binding) fail(node, 'only initialized scalar bindings may appear here');
-      return { type: binding.type, rust: binding.expression ?? binding.name };
+    if (ts.isIdentifier(node) || ts.isPropertyAccessExpression(node)) {
+      const symbol = targetSymbol(node);
+      const local = locals.get(symbol);
+      if (local) return { type: local.type, ir: { kind: 'variable', name: local.name } };
+      const binding = symbols.get(symbol);
+      if (!binding) fail(node, 'unsupported expression; expected an initialized scalar binding or namespace constant');
+      const useLocalConstant = binding.module === source && node.getSourceFile() === source
+        && ts.isIdentifier(node) && checker.getSymbolAtLocation(node) === symbol;
+            const literal = { kind: 'literal', type: binding.type, value: binding.value };
+      return { type: binding.type, ir: useLocalConstant ? { kind: 'variable', name: binding.name }
+        : { kind: 'group', value: literal } };
     }
     if (ts.isParenthesizedExpression(node)) return expression(node.expression, locals);
     if (ts.isPrefixUnaryExpression(node)) {
       const arg = expression(node.operand, locals);
-      if (node.operator === K.MinusToken && arg.type === 'f64') return { type: arg.type, rust: '(-' + arg.rust + ')' };
-      if (node.operator === K.ExclamationToken && arg.type === 'bool') return { type: arg.type, rust: '(!' + arg.rust + ')' };
+      if (node.operator === K.MinusToken && arg.type === 'f64') return { type: arg.type, ir: { kind: 'unary', op: '-', value: arg.ir } };
+      if (node.operator === K.ExclamationToken && arg.type === 'bool') return { type: arg.type, ir: { kind: 'unary', op: '!', value: arg.ir } };
       fail(node, 'unsupported unary operator or coercion');
     }
     if (ts.isBinaryExpression(node)) {
@@ -223,37 +252,34 @@ export function transpileFile(input, project) {
       const yes = expression(node.whenTrue, locals);
       const no = expression(node.whenFalse, locals);
       if (test.type !== 'bool' || yes.type !== no.type) fail(node, 'conditional requires a boolean and matching scalar branches');
-      return { type: yes.type, rust: '(if ' + test.rust + ' { ' + yes.rust + ' } else { ' + no.rust + ' })' };
+      return { type: yes.type, ir: { kind: 'conditional', test: test.ir, yes: yes.ir, no: no.ir } };
     }
     if (ts.isCallExpression(node)) {
       if (node.questionDotToken || node.typeArguments) fail(node, 'optional and generic calls are not supported');
       const args = node.arguments.map(arg => expression(arg, locals));
       const target = node.expression;
-      if (ts.isIdentifier(target)) {
-        const fn = funcs.get(checker.getSymbolAtLocation(target));
-        if (fn && fn.params.length === args.length && args.every((arg, index) => arg.type === fn.params[index])) {
-          return { type: fn.result, rust: fn.name + '(' + args.map(arg => arg.rust).join(', ') + ')' };
-        }
+      const fn = funcs.get(targetSymbol(target));
+      if (fn && fn.params.length === args.length && args.every((arg, index) => arg.type === fn.params[index])) {
+        return { type: fn.result, ir: { kind: 'call', name: fn.name, args: args.map(arg => arg.ir) } };
       }
       if (ts.isPropertyAccessExpression(target) && !target.questionDotToken
           && ts.isIdentifier(target.expression) && target.expression.text === 'Math' && mathMethods.has(target.name.text)
           && args.length === 1 && args[0].type === 'f64') {
         const decls = checker.getSymbolAtLocation(target.expression)?.declarations;
         if (decls?.length && decls.every(decl => program.isSourceFileDefaultLibrary(decl.getSourceFile()))) {
-          return { type: 'f64', rust: '(' + args[0].rust + ').' + target.name.text + '()' };
+          return { type: 'f64', ir: { kind: 'math', name: target.name.text, value: args[0].ir } };
         }
       }
-      fail(node, 'unsupported call; only same-module scalar functions and selected built-in Math operations are allowed');
+      fail(node, 'unsupported call; only supported scalar functions and selected built-in Math operations are allowed');
     }
     fail(node, 'unsupported expression: ' + K[node.kind]);
   }
 
-  function statementRust(node, locals, result, depth, inLoop = false) {
-    const indent = '    '.repeat(depth);
+  function statementsIr(node, locals, result, inLoop = false) {
     const block = (child, nestedInLoop = inLoop) => {
       const nested = new Map(locals);
       const statements = ts.isBlock(child) ? child.statements : [child];
-      return statements.map(stmt => statementRust(stmt, nested, result, depth + 1, nestedInLoop)).join('\n');
+      return statements.flatMap(stmt => statementsIr(stmt, nested, result, nestedInLoop));
     };
     if (ts.isVariableStatement(node)) {
       ensureModifiers(node, []);
@@ -264,9 +290,9 @@ export function transpileFile(input, project) {
         if (!decl.initializer) fail(decl, 'local must have an initializer');
         const expr = expression(decl.initializer, locals);
         if (decl.type && scalarAnnotation(decl.type, decl) !== expr.type) fail(decl, 'local has the wrong scalar type');
-        const local = bind(decl.name, { type: expr.type, mutable }, locals);
-        return indent + (mutable ? 'let mut ' : 'let ') + local.name + ': ' + local.type + ' = ' + expr.rust + ';';
-      }).join('\n');
+        const local = bindLocal(decl.name, { type: expr.type, mutable }, locals);
+        return { kind: 'let', name: local.name, type: local.type, mutable, value: expr.ir };
+      });
     }
     if (ts.isExpressionStatement(node) && ts.isBinaryExpression(node.expression)) {
       const { left, right, operatorToken } = node.expression;
@@ -277,56 +303,88 @@ export function transpileFile(input, project) {
       if (expr.type !== local.type || op !== '=' && local.type !== 'f64') {
         fail(right, 'assignment requires a matching scalar type; arithmetic assignment requires numbers');
       }
-      return indent + local.name + ' ' + op + ' ' + expr.rust + ';';
+      return [{ kind: 'assign', name: local.name, op, value: expr.ir }];
     }
     if (ts.isReturnStatement(node)) {
       if (!node.expression) fail(node, 'expected a scalar return value');
       const expr = expression(node.expression, locals);
       if (expr.type !== result) fail(node, 'return value does not match function type');
-      return indent + 'return ' + expr.rust + ';';
+      return [{ kind: 'return', value: expr.ir }];
     }
     if (ts.isIfStatement(node)) {
       const test = expression(node.expression, locals);
       if (test.type !== 'bool') fail(node.expression, 'if requires a boolean condition');
-      let rust = indent + 'if ' + test.rust + ' {\n' + block(node.thenStatement) + '\n' + indent + '}';
-      if (node.elseStatement) rust += ' else {\n' + block(node.elseStatement) + '\n' + indent + '}';
-      return rust;
+      const ir = { kind: 'if', test: test.ir, yes: block(node.thenStatement) };
+      if (node.elseStatement) ir.no = block(node.elseStatement);
+      return [ir];
     }
     if (ts.isWhileStatement(node)) {
       const test = expression(node.expression, locals);
       if (test.type !== 'bool') fail(node.expression, 'while requires a boolean condition');
-      return indent + 'while ' + test.rust + ' {\n' + block(node.statement, true) + '\n' + indent + '}';
+      return [{ kind: 'while', test: test.ir, body: block(node.statement, true) }];
     }
     if (ts.isBreakStatement(node) || ts.isContinueStatement(node)) {
       if (!inLoop || node.label) fail(node, 'only unlabelled break/continue inside a supported loop are allowed');
-      return indent + (ts.isBreakStatement(node) ? 'break;' : 'continue;');
+      return [{ kind: ts.isBreakStatement(node) ? 'break' : 'continue' }];
     }
     fail(node, 'unsupported statement: ' + K[node.kind]);
   }
 
   const emitted = [];
-  let exports = 0;
-  for (const statement of source.statements) {
-    if (ts.isVariableStatement(statement)) {
-      for (const declaration of statement.declarationList.declarations) {
-        const binding = constants.get(declaration);
-        if (binding.exported) exports++;
-        emitted.push('#[allow(non_upper_case_globals)]\n'
-          + (binding.exported ? 'pub ' : '') + 'const ' + binding.name + ': ' + binding.type + ' = ' + binding.value + ';');
+  const exposed = new Set();
+  function emitConstant(name, binding, exported) {
+    if (exported) exposed.add(name);
+    emitted.push({ kind: 'constant', name, type: binding.type, exported: Boolean(exported),
+      value: { kind: 'literal', type: binding.type, value: binding.value } });
+  }
+  function emitFunction(name, params, result, body, exported) {
+    if (exported) exposed.add(name);
+    emitted.push({ kind: 'function', name, params, result, body, exported });
+  }
+  for (const module of modules.keys()) {
+    for (const statement of module.statements) {
+      if (module === source && ts.isVariableStatement(statement)) {
+        for (const declaration of statement.declarationList.declarations) {
+          const binding = constants.get(declaration);
+          emitConstant(binding.name, binding, binding.exported);
+        }
+      } else if (ts.isFunctionDeclaration(statement)) {
+        const fn = funcs.get(checker.getSymbolAtLocation(statement.name));
+        const locals = new Map();
+        const params = statement.parameters.map((param, index) => {
+          const binding = bindLocal(param.name, { type: fn.params[index] }, locals);
+          return { name: binding.name, type: binding.type };
+        });
+        const body = statement.body.statements.flatMap(node => statementsIr(node, locals, fn.result));
+        emitFunction(fn.name, params, fn.result, body, fn.exported);
       }
-    } else if (ts.isFunctionDeclaration(statement)) {
-      const fn = funcs.get(checker.getSymbolAtLocation(statement.name));
-      if (fn.exported) exports++;
-      const locals = new Map();
-      const params = statement.parameters.map((param, index) => {
-        const binding = bind(param.name, { type: fn.params[index] }, locals);
-        return binding.name + ': ' + binding.type;
-      });
-      const body = statement.body.statements.map(node => statementRust(node, locals, fn.result, 1)).join('\n');
-      emitted.push('#[allow(non_snake_case, unused_parens)]\n' + (fn.exported ? 'pub ' : '')
-        + 'fn ' + fn.name + '(' + params.join(', ') + ') -> ' + fn.result + ' {\n' + body + '\n}');
     }
   }
-  if (!exports) fail(source, 'input must contain at least one supported export; refusing empty output');
-  return '// @generated by ts-to-rust. Do not edit.\n\n' + emitted.join('\n\n') + '\n';
+  const moduleSymbol = checker.getSymbolAtLocation(source);
+  const valueNames = availableValueNames(source);
+  if (moduleSymbol) {
+    for (const element of checker.getExportsOfModule(moduleSymbol)) {
+      const name = element.name;
+      if (exposed.has(name) || !valueNames.has(name)) continue;
+      const actual = canonical(element);
+      if (!actual || !(actual.flags & ts.SymbolFlags.Value)) continue;
+      if (!NAME.test(name) || RESERVED.has(name) || name.startsWith('__tsr_m')) {
+        fail(source, 'export identifier cannot be emitted as Rust: ' + name);
+      }
+      const variable = symbols.get(actual);
+      const fn = funcs.get(actual);
+      if (variable) {
+        emitConstant(name, variable, true);
+      } else if (fn) {
+        const args = fn.params.map((_, index) => 'arg' + index);
+        const signature = fn.params.map((type, index) => ({ name: args[index], type }));
+        emitFunction(name, signature, fn.result, [{ kind: 'return', value: { kind: 'call', name: fn.name,
+          args: args.map(arg => ({ kind: 'variable', name: arg })) } }], true);
+      } else {
+        fail(element.declarations?.[0] ?? source, 'value export does not resolve to a supported scalar declaration: ' + name);
+      }
+    }
+  }
+  if (!exposed.size) fail(source, 'input must contain at least one supported export; refusing empty output');
+  return { version: 1, items: emitted };
 }
