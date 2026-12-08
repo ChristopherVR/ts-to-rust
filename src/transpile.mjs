@@ -12,6 +12,7 @@ const assignment = new Map([[K.EqualsToken, '='], [K.PlusEqualsToken, '+='], [K.
 const strictEquality = new Map([[K.EqualsEqualsEqualsToken, '==='], [K.ExclamationEqualsEqualsToken, '!==']]);
 const logical = new Map([[K.AmpersandAmpersandToken, '&&'], [K.BarBarToken, '||']]);
 const mathMethods = new Set(['floor', 'ceil', 'abs', 'sqrt', 'trunc', 'round']);
+const decoderLabels = new Map([['utf-8', 'utf8'], ['utf-16le', 'utf16le'], ['utf-16be', 'utf16be']]);
 const extrema = new Set(['min', 'max']);
 const commonJsWrapperBindings = new Set(['exports', 'module', 'require', '__filename', '__dirname', 'Object']);
 
@@ -99,6 +100,7 @@ export function analyzeFile(input, project, { allowPackages = [] } = {}) {
   const funcs = new Map();
   const constants = new Map();
   const callables = new Map();
+  const decoders = new Map();
 
   function canonical(symbol) {
     const visited = new Set();
@@ -191,7 +193,8 @@ export function analyzeFile(input, project, { allowPackages = [] } = {}) {
     const name = moduleBindingName(nameNode);
     const binding = {
       name: module === source ? name : '__tsr_m' + moduleIndex + '_' + name,
-      module, params, exported, result: scalarAnnotation(implementation.type, implementation),
+      module, params, exported, result: implementation.type?.kind === K.StringKeyword
+        ? 'text' : scalarAnnotation(implementation.type, implementation),
     };
     declare(nameNode, binding, funcs);
     callables.set(owner, { binding, implementation });
@@ -226,12 +229,21 @@ export function analyzeFile(input, project, { allowPackages = [] } = {}) {
       if (ts.isImportDeclaration(statement) || ts.isExportAssignment(statement)
           || ts.isExportDeclaration(statement) || typeOnlyStatement(statement)) continue;
       if (ts.isVariableStatement(statement)) {
-        const exported = ensureModifiers(statement, [K.ExportKeyword]) && root;
+        const hasExport = ensureModifiers(statement, [K.ExportKeyword]);
+        const exported = hasExport && root;
         for (const declaration of declarations(statement.declarationList)) {
           const publicBinding = exported || root && exportedBinding === checker.getSymbolAtLocation(declaration.name);
           if (declaration.initializer && ts.isArrowFunction(declaration.initializer)) {
             if (declaration.type) fail(declaration, 'annotate the arrow parameters and return type directly');
             declareCallable(declaration, declaration.name, declaration.initializer, index, publicBinding);
+            continue;
+          }
+          if (isDecoder(declaration.initializer)) {
+            if (hasExport || exportedBinding === checker.getSymbolAtLocation(declaration.name)) {
+              fail(declaration, 'TextDecoder objects must remain private');
+            }
+            if (declaration.type) fail(declaration, 'TextDecoder bindings must use the inferred type');
+            declare(declaration.name, decoderConfig(declaration.initializer), decoders);
             continue;
           }
           const name = moduleBindingName(declaration.name);
@@ -384,8 +396,19 @@ export function analyzeFile(input, project, { allowPackages = [] } = {}) {
     }
     if (ts.isCallExpression(node)) {
       if (node.questionDotToken || node.typeArguments) fail(node, 'optional and generic calls are not supported');
-      const args = node.arguments.map(arg => expression(arg, locals));
       const target = node.expression;
+      if (ts.isPropertyAccessExpression(target) && !target.questionDotToken && target.name.text === 'decode') {
+        const receiver = target.expression;
+        const decoder = isDecoder(receiver) ? decoderConfig(receiver)
+          : ts.isIdentifier(receiver) ? decoders.get(checker.getSymbolAtLocation(receiver)) : undefined;
+        if (decoder) {
+          if (node.arguments.length !== 1) fail(node, 'only one-shot TextDecoder.decode with one byte input is supported');
+          const input = expression(node.arguments[0], locals);
+          if (input.type !== 'bytes') fail(node, 'TextDecoder input must be a Uint8Array');
+          return { type: 'text', ir: { kind: 'decodetext', ...decoder, input: input.ir } };
+        }
+      }
+      const args = node.arguments.map(arg => expression(arg, locals));
       const fn = funcs.get(targetSymbol(target));
       if (fn && fn.params.length === args.length && args.every((arg, index) => arg.type === fn.params[index])) {
         return { type: fn.result, ir: { kind: 'call', name: fn.name, args: args.map(arg => arg.ir) } };
@@ -406,6 +429,42 @@ export function analyzeFile(input, project, { allowPackages = [] } = {}) {
       fail(node, 'unsupported call; only supported scalar functions and selected built-in Math operations are allowed');
     }
     fail(node, 'unsupported expression: ' + K[node.kind]);
+  }
+
+  function isDecoder(node) {
+    return node && ts.isNewExpression(node) && ts.isIdentifier(node.expression)
+      && node.expression.text === 'TextDecoder';
+  }
+
+  function decoderConfig(ctor) {
+    const decls = checker.getSymbolAtLocation(ctor.expression)?.declarations;
+    if (!decls?.length || !decls.every(decl => program.isSourceFileDefaultLibrary(decl.getSourceFile()))) {
+      fail(ctor, 'expected the built-in TextDecoder');
+    }
+    const args = ctor.arguments ?? [];
+    if (ctor.typeArguments || args.length > 2) fail(ctor, 'unsupported TextDecoder constructor arguments');
+    const label = args[0];
+    const encoding = label === undefined ? 'utf8' : ts.isStringLiteral(label) ? decoderLabels.get(label.text) : undefined;
+    if (!encoding) fail(label, 'TextDecoder requires a supported literal encoding');
+    const options = args[1];
+    let keepBom = false;
+    if (options) {
+      if (!ts.isObjectLiteralExpression(options)) fail(options, 'TextDecoder options must be a literal object');
+      const seen = new Set();
+      for (const option of options.properties) {
+        if (!ts.isPropertyAssignment(option) || !(ts.isIdentifier(option.name) || ts.isStringLiteral(option.name))
+            || ![K.TrueKeyword, K.FalseKeyword].includes(option.initializer.kind)) {
+          fail(option, 'TextDecoder options must be literal boolean properties');
+        }
+        const key = option.name.text;
+        if (!['fatal', 'ignoreBOM'].includes(key) || seen.has(key)) fail(option, 'unsupported or repeated TextDecoder option');
+        seen.add(key);
+        const enabled = option.initializer.kind === K.TrueKeyword;
+        if (key === 'fatal' && enabled) fail(option, 'fatal TextDecoder errors are not supported');
+        if (key === 'ignoreBOM') keepBom = enabled;
+      }
+    }
+    return { encoding, keep_bom: keepBom };
   }
 
   function statementsIr(node, locals, result, inLoop = false) {
@@ -434,6 +493,7 @@ export function analyzeFile(input, project, { allowPackages = [] } = {}) {
               value: { kind: 'byteat', input: expr.ir, index: { kind: 'literal', type: 'f64', value: String(index) } } }];
           });
         }
+        if (expr.type === 'text') fail(decl, 'string bindings are not supported yet');
         if (expr.type === 'bytes' && mutable) fail(decl, 'mutable Uint8Array bindings are not supported');
         if (decl.type && scalarAnnotation(decl.type, decl) !== expr.type) fail(decl, 'local has the wrong scalar type');
         const local = bindLocal(decl.name, { type: expr.type, mutable }, locals);
@@ -510,7 +570,7 @@ export function analyzeFile(input, project, { allowPackages = [] } = {}) {
           const callable = callables.get(declaration);
           if (callable) {
             emitCallable(callable);
-          } else if (module === source) {
+          } else if (module === source && constants.has(declaration)) {
             const binding = constants.get(declaration);
             emitConstant(binding.name, binding, binding.exported);
           }

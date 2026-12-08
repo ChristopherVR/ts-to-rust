@@ -15,6 +15,7 @@ pub(crate) enum Scalar {
     Bool,
     Bytes,
     OptionalNumber,
+    Text,
 }
 
 impl fmt::Display for Scalar {
@@ -24,6 +25,7 @@ impl fmt::Display for Scalar {
             Self::Bool => "bool",
             Self::Bytes => "&[::core::primitive::u8]",
             Self::OptionalNumber => "::core::option::Option<f64>",
+            Self::Text => "::std::vec::Vec<::core::primitive::u16>",
         })
     }
 }
@@ -90,6 +92,11 @@ pub(crate) enum Expr {
     Math {
         name: Math,
         value: Box<Expr>,
+    },
+    DecodeText {
+        encoding: Encoding,
+        keep_bom: bool,
+        input: Box<Expr>,
     },
     ByteLength {
         input: Box<Expr>,
@@ -178,4 +185,12 @@ printable!(Math { Abs => "abs", Ceil => "ceil", Floor => "floor", Sqrt => "sqrt"
 pub(crate) enum Extremum {
     Min,
     Max,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub(crate) enum Encoding {
+    Utf8,
+    Utf16Le,
+    Utf16Be,
 }
