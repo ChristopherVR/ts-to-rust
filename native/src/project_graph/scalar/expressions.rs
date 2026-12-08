@@ -219,6 +219,57 @@ pub(super) fn lower(
                 let integer = dataview_integer(method);
                 let direct =
                     children(target) == [receiver, property] && !super::has_token(target, "?.");
+                if method == "join" && direct && receiver.kind() == "call_expression" {
+                    let split = field(receiver, "function")?;
+                    if split.kind() == "member_expression" {
+                        let input_node = field(split, "object")?;
+                        let split_property = field(split, "property")?;
+                        if text(split_property, source)? == "split" {
+                            let split_arguments = field(receiver, "arguments")?;
+                            let join_arguments = children(args_node);
+                            if split_arguments.kind() != "arguments"
+                                || children(receiver) != [split, split_arguments]
+                                || children(split) != [input_node, split_property]
+                                || super::has_token(receiver, "?.")
+                                || super::has_token(split, "?.")
+                                || join_arguments.len() > 1
+                            {
+                                return fail(
+                                    node,
+                                    "expected direct split(separator).join([joiner])",
+                                );
+                            }
+                            let [separator_node] =
+                                children(split_arguments).try_into().map_err(|_| {
+                                    located(
+                                        split_arguments,
+                                        "split requires one string separator and no limit",
+                                    )
+                                })?;
+                            let checked_text = |argument| {
+                                let (ty, value) = visit(argument)?;
+                                if ty != Ty::Text {
+                                    return fail(
+                                        argument,
+                                        "split/join requires typed string arguments",
+                                    );
+                                }
+                                Ok(value)
+                            };
+                            let input = checked_text(input_node)?;
+                            let separator = checked_text(separator_node)?;
+                            let replacement = join_arguments
+                                .first()
+                                .copied()
+                                .map(checked_text)
+                                .transpose()?;
+                            return Ok((
+                                Ty::Text,
+                                json!({"kind": "textrejoin", "input": input, "separator": separator, "replacement": replacement}),
+                            ));
+                        }
+                    }
+                }
                 if matches!(method, "startsWith" | "endsWith" | "includes" | "indexOf") {
                     if !direct {
                         return fail(target, "expected a direct string search method call");

@@ -118,6 +118,11 @@ pub(crate) enum Expr {
         needle: Box<Expr>,
         position: Option<Box<Expr>>,
     },
+    TextRejoin {
+        input: Box<Expr>,
+        separator: Box<Expr>,
+        replacement: Option<Box<Expr>>,
+    },
     TextFromCodes {
         args: Vec<Expr>,
     },

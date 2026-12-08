@@ -37,21 +37,16 @@ mod __tsr_text_ops {
     }
 
     // @end-helper
-    // @helper index_of
-    pub(super) fn index_of(text: &[u16], needle: &[u16], position: f64) -> f64 {
-        let start = clamped(text, position);
+    // @helper find_units
+    fn find_units(remaining: &[u16], needle: &[u16]) -> Option<usize> {
         if needle.is_empty() {
-            return start as f64;
+            return Some(0);
         }
-        let remaining = &text[start..];
         if needle.len() > remaining.len() {
-            return -1.0;
+            return None;
         }
         if let [unit] = needle {
-            return remaining
-                .iter()
-                .position(|value| value == unit)
-                .map_or(-1.0, |index| (start + index) as f64);
+            return remaining.iter().position(|value| value == unit);
         }
         // A prefix table lets mismatches reuse matching units instead of rescanning the haystack.
         let mut prefix = ::std::vec![0_usize; needle.len()];
@@ -73,11 +68,46 @@ mod __tsr_text_ops {
             if needle[matched] == *unit {
                 matched += 1;
                 if matched == needle.len() {
-                    return (start + index + 1 - matched) as f64;
+                    return Some(index + 1 - matched);
                 }
             }
         }
-        -1.0
+        None
+    }
+
+    // @end-helper
+    // @helper index_of
+    pub(super) fn index_of(text: &[u16], needle: &[u16], position: f64) -> f64 {
+        let start = clamped(text, position);
+        find_units(&text[start..], needle).map_or(-1.0, |index| (start + index) as f64)
+    }
+
+    // @end-helper
+    // @helper rejoin
+    pub(super) fn rejoin(mut text: &[u16], separator: &[u16], replacement: &[u16]) -> Vec<u16> {
+        if separator == replacement {
+            return text.to_vec();
+        }
+        let mut output = Vec::new();
+        if separator.is_empty() {
+            if let Some((first, rest)) = text.split_first() {
+                output.push(*first);
+                for unit in rest {
+                    output.extend_from_slice(replacement);
+                    output.push(*unit);
+                }
+            }
+            return output;
+        }
+        // Each match consumes its full separator. Do not search overlapping matches or create an
+        // intermediate array. Empty pieces are retained by writing one replacement per match.
+        while let Some(index) = find_units(text, separator) {
+            output.extend_from_slice(&text[..index]);
+            output.extend_from_slice(replacement);
+            text = &text[index + separator.len()..];
+        }
+        output.extend_from_slice(text);
+        output
     }
 
     // @end-helper

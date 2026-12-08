@@ -778,10 +778,31 @@ impl<'m> Emitter<'m> {
                 if matches!(op, TextSearch::Includes) {
                     self.require_helpers(&["index_of"]);
                 }
+                if matches!(op, TextSearch::Includes | TextSearch::IndexOf) {
+                    self.require_helpers(&["find_units"]);
+                }
                 let module = self.text_module();
                 (
                     result,
                     format!("self::{module}::{method}({input}, {needle}, {position})"),
+                )
+            }
+            Expr::TextRejoin {
+                input,
+                separator,
+                replacement,
+            } => {
+                let input = self.text_view(input, scope)?;
+                let separator = self.text_view(separator, scope)?;
+                let replacement = match replacement {
+                    Some(value) => self.text_view(value, scope)?,
+                    None => "&[44_u16]".to_owned(),
+                };
+                self.require_helpers(&["rejoin", "find_units", "text_vec"]);
+                let module = self.text_module();
+                (
+                    Scalar::Text,
+                    format!("self::{module}::rejoin({input}, {separator}, {replacement})"),
                 )
             }
             Expr::TextFromCodes { args } => {

@@ -89,6 +89,17 @@ impl<'a> Effects<'a> {
                     self.expression(position);
                 }
             }
+            Expr::TextRejoin {
+                input,
+                separator,
+                replacement,
+            } => {
+                self.expression(input);
+                self.expression(separator);
+                if let Some(replacement) = replacement {
+                    self.expression(replacement);
+                }
+            }
             Expr::TextFromCodes { args } | Expr::Extremum { args, .. } => self.expressions(args),
             Expr::Group { value }
             | Expr::Unary { value, .. }

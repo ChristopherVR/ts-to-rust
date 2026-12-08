@@ -1463,3 +1463,80 @@ fn native_string_search_rejects_unsupported_coercion_and_optional_calls() {
         assert!(output.stdout.is_empty(), "{source}");
     }
 }
+
+#[test]
+fn native_utf16_split_rejoin_keeps_boundary_empty_pieces_and_code_units() {
+    let fixture = Fixture::create(&[
+        ("tsconfig.json", r#"{"files":["main.ts"]}"#),
+        (
+            "main.ts",
+            r#"
+            export function rewrite(s: string, separator: string, joiner: string): string {
+                return s.split(separator).join(joiner);
+            }
+            export function defaultJoin(s: string): string {
+                return s.split("/").join();
+            }
+            "#,
+        ),
+    ]);
+    let compile = || {
+        fixture
+            .command("tsconfig.json")
+            .args(["--entry", "main.ts"])
+            .output()
+            .unwrap()
+    };
+    let output = compile();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(output.stdout, compile().stdout);
+    let mut generated = String::from_utf8(output.stdout).unwrap();
+    assert!(!generated.contains("fn index_of("));
+    generated.push_str(
+        r#"
+        fn main() {
+            let units = |s: &str| s.encode_utf16().collect::<Vec<_>>();
+            assert_eq!(rewrite(units("/a//b/"), units("/"), units("|")), units("|a||b|"));
+            assert_eq!(rewrite(units("ababa"), units("aba"), units("-")), units("-ba"));
+            assert_eq!(rewrite(units("abc"), units("z"), units("$&")), units("abc"));
+            assert_eq!(rewrite(units("abc"), units("b"), units("$&")), units("a$&c"));
+            assert_eq!(rewrite(vec![], vec![], units("-")), vec![]);
+            assert_eq!(rewrite(vec![], units("x"), units("-")), vec![]);
+            assert_eq!(rewrite(vec![0xd834, 0xdd1e, 0xd800], vec![], vec![45]), vec![0xd834, 45, 0xdd1e, 45, 0xd800]);
+            assert_eq!(rewrite(vec![0xd834, 0xdd1e], vec![0xdd1e], vec![]), vec![0xd834]);
+            assert_eq!(defaultJoin(units("a//b")), units("a,,b"));
+        }
+    "#,
+    );
+    run_rust_probe(&fixture, &generated);
+}
+
+#[test]
+fn native_split_rejoin_rejects_limits_optional_methods_and_unchecked_coercion() {
+    for source in [
+        "export function f(s: string): string { return s.split(1).join('/'); }",
+        "export function f(s: string): string { return s.split('/').join(false); }",
+        "export function f(s: string): string { return s.split('/', 2).join('/'); }",
+        "export function f(s: string): string { return s.split('/').join('/', '-'); }",
+        "export function f(s: string): string { return s.split?.('/').join('/'); }",
+        "export function f(s: string): string { return s.split('/').join?.('/'); }",
+        "export function f(s: string): string { return s.split(/x/).join('/'); }",
+        "export function f(s: string): string[] { return s.split('/'); }",
+    ] {
+        let fixture = Fixture::create(&[
+            ("tsconfig.json", r#"{"files":["main.ts"]}"#),
+            ("main.ts", source),
+        ]);
+        let output = fixture
+            .command("tsconfig.json")
+            .args(["--entry", "main.ts"])
+            .output()
+            .unwrap();
+        assert!(!output.status.success(), "{source}");
+        assert!(output.stdout.is_empty(), "{source}");
+    }
+}
