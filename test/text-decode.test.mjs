@@ -110,7 +110,7 @@ test('inline and cached decoders preserve JS UTF-16 units, replacement and BOM b
     '}',
   ].join('\n'));
   const executable = join(root, process.platform === 'win32' ? 'native.exe' : 'native');
-  success(run('rustc', ['--edition=2024', '-D', 'warnings', 'main.rs', '-o', executable]));
+  success(run('clippy-driver', ['--edition=2024', '-D', 'warnings', 'main.rs', '-o', executable]));
   success(run(executable, []));
   expected.forEach((oracle, index) => {
     const result = readFileSync(join(root, 'output' + index + '.bin'));

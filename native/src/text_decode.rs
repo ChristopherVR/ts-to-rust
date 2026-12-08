@@ -15,12 +15,10 @@ fn __tsr_decode_text(bytes: &[u8], encoding: u8, keep_bom: bool) -> ::std::vec::
             .collect();
     }
 
-    let pairs = bytes.chunks_exact(2);
-    let odd_byte = !pairs.remainder().is_empty();
+    let (pairs, remainder) = bytes.as_chunks::<2>();
     let mut output = ::std::vec::Vec::with_capacity(bytes.len().div_ceil(2));
     let mut pending_high = None;
-    for pair in pairs {
-        let [a, b] = [pair[0], pair[1]];
+    for &[a, b] in pairs {
         let unit = if encoding == 1 {
             u16::from_le_bytes([a, b])
         } else {
@@ -42,7 +40,7 @@ fn __tsr_decode_text(bytes: &[u8], encoding: u8, keep_bom: bool) -> ::std::vec::
         }
     }
     // WHATWG replacement consumes a pending high surrogate and a final odd byte together.
-    if odd_byte || pending_high.is_some() {
+    if !remainder.is_empty() || pending_high.is_some() {
         output.push(0xfffd);
     }
     output
