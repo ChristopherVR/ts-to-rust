@@ -879,11 +879,15 @@ impl<'m> Emitter<'m> {
                     && (0.0..=f64::from(u16::MAX)).contains(&number)
                     && number.fract() == 0.0
                 {
+                    let read = if number == 0.0 {
+                        "first()".to_owned()
+                    } else {
+                        format!("get({})", number as u16)
+                    };
                     return Ok(Rendered {
                         ty: Scalar::OptionalNumber,
                         rust: format!(
-                            "({input}).get({}).copied().map(::core::primitive::f64::from)",
-                            number as u16
+                            "({input}).{read}.copied().map(::core::primitive::f64::from)"
                         ),
                     });
                 }

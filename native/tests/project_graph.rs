@@ -910,7 +910,7 @@ fn native_byte_patterns_and_guarded_returns_preserve_missing_bytes() {
     );
     assert_eq!(output.stdout, run().stdout);
     let mut generated = String::from_utf8(output.stdout).unwrap();
-    assert!(generated.contains(".get(0).copied()"));
+    assert!(generated.contains(".first().copied()"));
     assert!(generated.contains(".get(1).copied()"));
     generated.push_str(
         r#"
