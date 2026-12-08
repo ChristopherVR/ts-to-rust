@@ -24,7 +24,10 @@ export function discoverModules(source, program, project, allowPackages, fail) {
   const dependencies = new Map();
   const rootPath = project && realpathSync(dirname(project));
 
-  function visitDependency(specifier, owner) {
+  function visitDependency(specifier, owner, require = false) {
+    if (!require && owner.getSourceFile().fileName.endsWith('.cts')) {
+      fail(owner, 'CommonJS dependencies must use static TypeScript import = require');
+    }
     if (!ts.isStringLiteral(specifier) || !importPath.test(specifier.text) || isAbsolute(specifier.text)) {
       fail(specifier ?? owner, 'dependency must be a static source module specifier');
     }
@@ -47,6 +50,12 @@ export function discoverModules(source, program, project, allowPackages, fail) {
         reject('dependency resolves outside the selected project');
       }
     }
+    if (require && (!target.fileName.endsWith('.cts') || relative && !name.endsWith('.cjs'))) {
+      reject('static require must resolve to checked .cts source; use a .cjs runtime extension for relative imports');
+    }
+    if (!require && target.fileName.endsWith('.cts')) {
+      reject('ESM loading of CommonJS is unsupported; use a static TypeScript import = require');
+    }
     if (pending.has(target)) fail(specifier, 'cyclic value imports/re-exports are unsupported: ' + name);
     dependencies.set(specifier, target);
     visit(target);
@@ -57,7 +66,17 @@ export function discoverModules(source, program, project, allowPackages, fail) {
     numbers.set(module, numbers.size);
     pending.add(module);
     for (const statement of module.statements) {
-      if (ts.isImportDeclaration(statement)) {
+      if (ts.isImportEqualsDeclaration(statement)) {
+        if (statement.isTypeOnly) continue;
+        const reference = statement.moduleReference;
+        if (!ts.isExternalModuleReference(reference) || statement.modifiers?.length) {
+          fail(statement, 'expected a non-exported static TypeScript import = require');
+        }
+        const symbol = checker.getSymbolAtLocation(statement.name);
+        if (!symbol) fail(statement, 'unresolved CommonJS import');
+        visitDependency(reference.expression, statement, true);
+        namespaceImports.add(symbol);
+      } else if (ts.isImportDeclaration(statement)) {
         const clause = statement.importClause;
         if (clause?.isTypeOnly) continue;
         if (!clause?.namedBindings || clause.name || statement.attributes) {

@@ -164,17 +164,34 @@ export function analyzeFile(input, project, { allowPackages = [] } = {}) {
     map.set(symbol, binding);
   }
 
+  const commonJsExports = new Map();
   for (const [module, index] of modules) {
+    const assignments = module.statements.filter(ts.isExportAssignment);
+    let exportedBinding;
+    if (assignments.length) {
+      const item = assignments[0];
+      if (!item.isExportEquals) fail(item, 'default exports are unsupported');
+      if (!module.fileName.endsWith('.cts') || assignments.length !== 1 || !ts.isIdentifier(item.expression)) {
+        fail(item, 'only static CommonJS export = of a local scalar binding is supported');
+      }
+      exportedBinding = checker.getSymbolAtLocation(item.expression);
+      if (!exportedBinding || exportedBinding.flags & ts.SymbolFlags.Alias) {
+        fail(item, 'CommonJS export = requires a local scalar binding');
+      }
+      commonJsExports.set(module, exportedBinding);
+    }
     const root = module === source;
     for (const statement of module.statements) {
-      if (ts.isImportDeclaration(statement) || ts.isExportDeclaration(statement) || typeOnlyStatement(statement)) continue;
+      if (ts.isImportDeclaration(statement) || ts.isImportEqualsDeclaration(statement)
+          || ts.isExportAssignment(statement) || ts.isExportDeclaration(statement) || typeOnlyStatement(statement)) continue;
       if (ts.isVariableStatement(statement)) {
         const exported = root && statement.modifiers?.some(modifier => modifier.kind === K.ExportKeyword);
         ensureModifiers(statement, [K.ExportKeyword]);
         for (const declaration of declarations(statement.declarationList)) {
           const literal = checkedLiteral(declaration);
           const name = nameOf(declaration.name);
-          const binding = { ...literal, name, module, exported };
+          const binding = { ...literal, name, module, exported: exported
+            || root && exportedBinding === checker.getSymbolAtLocation(declaration.name) };
           declare(declaration.name, binding, symbols);
           constants.set(declaration, binding);
         }
@@ -192,17 +209,28 @@ export function analyzeFile(input, project, { allowPackages = [] } = {}) {
         });
         const name = nameOf(statement.name);
         declare(statement.name, {
-          name: root ? name : '__tsr_m' + index + '_' + name, module, exported, params,
+          name: root ? name : '__tsr_m' + index + '_' + name, module, params,
+          exported: exported || root && exportedBinding === checker.getSymbolAtLocation(statement.name),
           result: scalarAnnotation(statement.type, statement),
         }, funcs);
       } else {
         fail(statement, 'unsupported top-level syntax or module side effect: ' + K[statement.kind]);
       }
     }
+    if (exportedBinding && !symbols.has(exportedBinding) && !funcs.has(exportedBinding)) {
+      fail(assignments[0], 'CommonJS export = does not resolve to a supported scalar binding');
+    }
   }
 
   function targetSymbol(node) {
-    if (ts.isIdentifier(node)) return canonical(checker.getSymbolAtLocation(node));
+    if (ts.isIdentifier(node)) {
+      const symbol = checker.getSymbolAtLocation(node);
+      const declaration = symbol?.declarations?.find(ts.isImportEqualsDeclaration);
+      if (declaration && ts.isExternalModuleReference(declaration.moduleReference)) {
+        return commonJsExports.get(dependencies.get(declaration.moduleReference.expression));
+      }
+      return canonical(symbol);
+    }
     if (ts.isPropertyAccessExpression(node) && !node.questionDotToken && ts.isIdentifier(node.expression)
         && namespaceImports.has(checker.getSymbolAtLocation(node.expression))) {
       return canonical(checker.getSymbolAtLocation(node.name));

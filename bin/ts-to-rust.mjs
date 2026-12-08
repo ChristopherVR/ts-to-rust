@@ -8,7 +8,7 @@ import { parseArgs } from 'node:util';
 import { analyzeFile } from '../src/transpile.mjs';
 
 const root = fileURLToPath(new URL('..', import.meta.url));
-const usage = 'Usage: ts-to-rust [--project tsconfig.json] [--emitter path] [--allow-package name]... --input file.ts --output file.rs';
+const usage = 'Usage: ts-to-rust [--project tsconfig.json] [--emitter path] [--allow-package name]... --input file.ts|file.mts|file.cts --output file.rs';
 const maximumBytes = 16 * 1024 * 1024;
 
 function emitNative(ir, explicit) {
@@ -44,7 +44,7 @@ try {
   });
   if (values.help) console.log(usage);
   else {
-    if (!values.input?.endsWith('.ts') || values.input.endsWith('.d.ts') || !values.output?.endsWith('.rs')) {
+    if (!/\.(?:ts|mts|cts)$/u.test(values.input ?? '') || /\.d\.(?:ts|mts|cts)$/u.test(values.input) || !values.output?.endsWith('.rs')) {
       throw new Error(usage);
     }
     const ir = analyzeFile(resolve(values.input), values.project && resolve(values.project), { allowPackages: values["allow-package"] });
