@@ -52,13 +52,15 @@ pub(super) fn lower(
                 || children(node) != [receiver, property]
                 || super::has_token(node, "?.")
             {
-                return fail(node, "only direct byte length is supported");
+                return fail(node, "only direct byte or text length is supported");
             }
             let (ty, input) = visit(receiver)?;
-            if ty != Ty::Bytes {
-                return fail(receiver, "length requires a Uint8Array");
-            }
-            Ok((Ty::Number, json!({"kind": "bytelength", "input": input})))
+            let length = match ty {
+                Ty::Bytes => "bytelength",
+                Ty::Text => "textlength",
+                _ => return fail(receiver, "length requires a Uint8Array or string"),
+            };
+            Ok((Ty::Number, json!({"kind": length, "input": input})))
         }
         "subscript_expression" => {
             let receiver = field(node, "object")?;
@@ -204,6 +206,59 @@ pub(super) fn lower(
                 let integer = dataview_integer(method);
                 let direct =
                     children(target) == [receiver, property] && !super::has_token(target, "?.");
+                if matches!(method, "charCodeAt" | "charAt" | "slice" | "fromCharCode") {
+                    if !direct {
+                        return fail(target, "expected a direct text intrinsic method call");
+                    }
+                    let arguments = children(args_node);
+                    let (kind, result, input) = match method {
+                        "fromCharCode"
+                            if receiver.kind() == "identifier"
+                                && receiver_name == "String"
+                                && !locals.contains_key("String")
+                                && !globals.contains_key("String") =>
+                        {
+                            ("textfromcodes", Ty::Text, None)
+                        }
+                        "fromCharCode" => {
+                            return fail(target, "expected unshadowed String.fromCharCode");
+                        }
+                        _ => {
+                            let (ty, input) = visit(receiver)?;
+                            if ty != Ty::Text
+                                || arguments.len() > if method == "slice" { 2 } else { 1 }
+                            {
+                                return fail(
+                                    target,
+                                    "text intrinsic requires a string and bounded numeric arguments",
+                                );
+                            }
+                            match method {
+                                "charAt" => ("textcharat", Ty::Text, Some(input)),
+                                "charCodeAt" => ("textcharcodeat", Ty::Number, Some(input)),
+                                _ => ("textslice", Ty::Text, Some(input)),
+                            }
+                        }
+                    };
+                    let args = arguments
+                        .into_iter()
+                        .map(|arg| {
+                            let (ty, value) = visit(arg)?;
+                            if ty != Ty::Number {
+                                return fail(arg, "text intrinsic argument must be numeric");
+                            }
+                            Ok(value)
+                        })
+                        .collect::<Result<Vec<_>>>()?;
+                    return Ok((
+                        result,
+                        if let Some(input) = input {
+                            json!({"kind": kind, "input": input, "args": args})
+                        } else {
+                            json!({"kind": kind, "args": args})
+                        },
+                    ));
+                }
                 if (method == "subarray" || integer.is_some()) && !direct {
                     return fail(target, "expected a direct byte intrinsic method call");
                 }

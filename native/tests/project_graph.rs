@@ -1272,3 +1272,108 @@ fn native_counter_boundary_rejects_nonlocal_non_numeric_or_value_updates() {
         assert!(!fixture.0.join("failed.rs").exists());
     }
 }
+
+#[test]
+fn native_utf16_operations_lower_with_scoped_break_and_text_accumulation() {
+    let fixture = Fixture::create(&[
+        ("tsconfig.json", r#"{"files":["main.ts"]}"#),
+        (
+            "main.ts",
+            r#"
+            export function replaceAndMeasure(input: string, anchor: number): string {
+                let i = 0;
+                while (i < input.length) {
+                    if (input.charCodeAt(i) === anchor) break;
+                    i += 1;
+                }
+                let out = input.slice(0, i);
+                while (i < input.length) {
+                    const code = input.charCodeAt(i);
+                    out += code === anchor ? String.fromCharCode(code + 0x10001) : input.charAt(i);
+                    i += 1;
+                }
+                return out;
+            }
+            export function units(input: string): number { return input.length; }
+            export function at(input: string, index: number): number { return input.charCodeAt(index); }
+            export function window(input: string): string { return input.slice(-2); }
+        "#,
+        ),
+    ]);
+    let output = fixture
+        .command("tsconfig.json")
+        .args(["--entry", "main.ts"])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let mut generated = String::from_utf8(output.stdout).unwrap();
+    generated.push_str(r#"
+        fn main() {
+            let data = vec![0xd834, 0xdd1e, 0x41, 0xd800, 0x41];
+            assert_eq!(replaceAndMeasure(data.clone(), 65.0), vec![0xd834, 0xdd1e, 0x42, 0xd800, 0x42]);
+            assert_eq!(replaceAndMeasure(data.clone(), 33.0), data);
+            assert_eq!(units(data.clone()), 5.0);
+            assert_eq!(at(data.clone(), 1.9), 0xdd1e as f64);
+            assert!(at(data.clone(), -1.0).is_nan());
+            assert!(at(data.clone(), f64::INFINITY).is_nan());
+            assert_eq!(window(data), vec![0xd800, 0x41]);
+        }
+    "#);
+    run_rust_probe(&fixture, &generated);
+}
+
+#[test]
+fn native_utf16_shortcut_rejects_shadowing_and_unsupported_control_flow() {
+    let cases = [
+        (
+            "export function f(String: number): string { return String.fromCharCode(1); }",
+            "unshadowed String",
+        ),
+        (
+            "export function f(s: string): string { return s.charAt(1, 2); }",
+            "bounded numeric arguments",
+        ),
+        (
+            "export function f(s: string): string { return s.slice(false); }",
+            "must be numeric",
+        ),
+        (
+            "export function f(s: string): string { let t = s; t++; return t; }",
+            "mutable numeric local",
+        ),
+        (
+            "export function f(s: string): string { let t = s; t += 1; return t; }",
+            "unsupported scalar compound assignment",
+        ),
+        (
+            "export function f(s: string): string { break; return s; }",
+            "unsupported native scalar statement",
+        ),
+        (
+            "export function f(s: string): string { outer: while (true) { break outer; } return s; }",
+            "unsupported native scalar statement",
+        ),
+    ];
+    for (source, expected) in cases {
+        let fixture = Fixture::create(&[
+            ("tsconfig.json", r#"{"files":["main.ts"]}"#),
+            ("main.ts", source),
+        ]);
+        let output = fixture
+            .command("tsconfig.json")
+            .args(["--entry", "main.ts"])
+            .output()
+            .unwrap();
+        assert!(!output.status.success(), "{source}");
+        assert!(output.stdout.is_empty(), "{source}");
+        assert!(
+            String::from_utf8_lossy(&output.stderr).contains(expected),
+            "{source}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+}

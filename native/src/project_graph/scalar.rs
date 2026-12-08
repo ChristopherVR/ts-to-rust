@@ -468,11 +468,11 @@ impl<'a> FunctionBody<'a> {
         {
             return fail(block, "scalar functions require a final return statement");
         }
-        let body = self.statements(items, locals, 0)?;
+        let body = self.statements(items, locals, 0, false)?;
         if self.counters != self.updated {
             return fail(
                 block,
-                "only scalar const declarations or updated numeric let counters are supported",
+                "only scalar const declarations or updated numeric let counters and text accumulators are supported",
             );
         }
         Ok(body)
@@ -487,12 +487,14 @@ impl<'a> FunctionBody<'a> {
         items: Vec<Node<'_>>,
         locals: &mut Symbols,
         depth: usize,
+        in_loop: bool,
     ) -> Result<Vec<Value>> {
         let mut body = Vec::new();
         if depth >= 32 {
             return Err("native scalar statement nesting limit exceeded".into());
         }
-        for statement in items {
+        let statement_count = items.len();
+        for (index, statement) in items.into_iter().enumerate() {
             if body.len() >= 32 {
                 return fail(statement, "native scalar block statement limit exceeded");
             }
@@ -520,15 +522,42 @@ impl<'a> FunctionBody<'a> {
                     } else {
                         vec![arm]
                     };
-                    let branch = self.statements(flow, &mut locals.clone(), depth + 1)?;
+                    let branch =
+                        self.statements(flow, &mut locals.clone(), depth + 1, in_loop || !is_if)?;
                     body.push(if is_if {
                         json!({"kind": "if", "test": test, "yes": branch})
                     } else {
                         json!({"kind": "while", "test": test, "body": branch})
                     });
                 }
+                "break_statement"
+                    if in_loop
+                        && children(statement).is_empty()
+                        && index + 1 == statement_count =>
+                {
+                    body.push(json!({"kind": "break"}));
+                }
                 "expression_statement" => {
                     let item = single_child(statement)?;
+                    if item.kind() == "augmented_assignment_expression" {
+                        let left = field(item, "left")?;
+                        let binding = locals
+                            .get(identifier(left, self.source)?)
+                            .filter(|binding| self.counters.contains(&binding.ir_name))
+                            .ok_or_else(|| {
+                                located(left, "compound assignment requires a mutable scalar local")
+                            })?;
+                        let op = text(field(item, "operator")?, self.source)?;
+                        let (ty, rhs) = self.expression(field(item, "right")?, locals)?;
+                        if !matches!(binding.shape, Shape::Value(Some(target)) if target == ty)
+                            || !matches!((op, ty), ("+=" | "-=", Ty::Number) | ("+=", Ty::Text))
+                        {
+                            return fail(item, "unsupported scalar compound assignment");
+                        }
+                        self.updated.insert(binding.ir_name.clone());
+                        body.push(json!({"kind": "assign", "name": binding.ir_name, "op": op, "value": rhs}));
+                        continue;
+                    }
                     if item.kind() != "update_expression" {
                         return fail(
                             item,
@@ -539,7 +568,10 @@ impl<'a> FunctionBody<'a> {
                     let name = identifier(argument, self.source)?;
                     let binding = locals
                         .get(name)
-                        .filter(|binding| self.counters.contains(&binding.ir_name))
+                        .filter(|binding| {
+                            self.counters.contains(&binding.ir_name)
+                                && matches!(binding.shape, Shape::Value(Some(Ty::Number)))
+                        })
                         .ok_or_else(|| {
                             located(argument, "counter update requires a mutable numeric local")
                         })?;
@@ -591,8 +623,11 @@ impl<'a> FunctionBody<'a> {
                 },
             );
         }
-        if mutable && (ty != Ty::Number || pattern.kind() != "identifier") {
-            return fail(item, "only simple numeric counters can be mutable");
+        if mutable && (!matches!(ty, Ty::Number | Ty::Text) || pattern.kind() != "identifier") {
+            return fail(
+                item,
+                "only simple numeric counters or text accumulators can be mutable",
+            );
         }
         if pattern.kind() == "array_pattern" {
             if ty != Ty::Bytes || initializer.kind() != "identifier" {
