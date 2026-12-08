@@ -427,6 +427,12 @@ fn compiles_and_links_explicit_cross_module_scalar_symbols_without_node() {
 fn scalar_semantic_failures_do_not_create_or_overwrite_rust_output() {
     let cases = [
         (
+            "legacy numeric syntax",
+            "export const invalid = 012;",
+            "",
+            "legacy leading-zero numeric syntax",
+        ),
+        (
             "type mismatch",
             "export function wrong(a: boolean): number { return a; }",
             "",

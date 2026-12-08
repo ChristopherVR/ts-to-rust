@@ -491,9 +491,15 @@ fn constant(mut node: Node<'_>, source: &str) -> Result<(Ty, Value)> {
 }
 
 fn number(node: Node<'_>, source: &str) -> Result<String> {
-    let raw = text(node, source)?;
+    let raw = text(node, source)?.replace('_', "");
+    let integer = raw.split(['.', 'e', 'E']).next().unwrap_or_default();
+    if integer.len() > 1 && integer.starts_with('0') {
+        return fail(
+            node,
+            "legacy leading-zero numeric syntax is not valid in ESM",
+        );
+    }
     let value: f64 = raw
-        .replace('_', "")
         .parse()
         .map_err(|_| located(node, "only decimal numeric literals are supported"))?;
     if !value.is_finite() {
