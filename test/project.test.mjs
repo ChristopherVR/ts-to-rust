@@ -1,0 +1,121 @@
+import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, readdirSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { dirname, join, resolve } from 'node:path';
+import { spawnSync } from 'node:child_process';
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { auditProjects } from '../src/project.mjs';
+
+function fixture(t, files) {
+  const root = mkdtempSync(join(tmpdir(), 'tsr-project-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  for (const [path, content] of Object.entries(files)) {
+    const target = join(root, path);
+    mkdirSync(dirname(target), { recursive: true });
+    writeFileSync(target, typeof content === 'string' ? content : JSON.stringify(content));
+  }
+  return root;
+}
+const compilerOptions = { target: 'ES2022', module: 'ESNext', moduleResolution: 'Bundler', strict: true };
+const fakeEmit = ir => { assert.equal(ir.version, 1); return '// accepted'; };
+
+test('audits all members of a referenced multi-package project deterministically', t => {
+  const root = fixture(t, {
+    'tsconfig.json': { files: [], references: [{ path: './packages/a' }, { path: './packages/b' }] },
+    'packages/a/tsconfig.json': { include: ['src/**/*'], compilerOptions: { ...compilerOptions, composite: true, paths: { '@local/*': ['./src/*'] } } },
+    'packages/a/src/index.ts': 'import { limit } from "@local/threshold"; export function add(n: number): number { return n + limit; }',
+    'packages/a/src/threshold.ts': 'export const limit: number = 2;',
+    'packages/b/tsconfig.json': { include: ['src/**/*'], compilerOptions: { ...compilerOptions, composite: true } },
+    'packages/b/src/index.ts': 'export const value: number = 3;',
+  });
+  const config = [join(root, 'tsconfig.json')];
+  const report = auditProjects(config, fakeEmit);
+  assert.equal(report.status, 'passed', JSON.stringify(report));
+  assert.equal(report.projects.length, 3);
+  assert.deepEqual(report.sources.map(s => s.path), ['packages/a/src/index.ts', 'packages/a/src/threshold.ts', 'packages/b/src/index.ts']);
+  assert.equal(report.dependencies[0].to, 'packages/a/src/threshold.ts');
+  assert.equal(report.dependencies[0].status, 'resolved');
+  assert.deepEqual(report, auditProjects(config, fakeEmit));
+});
+
+test('reports distinct skipped, unsupported, unresolved, and emitter failures', t => {
+  const root = fixture(t, {
+    'tsconfig.json': { include: ['src/**/*'], exclude: ['src/excluded.ts'], compilerOptions },
+    'src/ok.ts': 'export const two: number = 2;',
+    'src/needed.ts': 'import { answer } from "./missing"; export const n: number = answer;',
+    'src/classes.ts': 'export class Example {}',
+    'src/excluded.ts': 'export const one: number = 1;',
+  });
+  const report = auditProjects([join(root, 'tsconfig.json')], () => { throw new Error('sample emitter failure'); });
+  assert.equal(report.status, 'blocked');
+  assert.deepEqual(Object.fromEntries(report.sources.map(source => [source.path, source.status])), {
+    'src/classes.ts': 'unsupported', 'src/excluded.ts': 'excluded', 'src/needed.ts': 'type-error', 'src/ok.ts': 'emit-error',
+  });
+  assert.deepEqual(report.dependencies[0], { project: 'tsconfig.json', from: 'src/needed.ts', specifier: './missing',
+    kind: 'import', to: null, status: 'unresolved' });
+  assert.equal(report.diagnostics[0].code, 'TS2307');
+});
+
+test('does not confuse a package declaration with a complete runtime dependency', t => {
+  const root = fixture(t, {
+    'tsconfig.json': { include: ['src/**/*'], compilerOptions: { ...compilerOptions, module: 'NodeNext', moduleResolution: 'NodeNext' } },
+    'package.json': { type: 'module' },
+    'src/index.ts': 'import { count } from "fixture-dep"; export function result(): number { return count; }',
+    'node_modules/fixture-dep/package.json': { name: 'fixture-dep', type: 'module', exports: { '.': { types: './index.d.ts', import: './index.js' } } },
+    'node_modules/fixture-dep/index.d.ts': 'export declare const count: number;',
+    'node_modules/fixture-dep/index.js': 'export const count = 1;',
+  });
+  const report = auditProjects([join(root, 'tsconfig.json')], fakeEmit);
+  assert.equal(report.status, 'blocked');
+  assert.deepEqual(report.dependencies.map(edge => [edge.to, edge.status]),
+    [['node_modules/fixture-dep/index.d.ts', 'runtime-declaration-only']]);
+});
+
+test('CLI writes only a report on a blocked mixed project', t => {
+  const root = fixture(t, {
+    'tsconfig.json': { include: ['*.ts'], compilerOptions },
+    'index.ts': 'export class Example {}',
+    'previous.rs': 'do not overwrite\n',
+  });
+  const result = spawnSync(process.execPath, [resolve('bin/ts-to-rust.mjs'), 'project', '--project', 'tsconfig.json',
+    '--report', 'audit.json'], { cwd: root, encoding: 'utf8' });
+  assert.equal(result.status, 1, result.stderr);
+  assert.equal(JSON.parse(readFileSync(join(root, 'audit.json'), 'utf8')).status, 'blocked');
+  assert.deepEqual(readdirSync(root).sort(), ['audit.json', 'index.ts', 'previous.rs', 'tsconfig.json']);
+  assert.equal(readFileSync(join(root, 'previous.rs'), 'utf8'), 'do not overwrite\n');
+});
+test('explicit inventory attempts orphan files but still blocks missing normal configuration', t => {
+  const root = fixture(t, {
+    'packages/a/tsconfig.json': { files: ['src/index.ts'], compilerOptions },
+    'packages/a/src/index.ts': 'export const configured: number = 1;',
+    'other.ts': 'export const orphan: number = 9;',
+  });
+  const report = auditProjects([join(root, 'packages/a/tsconfig.json')], fakeEmit,
+    { root, inventory: ['packages/a/src/index.ts', 'other.ts', 'absent.ts'] });
+  assert.equal(report.mode, 'audit');
+  assert.equal(report.status, 'blocked');
+  assert.deepEqual(report.sources.map(s => [s.path, s.status]), [
+    ['absent.ts', 'excluded'], ['other.ts', 'converted'], ['other.ts', 'excluded'], ['packages/a/src/index.ts', 'converted'],
+  ]);
+});
+
+test('CLI verifies a fully supported project through the actual native emitter without staging Rust', t => {
+  const root = fixture(t, {
+    'tsconfig.json': { include: ['*.ts'], compilerOptions },
+    'first.ts': 'export const first: number = 1;',
+    'second.ts': 'import { first } from "./first"; export function second(): number { return first * 2; }',
+    'inventory.json': ['first.ts', 'second.ts'],
+  });
+  const run = () => spawnSync(process.execPath, [resolve('bin/ts-to-rust.mjs'), 'project', '--project', 'tsconfig.json',
+    '--root', '.', '--inventory', 'inventory.json', '--report', 'audit.json'], { cwd: root, encoding: 'utf8' });
+  const result = run();
+  assert.equal(result.status, 0, result.stderr);
+  const firstReport = readFileSync(join(root, 'audit.json'), 'utf8');
+  const report = JSON.parse(firstReport);
+  assert.equal(report.mode, 'audit');
+  assert.equal(report.status, 'passed');
+  assert.deepEqual(report.sources.map(source => source.status), ['converted', 'converted']);
+  assert.equal(run().status, 0);
+  assert.equal(readFileSync(join(root, 'audit.json'), 'utf8'), firstReport);
+  assert.deepEqual(readdirSync(root).sort(), ['audit.json', 'first.ts', 'inventory.json', 'second.ts', 'tsconfig.json']);
+});

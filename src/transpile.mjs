@@ -94,6 +94,10 @@ export function analyzeFile(input, project, { allowPackages = [] } = {}) {
   const diagnostics = ts.getPreEmitDiagnostics(program).filter(d => d.category === ts.DiagnosticCategory.Error);
   if (diagnostics.length) throw new Error(diagnostics.map(formatDiagnostic).join('\n'));
 
+  return analyzeSource(source, program, project, { allowPackages });
+}
+
+export function analyzeSource(source, program, project, { allowPackages = [] } = {}) {
   const checker = program.getTypeChecker();
   const { numbers: modules, namespaceImports, dependencies } = discoverModules(source, program, project, allowPackages, fail);
   const symbols = new Map();
