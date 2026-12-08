@@ -1,4 +1,4 @@
-import { existsSync, readFileSync, realpathSync } from 'node:fs';
+import { existsSync, readFileSync, realpathSync, statSync } from 'node:fs';
 import { dirname, extname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import ts from 'typescript';
 
@@ -25,6 +25,7 @@ function selectConditionalEntry(entry, conditions, fail) {
   if (typeof entry === 'string' || entry === null || entry === undefined) return entry;
   if (Array.isArray(entry) || typeof entry !== 'object') fail('array or nonstandard package export targets are unsupported');
   for (const [condition, alternative] of Object.entries(entry)) {
+    if (/^\d+$/u.test(condition)) fail('numeric package conditions are unsupported');
     if (condition === 'default' || conditions.has(condition)) {
       const selected = selectConditionalEntry(alternative, conditions, fail);
       if (selected !== undefined) return selected;
@@ -89,18 +90,32 @@ export function allowlistedPackages(program, project, allowPackages) {
   function descriptor(manifest, fail) {
     const folder = realpathSync.native(dirname(manifest));
     if (!insideDirectory(root, folder)) fail('package resolves outside the selected project');
-    const data = JSON.parse(readFileSync(manifest, 'utf8'));
+    const realManifest = checkedFile(manifest, 'package metadata', fail);
+    if (!insideDirectory(folder, realManifest)) fail('package metadata escapes its package directory');
+    const data = JSON.parse(readFileSync(realManifest, 'utf8'));
     if (data.type !== 'module' || Object.hasOwn(data, 'browser')) {
       fail('package must declare an ESM type without a legacy browser remapping field');
     }
     return { folder, data };
   }
 
+  function checkedFile(path, label, fail) {
+    if (!existsSync(path)) fail(label + ' is missing');
+    const exact = realpathSync.native(path);
+    if (!statSync(exact).isFile()) fail(label + ' must be a regular file');
+    return exact;
+  }
+
   function proveScope(folder, path, fail) {
-    if (!insideDirectory(folder, path)) fail('package dependency escapes the allowed package');
-    for (let current = dirname(path); current !== folder; current = dirname(current)) {
+    let current = dirname(path);
+    while (insideDirectory(folder, current)) {
+      if (relative(folder, current) === '') return;
       if (existsSync(join(current, 'package.json'))) fail('nested package scopes are unsupported');
+      const parent = dirname(current);
+      if (parent === current) break;
+      current = parent;
     }
+    fail('package dependency escapes the allowed package');
   }
 
   function proveExactTarget(folder, runtime, target, fail) {
@@ -110,10 +125,9 @@ export function allowlistedPackages(program, project, allowPackages) {
       fail('selected package target is not an explicit TypeScript source target');
     }
     const runtimePath = join(folder, runtime);
-    if (!existsSync(runtimePath)) fail('selected package target source is missing');
-    const exactSource = realpathSync.native(runtimePath);
+    const exactSource = checkedFile(runtimePath, 'selected package target source', fail);
     proveScope(folder, exactSource, fail);
-    const checkerSource = target && !target.isDeclarationFile && realpathSync.native(target.fileName);
+    const checkerSource = target && !target.isDeclarationFile && checkedFile(target.fileName, 'checker package target', fail);
     if (!checkerSource || checkerSource !== exactSource) {
       fail('checker and runtime package targets differ (for example, a types-only branch overrides runtime)');
     }
@@ -166,7 +180,7 @@ export function allowlistedPackages(program, project, allowPackages) {
     if (!target || target.isDeclarationFile || !/\.(?:ts|mts)$/u.test(target.fileName)) {
       fail('relative package dependency must be a TypeScript ESM source file');
     }
-    const resolvedFile = realpathSync.native(target.fileName);
+    const resolvedFile = checkedFile(target.fileName, 'relative package target', fail);
     const packagePath = relative(folder, resolvedFile);
     if (packagePath.split(sep).includes('node_modules')) fail('relative package dependency escapes the allowed package');
     proveScope(folder, resolvedFile, fail);
@@ -184,7 +198,7 @@ export function allowlistedPackages(program, project, allowPackages) {
     } else if (!/\.(?:ts|mts)$/u.test(requested)) {
       fail('relative package dependency requires an explicit TypeScript source, not an extension substitution');
     }
-    if (!existsSync(matchingFile) || realpathSync.native(matchingFile) !== resolvedFile) {
+    if (checkedFile(matchingFile, 'runtime relative package target', fail) !== resolvedFile) {
       fail('checker and runtime relative package targets differ');
     }
     packageFiles.set(target, folder);

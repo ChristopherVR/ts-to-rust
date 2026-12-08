@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { test } from 'node:test';
@@ -77,4 +77,30 @@ test('does not rely on bundler extension ordering for internal package dependenc
   const { run, write, pkg } = fixture(t);
   write(pkg + 'data.js', 'export const SEVEN = 100;\n');
   assert.throws(run, /ambiguous extensionless package dependency/);
+});
+
+test('rejects directory export targets even when TypeScript accepts declarations', t => {
+  const { run, descriptor, write, pkg } = fixture(t);
+  descriptor({ './rates': { types: './only-types.d.ts', browser: './directory.ts' } });
+  write(pkg + 'only-types.d.ts', 'export declare function rate(): number;\n');
+  write(pkg + 'directory.ts/contents.txt', 'not an implementation');
+  assert.throws(run, /selected package target source must be a regular file/);
+});
+
+test('does not follow package metadata symlinks outside package scope', t => {
+  const { run, write, pkg } = fixture(t);
+  const data = { name: '@fixtures/metrics', type: 'module', exports: { './rates': './browser.ts' } };
+  const manifest = write(pkg + 'package.json', data);
+  const foreign = write('foreign-package.json', data);
+  unlinkSync(manifest);
+  try {
+    symlinkSync(foreign, manifest, 'file');
+  } catch (error) {
+    if (error.code === 'EPERM' && process.platform === 'win32') {
+      t.skip('Windows symlink creation is not enabled');
+      return;
+    }
+    throw error;
+  }
+  assert.throws(run, /package metadata escapes its package directory/);
 });
