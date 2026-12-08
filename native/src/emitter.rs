@@ -749,6 +749,41 @@ impl<'m> Emitter<'m> {
                     format!("self::{module}::{method}({input}, {})", args.join(", ")),
                 )
             }
+            Expr::TextSearch {
+                op,
+                input,
+                needle,
+                position,
+            } => {
+                use crate::ir::TextSearch;
+                let input = self.text_view(input, scope)?;
+                let needle = self.text_view(needle, scope)?;
+                let (method, result, default) = match op {
+                    TextSearch::StartsWith => ("starts_with", Scalar::Bool, "0.0_f64"),
+                    TextSearch::EndsWith => (
+                        "ends_with",
+                        Scalar::Bool,
+                        "::core::primitive::f64::INFINITY",
+                    ),
+                    TextSearch::Includes => ("includes", Scalar::Bool, "0.0_f64"),
+                    TextSearch::IndexOf => ("index_of", Scalar::F64, "0.0_f64"),
+                };
+                let position = match position {
+                    Some(position) => self
+                        .expression(position, scope)?
+                        .expect(Scalar::F64, "string search position")?,
+                    None => default.to_owned(),
+                };
+                self.require_helpers(&["text_integer", "text_clamped", method]);
+                if matches!(op, TextSearch::Includes) {
+                    self.require_helpers(&["index_of"]);
+                }
+                let module = self.text_module();
+                (
+                    result,
+                    format!("self::{module}::{method}({input}, {needle}, {position})"),
+                )
+            }
             Expr::TextFromCodes { args } => {
                 self.require_helpers(&["from_codes", "text_vec"]);
                 let args = self.numeric_arguments(args, scope)?;

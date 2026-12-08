@@ -1377,3 +1377,89 @@ fn native_utf16_shortcut_rejects_shadowing_and_unsupported_control_flow() {
         );
     }
 }
+
+#[test]
+fn native_utf16_search_preserves_positions_empty_needles_and_surrogates() {
+    let fixture = Fixture::create(&[
+        ("tsconfig.json", r#"{"files":["main.ts"]}"#),
+        (
+            "main.ts",
+            r#"
+            export function start(s: string, needle: string, pos: number): boolean { return s.startsWith(needle, pos); }
+            export function end(s: string, needle: string, pos: number): boolean { return s.endsWith(needle, pos); }
+            export function contains(s: string, needle: string): boolean { return s.includes(needle); }
+            export function index(s: string, needle: string, pos: number): number { return s.indexOf(needle, pos); }
+            export function dropSlash(s: string): string { return s.startsWith('/') ? s.slice(1) : s; }
+            export function trailingDot(s: string): boolean { return s.endsWith('.'); }
+            "#,
+        ),
+    ]);
+    let compile = || {
+        fixture
+            .command("tsconfig.json")
+            .args(["--entry", "main.ts"])
+            .output()
+            .unwrap()
+    };
+    let output = compile();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(output.stdout, compile().stdout);
+    let mut generated = String::from_utf8(output.stdout).unwrap();
+    generated.push_str(
+        r#"
+        fn main() {
+            let s = vec![0x41, 0xd834, 0xdd1e, 0x41, 0xd800, 0x41];
+            assert!(start(s.clone(), vec![0xd834, 0xdd1e], 1.9));
+            assert!(start(s.clone(), vec![0x41], f64::NEG_INFINITY));
+            assert!(!start(s.clone(), vec![0x41], f64::INFINITY));
+            assert!(end(s.clone(), vec![0xdd1e], 3.9));
+            assert!(!end(s.clone(), vec![0x41], f64::NAN));
+            assert!(contains(s.clone(), vec![0xd800]));
+            assert_eq!(index(s.clone(), vec![0xdd1e], 0.0), 2.0);
+            assert_eq!(index(s.clone(), vec![0x41], 1.0), 3.0);
+            assert_eq!(index(s.clone(), vec![0x41], 4.0), 5.0);
+            assert_eq!(index(s.clone(), vec![0x41], f64::INFINITY), -1.0);
+            assert_eq!(index(s.clone(), vec![], f64::INFINITY), 6.0);
+            assert_eq!(index(s.clone(), vec![], f64::NAN), 0.0);
+            assert!(end(s.clone(), vec![], -2.0));
+            assert!(contains(vec![], vec![]));
+            let repeated = |s: &str| s.encode_utf16().collect::<Vec<_>>();
+            assert_eq!(index(repeated("ababababac"), repeated("ababac"), 0.0), 4.0);
+            assert_eq!(index(repeated("ababa"), repeated("ababa"), 1.0), -1.0);
+            for name in ["/word/document.xml", "/[Content_Types].xml", "word/a𝄞.xml", "/"] {
+                let units = |s: &str| s.encode_utf16().collect::<Vec<_>>();
+                assert_eq!(dropSlash(units(name)), units(name.strip_prefix('/').unwrap_or(name)));
+            }
+            assert!(!trailingDot("word/document.xml".encode_utf16().collect()));
+            assert!(trailingDot("plain.".encode_utf16().collect()));
+        }
+    "#,
+    );
+    run_rust_probe(&fixture, &generated);
+}
+
+#[test]
+fn native_string_search_rejects_unsupported_coercion_and_optional_calls() {
+    for source in [
+        "export function f(s: string): boolean { return s.includes(1); }",
+        "export function f(s: string): boolean { return s.startsWith('a', true); }",
+        "export function f(s: string): number { return s.indexOf(); }",
+        "export function f(s: string): boolean { return s.endsWith?.('a'); }",
+    ] {
+        let fixture = Fixture::create(&[
+            ("tsconfig.json", r#"{"files":["main.ts"]}"#),
+            ("main.ts", source),
+        ]);
+        let output = fixture
+            .command("tsconfig.json")
+            .args(["--entry", "main.ts"])
+            .output()
+            .unwrap();
+        assert!(!output.status.success(), "{source}");
+        assert!(output.stdout.is_empty(), "{source}");
+    }
+}

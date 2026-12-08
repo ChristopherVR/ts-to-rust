@@ -19,6 +19,74 @@ mod __tsr_text_ops {
     }
 
     // @end-helper
+    // @helper text_clamped
+    fn clamped(text: &[u16], position: f64) -> usize {
+        (integer(position) as usize).min(text.len())
+    }
+
+    // @end-helper
+    // @helper starts_with
+    pub(super) fn starts_with(text: &[u16], needle: &[u16], position: f64) -> bool {
+        text[clamped(text, position)..].starts_with(needle)
+    }
+
+    // @end-helper
+    // @helper ends_with
+    pub(super) fn ends_with(text: &[u16], needle: &[u16], position: f64) -> bool {
+        text[..clamped(text, position)].ends_with(needle)
+    }
+
+    // @end-helper
+    // @helper index_of
+    pub(super) fn index_of(text: &[u16], needle: &[u16], position: f64) -> f64 {
+        let start = clamped(text, position);
+        if needle.is_empty() {
+            return start as f64;
+        }
+        let remaining = &text[start..];
+        if needle.len() > remaining.len() {
+            return -1.0;
+        }
+        if let [unit] = needle {
+            return remaining
+                .iter()
+                .position(|value| value == unit)
+                .map_or(-1.0, |index| (start + index) as f64);
+        }
+        // A prefix table lets mismatches reuse matching units instead of rescanning the haystack.
+        let mut prefix = ::std::vec![0_usize; needle.len()];
+        let mut matched = 0;
+        for (index, unit) in needle.iter().enumerate().skip(1) {
+            while matched > 0 && needle[matched] != *unit {
+                matched = prefix[matched - 1];
+            }
+            if needle[matched] == *unit {
+                matched += 1;
+            }
+            prefix[index] = matched;
+        }
+        matched = 0;
+        for (index, unit) in remaining.iter().enumerate() {
+            while matched > 0 && needle[matched] != *unit {
+                matched = prefix[matched - 1];
+            }
+            if needle[matched] == *unit {
+                matched += 1;
+                if matched == needle.len() {
+                    return (start + index + 1 - matched) as f64;
+                }
+            }
+        }
+        -1.0
+    }
+
+    // @end-helper
+    // @helper includes
+    pub(super) fn includes(text: &[u16], needle: &[u16], position: f64) -> bool {
+        index_of(text, needle, position) >= 0.0
+    }
+
+    // @end-helper
     // @helper char_at
     pub(super) fn char_at(text: &[u16], index: f64) -> Vec<u16> {
         at(text, index).into_iter().collect()

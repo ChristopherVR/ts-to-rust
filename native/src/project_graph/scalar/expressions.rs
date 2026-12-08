@@ -18,6 +18,19 @@ pub(super) fn lower(
     let visit = |node| lower(node, source, locals, globals, depth + 1);
     match node.kind() {
         "number" => Ok(literal(Ty::Number, number(node, source)?)),
+        "string" => {
+            let raw = text(node, source)?;
+            if raw.contains('\\') {
+                return fail(
+                    node,
+                    "escaped string literals are outside the native scalar boundary",
+                );
+            }
+            let units = super::string_literal(node, source)?
+                .encode_utf16()
+                .collect::<Vec<_>>();
+            Ok((Ty::Text, json!({"kind": "textliteral", "units": units})))
+        }
         "true" | "false" => Ok(literal(Ty::Boolean, text(node, source)?.to_string())),
         "parenthesized_expression" => visit(single_child(node)?),
         "identifier" => {
@@ -206,6 +219,41 @@ pub(super) fn lower(
                 let integer = dataview_integer(method);
                 let direct =
                     children(target) == [receiver, property] && !super::has_token(target, "?.");
+                if matches!(method, "startsWith" | "endsWith" | "includes" | "indexOf") {
+                    if !direct {
+                        return fail(target, "expected a direct string search method call");
+                    }
+                    let (ty, input) = visit(receiver)?;
+                    let arguments = children(args_node);
+                    if ty != Ty::Text || !(1..=2).contains(&arguments.len()) {
+                        return fail(
+                            target,
+                            "string search requires a string needle and optional numeric position",
+                        );
+                    }
+                    let (needle_type, needle) = visit(arguments[0])?;
+                    if needle_type != Ty::Text {
+                        return fail(arguments[0], "string search needle must be a string");
+                    }
+                    let position = arguments
+                        .get(1)
+                        .map(|arg| {
+                            let (ty, value) = visit(*arg)?;
+                            if ty != Ty::Number {
+                                return fail(*arg, "string search position must be numeric");
+                            }
+                            Ok(value)
+                        })
+                        .transpose()?;
+                    return Ok((
+                        if method == "indexOf" {
+                            Ty::Number
+                        } else {
+                            Ty::Boolean
+                        },
+                        json!({"kind": "textsearch", "op": method.to_ascii_lowercase(), "input": input, "needle": needle, "position": position}),
+                    ));
+                }
                 if matches!(method, "charCodeAt" | "charAt" | "slice" | "fromCharCode") {
                     if !direct {
                         return fail(target, "expected a direct text intrinsic method call");

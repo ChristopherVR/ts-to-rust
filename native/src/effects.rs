@@ -77,6 +77,18 @@ impl<'a> Effects<'a> {
                 self.expression(input);
                 self.expressions(args);
             }
+            Expr::TextSearch {
+                input,
+                needle,
+                position,
+                ..
+            } => {
+                self.expression(input);
+                self.expression(needle);
+                if let Some(position) = position {
+                    self.expression(position);
+                }
+            }
             Expr::TextFromCodes { args } | Expr::Extremum { args, .. } => self.expressions(args),
             Expr::Group { value }
             | Expr::Unary { value, .. }

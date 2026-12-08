@@ -112,6 +112,12 @@ pub(crate) enum Expr {
         input: Box<Expr>,
         args: Vec<Expr>,
     },
+    TextSearch {
+        op: TextSearch,
+        input: Box<Expr>,
+        needle: Box<Expr>,
+        position: Option<Box<Expr>>,
+    },
     TextFromCodes {
         args: Vec<Expr>,
     },
@@ -235,4 +241,13 @@ pub(crate) enum Encoding {
     Utf8,
     Utf16Le,
     Utf16Be,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub(crate) enum TextSearch {
+    StartsWith,
+    EndsWith,
+    Includes,
+    IndexOf,
 }
