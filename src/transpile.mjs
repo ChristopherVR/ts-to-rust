@@ -12,6 +12,7 @@ const assignment = new Map([[K.EqualsToken, '='], [K.PlusEqualsToken, '+='], [K.
 const strictEquality = new Map([[K.EqualsEqualsEqualsToken, '==='], [K.ExclamationEqualsEqualsToken, '!==']]);
 const logical = new Map([[K.AmpersandAmpersandToken, '&&'], [K.BarBarToken, '||']]);
 const mathMethods = new Set(['floor', 'ceil', 'abs', 'sqrt', 'trunc']);
+const extrema = new Set(['min', 'max']);
 const commonJsWrapperBindings = new Set(['exports', 'module', 'require', '__filename', '__dirname', 'Object']);
 
 function fail(node, message) {
@@ -325,11 +326,16 @@ export function analyzeFile(input, project, { allowPackages = [] } = {}) {
         return { type: fn.result, ir: { kind: 'call', name: fn.name, args: args.map(arg => arg.ir) } };
       }
       if (ts.isPropertyAccessExpression(target) && !target.questionDotToken
-          && ts.isIdentifier(target.expression) && target.expression.text === 'Math' && mathMethods.has(target.name.text)
-          && args.length === 1 && args[0].type === 'f64') {
+          && ts.isIdentifier(target.expression) && target.expression.text === 'Math') {
         const decls = checker.getSymbolAtLocation(target.expression)?.declarations;
+        const name = target.name.text;
         if (decls?.length && decls.every(decl => program.isSourceFileDefaultLibrary(decl.getSourceFile()))) {
-          return { type: 'f64', ir: { kind: 'math', name: target.name.text, value: args[0].ir } };
+          if (mathMethods.has(name) && args.length === 1 && args[0].type === 'f64') {
+            return { type: 'f64', ir: { kind: 'math', name, value: args[0].ir } };
+          }
+          if (extrema.has(name) && args.every(arg => arg.type === 'f64')) {
+            return { type: 'f64', ir: { kind: 'extremum', op: name, args: args.map(arg => arg.ir) } };
+          }
         }
       }
       fail(node, 'unsupported call; only supported scalar functions and selected built-in Math operations are allowed');
@@ -452,7 +458,7 @@ export function analyzeFile(input, project, { allowPackages = [] } = {}) {
       if (variable) {
         emitConstant(name, variable, true);
       } else if (fn) {
-        const args = fn.params.map((_, index) => 'arg' + index);
+        const args = fn.params.map((_, index) => '__tsr_m_arg' + index);
         const signature = fn.params.map((type, index) => ({ name: args[index], type }));
         emitFunction(name, signature, fn.result, [{ kind: 'return', value: { kind: 'call', name: fn.name,
           args: args.map(arg => ({ kind: 'variable', name: arg })) } }], true);

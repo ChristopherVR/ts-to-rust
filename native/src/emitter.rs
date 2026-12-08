@@ -1,5 +1,5 @@
 use crate::CompileError;
-use crate::ir::{Assign, Binary, Expr, Item, Module, Parameter, Scalar, Stmt, Unary};
+use crate::ir::{Assign, Binary, Expr, Extremum, Item, Module, Parameter, Scalar, Stmt, Unary};
 use std::collections::HashMap;
 use std::fmt::Write as _;
 
@@ -151,7 +151,8 @@ impl<'m> Emitter<'m> {
                 }
                 let mut signature = Vec::with_capacity(params.len());
                 for parameter in params {
-                    scope.bind(
+                    self.bind_local(
+                        &mut scope,
                         &parameter.name,
                         Local {
                             ty: parameter.ty,
@@ -172,6 +173,28 @@ impl<'m> Emitter<'m> {
             }
         }
         Ok(())
+    }
+
+    fn fresh_pattern_name(&self, base: &str) -> String {
+        let mut name = base.to_owned();
+        while matches!(self.globals.get(name.as_str()), Some(Global::Constant(_))) {
+            name.push('_');
+        }
+        name
+    }
+
+    fn bind_local(&self, scope: &mut Scopes<'m>, name: &'m str, local: Local) -> Result<()> {
+        if matches!(self.globals.get(name), Some(Global::Constant(_))) {
+            return invalid(format!(
+                "binding name conflicts with module constant: {name}"
+            ));
+        }
+        if matches!(name, "Some" | "None" | "Ok" | "Err") {
+            return invalid(format!(
+                "binding name conflicts with Rust prelude variant: {name}"
+            ));
+        }
+        scope.bind(name, local)
     }
 
     fn statements(
@@ -226,7 +249,8 @@ impl<'m> Emitter<'m> {
                 let expr = self
                     .expression(value, scope)?
                     .expect(*ty, "local initializer")?;
-                scope.bind(
+                self.bind_local(
+                    scope,
                     name,
                     Local {
                         ty: *ty,
@@ -390,6 +414,35 @@ impl<'m> Emitter<'m> {
                     .expression(value, scope)?
                     .expect(Scalar::F64, "math argument")?;
                 (Scalar::F64, format!("({arg}).{name}()"))
+            }
+            Expr::Extremum { op, args } => {
+                let args = args
+                    .iter()
+                    .map(|arg| {
+                        self.expression(arg, scope)?
+                            .expect(Scalar::F64, "extremum argument")
+                    })
+                    .collect::<Result<Vec<_>>>()?;
+                let (identity, compare, zero) = match op {
+                    Extremum::Min => ("INFINITY", "<", "negative"),
+                    Extremum::Max => ("NEG_INFINITY", ">", "positive"),
+                };
+                let rust = if args.is_empty() {
+                    format!("f64::{identity}")
+                } else {
+                    let args = args.join(", ");
+                    let accumulator = self.fresh_pattern_name("__tsr_extremum_accumulator");
+                    let next = self.fresh_pattern_name("__tsr_extremum_next");
+                    // The array evaluates each argument once, left to right. Rust's intrinsic
+                    // min/max may ignore NaN and does not fix the sign of equal zeros.
+                    format!(
+                        "IntoIterator::into_iter([{args}]).fold(f64::{identity}, |{accumulator}, {next}| {{ \
+                         if {accumulator}.is_nan() || {next}.is_nan() {{ f64::NAN }} \
+                         else if {next} {compare} {accumulator} || ({next} == 0.0 && {accumulator} == 0.0 && {next}.is_sign_{zero}()) {{ {next} }} \
+                         else {{ {accumulator} }} }})"
+                    )
+                };
+                (Scalar::F64, rust)
             }
         };
         Ok(Rendered { ty, rust })

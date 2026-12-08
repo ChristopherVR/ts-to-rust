@@ -210,3 +210,62 @@ test('analyzer directly validates the resolved graph and omits explicit type-onl
   writeFileSync(source, "import { Scalar } from './barrel';\nexport function evaluate(): number { return Scalar; }\n");
   assert.throws(() => analyzeFile(source, tsconfig), /barrel\.ts:2:1: unsupported top-level syntax or module side effect/);
 });
+
+test('native Rust matches JavaScript Math.min/max for all scalar arities and edge values', t => {
+  const dir = scratch(t);
+  const source = `
+export const __tsr_extremum_accumulator = 11;
+export const __tsr_extremum_next = 23;
+export function lower(a: number, b: number, c: number): number { return Math.min(a, b, c); }
+export function upper(a: number, b: number, c: number): number { return Math.max(a, b, c); }
+export function singleton(a: number): number { return Math.min(a); }
+export function emptyMin(): number { return Math.min(); }
+export function emptyMax(): number { return Math.max(); }
+export function nested(a: number, b: number): number { return Math.min(Math.max(a, -0), b); }
+`;
+  writeFileSync(join(dir, 'extrema.ts'), source);
+  successful(compile(dir, 'extrema.ts'));
+  const generated = readFileSync(join(dir, 'output.rs'), 'utf8');
+  assert.match(generated, /\|__tsr_extremum_accumulator_, __tsr_extremum_next_\|/);
+
+  const args = [
+    [-0, 0, -0], [0, -0, 0], [0, 0, 0], [-0, -0, -0],
+    [1, -2, 3], [3, 1, -2], [Number.MAX_VALUE, Number.MIN_VALUE, -Number.MIN_VALUE],
+    [-Infinity, Infinity, 0], [-Infinity, -Infinity, -Infinity], [Infinity, Infinity, Infinity],
+    [NaN, 1, 2], [1, NaN, 2], [1, 2, NaN],
+  ];
+  const number = value => 'f64::from_bits(' + f64Bits(value) + ')';
+  const check = (functionName, values, expected) => {
+    const rust = 'output::' + functionName + '(' + values.map(number).join(', ') + ')';
+    return Number.isNaN(expected) ? 'assert!(' + rust + '.is_nan());'
+      : 'assert_eq!(' + rust + '.to_bits(), ' + f64Bits(expected) + ');';
+  };
+  const checks = args.flatMap(values => [
+    check('lower', values, Math.min(...values)),
+    check('upper', values, Math.max(...values)),
+    check('nested', values.slice(0, 2), Math.min(Math.max(values[0], -0), values[1])),
+  ]);
+  for (const value of [-0, 0, -Infinity, Infinity, NaN]) {
+    checks.push(check('singleton', [value], Math.min(value)));
+  }
+  checks.push(check('emptyMin', [], Math.min()), check('emptyMax', [], Math.max()));
+  writeFileSync(join(dir, 'test.rs'), [
+    '#[allow(dead_code)] mod output;', '#[test] fn extrema() {', ...checks, '}',
+  ].join('\n'));
+  const exe = join(dir, process.platform === 'win32' ? 'check.exe' : 'check');
+  successful(run('rustc', ['--edition', '2021', '--test', 'test.rs', '-o', exe], dir));
+  successful(run(exe, [], dir));
+});
+
+test('wrapper re-exports compile when public constants use ordinary argument names', t => {
+  const dir = scratch(t);
+  writeFileSync(join(dir, 'lib.ts'), 'export function add(n: number): number { return n + 5; }\n');
+  writeFileSync(join(dir, 'main.ts'), "export { add } from './lib';\nexport const arg0 = 14;\n");
+  successful(compile(dir, 'main.ts'));
+  writeFileSync(join(dir, 'test.rs'), [
+    'mod output;', 'fn main() { assert_eq!(output::add(7.0), 12.0); assert_eq!(output::arg0, 14.0); }',
+  ].join('\n'));
+  const exe = join(dir, process.platform === 'win32' ? 'check.exe' : 'check');
+  successful(run('rustc', ['--edition', '2021', 'test.rs', '-o', exe], dir));
+  successful(run(exe, [], dir));
+});

@@ -87,6 +87,10 @@ pub(crate) enum Expr {
         name: Math,
         value: Box<Expr>,
     },
+    Extremum {
+        op: Extremum,
+        args: Vec<Expr>,
+    },
 }
 
 #[derive(Debug, Deserialize)]
@@ -148,3 +152,10 @@ printable!(Binary {
 });
 printable!(Assign { Set => "=", Add => "+=", Sub => "-=", Mul => "*=", Div => "/=", Rem => "%=" });
 printable!(Math { Abs => "abs", Ceil => "ceil", Floor => "floor", Sqrt => "sqrt", Trunc => "trunc" });
+
+#[derive(Clone, Copy, Debug, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub(crate) enum Extremum {
+    Min,
+    Max,
+}
