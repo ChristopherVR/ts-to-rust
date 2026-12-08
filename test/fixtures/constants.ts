@@ -1,4 +1,3 @@
-// Test constants matching typical OOXML scale factors.
-export const TWIPS_PER_INCH = 1440;
-export const PIXELS_PER_INCH = 96;
+export const SIGNAL_STEPS = 240;
+export const SENSOR_RANGE = 16;
 export const EPSILON = 1e-9;

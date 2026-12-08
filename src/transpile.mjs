@@ -6,6 +6,8 @@ const NAME = /^[A-Za-z_][A-Za-z0-9_]*$/u;
 const RESERVED = new Set(('_ as break const continue crate else enum extern false fn for if impl in let loop match mod move mut pub ref return self Self static struct super trait true type unsafe use where while async await dyn abstract become box do final gen macro override priv try typeof unsized virtual yield').split(' '));
 const arithmetic = new Map([[K.PlusToken, '+'], [K.MinusToken, '-'], [K.AsteriskToken, '*'], [K.SlashToken, '/'], [K.PercentToken, '%']]);
 const comparison = new Map([[K.LessThanToken, '<'], [K.LessThanEqualsToken, '<='], [K.GreaterThanToken, '>'], [K.GreaterThanEqualsToken, '>=']]);
+const assignment = new Map([[K.EqualsToken, '='], [K.PlusEqualsToken, '+='], [K.MinusEqualsToken, '-='],
+  [K.AsteriskEqualsToken, '*='], [K.SlashEqualsToken, '/='], [K.PercentEqualsToken, '%=']]);
 const strictEquality = new Map([[K.EqualsEqualsEqualsToken, '=='], [K.ExclamationEqualsEqualsToken, '!=']]);
 const logical = new Map([[K.AmpersandAmpersandToken, '&&'], [K.BarBarToken, '||']]);
 const mathMethods = new Set(['floor', 'ceil', 'abs', 'sqrt', 'trunc']);
@@ -246,17 +248,36 @@ export function transpileFile(input, project) {
     fail(node, 'unsupported expression: ' + K[node.kind]);
   }
 
-  function statementRust(node, locals, result, depth) {
+  function statementRust(node, locals, result, depth, inLoop = false) {
     const indent = '    '.repeat(depth);
+    const block = (child, nestedInLoop = inLoop) => {
+      const nested = new Map(locals);
+      const statements = ts.isBlock(child) ? child.statements : [child];
+      return statements.map(stmt => statementRust(stmt, nested, result, depth + 1, nestedInLoop)).join('\n');
+    };
     if (ts.isVariableStatement(node)) {
       ensureModifiers(node, []);
-      return declarations(node.declarationList).map(decl => {
-        if (!decl.initializer) fail(decl, 'const must have an initializer');
+      const scope = node.declarationList.flags & ts.NodeFlags.BlockScoped;
+      if (scope !== ts.NodeFlags.Const && scope !== ts.NodeFlags.Let) fail(node, 'only const or let local declarations are supported');
+      const mutable = scope === ts.NodeFlags.Let;
+      return node.declarationList.declarations.map(decl => {
+        if (!decl.initializer) fail(decl, 'local must have an initializer');
         const expr = expression(decl.initializer, locals);
         if (decl.type && scalarAnnotation(decl.type, decl) !== expr.type) fail(decl, 'local has the wrong scalar type');
-        const local = bind(decl.name, { type: expr.type }, locals);
-        return indent + 'let ' + local.name + ': ' + local.type + ' = ' + expr.rust + ';';
+        const local = bind(decl.name, { type: expr.type, mutable }, locals);
+        return indent + (mutable ? 'let mut ' : 'let ') + local.name + ': ' + local.type + ' = ' + expr.rust + ';';
       }).join('\n');
+    }
+    if (ts.isExpressionStatement(node) && ts.isBinaryExpression(node.expression)) {
+      const { left, right, operatorToken } = node.expression;
+      const op = assignment.get(operatorToken.kind);
+      const local = ts.isIdentifier(left) && locals.get(checker.getSymbolAtLocation(left));
+      if (!op || !local?.mutable) fail(left, 'assignment requires a mutable scalar let binding in this function');
+      const expr = expression(right, locals);
+      if (expr.type !== local.type || op !== '=' && local.type !== 'f64') {
+        fail(right, 'assignment requires a matching scalar type; arithmetic assignment requires numbers');
+      }
+      return indent + local.name + ' ' + op + ' ' + expr.rust + ';';
     }
     if (ts.isReturnStatement(node)) {
       if (!node.expression) fail(node, 'expected a scalar return value');
@@ -267,13 +288,18 @@ export function transpileFile(input, project) {
     if (ts.isIfStatement(node)) {
       const test = expression(node.expression, locals);
       if (test.type !== 'bool') fail(node.expression, 'if requires a boolean condition');
-      const branch = stmt => {
-        const nested = new Map(locals);
-        return (ts.isBlock(stmt) ? stmt.statements : [stmt]).map(child => statementRust(child, nested, result, depth + 1)).join('\n');
-      };
-      let rust = indent + 'if ' + test.rust + ' {\n' + branch(node.thenStatement) + '\n' + indent + '}';
-      if (node.elseStatement) rust += ' else {\n' + branch(node.elseStatement) + '\n' + indent + '}';
+      let rust = indent + 'if ' + test.rust + ' {\n' + block(node.thenStatement) + '\n' + indent + '}';
+      if (node.elseStatement) rust += ' else {\n' + block(node.elseStatement) + '\n' + indent + '}';
       return rust;
+    }
+    if (ts.isWhileStatement(node)) {
+      const test = expression(node.expression, locals);
+      if (test.type !== 'bool') fail(node.expression, 'while requires a boolean condition');
+      return indent + 'while ' + test.rust + ' {\n' + block(node.statement, true) + '\n' + indent + '}';
+    }
+    if (ts.isBreakStatement(node) || ts.isContinueStatement(node)) {
+      if (!inLoop || node.label) fail(node, 'only unlabelled break/continue inside a supported loop are allowed');
+      return indent + (ts.isBreakStatement(node) ? 'break;' : 'continue;');
     }
     fail(node, 'unsupported statement: ' + K[node.kind]);
   }
