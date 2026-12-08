@@ -108,3 +108,25 @@ test('unsupported typed array semantics fail closed and preserve existing Rust o
     assert.equal(readFileSync(join(root, 'generated.rs'), 'utf8'), 'previous output');
   });
 });
+
+test('emitted function tails and Math.round satisfy strict Clippy without changing outcomes', t => {
+  const { root, write, compile, run } = workspace(t);
+  write('entry.ts',
+    'export function signed(n: number): number { if (n < -1) return n; return ((Math.round(n))); }\n'
+    + 'export function grouped(n: number): number { return ((n + 1) * 2); }\n'
+    + 'export const IDENTITY = (n: number): number => n;\n');
+  success(compile());
+  write('main.rs', [
+    '#[allow(unused_parens, non_snake_case)] mod generated;',
+    'fn main() {',
+    '    assert_eq!(generated::signed(-2.5), -2.5);',
+    '    assert!(generated::signed(-0.5).is_sign_negative());',
+    '    assert_eq!(generated::grouped(2.0), 6.0);',
+    '    assert_eq!(generated::IDENTITY(3.0), 3.0);',
+    '}',
+  ].join('\n'));
+  const executable = join(root, process.platform === 'win32' ? 'native.exe' : 'native');
+  success(run('clippy-driver', ['--edition=2024', '-D', 'clippy::needless_return',
+    '-D', 'clippy::manual_range_contains', 'main.rs', '-o', executable]));
+  success(run(executable, []));
+});

@@ -182,7 +182,15 @@ impl<'m> Emitter<'m> {
                     signature.join(", "),
                 )
                 .expect("writing to a String cannot fail");
-                self.statements(body, &mut scope, *result, 1, false)?;
+                if let Some((Stmt::Return { value }, prefix)) = body.split_last() {
+                    self.statements(prefix, &mut scope, *result, 1, false)?;
+                    let tail = self
+                        .render_expression(value, &scope, false)?
+                        .expect(*result, "return value")?;
+                    self.line(1, &tail);
+                } else {
+                    self.statements(body, &mut scope, *result, 1, false)?;
+                }
                 self.output.push_str("}\n");
             }
         }
@@ -341,6 +349,22 @@ impl<'m> Emitter<'m> {
     }
 
     fn expression(&self, expr: &Expr, scope: &Scopes<'_>) -> Result<Rendered> {
+        self.render_expression(expr, scope, true)
+    }
+
+    fn render_expression(
+        &self,
+        expr: &Expr,
+        scope: &Scopes<'_>,
+        parenthesize: bool,
+    ) -> Result<Rendered> {
+        let wrap = |source: String| {
+            if parenthesize {
+                format!("({source})")
+            } else {
+                source
+            }
+        };
         let (ty, rust) = match expr {
             Expr::Literal { ty, value } => (*ty, literal(*ty, value)?),
             Expr::Variable { name } => {
@@ -357,8 +381,8 @@ impl<'m> Emitter<'m> {
                 (ty, name.clone())
             }
             Expr::Group { value } => {
-                let value = self.expression(value, scope)?;
-                (value.ty, format!("({})", value.rust))
+                let value = self.render_expression(value, scope, parenthesize)?;
+                (value.ty, wrap(value.rust))
             }
             Expr::Unary { op, value } => {
                 let ty = if *op == Unary::Not {
@@ -374,7 +398,7 @@ impl<'m> Emitter<'m> {
                 } else {
                     "!"
                 };
-                (ty, format!("({operator}{value})"))
+                (ty, wrap(format!("{operator}{value}")))
             }
             Expr::Binary { op, left, right } => {
                 let left = self.expression(left, scope)?;
@@ -397,7 +421,7 @@ impl<'m> Emitter<'m> {
                 let right = self
                     .expression(right, scope)?
                     .expect(operand, "right operand")?;
-                (result, format!("({left} {op} {right})"))
+                (result, wrap(format!("{left} {op} {right}")))
             }
             Expr::Conditional { test, yes, no } => {
                 let test = self
@@ -409,7 +433,7 @@ impl<'m> Emitter<'m> {
                     .expect(yes.ty, "conditional branch")?;
                 (
                     yes.ty,
-                    format!("(if {test} {{ {} }} else {{ {no} }})", yes.rust),
+                    wrap(format!("if {test} {{ {} }} else {{ {no} }}", yes.rust)),
                 )
             }
             Expr::Call { name, args } => {
@@ -441,7 +465,7 @@ impl<'m> Emitter<'m> {
                 let value = self
                     .expression(input, scope)?
                     .expect(Scalar::Bytes, "byte input")?;
-                (Scalar::F64, format!("(({value}).len() as f64)"))
+                (Scalar::F64, wrap(format!("({value}).len() as f64")))
             }
             Expr::ByteAt { input, index } => {
                 let input = self
@@ -468,9 +492,9 @@ impl<'m> Emitter<'m> {
                 let binding = self.fresh_local_name("__tsr_byte_value", scope);
                 (
                     Scalar::F64,
-                    format!(
-                        "(match {value} {{ ::core::option::Option::Some({binding}) => {binding}, ::core::option::Option::None => {default} }})"
-                    ),
+                    wrap(format!(
+                        "match {value} {{ ::core::option::Option::Some({binding}) => {binding}, ::core::option::Option::None => {default} }}"
+                    )),
                 )
             }
             Expr::ByteCompare { op, left, right } => {
@@ -484,7 +508,7 @@ impl<'m> Emitter<'m> {
                 };
                 let left = optional(self.expression(left, scope)?)?;
                 let right = optional(self.expression(right, scope)?)?;
-                (Scalar::Bool, format!("({left} {op} {right})"))
+                (Scalar::Bool, wrap(format!("{left} {op} {right}")))
             }
             Expr::Math { name, value } => {
                 let arg = self
@@ -497,7 +521,7 @@ impl<'m> Emitter<'m> {
                     // Compare the fractional part instead of adding 0.5 before rounding.
                     format!(
                         "{{ let {number} = {arg}; if !{number}.is_finite() || {number} == 0.0 {{ {number} }} \
-                         else if {number} >= -0.5 && {number} < 0.0 {{ -0.0_f64 }} \
+                         else if (-0.5..0.0).contains(&{number}) {{ -0.0_f64 }} \
                          else {{ let {floor} = {number}.floor(); \
                          if {number} - {floor} < 0.5 {{ {floor} }} else {{ {floor} + 1.0 }} }} }}"
                     )
