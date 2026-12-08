@@ -105,9 +105,9 @@ fn emit(items: &[Value]) -> Result<String> {
     ts_to_rust_emit::compile(&input).map_err(|error| error.to_string())
 }
 
-fn references(ir: &Value) -> BTreeSet<&str> {
+fn references(items: &[Value]) -> BTreeSet<&str> {
     let mut found = BTreeSet::new();
-    let mut pending = vec![ir];
+    let mut pending: Vec<_> = items.iter().collect();
     while let Some(value) = pending.pop() {
         match value {
             Value::Array(items) => pending.extend(items),
@@ -148,7 +148,7 @@ fn reachable_items(items: &[Value]) -> BTreeSet<usize> {
     while let Some(index) = pending.pop() {
         if used.insert(index) {
             pending.extend(
-                references(&items[index])
+                references(&items[index..=index])
                     .into_iter()
                     .filter_map(|name| by_name.get(name).copied()),
             );
@@ -336,22 +336,16 @@ impl Frontend<'_> {
                         ir_params.push(json!({"name": ir_name, "type": ty.name()}));
                     }
                     let block = field(declaration.node, "body")?;
-                    let items = children(block);
-                    if items.len() != 1 || items[0].kind() != "return_statement" {
-                        return fail(
-                            block,
-                            "scalar functions require exactly one return statement",
-                        );
-                    }
-                    let value = single_child(items[0])?;
-                    let lowered = expressions::lower(value, source, &locals, &imported, 0)?;
-                    if lowered.0 != *result {
-                        return fail(
-                            value,
-                            "return expression does not match its scalar annotation",
-                        );
-                    }
-                    let referenced = references(&lowered.1);
+                    let mut body =
+                        lower_function_body(block, source, &mut locals, &imported, *result)?;
+                    let referenced = references(&body);
+                    let unused: BTreeSet<_> = body
+                        .iter()
+                        .filter(|stmt| stmt["kind"] == "let")
+                        .filter_map(|stmt| stmt["name"].as_str())
+                        .filter(|name| !referenced.contains(name))
+                        .map(str::to_owned)
+                        .collect();
                     for parameter in &mut ir_params {
                         if let Some(name) = parameter["name"].as_str()
                             && !referenced.contains(name)
@@ -359,14 +353,94 @@ impl Frontend<'_> {
                             parameter["name"] = json!(format!("_{name}"));
                         }
                     }
+                    for statement in &mut body {
+                        if let Some(name) = statement["name"].as_str()
+                            && unused.contains(name)
+                        {
+                            statement["name"] = json!(format!("_{name}"));
+                        }
+                    }
                     json!({"kind": "function", "name": symbol.ir_name, "params": ir_params, "result": result.name(),
-                        "body": [{"kind": "return", "value": lowered.1}], "exported": exported})
+                        "body": body, "exported": exported})
                 }
             };
             self.items.push(ir);
         }
         Ok(exports)
     }
+}
+
+fn lower_function_body(
+    block: Node<'_>,
+    source: &str,
+    locals: &mut Symbols,
+    globals: &Symbols,
+    result: Ty,
+) -> Result<Vec<Value>> {
+    let items = children(block);
+    let Some((last, declarations)) = items.split_last() else {
+        return fail(block, "scalar functions require a final return statement");
+    };
+    if last.kind() != "return_statement" || declarations.len() > 32 {
+        return fail(
+            block,
+            "scalar functions require up to 32 const statements and a final return",
+        );
+    }
+
+    let mut body = Vec::new();
+    for statement in declarations {
+        if statement.kind() != "lexical_declaration"
+            || text(field(*statement, "kind")?, source)? != "const"
+        {
+            return fail(
+                *statement,
+                "only scalar const declarations may precede the return",
+            );
+        }
+        let item = single_child(*statement)?;
+        if item.kind() != "variable_declarator" {
+            return fail(item, "unsupported local scalar const");
+        }
+        let name = identifier(field(item, "name")?, source)?;
+        // Without lexical predeclaration, a name in its temporal dead zone
+        // must not resolve to an earlier binding or the unshadowed Math object.
+        if name == "Math" || globals.contains_key(name) || locals.contains_key(name) {
+            return fail(item, "shadowing bindings with local const is not supported");
+        }
+        let (ty, value) = expressions::lower(field(item, "value")?, source, locals, globals, 0)?;
+        if let Some(declared) = item.child_by_field_name("type")
+            && annotation(declared, source)? != ty
+        {
+            return fail(
+                item,
+                "local const annotation does not match its initializer",
+            );
+        }
+        let ir_name = format!("{INTERNAL}local_{}", body.len());
+        body.push(json!({"kind": "let", "name": ir_name, "type": ty.name(),
+                         "mutable": false, "value": value}));
+        insert(
+            locals,
+            name,
+            Symbol {
+                ir_name,
+                shape: Shape::Value(ty),
+            },
+            item,
+        )?;
+    }
+
+    let value = single_child(*last)?;
+    let lowered = expressions::lower(value, source, locals, globals, 0)?;
+    if lowered.0 != result {
+        return fail(
+            value,
+            "return expression does not match its scalar annotation",
+        );
+    }
+    body.push(json!({"kind": "return", "value": lowered.1}));
+    Ok(body)
 }
 
 fn parse_declaration<'a>(

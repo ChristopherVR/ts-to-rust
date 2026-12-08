@@ -90,6 +90,48 @@ pub(super) fn lower(
             {
                 return fail(node, "unsupported generic, optional or dynamic call");
             }
+            if target.kind() == "member_expression" {
+                let receiver = field(target, "object")?;
+                let property = field(target, "property")?;
+                if receiver.kind() != "identifier"
+                    || text(receiver, source)? != "Math"
+                    || locals.contains_key("Math")
+                    || globals.contains_key("Math")
+                    || children(target) != [receiver, property]
+                    || super::has_token(target, "?.")
+                {
+                    return fail(
+                        target,
+                        "only direct calls to unshadowed Math intrinsics are supported",
+                    );
+                }
+                let name = text(property, source)?;
+                let arguments = children(args_node);
+                if !matches!(name, "min" | "max") {
+                    if !matches!(name, "abs" | "ceil" | "floor" | "round" | "sqrt" | "trunc") {
+                        return fail(property, "unsupported native Math intrinsic");
+                    }
+                    if arguments.len() != 1 {
+                        return fail(args_node, "Math intrinsic requires one numeric argument");
+                    }
+                }
+                let mut values = arguments
+                    .into_iter()
+                    .map(|arg| {
+                        let (ty, value) = visit(arg)?;
+                        if ty != Ty::Number {
+                            return fail(arg, "Math intrinsic arguments must be numeric");
+                        }
+                        Ok(value)
+                    })
+                    .collect::<Result<Vec<_>>>()?;
+                let lowered = if matches!(name, "min" | "max") {
+                    json!({"kind": "extremum", "op": name, "args": values})
+                } else {
+                    json!({"kind": "math", "name": name, "value": values.remove(0)})
+                };
+                return Ok((Ty::Number, lowered));
+            }
             let name = identifier(target, source)?;
             let binding = locals
                 .get(name)

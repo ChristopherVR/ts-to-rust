@@ -424,8 +424,134 @@ fn compiles_and_links_explicit_cross_module_scalar_symbols_without_node() {
 }
 
 #[test]
+fn evaluates_math_intrinsics_with_cross_module_constants_and_immutable_locals() {
+    let fixture = Fixture::create(&[
+        ("tsconfig.json", r#"{"files":["main.ts"]}"#),
+        ("constants.ts", "export const SCALE = 2;"),
+        (
+            "main.ts",
+            r#"
+            import { SCALE } from './constants.js';
+            export function rounded(value: number): number {
+                const scaled: number = value * SCALE;
+                const delta = Math.abs(scaled);
+                const usedButDiscarded = Math.ceil(delta);
+                return Math.round(scaled) / SCALE;
+            }
+            export function minimum(a: number, b: number): number { return Math.min(a, b, 8); }
+            export function maximum(a: number, b: number): number { return Math.max(a, b, -8); }
+            export function identities(): boolean { return Math.min() > 0 && Math.max() < 0; }
+            export function bounded(a: number): number {
+                return Math.floor(Math.sqrt(Math.abs(a))) + Math.trunc(a);
+            }
+            "#,
+        ),
+        (
+            "harness.rs",
+            r#"mod generated;
+            fn main() {
+                assert_eq!(generated::rounded(1.25), 1.5);
+                assert_eq!(generated::rounded(-1.25), -1.0);
+                assert_eq!(generated::rounded(-0.25).to_bits(), (-0.0_f64).to_bits());
+                assert!(generated::rounded(f64::NAN).is_nan());
+                assert_eq!(generated::rounded(f64::INFINITY), f64::INFINITY);
+                assert_eq!(generated::minimum(10.0, 11.0), 8.0);
+                assert_eq!(generated::minimum(0.0, -0.0).to_bits(), (-0.0_f64).to_bits());
+                assert!(generated::minimum(f64::NAN, 5.0).is_nan());
+                assert_eq!(generated::maximum(-10.0, -11.0), -8.0);
+                assert_eq!(generated::maximum(-0.0, 0.0).to_bits(), 0.0_f64.to_bits());
+                assert!(generated::maximum(5.0, f64::NAN).is_nan());
+                assert!(generated::identities());
+                assert_eq!(generated::bounded(-7.9), -5.0);
+            }"#,
+        ),
+    ]);
+    let output = fixture
+        .command("tsconfig.json")
+        .args(["--entry", "main.ts", "--output", "generated.rs"])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let native = fixture.0.join(if cfg!(windows) {
+        "harness.exe"
+    } else {
+        "harness"
+    });
+    let rustc = Command::new("rustc")
+        .current_dir(&fixture.0)
+        .args(["--edition=2024", "-D", "warnings", "harness.rs", "-o"])
+        .arg(&native)
+        .output()
+        .unwrap();
+    assert!(
+        rustc.status.success(),
+        "{}",
+        String::from_utf8_lossy(&rustc.stderr)
+    );
+    assert!(
+        Command::new(native)
+            .env("PATH", fixture.0.join("no-node"))
+            .status()
+            .unwrap()
+            .success()
+    );
+}
+
+#[test]
 fn scalar_semantic_failures_do_not_create_or_overwrite_rust_output() {
     let cases = [
+        (
+            "wrong math arity",
+            "export function wrong(): number { return Math.sqrt(); }",
+            "",
+            "one numeric argument",
+        ),
+        (
+            "wrong math type",
+            "export function wrong(): number { return Math.min(true, 2); }",
+            "",
+            "must be numeric",
+        ),
+        (
+            "shadowed math",
+            "export function wrong(Math: number): number { return Math.floor(2); }",
+            "",
+            "unshadowed Math",
+        ),
+        (
+            "optional math",
+            "export function wrong(): number { return Math?.floor(2); }",
+            "",
+            "unshadowed Math",
+        ),
+        (
+            "unsupported math",
+            "export function wrong(): number { return Math.random(); }",
+            "",
+            "unsupported native Math",
+        ),
+        (
+            "local const self-reference",
+            "export function wrong(): number { const n = n; return n; }",
+            "",
+            "unknown scalar binding",
+        ),
+        (
+            "local const shadows builtin",
+            "export function wrong(): number { const n = Math.floor(2); const Math = 1; return n; }",
+            "",
+            "shadowing bindings",
+        ),
+        (
+            "local const annotation mismatch",
+            "export function wrong(): number { const n: boolean = 2; return 1; }",
+            "",
+            "local const annotation",
+        ),
         (
             "legacy numeric syntax",
             "export const invalid = 012;",
@@ -476,9 +602,9 @@ fn scalar_semantic_failures_do_not_create_or_overwrite_rust_output() {
         ),
         (
             "unhandled syntax",
-            "export function wrong(a: number): number { const n: number = 1; return n + a; }",
+            "export function wrong(a: number): number { let n: number = 1; return n + a; }",
             "",
-            "exactly one return",
+            "only scalar const declarations",
         ),
         (
             "unsupported async",
