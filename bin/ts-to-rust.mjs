@@ -1,31 +1,54 @@
 #!/usr/bin/env node
+import { spawnSync } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { renameSync, unlinkSync, writeFileSync } from 'node:fs';
 import { basename, dirname, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
-import { transpileFile } from '../src/transpile.mjs';
+import { analyzeFile } from '../src/transpile.mjs';
 
-const usage = 'Usage: ts-to-rust [--project tsconfig.json] --input file.ts --output file.rs';
+const root = fileURLToPath(new URL('..', import.meta.url));
+const usage = 'Usage: ts-to-rust [--project tsconfig.json] [--emitter path] --input file.ts --output file.rs';
+const maximumBytes = 16 * 1024 * 1024;
+
+function emitNative(ir, explicit) {
+  const input = JSON.stringify(ir);
+  if (Buffer.byteLength(input) > maximumBytes) throw new Error('Compiler input exceeds the intermediate representation limit.');
+  const target = resolve(root, 'target');
+  const executable = explicit && resolve(explicit);
+  const options = { encoding: 'utf8', timeout: 120000, maxBuffer: maximumBytes, windowsHide: true };
+  const result = executable
+    ? spawnSync(executable, [], { ...options, input })
+    : spawnSync('cargo', ['run', '--quiet', '--locked', '--manifest-path', resolve(root, 'Cargo.toml'),
+        '--target-dir', target, '--bin', 'ts-to-rust-emit'], { ...options, input, cwd: root });
+  if (result.error) throw result.error;
+  if (result.status !== 0) throw new Error(result.stderr?.trim() || 'Native Rust emission failed.');
+  if (!result.stdout?.trim()) throw new Error('The native emitter returned no Rust source.');
+  return result.stdout;
+}
+
+function writeAtomically(output, content) {
+  const temp = resolve(dirname(output), '.' + basename(output) + '.' + randomUUID() + '.tmp');
+  try {
+    writeFileSync(temp, content, { encoding: 'utf8', flag: 'wx' });
+    renameSync(temp, output);
+  } finally {
+    try { unlinkSync(temp); } catch (error) { if (error.code !== 'ENOENT') throw error; }
+  }
+}
 
 try {
   const { values } = parseArgs({
-    options: { input: { type: 'string' }, output: { type: 'string' }, project: { type: 'string' }, help: { type: 'boolean' } },
+    options: { input: { type: 'string' }, output: { type: 'string' }, project: { type: 'string' },
+      emitter: { type: 'string' }, help: { type: 'boolean' } },
   });
-  if (values.help) {
-    console.log(usage);
-  } else {
+  if (values.help) console.log(usage);
+  else {
     if (!values.input?.endsWith('.ts') || values.input.endsWith('.d.ts') || !values.output?.endsWith('.rs')) {
       throw new Error(usage);
     }
-    const output = resolve(values.output);
-    const rust = transpileFile(resolve(values.input), values.project && resolve(values.project));
-    const temp = resolve(dirname(output), '.' + basename(output) + '.' + randomUUID() + '.tmp');
-    try {
-      writeFileSync(temp, rust, { encoding: 'utf8', flag: 'wx' });
-      renameSync(temp, output);
-    } finally {
-      try { unlinkSync(temp); } catch (error) { if (error.code !== 'ENOENT') throw error; }
-    }
+    const ir = analyzeFile(resolve(values.input), values.project && resolve(values.project));
+    writeAtomically(resolve(values.output), emitNative(ir, values.emitter));
   }
 } catch (error) {
   console.error(error.message);
