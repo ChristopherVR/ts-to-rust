@@ -5,6 +5,11 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::{fs, path::PathBuf};
 use ts_to_rust_emit::compile;
 
+#[path = "backend/boundary.rs"]
+mod boundary;
+#[path = "backend/runtime.rs"]
+mod runtime;
+
 fn compile_json(value: &Value) -> Result<String, ts_to_rust_emit::CompileError> {
     compile(value.to_string().as_bytes())
 }
@@ -151,27 +156,10 @@ fn native_binary_compiles_and_runs_linked_functions_and_control_flow() {
     let cli_stdout = run_backend(&input).0;
     let generated = String::from_utf8(cli_stdout).expect("Rust source is UTF-8");
     assert_eq!(generated, compile_json(&input).unwrap());
-    let scratch = Scratch::new();
-    let path = scratch.0.join("driver.rs");
-    let executable = scratch.0.join(if cfg!(windows) {
-        "driver.exe"
-    } else {
-        "driver"
-    });
-    fs::write(&path, generated + "fn main() { assert_eq!(runTicks(8.0), 8.0); assert_eq!(runTicks(0.0).to_bits(), (-0.0_f64).to_bits()); }").unwrap();
-    let compiler = Command::new("rustc")
-        .args(["--edition", "2024"])
-        .arg(path)
-        .arg("-o")
-        .arg(&executable)
-        .output()
-        .expect("rustc starts");
-    assert!(
-        compiler.status.success(),
-        "{}",
-        String::from_utf8_lossy(&compiler.stderr)
+    compile_and_run(
+        &generated,
+        "fn main() { assert_eq!(generated::runTicks(8.0), 8.0); assert_eq!(generated::runTicks(0.0).to_bits(), (-0.0_f64).to_bits()); }",
     );
-    assert!(Command::new(executable).status().unwrap().success());
 }
 
 #[test]
@@ -182,19 +170,55 @@ fn binary_reports_bad_ir_and_emits_no_partial_stdout() {
     assert!(String::from_utf8_lossy(&stderr).contains("invalid f64 literal"));
 }
 
+fn compile_and_run(generated: &str, driver: &str) {
+    let scratch = Scratch::new();
+    fs::write(scratch.0.join("generated.rs"), generated).unwrap();
+    fs::write(
+        scratch.0.join("driver.rs"),
+        format!(
+            "mod generated;
+{driver}"
+        ),
+    )
+    .unwrap();
+    let executable = scratch.0.join(if cfg!(windows) {
+        "driver.exe"
+    } else {
+        "driver"
+    });
+    let compiler = Command::new("rustc")
+        .current_dir(&scratch.0)
+        .args(["--edition", "2024", "driver.rs", "-o"])
+        .arg(&executable)
+        .output()
+        .expect("rustc starts");
+    assert!(
+        compiler.status.success(),
+        "{}",
+        String::from_utf8_lossy(&compiler.stderr)
+    );
+    let result = Command::new(executable)
+        .output()
+        .expect("generated program starts");
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+}
+
 fn run_backend(input: &Value) -> (Vec<u8>, Vec<u8>, bool) {
+    run_backend_bytes(input.to_string().as_bytes())
+}
+
+fn run_backend_bytes(input: &[u8]) -> (Vec<u8>, Vec<u8>, bool) {
     let mut child = Command::new(env!("CARGO_BIN_EXE_ts-to-rust-emit"))
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
         .expect("backend starts");
-    child
-        .stdin
-        .take()
-        .unwrap()
-        .write_all(input.to_string().as_bytes())
-        .unwrap();
+    child.stdin.take().unwrap().write_all(input).unwrap();
     let output = child.wait_with_output().unwrap();
     (output.stdout, output.stderr, output.status.success())
 }
