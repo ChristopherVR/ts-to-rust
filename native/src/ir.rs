@@ -151,7 +151,7 @@ printable!(Binary {
     And => "&&", Or => "||",
 });
 printable!(Assign { Set => "=", Add => "+=", Sub => "-=", Mul => "*=", Div => "/=", Rem => "%=" });
-printable!(Math { Abs => "abs", Ceil => "ceil", Floor => "floor", Sqrt => "sqrt", Trunc => "trunc" });
+printable!(Math { Abs => "abs", Ceil => "ceil", Floor => "floor", Sqrt => "sqrt", Trunc => "trunc", Round => "round" });
 
 #[derive(Clone, Copy, Debug, Deserialize)]
 #[serde(rename_all = "lowercase")]

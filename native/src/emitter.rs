@@ -1,5 +1,7 @@
 use crate::CompileError;
-use crate::ir::{Assign, Binary, Expr, Extremum, Item, Module, Parameter, Scalar, Stmt, Unary};
+use crate::ir::{
+    Assign, Binary, Expr, Extremum, Item, Math, Module, Parameter, Scalar, Stmt, Unary,
+};
 use std::collections::HashMap;
 use std::fmt::Write as _;
 
@@ -413,7 +415,21 @@ impl<'m> Emitter<'m> {
                 let arg = self
                     .expression(value, scope)?
                     .expect(Scalar::F64, "math argument")?;
-                (Scalar::F64, format!("({arg}).{name}()"))
+                let rust = if *name == Math::Round {
+                    let number = self.fresh_pattern_name("__tsr_round_number");
+                    let floor = self.fresh_pattern_name("__tsr_round_floor");
+                    // ECMA-262 Math.round: ties toward +infinity, and negative zero on [-0.5, 0).
+                    // Compare the fractional part instead of adding 0.5 before rounding.
+                    format!(
+                        "{{ let {number} = {arg}; if !{number}.is_finite() || {number} == 0.0 {{ {number} }} \
+                         else if {number} >= -0.5 && {number} < 0.0 {{ -0.0_f64 }} \
+                         else {{ let {floor} = {number}.floor(); \
+                         if {number} - {floor} < 0.5 {{ {floor} }} else {{ {floor} + 1.0 }} }} }}"
+                    )
+                } else {
+                    format!("({arg}).{name}()")
+                };
+                (Scalar::F64, rust)
             }
             Expr::Extremum { op, args } => {
                 let args = args

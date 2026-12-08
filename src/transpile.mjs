@@ -11,7 +11,7 @@ const assignment = new Map([[K.EqualsToken, '='], [K.PlusEqualsToken, '+='], [K.
   [K.AsteriskEqualsToken, '*='], [K.SlashEqualsToken, '/='], [K.PercentEqualsToken, '%=']]);
 const strictEquality = new Map([[K.EqualsEqualsEqualsToken, '==='], [K.ExclamationEqualsEqualsToken, '!==']]);
 const logical = new Map([[K.AmpersandAmpersandToken, '&&'], [K.BarBarToken, '||']]);
-const mathMethods = new Set(['floor', 'ceil', 'abs', 'sqrt', 'trunc']);
+const mathMethods = new Set(['floor', 'ceil', 'abs', 'sqrt', 'trunc', 'round']);
 const extrema = new Set(['min', 'max']);
 const commonJsWrapperBindings = new Set(['exports', 'module', 'require', '__filename', '__dirname', 'Object']);
 

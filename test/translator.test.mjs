@@ -269,3 +269,40 @@ test('wrapper re-exports compile when public constants use ordinary argument nam
   successful(run('rustc', ['--edition', '2021', 'test.rs', '-o', exe], dir));
   successful(run(exe, [], dir));
 });
+
+test('native rounding matches Math.round around half ties and the precision boundary', t => {
+  const dir = scratch(t);
+  writeFileSync(join(dir, 'round.ts'), [
+    'export const __tsr_round_number = 4;',
+    'export const __tsr_round_floor = 7;',
+    'export function round(x: number): number { return Math.round(x); }',
+    'export function shifted(x: number): number { return Math.round(x * 0.5); }',
+  ].join('\n'));
+  successful(compile(dir, 'round.ts'));
+
+  const cell = new DataView(new ArrayBuffer(8));
+  const adjacent = (value, offset) => {
+    cell.setFloat64(0, value);
+    cell.setBigUint64(0, cell.getBigUint64(0) + BigInt(offset));
+    return cell.getFloat64(0);
+  };
+  const cases = [
+    -0, 0, -Number.MIN_VALUE, Number.MIN_VALUE,
+    -Number.MAX_VALUE, Number.MAX_VALUE, -Infinity, Infinity, NaN,
+    ...[-4503599627370495.5, -1000.5, -2.5, -1.5, -0.5, 0.5, 1.5, 2.5, 1000.5, 4503599627370495.5]
+      .flatMap(x => [-1, 0, 1].map(offset => adjacent(x, offset))),
+  ];
+  const checks = cases.flatMap(x => [
+    ['round', Math.round(x)], ['shifted', Math.round(x * 0.5)],
+  ].map(([name, expected]) => {
+    const rust = 'output::' + name + '(f64::from_bits(' + f64Bits(x) + '))';
+    return Number.isNaN(expected) ? 'assert!(' + rust + '.is_nan());'
+      : 'assert_eq!(' + rust + '.to_bits(), ' + f64Bits(expected) + ');';
+  }));
+  writeFileSync(join(dir, 'test.rs'), [
+    '#[allow(dead_code)] mod output;', '#[test] fn round_parity() {', ...checks, '}',
+  ].join('\n'));
+  const exe = join(dir, process.platform === 'win32' ? 'check.exe' : 'check');
+  successful(run('rustc', ['--edition', '2021', '--test', 'test.rs', '-o', exe], dir));
+  successful(run(exe, [], dir));
+});
