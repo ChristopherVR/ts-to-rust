@@ -114,6 +114,8 @@ test('emitted function tails and Math.round satisfy strict Clippy without changi
   write('entry.ts',
     'export function signed(n: number): number { if (n < -1) return n; return ((Math.round(n))); }\n'
     + 'export function grouped(n: number): number { return ((n + 1) * 2); }\n'
+    + 'export function quantize(value: number, step: number): number { return Math.round(value * step) / step; }\n'
+    + 'export function marker(bytes: Uint8Array): boolean { return bytes[0] === 7; }\n'
     + 'export const IDENTITY = (n: number): number => n;\n');
   success(compile());
   write('main.rs', [
@@ -122,6 +124,9 @@ test('emitted function tails and Math.round satisfy strict Clippy without changi
     '    assert_eq!(generated::signed(-2.5), -2.5);',
     '    assert!(generated::signed(-0.5).is_sign_negative());',
     '    assert_eq!(generated::grouped(2.0), 6.0);',
+    '    assert_eq!(generated::quantize(1.375, 4.0), 1.5);',
+    '    assert!(generated::marker(&[7]));',
+    '    assert!(!generated::marker(&[]));',
     '    assert_eq!(generated::IDENTITY(3.0), 3.0);',
     '}',
   ].join('\n'));

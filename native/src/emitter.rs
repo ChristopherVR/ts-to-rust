@@ -365,6 +365,14 @@ impl<'m> Emitter<'m> {
                 source
             }
         };
+        let binary_source = |left: String, op: Binary, right: String| {
+            // A leading block in an ungrouped tail can be parsed as a statement.
+            if !parenthesize && left.starts_with('{') {
+                format!("({left}) {op} {right}")
+            } else {
+                wrap(format!("{left} {op} {right}"))
+            }
+        };
         let (ty, rust) = match expr {
             Expr::Literal { ty, value } => (*ty, literal(*ty, value)?),
             Expr::Variable { name } => {
@@ -421,7 +429,7 @@ impl<'m> Emitter<'m> {
                 let right = self
                     .expression(right, scope)?
                     .expect(operand, "right operand")?;
-                (result, wrap(format!("{left} {op} {right}")))
+                (result, binary_source(left, *op, right))
             }
             Expr::Conditional { test, yes, no } => {
                 let test = self
@@ -508,7 +516,7 @@ impl<'m> Emitter<'m> {
                 };
                 let left = optional(self.expression(left, scope)?)?;
                 let right = optional(self.expression(right, scope)?)?;
-                (Scalar::Bool, wrap(format!("{left} {op} {right}")))
+                (Scalar::Bool, binary_source(left, *op, right))
             }
             Expr::Math { name, value } => {
                 let arg = self
