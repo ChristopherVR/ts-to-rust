@@ -26,7 +26,7 @@ pub(super) fn lower(
                 .get(name)
                 .or_else(|| globals.get(name))
                 .ok_or_else(|| located(node, &format!("unknown scalar binding: {name}")))?;
-            let Shape::Value(ty) = symbol.shape else {
+            let Shape::Value(Some(ty)) = symbol.shape else {
                 return fail(
                     node,
                     "function values are outside the scalar compiler boundary",

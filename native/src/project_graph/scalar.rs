@@ -29,7 +29,7 @@ impl Ty {
 
 #[derive(Clone)]
 enum Shape {
-    Value(Ty),
+    Value(Option<Ty>),
     Function {
         params: Vec<(String, Ty)>,
         result: Ty,
@@ -59,6 +59,7 @@ struct Frontend<'a> {
     active: BTreeSet<PathBuf>,
     compiled: BTreeMap<PathBuf, Symbols>,
     items: Vec<Value>,
+    constants: BTreeMap<String, (Ty, String)>,
     module_count: usize,
 }
 
@@ -79,6 +80,7 @@ pub fn compile(root: &Path, project: &Path, entry: &Path) -> Result<String> {
         active: BTreeSet::new(),
         compiled: BTreeMap::new(),
         items: Vec::new(),
+        constants: BTreeMap::new(),
         module_count: 0,
     };
     if frontend.module(&path, true)?.is_empty() {
@@ -285,6 +287,30 @@ impl Frontend<'_> {
                 return fail(item, "native scalar declaration limit exceeded");
             }
         }
+        // Only imported values and earlier module consts are initialized here.
+        // Function bodies are checked later against the full lexical scope.
+        for declaration in &mut declarations {
+            if let Shape::Value(expected) = &mut declaration.shape {
+                let initializer = field(declaration.node, "value")?;
+                let (ty, value) = constant(initializer, source, &imported, &self.constants, 0)?;
+                if expected.is_some_and(|expected| expected != ty) {
+                    return fail(
+                        declaration.node,
+                        "constant annotation does not match its initializer",
+                    );
+                }
+                *expected = Some(ty);
+                let ir_name = dependency_id
+                    .map(|id| format!("{INTERNAL}{id}_{}", declaration.name))
+                    .unwrap_or_else(|| declaration.name.clone());
+                let symbol = Symbol {
+                    ir_name: ir_name.clone(),
+                    shape: Shape::Value(Some(ty)),
+                };
+                insert(&mut imported, &declaration.name, symbol, declaration.node)?;
+                self.constants.insert(ir_name, (ty, value));
+            }
+        }
         for declaration in &declarations {
             let ir_name = dependency_id
                 .map(|id| format!("{INTERNAL}{id}_{}", declaration.name))
@@ -293,12 +319,14 @@ impl Frontend<'_> {
                 ir_name,
                 shape: declaration.shape.clone(),
             };
-            insert(
-                &mut imported,
-                &declaration.name,
-                symbol.clone(),
-                declaration.node,
-            )?;
+            if matches!(declaration.shape, Shape::Function { .. }) {
+                insert(
+                    &mut imported,
+                    &declaration.name,
+                    symbol.clone(),
+                    declaration.node,
+                )?;
+            }
             if declaration.public {
                 exports.insert(declaration.name.clone(), symbol);
             }
@@ -309,15 +337,12 @@ impl Frontend<'_> {
                 .ok_or("missing registered declaration")?;
             let exported = declaration.public && dependency_id.is_none();
             let ir = match &symbol.shape {
-                Shape::Value(ty) => {
-                    let literal = constant(field(declaration.node, "value")?, source)?;
-                    if literal.0 != *ty {
-                        return fail(
-                            declaration.node,
-                            "constant annotation does not match its literal",
-                        );
-                    }
-                    json!({"kind": "constant", "name": symbol.ir_name, "type": ty.name(), "value": literal.1, "exported": exported})
+                Shape::Value(_) => {
+                    let (ty, value) = self
+                        .constants
+                        .get(&symbol.ir_name)
+                        .ok_or("missing checked constant value")?;
+                    json!({"kind": "constant", "name": symbol.ir_name, "type": ty.name(), "value": literal(*ty, value.clone()).1, "exported": exported})
                 }
                 Shape::Function { params, result } => {
                     let mut locals = Symbols::new();
@@ -329,7 +354,7 @@ impl Frontend<'_> {
                             name,
                             Symbol {
                                 ir_name: ir_name.clone(),
-                                shape: Shape::Value(*ty),
+                                shape: Shape::Value(Some(*ty)),
                             },
                             declaration.node,
                         )?;
@@ -377,6 +402,16 @@ fn lower_function_body(
     globals: &Symbols,
     result: Ty,
 ) -> Result<Vec<Value>> {
+    if block.kind() != "statement_block" {
+        let (actual, value) = expressions::lower(block, source, locals, globals, 0)?;
+        if actual != result {
+            return fail(
+                block,
+                "return expression does not match its scalar annotation",
+            );
+        }
+        return Ok(vec![json!({"kind": "return", "value": value})]);
+    }
     let items = children(block);
     let Some((last, declarations)) = items.split_last() else {
         return fail(block, "scalar functions require a final return statement");
@@ -425,7 +460,7 @@ fn lower_function_body(
             name,
             Symbol {
                 ir_name,
-                shape: Shape::Value(ty),
+                shape: Shape::Value(Some(ty)),
             },
             item,
         )?;
@@ -451,46 +486,8 @@ fn parse_declaration<'a>(
 ) -> Result<()> {
     match node.kind() {
         "function_declaration" => {
-            if has_token(node, "async") || node.child_by_field_name("type_parameters").is_some() {
-                return fail(
-                    node,
-                    "async and generic functions are outside the native scalar boundary",
-                );
-            }
             let name = identifier(field(node, "name")?, source)?.to_owned();
-            let result = annotation(field(node, "return_type")?, source)?;
-            let params = children(field(node, "parameters")?)
-                .into_iter()
-                .map(|parameter| {
-                    if parameter.kind() != "required_parameter"
-                        || parameter.child_by_field_name("value").is_some()
-                        || parameter.child_by_field_name("decorator").is_some()
-                    {
-                        return fail(
-                            parameter,
-                            "only required named scalar parameters are supported",
-                        );
-                    }
-                    let binding = parameter
-                        .child_by_field_name("pattern")
-                        .or_else(|| parameter.child_by_field_name("name"))
-                        .ok_or_else(|| {
-                            located(parameter, "missing required scalar parameter name")
-                        })?;
-                    let annotated = field(parameter, "type")?;
-                    if children(parameter) != [binding, annotated] {
-                        return fail(parameter, "unsupported scalar parameter modifier");
-                    }
-                    let name = identifier(binding, source)?.to_owned();
-                    Ok((name, annotation(annotated, source)?))
-                })
-                .collect::<Result<Vec<_>>>()?;
-            output.push(Declaration {
-                name,
-                public,
-                shape: Shape::Function { params, result },
-                node,
-            });
+            output.push(function_declaration(node, source, name, public)?);
         }
         "lexical_declaration" if text(field(node, "kind")?, source)? == "const" => {
             for item in children(node) {
@@ -498,17 +495,27 @@ fn parse_declaration<'a>(
                     return fail(item, "unsupported const declaration");
                 }
                 let name = identifier(field(item, "name")?, source)?.to_owned();
-                let ty = if let Some(declared) = item.child_by_field_name("type") {
-                    annotation(declared, source)?
+                let value = field(item, "value")?;
+                if value.kind() == "arrow_function" {
+                    if item.child_by_field_name("type").is_some() {
+                        return fail(
+                            item,
+                            "use an explicit return annotation on the scalar arrow",
+                        );
+                    }
+                    output.push(function_declaration(value, source, name, public)?);
                 } else {
-                    constant(field(item, "value")?, source)?.0
-                };
-                output.push(Declaration {
-                    name,
-                    public,
-                    shape: Shape::Value(ty),
-                    node: item,
-                });
+                    let ty = item
+                        .child_by_field_name("type")
+                        .map(|declared| annotation(declared, source))
+                        .transpose()?;
+                    output.push(Declaration {
+                        name,
+                        public,
+                        shape: Shape::Value(ty),
+                        node: item,
+                    });
+                }
             }
         }
         _ => {
@@ -519,6 +526,51 @@ fn parse_declaration<'a>(
         }
     }
     Ok(())
+}
+
+fn function_declaration<'a>(
+    node: Node<'a>,
+    source: &str,
+    name: String,
+    public: bool,
+) -> Result<Declaration<'a>> {
+    if has_token(node, "async") || node.child_by_field_name("type_parameters").is_some() {
+        return fail(
+            node,
+            "async and generic functions are outside the native scalar boundary",
+        );
+    }
+    let result = annotation(field(node, "return_type")?, source)?;
+    let params = children(field(node, "parameters")?)
+        .into_iter()
+        .map(|parameter| {
+            if parameter.kind() != "required_parameter"
+                || parameter.child_by_field_name("value").is_some()
+                || parameter.child_by_field_name("decorator").is_some()
+            {
+                return fail(
+                    parameter,
+                    "only required named scalar parameters are supported",
+                );
+            }
+            let binding = parameter
+                .child_by_field_name("pattern")
+                .or_else(|| parameter.child_by_field_name("name"))
+                .ok_or_else(|| located(parameter, "missing required scalar parameter name"))?;
+            let annotated = field(parameter, "type")?;
+            if children(parameter) != [binding, annotated] {
+                return fail(parameter, "unsupported scalar parameter modifier");
+            }
+            let name = identifier(binding, source)?.to_owned();
+            Ok((name, annotation(annotated, source)?))
+        })
+        .collect::<Result<Vec<_>>>()?;
+    Ok(Declaration {
+        name,
+        public,
+        shape: Shape::Function { params, result },
+        node,
+    })
 }
 
 fn children_of_import(node: Node<'_>) -> Result<Vec<Node<'_>>> {
@@ -536,32 +588,74 @@ fn children_of_import(node: Node<'_>) -> Result<Vec<Node<'_>>> {
     Ok(bindings)
 }
 
-fn constant(mut node: Node<'_>, source: &str) -> Result<(Ty, Value)> {
-    let mut depth = 0;
-    while node.kind() == "parenthesized_expression" {
-        depth += 1;
-        if depth >= 96 {
-            return fail(node, "native scalar constant nesting limit exceeded");
+fn constant(
+    node: Node<'_>,
+    source: &str,
+    scope: &Symbols,
+    values: &BTreeMap<String, (Ty, String)>,
+    depth: usize,
+) -> Result<(Ty, String)> {
+    if depth >= 96 {
+        return fail(node, "native scalar constant nesting limit exceeded");
+    }
+    let visit = |child| constant(child, source, scope, values, depth + 1);
+    let numeric = |child| -> Result<f64> {
+        let (ty, value) = visit(child)?;
+        if ty != Ty::Number {
+            return fail(child, "module arithmetic requires numeric operands");
         }
-        node = single_child(node)?;
-    }
-    if node.kind() == "unary_expression" && text(field(node, "operator")?, source)? == "-" {
-        let operand = field(node, "argument")?;
-        if operand.kind() == "number" {
-            return Ok(literal(
-                Ty::Number,
-                format!("-{}", number(operand, source)?),
-            ));
+        value
+            .parse()
+            .map_err(|_| located(child, "invalid checked numeric value"))
+    };
+    let value = match node.kind() {
+        "number" => return Ok((Ty::Number, number(node, source)?)),
+        "true" | "false" => return Ok((Ty::Boolean, text(node, source)?.to_owned())),
+        "parenthesized_expression" => return visit(single_child(node)?),
+        "identifier" => {
+            let name = identifier(node, source)?;
+            return scope
+                .get(name)
+                .and_then(|symbol| values.get(&symbol.ir_name))
+                .cloned()
+                .ok_or_else(|| {
+                    located(
+                        node,
+                        &format!("module constant binding is not initialized: {name}"),
+                    )
+                });
         }
+        "unary_expression" => {
+            let operand = field(node, "argument")?;
+            match text(field(node, "operator")?, source)? {
+                "-" => -numeric(operand)?,
+                "+" => numeric(operand)?,
+                _ => return fail(node, "unsupported module arithmetic operator"),
+            }
+        }
+        "binary_expression" => {
+            let lhs = numeric(field(node, "left")?)?;
+            let rhs = numeric(field(node, "right")?)?;
+            match text(field(node, "operator")?, source)? {
+                "+" => lhs + rhs,
+                "-" => lhs - rhs,
+                "*" => lhs * rhs,
+                "/" => lhs / rhs,
+                "%" => lhs % rhs,
+                _ => return fail(node, "unsupported module arithmetic operator"),
+            }
+        }
+        _ => {
+            return fail(
+                node,
+                "module constants require initialized scalar values and pure arithmetic",
+            );
+        }
+    };
+    if !value.is_finite() {
+        return fail(node, "module constant arithmetic must remain finite");
     }
-    match node.kind() {
-        "number" => Ok(literal(Ty::Number, number(node, source)?)),
-        "true" | "false" => Ok(literal(Ty::Boolean, text(node, source)?.to_owned())),
-        _ => fail(
-            node,
-            "module constants require a finite numeric or boolean literal",
-        ),
-    }
+    Ok((Ty::Number, format!("{value:e}")))
 }
 
 fn number(node: Node<'_>, source: &str) -> Result<String> {

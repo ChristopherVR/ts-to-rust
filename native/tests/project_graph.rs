@@ -502,6 +502,74 @@ fn evaluates_math_intrinsics_with_cross_module_constants_and_immutable_locals() 
 }
 
 #[test]
+fn scalar_compilation_evaluates_module_arithmetic_and_typed_arrows_without_node() {
+    let fixture = Fixture::create(&[
+        ("tsconfig.json", r#"{"files":["main.ts"]}"#),
+        ("other.ts", "export const scale = 96;"),
+        (
+            "main.ts",
+            r#"
+            import { scale as pixels } from './other.js';
+            const hundredths = 2540;
+            export const unit: number = pixels / hundredths;
+            export const negativeZero = 0 / -3;
+            export const roundCoordinate = (x: number): number => Math.round(x / unit) * unit;
+            export const positive = (x: number): boolean => { const rounded = roundCoordinate(x); return rounded > 0; };
+        "#,
+        ),
+    ]);
+    let result = fixture
+        .command("tsconfig.json")
+        .args(["--entry", "main.ts"])
+        .output()
+        .unwrap();
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    let generated = String::from_utf8(result.stdout).unwrap();
+    let harness = fixture.0.join("compiled.rs");
+    fs::write(
+        &harness,
+        generated
+            + r#"
+        fn main() {
+            assert_eq!(unit.to_bits(), (96.0_f64 / 2540.0).to_bits());
+            assert_eq!(negativeZero.to_bits(), (-0.0_f64).to_bits());
+            assert_eq!(roundCoordinate(0.5 * unit), unit);
+            assert_eq!(roundCoordinate(-0.5 * unit).to_bits(), (-0.0_f64).to_bits());
+            assert!(!positive(0.0));
+            assert!(positive(1.0));
+        }
+    "#,
+    )
+    .unwrap();
+    let binary = fixture
+        .0
+        .join(format!("compiled{}", std::env::consts::EXE_SUFFIX));
+    let compiled = Command::new("rustc")
+        .args(["--edition=2024", "-Dwarnings"])
+        .arg(harness)
+        .arg("-o")
+        .arg(&binary)
+        .output()
+        .unwrap();
+    assert!(
+        compiled.status.success(),
+        "{}",
+        String::from_utf8_lossy(&compiled.stderr)
+    );
+    assert!(
+        Command::new(binary)
+            .env("PATH", fixture.0.join("no-node"))
+            .status()
+            .unwrap()
+            .success()
+    );
+}
+
+#[test]
 fn scalar_semantic_failures_do_not_create_or_overwrite_rust_output() {
     let cases = [
         (
@@ -551,6 +619,48 @@ fn scalar_semantic_failures_do_not_create_or_overwrite_rust_output() {
             "export function wrong(): number { const n: boolean = 2; return 1; }",
             "",
             "local const annotation",
+        ),
+        (
+            "forward module reference",
+            "export const a = b / 2; const b = 8;",
+            "",
+            "binding is not initialized",
+        ),
+        (
+            "self module reference",
+            "export const a = a / 2;",
+            "",
+            "binding is not initialized",
+        ),
+        (
+            "nonfinite module arithmetic",
+            "export const a = 1 / 0;",
+            "",
+            "must remain finite",
+        ),
+        (
+            "arithmetic rejects coercion",
+            "export const a = true * 3;",
+            "",
+            "requires numeric operands",
+        ),
+        (
+            "module calls stay unsupported",
+            "export const a = f(3); function f(x: number): number { return x; }",
+            "",
+            "pure arithmetic",
+        ),
+        (
+            "wrong module annotation",
+            "export const a: boolean = 8 / 2;",
+            "",
+            "annotation does not match",
+        ),
+        (
+            "untyped arrow",
+            "export const a = (x: number) => x + 2;",
+            "",
+            "missing supported return_type",
         ),
         (
             "legacy numeric syntax",

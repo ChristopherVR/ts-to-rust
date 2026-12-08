@@ -53,13 +53,16 @@ target/debug/ts-to-rust-graph --root /path/to/repo --project tsconfig.json \
 ```
 
 This mode currently accepts decimal number/boolean constants (with or without a matching
-annotation), functions with required named scalar parameters, up to 32 preceding
+annotation), functions and const-bound arrows with required named scalar parameters
+and explicit scalar return annotations. Expression bodies are supported for arrows.
+Block bodies allow up to 32 preceding
 non-shadowing scalar const declarations and one final return expression, named
 runtime imports, scalar unary/arithmetic/comparison/boolean operators, ternaries,
 direct typed calls, and direct calls on the unshadowed built-in Math object
-(abs, ceil, floor, min, max, round, sqrt and trunc). Module constants have
-literal initializers; global mutation, computed and optional method access, and
-Math coercions are outside this mode. Conditions must
+(abs, ceil, floor, min, max, round, sqrt and trunc). Module constants accept literals, imported constants, earlier local constants,
+and pure finite `+`, `-`, `*`, `/`, and `%` arithmetic. Forward references, non-finite
+values during module initialization, calls in initializers, global mutation,
+computed or optional method access, and Math coercions are outside this mode. Conditions must
 be boolean; the compiler does not infer JavaScript coercions. Unsupported syntax,
 types, dependencies, project references, and cycles fail before writing output.
 The intentionally bounded entry mode is not the whole-project audit or a
