@@ -93,6 +93,31 @@ pub(crate) enum Expr {
         name: Math,
         value: Box<Expr>,
     },
+    TextLiteral {
+        units: Vec<u16>,
+    },
+    TextLength {
+        input: Box<Expr>,
+    },
+    TextCharCodeAt {
+        input: Box<Expr>,
+        args: Vec<Expr>,
+    },
+    TextCharAt {
+        input: Box<Expr>,
+        args: Vec<Expr>,
+    },
+    TextSlice {
+        input: Box<Expr>,
+        args: Vec<Expr>,
+    },
+    TextFromCodes {
+        args: Vec<Expr>,
+    },
+    TextConcat {
+        left: Box<Expr>,
+        right: Box<Expr>,
+    },
     DecodeText {
         encoding: Encoding,
         keep_bom: bool,

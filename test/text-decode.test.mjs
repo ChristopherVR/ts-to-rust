@@ -136,3 +136,60 @@ test('unsupported decoder behavior fails without replacing valid native source',
     assert.equal(readFileSync(join(root, 'generated.rs'), 'utf8'), 'previous valid output');
   });
 });
+
+test('string primitives and looped append match the executable JavaScript reference by code unit', async t => {
+  const { root, run, write, compile } = workspace(t);
+  write('entry.ts', [
+    'export function size(value: string): number { return value.length + value.charAt(0).length; }',
+    'export function code(value: string, index: number): number { return value.charCodeAt(index); }',
+    'export function unit(value: string, index: number): string { return value.charAt(index); }',
+    'export function range(value: string, low: number, high: number): string { return value.slice(low, high); }',
+    'export function tail(value: string, index: number): string { return value.slice(index); }',
+    'export function build(value: number): string { return String.fromCharCode(value, 65537, -1); }',
+    'export function lone(): string { return "\ud834" + "\u0000"; }',
+    'export function transform(value: string): string {',
+    '  let out: string = ""; let i = 0;',
+    '  while (i < value.length) {',
+    '    const current = value.charAt(i);',
+    '    out += current === "a" ? "-" : current;',
+    '    i += 1;',
+    '  }',
+    '  out += out;',
+    '  return out + value;',
+    '}',
+  ].join('\n'));
+  await build({ absWorkingDir: root, entryPoints: ['entry.ts'], outfile: 'bundle.cjs',
+    bundle: true, platform: 'node', format: 'cjs', logLevel: 'silent' });
+  const js = require(join(root, 'bundle.cjs'));
+  const values = ['A\u{1d11e}Z', '\udc00a\ud834a', '', 'Àİßa\0', '\uffff'];
+  const indices = [NaN, Infinity, -Infinity, -2, -0.5, -0, 0, 0.5, 1, 2, 3, 100, 65537, -65537, 2 ** 53];
+  const show = text => Array.from({ length: text.length }, (_, i) => text.charCodeAt(i)).join(',');
+  const expected = [show(js.lone()), ...values.flatMap(value => [
+    String(js.size(value)), show(js.transform(value)), ...indices.map(index => [
+      Number.isNaN(js.code(value, index)) ? 'NaN' : js.code(value, index),
+      show(js.unit(value, index)), show(js.range(value, index, -index)), show(js.tail(value, index)), show(js.build(index)),
+    ].join('|')),
+  ])].join('\n');
+  success(compile());
+  write('main.rs', [
+    'mod generated;',
+    'fn show(text: Vec<u16>) -> String { text.iter().map(u16::to_string).collect::<Vec<_>>().join(",") }',
+    'fn main() {',
+    '    println!("{}", show(generated::lone()));',
+    '    let inputs: &[&[u16]] = &[' + values.map(value => '[' + show(value) + ']').map(value => '&' + value).join(',') + '];',
+    '    let indices = [f64::NAN, f64::INFINITY, f64::NEG_INFINITY, -2.0, -0.5, -0.0, 0.0, 0.5, 1.0, 2.0, 3.0, 100.0, 65537.0, -65537.0, 9007199254740992.0];',
+    '    for value in inputs {',
+    '        println!("{}", generated::size(value.to_vec()));',
+    '        println!("{}", show(generated::transform(value.to_vec())));',
+    '        for index in indices {',
+    '            println!("{}|{}|{}|{}|{}", generated::code(value.to_vec(), index), show(generated::unit(value.to_vec(), index)),',
+    '                show(generated::range(value.to_vec(), index, -index)), show(generated::tail(value.to_vec(), index)), show(generated::build(index)));',
+    '        }',
+    '    }',
+    '}',
+  ].join('\n'));
+  const executable = join(root, process.platform === 'win32' ? 'native.exe' : 'native');
+  success(run('rustfmt', ['--edition=2024', 'generated.rs']));
+  success(run('clippy-driver', ['--edition=2024', '-D', 'warnings', 'main.rs', '-o', executable]));
+  assert.equal(success(run(executable, [])).replaceAll('\r\n', '\n'), expected);
+});

@@ -187,7 +187,7 @@ export function analyzeFile(input, project, { allowPackages = [] } = {}) {
           && checker.getSymbolAtLocation(annotation.typeName)?.declarations?.every(
             decl => program.isSourceFileDefaultLibrary(decl.getSourceFile())
           )) return 'bytes';
-      return scalarAnnotation(annotation, parameter);
+      return annotation?.kind === K.StringKeyword ? 'text' : scalarAnnotation(annotation, parameter);
     });
     const module = owner.getSourceFile();
     const name = moduleBindingName(nameNode);
@@ -338,6 +338,10 @@ export function analyzeFile(input, project, { allowPackages = [] } = {}) {
       const literal = leafLiteral(node);
       return { type: literal.type, ir: { kind: 'literal', ...literal } };
     }
+    if (ts.isStringLiteral(node) || ts.isNoSubstitutionTemplateLiteral(node)) {
+      const units = Array.from({ length: node.text.length }, (_, index) => node.text.charCodeAt(index));
+      return { type: 'text', ir: { kind: 'textliteral', units } };
+    }
     if (ts.isElementAccessExpression(node) && !node.questionDotToken) {
       const input = expression(node.expression, locals);
       const index = expression(node.argumentExpression, locals);
@@ -345,9 +349,11 @@ export function analyzeFile(input, project, { allowPackages = [] } = {}) {
       return { type: 'optionalnumber', ir: { kind: 'byteat', input: input.ir, index: index.ir } };
     }
     if (ts.isPropertyAccessExpression(node) && node.name.text === 'length' && !node.questionDotToken
-        && ts.isIdentifier(node.expression) && locals.get(checker.getSymbolAtLocation(node.expression))?.type === 'bytes') {
+        && !symbols.has(targetSymbol(node))) {
       const input = expression(node.expression, locals);
-      return { type: 'f64', ir: { kind: 'bytelength', input: input.ir } };
+      if (input.type === 'bytes' || input.type === 'text') {
+        return { type: 'f64', ir: { kind: input.type === 'bytes' ? 'bytelength' : 'textlength', input: input.ir } };
+      }
     }
     if (ts.isIdentifier(node) || ts.isPropertyAccessExpression(node)) {
       const symbol = targetSymbol(node);
@@ -372,6 +378,9 @@ export function analyzeFile(input, project, { allowPackages = [] } = {}) {
       const left = expression(node.left, locals);
       const right = expression(node.right, locals);
       const operator = node.operatorToken.kind;
+      if (operator === K.PlusToken && left.type === 'text' && right.type === 'text') {
+        return { type: 'text', ir: { kind: 'textconcat', left: left.ir, right: right.ir } };
+      }
       if (arithmetic.has(operator)) return pair(left, right, 'f64', arithmetic.get(operator));
       if (comparison.has(operator)) return pair(left, right, 'f64', comparison.get(operator), 'bool');
       if (operator === K.QuestionQuestionToken && left.type === 'optionalnumber' && right.type === 'f64') {
@@ -413,6 +422,23 @@ export function analyzeFile(input, project, { allowPackages = [] } = {}) {
       if (fn && fn.params.length === args.length && args.every((arg, index) => arg.type === fn.params[index])) {
         return { type: fn.result, ir: { kind: 'call', name: fn.name, args: args.map(arg => arg.ir) } };
       }
+      if (ts.isPropertyAccessExpression(target) && !target.questionDotToken) {
+        const name = target.name.text;
+        const receiver = target.expression;
+        if (name === 'fromCharCode' && ts.isIdentifier(receiver) && receiver.text === 'String'
+            && builtin(receiver) && args.every(arg => arg.type === 'f64')) {
+          return { type: 'text', ir: { kind: 'textfromcodes', args: args.map(arg => arg.ir) } };
+        }
+        if (['charCodeAt', 'charAt', 'slice'].includes(name)) {
+          const input = expression(receiver, locals);
+          if (input.type !== 'text' || args.some(arg => arg.type !== 'f64') || args.length > (name === 'slice' ? 2 : 1)) {
+            fail(node, 'expected a string and supported numeric arguments');
+          }
+          return { type: name === 'charCodeAt' ? 'f64' : 'text',
+            ir: { kind: 'text' + name.toLowerCase(),
+              input: input.ir, args: args.map(arg => arg.ir) } };
+        }
+      }
       if (ts.isPropertyAccessExpression(target) && !target.questionDotToken
           && ts.isIdentifier(target.expression) && target.expression.text === 'Math') {
         const decls = checker.getSymbolAtLocation(target.expression)?.declarations;
@@ -429,6 +455,11 @@ export function analyzeFile(input, project, { allowPackages = [] } = {}) {
       fail(node, 'unsupported call; only supported scalar functions and selected built-in Math operations are allowed');
     }
     fail(node, 'unsupported expression: ' + K[node.kind]);
+  }
+
+  function builtin(identifier) {
+    const declarations = checker.getSymbolAtLocation(identifier)?.declarations;
+    return declarations?.length && declarations.every(decl => program.isSourceFileDefaultLibrary(decl.getSourceFile()));
   }
 
   function isDecoder(node) {
@@ -493,9 +524,9 @@ export function analyzeFile(input, project, { allowPackages = [] } = {}) {
               value: { kind: 'byteat', input: expr.ir, index: { kind: 'literal', type: 'f64', value: String(index) } } }];
           });
         }
-        if (expr.type === 'text') fail(decl, 'string bindings are not supported yet');
         if (expr.type === 'bytes' && mutable) fail(decl, 'mutable Uint8Array bindings are not supported');
-        if (decl.type && scalarAnnotation(decl.type, decl) !== expr.type) fail(decl, 'local has the wrong scalar type');
+        const explicit = decl.type?.kind === K.StringKeyword ? 'text' : decl.type && scalarAnnotation(decl.type, decl);
+        if (explicit && explicit !== expr.type) fail(decl, 'local has the wrong scalar type');
         const local = bindLocal(decl.name, { type: expr.type, mutable }, locals);
         return { kind: 'let', name: local.name, type: local.type, mutable, value: expr.ir };
       });
@@ -506,7 +537,7 @@ export function analyzeFile(input, project, { allowPackages = [] } = {}) {
       const local = ts.isIdentifier(left) && locals.get(checker.getSymbolAtLocation(left));
       if (!op || !local?.mutable) fail(left, 'assignment requires a mutable scalar let binding in this function');
       const expr = expression(right, locals);
-      if (expr.type !== local.type || op !== '=' && local.type !== 'f64') {
+      if (expr.type !== local.type || op !== '=' && local.type !== 'f64' && !(op === '+=' && local.type === 'text')) {
         fail(right, 'assignment requires a matching scalar type; arithmetic assignment requires numbers');
       }
       return [{ kind: 'assign', name: local.name, op, value: expr.ir }];
