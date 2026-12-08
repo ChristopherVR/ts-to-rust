@@ -12,6 +12,7 @@ const assignment = new Map([[K.EqualsToken, '='], [K.PlusEqualsToken, '+='], [K.
 const strictEquality = new Map([[K.EqualsEqualsEqualsToken, '==='], [K.ExclamationEqualsEqualsToken, '!==']]);
 const logical = new Map([[K.AmpersandAmpersandToken, '&&'], [K.BarBarToken, '||']]);
 const mathMethods = new Set(['floor', 'ceil', 'abs', 'sqrt', 'trunc']);
+const commonJsWrapperBindings = new Set(['exports', 'module', 'require', '__filename', '__dirname', 'Object']);
 
 function fail(node, message) {
   const source = node.getSourceFile();
@@ -136,9 +137,11 @@ export function analyzeFile(input, project, { allowPackages = [] } = {}) {
           for (const name of availableValueNames(target)) if (name !== 'default') names.add(name);
         }
       } else if (statement.modifiers?.some(modifier => modifier.kind === K.ExportKeyword)) {
-        if (ts.isFunctionDeclaration(statement)) names.add(statement.name.text);
+        if (ts.isFunctionDeclaration(statement) && statement.name) names.add(statement.name.text);
         if (ts.isVariableStatement(statement)) {
-          for (const declaration of statement.declarationList.declarations) names.add(declaration.name.text);
+          for (const declaration of statement.declarationList.declarations) {
+            if (ts.isIdentifier(declaration.name)) names.add(declaration.name.text);
+          }
         }
       }
     }
@@ -165,7 +168,21 @@ export function analyzeFile(input, project, { allowPackages = [] } = {}) {
   }
 
   const commonJsExports = new Map();
+  const commonJsReservedExports = new Set(['__esModule', '__proto__']);
+  function moduleBindingName(node) {
+    const name = nameOf(node);
+    if (node.getSourceFile().fileName.endsWith('.cts') && commonJsWrapperBindings.has(name)) {
+      fail(node, 'binding conflicts with the CommonJS module wrapper: ' + name);
+    }
+    return name;
+  }
+
   for (const [module, index] of modules) {
+    if (module.fileName.endsWith('.cts')) {
+      for (const name of availableValueNames(module)) {
+        if (commonJsReservedExports.has(name)) fail(module, 'reserved CommonJS export name: ' + name);
+      }
+    }
     const assignments = module.statements.filter(ts.isExportAssignment);
     let exportedBinding;
     if (assignments.length) {
@@ -182,14 +199,18 @@ export function analyzeFile(input, project, { allowPackages = [] } = {}) {
     }
     const root = module === source;
     for (const statement of module.statements) {
-      if (ts.isImportDeclaration(statement) || ts.isImportEqualsDeclaration(statement)
-          || ts.isExportAssignment(statement) || ts.isExportDeclaration(statement) || typeOnlyStatement(statement)) continue;
+      if (ts.isImportEqualsDeclaration(statement)) {
+        if (!statement.isTypeOnly && module.fileName.endsWith('.cts')) moduleBindingName(statement.name);
+        continue;
+      }
+      if (ts.isImportDeclaration(statement) || ts.isExportAssignment(statement)
+          || ts.isExportDeclaration(statement) || typeOnlyStatement(statement)) continue;
       if (ts.isVariableStatement(statement)) {
         const exported = root && statement.modifiers?.some(modifier => modifier.kind === K.ExportKeyword);
         ensureModifiers(statement, [K.ExportKeyword]);
         for (const declaration of declarations(statement.declarationList)) {
           const literal = checkedLiteral(declaration);
-          const name = nameOf(declaration.name);
+          const name = moduleBindingName(declaration.name);
           const binding = { ...literal, name, module, exported: exported
             || root && exportedBinding === checker.getSymbolAtLocation(declaration.name) };
           declare(declaration.name, binding, symbols);
@@ -207,7 +228,7 @@ export function analyzeFile(input, project, { allowPackages = [] } = {}) {
           }
           return scalarAnnotation(parameter.type, parameter);
         });
-        const name = nameOf(statement.name);
+        const name = moduleBindingName(statement.name);
         declare(statement.name, {
           name: root ? name : '__tsr_m' + index + '_' + name, module, params,
           exported: exported || root && exportedBinding === checker.getSymbolAtLocation(statement.name),

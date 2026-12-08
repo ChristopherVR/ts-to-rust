@@ -92,6 +92,10 @@ test('unsupported CommonJS initialization and ESM interop fail without overwriti
   const cases = [
     { root: 'entry.cts', files: { 'entry.cts': 'let live = 7; export = live;' }, error: /only const declarations/u },
     { root: 'entry.cts', files: { 'entry.cts': 'export = { value: 7 };' }, error: /static CommonJS export =/u },
+    { root: 'entry.cts', files: { 'entry.cts': 'const module = 42; export = module;' }, error: /CommonJS module wrapper/u },
+    { root: 'entry.cts', files: { 'entry.cts': 'const Object = 42; export { Object };' }, error: /CommonJS module wrapper/u },
+    { root: 'entry.cts', files: { 'entry.cts': 'const flag = true; export { flag as __esModule };' }, error: /reserved CommonJS export name/u },
+    { root: 'entry.cts', files: { 'entry.cts': 'export const __proto__ = 9;' }, error: /reserved CommonJS export name/u },
     { root: 'entry.cts', files: {
       'entry.cts': "import nested = require('./nested.cjs'); export const ok = 1;",
       'nested.cts': "export const value = 7; console.log(value);",
