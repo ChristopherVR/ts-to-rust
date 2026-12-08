@@ -22,7 +22,7 @@ The standalone Rust graph binary also accepts a checked TypeScript entry without
 
 ```sh
 cargo build --locked --bin ts-to-rust-graph
-target/debug/ts-to-rust-graph --root . --project tsconfig.json --entry example.ts --output example.rs
+target/debug/ts-to-rust-graph --root path/to/project --project tsconfig.json --entry src/entry.ts --output entry.rs
 ```
 
 Native entry lowering is still narrower than the reference frontend below. It includes
