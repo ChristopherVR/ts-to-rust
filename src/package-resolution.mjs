@@ -1,0 +1,194 @@
+import { existsSync, readFileSync, realpathSync } from 'node:fs';
+import { dirname, extname, isAbsolute, join, relative, resolve, sep } from 'node:path';
+import ts from 'typescript';
+
+const packageName = /^(?:@[a-z0-9_.-]+\/)?[a-z0-9_][a-z0-9_.-]*$/u;
+const safeConditions = /^(?:[a-zA-Z0-9_-]+)$/u;
+const unsupportedConditions = new Set(['types', 'typings', 'require']);
+
+function splitPackage(specifier) {
+  const parts = specifier.split('/');
+  const rootLength = specifier.startsWith('@') ? 2 : 1;
+  const name = parts.slice(0, rootLength).join('/');
+  const subpath = parts.slice(rootLength);
+  return packageName.test(name) && !subpath.some(part => !part || part === '.' || part === '..')
+    ? { name, key: subpath.length ? './' + subpath.join('/') : '.' }
+    : undefined;
+}
+
+export function insideDirectory(root, candidate) {
+  const name = relative(root, candidate);
+  return !isAbsolute(name) && name !== '..' && !name.startsWith('..' + sep);
+}
+
+function selectConditionalEntry(entry, conditions, fail) {
+  if (typeof entry === 'string' || entry === null || entry === undefined) return entry;
+  if (Array.isArray(entry) || typeof entry !== 'object') fail('array or nonstandard package export targets are unsupported');
+  for (const [condition, alternative] of Object.entries(entry)) {
+    if (condition === 'default' || conditions.has(condition)) {
+      const selected = selectConditionalEntry(alternative, conditions, fail);
+      if (selected !== undefined) return selected;
+    }
+  }
+  return undefined;
+}
+
+function exactExport(exports, key, conditions, fail) {
+  if (exports && typeof exports === 'object' && !Array.isArray(exports)) {
+    const keys = Object.keys(exports);
+    const subpaths = keys.filter(path => path.startsWith('.'));
+    if (subpaths.length) {
+      if (subpaths.length !== keys.length) fail('mixed package export conditions and subpaths are unsupported');
+      if (!Object.hasOwn(exports, key)) fail('package requires an explicit exported subpath: ' + key);
+      return selectConditionalEntry(exports[key], conditions, fail);
+    }
+  }
+  return key === '.' ? selectConditionalEntry(exports, conditions, fail) : undefined;
+}
+
+function locateManifest(from, project, name, fail) {
+  let directory = dirname(from);
+  while (insideDirectory(project, directory)) {
+    const candidate = join(directory, 'node_modules', ...name.split('/'), 'package.json');
+    if (existsSync(candidate)) return candidate;
+    if (directory === project) break;
+    const parent = dirname(directory);
+    if (parent === directory) break;
+    directory = parent;
+  }
+  fail('package is not installed within the selected project: ' + name);
+}
+
+export function allowlistedPackages(program, project, allowPackages) {
+  const allowed = new Set(allowPackages);
+  for (const name of allowed) {
+    if (!packageName.test(name)) throw new Error('Expected an exact package name after --allow-package: ' + name);
+  }
+  const options = program.getCompilerOptions();
+  const customConditions = options.customConditions ?? [];
+  const conditions = new Set(['import', ...customConditions]);
+  const packageFiles = new Map();
+  const root = project && realpathSync.native(dirname(project));
+
+  function requireBundler(option, file, specifier, fail) {
+    if (!root) fail(option + ' requires --project to declare the resolution context.');
+    if (options.moduleResolution !== ts.ModuleResolutionKind.Bundler
+        || options[option === 'package imports' ? 'resolvePackageJsonImports' : 'resolvePackageJsonExports'] === false) {
+      fail(option + ' requires Bundler module resolution with the package metadata enabled.');
+    }
+    if (program.getModeForUsageLocation(file, specifier) !== ts.ModuleKind.ESNext) {
+      fail('package requires an ECMAScript import; CommonJS is unsupported');
+    }
+    for (const condition of customConditions) {
+      if (!safeConditions.test(condition) || unsupportedConditions.has(condition)) {
+        fail('unsupported runtime package condition: ' + condition);
+      }
+    }
+  }
+
+  function descriptor(manifest, fail) {
+    const folder = realpathSync.native(dirname(manifest));
+    if (!insideDirectory(root, folder)) fail('package resolves outside the selected project');
+    const data = JSON.parse(readFileSync(manifest, 'utf8'));
+    if (data.type !== 'module' || Object.hasOwn(data, 'browser')) {
+      fail('package must declare an ESM type without a legacy browser remapping field');
+    }
+    return { folder, data };
+  }
+
+  function proveScope(folder, path, fail) {
+    if (!insideDirectory(folder, path)) fail('package dependency escapes the allowed package');
+    for (let current = dirname(path); current !== folder; current = dirname(current)) {
+      if (existsSync(join(current, 'package.json'))) fail('nested package scopes are unsupported');
+    }
+  }
+
+  function proveExactTarget(folder, runtime, target, fail) {
+    if (typeof runtime !== 'string' || !/^\.\/[A-Za-z0-9_.@\/-]+\.(?:ts|mts)$/u.test(runtime)
+        || runtime.split('/').slice(1).some(part => !part || part === '.' || part === '..' || part === 'node_modules')
+        || /\.d\.(?:ts|mts)$/u.test(runtime)) {
+      fail('selected package target is not an explicit TypeScript source target');
+    }
+    const runtimePath = join(folder, runtime);
+    if (!existsSync(runtimePath)) fail('selected package target source is missing');
+    const exactSource = realpathSync.native(runtimePath);
+    proveScope(folder, exactSource, fail);
+    const checkerSource = target && !target.isDeclarationFile && realpathSync.native(target.fileName);
+    if (!checkerSource || checkerSource !== exactSource) {
+      fail('checker and runtime package targets differ (for example, a types-only branch overrides runtime)');
+    }
+  }
+
+  function claim(specifier, target, fail) {
+    const spec = splitPackage(specifier.text);
+    if (!spec || !allowed.has(spec.name)) return undefined;
+    const source = specifier.getSourceFile();
+    requireBundler('package exports', source, specifier, fail);
+    const manifest = locateManifest(realpathSync.native(source.fileName), root, spec.name, fail);
+    const { folder, data } = descriptor(manifest, fail);
+    if (data.name !== spec.name) fail('package metadata name does not match the allowlist: ' + spec.name);
+    proveExactTarget(folder, exactExport(data.exports, spec.key, conditions, fail), target, fail);
+    packageFiles.set(target, folder);
+    return folder;
+  }
+
+  function projectImport(specifier, target, fail) {
+    const source = specifier.getSourceFile();
+    requireBundler('package imports', source, specifier, fail);
+    let directory = dirname(realpathSync.native(source.fileName));
+    while (insideDirectory(root, directory)) {
+      const manifest = join(directory, 'package.json');
+      if (existsSync(manifest)) {
+        const { folder, data } = descriptor(manifest, fail);
+        const packageScope = packageFiles.get(source);
+        if (packageScope ? !insideDirectory(packageScope, folder) : relative(root, folder).split(sep).includes('node_modules')) {
+          fail('package imports metadata is outside the current package scope');
+        }
+        if (!data.imports || !Object.hasOwn(data.imports, specifier.text)) {
+          fail('package imports requires an exact declared key: ' + specifier.text);
+        }
+        const runtime = selectConditionalEntry(data.imports[specifier.text], conditions, fail);
+        if (typeof runtime !== 'string' || !runtime.startsWith('./')) fail('package imports must target local source');
+        proveExactTarget(folder, runtime, target, fail);
+        if (packageScope) packageFiles.set(target, packageScope);
+        return;
+      }
+      const parent = dirname(directory);
+      if (parent === directory) break;
+      directory = parent;
+    }
+    fail('package imports requires project-local package metadata');
+  }
+  function contains(specifier, target, fail) {
+    const module = specifier.getSourceFile();
+    const folder = packageFiles.get(module);
+    if (!folder) return false;
+    if (!target || target.isDeclarationFile || !/\.(?:ts|mts)$/u.test(target.fileName)) {
+      fail('relative package dependency must be a TypeScript ESM source file');
+    }
+    const resolvedFile = realpathSync.native(target.fileName);
+    const packagePath = relative(folder, resolvedFile);
+    if (packagePath.split(sep).includes('node_modules')) fail('relative package dependency escapes the allowed package');
+    proveScope(folder, resolvedFile, fail);
+
+    const requested = resolve(dirname(realpathSync.native(module.fileName)), specifier.text);
+    let matchingFile = requested;
+    if (extname(requested) === '') {
+      // Bundler-specific extension ordering is outside the selected profile. Require
+      // one direct .ts implementation and reject competing files or an index directory.
+      const alternatives = ['', '.tsx', '.mts', '.cts', '.js', '.jsx', '.mjs', '.cjs', '.json', '.wasm'];
+      if (alternatives.some(extension => existsSync(requested + extension))) {
+        fail('ambiguous extensionless package dependency; specify a .ts source explicitly');
+      }
+      matchingFile += '.ts';
+    } else if (!/\.(?:ts|mts)$/u.test(requested)) {
+      fail('relative package dependency requires an explicit TypeScript source, not an extension substitution');
+    }
+    if (!existsSync(matchingFile) || realpathSync.native(matchingFile) !== resolvedFile) {
+      fail('checker and runtime relative package targets differ');
+    }
+    packageFiles.set(target, folder);
+    return true;
+  }
+  return { claim, contains, projectImport };
+}

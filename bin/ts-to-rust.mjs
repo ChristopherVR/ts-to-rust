@@ -8,7 +8,7 @@ import { parseArgs } from 'node:util';
 import { analyzeFile } from '../src/transpile.mjs';
 
 const root = fileURLToPath(new URL('..', import.meta.url));
-const usage = 'Usage: ts-to-rust [--project tsconfig.json] [--emitter path] --input file.ts --output file.rs';
+const usage = 'Usage: ts-to-rust [--project tsconfig.json] [--emitter path] [--allow-package name]... --input file.ts --output file.rs';
 const maximumBytes = 16 * 1024 * 1024;
 
 function emitNative(ir, explicit) {
@@ -40,14 +40,14 @@ function writeAtomically(output, content) {
 try {
   const { values } = parseArgs({
     options: { input: { type: 'string' }, output: { type: 'string' }, project: { type: 'string' },
-      emitter: { type: 'string' }, help: { type: 'boolean' } },
+      emitter: { type: 'string' }, 'allow-package': { type: 'string', multiple: true }, help: { type: 'boolean' } },
   });
   if (values.help) console.log(usage);
   else {
     if (!values.input?.endsWith('.ts') || values.input.endsWith('.d.ts') || !values.output?.endsWith('.rs')) {
       throw new Error(usage);
     }
-    const ir = analyzeFile(resolve(values.input), values.project && resolve(values.project));
+    const ir = analyzeFile(resolve(values.input), values.project && resolve(values.project), { allowPackages: values["allow-package"] });
     writeAtomically(resolve(values.output), emitNative(ir, values.emitter));
   }
 } catch (error) {

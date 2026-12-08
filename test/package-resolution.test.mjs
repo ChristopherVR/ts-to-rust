@@ -1,0 +1,80 @@
+import assert from 'node:assert/strict';
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { dirname, join, resolve } from 'node:path';
+import { test } from 'node:test';
+import { analyzeFile } from '../src/transpile.mjs';
+
+function fixture(t) {
+  const tmp = resolve(tmpdir());
+  const dir = mkdtempSync(join(tmp, 'ts-to-rust-resolver-'));
+  t.after(() => {
+    assert.equal(dirname(dir), tmp);
+    assert.match(dir, /ts-to-rust-resolver-[A-Za-z0-9]+$/u);
+    rmSync(dir, { recursive: true, force: true });
+  });
+  function write(name, value) {
+    const file = join(dir, name);
+    mkdirSync(dirname(file), { recursive: true });
+    writeFileSync(file, typeof value === 'string' ? value : JSON.stringify(value));
+    return file;
+  }
+  const project = write('tsconfig.json', {
+    compilerOptions: { moduleResolution: 'Bundler', customConditions: ['browser'] }, include: ['entry.ts'],
+  });
+  const pkg = 'node_modules/@fixtures/metrics/';
+  function descriptor(exports, extra = {}) {
+    write(pkg + 'package.json', { name: '@fixtures/metrics', type: 'module', exports, ...extra });
+  }
+  descriptor({ './rates': { browser: './browser.ts', default: './fallback.ts' } });
+  write(pkg + 'browser.ts', "import { SEVEN } from './data';\nexport function rate(): number { return SEVEN; }\n");
+  write(pkg + 'data.ts', 'export const SEVEN = 7;\n');
+  write(pkg + 'fallback.ts', 'export function rate(): number { return 11; }\n');
+  const input = write('entry.ts', "export { rate } from '@fixtures/metrics/rates';\n");
+  const run = (allowed = true) => analyzeFile(input, project, { allowPackages: allowed ? ['@fixtures/metrics'] : [] });
+  return { write, descriptor, pkg, run };
+}
+
+test('finds named exports with an exact ESM condition and validates the transitive package source', t => {
+  const { run } = fixture(t);
+  assert.throws(() => run(false), /bare dependency.*--allow-package/);
+  const ir = run();
+  assert.equal(ir.items.find(item => !item.exported).body[0].value.value.value, '7');
+  assert.ok(ir.items.some(item => item.name === 'rate' && item.exported));
+});
+
+test('rejects a checker-only conditional source and a runtime JS branch', t => {
+  const { run, descriptor, write, pkg } = fixture(t);
+  descriptor({ './rates': { types: './only-types.d.ts', browser: './browser.ts' } });
+  write(pkg + 'only-types.d.ts', 'export declare function rate(): number;\n');
+  assert.throws(run, /checker and runtime package targets differ/);
+  descriptor({ './rates': { browser: './browser.js' } });
+  assert.throws(run, /not an explicit TypeScript source target/);
+});
+
+test('resolves exact project imports metadata, without trusting package side effects', t => {
+  const { run, write } = fixture(t);
+  write('package.json', { name: 'sandbox', type: 'module', imports: { '#private': { browser: './chosen.ts', default: './other.ts' } } });
+  write('chosen.ts', 'export const limit = 15;\n');
+  write('other.ts', 'export const limit = 29;\n');
+  write('entry.ts', "export { limit } from '#private';\n");
+  assert.deepEqual(run(false).items[0].value, { kind: 'literal', type: 'f64', value: '15' });
+  write('chosen.ts', 'export const limit = 15;\nconsole.log("side effect");\n');
+  assert.throws(() => run(false), /unsupported top-level syntax or module side effect/);
+});
+
+test('rejects unproven export patterns, CommonJS metadata, and package browser remapping', t => {
+  const { run, descriptor } = fixture(t);
+  descriptor({ './*': './browser.ts' });
+  assert.throws(run, /requires an explicit exported subpath/);
+  descriptor({ './rates': './browser.ts' }, { type: 'commonjs' });
+  assert.throws(run, /must declare an ESM type/);
+  descriptor({ './rates': './browser.ts' }, { browser: { './browser.ts': './fallback.ts' } });
+  assert.throws(run, /legacy browser remapping/);
+});
+
+test('does not rely on bundler extension ordering for internal package dependencies', t => {
+  const { run, write, pkg } = fixture(t);
+  write(pkg + 'data.js', 'export const SEVEN = 100;\n');
+  assert.throws(run, /ambiguous extensionless package dependency/);
+});

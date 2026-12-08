@@ -1,9 +1,10 @@
 import { realpathSync } from 'node:fs';
-import { dirname, isAbsolute, relative, sep } from 'node:path';
+import { dirname, isAbsolute } from 'node:path';
 import ts from 'typescript';
+import { allowlistedPackages, insideDirectory } from './package-resolution.mjs';
 
 const K = ts.SyntaxKind;
-const importPath = /^[A-Za-z0-9_@.\/-]+$/u;
+const importPath = /^#?[A-Za-z0-9_@.\/-]+$/u;
 const relativePath = /^\.\.?\//u;
 
 function matchesAlias(path, pattern) {
@@ -13,12 +14,10 @@ function matchesAlias(path, pattern) {
     && path.length >= pattern.length - 1;
 }
 
-function insideDirectory(root, candidate) {
-  const name = relative(root, candidate);
-  return !isAbsolute(name) && name !== '..' && !name.startsWith('..' + sep);
-}
-
-export function discoverModules(source, checker, paths, project, fail) {
+export function discoverModules(source, program, project, allowPackages, fail) {
+  const checker = program.getTypeChecker();
+  const { paths } = program.getCompilerOptions();
+  const packages = allowlistedPackages(program, project, allowPackages);
   const numbers = new Map();
   const pending = new Set();
   const namespaceImports = new Set();
@@ -30,16 +29,23 @@ export function discoverModules(source, checker, paths, project, fail) {
       fail(specifier ?? owner, 'dependency must be a static source module specifier');
     }
     const name = specifier.text;
-    if (!relativePath.test(name) && !Object.keys(paths ?? {}).some(pattern => matchesAlias(name, pattern))) {
-      fail(specifier, 'bare dependency requires an explicit tsconfig paths alias: ' + name);
-    }
     const target = checker.getSymbolAtLocation(specifier)?.declarations?.find(ts.isSourceFile);
-    if (!target || target.isDeclarationFile || !/\.(?:ts|mts|cts)$/u.test(target.fileName)
-        || target.fileName.split(/[\\/]/u).includes('node_modules')) {
-      fail(specifier, 'dependency must resolve to local TypeScript source: ' + name);
-    }
-    if (rootPath && !insideDirectory(rootPath, realpathSync(target.fileName))) {
-      fail(specifier, 'dependency resolves outside the selected project: ' + name);
+    const reject = message => fail(specifier, message + ': ' + name);
+    const relative = relativePath.test(name);
+    if (name.startsWith('#')) {
+      packages.projectImport(specifier, target, reject);
+    } else if (!(relative && packages.contains(specifier, target, reject))
+        && !packages.claim(specifier, target, reject)) {
+      if (!relative && !Object.keys(paths ?? {}).some(pattern => matchesAlias(name, pattern))) {
+        reject('bare dependency requires an explicit tsconfig paths alias or --allow-package');
+      }
+      if (!target || target.isDeclarationFile || !/\.(?:ts|mts|cts)$/u.test(target.fileName)
+          || target.fileName.split(/[\\/]/u).includes('node_modules')) {
+        reject('dependency must resolve to local TypeScript source');
+      }
+      if (rootPath && !insideDirectory(rootPath, realpathSync(target.fileName))) {
+        reject('dependency resolves outside the selected project');
+      }
     }
     if (pending.has(target)) fail(specifier, 'cyclic value imports/re-exports are unsupported: ' + name);
     dependencies.set(specifier, target);

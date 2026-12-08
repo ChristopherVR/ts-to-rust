@@ -75,7 +75,7 @@ function formatDiagnostic(diagnostic) {
   return `${diagnostic.file.fileName}:${line + 1}:${character + 1}: TS${diagnostic.code}: ${message}`;
 }
 
-export function analyzeFile(input, project) {
+export function analyzeFile(input, project, { allowPackages = [] } = {}) {
   const defaults = {
     target: ts.ScriptTarget.ES2022,
     module: ts.ModuleKind.ESNext,
@@ -102,7 +102,7 @@ export function analyzeFile(input, project) {
   if (diagnostics.length) throw new Error(diagnostics.map(formatDiagnostic).join('\n'));
 
   const checker = program.getTypeChecker();
-  const { numbers: modules, namespaceImports, dependencies } = discoverModules(source, checker, configured.paths, project, fail);
+  const { numbers: modules, namespaceImports, dependencies } = discoverModules(source, program, project, allowPackages, fail);
   const symbols = new Map();
   const funcs = new Map();
   const constants = new Map();
