@@ -243,3 +243,32 @@ impl Drop for Scratch {
         let _ = fs::remove_dir_all(&self.0);
     }
 }
+
+#[test]
+fn generated_scalar_code_uses_native_names_and_preserves_export_aliases() {
+    let input = json!({"version": 1, "items": [
+        {"kind":"constant","name":"unitCount","type":"f64","exported":true,"value":number("3")},
+        {"kind":"function","name":"read_value","exported":true,"params":[],
+         "result":"f64","body":[return_value(number("5"))]},
+        {"kind":"function","name":"readValue","exported":true,
+         "params":[{"name":"sampleCount","type":"f64"},{"name":"sample_count","type":"f64"}],
+         "result":"f64","body":[
+             {"kind":"let","name":"extraCount","type":"f64","mutable":true,
+              "value":binary("+",variable("sampleCount"),variable("sample_count"))},
+             {"kind":"assign","name":"extraCount","op":"+=","value":call("read_value",vec![])},
+             {"kind":"if","test":binary(">",variable("extraCount"),variable("unitCount")),
+              "yes":[return_value(binary("*",binary("+",variable("extraCount"),number("1")),number("2")))]},
+             return_value(variable("unitCount"))
+         ]}
+    ]});
+    let rust = compile_json(&input).unwrap();
+    assert!(rust.contains("pub const UNIT_COUNT"));
+    assert!(rust.contains("pub fn read_value_("));
+    assert!(rust.contains("if extra_count > UNIT_COUNT {"));
+    assert!(rust.contains("(extra_count + 1_f64) * 2_f64"));
+    assert!(!rust.contains("#[allow"), "{rust}");
+    compile_and_run(
+        &format!("#![deny(non_snake_case, non_upper_case_globals, unused_parens)]\n{rust}"),
+        "use generated::{read_value_, readValue, unitCount, UNIT_COUNT}; fn main() { assert_eq!(read_value_(1.0, 2.0), 18.0); assert_eq!(readValue(1.0, 2.0), 18.0); assert_eq!(unitCount, UNIT_COUNT); }",
+    );
+}

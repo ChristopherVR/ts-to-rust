@@ -46,7 +46,7 @@ test('emits byte-identical native modules from separate checkout paths', t => {
   }
   const rust = readFileSync(join(one, 'output.rs'), 'utf8');
   assert.equal(rust, readFileSync(join(two, 'output.rs'), 'utf8'));
-  assert.match(rust, /pub fn quantizeSignal\(reading: f64\) -> f64/);
+  assert.match(rust, /pub fn quantize_signal\(reading: f64\) -> f64/);
   assert.doesNotMatch(rust, /fixtures|\.ts|node_modules/);
 });
 
