@@ -135,3 +135,55 @@ test('emitted function tails and Math.round satisfy strict Clippy without changi
     '-D', 'clippy::manual_range_contains', 'main.rs', '-o', executable]));
   success(run(executable, []));
 });
+
+
+test('standalone prefix and postfix numeric updates preserve JS arithmetic in native Rust', async t => {
+  const { root, run, write, compile } = workspace(t);
+  write('entry.ts', [
+    'export function change(start: number, count: number): number {',
+    '  let value = start; let remaining = count;',
+    '  while (remaining > 0) { (value++); --remaining; }',
+    '  while (remaining < 0) { (value)--; ++remaining; }',
+    '  return value;',
+    '}',
+  ].join('\n'));
+  await build({ absWorkingDir: root, entryPoints: ['entry.ts'], outfile: 'bundle.cjs',
+    bundle: true, platform: 'node', format: 'cjs', logLevel: 'silent' });
+  const js = require(join(root, 'bundle.cjs'));
+  const inputs = [[0, 2], [-0, 0], [-0, -1], [0.5, -4], [-100, 3], [2 ** 53, 2], [Infinity, -3], [NaN, 2]];
+  const bits = new DataView(new ArrayBuffer(8));
+  const expected = inputs.map(([input, count]) => {
+    const result = js.change(input, count);
+    if (Number.isNaN(result)) return 'NaN';
+    bits.setFloat64(0, result);
+    return bits.getBigUint64(0).toString(16);
+  });
+  success(compile());
+  write('main.rs', [
+    'mod generated;',
+    'fn main() {',
+    '  for (start, count) in [(0.,2.),(-0.,0.),(-0.,-1.),(0.5,-4.),(-100.,3.),(9007199254740992.,2.),(f64::INFINITY,-3.),(f64::NAN,2.)] {',
+    '    let result = generated::change(start, count);',
+    '    if result.is_nan() { println!("NaN"); } else { println!("{:x}", result.to_bits()); }',
+    '  }',
+    '}',
+  ].join('\n'));
+  const executable = join(root, process.platform === 'win32' ? 'native.exe' : 'native');
+  success(run('rustc', ['--edition=2024', 'main.rs', '-o', executable]));
+  assert.deepEqual(success(run(executable, [])).split(/\r?\n/u), expected);
+});
+
+test('numeric updates do not erase used results or allow typed-array writes', async t => {
+  for (const [body, expected] of [
+    ['let value = 0; return value++;', /unsupported/u],
+    ['bytes[0]++; return 0;', /mutable numeric let/u],
+  ]) await t.test(body, child => {
+    const { root, write, compile } = workspace(child);
+    write('entry.ts', 'export function change(bytes: Uint8Array): number { ' + body + ' }');
+    write('generated.rs', 'previous output');
+    const result = compile();
+    assert.notEqual(result.status, 0);
+    assert.match(result.stderr, expected);
+    assert.equal(readFileSync(join(root, 'generated.rs'), 'utf8'), 'previous output');
+  });
+});

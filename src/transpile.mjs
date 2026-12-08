@@ -532,6 +532,19 @@ export function analyzeFile(input, project, { allowPackages = [] } = {}) {
         return { kind: 'let', name: local.name, type: local.type, mutable, value: expr.ir };
       });
     }
+    if (ts.isExpressionStatement(node)) {
+      let update = node.expression;
+      while (ts.isParenthesizedExpression(update)) update = update.expression;
+      if ((ts.isPrefixUnaryExpression(update) || ts.isPostfixUnaryExpression(update))
+          && (update.operator === K.PlusPlusToken || update.operator === K.MinusMinusToken)) {
+        let operand = update.operand;
+        while (ts.isParenthesizedExpression(operand)) operand = operand.expression;
+        const local = ts.isIdentifier(operand) && locals.get(checker.getSymbolAtLocation(operand));
+        if (!local?.mutable || local.type !== 'f64') fail(operand, 'update requires a mutable numeric let binding');
+        return [{ kind: 'assign', name: local.name, op: update.operator === K.PlusPlusToken ? '+=' : '-=',
+          value: { kind: 'literal', type: 'f64', value: '1' } }];
+      }
+    }
     if (ts.isExpressionStatement(node) && ts.isBinaryExpression(node.expression)) {
       const { left, right, operatorToken } = node.expression;
       const op = assignment.get(operatorToken.kind);
