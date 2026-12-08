@@ -107,6 +107,7 @@ export function analyzeFile(input, project, { allowPackages = [] } = {}) {
   const symbols = new Map();
   const funcs = new Map();
   const constants = new Map();
+  const callables = new Map();
 
   function canonical(symbol) {
     const visited = new Set();
@@ -177,6 +178,28 @@ export function analyzeFile(input, project, { allowPackages = [] } = {}) {
     return name;
   }
 
+  function declareCallable(owner, nameNode, implementation, moduleIndex, exported) {
+    if (!nameNode || !implementation.body || implementation.typeParameters
+        || implementation.asteriskToken || implementation.modifiers?.some(modifier => modifier.kind !== K.ExportKeyword)) {
+      fail(implementation, 'expected a named, synchronous, non-generic function implementation');
+    }
+    const params = implementation.parameters.map(parameter => {
+      if (parameter.modifiers?.length || parameter.dotDotDotToken || parameter.initializer
+          || parameter.questionToken || !ts.isIdentifier(parameter.name) || parameter.name.text === 'this') {
+        fail(parameter, 'only required named scalar parameters are supported');
+      }
+      return scalarAnnotation(parameter.type, parameter);
+    });
+    const module = owner.getSourceFile();
+    const name = moduleBindingName(nameNode);
+    const binding = {
+      name: module === source ? name : '__tsr_m' + moduleIndex + '_' + name,
+      module, params, exported, result: scalarAnnotation(implementation.type, implementation),
+    };
+    declare(nameNode, binding, funcs);
+    callables.set(owner, { binding, implementation });
+  }
+
   for (const [module, index] of modules) {
     if (module.fileName.endsWith('.cts')) {
       for (const name of availableValueNames(module)) {
@@ -206,34 +229,24 @@ export function analyzeFile(input, project, { allowPackages = [] } = {}) {
       if (ts.isImportDeclaration(statement) || ts.isExportAssignment(statement)
           || ts.isExportDeclaration(statement) || typeOnlyStatement(statement)) continue;
       if (ts.isVariableStatement(statement)) {
-        const exported = root && statement.modifiers?.some(modifier => modifier.kind === K.ExportKeyword);
-        ensureModifiers(statement, [K.ExportKeyword]);
+        const exported = ensureModifiers(statement, [K.ExportKeyword]) && root;
         for (const declaration of declarations(statement.declarationList)) {
+          const publicBinding = exported || root && exportedBinding === checker.getSymbolAtLocation(declaration.name);
+          if (declaration.initializer && ts.isArrowFunction(declaration.initializer)) {
+            if (declaration.type) fail(declaration, 'annotate the arrow parameters and return type directly');
+            declareCallable(declaration, declaration.name, declaration.initializer, index, publicBinding);
+            continue;
+          }
           const literal = checkedLiteral(declaration);
           const name = moduleBindingName(declaration.name);
-          const binding = { ...literal, name, module, exported: exported
-            || root && exportedBinding === checker.getSymbolAtLocation(declaration.name) };
+          const binding = { ...literal, name, module, exported: publicBinding };
           declare(declaration.name, binding, symbols);
           constants.set(declaration, binding);
         }
       } else if (ts.isFunctionDeclaration(statement)) {
         const exported = ensureModifiers(statement, [K.ExportKeyword]) && root;
-        if (!statement.name || !statement.body || statement.typeParameters || statement.asteriskToken) {
-          fail(statement, 'expected a named, non-generic function implementation');
-        }
-        const params = statement.parameters.map(parameter => {
-          if (parameter.modifiers?.length || parameter.dotDotDotToken || parameter.initializer
-              || parameter.questionToken || !ts.isIdentifier(parameter.name) || parameter.name.text === 'this') {
-            fail(parameter, 'only required named scalar parameters are supported');
-          }
-          return scalarAnnotation(parameter.type, parameter);
-        });
-        const name = moduleBindingName(statement.name);
-        declare(statement.name, {
-          name: root ? name : '__tsr_m' + index + '_' + name, module, params,
-          exported: exported || root && exportedBinding === checker.getSymbolAtLocation(statement.name),
-          result: scalarAnnotation(statement.type, statement),
-        }, funcs);
+        declareCallable(statement, statement.name, statement, index,
+          exported || root && exportedBinding === checker.getSymbolAtLocation(statement.name));
       } else {
         fail(statement, 'unsupported top-level syntax or module side effect: ' + K[statement.kind]);
       }
@@ -390,22 +403,36 @@ export function analyzeFile(input, project, { allowPackages = [] } = {}) {
     if (exported) exposed.add(name);
     emitted.push({ kind: 'function', name, params, result, body, exported });
   }
+  function emitCallable({ binding: fn, implementation }) {
+    const locals = new Map();
+    const params = implementation.parameters.map((param, index) => {
+      const binding = bindLocal(param.name, { type: fn.params[index] }, locals);
+      return { name: binding.name, type: binding.type };
+    });
+    const body = implementation.body;
+    if (ts.isBlock(body)) {
+      emitFunction(fn.name, params, fn.result,
+        body.statements.flatMap(node => statementsIr(node, locals, fn.result)), fn.exported);
+    } else {
+      const result = expression(body, locals);
+      if (result.type !== fn.result) fail(body, 'return value does not match function type');
+      emitFunction(fn.name, params, fn.result, [{ kind: 'return', value: result.ir }], fn.exported);
+    }
+  }
   for (const module of modules.keys()) {
     for (const statement of module.statements) {
-      if (module === source && ts.isVariableStatement(statement)) {
+      if (ts.isVariableStatement(statement)) {
         for (const declaration of statement.declarationList.declarations) {
-          const binding = constants.get(declaration);
-          emitConstant(binding.name, binding, binding.exported);
+          const callable = callables.get(declaration);
+          if (callable) {
+            emitCallable(callable);
+          } else if (module === source) {
+            const binding = constants.get(declaration);
+            emitConstant(binding.name, binding, binding.exported);
+          }
         }
       } else if (ts.isFunctionDeclaration(statement)) {
-        const fn = funcs.get(checker.getSymbolAtLocation(statement.name));
-        const locals = new Map();
-        const params = statement.parameters.map((param, index) => {
-          const binding = bindLocal(param.name, { type: fn.params[index] }, locals);
-          return { name: binding.name, type: binding.type };
-        });
-        const body = statement.body.statements.flatMap(node => statementsIr(node, locals, fn.result));
-        emitFunction(fn.name, params, fn.result, body, fn.exported);
+        emitCallable(callables.get(statement));
       }
     }
   }
