@@ -40,15 +40,17 @@ function success({ status, stdout, stderr }) {
 
 test('typed const arrows preserve concise and block bodies across module imports and re-exports', async t => {
   const { root, write, run } = workspace(t);
-  write('source.ts', 'export const scale = (n: number): number => n * 3;');
-  write('entry.ts', "import { scale } from './source'; export { scale as timesThree } from './source';\n"
-    + 'export const adjusted = (n: number): number => { if (n < 0) return scale(-n); return scale(n) + 2; };\n'
+  write('source.ts', 'export const BASE = 6 / 2, scale = (n: number): number => n * BASE;');
+  write('entry.ts', "import { BASE, scale } from './source'; export { scale as timesThree } from './source';\n"
+    + 'export const OFFSET = (BASE - 1) * 2 % 3 + 1, NEGATIVE_ZERO = -1 * 0;\n'
+    + 'export const adjusted = (n: number): number => { if (n < 0) return scale(-n); return scale(n) + OFFSET; };\n'
     + 'export const marked = (n: number): boolean => adjusted(n) >= 8;\n');
   await build({ absWorkingDir: root, entryPoints: ['entry.ts'], outfile: 'bundle.cjs',
     bundle: true, platform: 'node', format: 'cjs', logLevel: 'silent' });
   const js = require(join(root, 'bundle.cjs'));
+  assert.ok(Object.is(js.NEGATIVE_ZERO, -0));
   success(run(process.execPath, compilerArgs()));
-  write('main.rs', 'mod generated; fn main() { for n in [-4.0, 0.0, 5.0] { '
+  write('main.rs', 'mod generated; fn main() { assert!(generated::NEGATIVE_ZERO.is_sign_negative()); for n in [-4.0, 0.0, 5.0] { '
     + 'println!("{},{},{}", generated::timesThree(n), generated::adjusted(n), generated::marked(n)); }}');
   const executable = join(root, process.platform === 'win32' ? 'native.exe' : 'native');
   success(run('rustc', ['--edition=2024', 'main.rs', '-o', executable]));
@@ -62,6 +64,8 @@ test('async, generic and implicitly typed arrow shapes cannot replace existing o
     ['export const f = <T>(n: T): T => n;', /non-generic/u],
     ['export const f = (n: number) => n;', /explicit number or boolean type/u],
     ['export const f = (n: number = 1): number => n;', /required named scalar parameters/u],
+    ['export const singular = 1 / 0;', /must produce a finite number/u],
+    ['function value(): number { return 1; } export const atLoad = value();', /module initializer only supports/u],
   ]) {
     await t.test(source, child => {
       const { root, write, run } = workspace(child);

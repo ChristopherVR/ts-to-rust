@@ -57,17 +57,7 @@ function leafLiteral(node) {
   if (ts.isPrefixUnaryExpression(node) && node.operator === K.MinusToken && ts.isNumericLiteral(node.operand)) {
     return { type: 'f64', value: '-' + numeric(node.operand.getText(), node.operand) };
   }
-  fail(node, 'module constants must be scalar literals');
-}
-
-function checkedLiteral(declaration) {
-  nameOf(declaration.name);
-  if (!declaration.initializer) fail(declaration, 'const must have an initializer');
-  const literal = leafLiteral(declaration.initializer);
-  if (declaration.type && scalarAnnotation(declaration.type, declaration) !== literal.type) {
-    fail(declaration, 'constant annotation does not match the scalar literal');
-  }
-  return literal;
+  fail(node, 'module initializer only supports scalar literals, references, and finite numeric arithmetic');
 }
 
 function formatDiagnostic(diagnostic) {
@@ -238,9 +228,8 @@ export function analyzeFile(input, project, { allowPackages = [] } = {}) {
             declareCallable(declaration, declaration.name, declaration.initializer, index, publicBinding);
             continue;
           }
-          const literal = checkedLiteral(declaration);
           const name = moduleBindingName(declaration.name);
-          const binding = { ...literal, name, module, exported: publicBinding };
+          const binding = { declaration, name, module, exported: publicBinding };
           declare(declaration.name, binding, symbols);
           constants.set(declaration, binding);
         }
@@ -256,6 +245,56 @@ export function analyzeFile(input, project, { allowPackages = [] } = {}) {
       fail(assignments[0], 'CommonJS export = does not resolve to a supported scalar binding');
     }
   }
+
+  function checkedConstant(binding) {
+    if (binding.type !== undefined) return binding;
+    const owner = binding.declaration;
+    function read(node) {
+      if (ts.isParenthesizedExpression(node)) return read(node.expression);
+      if (ts.isIdentifier(node)) {
+        const referenced = symbols.get(canonical(checker.getSymbolAtLocation(node)));
+        if (!referenced) fail(node, 'module initializer requires another checked scalar constant');
+        if (referenced.module === binding.module && referenced.declaration.pos >= owner.pos) {
+          fail(node, 'module initializer reads a constant before its declaration');
+        }
+        const value = checkedConstant(referenced);
+        return { type: value.type, value: value.value };
+      }
+      if (ts.isPrefixUnaryExpression(node) && node.operator === K.MinusToken) {
+        return foldNumber(node, -numberValue(node.operand));
+      }
+      if (ts.isBinaryExpression(node) && arithmetic.has(node.operatorToken.kind)) {
+        const lhs = numberValue(node.left);
+        const rhs = numberValue(node.right);
+        switch (node.operatorToken.kind) {
+          case K.PlusToken: return foldNumber(node, lhs + rhs);
+          case K.MinusToken: return foldNumber(node, lhs - rhs);
+          case K.AsteriskToken: return foldNumber(node, lhs * rhs);
+          case K.SlashToken: return foldNumber(node, lhs / rhs);
+          case K.PercentToken: return foldNumber(node, lhs % rhs);
+          default: fail(node, 'unsupported module arithmetic operator');
+        }
+      }
+      return leafLiteral(node);
+    }
+    function numberValue(node) {
+      const value = read(node);
+      if (value.type !== 'f64') fail(node, 'module arithmetic requires numbers, not coercion');
+      return Number(value.value);
+    }
+    function foldNumber(node, value) {
+      if (!Number.isFinite(value)) fail(node, 'module arithmetic must produce a finite number');
+      return { type: 'f64', value: Object.is(value, -0) ? '-0' : value.toString() };
+    }
+    if (!owner.initializer) fail(owner, 'const must have an initializer');
+    const literal = read(owner.initializer);
+    if (owner.type && scalarAnnotation(owner.type, owner) !== literal.type) {
+      fail(owner, 'constant annotation does not match the scalar initializer');
+    }
+    Object.assign(binding, literal);
+    return binding;
+  }
+  for (const binding of constants.values()) checkedConstant(binding);
 
   function targetSymbol(node) {
     if (ts.isIdentifier(node)) {
