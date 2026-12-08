@@ -120,7 +120,7 @@ test('emitted function tails and Math.round satisfy strict Clippy without changi
     + 'export const IDENTITY = (n: number): number => n;\n');
   success(compile());
   write('main.rs', [
-    '#[allow(unused_parens, non_snake_case)] mod generated;',
+    'mod generated;',
     'fn main() {',
     '    assert_eq!(generated::signed(-2.5), -2.5);',
     '    assert!(generated::signed(-0.5).is_sign_negative());',
@@ -134,7 +134,7 @@ test('emitted function tails and Math.round satisfy strict Clippy without changi
     '}',
   ].join('\n'));
   const executable = join(root, process.platform === 'win32' ? 'native.exe' : 'native');
-  success(run('clippy-driver', ['--edition=2024', '-D', 'clippy::needless_return',
+  success(run('clippy-driver', ['--edition=2024', '-Dwarnings', '-D', 'clippy::needless_return',
     '-D', 'clippy::manual_range_contains', '-D', 'clippy::double_parens', 'main.rs', '-o', executable]));
   success(run(executable, []));
 });
@@ -172,7 +172,7 @@ test('standalone prefix and postfix numeric updates preserve JS arithmetic in na
     '}',
   ].join('\n'));
   const executable = join(root, process.platform === 'win32' ? 'native.exe' : 'native');
-  success(run('rustc', ['--edition=2024', 'main.rs', '-o', executable]));
+  success(run('rustc', ['--edition=2024', '-Dwarnings', 'main.rs', '-o', executable]));
   assert.deepEqual(success(run(executable, [])).split(/\r?\n/u), expected);
 });
 
@@ -315,4 +315,28 @@ test('generated borrowed subarrays match JavaScript window clamping and nesting'
   const executable = join(root, process.platform === 'win32' ? 'native.exe' : 'native');
   success(run('rustc', ['--edition=2024', 'main.rs', '-o', executable]));
   assert.deepEqual(success(run(executable, [])).split(/\r?\n/u), expected);
+});
+
+test('generated libraries only include helpers needed by the source and build with warnings denied', async t => {
+  const cases = [
+    ['concat only', 'export function join(left: string, right: string): string { return left + right; }', ['fn concat('], ['fn integer(', 'fn window(']],
+    ['character lookup', 'export function code(text: string, i: number): number { return text.charCodeAt(i); }', ['fn char_code_at('], ['fn char_at(', 'use ::std::vec::Vec']],
+    ['byte slice', 'export function length(bytes: Uint8Array, i: number): number { return bytes.subarray(i).length; }', ['fn subarray('], ['fn slice(', 'use ::std::vec::Vec']],
+    ['byte read', 'export function read(bytes: DataView): number { return bytes.getUint16(0); }', ['fn read<'], ['MalformedText']],
+    ['replacement decoder', 'const decoder = new TextDecoder("utf-16le"); export function decode(bytes: Uint8Array): string { return decoder.decode(bytes); }', ['fn replacement(', 'const UTF16_LE:'], ['fn fatal(', 'TextDecodeError', 'const UTF8:', 'const UTF16_BE:']],
+    ['strict decoder', 'const decoder = new TextDecoder("utf-8", { fatal: true }); export function decode(bytes: Uint8Array): string { return decoder.decode(bytes); }', ['fn fatal(', 'TextDecodeError', 'const UTF8:'], ['fn replacement(', 'const UTF16_BE:']],
+  ];
+  for (const [label, source, present, absent] of cases) {
+    await t.test(label, child => {
+      const { root, run, write, compile } = workspace(child);
+      write('entry.ts', source);
+      success(compile());
+      const generated = readFileSync(join(root, 'generated.rs'), 'utf8');
+      for (const token of present) assert.ok(generated.includes(token), token);
+      for (const token of [...absent, '#[allow(', '#![allow(', '@helper ']) {
+        assert.ok(!generated.includes(token), token);
+      }
+      success(run('rustc', ['--edition=2024', '--crate-type=lib', '-Dwarnings', 'generated.rs']));
+    });
+  }
 });

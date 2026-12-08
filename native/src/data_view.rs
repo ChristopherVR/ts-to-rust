@@ -1,18 +1,21 @@
-#[allow(dead_code)]
 pub mod __tsr_data_view {
     use ::core::fmt::{self, Display, Formatter};
 
     #[derive(Clone, Copy, Debug, Eq, PartialEq)]
     pub enum ReadError {
         DataViewRange,
+    // @helper data_view_malformed_text
         MalformedText,
+    // @end-helper
     }
 
     impl Display for ReadError {
         fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
             f.write_str(match self {
                 Self::DataViewRange => "Offset is outside the DataView",
+    // @helper data_view_malformed_text
                 Self::MalformedText => "Malformed text for the declared encoding",
+    // @end-helper
             })
         }
     }

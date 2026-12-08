@@ -1,8 +1,10 @@
-#[allow(dead_code)]
 pub mod __tsr_decode_text {
+    // @helper fatal_decode
     use ::core::fmt::{self, Display, Formatter};
+    // @end-helper
     use ::std::vec::Vec;
 
+    // @helper fatal_decode
     #[derive(Clone, Copy, Debug, Eq, PartialEq)]
     pub struct TextDecodeError;
 
@@ -14,28 +16,38 @@ pub mod __tsr_decode_text {
 
     impl ::std::error::Error for TextDecodeError {}
 
-    #[derive(Clone, Copy, PartialEq, Eq)]
-    pub(super) enum Encoding {
-        Utf8,
-        Utf16Le,
-        Utf16Be,
+    // @end-helper
+    pub(super) struct Encoding {
+        bom: &'static [u8],
+        utf16_little_endian: Option<bool>,
     }
 
     impl Encoding {
-        fn input(self, bytes: &[u8], keep_bom: bool) -> &[u8] {
-            if keep_bom {
-                return bytes;
-            }
-            let bom: &[u8] = match self {
-                Self::Utf8 => &[0xef, 0xbb, 0xbf],
-                Self::Utf16Le => &[0xff, 0xfe],
-                Self::Utf16Be => &[0xfe, 0xff],
-            };
-            bytes.strip_prefix(bom).unwrap_or(bytes)
+        // @helper UTF8
+        pub(super) const UTF8: Self = Self {
+            bom: &[0xef, 0xbb, 0xbf],
+            utf16_little_endian: None,
+        };
+        // @end-helper
+        // @helper UTF16_LE
+        pub(super) const UTF16_LE: Self = Self {
+            bom: &[0xff, 0xfe],
+            utf16_little_endian: Some(true),
+        };
+        // @end-helper
+        // @helper UTF16_BE
+        pub(super) const UTF16_BE: Self = Self {
+            bom: &[0xfe, 0xff],
+            utf16_little_endian: Some(false),
+        };
+        // @end-helper
+
+        fn input<'a>(&self, bytes: &'a [u8], keep_bom: bool) -> &'a [u8] {
+            if keep_bom { bytes } else { bytes.strip_prefix(self.bom).unwrap_or(bytes) }
         }
 
-        fn unit(self, bytes: [u8; 2]) -> u16 {
-            if self == Self::Utf16Le {
+        fn unit(&self, bytes: [u8; 2]) -> u16 {
+            if self.utf16_little_endian == Some(true) {
                 u16::from_le_bytes(bytes)
             } else {
                 u16::from_be_bytes(bytes)
@@ -43,13 +55,14 @@ pub mod __tsr_decode_text {
         }
     }
 
+    // @helper fatal_decode
     pub(super) fn fatal(
         bytes: &[u8],
         encoding: Encoding,
         keep_bom: bool,
     ) -> Result<Vec<u16>, TextDecodeError> {
         let bytes = encoding.input(bytes, keep_bom);
-        if encoding == Encoding::Utf8 {
+        if encoding.utf16_little_endian.is_none() {
             return ::core::str::from_utf8(bytes)
                 .map(|text| text.encode_utf16().collect())
                 .map_err(|_| TextDecodeError);
@@ -66,9 +79,11 @@ pub mod __tsr_decode_text {
         }
     }
 
+    // @end-helper
+    // @helper replacement_decode
     pub(super) fn replacement(bytes: &[u8], encoding: Encoding, keep_bom: bool) -> Vec<u16> {
         let bytes = encoding.input(bytes, keep_bom);
-        if encoding == Encoding::Utf8 {
+        if encoding.utf16_little_endian.is_none() {
             return ::std::string::String::from_utf8_lossy(bytes)
                 .encode_utf16()
                 .collect();
@@ -100,4 +115,5 @@ pub mod __tsr_decode_text {
         }
         output
     }
+    // @end-helper
 }

@@ -3,6 +3,7 @@ use crate::effects::fallible_functions;
 use crate::ir::{
     Assign, Binary, Encoding, Expr, Extremum, Item, Math, Module, Parameter, Scalar, Stmt, Unary,
 };
+use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
 
@@ -93,6 +94,7 @@ pub(crate) struct Emitter<'m> {
     data_view_helper: std::cell::OnceCell<String>,
     decode_helper: std::cell::OnceCell<String>,
     text_helpers: std::cell::OnceCell<String>,
+    helper_fragments: RefCell<HashSet<&'static str>>,
 }
 
 impl<'m> Emitter<'m> {
@@ -154,24 +156,32 @@ impl<'m> Emitter<'m> {
             current_fallible: false,
             decode_helper: std::cell::OnceCell::new(),
             text_helpers: std::cell::OnceCell::new(),
+            helper_fragments: RefCell::default(),
         };
         for item in &module.items {
             emitter.item(item)?;
         }
-        if let Some(decode_helper) = emitter.decode_helper.get() {
-            emitter.output.push_str(
-                &include_str!("text_decode.rs").replace("__tsr_decode_text", decode_helper),
-            );
-        }
-        if let Some(text_helpers) = emitter.text_helpers.get() {
-            emitter
-                .output
-                .push_str(&include_str!("text_ops.rs").replace("__tsr_text_ops", text_helpers));
-        }
-        if let Some(data_view_helper) = emitter.data_view_helper.get() {
-            emitter.output.push_str(
-                &include_str!("data_view.rs").replace("__tsr_data_view", data_view_helper),
-            );
+        let enabled = emitter.helper_fragments.into_inner();
+        for (module, placeholder, template) in [
+            (
+                emitter.decode_helper.get(),
+                "__tsr_decode_text",
+                include_str!("text_decode.rs"),
+            ),
+            (
+                emitter.text_helpers.get(),
+                "__tsr_text_ops",
+                include_str!("text_ops.rs"),
+            ),
+            (
+                emitter.data_view_helper.get(),
+                "__tsr_data_view",
+                include_str!("data_view.rs"),
+            ),
+        ] {
+            if let Some(name) = module {
+                emit_helper(&mut emitter.output, template, &enabled, placeholder, name);
+            }
         }
         Ok(emitter.output)
     }
@@ -526,6 +536,10 @@ impl<'m> Emitter<'m> {
         })
     }
 
+    fn require_helpers(&self, fragments: &[&'static str]) {
+        self.helper_fragments.borrow_mut().extend(fragments);
+    }
+
     fn numeric_arguments(&self, values: &[Expr], scope: &Scopes<'_>) -> Result<Vec<String>> {
         values
             .iter()
@@ -708,9 +722,18 @@ impl<'m> Emitter<'m> {
                 let mut args = self.numeric_arguments(args, scope)?;
                 let module = self.text_module();
                 let (method, result) = match expr {
-                    Expr::TextCharAt { .. } => ("char_at", Scalar::Text),
-                    Expr::TextCharCodeAt { .. } => ("char_code_at", Scalar::F64),
-                    _ => ("slice", Scalar::Text),
+                    Expr::TextCharAt { .. } => {
+                        self.require_helpers(&["char_at", "text_at", "text_integer", "text_vec"]);
+                        ("char_at", Scalar::Text)
+                    }
+                    Expr::TextCharCodeAt { .. } => {
+                        self.require_helpers(&["char_code_at", "text_at", "text_integer"]);
+                        ("char_code_at", Scalar::F64)
+                    }
+                    _ => {
+                        self.require_helpers(&["slice", "text_window", "text_integer", "text_vec"]);
+                        ("slice", Scalar::Text)
+                    }
                 };
                 if args.len() > if method == "slice" { 2 } else { 1 } {
                     return invalid("too many arguments for text operation");
@@ -727,6 +750,7 @@ impl<'m> Emitter<'m> {
                 )
             }
             Expr::TextFromCodes { args } => {
+                self.require_helpers(&["from_codes", "text_vec"]);
                 let args = self.numeric_arguments(args, scope)?;
                 let module = self.text_module();
                 (
@@ -735,6 +759,7 @@ impl<'m> Emitter<'m> {
                 )
             }
             Expr::TextConcat { left, right } => {
+                self.require_helpers(&["concat", "text_vec"]);
                 let left = self
                     .expression(left, scope)?
                     .expect(Scalar::Text, "string concat left")?;
@@ -756,11 +781,13 @@ impl<'m> Emitter<'m> {
                     .expect(Scalar::Bytes, "decoder input")?;
                 let helper = self.decode_module();
                 let encoding = match encoding {
-                    Encoding::Utf8 => "Utf8",
-                    Encoding::Utf16Le => "Utf16Le",
-                    Encoding::Utf16Be => "Utf16Be",
+                    Encoding::Utf8 => "UTF8",
+                    Encoding::Utf16Le => "UTF16_LE",
+                    Encoding::Utf16Be => "UTF16_BE",
                 };
+                self.require_helpers(&[encoding]);
                 let convert = if *fatal && self.data_view {
+                    self.require_helpers(&["data_view_malformed_text"]);
                     format!(
                         ".map_err(|_| self::{}::ReadError::MalformedText)",
                         self.data_view_module()
@@ -769,8 +796,10 @@ impl<'m> Emitter<'m> {
                     String::new()
                 };
                 let (method, propagation) = if *fatal {
+                    self.require_helpers(&["fatal_decode"]);
                     ("fatal", if propagate { "?" } else { "" })
                 } else {
+                    self.require_helpers(&["replacement_decode"]);
                     ("replacement", "")
                 };
                 (
@@ -814,6 +843,7 @@ impl<'m> Emitter<'m> {
                 )
             }
             Expr::ByteSubarray { input, args } => {
+                self.require_helpers(&["subarray", "text_window", "text_integer"]);
                 if args.len() > 2 {
                     return invalid("Uint8Array.subarray accepts at most two numeric arguments");
                 }
@@ -1071,4 +1101,24 @@ fn valid_decimal(value: &str) -> bool {
         }
     }
     digits.next().is_none() && value.parse::<f64>().is_ok_and(f64::is_finite)
+}
+
+fn emit_helper(
+    output: &mut String,
+    template: &str,
+    enabled: &HashSet<&str>,
+    placeholder: &str,
+    name: &str,
+) {
+    let mut include = true;
+    for line in template.lines() {
+        if let Some(fragment) = line.trim_start().strip_prefix("// @helper ") {
+            include = enabled.contains(fragment);
+        } else if line.trim() == "// @end-helper" {
+            include = true;
+        } else if include {
+            output.push_str(&line.replace(placeholder, name));
+            output.push('\n');
+        }
+    }
 }
