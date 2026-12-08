@@ -175,10 +175,7 @@ fn compile_and_run(generated: &str, driver: &str) {
     fs::write(scratch.0.join("generated.rs"), generated).unwrap();
     fs::write(
         scratch.0.join("driver.rs"),
-        format!(
-            "mod generated;
-{driver}"
-        ),
+        format!("mod generated;\n{driver}"),
     )
     .unwrap();
     let executable = scratch.0.join(if cfg!(windows) {

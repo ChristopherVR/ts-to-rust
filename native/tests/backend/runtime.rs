@@ -232,3 +232,100 @@ fn emission_is_byte_identical_for_separate_processes_and_json_field_orders() {
     assert_eq!(first, second);
     assert_eq!(first, expected.into_bytes());
 }
+
+#[test]
+fn variadic_extrema_preserve_js_nan_zero_and_identity_with_hygienic_patterns() {
+    let extremum = |op: &str, args: Vec<Value>| json!({"kind":"extremum","op":op,"args":args});
+    let xy = [("x", "f64"), ("y", "f64")];
+    let items = [
+        function(
+            "minimum",
+            true,
+            &xy,
+            "f64",
+            vec![return_value(extremum(
+                "min",
+                vec![variable("x"), variable("y")],
+            ))],
+        ),
+        function(
+            "maximum",
+            true,
+            &xy,
+            "f64",
+            vec![return_value(extremum(
+                "max",
+                vec![variable("x"), variable("y")],
+            ))],
+        ),
+        function(
+            "identityMin",
+            true,
+            &[],
+            "f64",
+            vec![return_value(extremum("min", vec![]))],
+        ),
+        function(
+            "identityMax",
+            true,
+            &[],
+            "f64",
+            vec![return_value(extremum("max", vec![]))],
+        ),
+        function(
+            "nested",
+            true,
+            &[("value", "f64")],
+            "f64",
+            vec![return_value(extremum(
+                "min",
+                vec![
+                    variable("value"),
+                    extremum("max", vec![number("9"), number("11")]),
+                    number("100"),
+                ],
+            ))],
+        ),
+        function(
+            "single",
+            true,
+            &[("value", "f64")],
+            "f64",
+            vec![return_value(extremum("min", vec![variable("value")]))],
+        ),
+        json!({"kind":"constant","name":"__tsr_extremum_accumulator","type":"f64","exported":true,"value":number("42")}),
+        json!({"kind":"constant","name":"__tsr_extremum_accumulator_","type":"f64","exported":true,"value":number("43")}),
+        json!({"kind":"constant","name":"__tsr_extremum_next","type":"f64","exported":true,"value":number("44")}),
+    ];
+    let generated = compile_json(&json!({"version":1,"items":items})).unwrap();
+    compile_and_run(
+        &generated,
+        r#"
+fn main() {
+    let cases = [f64::NAN,f64::NEG_INFINITY,-4.0,-0.0,0.0,4.0,f64::INFINITY];
+    for x in cases {
+        for y in cases {
+            let min = generated::minimum(x,y);
+            let max = generated::maximum(x,y);
+            if x.is_nan() || y.is_nan() {
+                assert!(min.is_nan() && max.is_nan());
+            } else {
+                let mut pair = [x,y];
+                pair.sort_by(f64::total_cmp);
+                assert_eq!(min.to_bits(), pair[0].to_bits());
+                assert_eq!(max.to_bits(), pair[1].to_bits());
+            }
+        }
+    }
+    assert_eq!(generated::identityMin(),f64::INFINITY);
+    assert_eq!(generated::identityMax(),f64::NEG_INFINITY);
+    assert_eq!(generated::single(-0.0).to_bits(),(-0.0_f64).to_bits());
+    assert_eq!(generated::nested(12.0),11.0);
+    assert_eq!(generated::nested(5.0),5.0);
+    assert_eq!(generated::__tsr_extremum_accumulator,42.0);
+    assert_eq!(generated::__tsr_extremum_accumulator_,43.0);
+    assert_eq!(generated::__tsr_extremum_next,44.0);
+}
+"#,
+    );
+}
