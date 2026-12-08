@@ -64,14 +64,15 @@ function fixture(root, conditions) {
   }
 }
 
-async function bundleWebpack(root, platform, conditions) {
+async function bundleWebpack(root, platform, conditions, { entry = './src/entry.ts', commonjs = false } = {}) {
   const compiler = webpack({
-    context: root, entry: './src/entry.ts', mode: 'none',
+    context: root, entry, mode: 'none',
     target: platform === 'node' ? 'node' : 'web',
     output: { path: root, filename: 'webpack.cjs', library: { type: 'commonjs2' } },
-    resolve: { conditionNames: [...conditions, 'import', 'default'], extensions: ['.ts', '.js'],
+    resolve: { conditionNames: [...conditions, commonjs ? 'require' : 'import', 'default'], extensions: ['.ts', '.js'],
+      extensionAlias: { '.cjs': ['.cjs', '.cts'] },
       alias: { '@base$': join(root, 'src/base.ts') } },
-    module: { rules: [{ test: /\.ts$/u, use: loader }] },
+    module: { rules: [{ test: /\.(?:ts|cts)$/u, use: loader }] },
   });
   try {
     await new Promise((resolve, reject) => {
@@ -87,7 +88,7 @@ async function bundleWebpack(root, platform, conditions) {
   return require(join(root, 'webpack.cjs')).score(5);
 }
 
-async function bundleVite(root, platform, conditions) {
+async function bundleVite(root, platform, conditions, entry = 'src/entry.ts') {
   const server = platform === 'node';
   await viteBuild({
     root, configFile: false, logLevel: 'silent',
@@ -95,7 +96,7 @@ async function bundleVite(root, platform, conditions) {
     ssr: { noExternal: [dependency], resolve: { conditions } },
     build: {
       outDir: 'vite-out',
-      ...(server ? { ssr: 'src/entry.ts' } : { lib: { entry: 'src/entry.ts', formats: ['es'] } }),
+      ...(server ? { ssr: entry } : { lib: { entry, formats: ['es'] } }),
       rolldownOptions: { output: { entryFileNames: 'bundle.mjs' } },
     },
   });
@@ -159,13 +160,18 @@ test('a static require selects its own wildcard export and private import branch
     write(root, 'node_modules/@fixtures/metrics/esm/score.ts',
       'export function adjust(value: number): number { return value * 100; }');
     write(root, 'node_modules/@fixtures/metrics/cjs/score.cts',
-      'export function adjust(value: number): number { return value * 3; }');
+      "import multiplier = require('./multiplier.cjs');\n"
+      + 'export function adjust(value: number): number { return value * multiplier; }');
+    write(root, 'node_modules/@fixtures/metrics/cjs/multiplier.cts',
+      'const multiplier = 3; export = multiplier;');
     await esbuild({
       absWorkingDir: root, entryPoints: ['src/entry.cts'], bundle: true, format: 'cjs',
       tsconfig: 'tsconfig.json', platform: 'node', outfile: 'esbuild.cjs', logLevel: 'silent',
     });
     const expected = require(join(root, 'esbuild.cjs')).score(5);
     assert.equal(expected, 22);
+    assert.equal(await bundleVite(root, 'node', ['node'], 'src/entry.cts'), expected);
+    assert.equal(await bundleWebpack(root, 'node', ['node'], { entry: './src/entry.cts', commonjs: true }), expected);
     const emitter = process.env.TS_TO_RUST_TEST_EMITTER;
     run(process.execPath, [cli, '--project', join(root, 'tsconfig.json'), '--allow-package', dependency,
       ...(emitter ? ['--emitter', emitter] : []),
@@ -174,6 +180,13 @@ test('a static require selects its own wildcard export and private import branch
     const exe = join(root, process.platform === 'win32' ? 'check.exe' : 'check');
     run('rustc', ['--edition=2024', join(root, 'main.rs'), '-o', exe]);
     assert.equal(Number(run(exe, [])), expected);
+    write(root, 'node_modules/@fixtures/metrics/cjs/multiplier.cjs', 'module.exports = 42;');
+    const rejecting = spawnSync(process.execPath, [cli, '--project', join(root, 'tsconfig.json'),
+      '--allow-package', dependency, '--input', join(root, 'src/entry.cts'), '--output', join(root, 'not-written.rs')],
+    { encoding: 'utf8', timeout: 120_000, windowsHide: true });
+    assert.ifError(rejecting.error);
+    assert.notEqual(rejecting.status, 0);
+    assert.match(rejecting.stderr, /runtime \.cjs shadows the inferred \.cts package source/u);
   } finally {
     assert.equal(dirname(root), tmpdir());
     rmSync(root, { recursive: true, force: true });

@@ -220,8 +220,11 @@ export function allowlistedPackages(program, project, allowPackages) {
 
     const requested = resolve(dirname(realpathSync.native(module.fileName)), specifier.text);
     let matchingFile = requested;
-    if (extname(requested) === '') {
-      if (commonjs) fail('relative CommonJS package dependency must specify a .cts source explicitly');
+    if (commonjs) {
+      if (extname(requested) !== '.cjs') fail('relative CommonJS package dependency requires a .cjs runtime extension');
+      if (existsSync(requested)) fail('runtime .cjs shadows the inferred .cts package source');
+      matchingFile = requested.slice(0, -'.cjs'.length) + '.cts';
+    } else if (extname(requested) === '') {
       // Bundler-specific extension ordering is outside the selected profile. Require
       // one direct .ts implementation and reject competing files or an index directory.
       const alternatives = ['', '.tsx', '.mts', '.cts', '.js', '.jsx', '.mjs', '.cjs', '.json', '.wasm'];
