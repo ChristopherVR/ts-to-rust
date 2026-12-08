@@ -4,6 +4,7 @@ use std::collections::{HashMap, HashSet};
 #[derive(Default)]
 struct Effects<'a> {
     fatal: bool,
+    data_view: bool,
     calls: Vec<&'a str>,
 }
 
@@ -36,6 +37,19 @@ impl<'a> Effects<'a> {
                 self.fatal |= *fatal;
                 self.expression(input);
             }
+            Expr::DataViewRead {
+                input,
+                index,
+                little,
+                ..
+            } => {
+                self.fatal = true;
+                self.data_view = true;
+                self.expression(input);
+                self.expression(index);
+                self.expression(little);
+            }
+            Expr::DataView { input } => self.expression(input),
             Expr::Call { name, args } => {
                 self.calls.push(name);
                 self.expressions(args);
@@ -79,14 +93,16 @@ impl<'a> Effects<'a> {
     }
 }
 
-pub(crate) fn fallible_functions(module: &Module) -> HashSet<&str> {
+pub(crate) fn fallible_functions(module: &Module) -> (HashSet<&str>, bool) {
     let mut callers: HashMap<&str, Vec<&str>> = HashMap::new();
     let mut result = HashSet::new();
     let mut pending = Vec::new();
+    let mut data_view = false;
     for item in &module.items {
         if let Item::Function { name, body, .. } = item {
             let mut effects = Effects::default();
             effects.statements(body);
+            data_view |= effects.data_view;
             if effects.fatal && result.insert(name.as_str()) {
                 pending.push(name.as_str());
             }
@@ -102,5 +118,5 @@ pub(crate) fn fallible_functions(module: &Module) -> HashSet<&str> {
             }
         }
     }
-    result
+    (result, data_view)
 }

@@ -183,10 +183,10 @@ export function analyzeFile(input, project, { allowPackages = [] } = {}) {
       }
       const annotation = parameter.type;
       if (annotation && ts.isTypeReferenceNode(annotation) && ts.isIdentifier(annotation.typeName)
-          && annotation.typeName.text === 'Uint8Array' && !annotation.typeArguments?.length
+          && ['Uint8Array', 'DataView'].includes(annotation.typeName.text) && !annotation.typeArguments?.length
           && checker.getSymbolAtLocation(annotation.typeName)?.declarations?.every(
             decl => program.isSourceFileDefaultLibrary(decl.getSourceFile())
-          )) return 'bytes';
+          )) return annotation.typeName.text === 'DataView' ? 'dataview' : 'bytes';
       return annotation?.kind === K.StringKeyword ? 'text' : scalarAnnotation(annotation, parameter);
     });
     const module = owner.getSourceFile();
@@ -367,6 +367,23 @@ export function analyzeFile(input, project, { allowPackages = [] } = {}) {
       return { type: binding.type, ir: useLocalConstant ? { kind: 'variable', name: binding.name }
         : { kind: 'group', value: literal } };
     }
+    if (ts.isNewExpression(node) && ts.isIdentifier(node.expression)
+        && node.expression.text === 'DataView' && builtin(node.expression)) {
+      const args = node.arguments ?? [];
+      const properties = ['buffer', 'byteOffset', 'byteLength'];
+      if (node.typeArguments || args.length !== properties.length ||
+          args.some((arg, index) => !ts.isPropertyAccessExpression(arg) || arg.questionDotToken ||
+             arg.name.text !== properties[index] || !ts.isIdentifier(arg.expression))) {
+        fail(node, 'DataView requires a Uint8Array backing buffer and its exact byteOffset and byteLength');
+      }
+      const inputNode = args[0].expression;
+      const symbol = checker.getSymbolAtLocation(inputNode);
+      if (!symbol || args.some(arg => checker.getSymbolAtLocation(arg.expression) !== symbol))
+        fail(node, 'DataView requires properties from the same Uint8Array');
+      const input = expression(inputNode, locals);
+      if (input.type !== 'bytes') fail(inputNode, 'DataView requires a Uint8Array');
+      return { type: 'dataview', ir: { kind: 'dataview', input: input.ir } };
+    }
     if (ts.isParenthesizedExpression(node)) return expression(node.expression, locals);
     if (ts.isPrefixUnaryExpression(node)) {
       const arg = expression(node.operand, locals);
@@ -387,6 +404,7 @@ export function analyzeFile(input, project, { allowPackages = [] } = {}) {
         return { type: 'f64', ir: { kind: 'bytefallback', left: left.ir, right: right.ir } };
       }
       if (strictEquality.has(operator)) {
+        if ([left.type, right.type].includes('dataview')) fail(node, 'DataView identity is not supported');
         if (left.type === 'bytes' || right.type === 'bytes') fail(node, 'Uint8Array identity is not supported');
         if (left.type !== right.type && [left.type, right.type].every(type => type === 'optionalnumber' || type === 'f64')) {
           return { type: 'bool', ir: { kind: 'bytecompare', op: strictEquality.get(operator), left: left.ir, right: right.ir } };
@@ -425,6 +443,18 @@ export function analyzeFile(input, project, { allowPackages = [] } = {}) {
       if (ts.isPropertyAccessExpression(target) && !target.questionDotToken) {
         const name = target.name.text;
         const receiver = target.expression;
+        const getter = /^get(Uint|Int)(8|16|32)$/u.exec(name);
+        if (getter) {
+          const input = expression(receiver, locals);
+          const width = Number(getter[2]) / 8;
+          if (input.type !== 'dataview' || args.length > (width === 1 ? 1 : 2) ||
+              (args[0] && args[0].type !== 'f64') || (args[1] && args[1].type !== 'bool'))
+            fail(node, 'DataView integer reads require a numeric offset and optional boolean endianness');
+          return { type: 'f64', ir: { kind: 'dataviewread', input: input.ir,
+            index: args[0]?.ir ?? { kind: 'literal', type: 'f64', value: '0' },
+            little: args[1]?.ir ?? { kind: 'literal', type: 'bool', value: 'false' },
+            width, signed: getter[1] === 'Int' } };
+        }
         if (name === 'fromCharCode' && ts.isIdentifier(receiver) && receiver.text === 'String'
             && builtin(receiver) && args.every(arg => arg.type === 'f64')) {
           return { type: 'text', ir: { kind: 'textfromcodes', args: args.map(arg => arg.ir) } };
@@ -526,6 +556,7 @@ export function analyzeFile(input, project, { allowPackages = [] } = {}) {
           });
         }
         if (expr.type === 'bytes' && mutable) fail(decl, 'mutable Uint8Array bindings are not supported');
+        if (expr.type === 'dataview' && mutable) fail(decl, 'mutable DataView bindings are not supported');
         const explicit = decl.type?.kind === K.StringKeyword ? 'text' : decl.type && scalarAnnotation(decl.type, decl);
         if (explicit && explicit !== expr.type) fail(decl, 'local has the wrong scalar type');
         const local = bindLocal(decl.name, { type: expr.type, mutable }, locals);

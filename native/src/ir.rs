@@ -14,6 +14,7 @@ pub(crate) enum Scalar {
     F64,
     Bool,
     Bytes,
+    DataView,
     OptionalNumber,
     Text,
 }
@@ -23,7 +24,7 @@ impl fmt::Display for Scalar {
         f.write_str(match self {
             Self::F64 => "f64",
             Self::Bool => "bool",
-            Self::Bytes => "&[::core::primitive::u8]",
+            Self::Bytes | Self::DataView => "&[::core::primitive::u8]",
             Self::OptionalNumber => "::core::option::Option<f64>",
             Self::Text => "::std::vec::Vec<::core::primitive::u16>",
         })
@@ -124,6 +125,16 @@ pub(crate) enum Expr {
         #[serde(default)]
         fatal: bool,
         input: Box<Expr>,
+    },
+    DataView {
+        input: Box<Expr>,
+    },
+    DataViewRead {
+        input: Box<Expr>,
+        index: Box<Expr>,
+        little: Box<Expr>,
+        width: usize,
+        signed: bool,
     },
     ByteLength {
         input: Box<Expr>,

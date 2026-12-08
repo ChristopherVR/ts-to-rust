@@ -190,3 +190,82 @@ test('numeric updates do not erase used results or allow typed-array writes', as
     assert.equal(readFileSync(join(root, 'generated.rs'), 'utf8'), 'previous output');
   });
 });
+
+test('DataView integer reads preserve the typed-array window, signedness and byte order', async t => {
+  const { root, run, write, compile } = workspace(t);
+  write('entry.ts', [
+    'function inner(view: DataView, index: number): number { return view.getUint32(index, true); }',
+    'export function le(bytes: Uint8Array, index: number): number {',
+    '  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);',
+    '  return inner(view, index);',
+    '}',
+    'export function be(view: DataView, index: number): number { return view.getUint32(index); }',
+    'export function signed(view: DataView, index: number): number { return view.getInt32(index, true); }',
+    'export function words(view: DataView, index: number, little: boolean): number { return view.getInt16(index, little); }',
+    'export function octet(view: DataView, index: number): number { return view.getUint8(index); }',
+    'export function signedOctet(view: DataView, index: number): number { return view.getInt8(index); }',
+    'const decoder = new TextDecoder("utf-8", { fatal: true });',
+    'export function mixed(bytes: Uint8Array, index: number): string {',
+    '  if (le(bytes, index) > 0) return decoder.decode(bytes);',
+    '  return "" ;',
+    '}',
+  ].join('\n'));
+  await build({ absWorkingDir: root, entryPoints: ['entry.ts'], outfile: 'bundle.cjs',
+    bundle: true, platform: 'node', format: 'cjs', logLevel: 'silent' });
+  const js = require(join(root, 'bundle.cjs'));
+  const backing = Uint8Array.of(0xaa, 0x10, 0x20, 0x30, 0xf0, 0xbb);
+  const bytes = backing.subarray(1, 5);
+  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  assert.equal(js.le(bytes, 0), 0xf0302010);
+  assert.equal(js.be(view, 0), 0x102030f0);
+  assert.throws(() => js.le(bytes, 1), RangeError);
+  const results = [];
+  for (const i of [0, 1, 2, 3, 4, -1, -0.75, 0.75, 1.75, NaN, Infinity, -Infinity, Number.MAX_SAFE_INTEGER]) {
+    results.push(...[() => js.le(bytes, i), () => js.be(view, i), () => js.signed(view, i),
+      () => js.words(view, i, true), () => js.words(view, i, false), () => js.octet(view, i), () => js.signedOctet(view, i),
+    ].map(operation => {
+      try { return String(operation()); }
+      catch (error) { assert.ok(error instanceof RangeError); return 'range'; }
+    }));
+  }
+  success(compile());
+  write('main.rs', [
+    'mod generated;',
+    'fn emit(value: Result<f64, generated::__tsr_data_view::ReadError>) {',
+    '    use generated::__tsr_data_view::ReadError;',
+    '    match value { Ok(v) => println!("{v}"), Err(ReadError::DataViewRange) => println!("range"), _ => unreachable!() }',
+    '}',
+    'fn main() {',
+    '    let backing = [0xaa, 0x10, 0x20, 0x30, 0xf0, 0xbb];',
+    '    let view = &backing[1..5];',
+    '    for i in [0.0,1.0,2.0,3.0,4.0,-1.0,-0.75,0.75,1.75,f64::NAN,f64::INFINITY,f64::NEG_INFINITY,9007199254740991.0] {',
+    '        emit(generated::le(view,i)); emit(generated::be(view,i)); emit(generated::signed(view,i));',
+    '        emit(generated::words(view,i,true)); emit(generated::words(view,i,false)); emit(generated::octet(view,i)); emit(generated::signedOctet(view,i));',
+    '    }',
+    '    use generated::__tsr_data_view::ReadError;',
+    '    assert_eq!(generated::mixed(view,0.0), Err(ReadError::MalformedText));',
+    '    assert_eq!(generated::mixed(view,1.0), Err(ReadError::DataViewRange));',
+    '    assert_eq!(generated::mixed(b"ABCD",0.0).unwrap(), [65,66,67,68]);',
+    '}',
+  ].join('\n'));
+  const executable = join(root, process.platform === 'win32' ? 'native.exe' : 'native');
+  success(run('rustc', ['--edition=2024', 'main.rs', '-o', executable]));
+  assert.deepEqual(success(run(executable, [])).split(/\r?\n/u), results);
+});
+
+test('DataView fails closed on arbitrary backing buffers, view identity, or writing', async t => {
+  for (const body of [
+    'return new DataView(bytes.buffer).getUint32(0);',
+    'return new DataView(bytes.buffer, other.byteOffset, other.byteLength).getUint32(0);',
+    'const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength); return view === view ? 1 : 0;',
+    'const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength); view.setUint8(0, 1); return 0;',
+  ]) await t.test(body, child => {
+    const { root, write, compile } = workspace(child);
+    write('entry.ts', 'export function f(bytes: Uint8Array, other: Uint8Array): number { ' + body + ' }');
+    write('generated.rs', 'previous output');
+    const result = compile();
+    assert.notEqual(result.status, 0);
+    assert.match(result.stderr, /DataView|unsupported statement/u);
+    assert.equal(readFileSync(join(root, 'generated.rs'), 'utf8'), 'previous output');
+  });
+});
