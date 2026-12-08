@@ -479,6 +479,7 @@ export function analyzeFile(input, project, { allowPackages = [] } = {}) {
     if (!encoding) fail(label, 'TextDecoder requires a supported literal encoding');
     const options = args[1];
     let keepBom = false;
+    let fatal = false;
     if (options) {
       if (!ts.isObjectLiteralExpression(options)) fail(options, 'TextDecoder options must be a literal object');
       const seen = new Set();
@@ -491,11 +492,11 @@ export function analyzeFile(input, project, { allowPackages = [] } = {}) {
         if (!['fatal', 'ignoreBOM'].includes(key) || seen.has(key)) fail(option, 'unsupported or repeated TextDecoder option');
         seen.add(key);
         const enabled = option.initializer.kind === K.TrueKeyword;
-        if (key === 'fatal' && enabled) fail(option, 'fatal TextDecoder errors are not supported');
+        if (key === 'fatal') fatal = enabled;
         if (key === 'ignoreBOM') keepBom = enabled;
       }
     }
-    return { encoding, keep_bom: keepBom };
+    return { encoding, keep_bom: keepBom, fatal };
   }
 
   function statementsIr(node, locals, result, inLoop = false) {

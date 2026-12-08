@@ -121,6 +121,8 @@ pub(crate) enum Expr {
     DecodeText {
         encoding: Encoding,
         keep_bom: bool,
+        #[serde(default)]
+        fatal: bool,
         input: Box<Expr>,
     },
     ByteLength {

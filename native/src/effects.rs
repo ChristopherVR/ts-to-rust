@@ -1,0 +1,106 @@
+use crate::ir::{Expr, Item, Module, Stmt};
+use std::collections::{HashMap, HashSet};
+
+#[derive(Default)]
+struct Effects<'a> {
+    fatal: bool,
+    calls: Vec<&'a str>,
+}
+
+impl<'a> Effects<'a> {
+    fn statements(&mut self, statements: &'a [Stmt]) {
+        for statement in statements {
+            match statement {
+                Stmt::Let { value, .. } | Stmt::Assign { value, .. } | Stmt::Return { value } => {
+                    self.expression(value)
+                }
+                Stmt::If { test, yes, no } => {
+                    self.expression(test);
+                    self.statements(yes);
+                    if let Some(no) = no {
+                        self.statements(no);
+                    }
+                }
+                Stmt::While { test, body } => {
+                    self.expression(test);
+                    self.statements(body);
+                }
+                Stmt::Break | Stmt::Continue => {}
+            }
+        }
+    }
+
+    fn expression(&mut self, expr: &'a Expr) {
+        match expr {
+            Expr::DecodeText { fatal, input, .. } => {
+                self.fatal |= *fatal;
+                self.expression(input);
+            }
+            Expr::Call { name, args } => {
+                self.calls.push(name);
+                self.expressions(args);
+            }
+            Expr::Conditional { test, yes, no } => {
+                self.expression(test);
+                self.expression(yes);
+                self.expression(no);
+            }
+            Expr::Binary { left, right, .. }
+            | Expr::TextConcat { left, right }
+            | Expr::ByteCompare { left, right, .. }
+            | Expr::ByteFallback { left, right }
+            | Expr::ByteAt {
+                input: left,
+                index: right,
+            } => {
+                self.expression(left);
+                self.expression(right);
+            }
+            Expr::TextCharCodeAt { input, args }
+            | Expr::TextCharAt { input, args }
+            | Expr::TextSlice { input, args } => {
+                self.expression(input);
+                self.expressions(args);
+            }
+            Expr::TextFromCodes { args } | Expr::Extremum { args, .. } => self.expressions(args),
+            Expr::Group { value }
+            | Expr::Unary { value, .. }
+            | Expr::Math { value, .. }
+            | Expr::ByteLength { input: value }
+            | Expr::TextLength { input: value } => self.expression(value),
+            Expr::Literal { .. } | Expr::TextLiteral { .. } | Expr::Variable { .. } => {}
+        }
+    }
+
+    fn expressions(&mut self, expressions: &'a [Expr]) {
+        for expr in expressions {
+            self.expression(expr);
+        }
+    }
+}
+
+pub(crate) fn fallible_functions(module: &Module) -> HashSet<&str> {
+    let mut callers: HashMap<&str, Vec<&str>> = HashMap::new();
+    let mut result = HashSet::new();
+    let mut pending = Vec::new();
+    for item in &module.items {
+        if let Item::Function { name, body, .. } = item {
+            let mut effects = Effects::default();
+            effects.statements(body);
+            if effects.fatal && result.insert(name.as_str()) {
+                pending.push(name.as_str());
+            }
+            for callee in effects.calls {
+                callers.entry(callee).or_default().push(name);
+            }
+        }
+    }
+    while let Some(fallible) = pending.pop() {
+        for caller in callers.remove(fallible).unwrap_or_default() {
+            if result.insert(caller) {
+                pending.push(caller);
+            }
+        }
+    }
+    result
+}

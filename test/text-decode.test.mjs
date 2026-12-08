@@ -35,7 +35,7 @@ function success({ status, stdout, stderr }) {
   return stdout.trim();
 }
 
-test('inline and cached decoders preserve JS UTF-16 units, replacement and BOM behavior in native Rust', async t => {
+test('inline and cached fatal/replacement decoders preserve JS results and errors in native Rust', async t => {
   const { root, run, write, compile } = workspace(t);
   write('entry.ts', [
     "const utf8 = new TextDecoder('utf-8', { ignoreBOM: true });",
@@ -47,6 +47,22 @@ test('inline and cached decoders preserve JS UTF-16 units, replacement and BOM b
     'export function utf16be(bytes: Uint8Array): string { return be.decode(bytes); }',
     "export function utf16be_keep(bytes: Uint8Array): string { return new TextDecoder('utf-16be', { ignoreBOM: true }).decode(bytes); }",
     'export function __tsr_decode_text(__tsr_decode_text_: Uint8Array): string { return utf8_keep(__tsr_decode_text_); }',
+    "const strict8 = new TextDecoder('utf-8', { fatal: true });",
+    "const strictLE = new TextDecoder('utf-16le', { fatal: true });",
+    "const strictBE = new TextDecoder('utf-16be', { fatal: true, ignoreBOM: true });",
+    'export function fatal_utf8(bytes: Uint8Array): string { return strict8.decode(bytes); }',
+    'export function fatal_utf16le(bytes: Uint8Array): string { return strictLE.decode(bytes); }',
+    'export function fatal_utf16be(bytes: Uint8Array): string { return (strictBE.decode(bytes)); }',
+    'export function chained(bytes: Uint8Array): string { return (fatal_utf8(bytes)); }',
+    'export function fallible_length(bytes: Uint8Array, skip: boolean): number {',
+    '  if (skip) return 17;',
+    '  const decoded = chained(bytes);',
+    '  return decoded.length;',
+    '}',
+    'export function through_conditional(bytes: Uint8Array, run: boolean): boolean {',
+    '  return run && chained(bytes).length > 0;',
+    '}',
+
   ].join('\n'));
   await build({ absWorkingDir: root, entryPoints: ['entry.ts'], outfile: 'bundle.cjs',
     bundle: true, platform: 'node', format: 'cjs', logLevel: 'silent' });
@@ -75,11 +91,20 @@ test('inline and cached decoders preserve JS UTF-16 units, replacement and BOM b
   }
   const binary = Buffer.from(fixtures.flatMap(bytes => [bytes.length, ...bytes]));
   write('input.bin', binary);
-  const functions = ['utf8_keep', 'utf8_strip', 'utf16le', 'utf16be', 'utf16be_keep', '__tsr_decode_text'];
+  const replacement = ['utf8_keep', 'utf8_strip', 'utf16le', 'utf16be', 'utf16be_keep', '__tsr_decode_text'];
+  const fatal = ['fatal_utf8', 'fatal_utf16le', 'fatal_utf16be', 'chained'];
+  const functions = [...replacement, ...fatal];
   const expected = functions.map(name => {
     const observed = [];
     for (const bytes of fixtures) {
-      const decoded = js[name](Uint8Array.from(bytes));
+      let decoded;
+      try {
+        decoded = js[name](Uint8Array.from(bytes));
+      } catch (error) {
+        assert.ok(error instanceof TypeError && fatal.includes(name));
+        observed.push(255, 255);
+        continue;
+      }
       observed.push(decoded.length & 255, decoded.length >>> 8);
       for (let index = 0; index < decoded.length; index++) {
         const value = decoded.charCodeAt(index);
@@ -91,17 +116,28 @@ test('inline and cached decoders preserve JS UTF-16 units, replacement and BOM b
   success(compile());
   write('main.rs', [
     'mod generated;',
-    'type Decoder = fn(&[u8]) -> Vec<u16>;',
+    'type Decoder = fn(&[u8]) -> Option<Vec<u16>>;',
     'fn main() {',
     '    let input = std::fs::read("input.bin").unwrap();',
-    '    let methods: &[Decoder] = &[' + functions.map(name => 'generated::' + name).join(',') + '];',
+    '    let methods: &[Decoder] = &[' + [
+      ...replacement.map(name => '|bytes| Some(generated::' + name + '(bytes))'),
+      ...fatal.map(name => '|bytes| generated::' + name + '(bytes).ok()'),
+    ].join(',') + '];',
+    '    assert_eq!(generated::fallible_length(&[255], true), Ok(17.0));',
+    '    assert_eq!(generated::fallible_length(b"ok", false), Ok(2.0));',
+    '    assert!(generated::fallible_length(&[255], false).is_err());',
+    '    assert_eq!(generated::through_conditional(&[255], false), Ok(false));',
+    '    assert!(generated::through_conditional(&[255], true).is_err());',
     '    for (index, decode) in methods.iter().enumerate() {',
     '        let mut output = Vec::new();',
     '        let mut remaining = &input[..];',
     '        while let Some((&length, bytes)) = remaining.split_first() {',
     '            let (buffer, tail) = bytes.split_at(length as usize);',
     '            remaining = tail;',
-    '            let decoded = decode(buffer);',
+    '            let Some(decoded) = decode(buffer) else {',
+    '                output.extend_from_slice(&u16::MAX.to_le_bytes());',
+    '                continue;',
+    '            };',
     '            output.extend_from_slice(&(decoded.len() as u16).to_le_bytes());',
     '            for unit in decoded { output.extend_from_slice(&unit.to_le_bytes()); }',
     '        }',
@@ -120,15 +156,18 @@ test('inline and cached decoders preserve JS UTF-16 units, replacement and BOM b
 
 test('unsupported decoder behavior fails without replacing valid native source', async t => {
   for (const [label, setup, expression, expected] of [
+    ['try catch', '', 'false ? "" : ""', /unsupported statement: TryStatement/u],
     ['streaming', '', "new TextDecoder('utf-8').decode(bytes, {stream: true})", /one-shot/u],
-    ['fatal', '', "new TextDecoder('utf-8', {fatal: true}).decode(bytes)", /fatal TextDecoder/u],
     ['other label', '', "new TextDecoder('windows-1252').decode(bytes)", /literal encoding/u],
     ['dynamic options', 'const keep = true;', "new TextDecoder('utf-8', { ignoreBOM: keep }).decode(bytes)", /options must be literal boolean/u],
     ['shadow constructor', 'declare class TextDecoder { decode(bytes: Uint8Array): string; }', 'new TextDecoder().decode(bytes)', /ClassDeclaration/u],
     ['exported decoder', 'export const decoder = new TextDecoder();', 'decoder.decode(bytes)', /must remain private/u],
   ]) await t.test(label, child => {
     const { root, write, compile } = workspace(child);
-    write('entry.ts', setup + ' export function f(bytes: Uint8Array): string { return ' + expression + '; }');
+    const body = label === 'try catch'
+      ? 'try { return new TextDecoder("utf-8", { fatal: true }).decode(bytes); } catch { return ""; }'
+      : 'return ' + expression + ';';
+    write('entry.ts', setup + ' export function f(bytes: Uint8Array): string { ' + body + ' }');
     write('generated.rs', 'previous valid output');
     const result = compile();
     assert.notEqual(result.status, 0);
