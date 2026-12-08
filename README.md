@@ -27,9 +27,10 @@ target/debug/ts-to-rust-graph --root path/to/project --project tsconfig.json --e
 
 Native entry lowering is still narrower than the reference frontend below. It includes
 checked numeric/boolean declarations and cross-module calls, plus private module-constant
-`TextDecoder` bindings for non-streaming replacement UTF-8 and UTF-16LE/BE with literal
-BOM options. Decoding takes a borrowed byte slice and returns UTF-16 units. Fatal decode,
-decoder values escaping their binding and other unmodelled constructs fail closed.
+`TextDecoder` bindings for non-streaming UTF-8 and UTF-16LE/BE with literal BOM and
+fatal options. Decoding takes a borrowed byte slice and returns UTF-16 units. Fatal decoding
+and its callers use a typed Rust `Result`; unchecked options, escaping decoder values,
+streaming and general exceptions fail closed.
 
 Native byte expressions support read-only numeric indexing and contiguous const
 destructuring, with strict equality and numeric `??` defaults for missing bytes.

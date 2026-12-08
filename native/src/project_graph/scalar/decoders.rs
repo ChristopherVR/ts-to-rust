@@ -5,6 +5,7 @@ use tree_sitter::Node;
 pub(super) struct Decoder {
     pub(super) encoding: &'static str,
     pub(super) keep_bom: bool,
+    pub(super) fatal: bool,
 }
 
 pub(super) fn parse(node: Node<'_>, source: &str) -> Result<Decoder> {
@@ -58,11 +59,9 @@ pub(super) fn parse(node: Node<'_>, source: &str) -> Result<Decoder> {
             return fail(key, "duplicate TextDecoder option");
         }
     }
-    if fatal == Some(true) {
-        return fail(node, "fatal decoding needs native exception propagation");
-    }
     Ok(Decoder {
         encoding,
         keep_bom: keep_bom.unwrap_or(false),
+        fatal: fatal.unwrap_or(false),
     })
 }

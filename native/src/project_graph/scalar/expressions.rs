@@ -153,7 +153,7 @@ pub(super) fn lower(
                     return Ok((
                         Ty::Text,
                         json!({"kind": "decodetext", "encoding": decoder.encoding,
-                        "keep_bom": decoder.keep_bom, "input": input}),
+                        "keep_bom": decoder.keep_bom, "fatal": decoder.fatal, "input": input}),
                     ));
                 }
                 if receiver.kind() != "identifier"

@@ -828,10 +828,6 @@ fn native_decoder_rejects_unmodelled_initialization_and_calls() {
             "must be private",
         ),
         (
-            "const DEC = new TextDecoder('utf-8', {fatal: true});",
-            "exception propagation",
-        ),
-        (
             "const DEC = new TextDecoder('utf-8', {ignoreBOM: Boolean(1)});",
             "literal booleans",
         ),
@@ -983,4 +979,64 @@ fn native_byte_patterns_fail_closed_for_nonprimitive_operations() {
         assert!(error.contains(diagnostic), "{source}: {error}");
         assert!(!fixture.0.join("missing.rs").exists());
     }
+}
+
+#[test]
+fn fatal_decode_propagates_through_native_modules_without_making_replacement_fallible() {
+    let fixture = Fixture::create(&[
+        (
+            "tsconfig.json",
+            r#"{"compilerOptions":{"moduleResolution":"Bundler"},"files":["main.ts"]}"#,
+        ),
+        (
+            "main.ts",
+            r#"
+            import { read, replace } from './decode.js';
+            export function inspect(bytes: Uint8Array, strict: boolean): string {
+                if (strict) return read(bytes);
+                return replace(bytes);
+            }
+            export function transitive(bytes: Uint8Array): string { return inspect(bytes, true); }
+            export function relaxed(bytes: Uint8Array): string { return replace(bytes); }
+        "#,
+        ),
+        (
+            "decode.ts",
+            r#"
+            const STRICT = new TextDecoder('utf-8', {fatal: true, ignoreBOM: true});
+            const REPLACE = new TextDecoder('utf-8');
+            export function read(bytes: Uint8Array): string { return STRICT.decode(bytes); }
+            export function replace(bytes: Uint8Array): string { return REPLACE.decode(bytes); }
+        "#,
+        ),
+    ]);
+    let run = || {
+        fixture
+            .command("tsconfig.json")
+            .args(["--entry", "main.ts"])
+            .output()
+            .unwrap()
+    };
+    let output = run();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(output.stdout, run().stdout);
+    let mut generated = String::from_utf8(output.stdout).unwrap();
+    generated.push_str(
+        r#"
+        fn main() {
+            assert_eq!(inspect(&[0xef, 0xbb, 0xbf, b'X'], true).unwrap(), [0xfeff, 0x58]);
+            assert_eq!(inspect(&[0xef, 0xbb, 0xbf, b'X'], false).unwrap(), [0x58]);
+            assert!(inspect(&[0xff], true).is_err());
+            assert_eq!(inspect(&[0xff], false).unwrap(), [0xfffd]);
+            assert!(transitive(&[0xff]).is_err());
+            assert_eq!(transitive(&[b'X']).unwrap(), [0x58]);
+            assert_eq!(relaxed(&[0xff]), [0xfffd]);
+        }
+    "#,
+    );
+    run_rust_probe(&fixture, &generated);
 }
