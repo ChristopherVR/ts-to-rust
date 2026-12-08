@@ -329,3 +329,34 @@ fn main() {
 "#,
     );
 }
+
+#[test]
+fn round_ties_toward_positive_infinity_and_preserves_negative_zero() {
+    let item = function(
+        "nearest",
+        true,
+        &[("x", "f64")],
+        "f64",
+        vec![return_value(
+            json!({"kind":"math","name":"round","value":variable("x")}),
+        )],
+    );
+    let generated = compile_json(&json!({"version":1,"items":[item]})).unwrap();
+    compile_and_run(
+        &generated,
+        r#"
+fn main() {
+    for (input, expected) in [
+        (-2.5, -2.0_f64), (-1.5, -1.0), (-0.5, -0.0), (-f64::from_bits(1), -0.0),
+        (0.49999999999999994, 0.0), (0.5, 1.0), (2.5, 3.0),
+        (4503599627370495.5, 4503599627370496.0),
+        (4503599627370497.0, 4503599627370497.0),
+        (f64::INFINITY, f64::INFINITY), (f64::NEG_INFINITY, f64::NEG_INFINITY),
+    ] {
+        assert_eq!(generated::nearest(input).to_bits(), expected.to_bits());
+    }
+    assert!(generated::nearest(f64::NAN).is_nan());
+}
+"#,
+    );
+}

@@ -18,7 +18,7 @@ See [module-resolution parity](docs/module-resolution.md) for matched browser an
 
 ## Contract
 
-- Exported literal number/boolean constants and named functions with explicitly typed scalar parameters and return types.
+- Exported number/boolean constants and named functions or module-level const arrows with explicit scalar parameters and return types. Constant initializers can use checked constants and finite numeric arithmetic, but not calls or initialization effects.
 - Local scalar constants and mutable bindings, assignment, conditional branches, boolean-controlled while loops, unlabelled break/continue, explicit returns, scalar operators, and calls to the module's functions.
 - Named and namespace imports of supported values, relative specifiers and project-selected tsconfig paths aliases, plus named and star re-exports. TypeScript resolves them; the compiler checks every direct dependency, including barrels, for unsupported runtime behavior. Type-only declarations are erased normally; namespace objects are not runtime values.
 - Checked package subpaths and private imports support exact keys, wildcards, and conditional targets. Static CommonJS TypeScript (`.cts`) supports `import = require(...)`, named scalar exports, and `export =` of a local scalar binding. Dependencies must resolve to checked source.

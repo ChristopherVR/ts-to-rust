@@ -78,4 +78,3 @@ test('async, generic and implicitly typed arrow shapes cannot replace existing o
     });
   }
 });
-
