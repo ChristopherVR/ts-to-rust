@@ -1,0 +1,322 @@
+use serde_json::Value;
+use std::fs;
+use std::path::PathBuf;
+use std::process::{Command, Output};
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+static ID: AtomicUsize = AtomicUsize::new(0);
+
+struct Fixture(PathBuf);
+
+impl Fixture {
+    fn create(files: &[(&str, &str)]) -> Self {
+        let root = std::env::temp_dir().join(format!(
+            "tsr-graph-{}-{}",
+            std::process::id(),
+            ID.fetch_add(1, Ordering::Relaxed)
+        ));
+        fs::create_dir(&root).unwrap();
+        for (name, content) in files {
+            let path = root.join(name);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, content).unwrap();
+        }
+        Self(root)
+    }
+
+    fn command(&self, project: &str) -> Command {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_ts-to-rust-graph"));
+        command.current_dir(&self.0).env_clear();
+        if let Some(system_root) = std::env::var_os("SystemRoot") {
+            command.env("SystemRoot", system_root);
+        }
+        command.env("PATH", self.0.join("path-without-node"));
+        command
+            .args(["--root"])
+            .arg(&self.0)
+            .args(["--project", project]);
+        command
+    }
+
+    fn graph(&self, project: &str, status: i32) -> (Value, Output) {
+        let output = self.command(project).output().unwrap();
+        assert_eq!(
+            output.status.code(),
+            Some(status),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let report = serde_json::from_slice(&output.stdout).unwrap();
+        (report, output)
+    }
+}
+
+impl Drop for Fixture {
+    fn drop(&mut self) {
+        fs::remove_dir_all(&self.0).unwrap();
+    }
+}
+
+fn edge<'a>(report: &'a Value, source: &str, specifier: &str) -> &'a Value {
+    report["dependencies"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|edge| edge["from"] == source && edge["specifier"] == specifier)
+        .unwrap()
+}
+
+#[test]
+fn node_free_binary_discovers_references_jsonc_extends_tsx_and_aliases() {
+    let fixture = Fixture::create(&[
+        (
+            "tsconfig.json",
+            r#"{"files":[],"references":[{"path":"packages/a"},{"path":"packages/b"}]}"#,
+        ),
+        (
+            "base.json",
+            "{ // inherited\n \"compilerOptions\": {\"moduleResolution\": \"Bundler\"}, }",
+        ),
+        (
+            "package.json",
+            r##"{"type":"module","imports":{"#local":"./dist/not-built.js"}}"##,
+        ),
+        (
+            "packages/a/tsconfig.json",
+            r##"{"extends":"../../base.json","include":["src/**/*"],"exclude":["src/skip/**"],"compilerOptions":{"paths":{"#local":["./src/value.ts"],"@ui/*":["./src/components/*"]}}}"##,
+        ),
+        (
+            "packages/a/src/index.ts",
+            r##"import { value } from '#local'; export { View } from '@ui/view'; export const number = value; const note = "import 'fake'";"##,
+        ),
+        ("packages/a/src/value.ts", "export const value = 2;"),
+        (
+            "packages/a/src/components/view.tsx",
+            "export function View(){return <main>Hello</main>;}",
+        ),
+        ("packages/a/src/skip/excluded.ts", "import 'not-installed';"),
+        (
+            "packages/b/tsconfig.json",
+            r#"{"files":["src/public.mts"],"compilerOptions":{"moduleResolution":"NodeNext"}}"#,
+        ),
+        (
+            "packages/b/src/public.mts",
+            "export { target } from './target.mjs';",
+        ),
+        ("packages/b/src/target.mts", "export const target = 2;"),
+    ]);
+    let (report, first) = fixture.graph("tsconfig.json", 0);
+    assert_eq!(report["mode"], "native-discovery");
+    assert_eq!(report["status"], "discovered");
+    assert_eq!(report["projects"].as_array().unwrap().len(), 3);
+    assert_eq!(report["sources"].as_array().unwrap().len(), 5);
+    assert_eq!(
+        edge(&report, "packages/a/src/index.ts", "#local")["to"],
+        "packages/a/src/value.ts"
+    );
+    assert_eq!(
+        edge(&report, "packages/a/src/index.ts", "@ui/view")["to"],
+        "packages/a/src/components/view.tsx"
+    );
+    assert_eq!(
+        edge(&report, "packages/b/src/public.mts", "./target.mjs")["to"],
+        "packages/b/src/target.mts"
+    );
+    assert_eq!(fixture.graph("tsconfig.json", 0).1.stdout, first.stdout);
+}
+
+#[test]
+fn package_conditions_wildcard_static_commonjs_and_type_resolution_are_distinct() {
+    let fixture = Fixture::create(&[
+        (
+            "tsconfig.json",
+            r#"{"files":["esm.mts","legacy.cts"],"compilerOptions":{"moduleResolution":"Bundler","customConditions":["browser"]}}"#,
+        ),
+        (
+            "package.json",
+            r##"{"name":"app","imports":{"#private/*":"./internal/*.ts"}}"##,
+        ),
+        (
+            "esm.mts",
+            r##"
+            import { build } from '@scope/target/tools/build';
+            import { type RecordData } from '@scope/target/model';
+            export { hidden } from '#private/data';
+            export const output = build();
+        "##,
+        ),
+        (
+            "legacy.cts",
+            "import builder = require('@scope/target/tools/build'); export = builder;",
+        ),
+        ("internal/data.ts", "export const hidden = 1;"),
+        (
+            "node_modules/@scope/target/package.json",
+            r#"{
+            "name":"@scope/target",
+            "exports":{
+                "./tools/*":{"require":"./cjs/*.cts","browser":"./browser/*.ts","import":"./esm/*.ts"},
+                "./model":{"types":"./types/model.d.ts","default":"./dist/model.js"}
+            }
+        }"#,
+        ),
+        (
+            "node_modules/@scope/target/browser/build.ts",
+            "export function build(){return 1;}",
+        ),
+        (
+            "node_modules/@scope/target/cjs/build.cts",
+            "export const build = 2;",
+        ),
+        (
+            "node_modules/@scope/target/esm/build.ts",
+            "export function build(){return 3;}",
+        ),
+        (
+            "node_modules/@scope/target/types/model.d.ts",
+            "export interface RecordData {}",
+        ),
+    ]);
+    let (report, _) = fixture.graph("tsconfig.json", 0);
+    assert_eq!(
+        edge(&report, "esm.mts", "@scope/target/tools/build")["to"],
+        "node_modules/@scope/target/browser/build.ts"
+    );
+    assert_eq!(
+        edge(&report, "legacy.cts", "@scope/target/tools/build")["to"],
+        "node_modules/@scope/target/cjs/build.cts"
+    );
+    assert_eq!(
+        edge(&report, "legacy.cts", "@scope/target/tools/build")["kind"],
+        "require"
+    );
+    assert_eq!(
+        edge(&report, "esm.mts", "@scope/target/model")["to"],
+        "node_modules/@scope/target/types/model.d.ts"
+    );
+    assert_eq!(
+        edge(&report, "esm.mts", "#private/data")["to"],
+        "internal/data.ts"
+    );
+}
+
+#[test]
+fn unresolvable_nonliteral_parse_errors_and_declarations_fail_closed_with_report() {
+    let fixture = Fixture::create(&[
+        (
+            "tsconfig.json",
+            r#"{"files":["index.ts","invalid.ts"],"compilerOptions":{"moduleResolution":"Bundler"}}"#,
+        ),
+        (
+            "index.ts",
+            "import 'missing'; import { a } from './ambient.js'; const x = './demo'; const y = import(x);",
+        ),
+        ("ambient.d.ts", "export declare const a: number;"),
+        ("invalid.ts", "export const broken = ;"),
+    ]);
+    let output = fixture
+        .command("tsconfig.json")
+        .args(["--report", "check.json"])
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(1));
+    assert!(output.stdout.is_empty());
+    let report: Value =
+        serde_json::from_slice(&fs::read(fixture.0.join("check.json")).unwrap()).unwrap();
+    assert_eq!(report["status"], "blocked");
+    assert_eq!(edge(&report, "index.ts", "missing")["status"], "unresolved");
+    assert_eq!(
+        edge(&report, "index.ts", "./ambient.js")["diagnostic"],
+        "runtime dependency resolves only to a declaration, not implementation"
+    );
+    assert!(
+        report["dependencies"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|row| row["status"] == "non-static")
+    );
+    assert!(
+        report["sources"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|row| row["status"] == "syntax-error")
+    );
+    assert_eq!(
+        fixture
+            .command("tsconfig.json")
+            .args(["--report", "check.json"])
+            .status()
+            .unwrap()
+            .code(),
+        Some(2)
+    );
+    assert!(fixture.0.join("check.json").is_file());
+}
+
+#[test]
+fn respects_exact_negative_exports_and_ordered_nested_conditions() {
+    let fixture = Fixture::create(&[
+        (
+            "tsconfig.json",
+            r#"{"files":["index.mts"],"compilerOptions":{"moduleResolution":"Bundler","customConditions":["browser"]}}"#,
+        ),
+        (
+            "index.mts",
+            "export * from 'tool/entry'; export * from 'tool/internal';",
+        ),
+        (
+            "node_modules/tool/package.json",
+            r#"{"exports":{
+            "./entry":{"browser":{"not-active":"./missing.ts"},"default":"./default.ts","import":"./must-not-pick.ts"},
+            "./internal":null,"./*":"./public/*.ts"
+        }}"#,
+        ),
+        (
+            "node_modules/tool/default.ts",
+            "export const selected = true;",
+        ),
+        (
+            "node_modules/tool/must-not-pick.ts",
+            "export const selected = false;",
+        ),
+        (
+            "node_modules/tool/public/internal.ts",
+            "export const hidden = true;",
+        ),
+    ]);
+    let (report, _) = fixture.graph("tsconfig.json", 1);
+    assert_eq!(
+        edge(&report, "index.mts", "tool/entry")["to"],
+        "node_modules/tool/default.ts"
+    );
+    assert_eq!(
+        edge(&report, "index.mts", "tool/internal")["diagnostic"],
+        "package subpath explicitly blocked by metadata"
+    );
+}
+
+#[test]
+fn node_esm_requires_relative_runtime_extensions_and_cyclic_configs_are_diagnosed() {
+    let fixture = Fixture::create(&[
+        (
+            "tsconfig.json",
+            r#"{"files":["index.mts"],"compilerOptions":{"module":"NodeNext"}}"#,
+        ),
+        ("index.mts", "import './shared';"),
+        ("shared.mts", "export const shared = true;"),
+        ("a.json", r#"{"extends":"./b.json","files":[]}"#),
+        ("b.json", r#"{"extends":"./a.json","files":[]}"#),
+    ]);
+    let (report, _) = fixture.graph("tsconfig.json", 1);
+    assert_eq!(
+        edge(&report, "index.mts", "./shared")["status"],
+        "unresolved"
+    );
+    let (report, _) = fixture.graph("a.json", 1);
+    assert_eq!(
+        report["diagnostics"][0]["message"],
+        "cyclic or excessively deep tsconfig extends"
+    );
+}
