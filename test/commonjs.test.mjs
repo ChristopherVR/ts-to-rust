@@ -85,7 +85,13 @@ test('an ESM entry can opt into a checked CommonJS dependency with an explicit r
 test('CommonJS scalar entry exports are emitted as public Rust declarations', t => {
   const root = fixture(t, { 'entry.cts': 'const value: number = 42; export = value;' });
   succeeded(compile(root, 'entry.cts'));
-  assert.match(readFileSync(join(root, 'generated.rs'), 'utf8'), /pub const value: f64 = 42_f64;/u);
+  const generated = readFileSync(join(root, 'generated.rs'), 'utf8');
+  assert.match(generated, /pub const VALUE: f64 = 42_f64;/u);
+  assert.match(generated, /pub use self::VALUE as value;/u);
+  writeFileSync(join(root, 'main.rs'), 'mod generated; fn main() { assert_eq!(generated::VALUE, generated::value); println!("{}", generated::value); }\n');
+  const executable = join(root, process.platform === 'win32' ? 'native.exe' : 'native');
+  succeeded(run(root, 'rustc', ['--edition=2024', 'main.rs', '-o', executable]));
+  assert.equal(succeeded(run(root, executable, [])), '42');
 });
 
 test('unsupported CommonJS initialization and ESM interop fail without overwriting output', async t => {
