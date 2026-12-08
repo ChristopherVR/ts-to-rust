@@ -116,6 +116,7 @@ test('emitted function tails and Math.round satisfy strict Clippy without changi
     + 'export function grouped(n: number): number { return ((n + 1) * 2); }\n'
     + 'export function quantize(value: number, step: number): number { return Math.round(value * step) / step; }\n'
     + 'export function marker(bytes: Uint8Array): boolean { return bytes[0] === 7; }\n'
+    + 'export function modulus(bytes: Uint8Array, size: number): boolean { return bytes[0] === size % 256; }\n'
     + 'export const IDENTITY = (n: number): number => n;\n');
   success(compile());
   write('main.rs', [
@@ -127,12 +128,14 @@ test('emitted function tails and Math.round satisfy strict Clippy without changi
     '    assert_eq!(generated::quantize(1.375, 4.0), 1.5);',
     '    assert!(generated::marker(&[7]));',
     '    assert!(!generated::marker(&[]));',
+    '    assert!(generated::modulus(&[7], 263.0));',
+    '    assert!(!generated::modulus(&[], 263.0));',
     '    assert_eq!(generated::IDENTITY(3.0), 3.0);',
     '}',
   ].join('\n'));
   const executable = join(root, process.platform === 'win32' ? 'native.exe' : 'native');
   success(run('clippy-driver', ['--edition=2024', '-D', 'clippy::needless_return',
-    '-D', 'clippy::manual_range_contains', 'main.rs', '-o', executable]));
+    '-D', 'clippy::manual_range_contains', '-D', 'clippy::double_parens', 'main.rs', '-o', executable]));
   success(run(executable, []));
 });
 

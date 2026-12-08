@@ -725,8 +725,8 @@ impl<'m> Emitter<'m> {
                     Scalar::F64 => Ok(format!("::core::option::Option::Some({})", value.rust)),
                     _ => invalid("expected an optional byte or number"),
                 };
-                let left = optional(self.expression(left, scope)?)?;
-                let right = optional(self.expression(right, scope)?)?;
+                let left = optional(self.render_expression(left, scope, false)?)?;
+                let right = optional(self.render_expression(right, scope, false)?)?;
                 (Scalar::Bool, binary_source(left, *op, right))
             }
             Expr::Math { name, value } => {
