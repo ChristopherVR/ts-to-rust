@@ -179,7 +179,13 @@ export function analyzeFile(input, project, { allowPackages = [] } = {}) {
           || parameter.questionToken || !ts.isIdentifier(parameter.name) || parameter.name.text === 'this') {
         fail(parameter, 'only required named scalar parameters are supported');
       }
-      return scalarAnnotation(parameter.type, parameter);
+      const annotation = parameter.type;
+      if (annotation && ts.isTypeReferenceNode(annotation) && ts.isIdentifier(annotation.typeName)
+          && annotation.typeName.text === 'Uint8Array' && !annotation.typeArguments?.length
+          && checker.getSymbolAtLocation(annotation.typeName)?.declarations?.every(
+            decl => program.isSourceFileDefaultLibrary(decl.getSourceFile())
+          )) return 'bytes';
+      return scalarAnnotation(annotation, parameter);
     });
     const module = owner.getSourceFile();
     const name = moduleBindingName(nameNode);
@@ -320,6 +326,17 @@ export function analyzeFile(input, project, { allowPackages = [] } = {}) {
       const literal = leafLiteral(node);
       return { type: literal.type, ir: { kind: 'literal', ...literal } };
     }
+    if (ts.isElementAccessExpression(node) && !node.questionDotToken) {
+      const input = expression(node.expression, locals);
+      const index = expression(node.argumentExpression, locals);
+      if (input.type !== 'bytes' || index.type !== 'f64') fail(node, 'expected a Uint8Array and a numeric index');
+      return { type: 'optionalnumber', ir: { kind: 'byteat', input: input.ir, index: index.ir } };
+    }
+    if (ts.isPropertyAccessExpression(node) && node.name.text === 'length' && !node.questionDotToken
+        && ts.isIdentifier(node.expression) && locals.get(checker.getSymbolAtLocation(node.expression))?.type === 'bytes') {
+      const input = expression(node.expression, locals);
+      return { type: 'f64', ir: { kind: 'bytelength', input: input.ir } };
+    }
     if (ts.isIdentifier(node) || ts.isPropertyAccessExpression(node)) {
       const symbol = targetSymbol(node);
       const local = locals.get(symbol);
@@ -345,7 +362,16 @@ export function analyzeFile(input, project, { allowPackages = [] } = {}) {
       const operator = node.operatorToken.kind;
       if (arithmetic.has(operator)) return pair(left, right, 'f64', arithmetic.get(operator));
       if (comparison.has(operator)) return pair(left, right, 'f64', comparison.get(operator), 'bool');
-      if (strictEquality.has(operator)) return pair(left, right, left.type, strictEquality.get(operator), 'bool');
+      if (operator === K.QuestionQuestionToken && left.type === 'optionalnumber' && right.type === 'f64') {
+        return { type: 'f64', ir: { kind: 'bytefallback', left: left.ir, right: right.ir } };
+      }
+      if (strictEquality.has(operator)) {
+        if (left.type === 'bytes' || right.type === 'bytes') fail(node, 'Uint8Array identity is not supported');
+        if (left.type !== right.type && [left.type, right.type].every(type => type === 'optionalnumber' || type === 'f64')) {
+          return { type: 'bool', ir: { kind: 'bytecompare', op: strictEquality.get(operator), left: left.ir, right: right.ir } };
+        }
+        return pair(left, right, left.type, strictEquality.get(operator), 'bool');
+      }
       if (logical.has(operator)) return pair(left, right, 'bool', logical.get(operator));
       fail(node, 'unsupported binary operator: ' + node.operatorToken.getText());
     }
@@ -393,9 +419,22 @@ export function analyzeFile(input, project, { allowPackages = [] } = {}) {
       const scope = node.declarationList.flags & ts.NodeFlags.BlockScoped;
       if (scope !== ts.NodeFlags.Const && scope !== ts.NodeFlags.Let) fail(node, 'only const or let local declarations are supported');
       const mutable = scope === ts.NodeFlags.Let;
-      return node.declarationList.declarations.map(decl => {
+      return node.declarationList.declarations.flatMap(decl => {
         if (!decl.initializer) fail(decl, 'local must have an initializer');
         const expr = expression(decl.initializer, locals);
+        if (ts.isArrayBindingPattern(decl.name)) {
+          if (mutable || decl.type || expr.type !== 'bytes' || !ts.isIdentifier(decl.initializer))
+            fail(decl, 'only const destructuring of a Uint8Array binding is supported');
+          return decl.name.elements.flatMap((item, index) => {
+            if (ts.isOmittedExpression(item)) return [];
+            if (item.dotDotDotToken || item.initializer || !ts.isIdentifier(item.name))
+              fail(item, 'unsupported Uint8Array binding element');
+            const local = bindLocal(item.name, { type: 'optionalnumber', mutable: false }, locals);
+            return [{ kind: 'let', name: local.name, type: local.type, mutable: false,
+              value: { kind: 'byteat', input: expr.ir, index: { kind: 'literal', type: 'f64', value: String(index) } } }];
+          });
+        }
+        if (expr.type === 'bytes' && mutable) fail(decl, 'mutable Uint8Array bindings are not supported');
         if (decl.type && scalarAnnotation(decl.type, decl) !== expr.type) fail(decl, 'local has the wrong scalar type');
         const local = bindLocal(decl.name, { type: expr.type, mutable }, locals);
         return { kind: 'let', name: local.name, type: local.type, mutable, value: expr.ir };

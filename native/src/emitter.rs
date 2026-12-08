@@ -128,6 +128,9 @@ impl<'m> Emitter<'m> {
                 exported,
                 value,
             } => {
+                if !matches!(ty, Scalar::F64 | Scalar::Bool) {
+                    return invalid("constant must have a scalar number or boolean type");
+                }
                 if !matches!(value, Expr::Literal { .. }) {
                     return invalid(format!("constant {name} requires a scalar literal"));
                 }
@@ -148,6 +151,15 @@ impl<'m> Emitter<'m> {
                 body,
                 exported,
             } => {
+                if !matches!(result, Scalar::F64 | Scalar::Bool)
+                    || params
+                        .iter()
+                        .any(|param| param.ty == Scalar::OptionalNumber)
+                {
+                    return invalid(
+                        "function ABI requires scalar results and scalar or byte inputs",
+                    );
+                }
                 if !guarantees_return(body) {
                     return invalid(format!("missing guaranteed return in function {name}"));
                 }
@@ -180,6 +192,14 @@ impl<'m> Emitter<'m> {
     fn fresh_pattern_name(&self, base: &str) -> String {
         let mut name = base.to_owned();
         while matches!(self.globals.get(name.as_str()), Some(Global::Constant(_))) {
+            name.push('_');
+        }
+        name
+    }
+
+    fn fresh_local_name(&self, base: &str, scope: &Scopes<'m>) -> String {
+        let mut name = base.to_owned();
+        while scope.get(&name).is_some() || self.globals.contains_key(name.as_str()) {
             name.push('_');
         }
         name
@@ -248,6 +268,9 @@ impl<'m> Emitter<'m> {
                 mutable,
                 value,
             } => {
+                if *ty == Scalar::Bytes && *mutable {
+                    return invalid("mutable byte slice bindings are not supported");
+                }
                 let expr = self
                     .expression(value, scope)?
                     .expect(*ty, "local initializer")?;
@@ -355,6 +378,9 @@ impl<'m> Emitter<'m> {
             }
             Expr::Binary { op, left, right } => {
                 let left = self.expression(left, scope)?;
+                if left.ty == Scalar::Bytes {
+                    return invalid("byte slice identity comparisons are not supported");
+                }
                 let (operand, result) = match op {
                     Binary::Add | Binary::Sub | Binary::Mul | Binary::Div | Binary::Rem => {
                         (Scalar::F64, Scalar::F64)
@@ -410,6 +436,55 @@ impl<'m> Emitter<'m> {
                     })
                     .collect::<Result<Vec<_>>>()?;
                 (*result, format!("{name}({})", args.join(", ")))
+            }
+            Expr::ByteLength { input } => {
+                let value = self
+                    .expression(input, scope)?
+                    .expect(Scalar::Bytes, "byte input")?;
+                (Scalar::F64, format!("(({value}).len() as f64)"))
+            }
+            Expr::ByteAt { input, index } => {
+                let input = self
+                    .expression(input, scope)?
+                    .expect(Scalar::Bytes, "byte input")?;
+                let index = self
+                    .expression(index, scope)?
+                    .expect(Scalar::F64, "byte index")?;
+                let temp = self.fresh_local_name("__tsr_byte_index", scope);
+                (
+                    Scalar::OptionalNumber,
+                    format!(
+                        "{{ let {temp} = {index}; if {temp} >= 0.0 && {temp}.fract() == 0.0 && {temp} < ::core::primitive::usize::MAX as f64 {{ ({input}).get({temp} as ::core::primitive::usize).copied().map(::core::primitive::f64::from) }} else {{ ::core::option::Option::None }} }}"
+                    ),
+                )
+            }
+            Expr::ByteFallback { left, right } => {
+                let value = self
+                    .expression(left, scope)?
+                    .expect(Scalar::OptionalNumber, "optional byte")?;
+                let default = self
+                    .expression(right, scope)?
+                    .expect(Scalar::F64, "byte fallback")?;
+                let binding = self.fresh_local_name("__tsr_byte_value", scope);
+                (
+                    Scalar::F64,
+                    format!(
+                        "(match {value} {{ ::core::option::Option::Some({binding}) => {binding}, ::core::option::Option::None => {default} }})"
+                    ),
+                )
+            }
+            Expr::ByteCompare { op, left, right } => {
+                if !matches!(op, Binary::Eq | Binary::Ne) {
+                    return invalid("expected a strict optional-byte equality comparison");
+                }
+                let optional = |value: Rendered| match value.ty {
+                    Scalar::OptionalNumber => Ok(value.rust),
+                    Scalar::F64 => Ok(format!("::core::option::Option::Some({})", value.rust)),
+                    _ => invalid("expected an optional byte or number"),
+                };
+                let left = optional(self.expression(left, scope)?)?;
+                let right = optional(self.expression(right, scope)?)?;
+                (Scalar::Bool, format!("({left} {op} {right})"))
             }
             Expr::Math { name, value } => {
                 let arg = self

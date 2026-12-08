@@ -13,6 +13,8 @@ pub(crate) struct Module {
 pub(crate) enum Scalar {
     F64,
     Bool,
+    Bytes,
+    OptionalNumber,
 }
 
 impl fmt::Display for Scalar {
@@ -20,6 +22,8 @@ impl fmt::Display for Scalar {
         f.write_str(match self {
             Self::F64 => "f64",
             Self::Bool => "bool",
+            Self::Bytes => "&[::core::primitive::u8]",
+            Self::OptionalNumber => "::core::option::Option<f64>",
         })
     }
 }
@@ -86,6 +90,22 @@ pub(crate) enum Expr {
     Math {
         name: Math,
         value: Box<Expr>,
+    },
+    ByteLength {
+        input: Box<Expr>,
+    },
+    ByteAt {
+        input: Box<Expr>,
+        index: Box<Expr>,
+    },
+    ByteFallback {
+        left: Box<Expr>,
+        right: Box<Expr>,
+    },
+    ByteCompare {
+        op: Binary,
+        left: Box<Expr>,
+        right: Box<Expr>,
     },
     Extremum {
         op: Extremum,

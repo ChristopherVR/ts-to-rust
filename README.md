@@ -18,15 +18,17 @@ See [module-resolution parity](docs/module-resolution.md) for matched browser an
 
 ## Contract
 
-- Exported number/boolean constants and named functions or module-level const arrows with explicit scalar parameters and return types. Constant initializers can use checked constants and finite numeric arithmetic, but not calls or initialization effects.
+- Required parameters typed as the built-in `Uint8Array` accept Rust byte slices (`&[u8]`). The compiler supports read-only length, numeric indexing, and fixed-position `const` destructuring of a byte binding. Missing bytes compare as JavaScript `undefined` against numeric values or other byte reads, and work with numeric `??` defaults. Inputs are plain byte sequences, without JavaScript subclassing, custom iteration, resizing or detachment. Array construction, mutation, identity and returning borrowed byte arrays are unsupported.
+
+- Exported number/boolean constants and named functions or module-level const arrows with explicit parameter and scalar return types. Constant initializers can use checked constants and finite numeric arithmetic, but not calls or initialization effects.
 - Local scalar constants and mutable bindings, assignment, conditional branches, boolean-controlled while loops, unlabelled break/continue, explicit returns, scalar operators, and calls to the module's functions.
 - Named and namespace imports of supported values, relative specifiers and project-selected tsconfig paths aliases, plus named and star re-exports. TypeScript resolves them; the compiler checks every direct dependency, including barrels, for unsupported runtime behavior. Type-only declarations are erased normally; namespace objects are not runtime values.
 - Checked package subpaths and private imports support exact keys, wildcards, and conditional targets. Static CommonJS TypeScript (`.cts`) supports `import = require(...)`, named scalar exports, and `export =` of a local scalar binding. Dependencies must resolve to checked source.
 - TypeScript `number` maps to `f64`, including signed zero, infinities and NaN from runtime arithmetic. Booleans do not coerce into numbers. Supported built-in math functions are `abs`, `ceil`, `floor`, `sqrt`, `trunc` and JavaScript-compatible `round`, plus variadic `min` and `max` with JavaScript NaN and signed-zero behavior.
 - The official TypeScript compiler API parses and type-checks the input and its imports. It never evaluates them. The front end lowers supported constructs to a versioned typed intermediate representation. A Rust backend validates the representation and emits source. Unsupported constructs fail without generating stubs.
-- There is no support yet for strings, arrays, object graphs, other loop forms, callbacks, exceptions, generics, default imports or exports, namespace re-export objects, arbitrary JavaScript packages, dynamic module loading, value cycles, DOM/Node APIs, I/O or async. Unsupported TypeScript fails at conversion. Native performance depends on the workload and has not been benchmarked.
+- There is no support yet for strings, general arrays, object graphs, other loop forms, callbacks, exceptions, generics, default imports or exports, namespace re-export objects, arbitrary JavaScript packages, dynamic module loading, value cycles, DOM/Node APIs, I/O or async. Unsupported TypeScript fails at conversion. Native performance depends on the workload and has not been benchmarked.
 
-Tests compile emitted Rust and compare its behavior across signal quantization, finance and eligibility rules, including floating-point boundaries and rejected coercions. They also check deterministic output and reject unsupported input without replacing a valid artifact.
+Tests compile emitted Rust and compare its behavior across signal quantization, finance and eligibility rules, including exhaustive two-byte prefixes, floating-point boundaries and rejected coercions. They also check deterministic output and reject unsupported input without replacing a valid artifact.
 
 ## How to extend it
 
