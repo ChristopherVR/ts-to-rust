@@ -32,10 +32,18 @@ mod __tsr_text_ops {
         }
     }
 
+    fn window<T>(input: &[T], start: f64, end: f64) -> &[T] {
+        let start = relative(input.len(), start);
+        let end = relative(input.len(), end).max(start);
+        &input[start..end]
+    }
+
     pub(super) fn slice(text: &[u16], start: f64, end: f64) -> Vec<u16> {
-        let start = relative(text.len(), start);
-        let end = relative(text.len(), end).max(start);
-        text[start..end].to_vec()
+        window(text, start, end).to_vec()
+    }
+
+    pub(super) fn subarray(bytes: &[u8], start: f64, end: f64) -> &[u8] {
+        window(bytes, start, end)
     }
 
     pub(super) fn from_codes(values: &[f64]) -> Vec<u16> {

@@ -136,6 +136,10 @@ pub(crate) enum Expr {
         width: usize,
         signed: bool,
     },
+    ByteSubarray {
+        input: Box<Expr>,
+        args: Vec<Expr>,
+    },
     ByteLength {
         input: Box<Expr>,
     },

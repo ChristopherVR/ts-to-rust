@@ -70,7 +70,8 @@ impl<'a> Effects<'a> {
                 self.expression(left);
                 self.expression(right);
             }
-            Expr::TextCharCodeAt { input, args }
+            Expr::ByteSubarray { input, args }
+            | Expr::TextCharCodeAt { input, args }
             | Expr::TextCharAt { input, args }
             | Expr::TextSlice { input, args } => {
                 self.expression(input);

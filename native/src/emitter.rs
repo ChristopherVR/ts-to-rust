@@ -465,12 +465,12 @@ impl<'m> Emitter<'m> {
         })
     }
 
-    fn text_numbers(&self, values: &[Expr], scope: &Scopes<'_>) -> Result<Vec<String>> {
+    fn numeric_arguments(&self, values: &[Expr], scope: &Scopes<'_>) -> Result<Vec<String>> {
         values
             .iter()
             .map(|value| {
                 self.expression(value, scope)?
-                    .expect(Scalar::F64, "string numeric argument")
+                    .expect(Scalar::F64, "numeric argument")
             })
             .collect()
     }
@@ -639,7 +639,7 @@ impl<'m> Emitter<'m> {
             | Expr::TextCharAt { input, args }
             | Expr::TextSlice { input, args } => {
                 let input = self.text_view(input, scope)?;
-                let mut args = self.text_numbers(args, scope)?;
+                let mut args = self.numeric_arguments(args, scope)?;
                 let module = self.text_module();
                 let (method, result) = match expr {
                     Expr::TextCharAt { .. } => ("char_at", Scalar::Text),
@@ -661,7 +661,7 @@ impl<'m> Emitter<'m> {
                 )
             }
             Expr::TextFromCodes { args } => {
-                let args = self.text_numbers(args, scope)?;
+                let args = self.numeric_arguments(args, scope)?;
                 let module = self.text_module();
                 (
                     Scalar::Text,
@@ -745,6 +745,24 @@ impl<'m> Emitter<'m> {
                     format!(
                         "self::{helper}::read::<{width}>({input}, {index}, {little}, {signed}){propagation}"
                     ),
+                )
+            }
+            Expr::ByteSubarray { input, args } => {
+                if args.len() > 2 {
+                    return invalid("Uint8Array.subarray accepts at most two numeric arguments");
+                }
+                let input = self
+                    .expression(input, scope)?
+                    .expect(Scalar::Bytes, "Uint8Array.subarray receiver")?;
+                let args = self.numeric_arguments(args, scope)?;
+                let start = args.first().map_or("0.0", String::as_str);
+                let end = args
+                    .get(1)
+                    .map_or("::core::primitive::f64::INFINITY", String::as_str);
+                let helper = self.text_module();
+                (
+                    Scalar::Bytes,
+                    format!("self::{helper}::subarray({input}, {start}, {end})"),
                 )
             }
             Expr::ByteLength { input } => {

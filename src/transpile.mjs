@@ -459,6 +459,12 @@ export function analyzeFile(input, project, { allowPackages = [] } = {}) {
             && builtin(receiver) && args.every(arg => arg.type === 'f64')) {
           return { type: 'text', ir: { kind: 'textfromcodes', args: args.map(arg => arg.ir) } };
         }
+        if (name === 'subarray') {
+          const input = expression(receiver, locals);
+          if (input.type !== 'bytes' || args.length > 2 || args.some(arg => arg.type !== 'f64'))
+            fail(node, 'Uint8Array.subarray requires up to two numeric arguments');
+          return { type: 'bytes', ir: { kind: 'bytesubarray', input: input.ir, args: args.map(arg => arg.ir) } };
+        }
         if (['charCodeAt', 'charAt', 'slice'].includes(name)) {
           const input = expression(receiver, locals);
           if (input.type !== 'text' || args.some(arg => arg.type !== 'f64') || args.length > (name === 'slice' ? 2 : 1)) {

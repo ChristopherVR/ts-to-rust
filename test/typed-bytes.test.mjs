@@ -269,3 +269,50 @@ test('DataView fails closed on arbitrary backing buffers, view identity, or writ
     assert.equal(readFileSync(join(root, 'generated.rs'), 'utf8'), 'previous output');
   });
 });
+
+test('generated borrowed subarrays match JavaScript window clamping and nesting', async t => {
+  const { root, run, write, compile } = workspace(t);
+  write('entry.ts', [
+    'function summary(bytes: Uint8Array): number {',
+    '  return bytes.length * 100000 + (bytes[0] ?? 0) * 100 + (bytes[bytes.length - 1] ?? 0);',
+    '}',
+    'export function window(bytes: Uint8Array, start: number, end: number): number {',
+    '  const part = bytes.subarray(start, end);',
+    '  return summary(part);',
+    '}',
+    'export function nested(bytes: Uint8Array, start: number, end: number): number {',
+    '  return summary(bytes.subarray(1, -1).subarray(start).subarray(0, end));',
+    '}',
+    'export function unchanged(bytes: Uint8Array): number { return summary(bytes.subarray()); }',
+    'export function viewWord(bytes: Uint8Array): number {',
+    '  const part = bytes.subarray(1, 3);',
+    '  return new DataView(part.buffer, part.byteOffset, part.byteLength).getUint16(0, true);',
+    '}',
+  ].join('\n'));
+  await build({ absWorkingDir: root, entryPoints: ['entry.ts'], outfile: 'bundle.cjs',
+    bundle: true, platform: 'node', format: 'cjs', logLevel: 'silent' });
+  const js = require(join(root, 'bundle.cjs'));
+  const values = [-99, -4, -2.5, -0.75, -0, 0, 0.75, 1, 2.75, 4, 99, NaN, Infinity, -Infinity];
+  const backing = Uint8Array.of(0xff, 10, 20, 30, 40, 50, 0xff);
+  const bytes = backing.subarray(1, 6);
+  const expected = [String(js.unchanged(bytes)), String(js.viewWord(bytes))];
+  for (const start of values) for (const end of values)
+    expected.push(js.window(bytes, start, end) + ',' + js.nested(bytes, start, end));
+  success(compile());
+  write('main.rs', [
+    'mod generated;',
+    'fn main() {',
+    '    let backing = [0xff, 10, 20, 30, 40, 50, 0xff];',
+    '    let view = &backing[1..6];',
+    '    println!("{}", generated::unchanged(view));',
+    '    println!("{}", generated::viewWord(view).unwrap());',
+    '    let values = [-99.0,-4.0,-2.5,-0.75,-0.0,0.0,0.75,1.0,2.75,4.0,99.0,f64::NAN,f64::INFINITY,f64::NEG_INFINITY];',
+    '    for start in values { for end in values {',
+    '        println!("{},{}", generated::window(view,start,end), generated::nested(view,start,end));',
+    '    }}',
+    '}',
+  ].join('\n'));
+  const executable = join(root, process.platform === 'win32' ? 'native.exe' : 'native');
+  success(run('rustc', ['--edition=2024', 'main.rs', '-o', executable]));
+  assert.deepEqual(success(run(executable, [])).split(/\r?\n/u), expected);
+});
