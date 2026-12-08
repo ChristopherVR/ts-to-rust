@@ -1040,3 +1040,138 @@ fn fatal_decode_propagates_through_native_modules_without_making_replacement_fal
     );
     run_rust_probe(&fixture, &generated);
 }
+
+#[test]
+fn native_byte_windows_and_dataview_reads_match_javascript_semantics() {
+    let fixture = Fixture::create(&[
+        ("tsconfig.json", r#"{"files":["main.ts"]}"#),
+        (
+            "main.ts",
+            r#"
+            import { unsigned } from './num.js';
+            const DECODE = new TextDecoder('utf-8', {fatal: true, ignoreBOM: true});
+            export function window(bytes: Uint8Array, start: number, end: number): string {
+                const inner = bytes.subarray(start, end);
+                return DECODE.decode(inner.subarray());
+            }
+            export function default_end(bytes: Uint8Array, start: number): string {
+                return DECODE.decode(bytes.subarray(start));
+            }
+            export function read(bytes: Uint8Array, start: number, end: number, offset: number, little: boolean): number {
+                const part = bytes.subarray(start, end);
+                const view = new DataView(part.buffer, part.byteOffset, part.byteLength);
+                return unsigned(view, offset, little);
+            }
+            export function signed(view: DataView, offset: number, little: boolean): number {
+                return view.getInt32(offset, little) + view.getInt16(offset, little) + view.getInt8(offset);
+            }
+            export function big_endian(view: DataView, offset: number): number {
+                return view.getUint16(offset) + view.getUint8(offset);
+            }
+            export function mixed(view: DataView, bytes: Uint8Array): string {
+                return DECODE.decode(bytes.subarray(view.getUint8(0)));
+            }
+            "#,
+        ),
+        (
+            "num.ts",
+            "export function unsigned(view: DataView, offset: number, little: boolean): number { return view.getUint32(offset, little); }",
+        ),
+    ]);
+    let run = || {
+        fixture
+            .command("tsconfig.json")
+            .args(["--entry", "main.ts"])
+            .output()
+            .unwrap()
+    };
+    let output = run();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(output.stdout, run().stdout);
+    let mut generated = String::from_utf8(output.stdout).unwrap();
+    generated.push_str(
+        r#"
+        fn main() {
+            let data = b"ABCDE";
+            assert_eq!(window(data, -4.7, -1.1).unwrap(), [66, 67, 68]);
+            assert_eq!(window(data, f64::NAN, f64::INFINITY).unwrap(), [65, 66, 67, 68, 69]);
+            assert!(window(data, 4.0, 1.0).unwrap().is_empty());
+            assert!(window(data, f64::INFINITY, f64::INFINITY).unwrap().is_empty());
+            assert_eq!(default_end(data, f64::NEG_INFINITY).unwrap(), [65, 66, 67, 68, 69]);
+            assert_eq!(default_end(&[0xff, 0xef, 0xbb, 0xbf, b'A'], 1.0).unwrap(), [0xfeff, 65]);
+            assert!(default_end(&[0xff, b'A'], 0.0).is_err());
+
+            let backing = [0xaa, 0x10, 0x20, 0x30, 0xf0, 0xbb];
+            assert_eq!(read(&backing, 1.0, -1.0, f64::NAN, true).unwrap(), 0xf0302010_u32 as f64);
+            assert_eq!(read(&backing, 1.0, -1.0, -0.5, false).unwrap(), 0x102030f0_u32 as f64);
+            assert!(read(&backing, 1.0, -1.0, 1.0, true).is_err());
+            assert!(read(&backing, 1.0, -1.0, -1.0, true).is_err());
+            assert!(read(&backing, 1.0, -1.0, f64::INFINITY, true).is_err());
+            let signed_bytes = &[0xf0, 0xff, 0xff, 0xff];
+            assert_eq!(signed(signed_bytes, 0.0, true).unwrap(), -48.0);
+            assert_eq!(big_endian(&[0x10, 0x20], 0.0).unwrap(), 4_144.0);
+            assert_eq!(mixed(&[1], b"AB").unwrap(), [66]);
+            assert!(matches!(mixed(&[], b"AB"), Err(__tsr_data_view::ReadError::DataViewRange)));
+            assert!(matches!(mixed(&[0], &[0xff]), Err(__tsr_data_view::ReadError::MalformedText)));
+        }
+        "#,
+    );
+    run_rust_probe(&fixture, &generated);
+}
+
+#[test]
+fn native_byte_views_reject_unsupported_ownership_writes_and_constructors() {
+    let cases = [
+        (
+            "export function read(a: Uint8Array): Uint8Array { return a.subarray(1); }",
+            "explicit ownership semantics",
+        ),
+        (
+            "export function read(a: Uint8Array): number { const v = new DataView(a.buffer); return v.getUint8(0); }",
+            "exact Uint8Array byte window",
+        ),
+        (
+            "export function read(a: Uint8Array, b: Uint8Array): number { const v = new DataView(a.buffer, b.byteOffset, a.byteLength); return v.getUint8(0); }",
+            "same Uint8Array",
+        ),
+        (
+            "export function read(v: DataView): number { return v.setUint16(0, 2); }",
+            "only direct calls to unshadowed Math intrinsics",
+        ),
+        (
+            "export function read(v: DataView): number { return v.getUint16(0, 1); }",
+            "numeric offset and boolean endianness",
+        ),
+        (
+            "export function read(v: DataView): number { return v.getUint8(0, true); }",
+            "requires an offset",
+        ),
+        (
+            "export function read(DataView: number, a: Uint8Array): number { const v = new DataView(a.buffer, a.byteOffset, a.byteLength); return v.getUint8(0); }",
+            "unshadowed DataView",
+        ),
+        (
+            "export function read(a: Uint8Array): number { const v = a.subarray(true); return v[0] ?? 0; }",
+            "subarray bounds must be numeric",
+        ),
+    ];
+    for (source, diagnostic) in cases {
+        let fixture = Fixture::create(&[
+            ("tsconfig.json", r#"{"files":["main.ts"]}"#),
+            ("main.ts", source),
+        ]);
+        let output = fixture
+            .command("tsconfig.json")
+            .args(["--entry", "main.ts", "--output", "failed.rs"])
+            .output()
+            .unwrap();
+        let error = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(output.status.code(), Some(2), "{source}: {error}");
+        assert!(error.contains(diagnostic), "{source}: {error}");
+        assert!(!fixture.0.join("failed.rs").exists());
+    }
+}

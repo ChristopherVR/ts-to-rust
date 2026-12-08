@@ -18,6 +18,7 @@ enum Ty {
     Number,
     Boolean,
     Bytes,
+    DataView,
     OptionalNumber,
     Text,
 }
@@ -28,6 +29,7 @@ impl Ty {
             Self::Number => "f64",
             Self::Boolean => "bool",
             Self::Bytes => "bytes",
+            Self::DataView => "dataview",
             Self::OptionalNumber => "optionalnumber",
             Self::Text => "text",
         }
@@ -659,7 +661,7 @@ fn function_declaration<'a>(
         );
     }
     let result = annotation(field(node, "return_type")?, source)?;
-    if result == Ty::Bytes {
+    if matches!(result, Ty::Bytes | Ty::DataView) {
         return fail(
             node,
             "returning byte views needs explicit ownership semantics",
@@ -840,9 +842,10 @@ fn annotation(node: Node<'_>, source: &str) -> Result<Ty> {
         ("predefined_type", "boolean") => Ok(Ty::Boolean),
         ("predefined_type", "string") => Ok(Ty::Text),
         ("type_identifier", "Uint8Array") => Ok(Ty::Bytes),
+        ("type_identifier", "DataView") => Ok(Ty::DataView),
         _ => fail(
             node,
-            "expected an explicit number, boolean, string or Uint8Array annotation",
+            "expected an explicit number, boolean, string, Uint8Array or DataView annotation",
         ),
     }
 }

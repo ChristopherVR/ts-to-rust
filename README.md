@@ -33,7 +33,12 @@ and its callers use a typed Rust `Result`; unchecked options, escaping decoder v
 streaming and general exceptions fail closed.
 
 Native byte expressions support read-only numeric indexing and contiguous const
-destructuring, with strict equality and numeric `??` defaults for missing bytes.
+destructuring, with strict equality and numeric `??` defaults for missing bytes. Read-only
+`Uint8Array.subarray` uses relative byte windows, including omitted bounds. A `DataView`
+parameter takes the visible slice only, or construct a view from one byte binding's
+`buffer`, `byteOffset` and `byteLength`. Integer reads of 8, 16 and 32 bits check the
+window, match default big-endian behavior, and propagate typed range errors. Views cannot
+escape through return values; writes, identity and arbitrary backing buffers are unsupported.
 Numeric radix literals support exact integers through 2^53. A function body can use
 boolean guards with early returns before its final return; mutation and general branches
 are outside this native boundary.

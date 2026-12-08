@@ -120,6 +120,35 @@ pub(super) fn lower(
                 json!({"kind": "conditional", "test": test, "yes": yes, "no": no}),
             ))
         }
+        "new_expression" => {
+            let constructor = field(node, "constructor")?;
+            let args = field(node, "arguments")?;
+            if constructor.kind() != "identifier"
+                || text(constructor, source)? != "DataView"
+                || locals.contains_key("DataView")
+                || globals.contains_key("DataView")
+                || children(node) != [constructor, args]
+            {
+                return fail(node, "expected an unshadowed DataView constructor");
+            }
+            let [buffer, offset, length] = children(args)
+                .try_into()
+                .map_err(|_| located(args, "DataView requires the exact Uint8Array byte window"))?;
+            let backing = direct_property(buffer, "buffer", source)?;
+            let byte_offset = direct_property(offset, "byteOffset", source)?;
+            let byte_length = direct_property(length, "byteLength", source)?;
+            if backing != byte_offset || backing != byte_length {
+                return fail(
+                    args,
+                    "DataView properties must come from the same Uint8Array",
+                );
+            }
+            let (ty, input) = visit(field(buffer, "object")?)?;
+            if ty != Ty::Bytes {
+                return fail(buffer, "DataView requires a Uint8Array");
+            }
+            Ok((Ty::DataView, json!({"kind": "dataview", "input": input})))
+        }
         "call_expression" => {
             let target = field(node, "function")?;
             let args_node = field(node, "arguments")?;
@@ -133,13 +162,14 @@ pub(super) fn lower(
                 let receiver = field(target, "object")?;
                 let property = field(target, "property")?;
                 let receiver_name = text(receiver, source)?;
+                let method = text(property, source)?;
                 if receiver.kind() == "identifier"
                     && let Some(binding) = locals
                         .get(receiver_name)
                         .or_else(|| globals.get(receiver_name))
                     && let Shape::Decoder(decoder) = binding.shape
                 {
-                    if text(property, source)? != "decode"
+                    if method != "decode"
                         || children(target) != [receiver, property]
                         || super::has_token(target, "?.")
                     {
@@ -156,19 +186,77 @@ pub(super) fn lower(
                         "keep_bom": decoder.keep_bom, "fatal": decoder.fatal, "input": input}),
                     ));
                 }
+                let integer = dataview_integer(method);
+                let direct =
+                    children(target) == [receiver, property] && !super::has_token(target, "?.");
+                if (method == "subarray" || integer.is_some()) && !direct {
+                    return fail(target, "expected a direct byte intrinsic method call");
+                }
+                if method == "subarray" {
+                    let (ty, input) = visit(receiver)?;
+                    if ty != Ty::Bytes {
+                        return fail(receiver, "subarray requires a Uint8Array");
+                    }
+                    let arguments = children(args_node);
+                    if arguments.len() > 2 {
+                        return fail(args_node, "subarray accepts at most two numeric arguments");
+                    }
+                    let args = arguments
+                        .into_iter()
+                        .map(|arg| {
+                            let (ty, value) = visit(arg)?;
+                            if ty != Ty::Number {
+                                return fail(arg, "subarray bounds must be numeric");
+                            }
+                            Ok(value)
+                        })
+                        .collect::<Result<Vec<_>>>()?;
+                    return Ok((
+                        Ty::Bytes,
+                        json!({"kind": "bytesubarray", "input": input, "args": args}),
+                    ));
+                }
+                if let Some((width, signed)) = integer {
+                    let (ty, input) = visit(receiver)?;
+                    if ty != Ty::DataView {
+                        return fail(receiver, "integer reads require a DataView receiver");
+                    }
+                    let arguments = children(args_node);
+                    if arguments.is_empty() || arguments.len() > if width == 1 { 1 } else { 2 } {
+                        return fail(
+                            args_node,
+                            "DataView read requires an offset and optional endianness",
+                        );
+                    }
+                    let (index_ty, index) = visit(arguments[0])?;
+                    let (little_ty, little) = arguments.get(1).map_or_else(
+                        || Ok(literal(Ty::Boolean, "false".to_owned())),
+                        |&arg| visit(arg),
+                    )?;
+                    if index_ty != Ty::Number || little_ty != Ty::Boolean {
+                        return fail(
+                            args_node,
+                            "DataView requires a numeric offset and boolean endianness",
+                        );
+                    }
+                    return Ok((
+                        Ty::Number,
+                        json!({"kind": "dataviewread", "input": input,
+                        "index": index, "little": little, "width": width, "signed": signed}),
+                    ));
+                }
                 if receiver.kind() != "identifier"
                     || text(receiver, source)? != "Math"
                     || locals.contains_key("Math")
                     || globals.contains_key("Math")
-                    || children(target) != [receiver, property]
-                    || super::has_token(target, "?.")
+                    || !direct
                 {
                     return fail(
                         target,
                         "only direct calls to unshadowed Math intrinsics are supported",
                     );
                 }
-                let name = text(property, source)?;
+                let name = method;
                 let arguments = children(args_node);
                 if !matches!(name, "min" | "max") {
                     if !matches!(name, "abs" | "ceil" | "floor" | "round" | "sqrt" | "trunc") {
@@ -231,4 +319,31 @@ pub(super) fn lower(
             &format!("unsupported native scalar expression: {}", node.kind()),
         ),
     }
+}
+
+fn direct_property<'a>(node: Node<'_>, name: &str, source: &'a str) -> Result<&'a str> {
+    if node.kind() != "member_expression" || super::has_token(node, "?.") {
+        return fail(node, "expected a direct Uint8Array property");
+    }
+    let object = field(node, "object")?;
+    let property = field(node, "property")?;
+    if object.kind() != "identifier"
+        || text(property, source)? != name
+        || children(node) != [object, property]
+    {
+        return fail(node, "expected the exact Uint8Array byte window");
+    }
+    identifier(object, source)
+}
+
+fn dataview_integer(method: &str) -> Option<(usize, bool)> {
+    Some(match method {
+        "getUint8" => (1, false),
+        "getInt8" => (1, true),
+        "getUint16" => (2, false),
+        "getInt16" => (2, true),
+        "getUint32" => (4, false),
+        "getInt32" => (4, true),
+        _ => return None,
+    })
 }
