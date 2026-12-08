@@ -4,7 +4,7 @@ A domain-independent TypeScript-to-Rust compiler. It emits native Rust from a ch
 
 ## Run
 
-Requires Node.js 22 or newer for the official TypeScript front end and Cargo with a Rust toolchain for the native backend. A prebuilt backend may be supplied with `--emitter path/to/ts-to-rust-emit`. Tests also compile generated code with `rustc`.
+Requires Node.js 22 or newer for the official TypeScript front end and Cargo with a Rust toolchain for the native backend. A prebuilt backend may be supplied with `--emitter path/to/ts-to-rust-emit`. Tests also compile generated code with `rustc` and require Node.js 22.12 or later for the bundled Vite fixture.
 
 ```sh
 npm ci
@@ -13,6 +13,8 @@ node bin/ts-to-rust.mjs --input example.ts --output example.rs
 ```
 
 Pass `--project path/to/tsconfig.json` if module resolution needs it. Supply one TypeScript source and one Rust output per call. The output's parent directory must exist. A type or translation error reports the source file and position and leaves any previous output unchanged. Successful output is UTF-8 with LF line endings, contains neither machine-specific paths nor timestamps, and is independent of the checkout path.
+
+See [module-resolution parity](docs/module-resolution.md) for matched browser and Node configurations and the tested bundler scope.
 
 ## Contract
 

@@ -10,9 +10,14 @@
     "ts-to-rust": "bin/ts-to-rust.mjs"
   },
   "scripts": {
-    "test": "node --test test/translator.test.mjs"
+    "test": "node --test --test-concurrency=1 \"test/*.test.mjs\""
   },
   "dependencies": {
     "typescript": "5.9.3"
+  },
+  "devDependencies": {
+    "esbuild": "0.28.2",
+    "vite": "8.4.1",
+    "webpack": "5.113.0"
   }
 }

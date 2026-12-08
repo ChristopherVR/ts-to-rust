@@ -1,0 +1,129 @@
+import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
+import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
+import { createRequire } from 'node:module';
+import { tmpdir } from 'node:os';
+import { dirname, join } from 'node:path';
+import { fileURLToPath, pathToFileURL } from 'node:url';
+import { test } from 'node:test';
+import { build as esbuild } from 'esbuild';
+import webpack from 'webpack';
+import { build as viteBuild } from 'vite';
+
+const cli = fileURLToPath(new URL('../bin/ts-to-rust.mjs', import.meta.url));
+const loader = fileURLToPath(new URL('./support/webpack-ts-loader.cjs', import.meta.url));
+const dependency = '@fixtures/metrics';
+const require = createRequire(import.meta.url);
+
+function write(root, relative, text) {
+  const path = join(root, relative);
+  mkdirSync(dirname(path), { recursive: true });
+  writeFileSync(path, text);
+}
+
+function run(command, args) {
+  const result = spawnSync(command, args, { encoding: 'utf8', timeout: 120000, windowsHide: true });
+  if (result.error) throw result.error;
+  assert.equal(result.status, 0, result.stderr || result.stdout);
+  return result.stdout.trim();
+}
+
+function fixture(root, conditions) {
+  write(root, 'package.json', JSON.stringify({ private: true, type: 'module', imports: {
+    '#private': { browser: './src/private-browser.ts', node: './src/private-node.ts', default: './src/private-fallback.ts' },
+  } }));
+  write(root, 'tsconfig.json', JSON.stringify({
+    compilerOptions: { target: 'ES2022', module: 'ESNext', moduleResolution: 'Bundler',
+      customConditions: conditions, paths: { '@base': ['./src/base.ts'] } },
+    files: ['src/entry.ts'],
+  }));
+  write(root, 'src/base.ts', 'export const OFFSET = 5;\n');
+  for (const [target, adjustment] of Object.entries({ browser: 11, node: 22, fallback: 33 })) {
+    write(root, 'src/private-' + target + '.ts', 'export const EXTRA = ' + adjustment + ';\n');
+  }
+  write(root, 'src/entry.ts',
+    "import { OFFSET } from '@base';\n"
+    + "import { adjust } from '@fixtures/metrics/score';\n"
+    + "import { EXTRA } from '#private';\n"
+    + 'export function score(value: number): number { return adjust(value) + OFFSET + EXTRA; }\n');
+  write(root, 'node_modules/@fixtures/metrics/package.json', JSON.stringify({
+    name: dependency, type: 'module',
+    exports: { './score': { browser: './browser.ts', node: './node.ts', default: './fallback.ts' } },
+  }));
+  for (const [target, multiplier] of Object.entries({ browser: 2, node: 3, fallback: 7 })) {
+    write(root, 'node_modules/@fixtures/metrics/' + target + '.ts',
+      'export function adjust(value: number): number { return value * ' + multiplier + '; }\n');
+  }
+}
+
+async function bundleWebpack(root, platform, conditions) {
+  const compiler = webpack({
+    context: root, entry: './src/entry.ts', mode: 'none',
+    target: platform === 'node' ? 'node' : 'web',
+    output: { path: root, filename: 'webpack.cjs', library: { type: 'commonjs2' } },
+    resolve: { conditionNames: [...conditions, 'import', 'default'], extensions: ['.ts', '.js'],
+      alias: { '@base$': join(root, 'src/base.ts') } },
+    module: { rules: [{ test: /\.ts$/u, use: loader }] },
+  });
+  try {
+    await new Promise((resolve, reject) => {
+      compiler.run((error, stats) => {
+        if (error) reject(error);
+        else if (stats.hasErrors()) reject(new Error(stats.toString({ all: false, errors: true, errorDetails: true })));
+        else resolve();
+      });
+    });
+  } finally {
+    await new Promise((resolve, reject) => compiler.close(error => error ? reject(error) : resolve()));
+  }
+  return require(join(root, 'webpack.cjs')).score(5);
+}
+
+async function bundleVite(root, platform, conditions) {
+  const server = platform === 'node';
+  await viteBuild({
+    root, configFile: false, logLevel: 'silent',
+    resolve: { tsconfigPaths: true, conditions },
+    ssr: { noExternal: [dependency], resolve: { conditions } },
+    build: {
+      outDir: 'vite-out',
+      ...(server ? { ssr: 'src/entry.ts' } : { lib: { entry: 'src/entry.ts', formats: ['es'] } }),
+      rolldownOptions: { output: { entryFileNames: 'bundle.mjs' } },
+    },
+  });
+  return (await import(pathToFileURL(join(root, 'vite-out/bundle.mjs')).href)).score(5);
+}
+
+const scenarios = [
+  { label: 'browser export', platform: 'browser', conditions: ['browser'], expected: 26 },
+  { label: 'node export', platform: 'node', conditions: ['node'], expected: 42 },
+  { label: 'manifest order when both conditions match', platform: 'node',
+    conditions: ['node', 'browser'], expected: 26 },
+];
+for (const { label, platform, conditions, expected } of scenarios) {
+  test('native Rust, esbuild, webpack and Vite agree on ' + label, async () => {
+    const root = mkdtempSync(join(tmpdir(), 'ts-rust-bundler-'));
+    try {
+      fixture(root, conditions);
+      await esbuild({
+        absWorkingDir: root, entryPoints: ['src/entry.ts'], bundle: true, format: 'cjs',
+        tsconfig: 'tsconfig.json', platform, conditions,
+        outfile: 'esbuild.cjs', logLevel: 'silent',
+      });
+      assert.equal(require(join(root, 'esbuild.cjs')).score(5), expected);
+      assert.equal(await bundleWebpack(root, platform, conditions), expected);
+      assert.equal(await bundleVite(root, platform, conditions), expected);
+
+      const emitter = process.env.TS_TO_RUST_TEST_EMITTER;
+      run(process.execPath, [cli, '--project', join(root, 'tsconfig.json'),
+        '--allow-package', dependency, ...(emitter ? ['--emitter', emitter] : []),
+        '--input', join(root, 'src/entry.ts'), '--output', join(root, 'generated.rs')]);
+      write(root, 'main.rs', 'mod generated;\nfn main() { println!("{}", generated::score(5.0)); }\n');
+      const exe = join(root, process.platform === 'win32' ? 'check.exe' : 'check');
+      run('rustc', ['--edition=2024', join(root, 'main.rs'), '-o', exe]);
+      assert.equal(Number(run(exe, [])), expected);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+}
