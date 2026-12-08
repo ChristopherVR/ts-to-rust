@@ -871,14 +871,27 @@ impl<'m> Emitter<'m> {
                 let input = self
                     .expression(input, scope)?
                     .expect(Scalar::Bytes, "byte input")?;
-                let index = self
+                let checked_index = self
                     .expression(index, scope)?
                     .expect(Scalar::F64, "byte index")?;
+                if let Expr::Literal { value, .. } = &**index
+                    && let Ok(number) = value.parse::<f64>()
+                    && (0.0..=f64::from(u16::MAX)).contains(&number)
+                    && number.fract() == 0.0
+                {
+                    return Ok(Rendered {
+                        ty: Scalar::OptionalNumber,
+                        rust: format!(
+                            "({input}).get({}).copied().map(::core::primitive::f64::from)",
+                            number as u16
+                        ),
+                    });
+                }
                 let temp = self.fresh_local_name("__tsr_byte_index", scope);
                 (
                     Scalar::OptionalNumber,
                     format!(
-                        "{{ let {temp} = {index}; if {temp} >= 0.0 && {temp}.fract() == 0.0 && {temp} < ::core::primitive::usize::MAX as f64 {{ ({input}).get({temp} as ::core::primitive::usize).copied().map(::core::primitive::f64::from) }} else {{ ::core::option::Option::None }} }}"
+                        "{{ let {temp} = {checked_index}; if {temp} >= 0.0 && {temp}.fract() == 0.0 && {temp} < ::core::primitive::usize::MAX as f64 {{ ({input}).get({temp} as ::core::primitive::usize).copied().map(::core::primitive::f64::from) }} else {{ ::core::option::Option::None }} }}"
                     ),
                 )
             }

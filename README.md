@@ -31,6 +31,12 @@ checked numeric/boolean declarations and cross-module calls, plus private module
 BOM options. Decoding takes a borrowed byte slice and returns UTF-16 units. Fatal decode,
 decoder values escaping their binding and other unmodelled constructs fail closed.
 
+Native byte expressions support read-only numeric indexing and contiguous const
+destructuring, with strict equality and numeric `??` defaults for missing bytes.
+Numeric radix literals support exact integers through 2^53. A function body can use
+boolean guards with early returns before its final return; mutation and general branches
+are outside this native boundary.
+
 ## Reference frontend contract
 
 - Required parameters typed as the built-in `Uint8Array` accept Rust byte slices (`&[u8]`). The compiler supports read-only length, numeric indexing, relative read-only subarray windows, and fixed-position `const` destructuring of a byte binding. Missing bytes compare as JavaScript `undefined` against numeric values or other byte reads, and work with numeric `??` defaults. Inputs are plain byte sequences, without JavaScript subclassing, custom iteration, resizing or detachment. Array construction, mutation, identity and returning borrowed byte arrays are unsupported.

@@ -796,6 +796,10 @@ fn native_text_decoders_are_private_static_bindings() {
         }
     "#,
     );
+    run_rust_probe(&fixture, &generated);
+}
+
+fn run_rust_probe(fixture: &Fixture, generated: &str) {
     let source = fixture.0.join("generated.rs");
     let executable = fixture
         .0
@@ -862,6 +866,109 @@ fn native_decoder_rejects_unmodelled_initialization_and_calls() {
     ];
     for (source, diagnostic) in cases {
         let source = format!("{source}\nexport const alive = true;");
+        let fixture = Fixture::create(&[
+            ("tsconfig.json", r#"{"files":["main.ts"]}"#),
+            ("main.ts", &source),
+        ]);
+        let output = fixture
+            .command("tsconfig.json")
+            .args(["--entry", "main.ts", "--output", "missing.rs"])
+            .output()
+            .unwrap();
+        let error = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(output.status.code(), Some(2), "{source}: {error}");
+        assert!(error.contains(diagnostic), "{source}: {error}");
+        assert!(!fixture.0.join("missing.rs").exists());
+    }
+}
+
+#[test]
+fn native_byte_patterns_and_guarded_returns_preserve_missing_bytes() {
+    let fixture = Fixture::create(&[
+        ("tsconfig.json", r#"{"files":["main.ts"]}"#),
+        (
+            "main.ts",
+            r#"
+            const SIGNATURE = 0XFE;
+            export function inspect(bytes: Uint8Array, index: number): number {
+                const [first, second,] = bytes;
+                if (first === SIGNATURE && second === 0b101) { return 0o17; }
+                if (first !== second) return bytes[index] ?? 0xF_F;
+                return 0;
+            }
+        "#,
+        ),
+    ]);
+    let run = || {
+        fixture
+            .command("tsconfig.json")
+            .args(["--entry", "main.ts"])
+            .output()
+            .unwrap()
+    };
+    let output = run();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(output.stdout, run().stdout);
+    let mut generated = String::from_utf8(output.stdout).unwrap();
+    assert!(generated.contains(".get(0).copied()"));
+    assert!(generated.contains(".get(1).copied()"));
+    generated.push_str(
+        r#"
+        fn main() {
+            assert_eq!(inspect(&[0xfe, 5], 9.0), 15.0);
+            assert_eq!(inspect(&[], 0.0), 0.0);
+            assert_eq!(inspect(&[0], 0.0), 0.0);
+            assert_eq!(inspect(&[4, 5], 1.0), 5.0);
+            assert_eq!(inspect(&[4], -0.0), 4.0);
+            for index in [-1.0, 1.0, 0.5, f64::NAN, f64::INFINITY] {
+                assert_eq!(inspect(&[4], index), 255.0);
+            }
+        }
+    "#,
+    );
+    run_rust_probe(&fixture, &generated);
+}
+
+#[test]
+fn native_byte_patterns_fail_closed_for_nonprimitive_operations() {
+    let cases = [
+        (
+            "const [, second] = bytes; return second ?? 0;",
+            "consecutive simple",
+        ),
+        (
+            "const [first, ...tail] = bytes; return first ?? 0;",
+            "consecutive simple",
+        ),
+        (
+            "const [first = 42] = bytes; return first ?? 0;",
+            "consecutive simple",
+        ),
+        ("const [first] = [42]; return first;", "unsupported native"),
+        ("const [bytes] = bytes; return bytes ?? 0;", "shadowing"),
+        (
+            "if (bytes[0] === 1) { const n = 1; return n; } return 0;",
+            "single supported",
+        ),
+        (
+            "if (bytes[0] === 1) return 1; else return 2; return 0;",
+            "no else",
+        ),
+        ("if (bytes[0]) return 1; return 0;", "boolean condition"),
+        ("return bytes[true] ?? 0;", "numeric index"),
+        ("return bytes[0] + 1;", "mismatched scalar operands"),
+        (
+            "return 0x20000000000001;",
+            "exceeds the exact integer range",
+        ),
+        ("return 0x2n;", "invalid or excessive radix"),
+    ];
+    for (body, diagnostic) in cases {
+        let source = format!("export function read(bytes: Uint8Array): number {{ {body} }}");
         let fixture = Fixture::create(&[
             ("tsconfig.json", r#"{"files":["main.ts"]}"#),
             ("main.ts", &source),

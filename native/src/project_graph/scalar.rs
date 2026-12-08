@@ -18,6 +18,7 @@ enum Ty {
     Number,
     Boolean,
     Bytes,
+    OptionalNumber,
     Text,
 }
 
@@ -27,6 +28,7 @@ impl Ty {
             Self::Number => "f64",
             Self::Boolean => "bool",
             Self::Bytes => "bytes",
+            Self::OptionalNumber => "optionalnumber",
             Self::Text => "text",
         }
     }
@@ -437,31 +439,46 @@ fn lower_function_body(
     if last.kind() != "return_statement" || declarations.len() > 32 {
         return fail(
             block,
-            "scalar functions require up to 32 const statements and a final return",
+            "scalar functions require up to 32 statements and a final return",
         );
     }
 
     let mut body = Vec::new();
-    for statement in declarations {
+    for &statement in declarations {
+        if statement.kind() == "if_statement" {
+            let test = field(statement, "condition")?;
+            let (ty, test_value) = expressions::lower(test, source, locals, globals, 0)?;
+            if ty != Ty::Boolean || statement.child_by_field_name("alternative").is_some() {
+                return fail(
+                    statement,
+                    "early return requires a boolean condition and no else",
+                );
+            }
+            let arm = field(statement, "consequence")?;
+            let arm = if arm.kind() == "statement_block" {
+                single_child(arm)?
+            } else {
+                arm
+            };
+            let returned = lower_return(arm, source, locals, globals, result)?;
+            body.push(json!({"kind": "if", "test": test_value, "yes": [returned]}));
+            continue;
+        }
         if statement.kind() != "lexical_declaration"
-            || text(field(*statement, "kind")?, source)? != "const"
+            || text(field(statement, "kind")?, source)? != "const"
         {
             return fail(
-                *statement,
-                "only scalar const declarations may precede the return",
+                statement,
+                "only scalar const declarations or guarded returns may precede the return",
             );
         }
-        let item = single_child(*statement)?;
+        let item = single_child(statement)?;
         if item.kind() != "variable_declarator" {
             return fail(item, "unsupported local scalar const");
         }
-        let name = identifier(field(item, "name")?, source)?;
-        // Without lexical predeclaration, a name in its temporal dead zone
-        // must not resolve to an earlier binding or the unshadowed Math object.
-        if name == "Math" || globals.contains_key(name) || locals.contains_key(name) {
-            return fail(item, "shadowing bindings with local const is not supported");
-        }
-        let (ty, value) = expressions::lower(field(item, "value")?, source, locals, globals, 0)?;
+        let pattern = field(item, "name")?;
+        let initializer = field(item, "value")?;
+        let (ty, value) = expressions::lower(initializer, source, locals, globals, 0)?;
         if let Some(declared) = item.child_by_field_name("type")
             && annotation(declared, source)? != ty
         {
@@ -470,21 +487,95 @@ fn lower_function_body(
                 "local const annotation does not match its initializer",
             );
         }
-        let ir_name = format!("{INTERNAL}local_{}", body.len());
-        body.push(json!({"kind": "let", "name": ir_name, "type": ty.name(),
-                         "mutable": false, "value": value}));
-        insert(
-            locals,
-            name,
-            Symbol {
-                ir_name,
-                shape: Shape::Value(Some(ty)),
-            },
-            item,
-        )?;
+        if pattern.kind() == "array_pattern" {
+            if ty != Ty::Bytes || initializer.kind() != "identifier" {
+                return fail(item, "byte destructuring requires a Uint8Array binding");
+            }
+            for (index, name) in byte_binding_pattern(pattern)?.into_iter().enumerate() {
+                let index = literal(Ty::Number, index.to_string()).1;
+                let read = json!({"kind": "byteat", "input": value, "index": index});
+                bind_local(
+                    name,
+                    source,
+                    locals,
+                    globals,
+                    &mut body,
+                    Ty::OptionalNumber,
+                    read,
+                )?;
+            }
+        } else {
+            bind_local(pattern, source, locals, globals, &mut body, ty, value)?;
+        }
+    }
+    body.push(lower_return(*last, source, locals, globals, result)?);
+    Ok(body)
+}
+
+fn byte_binding_pattern(pattern: Node<'_>) -> Result<Vec<Node<'_>>> {
+    let mut cursor = pattern.walk();
+    let mut result = Vec::new();
+    let mut expect_binding = true;
+    for child in pattern.children(&mut cursor) {
+        match child.kind() {
+            "[" | "]" | "comment" => {}
+            "identifier" if expect_binding => {
+                result.push(child);
+                expect_binding = false;
+            }
+            "," if !expect_binding => expect_binding = true,
+            _ => {
+                return fail(
+                    child,
+                    "byte destructuring requires consecutive simple bindings",
+                );
+            }
+        }
+    }
+    if result.is_empty() || result.len() > 32 {
+        return fail(pattern, "byte destructuring requires 1 to 32 bindings");
+    }
+    Ok(result)
+}
+
+fn bind_local(
+    node: Node<'_>,
+    source: &str,
+    locals: &mut Symbols,
+    globals: &Symbols,
+    body: &mut Vec<Value>,
+    ty: Ty,
+    value: Value,
+) -> Result<()> {
+    let name = identifier(node, source)?;
+    if name == "Math" || globals.contains_key(name) || locals.contains_key(name) {
+        return fail(node, "shadowing bindings with local const is not supported");
+    }
+    let ir_name = format!("{INTERNAL}local_{}", body.len());
+    body.push(json!({"kind": "let", "name": ir_name, "type": ty.name(), "mutable": false, "value": value}));
+    insert(
+        locals,
+        name,
+        Symbol {
+            ir_name,
+            shape: Shape::Value(Some(ty)),
+        },
+        node,
+    )
+}
+
+fn lower_return(
+    statement: Node<'_>,
+    source: &str,
+    locals: &Symbols,
+    globals: &Symbols,
+    result: Ty,
+) -> Result<Value> {
+    if statement.kind() != "return_statement" {
+        return fail(statement, "guarded branch must contain only a return");
     }
 
-    let value = single_child(*last)?;
+    let value = single_child(statement)?;
     let lowered = expressions::lower(value, source, locals, globals, 0)?;
     if lowered.0 != result {
         return fail(
@@ -492,8 +583,7 @@ fn lower_function_body(
             "return expression does not match its scalar annotation",
         );
     }
-    body.push(json!({"kind": "return", "value": lowered.1}));
-    Ok(body)
+    Ok(json!({"kind": "return", "value": lowered.1}))
 }
 
 fn parse_declaration<'a>(
@@ -693,7 +783,26 @@ fn constant(
 }
 
 fn number(node: Node<'_>, source: &str) -> Result<String> {
-    let raw = text(node, source)?.replace('_', "");
+    let spelling = text(node, source)?;
+    let radix = match spelling.as_bytes().get(..2) {
+        Some(b"0x" | b"0X") => Some(16),
+        Some(b"0o" | b"0O") => Some(8),
+        Some(b"0b" | b"0B") => Some(2),
+        _ => None,
+    };
+    if let Some(radix) = radix {
+        let digits = &spelling[2..];
+        if digits.starts_with('_') || digits.ends_with('_') || digits.contains("__") {
+            return fail(node, "invalid numeric separator");
+        }
+        let value = u64::from_str_radix(&digits.replace('_', ""), radix)
+            .map_err(|_| located(node, "invalid or excessive radix literal"))?;
+        if value > (1 << 53) {
+            return fail(node, "radix literal exceeds the exact integer range");
+        }
+        return Ok(format!("{:e}", value as f64));
+    }
+    let raw = spelling.replace('_', "");
     let integer = raw.split(['.', 'e', 'E']).next().unwrap_or_default();
     if integer.len() > 1 && integer.starts_with('0') {
         return fail(

@@ -45,10 +45,45 @@ pub(super) fn lower(
             }
             Ok((ty, json!({"kind": "unary", "op": op, "value": value})))
         }
+        "subscript_expression" => {
+            let receiver = field(node, "object")?;
+            let index = field(node, "index")?;
+            if children(node) != [receiver, index] || super::has_token(node, "?.") {
+                return fail(node, "only direct byte indexing is supported");
+            }
+            let (receiver_type, input) = visit(receiver)?;
+            let (index_type, index) = visit(index)?;
+            if receiver_type != Ty::Bytes || index_type != Ty::Number {
+                return fail(
+                    node,
+                    "byte indexing requires a Uint8Array and numeric index",
+                );
+            }
+            Ok((
+                Ty::OptionalNumber,
+                json!({"kind": "byteat", "input": input, "index": index}),
+            ))
+        }
         "binary_expression" => {
             let op = text(field(node, "operator")?, source)?;
             let (left_type, left) = visit(field(node, "left")?)?;
             let (right_type, right) = visit(field(node, "right")?)?;
+            if (left_type == Ty::OptionalNumber || right_type == Ty::OptionalNumber)
+                && matches!(left_type, Ty::OptionalNumber | Ty::Number)
+                && matches!(right_type, Ty::OptionalNumber | Ty::Number)
+                && matches!(op, "===" | "!==")
+            {
+                return Ok((
+                    Ty::Boolean,
+                    json!({"kind": "bytecompare", "op": op, "left": left, "right": right}),
+                ));
+            }
+            if (op, left_type, right_type) == ("??", Ty::OptionalNumber, Ty::Number) {
+                return Ok((
+                    Ty::Number,
+                    json!({"kind": "bytefallback", "left": left, "right": right}),
+                ));
+            }
             let result = match (op, left_type, right_type) {
                 ("+" | "-" | "*" | "/" | "%", Ty::Number, Ty::Number) => Ty::Number,
                 ("<" | ">" | "<=" | ">=", Ty::Number, Ty::Number)
