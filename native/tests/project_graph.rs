@@ -2784,3 +2784,67 @@ fn contextual_keyword_recovery_still_reports_an_independent_syntax_error() {
         "{diagnostics:?}"
     );
 }
+
+#[test]
+fn discovery_keeps_dependencies_around_raw_nul_literal_content() {
+    let entry = "import { value } from './value.js';\n\
+        export const single = 'before\0after';\n\
+        export const double = \"\0\";\n\
+        export const message = `start\0${value}\0end`;\n\
+        export { next } from './next.js';\n";
+    let fixture = Fixture::create(&[
+        (
+            "tsconfig.json",
+            r#"{"files":["entry.ts","view.tsx"],"compilerOptions":{"moduleResolution":"Bundler","jsx":"preserve"}}"#,
+        ),
+        ("entry.ts", entry),
+        (
+            "view.tsx",
+            "import { value } from './value.js';\n\
+            export const view = <main>{['\0', value].join('\0')}</main>;\n",
+        ),
+        ("value.ts", "export const value = 12;"),
+        ("next.ts", "export const next = 34;"),
+    ]);
+    let (report, output) = fixture.graph("tsconfig.json", 0);
+    assert_eq!(report["diagnostics"], serde_json::json!([]));
+    assert_eq!(edge(&report, "entry.ts", "./value.js")["line"], 1);
+    assert_eq!(edge(&report, "entry.ts", "./next.js")["line"], 5);
+    assert_eq!(edge(&report, "view.tsx", "./value.js")["to"], "value.ts");
+    assert_eq!(fixture.graph("tsconfig.json", 0).1.stdout, output.stdout);
+}
+
+#[test]
+fn discovery_does_not_hide_nul_outside_literals_or_unterminated_literals() {
+    for source in [
+        "export const invalid = \0;\n",
+        "export const invalid = 'after\0;\n",
+        "export const invalid = '\\u12\0a';\n",
+        "export const invalid = `before${\0}after`;\n",
+    ] {
+        let fixture = Fixture::create(&[
+            ("tsconfig.json", r#"{"files":["entry.ts"]}"#),
+            ("entry.ts", source),
+        ]);
+        let (report, _) = fixture.graph("tsconfig.json", 1);
+        assert_eq!(report["sources"][0]["status"], "syntax-error");
+        assert_eq!(report["diagnostics"].as_array().unwrap().len(), 1);
+    }
+}
+
+#[test]
+fn raw_nul_discovery_does_not_change_module_specifiers() {
+    let fixture = Fixture::create(&[
+        (
+            "tsconfig.json",
+            r#"{"files":["entry.ts"],"compilerOptions":{"moduleResolution":"Bundler"}}"#,
+        ),
+        ("entry.ts", "export { value } from './v\0lue.js';"),
+        ("v~lue.ts", "export const value = 12;"),
+    ]);
+    let (report, _) = fixture.graph("tsconfig.json", 1);
+    assert_eq!(report["diagnostics"], serde_json::json!([]));
+    let request = edge(&report, "entry.ts", "./v\0lue.js");
+    assert_eq!(request["status"], "unresolved");
+    assert!(request["to"].is_null());
+}

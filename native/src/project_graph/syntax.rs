@@ -1,4 +1,5 @@
 mod contextual;
+mod raw_nul;
 mod variance;
 
 use super::Result;
@@ -48,15 +49,21 @@ pub fn discover(
     let mut tree = parser
         .parse(source, None)
         .ok_or("TypeScript parser did not produce a syntax tree")?;
-    let mut recovered_source = if tree.root_node().has_error() {
-        variance::mask(tree.root_node(), source)?
-    } else {
-        None
-    };
-    if let Some(masked) = &recovered_source {
-        tree = parser
-            .parse(masked, None)
-            .ok_or("TypeScript parser did not recover variance modifiers")?;
+    let mut recovered_source = None;
+    if tree.root_node().has_error()
+        && let Some((masked, recovered)) = raw_nul::discovery_tree(parser, source)?
+    {
+        tree = recovered;
+        recovered_source = Some(masked);
+    }
+    if tree.root_node().has_error() {
+        let input = recovered_source.as_deref().unwrap_or(source);
+        if let Some(masked) = variance::mask(tree.root_node(), input)? {
+            tree = parser
+                .parse(&masked, None)
+                .ok_or("TypeScript parser did not recover variance modifiers")?;
+            recovered_source = Some(masked);
+        }
     }
     if tree.root_node().has_error() {
         let input = recovered_source.as_deref().unwrap_or(source);
