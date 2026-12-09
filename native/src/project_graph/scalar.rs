@@ -61,6 +61,29 @@ struct Declaration<'a> {
     node: Node<'a>,
 }
 
+#[derive(Clone)]
+enum Constant {
+    Primitive(Ty, String),
+    Text(Vec<u16>),
+}
+
+impl Constant {
+    fn ty(&self) -> Ty {
+        match self {
+            Self::Primitive(ty, _) => *ty,
+            Self::Text(_) => Ty::Text,
+        }
+    }
+
+    fn item(&self, name: &str, exported: bool) -> Value {
+        let value = match self {
+            Self::Primitive(ty, value) => literal(*ty, value.clone()).1,
+            Self::Text(units) => text_literal(units),
+        };
+        json!({"kind": "constant", "name": name, "type": self.ty().name(), "value": value, "exported": exported})
+    }
+}
+
 struct Frontend<'a> {
     root: &'a Path,
     config: Config,
@@ -69,7 +92,7 @@ struct Frontend<'a> {
     active: BTreeSet<PathBuf>,
     compiled: BTreeMap<PathBuf, Symbols>,
     items: Vec<Value>,
-    constants: BTreeMap<String, (Ty, String)>,
+    constants: BTreeMap<String, Constant>,
     module_count: usize,
 }
 
@@ -327,7 +350,8 @@ impl Frontend<'_> {
         for declaration in &mut declarations {
             if let Shape::Value(expected) = &mut declaration.shape {
                 let initializer = field(declaration.node, "value")?;
-                let (ty, value) = constant(initializer, source, &imported, &self.constants, 0)?;
+                let value = constant(initializer, source, &imported, &self.constants, 0)?;
+                let ty = value.ty();
                 if expected.is_some_and(|expected| expected != ty) {
                     return fail(
                         declaration.node,
@@ -341,7 +365,7 @@ impl Frontend<'_> {
                     shape: Shape::Value(Some(ty)),
                 };
                 insert(&mut imported, &declaration.name, symbol, declaration.node)?;
-                self.constants.insert(ir_name, (ty, value));
+                self.constants.insert(ir_name, value);
             }
         }
         for declaration in &declarations {
@@ -373,11 +397,11 @@ impl Frontend<'_> {
             let ir = match &symbol.shape {
                 Shape::Decoder(_) => continue,
                 Shape::Value(_) => {
-                    let (ty, value) = self
+                    let value = self
                         .constants
                         .get(&symbol.ir_name)
                         .ok_or("missing checked constant value")?;
-                    json!({"kind": "constant", "name": symbol.ir_name, "type": ty.name(), "value": literal(*ty, value.clone()).1, "exported": exported})
+                    value.item(&symbol.ir_name, exported)
                 }
                 Shape::Function { params, result } => {
                     let mut locals = Symbols::new();
@@ -432,11 +456,11 @@ impl Frontend<'_> {
     fn export_item(&self, name: &str, symbol: &Symbol) -> Result<Value> {
         Ok(match &symbol.shape {
             Shape::Value(_) => {
-                let (ty, value) = self
+                let value = self
                     .constants
                     .get(&symbol.ir_name)
                     .ok_or("missing checked constant value for export")?;
-                json!({"kind": "constant", "name": name, "type": ty.name(), "value": literal(*ty, value.clone()).1, "exported": true})
+                value.item(name, true)
             }
             Shape::Function { params, result } => {
                 let params: Vec<_> = params.iter().enumerate().map(|(i, (_, ty))| {
@@ -931,25 +955,30 @@ fn constant(
     node: Node<'_>,
     source: &str,
     scope: &Symbols,
-    values: &BTreeMap<String, (Ty, String)>,
+    values: &BTreeMap<String, Constant>,
     depth: usize,
-) -> Result<(Ty, String)> {
+) -> Result<Constant> {
     if depth >= 96 {
         return fail(node, "native scalar constant nesting limit exceeded");
     }
     let visit = |child| constant(child, source, scope, values, depth + 1);
     let numeric = |child| -> Result<f64> {
-        let (ty, value) = visit(child)?;
-        if ty != Ty::Number {
+        let Constant::Primitive(Ty::Number, value) = visit(child)? else {
             return fail(child, "module arithmetic requires numeric operands");
-        }
+        };
         value
             .parse()
             .map_err(|_| located(child, "invalid checked numeric value"))
     };
     let value = match node.kind() {
-        "number" => return Ok((Ty::Number, number(node, source)?)),
-        "true" | "false" => return Ok((Ty::Boolean, text(node, source)?.to_owned())),
+        "number" => return Ok(Constant::Primitive(Ty::Number, number(node, source)?)),
+        "true" | "false" => {
+            return Ok(Constant::Primitive(
+                Ty::Boolean,
+                text(node, source)?.to_owned(),
+            ));
+        }
+        "string" => return Ok(Constant::Text(string_units(node, source)?)),
         "parenthesized_expression" => return visit(single_child(node)?),
         "identifier" => {
             let name = identifier(node, source)?;
@@ -994,7 +1023,7 @@ fn constant(
     if !value.is_finite() {
         return fail(node, "module constant arithmetic must remain finite");
     }
-    Ok((Ty::Number, format!("{value:e}")))
+    Ok(Constant::Primitive(Ty::Number, format!("{value:e}")))
 }
 
 fn number(node: Node<'_>, source: &str) -> Result<String> {
@@ -1077,6 +1106,41 @@ fn identifier<'a>(node: Node<'_>, source: &'a str) -> Result<&'a str> {
         return fail(node, "unsupported identifier spelling");
     }
     Ok(name)
+}
+
+fn text_literal(units: &[u16]) -> Value {
+    json!({"kind": "textliteral", "units": units})
+}
+
+fn string_units(node: Node<'_>, source: &str) -> Result<Vec<u16>> {
+    let raw = text(node, source)?;
+    let body = raw
+        .get(1..raw.len().saturating_sub(1))
+        .ok_or_else(|| located(node, "malformed string literal"))?;
+    let mut chars = body.chars();
+    let mut units = Vec::new();
+    while let Some(c) = chars.next() {
+        if c == '\\' {
+            if chars.next() != Some('u') {
+                return fail(
+                    node,
+                    "only fixed-width Unicode string escapes are supported",
+                );
+            }
+            let mut unit = 0u16;
+            for _ in 0..4 {
+                let digit = chars
+                    .next()
+                    .and_then(|value| value.to_digit(16))
+                    .ok_or_else(|| located(node, "expected four hex digits in Unicode escape"))?;
+                unit = (unit << 4) | digit as u16;
+            }
+            units.push(unit);
+        } else {
+            units.extend_from_slice(c.encode_utf16(&mut [0; 2]));
+        }
+    }
+    Ok(units)
 }
 
 fn string_literal<'a>(node: Node<'_>, source: &'a str) -> Result<&'a str> {

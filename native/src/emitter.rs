@@ -197,8 +197,19 @@ impl<'m> Emitter<'m> {
                 exported,
                 value,
             } => {
+                let emitted = &self.emitted_globals[name.as_str()];
+                if let (Scalar::Text, Expr::TextLiteral { units }) = (ty, value) {
+                    writeln!(
+                        self.output,
+                        "\n{}const {emitted}: &[u16] = &{units:?};",
+                        visibility(*exported)
+                    )
+                    .expect("writing to a String cannot fail");
+                    self.export_alias(name, *exported);
+                    return Ok(());
+                }
                 if !matches!(ty, Scalar::F64 | Scalar::Bool) {
-                    return invalid("constant must have a scalar number or boolean type");
+                    return invalid("constant must be a number, boolean, or UTF-16 text literal");
                 }
                 if !matches!(value, Expr::Literal { .. }) {
                     return invalid(format!("constant {name} requires a scalar literal"));
@@ -206,7 +217,6 @@ impl<'m> Emitter<'m> {
                 let value = self
                     .expression(value, &scope)?
                     .expect(*ty, "constant initializer")?;
-                let emitted = &self.emitted_globals[name.as_str()];
                 writeln!(
                     self.output,
                     "\n{}const {emitted}: {ty} = {value};",
@@ -613,8 +623,11 @@ impl<'m> Emitter<'m> {
                     .ok_or_else(|| {
                         CompileError::InvalidIr(format!("unknown scalar binding: {name:?}"))
                     })?;
+                let global_text = ty == Scalar::Text && scope.get(name).is_none();
                 let name = self.emitted_name(name, scope);
-                let value = if ty == Scalar::Text {
+                let value = if global_text {
+                    format!("{name}.to_vec()")
+                } else if ty == Scalar::Text {
                     format!("{name}.clone()")
                 } else {
                     name.to_owned()

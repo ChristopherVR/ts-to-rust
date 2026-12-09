@@ -1,6 +1,6 @@
 use super::{
     Result, Shape, Symbols, Ty, children, fail, field, identifier, literal, located, number,
-    single_child, text,
+    single_child, string_units, text, text_literal,
 };
 use serde_json::{Value, json};
 use tree_sitter::Node;
@@ -18,19 +18,7 @@ pub(super) fn lower(
     let visit = |node| lower(node, source, locals, globals, depth + 1);
     match node.kind() {
         "number" => Ok(literal(Ty::Number, number(node, source)?)),
-        "string" => {
-            let raw = text(node, source)?;
-            if raw.contains('\\') {
-                return fail(
-                    node,
-                    "escaped string literals are outside the native scalar boundary",
-                );
-            }
-            let units = super::string_literal(node, source)?
-                .encode_utf16()
-                .collect::<Vec<_>>();
-            Ok((Ty::Text, json!({"kind": "textliteral", "units": units})))
-        }
+        "string" => Ok((Ty::Text, text_literal(&string_units(node, source)?))),
         "true" | "false" => Ok(literal(Ty::Boolean, text(node, source)?.to_string())),
         "parenthesized_expression" => visit(single_child(node)?),
         "identifier" => {

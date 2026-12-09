@@ -824,6 +824,56 @@ fn scalar_named_exports_preserve_names_values_and_dependency_bindings() {
 }
 
 #[test]
+fn native_string_constants_preserve_utf16_across_modules_and_exports() {
+    let fixture = Fixture::create(&[
+        ("tsconfig.json", r#"{"files":["main.ts"]}"#),
+        ("other.ts", r#"export const name = "A𝄞\uD800";"#),
+        (
+            "main.ts",
+            r#"
+            import { name } from './other.js';
+            const local: string = (name);
+            export { local as publicName };
+            export const empty = '';
+            export const ascii = "order";
+            export function read(): string { return local; }
+            export function matchName(text: string): boolean { return text.startsWith(name); }
+            export function escaped(): string { return "\uDC00"; }
+        "#,
+        ),
+    ]);
+    let result = fixture
+        .command("tsconfig.json")
+        .args(["--entry", "main.ts"])
+        .output()
+        .unwrap();
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    let generated = String::from_utf8(result.stdout).unwrap();
+    run_rust_probe(
+        &fixture,
+        &(generated
+            + r#"
+        fn main() {
+            let expect = [65, 55348, 56606, 55296];
+            let units: &'static [u16] = PUBLIC_NAME;
+            assert_eq!(units, expect);
+            assert_eq!(publicName, expect);
+            assert!(EMPTY.is_empty());
+            assert_eq!(ASCII, [111, 114, 100, 101, 114]);
+            assert_eq!(read(), expect);
+            assert_eq!(escaped(), [56320]);
+            assert!(match_name(expect.to_vec()));
+            assert!(!match_name(vec![65, 55348, 56606]));
+        }
+    "#),
+    );
+}
+
+#[test]
 fn scalar_semantic_failures_do_not_create_or_overwrite_rust_output() {
     let cases = [
         (
@@ -849,6 +899,24 @@ fn scalar_semantic_failures_do_not_create_or_overwrite_rust_output() {
             "const n = 3; export { type n };",
             "",
             "only named scalar runtime exports",
+        ),
+        (
+            "string constant lacks supported escape",
+            r#"export const key = "\x41";"#,
+            "",
+            "only fixed-width Unicode string escapes",
+        ),
+        (
+            "string annotation mismatch",
+            r#"export const key: number = "abc";"#,
+            "",
+            "constant annotation does not match",
+        ),
+        (
+            "mixed string coercion",
+            r#"export const key = "abc" + 3;"#,
+            "",
+            "module arithmetic requires numeric operands",
         ),
         (
             "wrong math arity",

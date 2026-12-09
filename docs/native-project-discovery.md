@@ -60,7 +60,7 @@ target/debug/ts-to-rust-graph --root /path/to/repo --project tsconfig.json \
   --entry src/index.ts --output new-generated.rs
 ```
 
-This mode currently accepts decimal number/boolean constants (with or without a matching
+This mode currently accepts primitive number, boolean and UTF-16 string constants (with or without a matching
 annotation), functions and const-bound arrows with required named scalar parameters
 and explicit scalar return annotations. Expression bodies are supported for arrows.
 Block bodies allow up to 32 preceding
@@ -69,7 +69,10 @@ runtime imports, named export lists (`export { binding }` or `export { binding a
 for supported local or imported bindings, scalar unary/arithmetic/comparison/boolean operators, ternaries,
 direct typed calls, and direct calls on the unshadowed built-in Math object
 (abs, ceil, floor, min, max, round, sqrt and trunc). Module constants accept literals, imported constants, earlier local constants,
-and pure finite `+`, `-`, `*`, `/`, and `%` arithmetic. Forward references, non-finite
+and pure finite `+`, `-`, `*`, `/`, and `%` numeric arithmetic. String constants use
+immutable Rust slices; string literals preserve raw Unicode and fixed-width `\uXXXX`
+escapes, including isolated UTF-16 surrogates. Other string escape forms and coercions
+remain unsupported. Forward references, non-finite
 values during module initialization, calls in initializers, global mutation,
 computed or optional method access, and Math coercions are outside this mode. Conditions must
 be boolean; the compiler does not infer JavaScript coercions. Unsupported syntax,
