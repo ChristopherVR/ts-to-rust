@@ -766,8 +766,90 @@ fn scalar_compilation_evaluates_module_arithmetic_and_typed_arrows_without_node(
 }
 
 #[test]
+fn scalar_named_exports_preserve_names_values_and_dependency_bindings() {
+    let fixture = Fixture::create(&[
+        ("tsconfig.json", r#"{"files":["main.ts"]}"#),
+        (
+            "scale.ts",
+            "const multiplier = 7; export { multiplier as scale };",
+        ),
+        (
+            "other.ts",
+            r#"
+            import { scale as ratio } from './scale.js';
+            function calculate(n: number): number { return n * ratio; }
+            export { calculate, ratio as anotherScale };
+        "#,
+        ),
+        (
+            "main.ts",
+            r#"
+            import { calculate, anotherScale } from './other.js';
+            export { calculate as computeTotal, anotherScale as published };
+            const privateValue = 3;
+            const visibleValue = 19;
+            const effectiveValue = privateValue + visibleValue;
+            export { privateValue as visibleValue, effectiveValue };
+            export function usesPrivate(): number { return visibleValue; }
+        "#,
+        ),
+    ]);
+    let result = fixture
+        .command("tsconfig.json")
+        .args(["--entry", "main.ts"])
+        .output()
+        .unwrap();
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    let generated = String::from_utf8(result.stdout).unwrap();
+    assert!(!generated.contains("pub const PRIVATE_VALUE"));
+    assert!(!generated.contains("pub fn calculate"));
+    run_rust_probe(
+        &fixture,
+        &(generated
+            + r#"
+        fn main() {
+            assert_eq!(compute_total(2.0), 14.0);
+            assert_eq!(computeTotal(3.0), 21.0);
+            assert_eq!(PUBLISHED, 7.0);
+            assert_eq!(VISIBLE_VALUE, 3.0);
+            assert_eq!(EFFECTIVE_VALUE, 22.0);
+            assert_eq!(uses_private(), 19.0);
+        }
+    "#),
+    );
+}
+
+#[test]
 fn scalar_semantic_failures_do_not_create_or_overwrite_rust_output() {
     let cases = [
+        (
+            "unbound named export",
+            "export { missing };",
+            "",
+            "no scalar binding named missing",
+        ),
+        (
+            "duplicate named export",
+            "export const count = 3; export { count };",
+            "",
+            "duplicate",
+        ),
+        (
+            "source-bearing named re-export",
+            "export { n } from './other.js';",
+            "export const n = 3;",
+            "re-exports are not supported",
+        ),
+        (
+            "type-only named export",
+            "const n = 3; export { type n };",
+            "",
+            "only named scalar runtime exports",
+        ),
         (
             "wrong math arity",
             "export function wrong(): number { return Math.sqrt(); }",

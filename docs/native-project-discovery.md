@@ -65,14 +65,16 @@ annotation), functions and const-bound arrows with required named scalar paramet
 and explicit scalar return annotations. Expression bodies are supported for arrows.
 Block bodies allow up to 32 preceding
 non-shadowing scalar const declarations and one final return expression, named
-runtime imports, scalar unary/arithmetic/comparison/boolean operators, ternaries,
+runtime imports, named export lists (`export { binding }` or `export { binding as alias }`)
+for supported local or imported bindings, scalar unary/arithmetic/comparison/boolean operators, ternaries,
 direct typed calls, and direct calls on the unshadowed built-in Math object
 (abs, ceil, floor, min, max, round, sqrt and trunc). Module constants accept literals, imported constants, earlier local constants,
 and pure finite `+`, `-`, `*`, `/`, and `%` arithmetic. Forward references, non-finite
 values during module initialization, calls in initializers, global mutation,
 computed or optional method access, and Math coercions are outside this mode. Conditions must
 be boolean; the compiler does not infer JavaScript coercions. Unsupported syntax,
-types, dependencies, project references, and cycles fail before writing output.
+types, source-bearing re-exports, dependencies, project references, and cycles fail
+before writing output.
 The intentionally bounded entry mode is not the whole-project audit or a
 replacement for the full TypeScript checker. Multi-crate linking and Cargo
 package validation remain separate work.

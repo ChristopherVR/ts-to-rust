@@ -231,6 +231,7 @@ impl Frontend<'_> {
         let mut exports = Symbols::new();
         let mut cursor = tree.walk();
         let mut declarations = Vec::new();
+        let mut export_bindings = Vec::new();
         for item in tree.named_children(&mut cursor) {
             match item.kind() {
                 "comment" => {
@@ -285,18 +286,34 @@ impl Frontend<'_> {
                             "default exports and re-exports are not supported in the scalar compiler",
                         );
                     }
-                    let declaration = field(item, "declaration")?;
-                    if children(item) != [declaration] {
-                        return fail(item, "unsupported export declaration modifier");
+                    if let [clause] = children(item).as_slice()
+                        && clause.kind() == "export_clause"
+                        && !has_token(item, "type")
+                    {
+                        export_bindings.extend(named_export_bindings(*clause, source)?);
+                    } else {
+                        let declaration = field(item, "declaration")?;
+                        if children(item) != [declaration] {
+                            return fail(item, "unsupported export declaration modifier");
+                        }
+                        parse_declaration(declaration, source, true, &mut declarations)?;
                     }
-                    parse_declaration(declaration, source, true, &mut declarations)?;
                 }
                 _ => parse_declaration(item, source, false, &mut declarations)?,
             }
-            if declarations.len() + imported.len() > 256 {
+            if declarations.len() + imported.len() + export_bindings.len() > 256 {
                 return fail(item, "native scalar declaration limit exceeded");
             }
         }
+        let external_names: BTreeSet<_> = export_bindings
+            .iter()
+            .map(|(_, public, _)| *public)
+            .collect();
+        let ir_name = |name: &str, public: bool| match dependency_id {
+            Some(id) => format!("{INTERNAL}{id}_{name}"),
+            None if !public && external_names.contains(name) => format!("{INTERNAL}entry_{name}"),
+            None => name.to_owned(),
+        };
         if declarations
             .iter()
             .any(|item| matches!(item.shape, Shape::Decoder(_)))
@@ -318,9 +335,7 @@ impl Frontend<'_> {
                     );
                 }
                 *expected = Some(ty);
-                let ir_name = dependency_id
-                    .map(|id| format!("{INTERNAL}{id}_{}", declaration.name))
-                    .unwrap_or_else(|| declaration.name.clone());
+                let ir_name = ir_name(&declaration.name, declaration.public);
                 let symbol = Symbol {
                     ir_name: ir_name.clone(),
                     shape: Shape::Value(Some(ty)),
@@ -330,9 +345,7 @@ impl Frontend<'_> {
             }
         }
         for declaration in &declarations {
-            let ir_name = dependency_id
-                .map(|id| format!("{INTERNAL}{id}_{}", declaration.name))
-                .unwrap_or_else(|| declaration.name.clone());
+            let ir_name = ir_name(&declaration.name, declaration.public);
             let symbol = Symbol {
                 ir_name,
                 shape: declaration.shape.clone(),
@@ -401,8 +414,72 @@ impl Frontend<'_> {
             };
             self.items.push(ir);
         }
+        for (local, public, node) in export_bindings {
+            let symbol = imported.get(local).ok_or_else(|| {
+                located(node, &format!("no scalar binding named {local} to export"))
+            })?;
+            if matches!(symbol.shape, Shape::Decoder(_)) {
+                return fail(node, "decoder bindings cannot be exported");
+            }
+            insert(&mut exports, public, symbol.clone(), node)?;
+            if dependency_id.is_none() {
+                self.items.push(self.export_item(public, symbol)?);
+            }
+        }
         Ok(exports)
     }
+
+    fn export_item(&self, name: &str, symbol: &Symbol) -> Result<Value> {
+        Ok(match &symbol.shape {
+            Shape::Value(_) => {
+                let (ty, value) = self
+                    .constants
+                    .get(&symbol.ir_name)
+                    .ok_or("missing checked constant value for export")?;
+                json!({"kind": "constant", "name": name, "type": ty.name(), "value": literal(*ty, value.clone()).1, "exported": true})
+            }
+            Shape::Function { params, result } => {
+                let params: Vec<_> = params.iter().enumerate().map(|(i, (_, ty))| {
+                    json!({"name": format!("{INTERNAL}arg_{i}"), "type": ty.name()})
+                }).collect();
+                let args: Vec<_> = params
+                    .iter()
+                    .map(|param| json!({"kind":"variable", "name":param["name"]}))
+                    .collect();
+                let call = json!({"kind":"call", "name":symbol.ir_name, "args":args});
+                json!({"kind":"function", "name":name, "params":params, "result":result.name(),
+                    "body":[{"kind":"return","value":call}], "exported":true})
+            }
+            Shape::Decoder(_) => return Err("decoder bindings cannot be exported".into()),
+        })
+    }
+}
+
+fn named_export_bindings<'a, 's>(
+    clause: Node<'a>,
+    source: &'s str,
+) -> Result<Vec<(&'s str, &'s str, Node<'a>)>> {
+    children(clause)
+        .into_iter()
+        .map(|node| {
+            if node.kind() != "export_specifier" || has_token(node, "type") {
+                return fail(node, "only named scalar runtime exports are supported");
+            }
+            let local = identifier(field(node, "name")?, source)?;
+            let public = node
+                .child_by_field_name("alias")
+                .map(|alias| identifier(alias, source))
+                .transpose()?
+                .unwrap_or(local);
+            if public == "default" {
+                return fail(
+                    node,
+                    "default exports are outside the scalar compiler boundary",
+                );
+            }
+            Ok((local, public, node))
+        })
+        .collect()
 }
 
 fn mark_unused_locals(body: &mut [Value], referenced: &BTreeSet<String>) {
