@@ -256,6 +256,7 @@ impl Frontend<'_> {
         let mut declarations = Vec::new();
         let mut export_bindings = Vec::new();
         let mut forwarded = Vec::new();
+        let mut starred: BTreeMap<String, (Symbol, Node<'_>, bool)> = BTreeMap::new();
         for item in tree.named_children(&mut cursor) {
             match item.kind() {
                 "comment" => {
@@ -306,31 +307,53 @@ impl Frontend<'_> {
                     }
                     if let Some(name_node) = item.child_by_field_name("source") {
                         let named = children(item);
-                        let [clause, parsed_name] = named.as_slice() else {
-                            return fail(
-                                item,
-                                "only named scalar runtime re-exports are supported",
-                            );
-                        };
-                        if clause.kind() != "export_clause"
-                            || *parsed_name != name_node
-                            || has_token(item, "type")
+                        if named.as_slice() == [name_node]
+                            && has_token(item, "*")
+                            && !has_token(item, "type")
                         {
-                            return fail(
-                                item,
-                                "only named scalar runtime re-exports are supported",
-                            );
-                        }
-                        let specifier = string_literal(name_node, source)?;
-                        let bindings = named_export_bindings(*clause, source)?;
-                        // A source-bearing export forwards the original value without binding
-                        // its local name or its alias in the current module.
-                        let external = self.runtime_exports(path, specifier, Kind::Export, item)?;
-                        for (original, public, spec) in bindings {
-                            let symbol = external.get(original).cloned().ok_or_else(|| {
-                                located(spec, &format!("dependency does not export {original}"))
-                            })?;
-                            forwarded.push((public, symbol, spec));
+                            let specifier = string_literal(name_node, source)?;
+                            let external =
+                                self.runtime_exports(path, specifier, Kind::Export, item)?;
+                            for (name, symbol) in external {
+                                let entry = starred.entry(name);
+                                match entry {
+                                    std::collections::btree_map::Entry::Vacant(entry) => {
+                                        entry.insert((symbol, item, false));
+                                    }
+                                    std::collections::btree_map::Entry::Occupied(mut entry) => {
+                                        let (first, _, ambiguous) = entry.get_mut();
+                                        *ambiguous |= first.ir_name != symbol.ir_name;
+                                    }
+                                }
+                            }
+                        } else {
+                            let [clause, parsed_name] = named.as_slice() else {
+                                return fail(
+                                    item,
+                                    "only named scalar runtime re-exports are supported",
+                                );
+                            };
+                            if clause.kind() != "export_clause"
+                                || *parsed_name != name_node
+                                || has_token(item, "type")
+                            {
+                                return fail(
+                                    item,
+                                    "only named scalar runtime re-exports are supported",
+                                );
+                            }
+                            let specifier = string_literal(name_node, source)?;
+                            let bindings = named_export_bindings(*clause, source)?;
+                            // A source-bearing export forwards the original value without binding
+                            // its local name or its alias in the current module.
+                            let external =
+                                self.runtime_exports(path, specifier, Kind::Export, item)?;
+                            for (original, public, spec) in bindings {
+                                let symbol = external.get(original).cloned().ok_or_else(|| {
+                                    located(spec, &format!("dependency does not export {original}"))
+                                })?;
+                                forwarded.push((public.to_owned(), symbol, spec));
+                            }
                         }
                     } else if let [clause] = children(item).as_slice()
                         && clause.kind() == "export_clause"
@@ -347,14 +370,40 @@ impl Frontend<'_> {
                 }
                 _ => parse_declaration(item, source, false, &mut declarations)?,
             }
-            if declarations.len() + imported.len() + export_bindings.len() + forwarded.len() > 256 {
+            if declarations.len()
+                + imported.len()
+                + export_bindings.len()
+                + forwarded.len()
+                + starred.len()
+                > 256
+            {
                 return fail(item, "native scalar declaration limit exceeded");
             }
+        }
+        let explicit: BTreeSet<_> = declarations
+            .iter()
+            .filter(|item| item.public)
+            .map(|item| item.name.clone())
+            .chain(
+                export_bindings
+                    .iter()
+                    .map(|(_, public, _)| (*public).to_owned()),
+            )
+            .chain(forwarded.iter().map(|(public, _, _)| public.clone()))
+            .collect();
+        for (name, (symbol, node, ambiguous)) in starred {
+            if explicit.contains(&name) {
+                continue;
+            }
+            if ambiguous {
+                return fail(node, &format!("ambiguous wildcard export {name}"));
+            }
+            forwarded.push((name, symbol, node));
         }
         let external_names: BTreeSet<_> = export_bindings
             .iter()
             .map(|(_, public, _)| *public)
-            .chain(forwarded.iter().map(|(public, _, _)| *public))
+            .chain(forwarded.iter().map(|(public, _, _)| public.as_str()))
             .collect();
         let ir_name = |name: &str, public: bool| match dependency_id {
             Some(id) => format!("{INTERNAL}{id}_{name}"),
@@ -466,15 +515,15 @@ impl Frontend<'_> {
             let symbol = imported.get(local).ok_or_else(|| {
                 located(node, &format!("no scalar binding named {local} to export"))
             })?;
-            forwarded.push((public, symbol.clone(), node));
+            forwarded.push((public.to_owned(), symbol.clone(), node));
         }
         for (public, symbol, node) in forwarded {
             if matches!(symbol.shape, Shape::Decoder(_)) {
                 return fail(node, "decoder bindings cannot be exported");
             }
-            insert(&mut exports, public, symbol.clone(), node)?;
+            insert(&mut exports, &public, symbol.clone(), node)?;
             if dependency_id.is_none() {
-                self.items.push(self.export_item(public, &symbol)?);
+                self.items.push(self.export_item(&public, &symbol)?);
             }
         }
         Ok(exports)

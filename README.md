@@ -32,11 +32,13 @@ fatal options. Decoding takes a borrowed byte slice and returns UTF-16 units. Fa
 and its callers use a typed Rust `Result`; unchecked options, escaping decoder values,
 streaming and general exceptions fail closed.
 
-The native frontend links supported scalar values through named ESM imports and
-`export { name as alias } from './module.js'`, including chains of forwarding modules.
-Forwarding does not introduce a local binding. Each linked implementation must be within
-the checked native subset. Missing targets, default or wildcard runtime re-exports,
-type-only export clauses, initialization effects, and value cycles fail closed.
+The native frontend links supported scalar values through named ESM imports,
+`export { name as alias } from './module.js'` and unambiguous `export * from './module.js'`
+chains. Explicit exports take precedence, and two paths to the same original binding
+count once. Forwarding does not introduce a local binding. Each linked implementation
+must be within the checked native subset. Conflicting wildcard origins, missing targets,
+default exports, namespace objects, type-only export clauses, initialization effects,
+and value cycles fail closed.
 
 Native byte expressions support read-only numeric indexing and contiguous const
 destructuring, with strict equality and numeric `??` defaults for missing bytes. Read-only

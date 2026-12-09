@@ -889,6 +889,58 @@ fn scalar_module_reexports_preserve_names_and_effects_without_local_bindings() {
 }
 
 #[test]
+fn native_scalar_wildcards_link_disjoint_exports_and_deduplicate_the_same_binding() {
+    let fixture = Fixture::create(&[
+        ("tsconfig.json", r#"{"files":["main.ts"]}"#),
+        (
+            "common.ts",
+            "export const label = 'Scale'; export const chosen = 1;",
+        ),
+        (
+            "extra.ts",
+            "export const chosen = 2; export function slope(n: number): number { return n * 3; }",
+        ),
+        ("duplicate.ts", "export * from './common.js';"),
+        (
+            "barrel.ts",
+            "export * from './common.js'; export * from './duplicate.js'; export * from './extra.js'; export const chosen = 7;",
+        ),
+        (
+            "main.ts",
+            "import { slope } from './barrel.js'; export * from './barrel.js'; export function twice(n: number): number { return slope(n) * 2; }",
+        ),
+    ]);
+    let run = || {
+        fixture
+            .command("tsconfig.json")
+            .args(["--entry", "main.ts"])
+            .output()
+            .unwrap()
+    };
+    let out = run();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(run().stdout, out.stdout);
+    run_rust_probe(
+        &fixture,
+        &(String::from_utf8(out.stdout).unwrap()
+            + r#"
+        fn main() {
+            assert_eq!(LABEL, [83, 99, 97, 108, 101]);
+            assert_eq!(CHOSEN, 7.0);
+            for n in -100..=100 {
+                assert_eq!(slope(f64::from(n)), f64::from(n * 3));
+                assert_eq!(twice(f64::from(n)), f64::from(n * 6));
+            }
+        }
+    "#),
+    );
+}
+
+#[test]
 fn native_string_constants_preserve_utf16_across_modules_and_exports() {
     let fixture = Fixture::create(&[
         ("tsconfig.json", r#"{"files":["main.ts"]}"#),
@@ -984,10 +1036,16 @@ fn scalar_semantic_failures_do_not_create_or_overwrite_rust_output() {
             "cyclic value module imports",
         ),
         (
-            "star re-export",
-            "export * from './other.js';",
+            "namespace re-export",
+            "export * as space from './other.js';",
             "export const n = 3;",
             "only named scalar runtime re-exports are supported",
+        ),
+        (
+            "ambiguous star re-export",
+            "export * from './other.js'; export * from './third.js';",
+            "export const n = 3;",
+            "ambiguous wildcard export n",
         ),
         (
             "type-only named export",
@@ -1169,6 +1227,7 @@ fn scalar_semantic_failures_do_not_create_or_overwrite_rust_output() {
             ("tsconfig.json", r#"{"files":["main.ts"]}"#),
             ("main.ts", main),
             ("other.ts", other),
+            ("third.ts", "export const n = 4;"),
             ("kept.rs", "existing output"),
         ]);
         let mut graph = fixture.command("tsconfig.json");
