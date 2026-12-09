@@ -508,6 +508,121 @@ export const ordinary = () => import("./dynamic.js").values[0];
 }
 
 #[test]
+fn native_type_discovery_recovers_nested_generic_declaration_fields() {
+    let fixture = Fixture::create(&[
+        (
+            "tsconfig.json",
+            r#"{"files":["entry.d.ts"],"compilerOptions":{"moduleResolution":"Bundler"}}"#,
+        ),
+        (
+            "entry.d.ts",
+            r#"
+type Nullable<T> = T | null | undefined;
+export declare abstract class Controls {
+    protected abstract readonly name: string;
+    readonly title: import("./types.js").Signal<Nullable<string>>;
+    readonly width: import("./types.js").Group.Signal<Nullable<string | number>>;
+    readonly enabled: import(
+        "./types.js"
+    ).Signal<Nullable<boolean>>;
+    readonly unit: typeof import("./types.js").value;
+}
+export declare class DerivedControls extends Controls {
+    static readonly initialized: number;
+    protected readonly item: import("./types.js").Signal<Value>;
+    static readonly marker: string;
+}
+export declare class PendingControls {
+    protected readonly feature: import("./types.js").Signal<Value>;
+    readonly marker: string;
+}
+type Value = number;
+export declare abstract class BlankControls {
+    readonly first: import("./types.js").Signal<null>;
+    /** Recovered with the preceding field back in its own annotation. */
+    readonly second: import("./types.js").Signal<null>;
+    /** Nested generic and more than one type argument follow. */
+    readonly third: import("./types.js").Transform<string, Nullable<string>>;
+}
+"#,
+        ),
+        (
+            "types.d.ts",
+            "export type Signal<T> = T; export type Transform<T, U> = T | U; export declare namespace Group { type Signal<T> = T }; export declare const value: number;",
+        ),
+    ]);
+    let (report, first) = fixture.graph("tsconfig.json", 0);
+    let edges = report["dependencies"].as_array().unwrap();
+    assert_eq!(edges.len(), 9);
+    assert!(edges.iter().all(|edge| {
+        edge["kind"] == "type" && edge["to"] == "types.d.ts" && edge["status"] == "resolved"
+    }));
+    assert_eq!(
+        edges
+            .iter()
+            .map(|edge| edge["line"].as_u64().unwrap())
+            .collect::<Vec<_>>(),
+        vec![5, 6, 7, 10, 14, 18, 23, 25, 27],
+    );
+    assert_eq!(fixture.graph("tsconfig.json", 0).1.stdout, first.stdout);
+}
+
+#[test]
+fn native_generic_type_discovery_keeps_dynamic_and_invalid_generic_forms_visible() {
+    let fixture = Fixture::create(&[
+        (
+            "tsconfig.json",
+            r#"{"files":["runtime.ts","missing.d.ts","invalid.d.ts","computed.d.ts","context.d.ts"],"compilerOptions":{"moduleResolution":"Bundler"}}"#,
+        ),
+        (
+            "runtime.ts",
+            r#"export const subject = { key: import("./types.js").Signal<Array<string>> }; "#,
+        ),
+        (
+            "missing.d.ts",
+            r#"declare class C { readonly key: import("./unknown.js").Signal<Array<string>>; }"#,
+        ),
+        (
+            "invalid.d.ts",
+            r#"declare class C { readonly key: import("./types.js").Signal<Array<string>; }"#,
+        ),
+        (
+            "computed.d.ts",
+            r#"declare class C { readonly key: import(specifier).Signal<Array<string>>; }"#,
+        ),
+        (
+            "context.d.ts",
+            r#"declare class C { readonly key: import("./types.js").Signal<Array<string>>; }
+export declare const broken: ;"#,
+        ),
+        ("types.d.ts", "export type Signal<T> = T;"),
+    ]);
+    let (report, _) = fixture.graph("tsconfig.json", 1);
+    let dynamic = edge(&report, "runtime.ts", "./types.js");
+    assert_eq!(dynamic["kind"], "dynamic");
+    assert_eq!(dynamic["status"], "unresolved");
+    let missing = edge(&report, "missing.d.ts", "./unknown.js");
+    assert_eq!(missing["kind"], "type");
+    assert_eq!(missing["status"], "unresolved");
+    for path in ["invalid.d.ts", "context.d.ts", "computed.d.ts"] {
+        assert!(report["diagnostics"].as_array().unwrap().iter().any(|row| {
+            row["path"] == path
+                && row["message"]
+                    .as_str()
+                    .unwrap()
+                    .starts_with("invalid or unsupported")
+        }));
+    }
+    assert!(
+        !report["dependencies"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|edge| edge["from"] == "computed.d.ts" && edge["status"] == "resolved")
+    );
+}
+
+#[test]
 fn native_type_suffix_recovery_preserves_other_syntax_and_resolution_errors() {
     let fixture = Fixture::create(&[
         (

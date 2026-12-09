@@ -42,21 +42,26 @@ pub fn discover(
     parser
         .set_language(&language.into())
         .map_err(|error| error.to_string())?;
-    let tree = parser
+    let mut tree = parser
         .parse(source, None)
         .ok_or("TypeScript parser did not produce a syntax tree")?;
-    let (masked, mut requests) = if tree.root_node().has_error() {
-        mask_type_imports(tree.root_node(), source)?
-    } else {
-        (None, Vec::new())
-    };
-    let tree = if let Some(masked) = masked {
-        parser
-            .parse(masked, None)
-            .ok_or("TypeScript parser did not recover type imports")?
-    } else {
-        tree
-    };
+    let mut recovered_source = None;
+    let mut requests = Vec::new();
+    // A broken field can swallow following annotations. Retry a bounded
+    // number of times so each can be checked in its own type context.
+    for _ in 0..3 {
+        if !tree.root_node().has_error() {
+            break;
+        }
+        let input = recovered_source.as_deref().unwrap_or(source);
+        let (masked, mut imports) = mask_type_imports(tree.root_node(), input)?;
+        let Some(masked) = masked else { break };
+        tree = parser
+            .parse(&masked, None)
+            .ok_or("TypeScript parser did not recover type imports")?;
+        recovered_source = Some(masked);
+        requests.append(&mut imports);
+    }
     let root = tree.root_node();
     let mut pending = vec![root];
     let mut first_error = None;
@@ -158,22 +163,71 @@ fn type_import_position(mut node: Node<'_>) -> bool {
             node = parent;
             continue;
         }
-        // The pinned grammar can split a qualified import type from its
-        // array/index suffix, wrapping the qualifier in one error node.
-        // Recover only that exact wrapper inside an explicit type position.
-        if parent.is_error()
-            && node.kind() == "member_expression"
-            && !node.has_error()
-            && parent.child_count() == 1
-            && parent.byte_range() == node.byte_range()
-        {
-            return parent
-                .parent()
-                .is_some_and(|container| type_child(container, parent));
+        if split_type_qualifier(parent, node) {
+            return parent.parent().is_some_and(|container| {
+                type_child(container, parent) || detached_class_field_type(container, parent)
+            });
         }
         return type_child(parent, node);
     }
     false
+}
+
+// This grammar may detach a qualifier from an array, index or generic
+// suffix. Require the original qualifier and, when present, only the generic
+// suffix tokens. The reparse still checks the complete type.
+fn split_type_qualifier(wrapper: Node<'_>, qualifier: Node<'_>) -> bool {
+    if !wrapper.is_error()
+        || qualifier.kind() != "member_expression"
+        || qualifier.has_error()
+        || wrapper.child(0) != Some(qualifier)
+        || wrapper.start_byte() != qualifier.start_byte()
+    {
+        return false;
+    }
+    match wrapper.child_count() {
+        1 => wrapper.end_byte() == qualifier.end_byte(),
+        2 => wrapper.child(1).is_some_and(|suffix| {
+            matches!(suffix.kind(), "<" | "type_parameters")
+                && !suffix.is_missing()
+                && suffix.end_byte() == wrapper.end_byte()
+        }),
+        3 => {
+            wrapper
+                .child(1)
+                .is_some_and(|suffix| suffix.kind() == "type_parameters")
+                && wrapper.child(2).is_some_and(|end| {
+                    end.kind() == ";" && !end.is_missing() && end.end_byte() == wrapper.end_byte()
+                })
+        }
+        _ => false,
+    }
+}
+
+// A simple generic can instead detach the entire annotation from a named
+// class field. Require the exact colon/qualifier/type-parameters structure,
+// with no initializer, and leave the suffix intact for the reparse.
+fn detached_class_field_type(annotation: Node<'_>, qualifier: Node<'_>) -> bool {
+    annotation.is_error()
+        && annotation
+            .parent()
+            .is_some_and(|node| node.kind() == "class_body")
+        && annotation.child_count() == 3
+        && annotation
+            .child(0)
+            .is_some_and(|colon| colon.kind() == ":" && !colon.is_missing())
+        && annotation.child(1) == Some(qualifier)
+        && annotation
+            .child(2)
+            .is_some_and(|suffix| suffix.kind() == "type_parameters" && !suffix.has_error())
+        && annotation.prev_sibling().is_some_and(|field| {
+            field.kind() == "public_field_definition"
+                && !field.has_error()
+                && field.child_by_field_name("name").is_some()
+                && field.child_by_field_name("type").is_none()
+                && field.child_by_field_name("value").is_none()
+                && field.end_byte() == annotation.start_byte()
+        })
 }
 
 fn type_child(parent: Node<'_>, child: Node<'_>) -> bool {
@@ -204,8 +258,8 @@ fn import_type_literal(node: Node<'_>) -> Option<Node<'_>> {
 }
 
 // Tree-sitter 0.23.2 parses a qualified type import as a member expression,
-// then fails to attach suffixes such as [] or ["key"]. Replace only the
-// static call in an already recognised type position with a placeholder
+// then fails to attach suffixes such as [], ["key"], or nested <Type<Arg>>.
+// Replace only the static call in an already recognised type position with a placeholder
 // identifier, preserving original byte/line positions and keeping the
 // qualifier and the suffix for the normal parser to check.
 fn mask_type_imports(root: Node<'_>, source: &str) -> Result<(Option<String>, Vec<Request>)> {

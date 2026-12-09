@@ -35,8 +35,9 @@ types condition. A declaration written as `import Alias = require(...)`
 reports a `type-require` edge. Declarations never satisfy value imports in
 implementation files, and explicit import attributes on declarations remain
 unsupported. Inline literal imports in TypeScript type positions also produce type
-edges, including array and indexed-access suffixes on qualified import types in
-annotations and generic type arguments, and `typeof import(...)` within a type.
+edges, including array and indexed-access suffixes in annotations, qualified
+imports with nested generic arguments in declaration fields, and
+`typeof import(...)` within a type.
 An import expression in runtime code remains a dynamic dependency, even inside a
 runtime `typeof`. Unsupported type import arguments are reported rather than
 executed.
