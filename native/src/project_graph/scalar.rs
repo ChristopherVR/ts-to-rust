@@ -255,6 +255,7 @@ impl Frontend<'_> {
         let mut cursor = tree.walk();
         let mut declarations = Vec::new();
         let mut export_bindings = Vec::new();
+        let mut forwarded = Vec::new();
         for item in tree.named_children(&mut cursor) {
             match item.kind() {
                 "comment" => {
@@ -279,13 +280,7 @@ impl Frontend<'_> {
                         return fail(item, "only named runtime imports are supported");
                     }
                     let clauses = children_of_import(children[0])?;
-                    let target = self
-                        .resolver
-                        .resolve(path, specifier, Kind::Import, &self.config)
-                        .map_err(|error| {
-                            located(item, &format!("cannot resolve {specifier}: {error}"))
-                        })?;
-                    let public = self.module(&target, false)?;
+                    let public = self.runtime_exports(path, specifier, Kind::Import, item)?;
                     for spec in clauses {
                         if spec.kind() != "import_specifier" || has_token(spec, "type") {
                             return fail(spec, "only named runtime imports are supported");
@@ -303,13 +298,41 @@ impl Frontend<'_> {
                     }
                 }
                 "export_statement" => {
-                    if item.child_by_field_name("source").is_some() || has_token(item, "default") {
+                    if has_token(item, "default") {
                         return fail(
                             item,
-                            "default exports and re-exports are not supported in the scalar compiler",
+                            "default exports are not supported in the scalar compiler",
                         );
                     }
-                    if let [clause] = children(item).as_slice()
+                    if let Some(name_node) = item.child_by_field_name("source") {
+                        let named = children(item);
+                        let [clause, parsed_name] = named.as_slice() else {
+                            return fail(
+                                item,
+                                "only named scalar runtime re-exports are supported",
+                            );
+                        };
+                        if clause.kind() != "export_clause"
+                            || *parsed_name != name_node
+                            || has_token(item, "type")
+                        {
+                            return fail(
+                                item,
+                                "only named scalar runtime re-exports are supported",
+                            );
+                        }
+                        let specifier = string_literal(name_node, source)?;
+                        let bindings = named_export_bindings(*clause, source)?;
+                        // A source-bearing export forwards the original value without binding
+                        // its local name or its alias in the current module.
+                        let external = self.runtime_exports(path, specifier, Kind::Export, item)?;
+                        for (original, public, spec) in bindings {
+                            let symbol = external.get(original).cloned().ok_or_else(|| {
+                                located(spec, &format!("dependency does not export {original}"))
+                            })?;
+                            forwarded.push((public, symbol, spec));
+                        }
+                    } else if let [clause] = children(item).as_slice()
                         && clause.kind() == "export_clause"
                         && !has_token(item, "type")
                     {
@@ -324,13 +347,14 @@ impl Frontend<'_> {
                 }
                 _ => parse_declaration(item, source, false, &mut declarations)?,
             }
-            if declarations.len() + imported.len() + export_bindings.len() > 256 {
+            if declarations.len() + imported.len() + export_bindings.len() + forwarded.len() > 256 {
                 return fail(item, "native scalar declaration limit exceeded");
             }
         }
         let external_names: BTreeSet<_> = export_bindings
             .iter()
             .map(|(_, public, _)| *public)
+            .chain(forwarded.iter().map(|(public, _, _)| *public))
             .collect();
         let ir_name = |name: &str, public: bool| match dependency_id {
             Some(id) => format!("{INTERNAL}{id}_{name}"),
@@ -442,15 +466,32 @@ impl Frontend<'_> {
             let symbol = imported.get(local).ok_or_else(|| {
                 located(node, &format!("no scalar binding named {local} to export"))
             })?;
+            forwarded.push((public, symbol.clone(), node));
+        }
+        for (public, symbol, node) in forwarded {
             if matches!(symbol.shape, Shape::Decoder(_)) {
                 return fail(node, "decoder bindings cannot be exported");
             }
             insert(&mut exports, public, symbol.clone(), node)?;
             if dependency_id.is_none() {
-                self.items.push(self.export_item(public, symbol)?);
+                self.items.push(self.export_item(public, &symbol)?);
             }
         }
         Ok(exports)
+    }
+
+    fn runtime_exports(
+        &mut self,
+        importer: &Path,
+        specifier: &str,
+        kind: Kind,
+        node: Node<'_>,
+    ) -> Result<Symbols> {
+        let target = self
+            .resolver
+            .resolve(importer, specifier, kind, &self.config)
+            .map_err(|error| located(node, &format!("cannot resolve {specifier}: {error}")))?;
+        self.module(&target, false)
     }
 
     fn export_item(&self, name: &str, symbol: &Symbol) -> Result<Value> {

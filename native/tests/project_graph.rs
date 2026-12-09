@@ -824,6 +824,71 @@ fn scalar_named_exports_preserve_names_values_and_dependency_bindings() {
 }
 
 #[test]
+fn scalar_module_reexports_preserve_names_and_effects_without_local_bindings() {
+    let fixture = Fixture::create(&[
+        (
+            "tsconfig.json",
+            r#"{"files":["main.ts"],"compilerOptions":{"moduleResolution":"Bundler","paths":{"@scale/*":["./lib/*"]}}}"#,
+        ),
+        (
+            "lib/scale.ts",
+            r#"
+            export const label = "Scale\uD800";
+            export function readValue(view: DataView): number { return view.getUint16(0); }
+        "#,
+        ),
+        (
+            "barrel.ts",
+            r#"export { label as scaleLabel, readValue as decode } from '@scale/scale.js';"#,
+        ),
+        (
+            "main.ts",
+            r#"
+            import { decode as decodeImported } from './barrel.js';
+            const forwarded = 17;
+            export { scaleLabel as label, decode as forwarded } from './barrel.js';
+            export function localValue(): number { return forwarded; }
+            export function readThroughImport(view: DataView): number { return decodeImported(view); }
+        "#,
+        ),
+    ]);
+    let command = || {
+        fixture
+            .command("tsconfig.json")
+            .args(["--entry", "main.ts"])
+            .output()
+            .unwrap()
+    };
+    let result = command();
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    assert_eq!(command().stdout, result.stdout);
+    let generated = String::from_utf8(result.stdout).unwrap();
+    assert!(!generated.contains("pub fn read_value"));
+    assert!(!generated.contains("pub fn decode"));
+    run_rust_probe(
+        &fixture,
+        &(generated
+            + r#"
+        fn main() {
+            assert_eq!(LABEL, [83, 99, 97, 108, 101, 55296]);
+            for value in 0..=u16::MAX {
+                let bytes = value.to_be_bytes();
+                assert_eq!(forwarded(&bytes).unwrap(), f64::from(value));
+                assert_eq!(read_through_import(&bytes).unwrap(), f64::from(value));
+            }
+            assert!(forwarded(&[1]).is_err());
+            assert!(read_through_import(&[]).is_err());
+            assert_eq!(local_value(), 17.0);
+        }
+    "#),
+    );
+}
+
+#[test]
 fn native_string_constants_preserve_utf16_across_modules_and_exports() {
     let fixture = Fixture::create(&[
         ("tsconfig.json", r#"{"files":["main.ts"]}"#),
@@ -889,10 +954,40 @@ fn scalar_semantic_failures_do_not_create_or_overwrite_rust_output() {
             "duplicate",
         ),
         (
-            "source-bearing named re-export",
-            "export { n } from './other.js';",
+            "missing named re-export",
+            "export { missing as published } from './other.js';",
             "export const n = 3;",
-            "re-exports are not supported",
+            "dependency does not export missing",
+        ),
+        (
+            "duplicate forwarded name",
+            "export { n } from './other.js'; export const n = 4;",
+            "export const n = 3;",
+            "duplicate",
+        ),
+        (
+            "forwarders do not introduce a local binding",
+            "export { n } from './other.js'; export const result = n;",
+            "export const n = 3;",
+            "module constant binding is not initialized",
+        ),
+        (
+            "value side effects cannot hide behind a forwarding clause",
+            "export { n } from './other.js';",
+            "export const n = 3; console.log(n);",
+            "only explicit scalar const and function declarations",
+        ),
+        (
+            "value re-export cycle",
+            "export { n } from './other.js';",
+            "export { n } from './main.js';",
+            "cyclic value module imports",
+        ),
+        (
+            "star re-export",
+            "export * from './other.js';",
+            "export const n = 3;",
+            "only named scalar runtime re-exports are supported",
         ),
         (
             "type-only named export",
