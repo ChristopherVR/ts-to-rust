@@ -196,9 +196,76 @@ fn type_import_position(mut node: Node<'_>) -> bool {
                 type_child(container, parent) || detached_class_field_type(container, parent)
             });
         }
-        return type_child(parent, node);
+        return type_child(parent, node) || detached_generic_call_argument(node);
     }
     false
+}
+
+// The grammar can recover a zero-argument generic call as a less-than comparison
+// and a following ERROR that contains only its detached "> ()". A runtime
+// comparison cannot use empty parentheses as its right operand. Recover this
+// exact wrapper, not a comparison with an actual expression after ">".
+fn detached_generic_call_argument(node: Node<'_>) -> bool {
+    let Some(parent) = node.parent() else {
+        return false;
+    };
+    let argument = if parent.kind() == "unary_expression"
+        && parent.child_by_field_name("argument") == Some(node)
+        && parent
+            .child_by_field_name("operator")
+            .is_some_and(|token| token.kind() == "typeof")
+    {
+        parent
+    } else if node.kind() == "member_expression" {
+        node
+    } else {
+        return false;
+    };
+    let Some(mut comparison) = argument.parent() else {
+        return false;
+    };
+    if comparison.kind() != "binary_expression"
+        || comparison.child_by_field_name("right") != Some(argument)
+        || !comparison
+            .child_by_field_name("operator")
+            .is_some_and(|operator| operator.kind() == "<")
+    {
+        return false;
+    }
+    let end = comparison.end_byte();
+    loop {
+        if let Some(sibling) = comparison.next_named_sibling() {
+            return empty_generic_call_suffix(sibling);
+        }
+        let Some(wrapper) = comparison.parent() else {
+            return false;
+        };
+        if wrapper.end_byte() != end
+            || !matches!(
+                wrapper.kind(),
+                "variable_declarator" | "public_field_definition"
+            )
+            || wrapper.child_by_field_name("value") != Some(comparison)
+        {
+            return false;
+        }
+        comparison = wrapper;
+    }
+}
+
+fn empty_generic_call_suffix(suffix: Node<'_>) -> bool {
+    suffix.is_error()
+        && suffix.child_count() == 2
+        && suffix
+            .child(0)
+            .is_some_and(|end| end.kind() == ">" && end.start_byte() == suffix.start_byte())
+        && suffix.child(1).is_some_and(|arguments| {
+            arguments.kind() == "formal_parameters"
+                && !arguments.has_error()
+                && arguments.child_count() == 2
+                && arguments.child(0).is_some_and(|open| open.kind() == "(")
+                && arguments.child(1).is_some_and(|close| close.kind() == ")")
+        })
 }
 
 // This grammar may detach a qualifier from an array, index or generic

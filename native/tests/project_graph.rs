@@ -2848,3 +2848,92 @@ fn raw_nul_discovery_does_not_change_module_specifiers() {
     assert_eq!(request["status"], "unresolved");
     assert!(request["to"].is_null());
 }
+
+#[test]
+fn discovers_static_type_imports_in_zero_argument_generic_calls() {
+    let fixture = Fixture::create(&[
+        (
+            "tsconfig.json",
+            r#"{"files":["entry.ts"],"compilerOptions":{"moduleResolution":"Bundler"}}"#,
+        ),
+        (
+            "entry.ts",
+            "declare function load<T>(): T;\n\
+             export const query = load<typeof import('./query.js')>();\n\
+             export class Viewer { readonly result = load<import('./model.js').Result>(); }\n\
+             export const deferred = async () => ({ ...(await load<typeof import('./query.js')>()) });\n\
+             export const actual = import('./real.js');\n\
+             export const compare = 't' < typeof import('./real.js');\n",
+        ),
+        ("query.d.ts", "export declare const ready: boolean;"),
+        ("model.d.ts", "export interface Result { count: number }"),
+        ("real.ts", "export const ready = true;"),
+    ]);
+    let (report, output) = fixture.graph("tsconfig.json", 0);
+    let dependencies = report["dependencies"].as_array().unwrap();
+    let signatures: Vec<_> = dependencies
+        .iter()
+        .map(|dep| (&dep["line"], &dep["specifier"], &dep["kind"], &dep["to"]))
+        .collect();
+    assert_eq!(
+        signatures,
+        [
+            (
+                &Value::from(2),
+                &Value::from("./query.js"),
+                &Value::from("type"),
+                &Value::from("query.d.ts")
+            ),
+            (
+                &Value::from(3),
+                &Value::from("./model.js"),
+                &Value::from("type"),
+                &Value::from("model.d.ts")
+            ),
+            (
+                &Value::from(4),
+                &Value::from("./query.js"),
+                &Value::from("type"),
+                &Value::from("query.d.ts")
+            ),
+            (
+                &Value::from(5),
+                &Value::from("./real.js"),
+                &Value::from("dynamic"),
+                &Value::from("real.ts")
+            ),
+            (
+                &Value::from(6),
+                &Value::from("./real.js"),
+                &Value::from("dynamic"),
+                &Value::from("real.ts")
+            ),
+        ]
+    );
+    assert_eq!(fixture.graph("tsconfig.json", 0).1.stdout, output.stdout);
+}
+
+#[test]
+fn refuses_malformed_nonliteral_or_attributed_generic_call_type_imports() {
+    for source in [
+        "const result = load<import('./model.js').Result |>();",
+        "const result = load<typeof import(target)>();",
+        "const result = load<import('./model.js', {}) .Result>();",
+    ] {
+        let fixture = Fixture::create(&[
+            ("tsconfig.json", r#"{"files":["entry.ts"]}"#),
+            ("entry.ts", source),
+            ("model.d.ts", "export interface Result { count: number }"),
+        ]);
+        let (report, _) = fixture.graph("tsconfig.json", 1);
+        assert!(!report["diagnostics"].as_array().unwrap().is_empty());
+        assert!(
+            !report["dependencies"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|dep| dep["kind"] == "type" && dep["status"] == "resolved"),
+            "{source}"
+        );
+    }
+}
