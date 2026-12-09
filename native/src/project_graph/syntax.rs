@@ -130,22 +130,39 @@ fn type_import_position(mut node: Node<'_>) -> bool {
     // The grammar represents the qualifier as a member expression. Follow
     // only its object, not a call nested in a computed property or argument.
     while let Some(parent) = node.parent() {
-        match parent.kind() {
-            "member_expression"
-                if parent.child_by_field_name("object") == Some(node)
-                    && parent.child_by_field_name("optional_chain").is_none() =>
-            {
-                node = parent;
-            }
-            "type_alias_declaration" => return parent.child_by_field_name("value") == Some(node),
-            "type_annotation" | "type_arguments" | "type_query" | "readonly_type"
-            | "array_type" | "lookup_type" | "parenthesized_type" | "union_type"
-            | "intersection_type" | "conditional_type" | "optional_type" | "rest_type"
-            | "type_constraint" => return true,
-            _ => return false,
+        if parent.kind() == "member_expression"
+            && parent.child_by_field_name("object") == Some(node)
+            && parent.child_by_field_name("optional_chain").is_none()
+        {
+            node = parent;
+            continue;
         }
+        // The pinned grammar can split a qualified import type from its
+        // array/index suffix, wrapping the qualifier in one error node.
+        // Recover only that exact wrapper inside an explicit type position.
+        if parent.is_error()
+            && node.kind() == "member_expression"
+            && !node.has_error()
+            && parent.child_count() == 1
+            && parent.byte_range() == node.byte_range()
+        {
+            return parent
+                .parent()
+                .is_some_and(|container| type_child(container, parent));
+        }
+        return type_child(parent, node);
     }
     false
+}
+
+fn type_child(parent: Node<'_>, child: Node<'_>) -> bool {
+    match parent.kind() {
+        "type_alias_declaration" => parent.child_by_field_name("value") == Some(child),
+        "type_annotation" | "type_arguments" | "type_query" | "readonly_type" | "array_type"
+        | "lookup_type" | "parenthesized_type" | "union_type" | "intersection_type"
+        | "conditional_type" | "optional_type" | "rest_type" | "type_constraint" => true,
+        _ => false,
+    }
 }
 
 fn import_type_literal(node: Node<'_>) -> Option<Node<'_>> {

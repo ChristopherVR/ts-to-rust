@@ -30,7 +30,8 @@ re-exports (`export type * from` and `export type * as Namespace from`) are
 reported as type dependencies, including when they resolve to declarations. They
 do not become runtime exports; ordinary wildcard re-exports still require an
 implementation. Inline literal imports in TypeScript type positions also produce type
-edges, including qualified and indexed types and `typeof import(...)` within a type.
+edges, including array and indexed-access suffixes on qualified import types in
+annotations and generic type arguments, and `typeof import(...)` within a type.
 An import expression in runtime code remains a dynamic dependency, even inside a
 runtime `typeof`. Unsupported type import arguments are reported rather than
 executed.

@@ -323,6 +323,89 @@ export const value = typeof import("./value.js");
 }
 
 #[test]
+fn native_type_discovery_recovers_qualified_types_split_from_their_suffix() {
+    let fixture = Fixture::create(&[
+        (
+            "tsconfig.json",
+            r#"{"files":["entry.ts"],"compilerOptions":{"moduleResolution":"Bundler"}}"#,
+        ),
+        (
+            "entry.ts",
+            r#"
+type Nested = Array<import("./type.js").Box["value"]>;
+interface Example {
+    values: import("./type.js").Box[];
+    optional?: import("./type.js").Box["value"];
+}
+export const result = (x: Example): import("./type.js").Box[] => x.values;
+export const ordinary = () => import("./dynamic.js").values[0];
+"#,
+        ),
+        ("type.d.ts", "export interface Box { value: number }"),
+        ("dynamic.ts", "export const values = [1];"),
+    ]);
+    let (report, first) = fixture.graph("tsconfig.json", 0);
+    let edges = report["dependencies"].as_array().unwrap();
+    let type_edges: Vec<_> = edges.iter().filter(|edge| edge["kind"] == "type").collect();
+    assert_eq!(type_edges.len(), 4);
+    assert!(type_edges.iter().all(|edge| edge["to"] == "type.d.ts"));
+    assert_eq!(
+        type_edges
+            .iter()
+            .map(|edge| edge["line"].as_u64().unwrap())
+            .collect::<Vec<_>>(),
+        vec![2, 4, 5, 7],
+    );
+    assert_eq!(edge(&report, "entry.ts", "./dynamic.js")["kind"], "dynamic");
+    assert_eq!(fixture.graph("tsconfig.json", 0).1.stdout, first.stdout);
+}
+
+#[test]
+fn native_type_suffix_recovery_preserves_other_syntax_and_resolution_errors() {
+    let fixture = Fixture::create(&[
+        (
+            "tsconfig.json",
+            r#"{"files":["unresolved.ts","malformed.ts","runtime.ts"],"compilerOptions":{"moduleResolution":"Bundler"}}"#,
+        ),
+        (
+            "unresolved.ts",
+            r#"export interface Data { values: import("./absent.js").T[] }"#,
+        ),
+        (
+            "malformed.ts",
+            r#"export interface Data { values: import("./types.js").T[ }"#,
+        ),
+        (
+            "runtime.ts",
+            r#"export const value = import("./types.js").T[0];"#,
+        ),
+        ("types.d.ts", "export interface T { value: number }"),
+    ]);
+    let (report, _) = fixture.graph("tsconfig.json", 1);
+    let absent = edge(&report, "unresolved.ts", "./absent.js");
+    assert_eq!(absent["kind"], "type");
+    assert_eq!(absent["status"], "unresolved");
+    assert!(
+        report["diagnostics"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|diagnostic| {
+                diagnostic["path"] == "malformed.ts"
+                    && diagnostic["message"]
+                        .as_str()
+                        .is_some_and(|text| text.starts_with("invalid or unsupported"))
+            })
+    );
+    let runtime = edge(&report, "runtime.ts", "./types.js");
+    assert_eq!(runtime["kind"], "dynamic");
+    assert_eq!(
+        runtime["diagnostic"],
+        "runtime dependency resolves only to a declaration, not implementation",
+    );
+}
+
+#[test]
 fn inline_import_type_recovery_keeps_malformed_and_nonstatic_diagnostics() {
     let fixture = Fixture::create(&[
         (
