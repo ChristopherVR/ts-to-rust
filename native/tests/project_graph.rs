@@ -275,6 +275,128 @@ fn wildcard_type_export_recovery_does_not_hide_real_syntax_or_resolution_errors(
 }
 
 #[test]
+fn inline_import_types_are_erased_but_keep_native_dependency_edges() {
+    let fixture = Fixture::create(&[
+        (
+            "tsconfig.json",
+            r#"{"files":["entry.ts","view.tsx"],"compilerOptions":{"moduleResolution":"Bundler"}}"#,
+        ),
+        (
+            "entry.ts",
+            r#"
+type Named = import("./type.js").Box;
+type Nested = Array<import("./type.js").Box>;
+type Module = typeof import("./type.js");
+type Indexed = import("./type.js").Box["value"];
+type Generic = import("./type.js").Generic<1>;
+export interface Example { readonly data: readonly import("./type.js").Box[] }
+export const load = () => import("./dynamic.js");
+export const value = typeof import("./value.js");
+"#,
+        ),
+        (
+            "view.tsx",
+            r#"export const View = (props: { data: readonly import("./type.js").Box[] }) => <span />;"#,
+        ),
+        (
+            "type.d.ts",
+            "export interface Box {value: number}; export type Generic<T> = T;",
+        ),
+        ("dynamic.ts", "export const value = 1;"),
+        ("value.ts", "export const value = 2;"),
+    ]);
+    let (report, output) = fixture.graph("tsconfig.json", 0);
+    let edges = report["dependencies"].as_array().unwrap();
+    let types: Vec<_> = edges.iter().filter(|edge| edge["kind"] == "type").collect();
+    assert_eq!(types.len(), 7);
+    assert!(types.iter().all(|edge| edge["to"] == "type.d.ts"));
+    assert_eq!(
+        types
+            .iter()
+            .map(|edge| edge["line"].as_u64().unwrap())
+            .collect::<Vec<_>>(),
+        vec![2, 3, 4, 5, 6, 7, 1],
+    );
+    assert_eq!(edge(&report, "entry.ts", "./dynamic.js")["kind"], "dynamic");
+    assert_eq!(edge(&report, "entry.ts", "./value.js")["kind"], "dynamic");
+    assert_eq!(fixture.graph("tsconfig.json", 0).1.stdout, output.stdout);
+}
+
+#[test]
+fn inline_import_type_recovery_keeps_malformed_and_nonstatic_diagnostics() {
+    let fixture = Fixture::create(&[
+        (
+            "tsconfig.json",
+            r#"{"files":["bad.ts","trailing.ts","missing.ts","computed.ts","declaration-only.ts","type-options.ts"],"compilerOptions":{"moduleResolution":"Bundler"}}"#,
+        ),
+        (
+            "bad.ts",
+            r#"type T = import("./type.js").T["key"];
+export const broken = ;
+type U = import("./type.js").;
+"#,
+        ),
+        ("trailing.ts", r#"type T = import("./type.js").;"#),
+        ("missing.ts", r#"type T = import("./absent.js").T[];"#),
+        ("computed.ts", "declare const file: string; import(file);"),
+        (
+            "declaration-only.ts",
+            r#"export const load = () => import("./type.js");"#,
+        ),
+        (
+            "type-options.ts",
+            r#"type T = import("./type.js", { with: { "resolution-mode": "import" } }).T;"#,
+        ),
+        ("type.d.ts", "export interface T { key: string }"),
+    ]);
+    let (report, _) = fixture.graph("tsconfig.json", 1);
+    let errors = report["diagnostics"].as_array().unwrap();
+    assert!(errors.iter().any(|error| {
+        error["path"] == "bad.ts"
+            && error["message"]
+                .as_str()
+                .is_some_and(|message| message.ends_with("at 2:21"))
+    }));
+    assert!(errors.iter().any(|error| {
+        error["path"] == "trailing.ts"
+            && error["message"].as_str().is_some_and(|message| {
+                message.starts_with("invalid or unsupported TypeScript/TSX syntax")
+            })
+    }));
+    let missing = edge(&report, "missing.ts", "./absent.js");
+    assert_eq!(missing["kind"], "type");
+    assert_eq!(missing["status"], "unresolved");
+    assert!(
+        report["dependencies"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|edge| {
+                edge["from"] == "computed.ts"
+                    && edge["kind"] == "dynamic"
+                    && edge["status"] == "non-static"
+            })
+    );
+    assert!(
+        report["dependencies"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|edge| {
+                edge["from"] == "type-options.ts"
+                    && edge["kind"] == "type"
+                    && edge["status"] == "non-static"
+            })
+    );
+    let runtime = edge(&report, "declaration-only.ts", "./type.js");
+    assert_eq!(runtime["kind"], "dynamic");
+    assert_eq!(
+        runtime["diagnostic"],
+        "runtime dependency resolves only to a declaration, not implementation"
+    );
+}
+
+#[test]
 fn unresolvable_nonliteral_parse_errors_and_declarations_fail_closed_with_report() {
     let fixture = Fixture::create(&[
         (

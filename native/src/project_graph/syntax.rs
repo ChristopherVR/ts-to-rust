@@ -37,8 +37,19 @@ pub fn discover(
     let tree = parser
         .parse(source, None)
         .ok_or("TypeScript parser did not produce a syntax tree")?;
+    let (masked, mut requests) = if tree.root_node().has_error() {
+        mask_type_imports(tree.root_node(), source)?
+    } else {
+        (None, Vec::new())
+    };
+    let tree = if let Some(masked) = masked {
+        parser
+            .parse(masked, None)
+            .ok_or("TypeScript parser did not recover type imports")?
+    } else {
+        tree
+    };
     let root = tree.root_node();
-    let mut requests = Vec::new();
     let mut pending = vec![root];
     let mut first_error = None;
     while let Some(node) = pending.pop() {
@@ -73,14 +84,18 @@ pub fn discover(
             "call_expression" => {
                 if let Some(function) = node.child_by_field_name("function") {
                     let kind = match function.utf8_text(source.as_bytes()).unwrap_or_default() {
+                        "import" if type_import_position(node) => Some(Kind::Type),
                         "import" => Some(Kind::Dynamic),
                         "require" => Some(Kind::Require),
                         _ => None,
                     };
                     if let Some(kind) = kind {
-                        let value = node
-                            .child_by_field_name("arguments")
-                            .and_then(|args| args.named_child(0));
+                        let value = if matches!(kind, Kind::Type) {
+                            import_type_literal(node)
+                        } else {
+                            node.child_by_field_name("arguments")
+                                .and_then(|args| args.named_child(0))
+                        };
                         push(&mut requests, kind, node, value, source);
                     }
                 }
@@ -109,6 +124,84 @@ pub fn discover(
         format!("invalid or unsupported TypeScript/TSX syntax at {line}:{column}")
     });
     Ok((requests, problem))
+}
+
+fn type_import_position(mut node: Node<'_>) -> bool {
+    // The grammar represents the qualifier as a member expression. Follow
+    // only its object, not a call nested in a computed property or argument.
+    while let Some(parent) = node.parent() {
+        match parent.kind() {
+            "member_expression"
+                if parent.child_by_field_name("object") == Some(node)
+                    && parent.child_by_field_name("optional_chain").is_none() =>
+            {
+                node = parent;
+            }
+            "type_alias_declaration" => return parent.child_by_field_name("value") == Some(node),
+            "type_annotation" | "type_arguments" | "type_query" | "readonly_type"
+            | "array_type" | "lookup_type" | "parenthesized_type" | "union_type"
+            | "intersection_type" | "conditional_type" | "optional_type" | "rest_type"
+            | "type_constraint" => return true,
+            _ => return false,
+        }
+    }
+    false
+}
+
+fn import_type_literal(node: Node<'_>) -> Option<Node<'_>> {
+    let arguments = node.child_by_field_name("arguments")?;
+    let mut cursor = arguments.walk();
+    let mut tokens = arguments
+        .children(&mut cursor)
+        .filter(|child| child.kind() != "comment");
+    let open = tokens.next()?;
+    let value = tokens.next()?;
+    let close = tokens.next()?;
+    (open.kind() == "("
+        && value.kind() == "string"
+        && close.kind() == ")"
+        && tokens.next().is_none()
+        && !node.has_error())
+    .then_some(value)
+}
+
+// Tree-sitter 0.23.2 parses a qualified type import as a member expression,
+// then fails to attach suffixes such as [] or ["key"]. Replace only the
+// static call in an already recognised type position with a placeholder
+// identifier, preserving original byte/line positions and keeping the
+// qualifier and the suffix for the normal parser to check.
+fn mask_type_imports(root: Node<'_>, source: &str) -> Result<(Option<String>, Vec<Request>)> {
+    let mut masked = None;
+    let mut requests = Vec::new();
+    let mut pending = vec![root];
+    while let Some(node) = pending.pop() {
+        if node.kind() == "call_expression"
+            && node
+                .child_by_field_name("function")
+                .is_some_and(|target| target.kind() == "import")
+            && type_import_position(node)
+            && let Some(value) = import_type_literal(node)
+        {
+            let range = node.byte_range();
+            let buffer = masked.get_or_insert_with(|| source.as_bytes().to_vec());
+            for byte in &mut buffer[range.clone()] {
+                if !matches!(*byte, b'\r' | b'\n') {
+                    *byte = b' ';
+                }
+            }
+            buffer[range.start] = b'_';
+            push(&mut requests, Kind::Type, node, Some(value), source);
+            continue;
+        }
+        let mut cursor = node.walk();
+        pending.extend(node.named_children(&mut cursor));
+    }
+    // Original source is UTF-8 and each replacement covers whole syntax nodes.
+    let masked = masked
+        .map(String::from_utf8)
+        .transpose()
+        .map_err(|error| error.to_string())?;
+    Ok((masked, requests))
 }
 
 // Tree-sitter 0.23.2 puts the legal `type` modifier of a wildcard re-export

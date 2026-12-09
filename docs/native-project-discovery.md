@@ -29,7 +29,11 @@ and manifests must resolve inside the requested repository. Type-only wildcard
 re-exports (`export type * from` and `export type * as Namespace from`) are
 reported as type dependencies, including when they resolve to declarations. They
 do not become runtime exports; ordinary wildcard re-exports still require an
-implementation.
+implementation. Inline literal imports in TypeScript type positions also produce type
+edges, including qualified and indexed types and `typeof import(...)` within a type.
+An import expression in runtime code remains a dynamic dependency, even inside a
+runtime `typeof`. Unsupported type import arguments are reported rather than
+executed.
 
 The native command discovers only the selected projects and their dependency
 closures; it does not audit a tracked-file inventory. It does not yet reproduce all
