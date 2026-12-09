@@ -1,3 +1,4 @@
+mod contextual;
 mod variance;
 
 use super::Result;
@@ -56,6 +57,15 @@ pub fn discover(
         tree = parser
             .parse(masked, None)
             .ok_or("TypeScript parser did not recover variance modifiers")?;
+    }
+    if tree.root_node().has_error() {
+        let input = recovered_source.as_deref().unwrap_or(source);
+        if let Some(masked) = contextual::discovery_source(tree.root_node(), input)? {
+            tree = parser
+                .parse(&masked, None)
+                .ok_or("TypeScript parser did not recover contextual identifiers")?;
+            recovered_source = Some(masked);
+        }
     }
     let mut requests = Vec::new();
     // A broken field can swallow following annotations. Retry a bounded

@@ -2719,3 +2719,68 @@ fn node_free_type_imports_use_legacy_typings_and_installed_package_declarations(
         assert_eq!(edge(&report, "runtime.ts", name)["status"], "unresolved");
     }
 }
+
+#[test]
+fn contextual_keywords_discover_dependencies_without_turning_modifiers_into_names() {
+    let fixture = Fixture::create(&[
+        (
+            "tsconfig.json",
+            r#"{"files":["entry.ts"],"compilerOptions":{"moduleResolution":"Bundler"}}"#,
+        ),
+        (
+            "entry.ts",
+            r#"
+import type { Shape } from './shape';
+import { create, label } from './value';
+export abstract class Base { abstract draw(): Shape; }
+export class Derived extends Base { override draw(): Shape { return create(); } }
+export function decide(): number {
+    let abstract = create();
+    const override: Record<string, number> = {};
+    abstract = create();
+    if (label) abstract.count = 2;
+    override[label] = abstract.count;
+    return override[label];
+}
+"#,
+        ),
+        (
+            "shape.d.ts",
+            r#"
+import type { Count } from './count';
+export interface Shape { abstract?: boolean; count: Count; }
+"#,
+        ),
+        ("count.d.ts", "export type Count = number;"),
+        (
+            "value.ts",
+            "export const label: string = 'abstract?:'; export function create() { return { count: 1 }; }",
+        ),
+    ]);
+    let (report, _) = fixture.graph("tsconfig.json", 0);
+    assert!(report["diagnostics"].as_array().unwrap().is_empty());
+    assert_eq!(edge(&report, "entry.ts", "./shape")["kind"], "type");
+    assert_eq!(edge(&report, "entry.ts", "./value")["kind"], "import");
+    assert_eq!(edge(&report, "shape.d.ts", "./count")["to"], "count.d.ts");
+}
+
+#[test]
+fn contextual_keyword_recovery_still_reports_an_independent_syntax_error() {
+    let fixture = Fixture::create(&[
+        ("tsconfig.json", r#"{"files":["entry.ts"]}"#),
+        (
+            "entry.ts",
+            "export interface Shape { abstract?: boolean; }\nexport const broken: = ;\n",
+        ),
+    ]);
+    let (report, _) = fixture.graph("tsconfig.json", 1);
+    let diagnostics = report["diagnostics"].as_array().unwrap();
+    assert_eq!(diagnostics.len(), 1);
+    assert!(
+        diagnostics[0]["message"]
+            .as_str()
+            .unwrap()
+            .contains("at 2:"),
+        "{diagnostics:?}"
+    );
+}

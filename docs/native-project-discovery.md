@@ -49,6 +49,11 @@ Declaration parameters with `in`, `out`, or `in out` modifiers and ordinary
 ASCII names are discoverable in interfaces, classes, and type aliases. This
 preserves their dependencies and does not validate variance semantics or add
 generic lowering to native scalar compilation.
+A discovery-only grammar recovery preserves dependencies around contextual
+identifiers in optional type members and ordinary assignments, such as
+`abstract` used as an identifier or `override` used as the target of an indexed
+assignment. Actual class modifiers and the original source for lowering are
+unmodified; unrelated syntax errors remain diagnostics.
 
 The native command discovers only the selected projects and their dependency
 closures; it does not audit a tracked-file inventory. It does not yet reproduce all
