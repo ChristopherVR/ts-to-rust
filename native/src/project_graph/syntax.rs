@@ -49,10 +49,11 @@ pub fn discover(
                 first_error = Some(location);
             }
         }
+        let recovered_modifier = type_wildcard_modifier(node);
         match node.kind() {
             "import_statement" | "export_statement" => {
                 if let Some(value) = node.child_by_field_name("source") {
-                    let kind = if type_only(node) {
+                    let kind = if recovered_modifier.is_some() || type_only(node) {
                         Kind::Type
                     } else if node.kind() == "export_statement" {
                         Kind::Export
@@ -98,16 +99,53 @@ pub fn discover(
             _ => {}
         }
         let mut cursor = node.walk();
-        pending.extend(node.named_children(&mut cursor));
+        pending.extend(node.children(&mut cursor).filter(|child| {
+            (child.is_named() || child.is_error() || child.is_missing())
+                && Some(*child) != recovered_modifier
+        }));
     }
     requests.sort_by_key(|request| request.line);
-    let problem = root.has_error().then(|| match first_error {
-        Some((line, column)) => {
-            format!("invalid or unsupported TypeScript/TSX syntax at {line}:{column}")
-        }
-        None => "invalid or unsupported TypeScript/TSX syntax".to_owned(),
+    let problem = first_error.map(|(line, column)| {
+        format!("invalid or unsupported TypeScript/TSX syntax at {line}:{column}")
     });
     Ok((requests, problem))
+}
+
+// Tree-sitter 0.23.2 puts the legal `type` modifier of a wildcard re-export
+// in an ERROR child. Recognize only that single token in its exact grammar
+// slot. Leave other parser errors, including malformed aliases, intact.
+fn type_wildcard_modifier(node: Node<'_>) -> Option<Node<'_>> {
+    if node.kind() != "export_statement" || !node.has_error() {
+        return None;
+    }
+    let source = node.child_by_field_name("source")?;
+    let mut cursor = node.walk();
+    let mut tokens = node
+        .children(&mut cursor)
+        .filter(|child| child.kind() != "comment");
+    let export = tokens.next()?;
+    if export.kind() != "export" || export.is_missing() {
+        return None;
+    }
+    let modifier = tokens.next()?;
+    if !modifier.is_error() || modifier.child_count() != 1 || modifier.child(0)?.kind() != "type" {
+        return None;
+    }
+    let wildcard = tokens.next()?;
+    if !matches!(wildcard.kind(), "*" | "namespace_export") || wildcard.has_error() {
+        return None;
+    }
+    let from = tokens.next()?;
+    if from.kind() != "from" || from.is_missing() || tokens.next()? != source || source.has_error()
+    {
+        return None;
+    }
+    if let Some(end) = tokens.next()
+        && (end.kind() != ";" || end.is_missing() || tokens.next().is_some())
+    {
+        return None;
+    }
+    Some(modifier)
 }
 
 fn type_only(node: Node<'_>) -> bool {

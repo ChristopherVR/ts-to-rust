@@ -25,7 +25,11 @@ explicit path aliases, and selected package imports/exports with exact or wildca
 entries and ordered conditions. A matching TypeScript path alias wins over a package
 import map, including aliases beginning with `#`; this allows a clean checkout
 to use its actual source instead of requiring build output under `dist`. Sources
-and manifests must resolve inside the requested repository.
+and manifests must resolve inside the requested repository. Type-only wildcard
+re-exports (`export type * from` and `export type * as Namespace from`) are
+reported as type dependencies, including when they resolve to declarations. They
+do not become runtime exports; ordinary wildcard re-exports still require an
+implementation.
 
 The native command discovers only the selected projects and their dependency
 closures; it does not audit a tracked-file inventory. It does not yet reproduce all

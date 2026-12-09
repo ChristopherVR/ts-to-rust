@@ -201,6 +201,80 @@ fn package_conditions_wildcard_static_commonjs_and_type_resolution_are_distinct(
 }
 
 #[test]
+fn type_only_wildcard_exports_resolve_declarations_without_runtime_edges() {
+    let fixture = Fixture::create(&[
+        (
+            "tsconfig.json",
+            r#"{"files":["index.ts","view.tsx"],"compilerOptions":{"moduleResolution":"Bundler"}}"#,
+        ),
+        (
+            "index.ts",
+            "export type * from './plain.js';\nexport /* first */ type /* second */ * as Names from './namespace.js';\nexport * from './runtime.js';",
+        ),
+        (
+            "view.tsx",
+            "export type\n* from './split.js'\nexport const item = <span />;",
+        ),
+        ("plain.d.ts", "export interface Plain {}"),
+        ("namespace.d.ts", "export interface Grouped {}"),
+        ("split.d.ts", "export interface Split {}"),
+        ("runtime.ts", "export const marker = 1;"),
+    ]);
+    let (report, first) = fixture.graph("tsconfig.json", 0);
+    for (file, specifier, target, line) in [
+        ("index.ts", "./plain.js", "plain.d.ts", 1),
+        ("index.ts", "./namespace.js", "namespace.d.ts", 2),
+        ("view.tsx", "./split.js", "split.d.ts", 1),
+    ] {
+        let dependency = edge(&report, file, specifier);
+        assert_eq!(dependency["kind"], "type");
+        assert_eq!(dependency["to"], target);
+        assert_eq!(dependency["line"], line);
+    }
+    assert_eq!(edge(&report, "index.ts", "./runtime.js")["kind"], "export");
+    assert_eq!(fixture.graph("tsconfig.json", 0).1.stdout, first.stdout);
+}
+
+#[test]
+fn wildcard_type_export_recovery_does_not_hide_real_syntax_or_resolution_errors() {
+    let fixture = Fixture::create(&[
+        (
+            "tsconfig.json",
+            r#"{"files":["malformed.ts","later.ts","missing.ts","runtime.ts"],"compilerOptions":{"moduleResolution":"Bundler"}}"#,
+        ),
+        ("malformed.ts", "export type ** from './types.js';"),
+        (
+            "later.ts",
+            "export type * from './types.js';\nexport const invalid = ;",
+        ),
+        ("missing.ts", "export type * from './absent.js';"),
+        ("runtime.ts", "export * as Named from './types.js';"),
+        ("types.d.ts", "export interface Item {}"),
+    ]);
+    let (report, _) = fixture.graph("tsconfig.json", 1);
+    let diagnostics = report["diagnostics"].as_array().unwrap();
+    let syntax_at = |file, position: &str| {
+        assert!(diagnostics.iter().any(|row| {
+            row["path"] == file
+                && row["message"]
+                    .as_str()
+                    .is_some_and(|m| m.ends_with(position))
+        }));
+    };
+    syntax_at("malformed.ts", "1:8");
+    syntax_at("later.ts", "2:22");
+    let missing = edge(&report, "missing.ts", "./absent.js");
+    assert_eq!(missing["kind"], "type");
+    assert_eq!(missing["status"], "unresolved");
+    let runtime = edge(&report, "runtime.ts", "./types.js");
+    assert_eq!(runtime["kind"], "export");
+    assert_eq!(
+        runtime["diagnostic"],
+        "runtime dependency resolves only to a declaration, not implementation"
+    );
+}
+
+#[test]
 fn unresolvable_nonliteral_parse_errors_and_declarations_fail_closed_with_report() {
     let fixture = Fixture::create(&[
         (
