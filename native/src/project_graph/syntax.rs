@@ -9,6 +9,7 @@ pub enum Kind {
     Export,
     Require,
     Type,
+    TypeRequire,
     Dynamic,
     Reference,
     TypeReference,
@@ -21,12 +22,19 @@ pub struct Request {
     pub line: usize,
 }
 
+#[derive(Clone, Copy)]
+pub enum SourceSyntax {
+    Plain,
+    Jsx,
+    Declaration,
+}
+
 pub fn discover(
     parser: &mut Parser,
     source: &str,
-    tsx: bool,
+    syntax: SourceSyntax,
 ) -> Result<(Vec<Request>, Option<String>)> {
-    let language = if tsx {
+    let language = if matches!(syntax, SourceSyntax::Jsx) {
         tree_sitter_typescript::LANGUAGE_TSX
     } else {
         tree_sitter_typescript::LANGUAGE_TYPESCRIPT
@@ -52,6 +60,7 @@ pub fn discover(
     let root = tree.root_node();
     let mut pending = vec![root];
     let mut first_error = None;
+    let declaration = matches!(syntax, SourceSyntax::Declaration);
     while let Some(node) = pending.pop() {
         if node.is_error() || node.is_missing() {
             let point = node.start_position();
@@ -64,19 +73,31 @@ pub fn discover(
         match node.kind() {
             "import_statement" | "export_statement" => {
                 if let Some(value) = node.child_by_field_name("source") {
-                    let kind = if recovered_modifier.is_some() || type_only(node) {
+                    let kind = if declaration || recovered_modifier.is_some() || type_only(node) {
                         Kind::Type
                     } else if node.kind() == "export_statement" {
                         Kind::Export
                     } else {
                         Kind::Import
                     };
-                    push(&mut requests, kind, node, Some(value), source);
+                    // An explicit resolution-mode can override the file's default.
+                    // Keep that edge blocked until attributes are interpreted.
+                    let mut cursor = node.walk();
+                    let target = (!declaration
+                        || !node
+                            .named_children(&mut cursor)
+                            .any(|child| child.kind() == "import_attribute"))
+                    .then_some(value);
+                    push(&mut requests, kind, node, target, source);
                 }
             }
             "import_require_clause" => push(
                 &mut requests,
-                Kind::Require,
+                if declaration {
+                    Kind::TypeRequire
+                } else {
+                    Kind::Require
+                },
                 node,
                 node.child_by_field_name("source"),
                 source,

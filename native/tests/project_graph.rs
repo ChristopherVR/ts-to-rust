@@ -126,6 +126,153 @@ fn node_free_binary_discovers_references_jsonc_extends_tsx_and_aliases() {
 }
 
 #[test]
+fn declarations_follow_type_imports_and_reexports_without_requiring_implementations() {
+    let fixture = Fixture::create(&[
+        (
+            "tsconfig.json",
+            r#"{"files":["entry.ts"],"compilerOptions":{"moduleResolution":"Bundler"}}"#,
+        ),
+        (
+            "entry.ts",
+            "import type { Payload, Metadata } from './types/main.js'; export const chosen = 1;",
+        ),
+        (
+            "types/main.d.ts",
+            "import { Payload } from './record.js'; export { Payload }; export * from './metadata.js';",
+        ),
+        (
+            "types/record.d.ts",
+            "export interface Payload { label: string }",
+        ),
+        (
+            "types/metadata.d.ts",
+            "export { Metadata } from './meta-impl.js';",
+        ),
+        (
+            "types/meta-impl.d.ts",
+            "export interface Metadata { count: number }",
+        ),
+    ]);
+    let (report, output) = fixture.graph("tsconfig.json", 0);
+    for (from, specifier, target) in [
+        ("types/main.d.ts", "./record.js", "types/record.d.ts"),
+        ("types/main.d.ts", "./metadata.js", "types/metadata.d.ts"),
+        (
+            "types/metadata.d.ts",
+            "./meta-impl.js",
+            "types/meta-impl.d.ts",
+        ),
+    ] {
+        let dependency = edge(&report, from, specifier);
+        assert_eq!(dependency["kind"], "type");
+        assert_eq!(dependency["to"], target);
+    }
+    assert_eq!(fixture.graph("tsconfig.json", 0).1.stdout, output.stdout);
+}
+
+#[test]
+fn declaration_conditions_preserve_esm_cjs_and_explicit_type_require() {
+    let fixture = Fixture::create(&[
+        (
+            "tsconfig.node.json",
+            r#"{"files":["esm.d.mts","cjs.d.cts","legacy/main.d.ts"],"compilerOptions":{"moduleResolution":"NodeNext"}}"#,
+        ),
+        (
+            "tsconfig.bundler.json",
+            r#"{"files":["esm.d.mts","cjs.d.cts","legacy/main.d.ts"],"compilerOptions":{"moduleResolution":"Bundler"}}"#,
+        ),
+        ("package.json", r#"{"type":"module"}"#),
+        ("legacy/package.json", r#"{"type":"commonjs"}"#),
+        ("legacy/main.d.ts", "export { Flavour } from 'dual';"),
+        (
+            "esm.d.mts",
+            "export { Flavour } from 'dual';
+import Old = require('dual');
+export type Legacy = Old.Flavour;",
+        ),
+        ("cjs.d.cts", "export { Flavour } from 'dual';"),
+        (
+            "node_modules/dual/package.json",
+            r#"{"name":"dual","exports":{"import":{"types":"./esm.d.mts","default":"./runtime.mjs"},"require":{"types":"./cjs.d.cts","default":"./runtime.cjs"}}}"#,
+        ),
+        (
+            "node_modules/dual/esm.d.mts",
+            "export type Flavour = 'esm';",
+        ),
+        (
+            "node_modules/dual/cjs.d.cts",
+            "export type Flavour = 'cjs';",
+        ),
+        (
+            "node_modules/dual/runtime.mjs",
+            "export const runtime = 'esm';",
+        ),
+        (
+            "node_modules/dual/runtime.cjs",
+            "module.exports.runtime = 'cjs';",
+        ),
+    ]);
+    for (config, plain) in [
+        ("tsconfig.node.json", "node_modules/dual/cjs.d.cts"),
+        ("tsconfig.bundler.json", "node_modules/dual/esm.d.mts"),
+    ] {
+        let (report, _) = fixture.graph(config, 0);
+        assert_eq!(
+            edge(&report, "esm.d.mts", "dual")["to"],
+            "node_modules/dual/esm.d.mts"
+        );
+        assert_eq!(
+            edge(&report, "cjs.d.cts", "dual")["to"],
+            "node_modules/dual/cjs.d.cts"
+        );
+        assert_eq!(edge(&report, "legacy/main.d.ts", "dual")["to"], plain);
+        let require = report["dependencies"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|e| e["from"] == "esm.d.mts" && e["specifier"] == "dual" && e["line"] == 2)
+            .unwrap();
+        assert_eq!(require["kind"], "type-require");
+        assert_eq!(require["to"], "node_modules/dual/cjs.d.cts");
+    }
+}
+
+#[test]
+fn declaration_discovery_does_not_cross_the_runtime_or_import_attribute_boundary() {
+    let fixture = Fixture::create(&[
+        (
+            "tsconfig.json",
+            r#"{"files":["normal.ts","ambient.d.mts"],"compilerOptions":{"moduleResolution":"NodeNext"}}"#,
+        ),
+        (
+            "normal.ts",
+            "import { Runtime } from './types.js'; export const policy = Runtime;",
+        ),
+        ("types.d.ts", "export const Runtime: number;"),
+        (
+            "ambient.d.mts",
+            r#"import type { Flavour } from "./types.js" with { "resolution-mode": "require" }; export { Missing } from "./missing.mjs";"#,
+        ),
+    ]);
+    let (report, _) = fixture.graph("tsconfig.json", 1);
+    let runtime = edge(&report, "normal.ts", "./types.js");
+    assert_eq!(runtime["kind"], "import");
+    assert_eq!(runtime["status"], "unresolved");
+    assert!(
+        runtime["diagnostic"]
+            .as_str()
+            .unwrap()
+            .contains("not implementation")
+    );
+    let missing = edge(&report, "ambient.d.mts", "./missing.mjs");
+    assert_eq!(missing["kind"], "type");
+    assert_eq!(missing["status"], "unresolved");
+    assert!(report["dependencies"].as_array().unwrap().iter().any(|e| {
+        e["from"] == "ambient.d.mts" && e["kind"] == "type" && e["status"] == "non-static"
+    }));
+}
+
+#[test]
 fn package_conditions_wildcard_static_commonjs_and_type_resolution_are_distinct() {
     let fixture = Fixture::create(&[
         (

@@ -175,14 +175,21 @@ pub fn discover(root: &Path, projects: Vec<PathBuf>) -> Result<Report> {
             } else {
                 Err("not a supported TypeScript or configured JavaScript source".into())
             };
-            let tsx = path
+            let source_syntax = if is_declaration(&path) {
+                syntax::SourceSyntax::Declaration
+            } else if path
                 .extension()
-                .is_some_and(|extension| extension == "tsx" || extension == "jsx");
-            match text.and_then(|source| syntax::discover(&mut parser, &source, tsx)) {
+                .is_some_and(|extension| extension == "tsx" || extension == "jsx")
+            {
+                syntax::SourceSyntax::Jsx
+            } else {
+                syntax::SourceSyntax::Plain
+            };
+            match text.and_then(|source| syntax::discover(&mut parser, &source, source_syntax)) {
                 Ok((requests, syntax_errors)) => {
                     let status = if syntax_errors.is_some() {
                         "syntax-error"
-                    } else if is_declaration(&path) {
+                    } else if matches!(source_syntax, syntax::SourceSyntax::Declaration) {
                         "declaration"
                     } else {
                         "parsed"

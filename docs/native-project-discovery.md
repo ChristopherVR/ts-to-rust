@@ -28,8 +28,13 @@ to use its actual source instead of requiring build output under `dist`. Sources
 and manifests must resolve inside the requested repository. Type-only wildcard
 re-exports (`export type * from` and `export type * as Namespace from`) are
 reported as type dependencies, including when they resolve to declarations. They
-do not become runtime exports; ordinary wildcard re-exports still require an
-implementation. Inline literal imports in TypeScript type positions also produce type
+do not become runtime exports. In `.d.ts`, `.d.mts`, and `.d.cts` files, even
+plain imports and re-exports are declaration links, not runtime dependencies.
+They follow the file's module-resolution mode before selecting a package's
+types condition. A declaration written as `import Alias = require(...)`
+reports a `type-require` edge. Declarations never satisfy value imports in
+implementation files, and explicit import attributes on declarations remain
+unsupported. Inline literal imports in TypeScript type positions also produce type
 edges, including array and indexed-access suffixes on qualified import types in
 annotations and generic type arguments, and `typeof import(...)` within a type.
 An import expression in runtime code remains a dynamic dependency, even inside a

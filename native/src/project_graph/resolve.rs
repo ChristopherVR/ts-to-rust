@@ -29,13 +29,13 @@ impl<'a> Resolver<'a> {
             return Err("unsupported module specifier".into());
         }
         let directory = file.parent().ok_or("source has no directory")?;
-        let kind_is_type = matches!(kind, Kind::Type | Kind::TypeReference);
+        let kind_is_type = matches!(kind, Kind::Type | Kind::TypeRequire | Kind::TypeReference);
         if let Kind::Reference = kind {
             return self.probe(&directory.join(name), config.allow_js, true, false);
         }
-        let require = matches!(kind, Kind::Require);
+        let explicit_require = matches!(kind, Kind::Require | Kind::TypeRequire);
         let file_extension = file.extension().and_then(|extension| extension.to_str());
-        let commonjs_context = require
+        let commonjs_context = explicit_require
             || match file_extension {
                 Some("cts" | "cjs") => true,
                 Some("mts" | "mjs") => false,
@@ -92,7 +92,10 @@ impl<'a> Resolver<'a> {
             return Ok(path);
         }
         let selection = Selection {
-            require,
+            // Declarations erase their syntax but must choose the corresponding
+            // import or require condition before reading that branch's types.
+            require: explicit_require
+                || (matches!(kind, Kind::Type) && super::is_declaration(file) && commonjs_context),
             type_only: kind_is_type,
             custom: &config.custom_conditions,
             mode: config.mode,
