@@ -2385,3 +2385,78 @@ fn native_split_rejoin_rejects_limits_optional_methods_and_unchecked_coercion() 
         assert!(output.stdout.is_empty(), "{source}");
     }
 }
+
+#[test]
+fn project_globs_are_normalized_to_the_workspace_not_each_config() {
+    let fixture = Fixture::create(&[
+        (
+            "packages/base/base.json",
+            r#"{"exclude":["../../examples/hidden/**","./local/skip.ts"]}"#,
+        ),
+        (
+            "packages/app/tsconfig.json",
+            r#"{"extends":"../base/base.json","include":["../../examples/demo-*/src/**/*.ts","../../examples/hidden","../base/local","../bridge/src/index.ts","./src","./notes..draft.ts","../../missing/**/*.ts"]}"#,
+        ),
+        ("packages/app/notes..draft.ts", "export const x = 1;"),
+        ("packages/app/src/main.ts", "export const x = 1;"),
+        ("packages/app/src/skip.ts", "export const x = 1;"),
+        ("packages/base/local/safe.ts", "export const x = 1;"),
+        ("packages/base/local/skip.ts", "export const x = 1;"),
+        ("packages/bridge/src/index.ts", "export const x = 1;"),
+        ("packages/bridge/src/other.ts", "export const x = 1;"),
+        ("examples/demo-basic/src/main.ts", "export const x = 1;"),
+        (
+            "examples/demo-basic/src/nested/use.ts",
+            "export const x = 1;",
+        ),
+        ("examples/hidden/private.ts", "export const x = 1;"),
+        ("examples/demo-basic/inert.ts", "export const x = 1;"),
+        (
+            "examples/demo-basic/src/node_modules/hidden.ts",
+            "export const x = 1;",
+        ),
+        ("other.ts", "export const x = 1;"),
+        (
+            "fixtures/tsconfig.json",
+            r#"{"extends":"../packages/base/base.json","include":["*.ts"]}"#,
+        ),
+        ("fixtures/only.ts", "export const x = 1;"),
+    ]);
+    let (report, _) = fixture.graph("packages/app/tsconfig.json", 0);
+    assert_eq!(
+        report["projects"][0]["roots"],
+        serde_json::json!([
+            "examples/demo-basic/src/main.ts",
+            "examples/demo-basic/src/nested/use.ts",
+            "packages/app/notes..draft.ts",
+            "packages/app/src/main.ts",
+            "packages/app/src/skip.ts",
+            "packages/base/local/safe.ts",
+            "packages/bridge/src/index.ts"
+        ])
+    );
+    let (report, _) = fixture.graph("fixtures/tsconfig.json", 0);
+    assert_eq!(
+        report["projects"][0]["roots"],
+        serde_json::json!(["fixtures/only.ts"])
+    );
+}
+
+#[test]
+fn a_project_glob_cannot_walk_above_the_workspace() {
+    let fixture = Fixture::create(&[
+        (
+            "app/tsconfig.json",
+            r#"{"include":["../../other/**/*.ts","./main.ts"]}"#,
+        ),
+        ("app/main.ts", "export const x = 1;"),
+    ]);
+    let (report, _) = fixture.graph("app/tsconfig.json", 1);
+    assert!(
+        report["diagnostics"][0]["message"]
+            .as_str()
+            .unwrap()
+            .contains("glob escapes --root")
+    );
+    assert_eq!(report["sources"], serde_json::json!([]));
+}

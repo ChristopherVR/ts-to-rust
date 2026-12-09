@@ -188,29 +188,36 @@ impl Config {
                 .is_none()
                 .then(|| (directory.to_path_buf(), vec!["**/*".into()]))
         }) {
-            let include = globs(&patterns)?;
-            let (exclude_dir, exclude) = match self.exclude.clone() {
-                Some((dir, patterns)) => (dir, globs(&patterns)?),
-                None => (include_dir.clone(), globs(&[])?),
+            let (include, scan_roots) = globs(root, &include_dir, &patterns)?;
+            let exclude = match &self.exclude {
+                Some((dir, patterns)) => globs(root, dir, patterns)?.0,
+                None => GlobSet::empty(),
             };
-            let mut pending = vec![checked(&include_dir, root)?];
+            let mut pending = Vec::new();
+            for directory in scan_roots {
+                if directory.is_dir() {
+                    checked(&directory, root)?;
+                    pending.push(directory);
+                }
+            }
+            let mut directories = BTreeSet::new();
             let mut visited = 0usize;
             while let Some(current) = pending.pop() {
-                if current.strip_prefix(root).is_ok_and(|path| {
-                    path.components().any(|part| {
-                        matches!(
-                            part.as_os_str().to_str(),
-                            Some("node_modules" | ".git" | "bower_components" | "jspm_packages")
-                        )
-                    })
+                if !directories.insert(current.clone()) {
+                    continue;
+                }
+                let current_relative = relative(root, &current)?;
+                if current_relative.split('/').any(|part| {
+                    matches!(
+                        part,
+                        "node_modules" | ".git" | "bower_components" | "jspm_packages"
+                    )
                 }) || [self.out_dir.as_ref(), self.declaration_dir.as_ref()]
                     .into_iter()
                     .flatten()
-                    .any(|out| current == *out)
+                    .any(|out| current == *out || current.starts_with(out))
+                    || exclude.is_match(&current_relative)
                 {
-                    continue;
-                }
-                if exclude.is_match(relative(&exclude_dir, &current)?) {
                     continue;
                 }
                 for entry in fs::read_dir(&current).map_err(|error| error.to_string())? {
@@ -225,10 +232,11 @@ impl Config {
                         pending.push(path);
                     } else if (kind.is_file() || kind.is_symlink())
                         && is_source(&path, self.allow_js)
-                        && include.is_match(relative(&include_dir, &path)?)
-                        && !exclude.is_match(relative(&exclude_dir, &path)?)
                     {
-                        found.insert(path);
+                        let name = relative(root, &path)?;
+                        if include.is_match(&name) && !exclude.is_match(&name) {
+                            found.insert(path);
+                        }
                     }
                 }
             }
@@ -253,34 +261,62 @@ pub fn checked(path: &Path, root: &Path) -> Result<PathBuf> {
     Ok(actual)
 }
 
-fn globs(patterns: &[String]) -> Result<GlobSet> {
-    let mut set = GlobSetBuilder::new();
+fn globs(root: &Path, owner: &Path, patterns: &[String]) -> Result<(GlobSet, BTreeSet<PathBuf>)> {
+    let owner = relative(root, owner)?;
+    let mut matches = GlobSetBuilder::new();
+    let mut directories = BTreeSet::new();
     for pattern in patterns {
-        if pattern.starts_with('/')
-            || pattern.contains('\\')
-            || pattern.contains("..")
-            || pattern.contains(['[', ']', '{', '}'])
-        {
+        if pattern.starts_with('/') || pattern.contains(['\\', ':', '[', ']', '{', '}']) {
             return Err(format!("unsupported tsconfig glob: {pattern}"));
         }
-        let normalized = pattern.trim_start_matches("./").trim_end_matches('/');
-        let pattern = if !normalized.contains(['*', '?'])
-            && !normalized
-                .rsplit('/')
-                .next()
-                .unwrap_or_default()
-                .contains('.')
-        {
-            format!("{normalized}/**")
+        let mut parts: Vec<_> = owner.split('/').filter(|part| !part.is_empty()).collect();
+        let mut literal_count = parts.len();
+        for part in pattern.split('/') {
+            match part {
+                "" | "." => {}
+                ".." if literal_count != parts.len() => {
+                    return Err(format!("unsupported tsconfig glob: {pattern}"));
+                }
+                ".." => {
+                    parts.pop().ok_or("tsconfig glob escapes --root")?;
+                    literal_count -= 1;
+                }
+                part => {
+                    if literal_count == parts.len() && !part.contains(['*', '?']) {
+                        literal_count += 1;
+                    }
+                    parts.push(part);
+                }
+            }
+        }
+        let is_directory =
+            literal_count == parts.len() && parts.last().is_none_or(|part| !part.contains('.'));
+        let scan_depth = if literal_count == parts.len() && !is_directory {
+            literal_count.saturating_sub(1)
         } else {
-            normalized.to_owned()
+            literal_count
         };
-        set.add(
-            GlobBuilder::new(&pattern)
+        directories.insert(
+            parts[..scan_depth]
+                .iter()
+                .fold(root.to_path_buf(), |p, segment| p.join(segment)),
+        );
+        let glob = parts[..literal_count]
+            .iter()
+            .map(|part| globset::escape(part))
+            .chain(parts[literal_count..].iter().map(|part| (*part).to_owned()))
+            .chain(is_directory.then_some("**".to_owned()))
+            .collect::<Vec<_>>()
+            .join("/");
+        matches.add(
+            GlobBuilder::new(&glob)
                 .literal_separator(true)
                 .build()
                 .map_err(|error| error.to_string())?,
         );
     }
-    set.build().map_err(|error| error.to_string())
+    Ok((
+        matches.build().map_err(|error| error.to_string())?,
+        directories,
+    ))
 }

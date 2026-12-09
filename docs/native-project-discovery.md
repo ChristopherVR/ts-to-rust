@@ -22,7 +22,11 @@ or processing-limit error prevented a report.
 Supported resolution includes ordinary JSONC configurations, local single-file
 extends and references, files/include/exclude, TypeScript extension substitution,
 explicit path aliases, and selected package imports/exports with exact or wildcard
-entries and ordered conditions. A matching TypeScript path alias wins over a package
+entries and ordered conditions. Include and exclude patterns are relative to the
+configuration that declares them, even when inherited separately. Patterns may
+select neighboring folders inside the declared root. Discovery walks their literal
+subtrees within the existing limits; patterns cannot leave the root or use parent
+segments after a wildcard. A matching TypeScript path alias wins over a package
 import map, including aliases beginning with `#`; this allows a clean checkout
 to use its actual source instead of requiring build output under `dist`. Sources
 and manifests must resolve inside the requested repository. Type-only wildcard
