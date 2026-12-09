@@ -26,4 +26,9 @@ The same TypeScript fixtures are bundled and executed with pinned esbuild, webpa
 
 This is a tested contract for those module shapes, not universal bundler compatibility. Bundler-specific plugins and aliases configured outside tsconfig, arbitrary JavaScript CommonJS, ESM named/default imports from CommonJS, dynamic imports or require calls, export target arrays, external private-import targets, initialization side effects or value cycles, and divergent type/runtime implementations are not silently emulated. Do not use the generated crate as a replacement for an unsupported project until the relevant behavior is covered by a parity fixture.
 
+The standalone Rust graph resolver keeps legacy `package.json` `browser` remapping out of
+type-only resolution. Type edges follow normal declaration entries and active export-map
+conditions; a `browser` condition in an `exports` map is distinct from the legacy `browser`
+field. Runtime dependencies that would need legacy remapping still block.
+
 Configuration references: [Node package maps](https://nodejs.org/api/packages.html#subpath-patterns), [TypeScript module resolution](https://www.typescriptlang.org/docs/handbook/modules/reference.html), [esbuild conditions](https://esbuild.github.io/api/#conditions), [webpack condition names](https://webpack.js.org/configuration/resolve/#resolveconditionnames), [Vite shared options](https://vite.dev/config/shared-options#resolve-conditions), and [Vite SSR options](https://vite.dev/config/ssr-options).

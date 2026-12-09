@@ -2544,3 +2544,87 @@ fn discovery_variance_recovery_does_not_enable_unmodeled_rust_generics() {
     assert!(!output.status.success());
     assert!(!output_path.exists());
 }
+
+#[test]
+fn legacy_browser_metadata_does_not_redirect_type_dependencies() {
+    let fixture = Fixture::create(&[
+        (
+            "tsconfig.json",
+            r#"{"files":["entry.ts"],"compilerOptions":{"moduleResolution":"Bundler","customConditions":["browser"]}}"#,
+        ),
+        (
+            "entry.ts",
+            "import type { Plain } from 'plain';\nexport type { Dual } from 'dual/features/item';\nexport type Values = Plain;\n",
+        ),
+        (
+            "node_modules/plain/package.json",
+            r#"{"types":"./types/index.d.ts","main":"./index.ts","browser":"./browser.ts"}"#,
+        ),
+        (
+            "node_modules/plain/types/index.d.ts",
+            "export interface Plain { value: number }",
+        ),
+        ("node_modules/plain/browser.ts", "export const bogus = 5;"),
+        (
+            "node_modules/dual/package.json",
+            r#"{"exports":{"./features/*":{"types":"./declarations/*.d.mts","browser":"./runtime/*.browser.mjs","import":"./runtime/*.mjs"}},"browser":{"./runtime/item.mjs":"./unrelated.ts"}}"#,
+        ),
+        (
+            "node_modules/dual/declarations/item.d.mts",
+            "export type Dual = number;",
+        ),
+        ("node_modules/dual/unrelated.ts", "export const bogus = 9;"),
+    ]);
+    let (report, _) = fixture.graph("tsconfig.json", 0);
+    assert_eq!(
+        edge(&report, "entry.ts", "plain")["to"],
+        "node_modules/plain/types/index.d.ts"
+    );
+    assert_eq!(
+        edge(&report, "entry.ts", "dual/features/item")["to"],
+        "node_modules/dual/declarations/item.d.mts"
+    );
+    assert_eq!(report["sources"].as_array().unwrap().len(), 3);
+}
+
+#[test]
+fn legacy_browser_mapping_still_blocks_runtime_without_hiding_type_links() {
+    let fixture = Fixture::create(&[
+        (
+            "tsconfig.json",
+            r#"{"files":["entry.ts"],"compilerOptions":{"moduleResolution":"NodeNext"}}"#,
+        ),
+        ("package.json", r#"{"type":"module"}"#),
+        (
+            "entry.ts",
+            "import type { Info } from 'library';\nimport { scalar } from 'library';\nexport const value: number = scalar;\n",
+        ),
+        (
+            "node_modules/library/package.json",
+            r#"{"exports":{"types":"./types.d.mts","import":"./runtime.mjs"},"browser":{"./runtime.mjs":"./browser.mjs"}}"#,
+        ),
+        (
+            "node_modules/library/types.d.mts",
+            "export interface Info { count: number }",
+        ),
+        (
+            "node_modules/library/runtime.mts",
+            "export const scalar = 4;",
+        ),
+        (
+            "node_modules/library/browser.mts",
+            "export const scalar = 5;",
+        ),
+    ]);
+    let (report, _) = fixture.graph("tsconfig.json", 1);
+    let edges = report["dependencies"].as_array().unwrap();
+    assert_eq!(edges.len(), 2);
+    assert_eq!(edges[0]["kind"], "type");
+    assert_eq!(edges[0]["to"], "node_modules/library/types.d.mts");
+    assert_eq!(edges[1]["kind"], "import");
+    assert_eq!(
+        edges[1]["diagnostic"],
+        "legacy browser package remapping is not supported"
+    );
+    assert!(edges[1]["to"].is_null());
+}

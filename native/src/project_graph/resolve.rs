@@ -131,7 +131,8 @@ impl<'a> Resolver<'a> {
         } else {
             self.find_package(directory, package_name)?
         };
-        if manifest.get("browser").is_some() {
+        // The legacy browser field remaps implementations, not TypeScript declarations.
+        if !kind_is_type && manifest.get("browser").is_some() {
             return Err("legacy browser package remapping is not supported".into());
         }
         if config.mode != Mode::NodeLegacy
