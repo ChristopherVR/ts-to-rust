@@ -82,7 +82,10 @@ pub fn discover(
             break;
         }
         let input = recovered_source.as_deref().unwrap_or(source);
-        let (masked, mut imports) = mask_type_imports(tree.root_node(), input)?;
+        let (mut masked, mut imports) = mask_type_imports(tree.root_node(), input)?;
+        if masked.is_none() {
+            (masked, imports) = mask_grouped_union_imports(parser, tree.root_node(), input)?;
+        }
         let Some(masked) = masked else { break };
         tree = parser
             .parse(&masked, None)
@@ -384,14 +387,10 @@ fn mask_type_imports(root: Node<'_>, source: &str) -> Result<(Option<String>, Ve
             && type_import_position(node)
             && let Some(value) = import_type_literal(node)
         {
-            let range = node.byte_range();
-            let buffer = masked.get_or_insert_with(|| source.as_bytes().to_vec());
-            for byte in &mut buffer[range.clone()] {
-                if !matches!(*byte, b'\r' | b'\n') {
-                    *byte = b' ';
-                }
-            }
-            buffer[range.start] = b'_';
+            mask_import_call(
+                masked.get_or_insert_with(|| source.as_bytes().to_vec()),
+                node,
+            );
             push(&mut requests, Kind::Type, node, Some(value), source);
             continue;
         }
@@ -404,6 +403,143 @@ fn mask_type_imports(root: Node<'_>, source: &str) -> Result<(Option<String>, Ve
         .transpose()
         .map_err(|error| error.to_string())?;
     Ok((masked, requests))
+}
+
+// The grammar can collapse a containing declaration around a leading
+// qualified import in a parenthesized union, treating its | as bitwise OR.
+// Only retain a repair if a same-width probe puts that exact qualifier in
+// an error-free grouped union array type. Similar runtime expressions stay
+// untouched, and unsupported calls keep their original diagnostics.
+fn mask_grouped_union_imports(
+    parser: &mut Parser,
+    root: Node<'_>,
+    source: &str,
+) -> Result<(Option<String>, Vec<Request>)> {
+    let mut probe = None;
+    let mut candidates = Vec::new();
+    let mut pending = vec![root];
+    while let Some(node) = pending.pop() {
+        if node.kind() == "call_expression"
+            && node
+                .child_by_field_name("function")
+                .is_some_and(|target| target.kind() == "import")
+            && grouped_union_leader(node)
+            && let Some(value) = import_type_literal(node)
+        {
+            mask_import_call(
+                probe.get_or_insert_with(|| source.as_bytes().to_vec()),
+                node,
+            );
+            candidates.push((node, value));
+            continue;
+        }
+        let mut cursor = node.walk();
+        pending.extend(node.named_children(&mut cursor));
+    }
+    let Some(probe) = probe else {
+        return Ok((None, Vec::new()));
+    };
+    let proof = parser
+        .parse(&probe, None)
+        .ok_or("TypeScript parser did not probe grouped type imports")?;
+    let mut masked = None;
+    let mut requests = Vec::new();
+    for (node, value) in candidates {
+        if proven_grouped_union_type(proof.root_node(), node.start_byte()) {
+            mask_import_call(
+                masked.get_or_insert_with(|| source.as_bytes().to_vec()),
+                node,
+            );
+            push(&mut requests, Kind::Type, node, Some(value), source);
+        }
+    }
+    Ok((
+        masked
+            .map(String::from_utf8)
+            .transpose()
+            .map_err(|error| error.to_string())?,
+        requests,
+    ))
+}
+
+fn grouped_union_leader(mut node: Node<'_>) -> bool {
+    let start = node.start_byte();
+    while let Some(parent) = node.parent() {
+        if parent.kind() != "member_expression"
+            || parent.child_by_field_name("object") != Some(node)
+            || parent.child_by_field_name("optional_chain").is_some()
+        {
+            break;
+        }
+        node = parent;
+    }
+    if node.kind() != "member_expression" || node.start_byte() != start || node.has_error() {
+        return false;
+    }
+    let Some(parent) = node.parent() else {
+        return false;
+    };
+    let opening = |part: Node<'_>| {
+        let mut previous = part.prev_sibling();
+        while let Some(comment) = previous.filter(|token| token.kind() == "comment") {
+            previous = comment.prev_sibling();
+        }
+        previous.is_some_and(|token| token.kind() == "(")
+    };
+    if parent.is_error() {
+        return opening(node) && node.next_sibling().is_some_and(|token| token.kind() == "|");
+    }
+    parent.kind() == "binary_expression"
+        && parent.child_by_field_name("left") == Some(node)
+        && parent
+            .child_by_field_name("operator")
+            .is_some_and(|operator| operator.kind() == "|")
+        && opening(parent)
+}
+
+fn proven_grouped_union_type(root: Node<'_>, start: usize) -> bool {
+    let Some(mut node) = root.descendant_for_byte_range(start, start + 1) else {
+        return false;
+    };
+    if node.kind() != "identifier" || node.byte_range() != (start..start + 1) {
+        return false;
+    }
+    while let Some(parent) = node.parent().filter(|parent| {
+        matches!(
+            parent.kind(),
+            "nested_identifier" | "nested_type_identifier"
+        ) && parent.start_byte() == start
+    }) {
+        node = parent;
+    }
+    let Some(mut union) = node.parent().filter(|parent| {
+        node.kind() == "nested_type_identifier"
+            && parent.kind() == "union_type"
+            && parent.start_byte() == start
+    }) else {
+        return false;
+    };
+    while let Some(parent) = union
+        .parent()
+        .filter(|parent| parent.kind() == "union_type" && parent.start_byte() == start)
+    {
+        union = parent;
+    }
+    union
+        .parent()
+        .filter(|group| group.kind() == "parenthesized_type")
+        .and_then(|group| group.parent())
+        .is_some_and(|array| array.kind() == "array_type" && !array.has_error())
+}
+
+fn mask_import_call(buffer: &mut [u8], node: Node<'_>) {
+    let range = node.byte_range();
+    for byte in &mut buffer[range.clone()] {
+        if !matches!(*byte, b'\r' | b'\n') {
+            *byte = b' ';
+        }
+    }
+    buffer[range.start] = b'_';
 }
 
 // Tree-sitter 0.23.2 puts the legal `type` modifier of a wildcard re-export

@@ -3014,3 +3014,69 @@ export const nonliteral = record as import(target).Result;
         && request["specifier"].is_null()
         && request["to"].is_null()));
 }
+
+#[test]
+fn graph_recovers_grouped_type_unions_without_changing_runtime_bitwise_imports() {
+    let fixture = Fixture::create(&[
+        (
+            "tsconfig.json",
+            r#"{"files":["entry.ts"],"compilerOptions":{"moduleResolution":"Bundler"}}"#,
+        ),
+        (
+            "entry.ts",
+            r#"export interface Row {
+  id: string;
+  edges?: {
+    first: (import("./traits-a.js").Left | undefined)[];
+    last: (/* detail */ import("./traits-b.js").Right | null)[];
+  };
+}
+export async function runtime() {
+  return (((await import("./runtime.js")).bit | 4) >>> 0);
+}
+"#,
+        ),
+        ("traits-a.d.ts", "export interface Left { name: string }"),
+        ("traits-b.d.ts", "export interface Right { name: string }"),
+        ("runtime.ts", "export const bit = 1;"),
+    ]);
+    let (report, output) = fixture.graph("tsconfig.json", 0);
+    let deps = report["dependencies"].as_array().unwrap();
+    assert_eq!(deps.len(), 3);
+    for (line, specifier, to, kind) in [
+        (4, "./traits-a.js", "traits-a.d.ts", "type"),
+        (5, "./traits-b.js", "traits-b.d.ts", "type"),
+        (9, "./runtime.js", "runtime.ts", "dynamic"),
+    ] {
+        let dep = edge(&report, "entry.ts", specifier);
+        assert_eq!(dep["line"], line, "{specifier}");
+        assert_eq!(dep["to"], to, "{specifier}");
+        assert_eq!(dep["kind"], kind, "{specifier}");
+    }
+    assert_eq!(fixture.graph("tsconfig.json", 0).1.stdout, output.stdout);
+}
+
+#[test]
+fn graph_preserves_malformed_runtime_grouped_subscript() {
+    let fixture = Fixture::create(&[
+        (
+            "tsconfig.json",
+            r#"{"files":["entry.ts"],"compilerOptions":{"moduleResolution":"Bundler"}}"#,
+        ),
+        (
+            "entry.ts",
+            r#"export const invalid = (import("./runtime.js").bit | 4)[];
+"#,
+        ),
+        ("runtime.ts", "export const bit = 1;"),
+    ]);
+    let (report, _) = fixture.graph("tsconfig.json", 1);
+    assert_eq!(edge(&report, "entry.ts", "./runtime.js")["kind"], "dynamic");
+    assert!(
+        report["sources"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|source| { source["path"] == "entry.ts" && source["status"] == "syntax-error" })
+    );
+}

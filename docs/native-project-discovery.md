@@ -43,7 +43,10 @@ edges, including array and indexed-access suffixes in annotations, qualified
 imports with nested generic arguments in declaration fields, and
 `typeof import(...)` within a type. A literal type query on the type side of
 `as` or `satisfies` also remains type-only, including an array suffix. Its
-value operand is still evaluated at runtime.
+value operand is still evaluated at runtime. A leading inline import in a
+parenthesized union array type, for example `(import("./model.js").Item |
+undefined)[]`, is recovered only when the native grammar confirms the original
+location is part of that type.
 An import expression in runtime code remains a dynamic dependency, even inside a
 runtime `typeof`. Unsupported type import arguments are reported rather than
 executed.
