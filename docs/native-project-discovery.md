@@ -58,6 +58,11 @@ Semicolon-free generic overloads in interfaces remain discoverable when the
 native grammar confirms separate, complete call signatures across a recovered
 newline boundary. This does not change the original TypeScript, lower overloads
 to Rust, or treat a runtime generic expression as a declaration.
+Malformed hexadecimal or Unicode escapes in raw tagged-template text no longer
+hide graph dependencies inside the tag's substitutions. A fresh parse must
+confirm ordinary tagged-template structure before accepting the discovery
+view. Untagged literals, substitutions and optional-chain tags retain their
+syntax diagnostics; lowering tagged templates is unchanged.
 A discovery-only grammar recovery preserves dependencies around contextual
 identifiers in optional type members and ordinary assignments, such as
 `abstract` used as an identifier or `override` used as the target of an indexed

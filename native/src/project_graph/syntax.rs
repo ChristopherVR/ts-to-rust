@@ -1,6 +1,7 @@
 mod contextual;
 mod overload_separator;
 mod raw_nul;
+mod tagged_templates;
 mod variance;
 
 use super::Result;
@@ -80,6 +81,13 @@ pub fn discover(
         if let Some((masked, recovered)) =
             overload_separator::discovery_tree(parser, tree.root_node(), input)?
         {
+            tree = recovered;
+            recovered_source = Some(masked);
+        }
+    }
+    if tree.root_node().has_error() {
+        let input = recovered_source.as_deref().unwrap_or(source);
+        if let Some((masked, recovered)) = tagged_templates::discovery_tree(parser, input)? {
             tree = recovered;
             recovered_source = Some(masked);
         }

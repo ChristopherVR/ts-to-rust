@@ -3158,3 +3158,86 @@ export const retained = choose
             .any(|source| { source["path"] == "bad.d.ts" && source["status"] == "syntax-error" })
     );
 }
+
+#[test]
+fn graph_preserves_tagged_template_substitutions_with_raw_invalid_escapes() {
+    let fixture = Fixture::create(&[
+        (
+            "tsconfig.json",
+            r#"{"files":["entry.ts"],"compilerOptions":{"moduleResolution":"Bundler"}}"#,
+        ),
+        (
+            "entry.ts",
+            r#"declare const tag: (parts: TemplateStringsArray, ...args: unknown[]) => number;
+export const output = tag`α \u-nope import("./only-text.js")
+${import("./first.js")} tail \xG8 ${import("./second.js")} \u{110000}`;
+export const following = import("./third.js");
+"#,
+        ),
+        ("first.ts", "export const n = 1;"),
+        ("second.ts", "export const n = 2;"),
+        ("third.ts", "export const n = 3;"),
+    ]);
+    let (report, output) = fixture.graph("tsconfig.json", 0);
+    assert_eq!(report["dependencies"].as_array().unwrap().len(), 3);
+    for (specifier, line) in [("./first.js", 3), ("./second.js", 3), ("./third.js", 4)] {
+        let dependency = edge(&report, "entry.ts", specifier);
+        assert_eq!(dependency["kind"], "dynamic", "{specifier}");
+        assert_eq!(dependency["status"], "resolved", "{specifier}");
+        assert_eq!(dependency["line"], line, "{specifier}");
+    }
+    assert_eq!(fixture.graph("tsconfig.json", 0).1.stdout, output.stdout);
+}
+
+#[test]
+fn tagged_template_recovery_does_not_accept_bad_untagged_or_substitution_escapes() {
+    for source in [
+        r#"export const untagged = `\u-nope`;"#,
+        r#"export const outside = "\xG8";"#,
+        r#"export const inside = tag`okay ${"\u-nope"}`;"#,
+        r#"export const optional = target?.tag.member`\xG8`;"#,
+        r#"export const incomplete = tag`\u-nope;"#,
+    ] {
+        let fixture = Fixture::create(&[
+            ("tsconfig.json", r#"{"files":["entry.ts"]}"#),
+            ("entry.ts", source),
+        ]);
+        let (report, _) = fixture.graph("tsconfig.json", 1);
+        assert!(
+            report["sources"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|source| source["path"] == "entry.ts" && source["status"] == "syntax-error")
+        );
+    }
+}
+
+#[test]
+fn tagged_template_recovery_leaves_independent_syntax_errors_visible() {
+    let fixture = Fixture::create(&[
+        ("tsconfig.json", r#"{"files":["entry.ts"]}"#),
+        (
+            "entry.ts",
+            r#"// A literal \u-comment is not a template segment.
+export const original = (target?.tag)`\xZZ ${import("./step.js")}`;
+export const wrong = `\u-nope`;
+"#,
+        ),
+        ("step.ts", "export const n = 1;"),
+    ]);
+    let (report, _) = fixture.graph("tsconfig.json", 1);
+    let dep = edge(&report, "entry.ts", "./step.js");
+    assert_eq!(dep["kind"], "dynamic");
+    assert_eq!(dep["status"], "resolved");
+    assert_eq!(dep["line"], 2);
+    let diagnostics = report["diagnostics"].as_array().unwrap();
+    assert_eq!(diagnostics.len(), 1);
+    assert_eq!(diagnostics[0]["path"], "entry.ts");
+    assert!(
+        diagnostics[0]["message"]
+            .as_str()
+            .unwrap()
+            .contains("at 3:")
+    );
+}
