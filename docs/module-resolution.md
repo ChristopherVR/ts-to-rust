@@ -29,6 +29,11 @@ This is a tested contract for those module shapes, not universal bundler compati
 The standalone Rust graph resolver keeps legacy `package.json` `browser` remapping out of
 type-only resolution. Type edges follow normal declaration entries and active export-map
 conditions; a `browser` condition in an `exports` map is distinct from the legacy `browser`
-field. Runtime dependencies that would need legacy remapping still block.
+field. Legacy packages can supply declarations through either the `typings` or `types` field.
+When a type-only dependency has no source target in the primary package, or the package is
+absent, the resolver can use the installed `@types` companion for the same subpath. Invalid
+metadata and blocked export subpaths still stop resolution. A declaration companion never
+supplies a runtime implementation, and runtime dependencies that require legacy browser
+remapping still block.
 
 Configuration references: [Node package maps](https://nodejs.org/api/packages.html#subpath-patterns), [TypeScript module resolution](https://www.typescriptlang.org/docs/handbook/modules/reference.html), [esbuild conditions](https://esbuild.github.io/api/#conditions), [webpack condition names](https://webpack.js.org/configuration/resolve/#resolveconditionnames), [Vite shared options](https://vite.dev/config/shared-options#resolve-conditions), and [Vite SSR options](https://vite.dev/config/ssr-options).

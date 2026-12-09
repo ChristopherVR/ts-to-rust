@@ -5,6 +5,9 @@ use serde_json::{Map, Value};
 use std::collections::BTreeMap;
 use std::path::{Component, Path, PathBuf};
 
+const NO_SOURCE_TARGET: &str = "module has no supported source target";
+type Package = (PathBuf, Value);
+
 pub struct Resolver<'a> {
     root: &'a Path,
     manifests: BTreeMap<PathBuf, Result<Value>>,
@@ -123,16 +126,40 @@ impl<'a> Resolver<'a> {
         }
 
         let (package_name, subpath) = split_package(name).ok_or("invalid package name")?;
-        let (scope, manifest) = if matches!(kind, Kind::TypeReference) {
-            self.find_package(directory, package_name).or_else(|_| {
-                let name = package_name.trim_start_matches('@').replace('/', "__");
-                self.find_package(directory, &format!("@types/{name}"))
-            })?
+        let package = self.find_package(directory, package_name)?;
+        let result = if let Some(package) = &package {
+            self.resolve_package(package, &subpath, &selection, config, extensionless)
         } else {
-            self.find_package(directory, package_name)?
+            Err(format!(
+                "package is not installed inside --root: {package_name}"
+            ))
         };
+        // A declaration companion is not an implementation or an override of package policy.
+        if kind_is_type
+            && !package_name.starts_with("@types/")
+            && (package.is_none()
+                || result
+                    .as_ref()
+                    .is_err_and(|error| error == NO_SOURCE_TARGET))
+        {
+            let name = package_name.trim_start_matches('@').replace('/', "__");
+            if let Some(package) = self.find_package(directory, &format!("@types/{name}"))? {
+                return self.resolve_package(&package, &subpath, &selection, config, extensionless);
+            }
+        }
+        result
+    }
+
+    fn resolve_package(
+        &self,
+        (scope, manifest): &Package,
+        subpath: &str,
+        selection: &Selection<'_>,
+        config: &Config,
+        extensionless: bool,
+    ) -> Result<PathBuf> {
         // The legacy browser field remaps implementations, not TypeScript declarations.
-        if !kind_is_type && manifest.get("browser").is_some() {
+        if !selection.type_only && manifest.get("browser").is_some() {
             return Err("legacy browser package remapping is not supported".into());
         }
         if config.mode != Mode::NodeLegacy
@@ -144,16 +171,16 @@ impl<'a> Resolver<'a> {
                     if entries.keys().any(|key| !key.starts_with('.')) {
                         return Err("mixed package export subpaths and conditions".into());
                     }
-                    mapping(entries, &subpath).ok_or("package exports subpath is not defined")?
+                    mapping(entries, subpath).ok_or("package exports subpath is not defined")?
                 }
                 _ if subpath == "." => (exports, ""),
                 _ => return Err("package exports subpath is not defined".into()),
             };
             return self.package_target(
-                &scope,
-                select(entry, &selection)?.ok_or("no matching package condition")?,
+                scope,
+                select(entry, selection)?.ok_or("no matching package condition")?,
                 star,
-                &selection,
+                selection,
                 config.allow_js,
             );
         }
@@ -161,10 +188,11 @@ impl<'a> Resolver<'a> {
             return Err("typesVersions package mapping is not supported".into());
         }
         if subpath == "." {
-            let target = if kind_is_type {
+            let target = if selection.type_only {
                 manifest
-                    .get("types")
+                    .get("typings")
                     .and_then(Value::as_str)
+                    .or_else(|| manifest.get("types").and_then(Value::as_str))
                     .unwrap_or("index.d.ts")
             } else {
                 manifest
@@ -173,8 +201,8 @@ impl<'a> Resolver<'a> {
                     .unwrap_or("index")
             };
             let candidate = scope.join(target);
-            let path = self.probe(&candidate, config.allow_js, kind_is_type, true)?;
-            if !path.starts_with(&scope) {
+            let path = self.probe(&candidate, config.allow_js, selection.type_only, true)?;
+            if !path.starts_with(scope) {
                 return Err("package target escapes package scope".into());
             }
             return Ok(path);
@@ -182,10 +210,10 @@ impl<'a> Resolver<'a> {
         let path = self.probe(
             &scope.join(subpath.trim_start_matches("./")),
             config.allow_js,
-            kind_is_type,
+            selection.type_only,
             extensionless,
         )?;
-        if !path.starts_with(&scope) {
+        if !path.starts_with(scope) {
             return Err("package target escapes package scope".into());
         }
         Ok(path)
@@ -267,7 +295,7 @@ impl<'a> Resolver<'a> {
             }
             return Ok(path);
         }
-        Err("module has no supported source target".into())
+        Err(NO_SOURCE_TARGET.into())
     }
 
     fn manifest(&mut self, directory: &Path) -> Result<Value> {
@@ -303,12 +331,12 @@ impl<'a> Resolver<'a> {
         Ok(None)
     }
 
-    fn find_package(&mut self, directory: &Path, package: &str) -> Result<(PathBuf, Value)> {
+    fn find_package(&mut self, directory: &Path, package: &str) -> Result<Option<Package>> {
         if let Some((scope, metadata)) = self.nearest_manifest(directory)?
             && metadata.get("name").and_then(Value::as_str) == Some(package)
             && metadata.get("exports").is_some()
         {
-            return Ok((scope, metadata));
+            return Ok(Some((scope, metadata)));
         }
         for ancestor in directory
             .ancestors()
@@ -317,10 +345,11 @@ impl<'a> Resolver<'a> {
             let candidate = ancestor.join("node_modules").join(package);
             if candidate.join("package.json").is_file() {
                 let scope = config::checked(&candidate, self.root)?;
-                return Ok((scope.clone(), self.manifest(&scope)?));
+                let metadata = self.manifest(&scope)?;
+                return Ok(Some((scope, metadata)));
             }
         }
-        Err(format!("package is not installed inside --root: {package}"))
+        Ok(None)
     }
 }
 

@@ -2628,3 +2628,94 @@ fn legacy_browser_mapping_still_blocks_runtime_without_hiding_type_links() {
     );
     assert!(edges[1]["to"].is_null());
 }
+
+#[test]
+fn node_free_type_imports_use_legacy_typings_and_installed_package_declarations() {
+    let fixture = Fixture::create(&[
+        (
+            "tsconfig.json",
+            r#"{"files":["types.ts","runtime.ts"],"compilerOptions":{"moduleResolution":"Bundler"}}"#,
+        ),
+        (
+            "types.ts",
+            r#"import type { Key } from "legacy"; import type { Kind } from "precedence"; import type { Plan } from "engine/plan"; import type { Gauge } from "@supply/probe"; import type { Secret } from "engine/hidden";"#,
+        ),
+        (
+            "runtime.ts",
+            r#"import "engine/plan"; import "@supply/probe";"#,
+        ),
+        (
+            "node_modules/legacy/package.json",
+            r#"{"typings":"./custom.d.ts","main":"./index.js"}"#,
+        ),
+        (
+            "node_modules/legacy/custom.d.ts",
+            "export type Key = 'custom';",
+        ),
+        (
+            "node_modules/legacy/index.d.ts",
+            "export type Key = 'unselected directory index';",
+        ),
+        (
+            "node_modules/precedence/package.json",
+            r#"{"typings":"./legacy.d.ts","types":"./modern.d.ts"}"#,
+        ),
+        (
+            "node_modules/precedence/legacy.d.ts",
+            "export type Kind = 'legacy';",
+        ),
+        (
+            "node_modules/precedence/modern.d.ts",
+            "export type Kind = 'modern';",
+        ),
+        (
+            "node_modules/engine/package.json",
+            r#"{"exports":{"./plan":{"import":"./dist/plan.mjs"},"./hidden":null}}"#,
+        ),
+        (
+            "node_modules/engine/dist/plan.mjs",
+            "export const ready = true;",
+        ),
+        (
+            "node_modules/@types/engine/package.json",
+            r#"{"exports":{"./plan":{"types":"./plan.d.ts"},"./hidden":{"types":"./hidden.d.ts"}}}"#,
+        ),
+        (
+            "node_modules/@types/engine/plan.d.ts",
+            "export type Plan = 'survey';",
+        ),
+        (
+            "node_modules/@types/engine/hidden.d.ts",
+            "export type Secret = 'not public';",
+        ),
+        (
+            "node_modules/@types/supply__probe/package.json",
+            r#"{"types":"index.d.ts"}"#,
+        ),
+        (
+            "node_modules/@types/supply__probe/index.d.ts",
+            "export type Gauge = 'temperature';",
+        ),
+    ]);
+    let (report, _) = fixture.graph("tsconfig.json", 1);
+    for (name, path) in [
+        ("legacy", "node_modules/legacy/custom.d.ts"),
+        ("precedence", "node_modules/precedence/legacy.d.ts"),
+        ("engine/plan", "node_modules/@types/engine/plan.d.ts"),
+        (
+            "@supply/probe",
+            "node_modules/@types/supply__probe/index.d.ts",
+        ),
+    ] {
+        let resolved = edge(&report, "types.ts", name);
+        assert_eq!(resolved["status"], "resolved", "{resolved}");
+        assert_eq!(resolved["to"], path);
+    }
+    assert_eq!(
+        edge(&report, "types.ts", "engine/hidden")["diagnostic"],
+        "package subpath explicitly blocked by metadata"
+    );
+    for name in ["engine/plan", "@supply/probe"] {
+        assert_eq!(edge(&report, "runtime.ts", name)["status"], "unresolved");
+    }
+}
