@@ -45,6 +45,10 @@ imports with nested generic arguments in declaration fields, and
 An import expression in runtime code remains a dynamic dependency, even inside a
 runtime `typeof`. Unsupported type import arguments are reported rather than
 executed.
+Declaration parameters with `in`, `out`, or `in out` modifiers and ordinary
+ASCII names are discoverable in interfaces, classes, and type aliases. This
+preserves their dependencies and does not validate variance semantics or add
+generic lowering to native scalar compilation.
 
 The native command discovers only the selected projects and their dependency
 closures; it does not audit a tracked-file inventory. It does not yet reproduce all

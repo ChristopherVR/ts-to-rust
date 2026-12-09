@@ -1,3 +1,5 @@
+mod variance;
+
 use super::Result;
 use serde::Serialize;
 use tree_sitter::{Node, Parser};
@@ -45,7 +47,16 @@ pub fn discover(
     let mut tree = parser
         .parse(source, None)
         .ok_or("TypeScript parser did not produce a syntax tree")?;
-    let mut recovered_source = None;
+    let mut recovered_source = if tree.root_node().has_error() {
+        variance::mask(tree.root_node(), source)?
+    } else {
+        None
+    };
+    if let Some(masked) = &recovered_source {
+        tree = parser
+            .parse(masked, None)
+            .ok_or("TypeScript parser did not recover variance modifiers")?;
+    }
     let mut requests = Vec::new();
     // A broken field can swallow following annotations. Retry a bounded
     // number of times so each can be checked in its own type context.

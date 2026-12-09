@@ -2460,3 +2460,87 @@ fn a_project_glob_cannot_walk_above_the_workspace() {
     );
     assert_eq!(report["sources"], serde_json::json!([]));
 }
+
+#[test]
+fn discovers_variance_parameters_without_erasing_type_links_or_runtime_imports() {
+    let fixture = Fixture::create(&[
+        ("tsconfig.json", r#"{"files":["catalog.ts","types.d.ts"]}"#),
+        (
+            "catalog.ts",
+            r#"export interface Catalog<out T, in /* retained */ out Config = unknown> {
+  readonly value: T;
+  readonly detail: import("./shape.js").Shape<Config>;
+}
+export class Box<out T> { readonly value!: T; }
+export type Adapter<in Request, out Reply = unknown> = { call: (input: Request) => Reply };
+export interface Names<out, output, input> { readonly value: out }
+export async function load() { return import("./runtime.js"); }"#,
+        ),
+        (
+            "types.d.ts",
+            r#"import { Shape } from "./shape.js";
+export interface Record<out Output = unknown, in Input extends Shape<unknown> = never> {
+  produce: () => Output;
+  consume: (input: Input) => void;
+}"#,
+        ),
+        (
+            "shape.ts",
+            "export interface Shape<T> { readonly value: T }",
+        ),
+        ("runtime.ts", "export const value = 7;"),
+    ]);
+    let (report, _) = fixture.graph("tsconfig.json", 0);
+    let inline = edge(&report, "catalog.ts", "./shape.js");
+    assert_eq!(inline["kind"], "type");
+    assert_eq!(inline["line"], 3);
+    assert_eq!(inline["to"], "shape.ts");
+    assert_eq!(edge(&report, "types.d.ts", "./shape.js")["kind"], "type");
+    assert_eq!(
+        edge(&report, "catalog.ts", "./runtime.js")["kind"],
+        "dynamic"
+    );
+    assert_eq!(edge(&report, "catalog.ts", "./runtime.js")["line"], 8);
+}
+
+#[test]
+fn variance_recovery_does_not_hide_bad_parameter_lists_or_runtime_grammar() {
+    for (source, line) in [
+        ("export interface Bad<out in T> {}", 1),
+        ("export interface Bad<out out T> {}", 1),
+        ("export declare function bad<out T>(x: T): T;", 1),
+        ("export interface Good<out T> {}\nconst broken = ;", 2),
+        ("export interface Bad<in Direct> {\n  value: ;\n}", 2),
+    ] {
+        let fixture = Fixture::create(&[
+            ("tsconfig.json", r#"{"files":["index.ts"]}"#),
+            ("index.ts", source),
+        ]);
+        let (report, _) = fixture.graph("tsconfig.json", 1);
+        let diagnostic = report["diagnostics"][0]["message"].as_str().unwrap();
+        assert!(
+            diagnostic.contains(&format!("syntax at {line}:")),
+            "{source}: {diagnostic}"
+        );
+    }
+}
+
+#[test]
+fn discovery_variance_recovery_does_not_enable_unmodeled_rust_generics() {
+    let fixture = Fixture::create(&[
+        ("tsconfig.json", r#"{"files":["index.ts"]}"#),
+        (
+            "index.ts",
+            "interface Value<out T> { readonly value: T }\nexport function pick(x: Value<number>): number { return x.value }",
+        ),
+    ]);
+    let output_path = fixture.0.join("generated.rs");
+    let output = fixture
+        .command("tsconfig.json")
+        .args(["--entry", "index.ts", "--output"])
+        .arg(&output_path)
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    assert!(!output_path.exists());
+}
