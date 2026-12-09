@@ -54,6 +54,10 @@ Declaration parameters with `in`, `out`, or `in out` modifiers and ordinary
 ASCII names are discoverable in interfaces, classes, and type aliases. This
 preserves their dependencies and does not validate variance semantics or add
 generic lowering to native scalar compilation.
+Semicolon-free generic overloads in interfaces remain discoverable when the
+native grammar confirms separate, complete call signatures across a recovered
+newline boundary. This does not change the original TypeScript, lower overloads
+to Rust, or treat a runtime generic expression as a declaration.
 A discovery-only grammar recovery preserves dependencies around contextual
 identifiers in optional type members and ordinary assignments, such as
 `abstract` used as an identifier or `override` used as the target of an indexed

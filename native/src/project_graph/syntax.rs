@@ -1,4 +1,5 @@
 mod contextual;
+mod overload_separator;
 mod raw_nul;
 mod variance;
 
@@ -71,6 +72,15 @@ pub fn discover(
             tree = parser
                 .parse(&masked, None)
                 .ok_or("TypeScript parser did not recover contextual identifiers")?;
+            recovered_source = Some(masked);
+        }
+    }
+    if tree.root_node().has_error() {
+        let input = recovered_source.as_deref().unwrap_or(source);
+        if let Some((masked, recovered)) =
+            overload_separator::discovery_tree(parser, tree.root_node(), input)?
+        {
+            tree = recovered;
             recovered_source = Some(masked);
         }
     }

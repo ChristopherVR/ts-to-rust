@@ -3080,3 +3080,81 @@ fn graph_preserves_malformed_runtime_grouped_subscript() {
             .any(|source| { source["path"] == "entry.ts" && source["status"] == "syntax-error" })
     );
 }
+
+#[test]
+fn discovers_semicolon_free_generic_interface_overloads() {
+    let fixture = Fixture::create(&[
+        (
+            "tsconfig.json",
+            r#"{"files":["entry.ts"],"compilerOptions":{"moduleResolution":"Bundler"}}"#,
+        ),
+        (
+            "entry.ts",
+            r#"export interface Lookup {
+  <Eager extends boolean, Value = string>(
+    enabled: Eager,
+  ): (Eager extends true ? true : false) extends true
+    ? Record<string, import("./value.js").Mode & Value>
+    : Record<string, () => Promise<Value>>
+  /** An overload without a semicolon on the previous signature. */
+  <T>(enabled: T, extra: import("./options.js").Flags): Record<string, T>
+  <K>(key: K): Record<string, import("./outcome.js").Reply>
+}
+export const runtime = import("./operation.js");
+"#,
+        ),
+        ("value.d.ts", "export type Mode = string;"),
+        ("options.d.ts", "export interface Flags { active: boolean }"),
+        ("outcome.d.ts", "export interface Reply { count: number }"),
+        ("operation.ts", "export const run = 4;"),
+    ]);
+    let (report, output) = fixture.graph("tsconfig.json", 0);
+    assert_eq!(report["dependencies"].as_array().unwrap().len(), 4);
+    for (specifier, kind, line) in [
+        ("./value.js", "type", 5),
+        ("./options.js", "type", 8),
+        ("./outcome.js", "type", 9),
+        ("./operation.js", "dynamic", 11),
+    ] {
+        let dependency = edge(&report, "entry.ts", specifier);
+        assert_eq!(dependency["kind"], kind, "{specifier}");
+        assert_eq!(dependency["line"], line, "{specifier}");
+        assert_eq!(dependency["status"], "resolved", "{specifier}");
+    }
+    assert_eq!(fixture.graph("tsconfig.json", 0).1.stdout, output.stdout);
+}
+
+#[test]
+fn overload_recovery_preserves_malformed_signatures_and_runtime_generics() {
+    let fixture = Fixture::create(&[
+        (
+            "tsconfig.json",
+            r#"{"files":["entry.ts","bad.d.ts"],"compilerOptions":{"moduleResolution":"Bundler"}}"#,
+        ),
+        (
+            "bad.d.ts",
+            r#"export interface Invalid {
+  <T>(value: T): T extends boolean ? Record<string, T> : Record<string, () => Promise<T>>
+  <U>(value:): U
+}
+"#,
+        ),
+        (
+            "entry.ts",
+            r#"function choose<T>(value: T): T { return value; }
+export const retained = choose
+  <Promise<unknown>>(import("./runtime.js"));
+"#,
+        ),
+        ("runtime.ts", "export const loaded = true;"),
+    ]);
+    let (report, _) = fixture.graph("tsconfig.json", 1);
+    assert_eq!(edge(&report, "entry.ts", "./runtime.js")["kind"], "dynamic");
+    assert!(
+        report["sources"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|source| { source["path"] == "bad.d.ts" && source["status"] == "syntax-error" })
+    );
+}
