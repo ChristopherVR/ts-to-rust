@@ -41,7 +41,9 @@ implementation files, and explicit import attributes on declarations remain
 unsupported. Inline literal imports in TypeScript type positions also produce type
 edges, including array and indexed-access suffixes in annotations, qualified
 imports with nested generic arguments in declaration fields, and
-`typeof import(...)` within a type.
+`typeof import(...)` within a type. A literal type query on the type side of
+`as` or `satisfies` also remains type-only, including an array suffix. Its
+value operand is still evaluated at runtime.
 An import expression in runtime code remains a dynamic dependency, even inside a
 runtime `typeof`. Unsupported type import arguments are reported rather than
 executed.

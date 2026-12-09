@@ -2937,3 +2937,80 @@ fn refuses_malformed_nonliteral_or_attributed_generic_call_type_imports() {
         );
     }
 }
+
+#[test]
+fn discovers_type_imports_in_assertions_without_erasing_value_operands() {
+    let fixture = Fixture::create(&[
+        (
+            "tsconfig.json",
+            r#"{"files":["entry.ts"],"compilerOptions":{"moduleResolution":"Bundler"}}"#,
+        ),
+        (
+            "entry.ts",
+            r#"const record = { count: 1 };
+export const offered = record satisfies /* hint */ import('./model.js').Result;
+export const entries = [record] as import('./array.js').Entry[];
+export const shaped = ([record] satisfies import('./checked.js').Check[]);
+export const pending = (import('./live.js') as unknown) as import('./opaque.js').Opaque;
+export const runtime = typeof import('./live.js');
+"#,
+        ),
+        ("model.d.ts", "export interface Result { count: number }"),
+        ("array.d.ts", "export interface Entry { count: number }"),
+        ("checked.d.ts", "export interface Check { count: number }"),
+        ("opaque.d.ts", "export interface Opaque { ready: boolean }"),
+        ("live.ts", "export const ready = true;"),
+    ]);
+    let (report, output) = fixture.graph("tsconfig.json", 0);
+    let deps = report["dependencies"].as_array().unwrap();
+    assert_eq!(deps.len(), 6);
+    for (line, specifier, to) in [
+        (2, "./model.js", "model.d.ts"),
+        (3, "./array.js", "array.d.ts"),
+        (4, "./checked.js", "checked.d.ts"),
+        (5, "./opaque.js", "opaque.d.ts"),
+    ] {
+        let dep = edge(&report, "entry.ts", specifier);
+        assert_eq!(dep["kind"], "type", "{specifier}");
+        assert_eq!(dep["line"], line, "{specifier}");
+        assert_eq!(dep["to"], to, "{specifier}");
+    }
+    let live: Vec<_> = deps
+        .iter()
+        .filter(|dep| dep["specifier"] == "./live.js")
+        .collect();
+    assert_eq!(live.len(), 2);
+    assert_eq!(live[0]["line"], 5);
+    assert_eq!(live[1]["line"], 6);
+    assert!(
+        live.iter()
+            .all(|dep| dep["kind"] == "dynamic" && dep["to"] == "live.ts")
+    );
+    assert_eq!(fixture.graph("tsconfig.json", 0).1.stdout, output.stdout);
+}
+
+#[test]
+fn explicit_resolution_and_nonliteral_assertion_imports_stay_blocked() {
+    let fixture = Fixture::create(&[
+        (
+            "tsconfig.json",
+            r#"{"files":["entry.ts"],"compilerOptions":{"moduleResolution":"Bundler"}}"#,
+        ),
+        (
+            "entry.ts",
+            r#"const record = { count: 1 };
+export const offered = record satisfies import('./model.js', { with: { 'resolution-mode': 'import' } }).Result;
+export const nonliteral = record as import(target).Result;
+"#,
+        ),
+        ("model.d.ts", "export interface Result { count: number }"),
+        ("model.ts", "export interface Result { count: number }"),
+    ]);
+    let (report, _) = fixture.graph("tsconfig.json", 1);
+    let imports = report["dependencies"].as_array().unwrap();
+    assert_eq!(imports.len(), 2);
+    assert!(imports.iter().all(|request| request["kind"] == "type"
+        && request["status"] != "resolved"
+        && request["specifier"].is_null()
+        && request["to"].is_null()));
+}

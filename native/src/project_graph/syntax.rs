@@ -328,6 +328,21 @@ fn detached_class_field_type(annotation: Node<'_>, qualifier: Node<'_>) -> bool 
 fn type_child(parent: Node<'_>, child: Node<'_>) -> bool {
     match parent.kind() {
         "type_alias_declaration" => parent.child_by_field_name("value") == Some(child),
+        "as_expression" | "satisfies_expression" => {
+            // The pinned grammar can model the type as a member expression,
+            // misreading an array suffix as an empty runtime subscript. Only
+            // the operand immediately after the assertion keyword is a type.
+            let keyword = if parent.kind() == "as_expression" {
+                "as"
+            } else {
+                "satisfies"
+            };
+            let mut previous = child.prev_sibling();
+            while let Some(comment) = previous.filter(|node| node.kind() == "comment") {
+                previous = comment.prev_sibling();
+            }
+            previous.is_some_and(|node| node.kind() == keyword && !node.is_missing())
+        }
         "type_annotation" | "type_arguments" | "type_query" | "readonly_type" | "array_type"
         | "lookup_type" | "parenthesized_type" | "union_type" | "intersection_type"
         | "conditional_type" | "optional_type" | "rest_type" | "type_constraint" => true,
