@@ -1,5 +1,6 @@
 import { dirname } from 'node:path';
 import ts from 'typescript';
+import vm from 'node:vm';
 import { lowerPackages, originOf, packageHost } from './js-lane.mjs';
 import { JsError } from './js-model.mjs';
 import { discoverModules, typeOnlyStatement } from './modules.mjs';
@@ -25,6 +26,9 @@ const logical = new Map([[K.AmpersandAmpersandToken, '&&'], [K.BarBarToken, '||'
 const mathMethods = new Set(['floor', 'ceil', 'abs', 'sqrt', 'trunc', 'round', 'sign']);
 const decoderLabels = new Map([['utf-8', 'utf8'], ['utf-16le', 'utf16le'], ['utf-16be', 'utf16be']]);
 const extrema = new Set(['min', 'max']);
+// The global properties of a realm with only ECMAScript built-ins (see `hostTypeof`).
+const ECMASCRIPT_GLOBALS = new Set(Object.getOwnPropertyNames(vm.runInNewContext('globalThis')));
+const MATH_CONSTANTS = ['PI', 'E', 'LN2', 'LN10', 'LOG2E', 'LOG10E', 'SQRT2', 'SQRT1_2'];
 const commonJsWrapperBindings = new Set(['exports', 'module', 'require', '__filename', '__dirname', 'Object']);
 
 // Type spellings shared with the native emitter (see native/src/types.rs).
@@ -1847,6 +1851,11 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
     if (ts.isIdentifier(node) && (node.text === 'NaN' || node.text === 'Infinity') && builtin(node)) {
       return { type: 'f64', ir: numberIr('f64', node.text) };
     }
+    // `Math.PI` and the other Math constants: the shortest decimal of the double round-trips.
+    if (ts.isPropertyAccessExpression(node) && !q(node) && ts.isIdentifier(node.expression)
+        && node.expression.text === 'Math' && builtin(node.expression) && MATH_CONSTANTS.includes(node.name.text)) {
+      return { type: 'f64', ir: numberIr('f64', String(Math[node.name.text])) };
+    }
     if (ts.isIdentifier(node) || ts.isPropertyAccessExpression(node)) {
       const symbol = targetSymbol(node);
       const local = locals.get(symbol);
@@ -3173,6 +3182,20 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
 
   function builtinCall(node, locals) {
     const target = node.expression;
+    if (ts.isPropertyAccessExpression(target) && !q(target) && ts.isIdentifier(target.expression)
+        && target.expression.text === 'Math' && builtin(target.expression) && extrema.has(target.name.text)
+        && node.arguments.length === 1 && ts.isSpreadElement(node.arguments[0])) {
+      // `Math.min(...xs)`: a fold from the identity (`Infinity` for min) with the same pairwise
+      // JavaScript min/max (NaN wins, -0 is below +0), which is associative.
+      const input = expression(node.arguments[0].expression, locals);
+      if (input.type !== arrayOf('f64')) fail(node.arguments[0], 'Math.min/max spreads need a number array');
+      const name = target.name.text;
+      const variable = name => ({ kind: 'variable', name });
+      const callback = { type: 'f64', accumulator: '__tsr_extremum', element: '__tsr_item',
+        body: [{ kind: 'return', value: { kind: 'extremum', op: name, args: [variable('__tsr_extremum'), variable('__tsr_item')] } }] };
+      return { type: 'f64', ir: { kind: 'arraycallback', op: 'reduce', input: input.ir, callback,
+        initial: numberIr('f64', name === 'min' ? 'Infinity' : '-Infinity') } };
+    }
     const args = () => node.arguments.map(arg => expression(arg, locals));
     const expectTypes = (values, types) => {
       if (values.length > types.length) fail(node, 'too many arguments');
@@ -3428,6 +3451,29 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
   const constantOf = ir => ir?.kind === 'literal' && ir.type === 'bool' ? ir.value === 'true' : undefined;
   // `typeof value === 'number'` and the like: decided by the value's Rust type, or a test of
   // whether an optional is empty.
+  // The target assumption for host feature detection: compiled code runs without a JavaScript
+  // host, so `globalThis` holds only the ECMAScript built-ins. `typeof globalThis` is 'object';
+  // `typeof globalThis.crypto` (any other global) is 'undefined', as is an optional chain from
+  // it (`typeof globalThis.crypto?.subtle`).
+  function hostTypeof(subject) {
+    subject = stripParens(subject);
+    // `globalThis` itself has no declaration; a local of that name would have one.
+    const isGlobal = node => ts.isIdentifier(node) && node.text === 'globalThis'
+      && !checker.getSymbolAtLocation(node)?.declarations?.length;
+    if (isGlobal(subject)) return 'object';
+    const chain = [];
+    let current = subject;
+    while (ts.isPropertyAccessExpression(current) || ts.isNonNullExpression(current) || ts.isParenthesizedExpression(current)) {
+      if (ts.isPropertyAccessExpression(current)) chain.unshift(current);
+      current = current.expression;
+    }
+    if (!chain.length || !isGlobal(current)) return undefined;
+    const name = chain[0].name.text;
+    if (ECMASCRIPT_GLOBALS.has(name)) return undefined;
+    // Reading a property of the missing global throws unless every later link is optional.
+    return chain.slice(1).every(link => link.questionDotToken) ? 'undefined' : undefined;
+  }
+
   function typeofTest(node, locals) {
     if (!ts.isBinaryExpression(node)) return undefined;
     const equality = new Map([[K.EqualsEqualsEqualsToken, true], [K.EqualsEqualsToken, true],
@@ -3438,6 +3484,8 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
     if (!operand) return undefined;
     if (!ts.isStringLiteral(literal)) fail(literal, 'typeof must be compared with a string literal');
     const subject = operand.expression;
+    const host = hostTypeof(subject);
+    if (host) return { type: 'bool', ir: (host === literal.text) === equality.get(node.operatorToken.kind) ? TRUE : FALSE };
     const symbol = ts.isIdentifier(subject) && checker.getSymbolAtLocation(subject);
     const local = symbol && locals.get(symbol);
     const value = local ? { type: local.type, ir: { kind: 'variable', name: local.name } } : expression(subject, locals);
@@ -3480,6 +3528,8 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
 
   function condition(node, locals) {
     while (ts.isParenthesizedExpression(node)) node = node.expression;
+    // A global the target does not have (see `hostTypeof`) tests false.
+    if (hostTypeof(node) === 'undefined') return { type: 'bool', ir: FALSE };
     const typeofIr = typeofTest(node, locals);
     if (typeofIr) return typeofIr;
     if (ts.isBinaryExpression(node) && logical.has(node.operatorToken.kind)) {
@@ -3689,6 +3739,36 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
     return statements;
   }
 
+  // `const { a, b: c } = record`: one local per field, read from the record (held in a
+  // temporary unless it is a local). Collection fields, which JavaScript shares, are not
+  // supported.
+  function objectPattern(pattern, expr, mutable, locals) {
+    const fields = recordFields(expr.type);
+    const statements = [];
+    let source = expr.ir;
+    if (source.kind !== 'variable') {
+      const name = '__tsr_record' + forOfEntries++;
+      statements.push({ kind: 'let', name, type: expr.type, mutable: false, value: expr.ir });
+      locals.set(Symbol(name), { name, type: expr.type, mutable: false });
+      source = { kind: 'variable', name };
+    }
+    for (const item of pattern.elements) {
+      const key = item.propertyName ?? item.name;
+      if (!ts.isIdentifier(item.name) || item.dotDotDotToken || item.initializer || !ts.isIdentifier(key)) {
+        fail(item, 'record destructuring supports plain names only');
+      }
+      const field = fields.find(candidate => candidate.name === key.text);
+      if (!field) fail(item, 'unknown record field ' + key.text);
+      if (isCollection(definedOf(field.type) ?? field.type) || hasFn(field.type)) {
+        fail(item, 'destructuring a collection field is unsupported (JavaScript shares it with the record); read the field');
+      }
+      const local = bindLocal(item.name, { type: field.type, mutable }, locals);
+      statements.push({ kind: 'let', name: local.name, type: local.type, mutable,
+        value: { kind: 'field', input: source, name: field.name } });
+    }
+    return statements;
+  }
+
   function arrayPattern(decl, expr, mutable, locals) {
     const statements = [];
     let source = expr.ir;
@@ -3777,6 +3857,9 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
       const expr = expression(decl.initializer, locals);
       if (ts.isArrayBindingPattern(decl.name) && elementOf(expr.type)) return arrayPattern(decl, expr, mutable, locals);
       if (ts.isArrayBindingPattern(decl.name) && tupleOf(expr.type)) return tuplePattern(decl.name, expr, mutable, locals);
+      if (ts.isObjectBindingPattern(decl.name) && recordOf(expr.type) && !tupleOf(expr.type)) {
+        return objectPattern(decl.name, expr, mutable, locals);
+      }
       if (ts.isArrayBindingPattern(decl.name)) {
         if (mutable || decl.type || expr.type !== 'bytes' || !ts.isIdentifier(decl.initializer))
           fail(decl, 'only const destructuring of a Uint8Array binding is supported');
