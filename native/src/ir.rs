@@ -431,6 +431,11 @@ pub(crate) enum Expr {
         op: Extremum,
         args: Vec<Expr>,
     },
+    /// `Math.atan2(y, x)` and `Math.hypot(...values)`, computed as V8 does.
+    MathCall {
+        name: MathCall,
+        args: Vec<Expr>,
+    },
     /// `left || right` (or `left && right` when `and`) of two numbers or two strings, as a
     /// value: the left side when it is truthy (falsy for `&&`), else the right side.
     Choose {
@@ -999,7 +1004,55 @@ printable!(Assign {
     Set => "=", Add => "+=", Sub => "-=", Mul => "*=", Div => "/=", Rem => "%=",
     BitAnd => "&=", BitOr => "|=", BitXor => "^=", Shl => "<<=", Shr => ">>=", UShr => ">>>=",
 });
-printable!(Math { Abs => "abs", Ceil => "ceil", Floor => "floor", Sqrt => "sqrt", Trunc => "trunc", Round => "round", Sign => "sign" });
+printable!(Math {
+    Abs => "abs", Ceil => "ceil", Floor => "floor", Sqrt => "sqrt", Trunc => "trunc", Round => "round", Sign => "sign",
+    Sin => "sin", Cos => "cos", Tan => "tan", Asin => "asin", Acos => "acos", Atan => "atan",
+    Sinh => "sinh", Cosh => "cosh", Tanh => "tanh", Asinh => "asinh", Acosh => "acosh", Atanh => "atanh",
+    Exp => "exp", Expm1 => "expm1", Log => "log", Log1p => "log1p", Log2 => "log2", Log10 => "log10",
+});
+printable!(MathCall { Atan2 => "atan2", Hypot => "hypot" });
+
+impl Math {
+    /// The helper fragments (`native/src/math_ops.rs`) of a function computed as V8 does, or
+    /// `None` when Rust's own method is exact.
+    pub(crate) fn fragments(self) -> Option<&'static [&'static str]> {
+        Some(match self {
+            Self::Abs
+            | Self::Ceil
+            | Self::Floor
+            | Self::Sqrt
+            | Self::Trunc
+            | Self::Round
+            | Self::Sign => return None,
+            Self::Sin | Self::Cos => &["math_words", "math_rem_pio2", "math_sin_cos"],
+            Self::Tan => &["math_words", "math_rem_pio2", "math_k_tan", "math_tan"],
+            Self::Asin => &["math_words", "math_asin_acos", "math_asin"],
+            Self::Acos => &["math_words", "math_asin_acos", "math_acos"],
+            Self::Atan => &["math_words", "math_atan"],
+            Self::Sinh => &["math_words", "math_exp", "math_expm1", "math_sinh"],
+            Self::Cosh => &["math_words", "math_exp", "math_expm1", "math_cosh"],
+            Self::Tanh => &["math_words", "math_expm1", "math_tanh"],
+            Self::Asinh => &["math_words", "math_log", "math_log1p", "math_asinh"],
+            Self::Acosh => &["math_words", "math_log", "math_log1p", "math_acosh"],
+            Self::Atanh => &["math_words", "math_log1p", "math_atanh"],
+            Self::Exp => &["math_words", "math_exp"],
+            Self::Expm1 => &["math_words", "math_expm1"],
+            Self::Log => &["math_words", "math_log"],
+            Self::Log1p => &["math_words", "math_log1p"],
+            Self::Log2 => &["math_words", "math_log2"],
+            Self::Log10 => &["math_words", "math_log", "math_log10"],
+        })
+    }
+}
+
+impl MathCall {
+    pub(crate) fn fragments(self) -> &'static [&'static str] {
+        match self {
+            Self::Atan2 => &["math_words", "math_atan", "math_atan2"],
+            Self::Hypot => &["math_hypot"],
+        }
+    }
+}
 
 impl Binary {
     /// JavaScript integer operators: both operands go through ToInt32 (ToUint32 for the left

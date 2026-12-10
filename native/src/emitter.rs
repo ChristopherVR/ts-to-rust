@@ -6,7 +6,7 @@ use crate::effects::fallible_functions;
 use crate::ir::RegexOp;
 use crate::ir::{
     Assign, Binary, Callback, CallbackOp, ClosureParam, Encoding, Expr, Extremum, Field, Item,
-    MapChange, Math, Module, NullishOp, Parameter, Scalar, Stmt, Unary,
+    MapChange, Math, MathCall, Module, NullishOp, Parameter, Scalar, Stmt, Unary,
 };
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
@@ -118,6 +118,7 @@ pub(crate) struct Emitter<'m> {
     decode_helper: std::cell::OnceCell<String>,
     text_helpers: std::cell::OnceCell<String>,
     int_helpers: std::cell::OnceCell<String>,
+    math_helpers: std::cell::OnceCell<String>,
     array_helpers: std::cell::OnceCell<String>,
     typed_helpers: std::cell::OnceCell<String>,
     dict_helper: bool,
@@ -296,6 +297,7 @@ impl<'m> Emitter<'m> {
             decode_helper: std::cell::OnceCell::new(),
             text_helpers: std::cell::OnceCell::new(),
             int_helpers: std::cell::OnceCell::new(),
+            math_helpers: std::cell::OnceCell::new(),
             array_helpers: std::cell::OnceCell::new(),
             typed_helpers: std::cell::OnceCell::new(),
             dict_helper: false,
@@ -436,6 +438,11 @@ impl<'m> Emitter<'m> {
                 emitter.int_helpers.get(),
                 "__tsr_int_ops",
                 include_str!("int_ops.rs"),
+            ),
+            (
+                emitter.math_helpers.get(),
+                "__tsr_math_ops",
+                include_str!("math_ops.rs"),
             ),
             (
                 emitter.array_helpers.get(),
@@ -2987,6 +2994,24 @@ impl<'m> Emitter<'m> {
         Ok(text)
     }
 
+    /// A call of a Math function of `native/src/math_ops.rs` (computed as V8 does).
+    fn math_call(
+        &self,
+        name: impl std::fmt::Display,
+        fragments: &[&'static str],
+        args: &str,
+    ) -> String {
+        self.require_helpers(fragments);
+        let module = self.math_helpers.get_or_init(|| {
+            let mut name = String::from("__tsr_math_ops");
+            while self.uses_global_name(&name) {
+                name.push('_');
+            }
+            name
+        });
+        format!("self::{module}::{name}({args})")
+    }
+
     fn int_module(&self) -> &str {
         self.int_helpers.get_or_init(|| {
             let mut name = String::from("__tsr_int_ops");
@@ -5264,10 +5289,28 @@ impl<'m> Emitter<'m> {
                     format!(
                         "{{ let {number}: f64 = {arg}; if {number} == 0.0 || {number}.is_nan() {{ {number} }} else {{ {number}.signum() }} }}"
                     )
+                } else if let Some(fragments) = name.fragments() {
+                    self.math_call(name, fragments, &arg)
                 } else {
                     format!("({arg}).{name}()")
                 };
                 (Scalar::F64, rust)
+            }
+            Expr::MathCall { name, args } => {
+                let args = args
+                    .iter()
+                    .map(|arg| {
+                        self.expression(arg, scope)?
+                            .expect(Scalar::F64, "Math argument")
+                    })
+                    .collect::<Result<Vec<_>>>()?;
+                let args = match name {
+                    MathCall::Atan2 if args.len() == 2 => args.join(", "),
+                    MathCall::Atan2 => return invalid("Math.atan2 takes two numbers"),
+                    // The array evaluates each argument once, left to right.
+                    MathCall::Hypot => format!("&[{}]", args.join(", ")),
+                };
+                (Scalar::F64, self.math_call(name, name.fragments(), &args))
             }
             Expr::Choose { and, left, right } => {
                 let first = self.expression(left, scope)?;
@@ -5303,12 +5346,17 @@ impl<'m> Emitter<'m> {
                 let b = self.fresh_pattern_name("__tsr_pow_base");
                 let e = self.fresh_pattern_name("__tsr_pow_exponent");
                 // ECMAScript Number::exponentiate is IEEE pow except that a NaN exponent, and
-                // an infinite exponent of a base with magnitude 1, give NaN.
+                // an infinite exponent of a base with magnitude 1, give NaN. Like V8, an
+                // exponent of 2 multiplies and an exponent of 0.5 takes the square root (of
+                // `x + 0`, so -0 gives +0; -Infinity gives Infinity); other exponents use the
+                // C library's `pow`, as V8 does.
                 (
                     Scalar::F64,
                     format!(
                         "{{ let {b}: f64 = {base}; let {e}: f64 = {exponent}; \
                          if {e}.is_nan() || ({e}.is_infinite() && {b}.abs() == 1.0) {{ f64::NAN }} \
+                         else if {e} == 2.0 {{ {b} * {b} }} \
+                         else if {e} == 0.5 {{ if {b}.is_infinite() {{ f64::INFINITY }} else {{ ({b} + 0.0).sqrt() }} }} \
                          else {{ {b}.powf({e}) }} }}"
                     ),
                 )
@@ -5393,9 +5441,9 @@ fn independent(expr: &Expr, name: &str) -> bool {
         Expr::Conditional { test, yes, no } => {
             independent(test, name) && independent(yes, name) && independent(no, name)
         }
-        Expr::RecordLiteral { fields: items, .. } | Expr::ArrayLiteral { items, .. } => {
-            items.iter().all(|item| independent(item, name))
-        }
+        Expr::RecordLiteral { fields: items, .. }
+        | Expr::ArrayLiteral { items, .. }
+        | Expr::MathCall { args: items, .. } => items.iter().all(|item| independent(item, name)),
         _ => false,
     }
 }

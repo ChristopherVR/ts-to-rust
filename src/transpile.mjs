@@ -23,7 +23,10 @@ const bitwise = new Map([[K.AmpersandToken, '&'], [K.BarToken, '|'], [K.CaretTok
   [K.GreaterThanGreaterThanGreaterThanToken, '>>>']]);
 const strictEquality = new Map([[K.EqualsEqualsEqualsToken, '==='], [K.ExclamationEqualsEqualsToken, '!==']]);
 const logical = new Map([[K.AmpersandAmpersandToken, '&&'], [K.BarBarToken, '||']]);
-const mathMethods = new Set(['floor', 'ceil', 'abs', 'sqrt', 'trunc', 'round', 'sign']);
+const mathMethods = new Set(['floor', 'ceil', 'abs', 'sqrt', 'trunc', 'round', 'sign',
+  // Computed as V8 does (native/src/math_ops.rs).
+  'sin', 'cos', 'tan', 'asin', 'acos', 'atan', 'sinh', 'cosh', 'tanh', 'asinh', 'acosh', 'atanh',
+  'exp', 'expm1', 'log', 'log1p', 'log2', 'log10']);
 const decoderLabels = new Map([['utf-8', 'utf8'], ['utf-16le', 'utf16le'], ['utf-16be', 'utf16be']]);
 const extrema = new Set(['min', 'max']);
 // The global properties of a realm with only ECMAScript built-ins (see `hostTypeof`).
@@ -2238,6 +2241,9 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
           }
           if (extrema.has(name) && args.every(arg => arg.type === 'f64')) {
             return { type: 'f64', ir: { kind: 'extremum', op: name, args: args.map(arg => arg.ir) } };
+          }
+          if ((name === 'atan2' && args.length === 2 || name === 'hypot') && args.every(arg => arg.type === 'f64')) {
+            return { type: 'f64', ir: { kind: 'mathcall', name, args: args.map(arg => arg.ir) } };
           }
         }
       }
