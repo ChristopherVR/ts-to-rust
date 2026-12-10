@@ -178,7 +178,7 @@ impl<'m> Emitter<'m> {
     }
 
     /// A field of a hierarchy by its IR name: its type, Rust name, and declaring class.
-    fn class_field(&self, root: &str, name: &str) -> Result<(Scalar, String, &'m str)> {
+    pub(super) fn class_field(&self, root: &str, name: &str) -> Result<(Scalar, String, &'m str)> {
         for class in &self.class_order {
             let info = &self.classes[class];
             if info.root != root {
@@ -609,19 +609,12 @@ impl<'m> Emitter<'m> {
     }
 
     /// `value instanceof class`, reading the object's variant under a brief lock.
-    pub(super) fn instance_of(&self, value: &Expr, class: &str, scope: &Scopes) -> Result<String> {
-        let ty = self.expression_type(value, scope)?;
-        let (handle, optional) = match ty.defined() {
-            Some(inner) => (inner, true),
-            None => (ty, false),
-        };
-        let Some(root) = handle.class_name() else {
-            return invalid("instanceof requires an object");
-        };
+    /// The closure testing an object of the hierarchy `root` for being an instance of `class`.
+    pub(super) fn instance_test(&self, root: &str, class: &str) -> Result<String> {
         let Some(info) = self.classes.get(class) else {
             return invalid(format!("unknown class {class}"));
         };
-        let variants = self.variants(&root);
+        let variants = self.variants(root);
         let matching = if info.root == root {
             variants
                 .iter()
@@ -631,13 +624,25 @@ impl<'m> Emitter<'m> {
         } else {
             Vec::new()
         };
-        let test = if matching.is_empty() {
+        Ok(if matching.is_empty() {
             "|_| false".to_owned()
         } else if matching.len() == variants.len() {
             "|_| true".to_owned()
         } else {
             format!("|o| ::core::matches!(o, {})", matching.join(" | "))
+        })
+    }
+
+    pub(super) fn instance_of(&self, value: &Expr, class: &str, scope: &Scopes) -> Result<String> {
+        let ty = self.expression_type(value, scope)?;
+        let (handle, optional) = match ty.defined() {
+            Some(inner) => (inner, true),
+            None => (ty, false),
         };
+        let Some(root) = handle.class_name() else {
+            return invalid("instanceof requires an object");
+        };
+        let test = self.instance_test(&root, class)?;
         if optional {
             let input = match self.place(value, scope)? {
                 Some((place, _)) => format!("{place}.as_ref()"),
@@ -693,7 +698,7 @@ impl<'m> Emitter<'m> {
 
     /// `Err(Error::object(name, message, object))` for `throw object`.
     pub(super) fn thrown_object(&self, value: &Expr, scope: &Scopes) -> Result<String> {
-        if !self.current_fallible.get() || !self.throws {
+        if !(self.current_fallible.get() || self.catching()) || !self.throws {
             return invalid("throw outside a fallible function");
         }
         let ty = self.expression_type(value, scope)?;

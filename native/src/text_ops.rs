@@ -291,6 +291,50 @@ mod __tsr_text_ops {
     }
 
     // @end-helper
+    // @helper repeat_checked
+    /// `repeat` with JavaScript's RangeErrors: `Err(Some(count))` for a negative or infinite
+    /// count, `Err(None)` for a result longer than V8's maximum string length.
+    pub(super) fn repeat_checked(text: &[u16], count: f64) -> Result<Vec<u16>, Option<f64>> {
+        let times = integer(count);
+        if times < 0.0 || times == f64::INFINITY {
+            return Err(Some(count));
+        }
+        if text.is_empty() || times == 0.0 {
+            return Ok(Vec::new());
+        }
+        if text.len() as f64 * times > 536_870_888.0 {
+            return Err(None);
+        }
+        Ok(text.repeat(times as usize))
+    }
+
+    // @end-helper
+    // @helper pad_checked
+    /// `padStart` / `padEnd` with JavaScript's RangeError for a result longer than V8's maximum
+    /// string length.
+    pub(super) fn pad_checked(
+        text: &[u16],
+        length: f64,
+        fill: &[u16],
+        start: bool,
+    ) -> Result<Vec<u16>, Option<f64>> {
+        let length = integer(length);
+        if length <= text.len() as f64 || fill.is_empty() {
+            return Ok(text.to_vec());
+        }
+        if length > 536_870_888.0 {
+            return Err(None);
+        }
+        let missing = length as usize - text.len();
+        let padding: Vec<u16> = fill.iter().copied().cycle().take(missing).collect();
+        Ok(if start {
+            [padding.as_slice(), text].concat()
+        } else {
+            [text, padding.as_slice()].concat()
+        })
+    }
+
+    // @end-helper
     // @helper last_index_of
     pub(super) fn last_index_of(text: &[u16], needle: &[u16], position: f64) -> f64 {
         let position = if position.is_nan() {

@@ -1,4 +1,5 @@
 mod classes;
+mod errors;
 
 use crate::CompileError;
 use crate::effects::fallible_functions;
@@ -141,6 +142,16 @@ pub(crate) struct Emitter<'m> {
     declared: RefCell<HashSet<String>>,
     /// The current function declares such locals.
     declares: std::cell::Cell<bool>,
+    /// `try` statements (by address) whose block can fail.
+    fallible_tries: HashSet<usize>,
+    /// The module has a `try` statement: built-in RangeErrors fail instead of panicking.
+    catches: bool,
+    /// Enclosing loops, callbacks and `try` blocks of the current function, innermost last.
+    frames: RefCell<Vec<errors::Frame>>,
+    /// Numbers for `try` statements and loop names.
+    try_labels: std::cell::Cell<usize>,
+    /// Catch bindings in scope, by emitted name.
+    caught: RefCell<HashSet<String>>,
 }
 
 /// How a function-valued local is held in Rust.
@@ -299,6 +310,11 @@ impl<'m> Emitter<'m> {
             class_order,
             declared: RefCell::default(),
             declares: std::cell::Cell::new(false),
+            fallible_tries: failing.tries,
+            catches: failing.catches,
+            frames: RefCell::default(),
+            try_labels: std::cell::Cell::new(0),
+            caught: RefCell::default(),
         };
         for record in &module.records {
             emitter.record(&record.name, &mut Vec::new())?;
@@ -429,7 +445,12 @@ impl<'m> Emitter<'m> {
                 );
             }
         }
-        Ok(emitter.output.into_inner())
+        let mut output = emitter.output.into_inner();
+        if output.contains("__tsr_catch!(") {
+            let header = output.find('\n').map_or(0, |index| index + 1);
+            output.insert_str(header, errors::CATCH_MACRO);
+        }
+        Ok(output)
     }
 
     /// Checks that every record a type mentions exists, and that a record does not contain
@@ -591,7 +612,7 @@ impl<'m> Emitter<'m> {
                 }
                 // JavaScript returns `undefined` when control reaches the end of the body.
                 let void = *result == Scalar::Void;
-                let falls_through = !void && !guarantees_return(body);
+                let falls_through = !void && !self.leaves(body);
                 if falls_through && result.defined().is_none() {
                     return invalid(format!("missing guaranteed return in function {name}"));
                 }
@@ -705,7 +726,7 @@ impl<'m> Emitter<'m> {
                 }
                 if void {
                     self.statements(body, &mut scope, *result, 1, Loop::Outside)?;
-                    if self.current_fallible.get() && !guarantees_return(body) {
+                    if self.current_fallible.get() && !self.leaves(body) {
                         self.line(1, "::core::result::Result::Ok(())");
                     }
                 } else if falls_through {
@@ -734,6 +755,15 @@ impl<'m> Emitter<'m> {
                     self.output
                         .borrow_mut()
                         .insert_str(header + 1, "#[allow(clippy::needless_option_as_deref)]\n");
+                }
+                // A `try` statement may be the function's last statement (its completions then
+                // `return` in tail position), catch clauses can be a single `if`, and
+                // `__tsr_catch!` diverges inside expressions.
+                if self.output.borrow()[header..].contains("'__tsr_try_") {
+                    self.output.borrow_mut().insert_str(
+                        header + 1,
+                        "#[allow(clippy::needless_return, clippy::collapsible_if, clippy::diverging_sub_expression)]\n",
+                    );
                 }
                 if params.iter().any(|param| param.ty.has_function()) {
                     self.output
@@ -904,9 +934,10 @@ impl<'m> Emitter<'m> {
                     Stmt::ThrowObject { value } => self.thrown_object(value, scope)?,
                     _ => unreachable!("matched a throw"),
                 };
-                if in_callback {
-                    // The error leaves the enclosing function, not just the callback.
-                    self.line(depth, &format!("return {error};"));
+                if in_callback || self.catching() {
+                    // The error leaves the enclosing function (or `try` block), not just the
+                    // callback.
+                    self.line(depth, &self.throw_statement(&error));
                 } else {
                     self.line(depth, &error);
                 }
@@ -950,7 +981,7 @@ impl<'m> Emitter<'m> {
         if !ERRORS.contains(&name) {
             return invalid(format!("unsupported error constructor {name}"));
         }
-        if !self.current_fallible.get() || !self.throws {
+        if !(self.current_fallible.get() || self.catching()) || !self.throws {
             return invalid("throw outside a fallible function");
         }
         let message = self
@@ -1068,33 +1099,33 @@ impl<'m> Emitter<'m> {
             }
             Stmt::Return { value } => {
                 let frame = self.callbacks.borrow().last().copied();
-                if let Some(frame) = frame {
-                    let label = frame.label;
-                    if frame.void {
+                let value = match frame {
+                    Some(frame) if frame.void => {
                         if !matches!(value, Expr::Undefined { .. }) {
                             return invalid("a forEach callback cannot return a value");
                         }
-                        self.line(depth, &format!("break '__tsr_cb_{label};"));
-                    } else {
-                        let expr = self.callback_value(value, scope, result)?;
-                        self.line(depth, &format!("break '__tsr_cb_{label} {expr};"));
+                        None
                     }
-                    return Ok(());
-                }
-                if result == Scalar::Void {
-                    if !matches!(value, Expr::Void) {
-                        return invalid("a function returning nothing cannot return a value");
+                    Some(_) => Some(self.callback_value(value, scope, result)?),
+                    None if result == Scalar::Void => {
+                        if !matches!(value, Expr::Void) {
+                            return invalid("a function returning nothing cannot return a value");
+                        }
+                        None
                     }
-                    let unit = if self.current_fallible.get() {
-                        " ::core::result::Result::Ok(())"
-                    } else {
-                        ""
-                    };
-                    self.line(depth, &format!("return{unit};"));
-                    return Ok(());
-                }
-                let expr = self.return_expression(value, scope, result)?;
-                self.line(depth, &format!("return {expr};"));
+                    None if self.completion_region().is_some() => {
+                        Some(self.return_value(value, scope, result)?)
+                    }
+                    None => {
+                        let expr = self.return_expression(value, scope, result)?;
+                        self.line(depth, &format!("return {expr};"));
+                        return Ok(());
+                    }
+                };
+                let statement = self
+                    .return_jump(value.as_deref())
+                    .unwrap_or_else(|| self.direct_return(value.as_deref()));
+                self.line(depth, &statement);
             }
             Stmt::Expr { value } => {
                 if !matches!(
@@ -1163,8 +1194,11 @@ impl<'m> Emitter<'m> {
                 let condition = self
                     .expression(test, scope)?
                     .expect(Scalar::Bool, "while condition")?;
+                let header = self.output.borrow().len();
                 self.line(depth, &format!("while {condition} {{"));
-                self.block(body, scope, result, depth, Loop::Plain)?;
+                self.loop_body(header, depth, || {
+                    self.block(body, scope, result, depth, Loop::Plain)
+                })?;
                 self.line(depth, "}");
             }
             Stmt::For {
@@ -1254,8 +1288,11 @@ impl<'m> Emitter<'m> {
                     )?;
                     let qualifier = if *mutable { "mut " } else { "" };
                     let name = self.emitted_name(name, scope).to_owned();
+                    let header = self.output.borrow().len();
                     self.line(depth, &format!("for {qualifier}{name} in {items} {{"));
-                    self.block(body, scope, result, depth, Loop::Plain)?;
+                    self.loop_body(header, depth, || {
+                        self.block(body, scope, result, depth, Loop::Plain)
+                    })?;
                     self.line(depth, "}");
                     Ok(())
                 })();
@@ -1279,12 +1316,17 @@ impl<'m> Emitter<'m> {
             )?,
             Stmt::Throw { name, message } => {
                 let error = self.thrown(name, message, scope)?;
-                self.line(depth, &format!("return {error};"));
+                self.line(depth, &self.throw_statement(&error));
             }
             Stmt::ThrowObject { value } => {
                 let error = self.thrown_object(value, scope)?;
-                self.line(depth, &format!("return {error};"));
+                self.line(depth, &self.throw_statement(&error));
             }
+            Stmt::Rethrow { name } => {
+                let statement = self.rethrow(name, scope)?;
+                self.line(depth, &statement);
+            }
+            Stmt::Try { .. } => self.try_statement(node, scope, result, depth, in_loop)?,
             Stmt::Store { target, value } => {
                 let store = self.store(target, value, scope)?;
                 self.line(depth, &store);
@@ -1310,12 +1352,12 @@ impl<'m> Emitter<'m> {
             }
             Stmt::Unreachable => self.line(depth, UNREACHABLE),
             Stmt::Break | Stmt::Continue => {
-                let statement = match (in_loop, node) {
-                    (Loop::Outside, _) => return invalid("loop control outside a loop"),
-                    (Loop::Plain, Stmt::Break) => "break;".to_owned(),
-                    (Loop::Plain, _) => "continue;".to_owned(),
-                    (Loop::Labeled(label), Stmt::Break) => format!("break '__tsr_for_{label};"),
-                    (Loop::Labeled(label), _) => format!("break '__tsr_next_{label};"),
+                let is_break = matches!(node, Stmt::Break);
+                let statement = match self.loop_jump(is_break) {
+                    errors::Jump::Recorded(jump) => jump,
+                    errors::Jump::Loop(crossed) => {
+                        errors::loop_statement(in_loop, is_break, crossed)?
+                    }
                 };
                 self.line(depth, &statement);
             }
@@ -1359,8 +1401,11 @@ impl<'m> Emitter<'m> {
                 "loop {".to_owned()
             };
             if update.is_empty() || !continues(body) {
+                let start = self.output.borrow().len();
                 self.line(depth + 1, &header);
-                self.block(body, scope, result, depth + 1, Loop::Plain)?;
+                self.loop_body(start, depth + 1, || {
+                    self.block(body, scope, result, depth + 1, Loop::Plain)
+                })?;
             } else {
                 let label = self.loop_labels.get();
                 self.loop_labels.set(label + 1);
@@ -1371,7 +1416,9 @@ impl<'m> Emitter<'m> {
                 };
                 self.line(depth + 1, &format!("{outer}{header}"));
                 self.line(depth + 2, &format!("'__tsr_next_{label}: {{"));
-                self.block(body, scope, result, depth + 2, Loop::Labeled(label))?;
+                self.loop_body(0, 0, || {
+                    self.block(body, scope, result, depth + 2, Loop::Labeled(label))
+                })?;
                 self.line(depth + 2, "}");
             }
             self.statements(update, scope, result, depth + 2, Loop::Outside)?;
@@ -1452,15 +1499,20 @@ impl<'m> Emitter<'m> {
                     }
                 },
             };
+            let start = self.output.borrow().len();
             self.line(depth, &header);
             match callback {
-                None => self.statements(body, scope, result, depth + 1, Loop::Plain)?,
+                None => self.loop_body(start, depth, || {
+                    self.statements(body, scope, result, depth + 1, Loop::Plain)
+                })?,
                 Some(label) => {
                     let saved = self.output.replace(String::new());
                     self.callbacks
                         .borrow_mut()
                         .push(CallbackFrame { label, void: true });
-                    let outcome = self.statements(body, scope, result, depth + 2, Loop::Outside);
+                    let outcome = self.callback_frame(|| {
+                        self.statements(body, scope, result, depth + 2, Loop::Outside)
+                    });
                     self.callbacks.borrow_mut().pop();
                     let text = self.output.replace(saved);
                     outcome?;
@@ -1870,7 +1922,7 @@ impl<'m> Emitter<'m> {
         }
         self.check_type(ty, &mut Vec::new())?;
         let void = result == Scalar::Void;
-        let falls_through = !void && !guarantees_return(body);
+        let falls_through = !void && !self.leaves(body);
         if falls_through && result.defined().is_none() {
             return invalid("missing guaranteed return in a closure");
         }
@@ -1913,11 +1965,12 @@ impl<'m> Emitter<'m> {
         );
         let saved_output = self.output.replace(String::new());
         let saved_callbacks = self.callbacks.replace(Vec::new());
+        let saved_frames = self.frames.replace(Vec::new());
         let saved_fallible = self.current_fallible.replace(fallible);
         let outcome = (|| {
             if void {
                 self.statements(body, &mut inner, result, 1, Loop::Outside)?;
-                if fallible && !guarantees_return(body) {
+                if fallible && !self.leaves(body) {
                     self.line(1, "::core::result::Result::Ok(())");
                 }
             } else if falls_through {
@@ -1939,6 +1992,7 @@ impl<'m> Emitter<'m> {
         })();
         self.current_fallible.set(saved_fallible);
         self.callbacks.replace(saved_callbacks);
+        self.frames.replace(saved_frames);
         self.captured.borrow_mut().pop();
         let text = self.output.replace(saved_output);
         outcome?;
@@ -2299,17 +2353,19 @@ impl<'m> Emitter<'m> {
             .push(CallbackFrame { label, void });
         // A body ending in `return` is written with tail expressions, like a function body.
         let tail = !void && returns_in_tail(&callback.body);
-        let outcome = if tail {
-            self.tail(&callback.body, &mut inner, callback.result, depth + 3)
-        } else {
-            self.statements(
-                &callback.body,
-                &mut inner,
-                callback.result,
-                depth + 3,
-                Loop::Outside,
-            )
-        };
+        let outcome = self.callback_frame(|| {
+            if tail {
+                self.tail(&callback.body, &mut inner, callback.result, depth + 3)
+            } else {
+                self.statements(
+                    &callback.body,
+                    &mut inner,
+                    callback.result,
+                    depth + 3,
+                    Loop::Outside,
+                )
+            }
+        });
         self.callbacks.borrow_mut().pop();
         let body = self.output.replace(saved);
         outcome?;
@@ -2338,7 +2394,7 @@ impl<'m> Emitter<'m> {
         };
         let block = if void {
             format!("{labeled}{{\n{body}{pad2}}}")
-        } else if tail {
+        } else if tail || self.leaves(&callback.body) {
             format!(
                 "let {value}: {} = {labeled}{{\n{body}{pad2}}};",
                 callback.result
@@ -2411,16 +2467,36 @@ impl<'m> Emitter<'m> {
         let direct = match bare {
             Expr::DecodeText { fatal, .. } => *fatal,
             Expr::DataViewRead { .. } => true,
+            Expr::TextOp { op, input, args } => {
+                self.catches
+                    && self.current_fallible.get()
+                    && crate::effects::text_op_throws(*op, input, args)
+            }
             Expr::Call { name, .. } => self.fallible.contains(name.as_str()),
             Expr::Invoke { callee, .. } => self.callee(callee, scope)?.2,
             _ => false,
         };
-        if direct {
+        // Inside a `try` block the failure is caught, so the value cannot be returned as is.
+        if direct && !self.catching() {
             return self
                 .render_with_effect(bare, scope, false, false)?
                 .expect(result, "fallible return");
         }
-        let value = if result.is_collection() {
+        let value = self.return_value(expression, scope, result)?;
+        if self.current_fallible.get() {
+            Ok(format!("::core::result::Result::Ok({value})"))
+        } else {
+            Ok(value)
+        }
+    }
+
+    /// A returned value, without the `Ok` of a fallible function.
+    fn return_value(&self, expression: &Expr, scope: &Scopes, result: Scalar) -> Result<String> {
+        let mut bare = expression;
+        while let Expr::Group { value } = bare {
+            bare = value;
+        }
+        Ok(if result.is_collection() {
             match bare {
                 Expr::Variable { name }
                     if scope
@@ -2450,12 +2526,7 @@ impl<'m> Emitter<'m> {
         } else {
             self.expression(expression, scope)?
                 .expect(result, "return value")?
-        };
-        if self.current_fallible.get() {
-            Ok(format!("::core::result::Result::Ok({value})"))
-        } else {
-            Ok(value)
-        }
+        })
     }
 
     /// Borrow an array expression as a slice: a parameter is already one, an owned local is
@@ -2842,6 +2913,42 @@ impl<'m> Emitter<'m> {
                     T::ParseInt => &["parse_int", "text_space", "text_vec"],
                     T::ParseFloat => &["parse_float", "text_space"],
                 };
+                if matches!(op, T::Repeat | T::PadStart | T::PadEnd)
+                    && self.catches
+                    && (self.current_fallible.get() || self.catching())
+                    && crate::effects::text_op_throws(*op, input, args)
+                {
+                    // In a module that catches errors, the RangeError fails like a throw.
+                    let call = if matches!(op, T::Repeat) {
+                        self.require_helpers(&[
+                            "repeat_checked",
+                            "text_integer",
+                            "text_vec",
+                            "number_text",
+                        ]);
+                        format!(
+                            "self::{module}::repeat_checked({view}, {}).map_err(|count| self::__tsr_error::Error::range(count.map(self::{}::number_text)))",
+                            number(0, "0.0_f64")?,
+                            self.int_module()
+                        )
+                    } else {
+                        self.require_helpers(&["pad_checked", "text_integer", "text_vec"]);
+                        format!(
+                            "self::{module}::pad_checked({view}, {}, {}, {}).map_err(|_| self::__tsr_error::Error::range(::core::option::Option::None))",
+                            number(0, "0.0_f64")?,
+                            text(1, "&[32]")?,
+                            matches!(op, T::PadStart)
+                        )
+                    };
+                    return Ok(Rendered {
+                        ty: Scalar::Text,
+                        rust: if propagate {
+                            self.must_propagate(&call)?
+                        } else {
+                            call
+                        },
+                    });
+                }
                 self.require_helpers(helpers);
                 let (ty, call) = match op {
                     T::Trim => (Scalar::Text, format!("trim({view}, true, true)")),
@@ -3284,20 +3391,19 @@ impl<'m> Emitter<'m> {
                     .zip(&params)
                     .map(|(arg, param)| self.value_argument(arg, *param, scope))
                     .collect::<Result<Vec<_>>>()?;
-                let propagation = if !fallible || !propagate {
-                    ""
-                } else if self.current_fallible.get() {
-                    "?"
-                } else {
-                    return invalid(
-                        "a failing function value is called where errors cannot propagate",
-                    );
+                let finish = |call: String| {
+                    if !fallible || !propagate {
+                        return Ok(call);
+                    }
+                    self.propagated(&call).ok_or_else(|| {
+                        CompileError::InvalidIr(
+                            "a failing function value is called where errors cannot propagate"
+                                .into(),
+                        )
+                    })
                 };
                 if !reused {
-                    (
-                        result,
-                        format!("{callee}({}){propagation}", args.join(", ")),
-                    )
+                    (result, finish(format!("{callee}({})", args.join(", ")))?)
                 } else {
                     if params.iter().any(|param| param.is_composite()) {
                         return invalid(
@@ -3312,10 +3418,8 @@ impl<'m> Emitter<'m> {
                         .zip(&args)
                         .map(|(temp, arg)| format!("let {temp} = {arg}; "))
                         .collect::<String>();
-                    (
-                        result,
-                        format!("{{ {lets}{callee}({}){propagation} }}", temps.join(", ")),
-                    )
+                    let call = finish(format!("{callee}({})", temps.join(", ")))?;
+                    (result, format!("{{ {lets}{call} }}"))
                 }
             }
             Expr::OptionalChain { input, name, then } => {
@@ -3325,6 +3429,10 @@ impl<'m> Emitter<'m> {
             Expr::Load { target } => self.load(target, scope)?,
             Expr::InstanceOf { value, class } => {
                 (Scalar::Bool, self.instance_of(value, class, scope)?)
+            }
+            Expr::Caught { .. } | Expr::CaughtIs { .. } | Expr::CaughtObject { .. } => {
+                let (ty, rust) = self.caught_expression(expr, scope)?;
+                (ty, wrap(rust))
             }
             Expr::Mutate { target, op, args } => self.mutate(target, *op, args, scope)?,
             Expr::Copy { name } => {
@@ -3742,17 +3850,19 @@ impl<'m> Emitter<'m> {
                             .expect(param.ty, "call argument")
                     })
                     .collect::<Result<Vec<_>>>()?;
-                let propagation = if !self.fallible.contains(name.as_str()) || !propagate {
-                    ""
-                } else if self.current_fallible.get() {
-                    "?"
+                let fallible = self.fallible.contains(name.as_str());
+                let name = &self.emitted_globals[name.as_str()];
+                let call = format!("{name}({})", args.join(", "));
+                let call = if !fallible || !propagate {
+                    call
+                } else if let Some(propagated) = self.propagated(&call) {
+                    propagated
                 } else {
                     // Only module data reaches here: JavaScript would throw while loading the
                     // module, so the first use of the data panics instead.
-                    ".unwrap_or_else(|error| ::core::panic!(\"{error}\"))"
+                    format!("{call}.unwrap_or_else(|error| ::core::panic!(\"{{error}}\"))")
                 };
-                let name = &self.emitted_globals[name.as_str()];
-                (*result, format!("{name}({}){propagation}", args.join(", ")))
+                (*result, call)
             }
             Expr::TextLiteral { units } => (Scalar::Text, format!("::std::vec!{units:?}")),
             Expr::NumberText { value } => {
@@ -3896,7 +4006,17 @@ impl<'m> Emitter<'m> {
                     Encoding::Utf16Be => "UTF16_BE",
                 };
                 self.require_helpers(&[encoding]);
-                let convert = if *fatal && self.data_view && !self.throws {
+                let convert = if *fatal && self.catches {
+                    // The JavaScript error a `catch` sees.
+                    let label = match encoding {
+                        "UTF8" => "utf-8",
+                        "UTF16_LE" => "utf-16le",
+                        _ => "utf-16be",
+                    };
+                    format!(
+                        ".map_err(|_| self::__tsr_error::Error::new(\"TypeError\", \"The encoded data was not valid for encoding {label}\".encode_utf16().collect()))"
+                    )
+                } else if *fatal && self.data_view && !self.throws {
                     self.require_helpers(&["data_view_malformed_text"]);
                     format!(
                         ".map_err(|_| self::{}::ReadError::MalformedText)",
@@ -3905,18 +4025,23 @@ impl<'m> Emitter<'m> {
                 } else {
                     String::new()
                 };
-                let (method, propagation) = if *fatal {
+                let method = if *fatal {
                     self.require_helpers(&["fatal_decode"]);
-                    ("fatal", if propagate { "?" } else { "" })
+                    "fatal"
                 } else {
                     self.require_helpers(&["replacement_decode"]);
-                    ("replacement", "")
+                    "replacement"
                 };
+                let call = format!(
+                    "self::{helper}::{method}({input}, self::{helper}::Encoding::{encoding}, {keep_bom}){convert}"
+                );
                 (
                     Scalar::Text,
-                    format!(
-                        "self::{helper}::{method}({input}, self::{helper}::Encoding::{encoding}, {keep_bom}){convert}{propagation}"
-                    ),
+                    if *fatal && propagate {
+                        self.must_propagate(&call)?
+                    } else {
+                        call
+                    },
                 )
             }
             Expr::DataView { input } => (
@@ -3944,12 +4069,16 @@ impl<'m> Emitter<'m> {
                     .expression(little, scope)?
                     .expect(Scalar::Bool, "DataView endianness")?;
                 let helper = self.data_view_module();
-                let propagation = if propagate { "?" } else { "" };
+                let call = format!(
+                    "self::{helper}::read::<{width}>({input}, {index}, {little}, {signed})"
+                );
                 (
                     Scalar::F64,
-                    format!(
-                        "self::{helper}::read::<{width}>({input}, {index}, {little}, {signed}){propagation}"
-                    ),
+                    if propagate {
+                        self.must_propagate(&call)?
+                    } else {
+                        call
+                    },
                 )
             }
             Expr::ByteSubarray { input, args } => {
@@ -4262,6 +4391,19 @@ pub mod __tsr_error {
             Self { name: name.encode_utf16().collect(), message, value: ::core::option::Option::None }
         }
 
+        /// A `RangeError` of a built-in string operation: an invalid `repeat` count (given as
+        /// text), or a result longer than JavaScript strings can be.
+        pub fn range(count: ::core::option::Option<::std::vec::Vec<u16>>) -> Self {
+            let mut message: ::std::vec::Vec<u16> = match count {
+                ::core::option::Option::Some(_) => "Invalid count value: ",
+                ::core::option::Option::None => "Invalid string length",
+            }
+            .encode_utf16()
+            .collect();
+            message.extend(count.unwrap_or_default());
+            Self::new("RangeError", message)
+        }
+
         /// A thrown object with the `name` and `message` it had when it was thrown.
         pub fn object<T: ::core::any::Any + ::core::marker::Send + ::core::marker::Sync>(
             name: ::std::vec::Vec<u16>,
@@ -4277,6 +4419,16 @@ pub mod __tsr_error {
             ::core::fmt::Write::write_char(f, c.unwrap_or(::core::char::REPLACEMENT_CHARACTER))?;
         }
         Ok(())
+    }
+
+    /// `Error.prototype.toString` of a name and a message.
+    pub fn text(name: &[u16], message: &[u16]) -> ::std::vec::Vec<u16> {
+        let mut text = name.to_vec();
+        if !name.is_empty() && !message.is_empty() {
+            text.extend([58, 32]);
+        }
+        text.extend_from_slice(message);
+        text
     }
 
     impl ::core::fmt::Display for Error {
@@ -4381,23 +4533,24 @@ fn standardized_name(name: &str, is_const: bool) -> String {
     output
 }
 
-fn guarantees_return(body: &[Stmt]) -> bool {
-    body.iter().any(|statement| match statement {
-        Stmt::Return { .. } | Stmt::Throw { .. } | Stmt::ThrowObject { .. } | Stmt::Unreachable => {
-            true
-        }
-        Stmt::If {
-            yes, no: Some(no), ..
-        } => guarantees_return(yes) && guarantees_return(no),
-        _ => false,
-    })
-}
-
 /// Whether `body` has a `continue` (or `break`) that targets this loop rather than a nested one.
 fn loop_control(body: &[Stmt], target: fn(&Stmt) -> bool) -> bool {
     body.iter().any(|statement| match statement {
         Stmt::If { yes, no, .. } => {
             loop_control(yes, target) || no.as_deref().is_some_and(|no| loop_control(no, target))
+        }
+        Stmt::Try {
+            body,
+            handler,
+            finally,
+        } => {
+            loop_control(body, target)
+                || handler
+                    .as_ref()
+                    .is_some_and(|handler| loop_control(&handler.body, target))
+                || finally
+                    .as_deref()
+                    .is_some_and(|finally| loop_control(finally, target))
         }
         other => target(other),
     })

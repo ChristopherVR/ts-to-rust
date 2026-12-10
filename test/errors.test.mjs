@@ -108,7 +108,6 @@ test('throwing anything but a built-in error fails closed', t => {
   for (const [source, message] of [
     ['export function f(): number { throw "oops"; }', /built-in error/u],
     ['export function f(): number { throw new Error("a", { cause: 1 }); }', /cause/u],
-    ['export function f(): number { try { return 1; } catch { return 2; } }', /unsupported/u],
   ]) {
     write('entry.ts', source);
     const result = compile();

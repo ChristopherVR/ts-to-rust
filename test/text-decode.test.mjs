@@ -156,7 +156,6 @@ test('inline and cached fatal/replacement decoders preserve JS results and error
 
 test('unsupported decoder behavior fails without replacing valid native source', async t => {
   for (const [label, setup, expression, expected] of [
-    ['try catch', '', 'false ? "" : ""', /unsupported statement: TryStatement/u],
     ['streaming', '', "new TextDecoder('utf-8').decode(bytes, {stream: true})", /one-shot/u],
     ['other label', '', "new TextDecoder('windows-1252').decode(bytes)", /literal encoding/u],
     ['dynamic options', 'const keep = true;', "new TextDecoder('utf-8', { ignoreBOM: keep }).decode(bytes)", /options must be literal boolean/u],
@@ -164,9 +163,7 @@ test('unsupported decoder behavior fails without replacing valid native source',
     ['exported decoder', 'export const decoder = new TextDecoder();', 'decoder.decode(bytes)', /must remain private/u],
   ]) await t.test(label, child => {
     const { root, write, compile } = workspace(child);
-    const body = label === 'try catch'
-      ? 'try { return new TextDecoder("utf-8", { fatal: true }).decode(bytes); } catch { return ""; }'
-      : 'return ' + expression + ';';
+    const body = 'return ' + expression + ';';
     write('entry.ts', setup + ' export function f(bytes: Uint8Array): string { ' + body + ' }');
     write('generated.rs', 'previous valid output');
     const result = compile();

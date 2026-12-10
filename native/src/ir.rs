@@ -633,6 +633,46 @@ pub(crate) enum Expr {
         #[serde(default)]
         args: Vec<Expr>,
     },
+    /// `error.message`, `error.name` or `String(error)` of the catch binding `name`.
+    Caught {
+        name: String,
+        part: CaughtPart,
+    },
+    /// `error instanceof X` of the catch binding `name`: a class extending `Error`, or a
+    /// built-in error constructor other than `Error` itself.
+    CaughtIs {
+        name: String,
+        #[serde(default)]
+        class: Option<String>,
+        #[serde(default)]
+        builtin: Option<String>,
+    },
+    /// The catch binding `name`, which TypeScript narrowed (with `instanceof`) to an object of
+    /// a class extending `Error`.
+    CaughtObject {
+        name: String,
+        #[serde(rename = "type")]
+        ty: Scalar,
+    },
+}
+
+/// What is read from a caught error.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq)]
+#[serde(rename_all = "lowercase")]
+pub(crate) enum CaughtPart {
+    Message,
+    Name,
+    /// `Error.prototype.toString`.
+    Text,
+}
+
+/// The `catch` clause of a `try` statement, binding the caught error to `name` when given.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Catch {
+    #[serde(default)]
+    pub name: Option<String>,
+    pub body: Vec<Stmt>,
 }
 
 /// A closure parameter, typed by its function type.
@@ -739,6 +779,19 @@ pub(crate) enum Stmt {
     },
     /// A point no execution reaches (an abstract method no concrete class inherits).
     Unreachable,
+    /// `try { body } catch (name) { .. } finally { .. }`, with a catch clause, a finally block
+    /// or both.
+    Try {
+        body: Vec<Stmt>,
+        #[serde(rename = "catch", default)]
+        handler: Option<Catch>,
+        #[serde(default)]
+        finally: Option<Vec<Stmt>>,
+    },
+    /// `throw error` of the catch binding `name`: the caught error, unchanged.
+    Rethrow {
+        name: String,
+    },
 }
 
 macro_rules! printable {

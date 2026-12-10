@@ -607,6 +607,13 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
     return false;
   }
 
+  function insideCaughtBlock(node) {
+    for (let child = node, parent = node.parent; parent; child = parent, parent = parent.parent) {
+      if (ts.isTryStatement(parent) && parent.catchClause && child === parent.tryBlock) return true;
+    }
+    return false;
+  }
+
   function stripParens(node) {
     while (ts.isParenthesizedExpression(node)) node = node.expression;
     return node;
@@ -1008,6 +1015,20 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
         && !checker.getSymbolAtLocation(node)?.declarations?.some(decl => !program.isSourceFileDefaultLibrary(decl.getSourceFile()))) {
       fail(node, '`arguments` is unsupported');
     }
+    if (ts.isPropertyAccessExpression(node) && caughtBase(node.expression, locals)) {
+      const local = caughtBase(node.expression, locals);
+      const part = node.name.text;
+      if (!q(node) && (part === 'message' || part === 'name')) {
+        return { type: 'text', ir: { kind: 'caught', name: local.name, part } };
+      }
+      // Once narrowed to a class, other members are read from the thrown object.
+      if (!objectOf(valueType(typeAt(stripParens(node.expression))))) {
+        fail(node, 'only the message and name of a caught error are supported');
+      }
+    }
+    if (ts.isIdentifier(node) && locals.get(checker.getSymbolAtLocation(node))?.caught) {
+      return caughtValue(node, locals.get(checker.getSymbolAtLocation(node)));
+    }
     if (ts.isPropertyAccessExpression(node) || ts.isElementAccessExpression(node) || ts.isCallExpression(node)
         || ts.isNonNullExpression(node)) {
       const chained = optionalChain(node, locals);
@@ -1099,7 +1120,12 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
     }
     if (ts.isNonNullExpression(node)) {
       const value = expression(node.expression, locals);
-      if (definedOf(value.type)) return { type: definedOf(value.type), ir: { kind: 'unwrap', value: value.ir } };
+      if (definedOf(value.type)) {
+        // The native code panics where JavaScript continues with `undefined` (and may throw a
+        // TypeError later); a catch clause could observe the difference.
+        if (insideCaughtBlock(node)) fail(node, 'a non-null assertion inside a try block with a catch clause is unsupported');
+        return { type: definedOf(value.type), ir: { kind: 'unwrap', value: value.ir } };
+      }
       return value;
     }
     if (isUndefined(node)) return { type: 'undefined', ir: null };
@@ -2454,6 +2480,12 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
   // ECMAScript ToString for the values string concatenation and templates accept.
   function toText(value, node) {
     if (value.type === 'text') return value.ir;
+    if (value.type === 'caught' || value.ir?.kind === 'caughtobject') {
+      if (errorRoot && classList.some(info => extendsClass(info, errorRoot) && info.members.has('toString'))) {
+        fail(node, 'converting a caught error to a string with an overridden toString is unsupported');
+      }
+      return { kind: 'caught', name: value.ir.name, part: 'text' };
+    }
     if (value.type === 'f64') return { kind: 'numbertext', value: value.ir };
     if (value.type === 'bool') {
       const text = word => ({ kind: 'textliteral', units: Array.from(word, char => char.charCodeAt(0)) });
@@ -2842,6 +2874,71 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
     return chain ?? [];
   }
 
+  // `try { } catch (e) { } finally { }`. The catch binding is not a general value: it supports
+  // `e.message`, `e.name`, `String(e)` (and templates or concatenation), `e instanceof X`,
+  // `throw e`, and reads narrowed by `instanceof` to a class extending Error.
+  function tryIr(node, locals, result, inLoop) {
+    const lower = (statements, scope) => lowerList(statements, scope, result, inLoop);
+    const ir = { kind: 'try', body: lower(node.tryBlock.statements, new Map(locals)) };
+    if (node.catchClause) {
+      const scope = new Map(locals);
+      const declaration = node.catchClause.variableDeclaration;
+      const handler = {};
+      if (declaration) {
+        if (!ts.isIdentifier(declaration.name)) fail(declaration.name, 'destructuring a caught error is unsupported');
+        handler.name = bindLocal(declaration.name, { type: 'caught', caught: true }, scope).name;
+      }
+      handler.body = lower(node.catchClause.block.statements, scope);
+      ir.catch = handler;
+    }
+    if (node.finallyBlock) ir.finally = lower(node.finallyBlock.statements, new Map(locals));
+    return ir;
+  }
+
+  // The catch binding a read of `node` names. Parentheses, `!` and assertions to `Error`, `any`
+  // or `unknown` are looked through.
+  function caughtBase(node, locals) {
+    for (;;) {
+      node = stripParens(node);
+      if (ts.isNonNullExpression(node)) node = node.expression;
+      else if (ts.isAsExpression(node) || ts.isTypeAssertionExpression(node)) {
+        const target = checker.getTypeAtLocation(node);
+        const builtinError = target.symbol?.name === 'Error' && target.symbol.declarations?.every(
+          decl => program.isSourceFileDefaultLibrary(decl.getSourceFile()));
+        if (!(target.flags & (ts.TypeFlags.Any | ts.TypeFlags.Unknown)) && !builtinError) return undefined;
+        node = node.expression;
+      } else break;
+    }
+    if (!ts.isIdentifier(node)) return undefined;
+    const local = locals.get(checker.getSymbolAtLocation(node));
+    return local?.caught ? local : undefined;
+  }
+
+  // A read of the catch binding as a value: an object once narrowed to a compiled class,
+  // otherwise a value only `toText` accepts (`String(e)`, templates and concatenation).
+  function caughtValue(node, local) {
+    const type = valueType(checker.getTypeAtLocation(node));
+    if (objectOf(type)) {
+      if (!errorRoot || classOf(type) !== errorRoot.name) fail(node, 'a caught error can only be an object of a class extending Error');
+      return { type, ir: { kind: 'caughtobject', name: local.name, type } };
+    }
+    let child = node;
+    while (ts.isParenthesizedExpression(child.parent) || ts.isNonNullExpression(child.parent)
+        || (ts.isAsExpression(child.parent) || ts.isTypeAssertionExpression(child.parent)) && caughtBase(child.parent, new Map([[checker.getSymbolAtLocation(node), local]]))) {
+      child = child.parent;
+    }
+    const parent = child.parent;
+    const converted = ts.isTemplateSpan(parent)
+      || ts.isCallExpression(parent) && ts.isIdentifier(parent.expression) && parent.expression.text === 'String'
+        && builtin(parent.expression) && parent.arguments[0] === child
+      || ts.isBinaryExpression(parent) && (parent.operatorToken.kind === K.PlusToken
+        || parent.operatorToken.kind === K.PlusEqualsToken && parent.right === child);
+    if (!converted) {
+      fail(node, 'a caught error can only be used through message, name, String(error), instanceof or throw');
+    }
+    return { type: 'caught', ir: { kind: 'caughtvalue', name: local.name }, caught: local };
+  }
+
   // Lower a statement list, stopping after a statement that always leaves it: what follows
   // is unreachable (a decided typeof test can make it so) and may be mistyped for this instance.
   function lowerList(statements, locals, result, inLoop) {
@@ -2849,7 +2946,7 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
     for (const statement of statements) {
       const ir = statementsIr(statement, locals, result, inLoop);
       lowered.push(...ir);
-      if (ir.some(item => ['return', 'throw', 'break', 'continue'].includes(item.kind))) break;
+      if (ir.some(item => ['return', 'throw', 'throwobject', 'rethrow', 'break', 'continue'].includes(item.kind))) break;
     }
     return lowered;
   }
@@ -2948,9 +3045,12 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
     }
     if (ts.isSwitchStatement(node)) return switchIr(node, locals, result, inLoop);
     if (ts.isFunctionDeclaration(node) && node.name && node.body) return [localClosure(node.name, node, locals)];
+    if (ts.isTryStatement(node)) return [tryIr(node, locals, result, inLoop)];
     if (ts.isThrowStatement(node)) {
       // `throw new Error(message)`: the function returns Err; callers propagate it.
       const thrown = node.expression;
+      const caught = thrown && ts.isIdentifier(stripParens(thrown)) && locals.get(checker.getSymbolAtLocation(stripParens(thrown)));
+      if (caught?.caught) return [{ kind: 'rethrow', name: caught.name }];
       if (thrown && objectOf(valueType(typeAt(thrown)))) {
         const value = expression(thrown, locals);
         if (!errorRoot || classOf(value.type) !== errorRoot.name) fail(node, 'only objects of classes extending Error can be thrown');
@@ -3536,6 +3636,18 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
 
   function instanceOfIr(node, locals) {
     const right = stripParens(node.right);
+    const caught = caughtBase(node.left, locals);
+    if (caught) {
+      // Every caught value is an Error (only errors can be thrown).
+      if (ts.isIdentifier(right) && right.text === 'Error' && builtin(right)) return { type: 'bool', ir: TRUE };
+      const errors = ['TypeError', 'RangeError', 'SyntaxError', 'ReferenceError', 'EvalError', 'URIError'];
+      if (ts.isIdentifier(right) && errors.includes(right.text) && builtin(right)) {
+        return { type: 'bool', ir: { kind: 'caughtis', name: caught.name, builtin: right.text } };
+      }
+      const info = (ts.isIdentifier(right) || ts.isPropertyAccessExpression(right)) && classBySymbol.get(targetSymbol(right));
+      if (!info) fail(node.right, 'instanceof on a caught error requires an error class');
+      return { type: 'bool', ir: { kind: 'caughtis', name: caught.name, class: info.name } };
+    }
     let info = (ts.isIdentifier(right) || ts.isPropertyAccessExpression(right)) && classBySymbol.get(targetSymbol(right));
     if (!info && ts.isIdentifier(right) && right.text === 'Error' && builtin(right) && errorRoot) info = errorRoot;
     if (!info) fail(node.right, 'instanceof requires a class declared in the compiled modules');

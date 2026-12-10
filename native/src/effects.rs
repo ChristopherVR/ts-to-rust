@@ -1,4 +1,4 @@
-use crate::ir::{Expr, Item, Module, Stmt, Target};
+use crate::ir::{Expr, Item, Module, Stmt, Target, TextOp};
 use std::collections::{HashMap, HashSet};
 
 /// Which functions, function-typed parameters and closures can fail.
@@ -8,6 +8,21 @@ pub(crate) struct Fallible<'a> {
     pub params: HashSet<(&'a str, usize)>,
     /// Closures (by the address of their `Expr::Closure`) whose body can fail.
     pub closures: HashSet<usize>,
+    /// `try` statements (by the address of their `Stmt::Try`) whose block can fail.
+    pub tries: HashSet<usize>,
+    /// The module has a `try` statement: built-in operations that throw a `RangeError` in
+    /// JavaScript (such as `repeat` with a negative count) fail instead of panicking, so a
+    /// `catch` can observe them.
+    pub catches: bool,
+}
+
+/// The failure facts of a `try` block, a body of its own.
+struct TryBlock<'a> {
+    address: usize,
+    fatal: bool,
+    calls: Vec<&'a str>,
+    invoked: Vec<&'a str>,
+    chains: Vec<(&'a str, &'a str)>,
 }
 
 #[derive(Default)]
@@ -27,6 +42,14 @@ struct Effects<'a> {
     passed: Vec<(&'a str, usize, &'a Expr)>,
     /// Closures in this body (not nested in other closures), with the local they are bound to.
     closures: Vec<(Option<&'a str>, &'a Expr)>,
+    /// Built-in RangeErrors fail (the module catches errors).
+    range_errors: bool,
+    /// The body has a `try` statement (also inside closures).
+    has_try: bool,
+    /// `try` blocks in this body (not nested in closures).
+    tries: Vec<TryBlock<'a>>,
+    /// Names called as function values inside `try` blocks whose errors are caught.
+    caught_invoked: Vec<&'a str>,
 }
 
 /// Every local name a body reads or writes.
@@ -55,6 +78,7 @@ pub(crate) fn function_value_uses(body: &[Stmt]) -> HashSet<&str> {
     let mut effects = Effects::default();
     effects.statements(body);
     let mut names: HashSet<&str> = effects.invoked.into_iter().collect();
+    names.extend(effects.caught_invoked);
     names.extend(effects.chains.iter().map(|(_, input)| *input));
     names.extend(
         effects
@@ -94,10 +118,95 @@ fn function_value(arg: &Expr) -> Option<&Expr> {
     }
 }
 
+/// Whether a string operation throws a `RangeError` in JavaScript for some input: a `repeat`
+/// count or `padStart`/`padEnd` length that is not a literal proved to be in range.
+pub(crate) fn text_op_throws(op: TextOp, input: &Expr, args: &[Expr]) -> bool {
+    // V8's maximum string length.
+    const LIMIT: f64 = 536_870_888.0;
+    let literal = |arg: Option<&Expr>| match arg {
+        None => Some(0.0),
+        Some(Expr::Literal { value, .. }) => value.parse::<f64>().ok(),
+        Some(_) => None,
+    };
+    match op {
+        TextOp::PadStart | TextOp::PadEnd => {
+            !literal(args.first()).is_some_and(|length| length.is_nan() || length <= LIMIT)
+        }
+        TextOp::Repeat => !literal(args.first()).is_some_and(|count| {
+            let count = if count.is_nan() { 0.0 } else { count.trunc() };
+            let length = match input {
+                Expr::TextLiteral { units } => units.len() as f64,
+                _ => LIMIT,
+            };
+            count == 0.0 || (count > 0.0 && count * length <= LIMIT)
+        }),
+        _ => false,
+    }
+}
+
 impl<'a> Effects<'a> {
+    fn nested(&self) -> Self {
+        Self {
+            range_errors: self.range_errors,
+            ..Self::default()
+        }
+    }
+
+    /// Takes in the facts of a `try` block; its failures count only when no `catch` handles
+    /// them.
+    fn absorb(&mut self, inner: Self, caught: bool) {
+        self.names.extend(inner.names);
+        self.assigned.extend(inner.assigned);
+        self.chains.extend(inner.chains);
+        self.passed.extend(inner.passed);
+        self.closures.extend(inner.closures);
+        self.tries.extend(inner.tries);
+        self.caught_invoked.extend(inner.caught_invoked);
+        self.data_view |= inner.data_view;
+        self.throws |= inner.throws;
+        self.has_try |= inner.has_try;
+        if caught {
+            self.caught_invoked.extend(inner.invoked);
+        } else {
+            self.fatal |= inner.fatal;
+            self.calls.extend(inner.calls);
+            self.invoked.extend(inner.invoked);
+        }
+    }
+
     fn statements(&mut self, statements: &'a [Stmt]) {
         for statement in statements {
             match statement {
+                Stmt::Try {
+                    body,
+                    handler,
+                    finally,
+                } => {
+                    self.has_try = true;
+                    self.throws = true;
+                    let mut inner = self.nested();
+                    inner.statements(body);
+                    let block = TryBlock {
+                        address: std::ptr::from_ref(statement) as usize,
+                        fatal: inner.fatal,
+                        calls: inner.calls.clone(),
+                        invoked: inner.invoked.clone(),
+                        chains: inner.chains.clone(),
+                    };
+                    self.tries.push(block);
+                    self.absorb(inner, handler.is_some());
+                    if let Some(handler) = handler {
+                        self.statements(&handler.body);
+                    }
+                    if let Some(finally) = finally {
+                        self.statements(finally);
+                    }
+                }
+                Stmt::Rethrow { name } => {
+                    self.names.insert(name);
+                    self.fatal = true;
+                    self.throws = true;
+                }
                 Stmt::Assign { name, value, .. } => {
                     self.names.insert(name);
                     self.assigned.insert(name);
@@ -187,8 +296,9 @@ impl<'a> Effects<'a> {
     /// A closure's captures are uses of the enclosing body; its failures are its own.
     fn closure(&mut self, local: Option<&'a str>, closure: &'a Expr) {
         if let Expr::Closure { body, .. } = closure {
-            let mut inner = Effects::default();
+            let mut inner = self.nested();
             inner.statements(body);
+            self.has_try |= inner.has_try;
             self.names.extend(inner.names);
             self.assigned.extend(inner.assigned);
             self.throws |= inner.throws;
@@ -340,7 +450,17 @@ impl<'a> Effects<'a> {
                 self.expression(start);
                 self.expression(end);
             }
-            Expr::RegexCall { input, args, .. } | Expr::TextOp { input, args, .. } => {
+            Expr::TextOp { op, input, args } => {
+                self.fatal |= self.range_errors && text_op_throws(*op, input, args);
+                self.expression(input);
+                self.expressions(args);
+            }
+            Expr::Caught { name, .. }
+            | Expr::CaughtIs { name, .. }
+            | Expr::CaughtObject { name, .. } => {
+                self.names.insert(name);
+            }
+            Expr::RegexCall { input, args, .. } => {
                 self.expression(input);
                 for arg in args {
                     self.expression(arg);
@@ -418,10 +538,23 @@ impl<'a> Effects<'a> {
     }
 }
 
-/// A body that can fail: a function's or a closure's. Names resolve in `owner`'s scope.
+/// The names a body calls as function values, with the optional chain inputs they come from.
+fn chained<'a>(mut invoked: Vec<&'a str>, chains: &[(&'a str, &'a str)]) -> Vec<&'a str> {
+    for (chain, input) in chains {
+        if invoked.contains(chain) {
+            invoked.push(input);
+        }
+    }
+    invoked
+}
+
+/// A body that can fail: a function's, a closure's or a `try` block's. Names resolve in
+/// `owner`'s scope.
 struct Node<'a> {
     owner: &'a str,
     closure: Option<usize>,
+    /// A `try` block (by address): its failure is its own.
+    block: Option<usize>,
     fatal: bool,
     calls: Vec<&'a str>,
     invoked: Vec<&'a str>,
@@ -436,6 +569,14 @@ pub(crate) fn fallible_functions(module: &Module) -> (Fallible<'_>, bool, bool) 
     let mut nodes = Vec::new();
     let mut data_view = false;
     let mut throws = false;
+    let catches = module.items.iter().any(|item| match item {
+        Item::Function { body, .. } => {
+            let mut effects = Effects::default();
+            effects.statements(body);
+            effects.has_try
+        }
+        _ => false,
+    });
     // Per function: parameter names (by index) and closures bound to locals.
     let mut params: HashMap<&str, Vec<&str>> = HashMap::new();
     let mut locals: HashMap<(&str, &str), Vec<usize>> = HashMap::new();
@@ -453,7 +594,10 @@ pub(crate) fn fallible_functions(module: &Module) -> (Fallible<'_>, bool, bool) 
             );
             let mut pending = vec![(None, body.as_slice())];
             while let Some((closure, body)) = pending.pop() {
-                let mut effects = Effects::default();
+                let mut effects = Effects {
+                    range_errors: catches,
+                    ..Effects::default()
+                };
                 effects.statements(body);
                 data_view |= effects.data_view;
                 throws |= effects.throws;
@@ -466,15 +610,22 @@ pub(crate) fn fallible_functions(module: &Module) -> (Fallible<'_>, bool, bool) 
                         pending.push((Some(address), body.as_slice()));
                     }
                 }
-                let mut invoked = effects.invoked;
-                for (chain, input) in &effects.chains {
-                    if invoked.contains(chain) {
-                        invoked.push(input);
-                    }
+                for block in effects.tries {
+                    nodes.push(Node {
+                        owner: name,
+                        closure,
+                        block: Some(block.address),
+                        fatal: block.fatal,
+                        calls: block.calls,
+                        invoked: chained(block.invoked, &block.chains),
+                        passed: Vec::new(),
+                    });
                 }
+                let invoked = chained(effects.invoked, &effects.chains);
                 nodes.push(Node {
                     owner: name,
                     closure,
+                    block: None,
                     fatal: effects.fatal,
                     calls: effects.calls,
                     invoked,
@@ -487,6 +638,8 @@ pub(crate) fn fallible_functions(module: &Module) -> (Fallible<'_>, bool, bool) 
         functions: HashSet::new(),
         params: HashSet::new(),
         closures: HashSet::new(),
+        tries: HashSet::new(),
+        catches,
     };
     let value_fails = |fallible: &Fallible<'_>, owner: &str, name: &str| {
         params.get(owner).is_some_and(|names| {
@@ -514,9 +667,10 @@ pub(crate) fn fallible_functions(module: &Module) -> (Fallible<'_>, bool, bool) 
                     .iter()
                     .any(|name| value_fails(&fallible, node.owner, name));
             if fails {
-                changed |= match node.closure {
-                    Some(address) => fallible.closures.insert(address),
-                    None => fallible.functions.insert(node.owner),
+                changed |= match (node.block, node.closure) {
+                    (Some(address), _) => fallible.tries.insert(address),
+                    (None, Some(address)) => fallible.closures.insert(address),
+                    (None, None) => fallible.functions.insert(node.owner),
                 };
             }
             for (callee, index, arg) in &node.passed {

@@ -1,0 +1,658 @@
+//! `try` / `catch` / `finally` and the caught error.
+//!
+//! A `try` block is a labeled Rust block evaluating to `Result<_, Error>`: a failing operation
+//! inside it leaves the block with its error (`__tsr_catch!`), a `throw` breaks out with it.
+//! Without a `finally`, `return`, `break` and `continue` leave the block directly. With one,
+//! they leave it with a completion code (`Ok(1)` return, `Ok(2)` break, `Ok(3)` continue; the
+//! returned value waits in `__tsr_return_N`), the `finally` block runs, and the completion is
+//! replayed after it, unless the `finally` block itself leaves, which overrides it.
+
+use super::{Emitter, Local, Loop, Result, Scopes, breaks, invalid};
+use crate::ir::{Catch, CaughtPart, Expr, Scalar, Stmt};
+
+/// What an enclosing construct does with control leaving the statement being emitted.
+pub(super) enum Frame {
+    /// A loop body: `break` and `continue` target it. When they cross a `try` block to reach
+    /// it, the loop is named `'__tsr_loop_{id}`.
+    Loop(usize),
+    /// A callback body: `return` ends the current call.
+    Callback,
+    /// A `try` block, or a `catch` clause followed by `finally`: the Rust block `label`.
+    Region(Region),
+}
+
+pub(super) struct Region {
+    label: String,
+    /// The `try` statement's number, which names its outcome and returned value.
+    id: usize,
+    /// A `finally` block follows: `return`, `break` and `continue` are replayed after it.
+    completions: bool,
+    /// How control left the block: `ERROR`, `RETURN`, `BREAK` and `CONTINUE` bits.
+    used: u8,
+}
+
+const ERROR: u8 = 1;
+const RETURN: u8 = 2;
+const BREAK: u8 = 4;
+const CONTINUE: u8 = 8;
+
+/// Where `break` or `continue` goes.
+pub(super) enum Jump {
+    /// Out of a `try` block, to replay after its `finally` block.
+    Recorded(String),
+    /// To the loop; `Some(id)` when it crosses a `try` block and must name the loop.
+    Loop(Option<usize>),
+}
+
+/// The macro a failing operation inside a `try` block uses in place of `?`.
+pub(super) const CATCH_MACRO: &str = r#"
+/// `value?` inside a `try` block: leaves the block (`label`) with the error.
+macro_rules! __tsr_catch {
+    ($value:expr, $label:lifetime) => {
+        match $value {
+            ::core::result::Result::Ok(value) => value,
+            ::core::result::Result::Err(error) => {
+                break $label ::core::result::Result::Err(::core::convert::From::from(error))
+            }
+        }
+    };
+}
+"#;
+
+const ERROR_TYPE: &str = "self::__tsr_error::Error";
+
+/// The completion of a `try` statement whose every path leaves it.
+const LEFT: &str = "::core::unreachable!(\"the try statement always completes abruptly\")";
+
+impl Emitter<'_> {
+    fn next_label(&self) -> usize {
+        let id = self.try_labels.get();
+        self.try_labels.set(id + 1);
+        id
+    }
+
+    /// Whether a failure here is caught by an enclosing `try` block of this function.
+    pub(super) fn catching(&self) -> bool {
+        self.frames
+            .borrow()
+            .iter()
+            .any(|frame| matches!(frame, Frame::Region(_)))
+    }
+
+    /// The label of the innermost `try` block, marked as left by an error.
+    fn catch_label(&self) -> Option<String> {
+        self.frames
+            .borrow_mut()
+            .iter_mut()
+            .rev()
+            .find_map(|frame| match frame {
+                Frame::Region(region) => {
+                    region.used |= ERROR;
+                    Some(region.label.clone())
+                }
+                _ => None,
+            })
+    }
+
+    /// A failing operation's value: `value?` when the failure leaves the function, or a jump
+    /// to the innermost `try` block. `None` where a failure cannot propagate.
+    pub(super) fn propagated(&self, value: &str) -> Option<String> {
+        if let Some(label) = self.catch_label() {
+            return Some(format!("__tsr_catch!({value}, {label})"));
+        }
+        self.current_fallible.get().then(|| format!("{value}?"))
+    }
+
+    /// A failing operation's value where its failure must propagate.
+    pub(super) fn must_propagate(&self, value: &str) -> Result<String> {
+        self.propagated(value).map_or_else(
+            || invalid("a failing operation where errors cannot propagate"),
+            Ok,
+        )
+    }
+
+    /// A `throw` of `error` (an `Err(..)` expression) as a statement.
+    pub(super) fn throw_statement(&self, error: &str) -> String {
+        match self.catch_label() {
+            Some(label) => format!("break {label} {error};"),
+            None => format!("return {error};"),
+        }
+    }
+
+    /// The innermost `try` block followed by `finally` that a `return` here leaves.
+    pub(super) fn completion_region(&self) -> Option<usize> {
+        for (index, frame) in self.frames.borrow().iter().enumerate().rev() {
+            match frame {
+                Frame::Region(region) if region.completions => return Some(index),
+                Frame::Callback => return None,
+                _ => {}
+            }
+        }
+        None
+    }
+
+    /// `return` with its rendered value (none for a function or callback returning nothing)
+    /// out of a `try` block followed by `finally`, if there is one to leave first.
+    pub(super) fn return_jump(&self, value: Option<&str>) -> Option<String> {
+        let index = self.completion_region()?;
+        let mut frames = self.frames.borrow_mut();
+        let Frame::Region(region) = &mut frames[index] else {
+            return None;
+        };
+        region.used |= RETURN;
+        let (label, id) = (&region.label, region.id);
+        Some(match value {
+            Some(value) => format!(
+                "{{ __tsr_return_{id} = ::core::option::Option::Some({value}); break {label} ::core::result::Result::Ok(1); }}"
+            ),
+            None => format!("break {label} ::core::result::Result::Ok(1);"),
+        })
+    }
+
+    /// `return` straight out of the current callback or function, with a rendered value.
+    pub(super) fn direct_return(&self, value: Option<&str>) -> String {
+        if let Some(frame) = self.callbacks.borrow().last() {
+            let label = frame.label;
+            return match value {
+                Some(value) => format!("break '__tsr_cb_{label} {value};"),
+                None => format!("break '__tsr_cb_{label};"),
+            };
+        }
+        match (value, self.current_fallible.get()) {
+            (None, true) => "return ::core::result::Result::Ok(());".to_owned(),
+            (None, false) => "return;".to_owned(),
+            (Some(value), true) => format!("return ::core::result::Result::Ok({value});"),
+            (Some(value), false) => format!("return {value};"),
+        }
+    }
+
+    /// Where `break` (or `continue`) goes from here.
+    pub(super) fn loop_jump(&self, is_break: bool) -> Jump {
+        let mut crossed = false;
+        for frame in self.frames.borrow_mut().iter_mut().rev() {
+            match frame {
+                Frame::Region(region) if region.completions => {
+                    region.used |= if is_break { BREAK } else { CONTINUE };
+                    let code = if is_break { 2 } else { 3 };
+                    return Jump::Recorded(format!(
+                        "break {} ::core::result::Result::Ok({code});",
+                        region.label
+                    ));
+                }
+                Frame::Region(_) => crossed = true,
+                Frame::Loop(id) => return Jump::Loop(crossed.then_some(*id)),
+                Frame::Callback => break,
+            }
+        }
+        Jump::Loop(None)
+    }
+
+    /// Emits a loop body with `emit`, naming the loop whose header line starts at `header`
+    /// (indented `depth` levels) when its loop control crosses a `try` block.
+    pub(super) fn loop_body(
+        &self,
+        header: usize,
+        depth: usize,
+        emit: impl FnOnce() -> Result<()>,
+    ) -> Result<()> {
+        let id = self.next_label();
+        self.frames.borrow_mut().push(Frame::Loop(id));
+        let outcome = emit();
+        self.frames.borrow_mut().pop();
+        outcome?;
+        let label = format!("'__tsr_loop_{id}");
+        let named = self.output.borrow()[header..].contains(&format!("{label};"));
+        if named {
+            self.output
+                .borrow_mut()
+                .insert_str(header + 4 * depth, &format!("{label}: "));
+        }
+        Ok(())
+    }
+
+    /// Runs `emit` as a callback body, where `return` ends the current call.
+    pub(super) fn callback_frame<T>(&self, emit: impl FnOnce() -> T) -> T {
+        self.frames.borrow_mut().push(Frame::Callback);
+        let outcome = emit();
+        self.frames.borrow_mut().pop();
+        outcome
+    }
+
+    /// Emits statements inside the region `label` and returns how control left it.
+    fn region(
+        &self,
+        label: &str,
+        id: usize,
+        completions: bool,
+        emit: impl FnOnce() -> Result<()>,
+    ) -> Result<u8> {
+        self.frames.borrow_mut().push(Frame::Region(Region {
+            label: label.to_owned(),
+            id,
+            completions,
+            used: 0,
+        }));
+        let outcome = emit();
+        let used = match self.frames.borrow_mut().pop() {
+            Some(Frame::Region(region)) => region.used,
+            _ => 0,
+        };
+        outcome.map(|()| used)
+    }
+
+    /// Whether every path through `body` leaves it (returns, throws, breaks or continues), so
+    /// that Rust also sees the code after it as unreachable.
+    pub(super) fn leaves(&self, body: &[Stmt]) -> bool {
+        body.iter().any(|statement| match statement {
+            Stmt::Return { .. }
+            | Stmt::Throw { .. }
+            | Stmt::ThrowObject { .. }
+            | Stmt::Rethrow { .. }
+            | Stmt::Break
+            | Stmt::Continue
+            | Stmt::Unreachable => true,
+            Stmt::If {
+                yes, no: Some(no), ..
+            } => self.leaves(yes) && self.leaves(no),
+            // `loop` without a `break` never ends.
+            Stmt::For {
+                test: None, body, ..
+            } => !breaks(body),
+            Stmt::Try {
+                body,
+                handler,
+                finally,
+            } => {
+                finally
+                    .as_deref()
+                    .is_some_and(|finally| self.leaves(finally))
+                    || (self.leaves(body)
+                        && handler.as_ref().is_none_or(|handler| {
+                            !self.block_fails(statement) || self.leaves(&handler.body)
+                        }))
+            }
+            _ => false,
+        })
+    }
+
+    fn block_fails(&self, statement: &Stmt) -> bool {
+        self.fallible_tries
+            .contains(&(std::ptr::from_ref(statement) as usize))
+    }
+
+    /// Binds the catch clause's error, when the clause uses it, and returns its Rust name.
+    fn bind_caught(&self, handler: &Catch, scope: &mut Scopes) -> Result<Option<String>> {
+        let Some(name) = handler
+            .name
+            .as_ref()
+            .filter(|name| crate::effects::used_names(&handler.body).contains(name.as_str()))
+        else {
+            return Ok(None);
+        };
+        // A placeholder type: the binding is read only through the `Caught*` expressions.
+        self.bind_local(
+            scope,
+            name,
+            Local {
+                ty: Scalar::Void,
+                mutable: false,
+                borrowed: false,
+            },
+        )?;
+        let emitted = self.emitted_name(name, scope).to_owned();
+        self.caught.borrow_mut().insert(emitted.clone());
+        Ok(Some(emitted))
+    }
+
+    /// The Rust name of the catch binding `name`.
+    fn caught_binding<'s>(&self, name: &str, scope: &'s Scopes) -> Result<&'s str> {
+        match scope.emitted(name) {
+            Some(emitted) if self.caught.borrow().contains(emitted) => Ok(emitted),
+            _ => invalid(format!("{name:?} is not a caught error")),
+        }
+    }
+
+    pub(super) fn try_statement(
+        &self,
+        node: &Stmt,
+        scope: &mut Scopes,
+        result: Scalar,
+        depth: usize,
+        in_loop: Loop,
+    ) -> Result<()> {
+        let Stmt::Try {
+            body,
+            handler,
+            finally,
+        } = node
+        else {
+            return invalid("expected a try statement");
+        };
+        if !self.throws {
+            return invalid("try requires the error helper");
+        }
+        let id = self.next_label();
+        let fails = self.block_fails(node);
+        let label = format!("'__tsr_try_{id}");
+        let outcome = format!("__tsr_outcome_{id}");
+        let Some(finally) = finally else {
+            let Some(handler) = handler else {
+                return invalid("a try statement needs a catch clause or a finally block");
+            };
+            if !fails {
+                // Nothing in the block can fail, so the catch clause never runs.
+                self.line(depth, "{");
+                self.block(body, scope, result, depth, in_loop)?;
+                self.line(depth, "}");
+                return Ok(());
+            }
+            let leaves = self.leaves(body);
+            let header = self.output.borrow().len();
+            self.region(&label, id, false, || {
+                self.block(body, scope, result, depth, in_loop)
+            })?;
+            if !leaves {
+                self.line(depth + 1, "::core::result::Result::Ok(())");
+            }
+            self.line(depth, "};");
+            scope.enter();
+            let outcome_text = (|| {
+                let caught = self.bind_caught(handler, scope)?;
+                let opening = if leaves {
+                    // The block never completes: its outcome is always an error.
+                    let binding = if caught.is_some() {
+                        outcome.as_str()
+                    } else {
+                        "_"
+                    };
+                    format!(
+                        "let {binding}: ::core::result::Result<::core::convert::Infallible, {ERROR_TYPE}> = {label}: {{\n"
+                    )
+                } else {
+                    format!(
+                        "let {outcome}: ::core::result::Result<(), {ERROR_TYPE}> = {label}: {{\n"
+                    )
+                };
+                self.output
+                    .borrow_mut()
+                    .insert_str(header, &format!("{}{opening}", "    ".repeat(depth)));
+                match (&caught, leaves) {
+                    (Some(caught), true) => {
+                        self.line(depth, "{");
+                        self.line(
+                            depth + 1,
+                            &format!("let ::core::result::Result::Err({caught}) = {outcome};"),
+                        );
+                    }
+                    (None, true) => self.line(depth, "{"),
+                    (Some(caught), false) => self.line(
+                        depth,
+                        &format!("if let ::core::result::Result::Err({caught}) = {outcome} {{"),
+                    ),
+                    (None, false) => self.line(depth, &format!("if {outcome}.is_err() {{")),
+                }
+                self.statements(&handler.body, scope, result, depth + 1, in_loop)?;
+                self.line(depth, "}");
+                Ok(())
+            })();
+            scope.exit();
+            return outcome_text;
+        };
+        let header = self.output.borrow().len();
+        let used_body = self.region(&label, id, true, || {
+            self.block(body, scope, result, depth, in_loop)
+        })?;
+        if used_body == 0 {
+            // Nothing leaves the block early: it runs, then the finally block.
+            self.output
+                .borrow_mut()
+                .insert_str(header, &format!("{}{{\n", "    ".repeat(depth)));
+            self.line(depth, "}");
+            return self.finally_block(finally, scope, result, depth, in_loop);
+        }
+        if !self.leaves(body) {
+            self.line(depth + 1, "::core::result::Result::Ok(0)");
+        }
+        self.line(depth, "};");
+        let mut used = used_body;
+        if let Some(handler) = handler.as_ref().filter(|_| used_body & ERROR != 0) {
+            let start = self.output.borrow().len();
+            let catch_label = format!("'__tsr_catch_{id}");
+            scope.enter();
+            let caught = self.bind_caught(handler, scope);
+            let used_catch = caught.and_then(|caught| {
+                let used_catch = self.region(&catch_label, id, true, || {
+                    self.statements(&handler.body, scope, result, depth + 2, in_loop)
+                })?;
+                Ok((caught, used_catch))
+            });
+            scope.exit();
+            let (caught, used_catch) = used_catch?;
+            if !self.leaves(&handler.body) {
+                self.line(depth + 2, "::core::result::Result::Ok(0)");
+            }
+            self.line(depth + 1, "}");
+            self.line(depth + 1, "completion => completion,");
+            self.line(depth, "};");
+            let named = if used_catch == 0 {
+                String::new()
+            } else {
+                format!("{catch_label}: ")
+            };
+            let pad = "    ".repeat(depth);
+            let opening = format!(
+                "{pad}let {outcome} = match {outcome} {{\n{pad}    ::core::result::Result::Err({}) => {named}{{\n",
+                caught.as_deref().unwrap_or("_")
+            );
+            self.output.borrow_mut().insert_str(start, &opening);
+            used = (used_body & !ERROR) | used_catch;
+        }
+        let slot = format!("__tsr_return_{id}");
+        let pad = "    ".repeat(depth);
+        let mut opening =
+            format!("{pad}let {outcome}: ::core::result::Result<u8, {ERROR_TYPE}> = {label}: {{\n");
+        let valued = self.output.borrow()[header..].contains(&format!("{slot} ="));
+        if valued {
+            opening.insert_str(
+                0,
+                &format!("{pad}let mut {slot} = ::core::option::Option::None;\n"),
+            );
+        }
+        self.output.borrow_mut().insert_str(header, &opening);
+        self.finally_block(finally, scope, result, depth, in_loop)?;
+        if self.leaves(finally) {
+            // The finally block's own completion overrides the recorded one.
+            return Ok(());
+        }
+        let mut arms = Vec::new();
+        if used & RETURN != 0 {
+            let value = valued.then(|| format!("{slot}.unwrap()"));
+            let jump = self
+                .return_jump(value.as_deref())
+                .unwrap_or_else(|| self.direct_return(value.as_deref()));
+            arms.push(("::core::result::Result::Ok(1)".to_owned(), jump));
+        }
+        for (bit, code, is_break) in [(BREAK, 2, true), (CONTINUE, 3, false)] {
+            if used & bit != 0 {
+                let jump = match self.loop_jump(is_break) {
+                    Jump::Recorded(jump) => jump,
+                    Jump::Loop(crossed) => loop_statement(in_loop, is_break, crossed)?,
+                };
+                arms.push((format!("::core::result::Result::Ok({code})"), jump));
+            }
+        }
+        if used & ERROR != 0 {
+            let jump = self.throw_statement("::core::result::Result::Err(__tsr_error)");
+            arms.push(("::core::result::Result::Err(__tsr_error)".to_owned(), jump));
+        }
+        let leaves = self.leaves(std::slice::from_ref(node));
+        match arms.as_slice() {
+            [] => {}
+            [(pattern, jump)] if !leaves => {
+                self.line(depth, &format!("if let {pattern} = {outcome} {{"));
+                self.line(depth + 1, jump);
+                self.line(depth, "}");
+            }
+            _ => {
+                self.line(depth, &format!("match {outcome} {{"));
+                for (pattern, jump) in &arms {
+                    self.line(depth + 1, &format!("{pattern} => {{"));
+                    self.line(depth + 2, jump);
+                    self.line(depth + 1, "}");
+                }
+                let rest = if leaves { LEFT } else { "{}" };
+                self.line(depth + 1, &format!("_ => {rest}"));
+                self.line(depth, "}");
+            }
+        }
+        Ok(())
+    }
+
+    fn finally_block(
+        &self,
+        finally: &[Stmt],
+        scope: &mut Scopes,
+        result: Scalar,
+        depth: usize,
+        in_loop: Loop,
+    ) -> Result<()> {
+        if finally.is_empty() {
+            return Ok(());
+        }
+        self.line(depth, "{");
+        self.block(finally, scope, result, depth, in_loop)?;
+        self.line(depth, "}");
+        Ok(())
+    }
+
+    /// `throw error` of a catch binding: the same error again.
+    pub(super) fn rethrow(&self, name: &str, scope: &Scopes) -> Result<String> {
+        if !self.current_fallible.get() && !self.catching() {
+            return invalid("throw outside a fallible function");
+        }
+        let caught = self.caught_binding(name, scope)?;
+        Ok(self.throw_statement(&format!("::core::result::Result::Err({caught}.clone())")))
+    }
+
+    /// The root of the classes extending `Error`, if the module has any.
+    fn error_root(&self) -> Option<String> {
+        self.class_order
+            .iter()
+            .filter_map(|name| self.classes.get(name))
+            .find(|info| info.error)
+            .map(|info| info.root.clone())
+    }
+
+    /// The thrown object of a caught error, if it is an instance of a class extending `Error`.
+    fn caught_object(caught: &str, root: &str) -> String {
+        format!("{caught}.value.as_deref().and_then(|value| value.downcast_ref::<{root}>())")
+    }
+
+    /// `error.name` or `error.message`: read from the thrown object when there is one (its
+    /// fields may have changed since the throw).
+    fn caught_field(&self, caught: &str, field: &str) -> Result<String> {
+        let Some(root) = self.error_root() else {
+            return Ok(format!("{caught}.{field}.clone()"));
+        };
+        let (_, accessor, _) = self.class_field(&root, field)?;
+        Ok(format!(
+            "{}.map_or_else(|| {caught}.{field}.clone(), |object| object.with(|o| o.ref_{accessor}().clone()))",
+            Self::caught_object(caught, &root)
+        ))
+    }
+
+    pub(super) fn caught_expression(
+        &self,
+        expr: &Expr,
+        scope: &Scopes,
+    ) -> Result<(Scalar, String)> {
+        match expr {
+            Expr::Caught { name, part } => {
+                let caught = self.caught_binding(name, scope)?;
+                Ok((
+                    Scalar::Text,
+                    match part {
+                        CaughtPart::Message => self.caught_field(caught, "message")?,
+                        CaughtPart::Name => self.caught_field(caught, "name")?,
+                        CaughtPart::Text if self.error_root().is_none() => {
+                            format!("self::__tsr_error::text(&{caught}.name, &{caught}.message)")
+                        }
+                        CaughtPart::Text => format!(
+                            "self::__tsr_error::text(&{}, &{})",
+                            self.caught_field(caught, "name")?,
+                            self.caught_field(caught, "message")?
+                        ),
+                    },
+                ))
+            }
+            Expr::CaughtIs {
+                name,
+                class,
+                builtin,
+            } => {
+                let caught = self.caught_binding(name, scope)?;
+                let test = match (class, builtin) {
+                    (Some(class), None) => match self.error_root() {
+                        Some(root) => format!(
+                            "{}.is_some_and(|object| object.with({}))",
+                            Self::caught_object(caught, &root),
+                            self.instance_test(&root, class)?
+                        ),
+                        None => return invalid(format!("{class} does not extend Error")),
+                    },
+                    (None, Some(builtin)) => {
+                        const BUILTINS: [&str; 6] = [
+                            "TypeError",
+                            "RangeError",
+                            "SyntaxError",
+                            "ReferenceError",
+                            "EvalError",
+                            "URIError",
+                        ];
+                        if !BUILTINS.contains(&builtin.as_str()) {
+                            return invalid(format!("unsupported error constructor {builtin}"));
+                        }
+                        let units = builtin.encode_utf16().collect::<Vec<_>>();
+                        format!("{caught}.value.is_none() && {caught}.name == {units:?}")
+                    }
+                    _ => return invalid("instanceof needs one class or built-in error"),
+                };
+                Ok((Scalar::Bool, test))
+            }
+            Expr::CaughtObject { name, ty } => {
+                let caught = self.caught_binding(name, scope)?;
+                let root = self.error_root();
+                if ty.class_name() != root {
+                    return invalid("a caught object must be of a class extending Error");
+                }
+                let root = root.unwrap_or_default();
+                Ok((
+                    *ty,
+                    format!(
+                        "{}.cloned().expect(\"the caught error is an instance of the narrowed class\")",
+                        Self::caught_object(caught, &root)
+                    ),
+                ))
+            }
+            _ => invalid("expected a caught error expression"),
+        }
+    }
+}
+
+/// `break` or `continue` of the loop `in_loop`; `crossed` names the loop when the jump
+/// crosses a `try` block.
+pub(super) fn loop_statement(
+    in_loop: Loop,
+    is_break: bool,
+    crossed: Option<usize>,
+) -> Result<String> {
+    Ok(match (in_loop, is_break, crossed) {
+        (Loop::Outside, ..) => return invalid("loop control outside a loop"),
+        (Loop::Plain, true, Some(id)) => format!("break '__tsr_loop_{id};"),
+        (Loop::Plain, false, Some(id)) => format!("continue '__tsr_loop_{id};"),
+        (Loop::Plain, true, None) => "break;".to_owned(),
+        (Loop::Plain, false, None) => "continue;".to_owned(),
+        (Loop::Labeled(label), true, _) => format!("break '__tsr_for_{label};"),
+        (Loop::Labeled(label), false, _) => format!("break '__tsr_next_{label};"),
+    })
+}
