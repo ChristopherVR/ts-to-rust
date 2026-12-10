@@ -65,19 +65,31 @@ It then
    the RegExp `u` flag is supported). A function written onto a prototype by load-time code keeps
    its source text, so it must not capture a local of that code. A `[Symbol.iterator]` member is
    left out (compiled code cannot iterate class instances, so a program that tries fails to
-   type-check); other symbol-keyed members, non-constant values stored at load time, and
-   functions given properties (`walkDOM.STOP = Symbol()`) fail when their declaration is
-   lowered.
+   type-check); other symbol-keyed members and non-constant values stored at load time fail when
+   their declaration is lowered. Constant data properties given to a function at load time
+   become module constants (`walkDOM.ENTER` reads `walkDOM_ENTER`; a symbol made by
+   `walkDOM.STOP = Symbol('...')` is created once, as at load time); writing one from
+   function code fails.
 3. infers a type for every binding, parameter, property and function result (`src/infer.mjs`):
    a whole-program fixpoint over sets of facts (`number`, `string`, `boolean`, `null`,
    `undefined`, regular expressions, instances of the package's classes, arrays of a unified
    element slot, records of field slots, and function values). A slot holding both `null` and `undefined` is typed `T | null | undefined` (JavaScript tells them apart, so neither is folded into the other); the Rust lane has no representation for that union yet and fails closed on it. Plain object literals are
    records: records flowing into one slot merge, and a field some of them lack is optional
    (`{ name: string; prefix?: string }`); a record read or written with computed string keys is
-   a dictionary, `Record<string, T | undefined>` (a missing key reads `undefined`). A function
+   a dictionary, `Record<string, T | undefined>` (a missing key reads `undefined`). A plain
+   object computed at load time is a record of its own properties. A function
    value has the function type of its parameter and result slots; functions flowing into one slot
-   share them, and calls through parameters, locals, record fields and `f.call(thisArg, ...)`
-   reach them (a non-arrow function using `this` is not a value). Facts
+   share them, and calls through parameters, locals, record fields, `f.call(thisArg, ...)` and
+   expressions such as `(f || g)(x)` reach them (a non-arrow function using `this` is not a
+   value). Top-level functions are analyzed once per tuple of argument kinds, like a generic
+   instantiated per use: a parameter given arguments of different kinds across the package
+   (a primitive type, an instance of one class hierarchy, an array of a kind, one record or one
+   function value; `null` and `undefined` never split) gets one copy
+   of the function per kind, with its own slots for the parameters, locals, closures and
+   literals inside, so `f(1)` and `f('a')` type `f` twice, a helper given a callback type-checks
+   it per callback, and recursion stays in its copy. The shared copy stands for the function
+   where it is used as a value (calls through function values reach it) or imported by the
+   program, where only the declaration file types it. Facts
    come from literals, operators, `new`, the checker's own non-`any` types (including JSDoc) and
    the package's declaration file, matched to the JavaScript by export name (a declared class,
    or an interface with a same-named constructor variable). They flow through assignments,
@@ -99,7 +111,8 @@ It then
    conditionals, loop conditions and an earlier `if (guard) return;`, `throw`, `break` or
    `continue` in the same block), as long as nothing in the guarded region assigns it and no
    closure changes the local. `a && b` is `b` or a falsy `a`; `a || b` is a truthy `a` (a truthy
-   `x && y` is a truthy `y`) or `b`. A `var` read outside its block before an initialized
+   `x && y` is a truthy `y`) or `b`, and only `a` when `a` is always truthy (an object or
+   function). A `var` read outside its block before an initialized
    declaration has run includes `undefined`. A slot whose facts have no single supported type
    (for example `number | string`, a function value, or no evidence) fails with that reason.
 4. lowers each reachable declaration to a typed TypeScript module. Declarations are tree-shaken
@@ -114,7 +127,13 @@ It then
    function is declared with `let` at the top of its body (with an `undefined` initial value when
    its type includes it, else relying on the checker's definite assignment analysis) and each
    declaration becomes an assignment, which is exactly JavaScript's hoisting. Proved in-bounds
-   reads gain `!`. The original function bodies are kept verbatim otherwise.
+   reads gain `!`. Every copy of a top-level function that reachable code calls is lowered;
+   copies with the same typed text are one function, and each further distinct copy becomes
+   `name_2`, `name_3`, ... with its call sites (and imports) renamed. A top-level function
+   using `this` that prototypes hold (`Node.prototype.toString = nodeSerializeToString`) takes
+   the receiver as an explicit first parameter typed by the lowest class holding it, and
+   `f.call(x, ...)` becomes `f(x, ...)`. The original function bodies are kept verbatim
+   otherwise.
 
 The compiler host serves these modules in place of the JavaScript, so the TypeScript checker
 verifies every inferred type in strict mode and the normal lowering compiles the package like the
@@ -127,11 +146,16 @@ unresolved expression kinds, and how many declarations lower and type-check.
 `@xmldom/xmldom` 0.9.12 does not compile yet. Its whole module initialization evaluates at
 compile time (a test compares the evaluated exports, prototypes, statics and property attributes
 with what Node builds). For a program building a DOM and serializing it, what remains is mostly
-JavaScript polymorphism: `number | string` and `boolean | string` parameters, array-likes
+JavaScript polymorphism that copies per argument kind do not remove: `DOMException`'s
+`number | string` first argument and `message`, a value that is a `NodeList` or a plain array
+(`doc.childNodes || []`, with `childNodes: null` on the prototype) passed to `find`, array-likes
 (`NodeList` instances indexed as `this[i]` and passed to `Array.prototype.find.call`),
-`Object.prototype.hasOwnProperty.call`, the `walkDOM` helper (a function given properties whose
-context argument differs per caller), helpers shared by unrelated callers (`assign`, `find`),
-and values that are both `null` and `undefined`.
+`Object.prototype.hasOwnProperty.call`, null-prototype dictionaries
+(`Object.create(null)`), a comparison the checker rejects because inference proves it false
+(`walkDOM`'s `childContext === walkDOM.STOP` in the serializer's copy), branches the
+checker types as `never` (`options.requireWellFormed` when no caller passes options), and
+values that are both `null` and `undefined`. The Rust lane does not yet represent symbols, primitive unions or
+`T | null | undefined`.
 
 ## Native source frontend
 

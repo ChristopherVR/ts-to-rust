@@ -3952,9 +3952,10 @@ impl<'m> Emitter<'m> {
                     Scalar::Bytes | Scalar::DataView => {
                         return invalid("byte views are always truthy; test their length instead");
                     }
-                    ty if ty.defined() == Some(Scalar::Bool) => {
-                        format!("({}) == ::core::option::Option::Some(true)", value.rust)
-                    }
+                    ty if ty.defined() == Some(Scalar::Bool) => wrap(format!(
+                        "({}) == ::core::option::Option::Some(true)",
+                        value.rust
+                    )),
                     ty if ty.defined().is_some() => format!("({}).is_some()", value.rust),
                     _ => {
                         return invalid(

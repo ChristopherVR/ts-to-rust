@@ -260,6 +260,26 @@ export function fluent(): string {
   const b = new Builder();
   return new Builder().add('a').add('b').build() + ' ' + b.scale([1, 2]).join(',');
 }
+// Optional and defaulted flags, also through super(...) with and without the argument.
+class Flagged {
+  hidden: boolean;
+  strict: boolean;
+  constructor(hidden?: boolean, strict = false) { this.hidden = !hidden; this.strict = strict; }
+}
+class Strict extends Flagged {
+  constructor() { super(true, true); }
+}
+class Loose extends Flagged {
+  constructor() { super(); }
+}
+function negate(b?: boolean): boolean { return !b; }
+export function flags(): string {
+  const s = new Strict();
+  const l = new Loose();
+  const f = new Flagged(false);
+  const parts = [s.hidden, s.strict, l.hidden, l.strict, f.hidden, negate(true), negate()];
+  return parts.map(p => p ? 'y' : 'n').join('');
+}
 `;
 
 test('classes match JavaScript: shared handles, dispatch, statics and errors', async t => {

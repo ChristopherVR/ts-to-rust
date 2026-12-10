@@ -4361,7 +4361,10 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
           let value = values[index];
           if (signature.defaults[index]) {
             type = definedOf(type);
-            value = { kind: 'bytefallback', left: value, right: coerce(expression(param.initializer, scope), type, param.initializer) };
+            // A missing argument is the default; one that cannot be `undefined` is itself.
+            if (index >= args.length) value = coerce(expression(param.initializer, scope), type, param.initializer);
+            else if (!mayBeEmpty(checker.getTypeAtLocation(argNodes[index]))) value = coerce(owned(args[index], argNodes[index]), type, argNodes[index]);
+            else value = { kind: 'bytefallback', left: value, right: coerce(expression(param.initializer, scope), type, param.initializer) };
           }
           const symbol = checker.getSymbolAtLocation(param.name);
           inlinedParams.add(symbol);

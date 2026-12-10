@@ -11,6 +11,7 @@
 // overrides) are unified. A slot then has a type when its facts have one TypeScript type the
 // compiler supports; otherwise it has a precise failure kind.
 import ts from 'typescript';
+import { JsFunction, JsObject } from './js-eval.mjs';
 import { ownersOf, strip, SymbolMap } from './js-model.mjs';
 
 const K = ts.SyntaxKind;
@@ -92,9 +93,9 @@ export function inferTypes(model, { seeds } = {}) {
       if (fact.startsWith('fn:')) {
         const other = [...facts[find(id)]].find(existing => existing.startsWith('fn:'));
         if (other) {
-          const [a, b] = [fnNodes.get(Number(other.slice(3))), fnNodes.get(Number(fact.slice(3)))];
+          const [a, b] = [fnRef(other), fnRef(fact)];
           unifyFunctions(a, b);
-          if (b.parameters.length > a.parameters.length) {
+          if (b.node.parameters.length > a.node.parameters.length) {
             facts[find(id)].delete(other);
             facts[find(id)].add(fact);
             changed = true;
@@ -116,24 +117,31 @@ export function inferTypes(model, { seeds } = {}) {
   }
 
   // ---- Function values ----
+  // A function value is `fn:<node>` plus the variant suffix of the copy it was created in.
   const fnNodes = new Map();
-  function fnFact(node) {
+  function fnFact(node, s = '') {
     const id = nodeId(node);
     fnNodes.set(id, node);
-    return 'fn:' + id;
+    return 'fn:' + id + s;
   }
+  const fnRef = fact => {
+    const [id, ...rest] = fact.slice(3).split('@');
+    return { node: fnNodes.get(Number(id)), s: rest.length ? '@' + rest.join('@') : '' };
+  };
   const unifiedFunctions = new Set();
   function unifyFunctions(a, b) {
-    if (a === b) return;
-    const key = nodeId(a) < nodeId(b) ? `${nodeId(a)}:${nodeId(b)}` : `${nodeId(b)}:${nodeId(a)}`;
+    const ka = nodeId(a.node) + a.s;
+    const kb = nodeId(b.node) + b.s;
+    if (ka === kb) return;
+    const key = ka < kb ? `${ka}:${kb}` : `${kb}:${ka}`;
     if (unifiedFunctions.has(key)) return;
     unifiedFunctions.add(key);
-    unify(returnSlot(a), returnSlot(b));
-    a.parameters.forEach((parameter, index) => {
-      if (b.parameters[index]) unify(paramSlot(parameter), paramSlot(b.parameters[index]));
+    unify(returnSlot(a.node, a.s), returnSlot(b.node, b.s));
+    a.node.parameters.forEach((parameter, index) => {
+      if (b.node.parameters[index]) unify(paramSlot(parameter, a.s), paramSlot(b.node.parameters[index], b.s));
     });
   }
-  const functionsOf = list => list.filter(fact => fact.startsWith('fn:')).map(fact => fnNodes.get(Number(fact.slice(3))));
+  const functionsOf = list => list.filter(fact => fact.startsWith('fn:')).map(fnRef);
 
   // ---- Records: plain objects ----
   // A record root slot has a table of field slots. Records flowing into one slot merge: a field
@@ -211,10 +219,87 @@ export function inferTypes(model, { seeds } = {}) {
     const { line, character } = source.getLineAndCharacterOfPosition(node.getStart(source));
     return `${source.fileName}:${line + 1}:${character + 1}`;
   };
-  const symbolSlot = (symbol, node) => slot('sym:' + nodeId(symbol.valueDeclaration ?? node), symbol.name);
-  const paramSlot = parameter => slot('sym:' + nodeId(parameter), ts.isIdentifier(parameter.name) ? parameter.name.text : '?');
-  const returnSlot = fn => slot('ret:' + nodeId(fn), 'result');
-  const elementSlot = node => slot('elem:' + nodeId(node), 'element');
+  // `s` is a variant suffix: '' for the shared (monomorphic) copy of a function, '@N' for the
+  // copy specialized for one call string (see Specialization below).
+  const symbolSlot = (symbol, node, s = '') => slot('sym:' + nodeId(symbol.valueDeclaration ?? node) + s, symbol.name);
+  const paramSlot = (parameter, s = '') => slot('sym:' + nodeId(parameter) + s, ts.isIdentifier(parameter.name) ? parameter.name.text : '?');
+  const returnSlot = (fn, s = '') => slot('ret:' + nodeId(fn) + s, 'result');
+  const elementSlot = (node, s = '') => slot('elem:' + nodeId(node) + s, 'element');
+
+  // ---- Specialization ----
+  // Every top-level function of the package is analyzed once per tuple of argument kinds it
+  // is called with, like a TypeScript generic instantiated per use: a helper called with
+  // arrays at one site and class instances at another gets one copy for each. A kind is a
+  // primitive type, an instance of one class hierarchy, an array of a kind, a record (with the
+  // functions it holds; a load-time constant table by identity) or one function value.
+  // Only a parameter given arguments of different kinds across the package splits copies;
+  // `null` and `undefined` never do (the parameter takes them as `T | null`). Nodes inside the
+  // function (its parameters, locals, closures, literals) have one slot per copy.
+  // The shared copy ('') stands for the function where it is used as a value or exported to
+  // the program (calls through function values reach it).
+  const specializable = fn => fn && ts.isFunctionDeclaration(fn) && model.functions.has(checker.getSymbolAtLocation(fn.name));
+  const contains = (outer, node) => outer.getSourceFile() === node.getSourceFile() && node.pos >= outer.pos && node.end <= outer.end;
+  // The variant suffix of a node read or declared in `context`.
+  const sfx = (node, context) => context?.spec && contains(context.spec.fn, node) ? context.spec.suffix : '';
+  // Top-level functions used as values (or declared for the program): their shared copy runs.
+  // Only exported (no declared types, no other use as a value): the shared copy has no
+  // evidence of its own, and matters only if the program imports the function.
+  const valueUses = new Set();
+  const exportUses = new Set();
+  function useAsValue(fn, context) {
+    const set = context?.exported ? exportUses : valueUses;
+    if (set.has(fn)) return;
+    set.add(fn);
+    changed = true;
+  }
+  const variantIds = new Map();
+  const variants = new Map();
+  const callVariants = new Map();
+  // An array's kind includes the kinds of its elements (two levels deep).
+  function kindOf(fact, depth = 0) {
+    if (fact === 'null' || fact === 'undefined') return undefined;
+    if (fact.startsWith('class:')) return 'class:' + chain(classByOrder.get(Number(fact.slice(6))))[0].order;
+    if (fact.startsWith('array:') && depth < 2) {
+      const element = read(Number(fact.slice(6))).map(part => kindOf(part, depth + 1)).filter(Boolean);
+      return `array<${[...new Set(element)].sort().join('|')}>`;
+    }
+    // A function value is its own kind (each callback gets its own copy, as Rust
+    // monomorphizes closures). A record is kinded by the functions it holds
+    // (`{ enter: function ... }`), so options objects with different optional fields share a
+    // copy; a load-time constant table is its own kind, so two tables never merge their values.
+    if (fact.startsWith('fn:')) return fact;
+    if (fact.startsWith('record:')) {
+      const root = find(Number(fact.slice(7)));
+      if ([...constantRecords].some(id => find(id) === root)) return 'record:' + root;
+      const info = recordInfo(root);
+      const held = [...info.fields].map(([key, field]) => [key, read(field).filter(part => part.startsWith('fn:')).sort()])
+        .filter(([, list]) => list.length).map(([key, list]) => `${key}=${list.join('|')}`);
+      return `record{${held.join(',')}}`;
+    }
+    const colon = fact.indexOf(':');
+    return colon < 0 ? fact : fact.slice(0, colon);
+  }
+  // The copy of `fn` that a call with these argument facts runs, from code running in `context`.
+  const kindsSeen = new Map();
+  const constantRecords = new Set();
+  function variantFor(fn, call, argumentFacts, context) {
+    const kinds = fn.parameters.map((parameter, index) => {
+      const list = [...new Set((argumentFacts[index] ?? []).map(kindOf).filter(Boolean))].sort();
+      const seen = kindsSeen.get(`${nodeId(fn)}:${index}`) ?? new Set();
+      kindsSeen.set(`${nodeId(fn)}:${index}`, seen);
+      for (const kind of list) seen.add(kind);
+      return seen.size > 1 ? list.join('|') : '*';
+    });
+    const key = nodeId(fn) + '(' + kinds.join(',') + ')';
+    if (!variantIds.has(key)) {
+      const suffix = '@' + variantIds.size;
+      variantIds.set(key, suffix);
+      variants.set(suffix, fn);
+    }
+    const suffix = variantIds.get(key);
+    callVariants.set(nodeId(call) + sfx(call, context), suffix);
+    return suffix;
+  }
 
   // ---- Properties: the class that declares each instance property ----
   const own = new Map();
@@ -393,6 +478,21 @@ export function inferTypes(model, { seeds } = {}) {
       }
       return ['array:' + valueSlots.get(value)];
     }
+    // A plain data object (a materialized constant): a record of its own properties.
+    if (value instanceof JsObject && !(value instanceof JsFunction) && !value.builtin
+        && [...value.props].every(([key, prop]) => typeof key === 'string' && 'value' in prop)) {
+      if (!valueSlots.has(value)) {
+        const root = slot('value:' + nextValue++, 'record');
+        valueSlots.set(value, root);
+        constantRecords.add(root);
+        const info = recordInfo(root);
+        for (const [key, prop] of value.props) {
+          info.fields.set(key, slot(`value:${nextValue++}`, key));
+          add(info.fields.get(key), fromValue(prop.value));
+        }
+      }
+      return ['record:' + find(valueSlots.get(value))];
+    }
     return [];
   }
   // The initial facts of a module variable, data member or static: its load-time constant, or
@@ -461,6 +561,7 @@ export function inferTypes(model, { seeds } = {}) {
         if (!signature) continue;
         seedSignature(signature, runtime.decl);
         add(returnSlot(runtime.decl), fromType(signature.getReturnType()));
+        useAsValue(runtime.decl);
       }
     }
   }
@@ -474,14 +575,25 @@ export function inferTypes(model, { seeds } = {}) {
     })(module.source);
   }
   const ownerOf = fn => owners.get(fn)?.[0]?.info;
+  // Every copy of a function starts from these facts, except the parameters of a specialized
+  // copy: they take the facts of its own call (a JSDoc `{string | number}` would undo it).
+  const checkerSeeds = new Map();
+  function seedFunction(fn, s) {
+    const seeds = checkerSeeds.get(fn);
+    if (!seeds) return;
+    if (!s || !specializable(fn)) fn.parameters.forEach((parameter, index) => add(paramSlot(parameter, s), seeds.params[index]));
+    add(returnSlot(fn, s), seeds.result);
+  }
   for (const fn of functionNodes) {
-    for (const parameter of fn.parameters) {
+    const params = fn.parameters.map(parameter => {
       const type = checker.getTypeAtLocation(parameter);
-      if (!hasAny(type)) add(paramSlot(parameter), fromType(type, ownerOf(fn)));
-    }
+      return hasAny(type) ? [] : fromType(type, ownerOf(fn));
+    });
     const signature = checker.getSignatureFromDeclaration(fn);
     const returned = signature && checker.getReturnTypeOfSignature(signature);
-    if (returned && !hasAny(returned) && !(returned.flags & F.Void)) add(returnSlot(fn), fromType(returned, ownerOf(fn)));
+    const result = returned && !hasAny(returned) && !(returned.flags & F.Void) ? fromType(returned, ownerOf(fn)) : [];
+    checkerSeeds.set(fn, { params, result });
+    seedFunction(fn, '');
   }
   for (const info of classes.values()) {
     const instance = checker.getDeclaredTypeOfSymbol(info.symbol);
@@ -495,9 +607,16 @@ export function inferTypes(model, { seeds } = {}) {
   const failures = new Map();
   // The facts of the receiver of each property access, from the last round.
   const receivers = new Map();
+  // Every copy of the code contributes.
+  const noteReceiver = (node, list) => receivers.set(node, [...new Set([...(receivers.get(node) ?? []), ...list])]);
   function note(node, kind) {
     const key = where(node) + ' ' + kind;
     if (!failures.has(key)) failures.set(key, { node, kind });
+  }
+
+  function functionConstant(node) {
+    const base = strip(node.expression);
+    return ts.isIdentifier(base) ? model.functions.get(model.valueAt(base))?.constants?.get(node.name.text) : undefined;
   }
 
   // The function declarations an identifier or property names, through imports.
@@ -526,15 +645,18 @@ export function inferTypes(model, { seeds } = {}) {
     return found;
   }
 
-  function flowArguments(fn, args, context) {
+  // `suffixes`: the copies of `fn` that receive the arguments.
+  function flowArguments(fn, args, context, suffixes = ['']) {
     args.forEach((argument, index) => {
       const value = typeOf(argument, context);
       const parameter = fn.parameters[index];
-        if (parameter && !parameter.dotDotDotToken) add(paramSlot(parameter), value);
+      if (parameter && !parameter.dotDotDotToken) for (const s of suffixes) add(paramSlot(parameter, s), value);
     });
     // A parameter without an argument is `undefined`.
     fn.parameters.forEach((parameter, index) => {
-      if (index >= args.length && !parameter.initializer && !parameter.dotDotDotToken) add(paramSlot(parameter), ['undefined']);
+      if (index >= args.length && !parameter.initializer && !parameter.dotDotDotToken) {
+        for (const s of suffixes) add(paramSlot(parameter, s), ['undefined']);
+      }
     });
   }
 
@@ -555,15 +677,16 @@ export function inferTypes(model, { seeds } = {}) {
   function callbackFlow(callback, element, context, extra = []) {
     callback = callback && strip(callback);
     if (!callback || !(ts.isFunctionExpression(callback) || ts.isArrowFunction(callback))) return undefined;
+    const s = sfx(callback, context);
     const [first, second] = callback.parameters;
-    if (first && element !== undefined) unify(paramSlot(first), element);
-    if (second) add(paramSlot(second), ['number']);
+    if (first && element !== undefined) unify(paramSlot(first, s), element);
+    if (second) add(paramSlot(second, s), ['number']);
     extra.forEach((facts, index) => {
       const parameter = callback.parameters[index + 2];
-      if (parameter) add(paramSlot(parameter), facts);
+      if (parameter) add(paramSlot(parameter, s), facts);
     });
-    walkFunction(callback, ts.isArrowFunction(callback) ? context.thisClasses : []);
-    return returnSlot(callback);
+    walkFunction(callback, ts.isArrowFunction(callback) ? context.thisClasses : [], context.spec);
+    return returnSlot(callback, s);
   }
 
   function arrayMethod(receiver, name, node, context) {
@@ -601,7 +724,7 @@ export function inferTypes(model, { seeds } = {}) {
       case 'map': {
         const result = callbackFlow(args[0], element, context);
         if (result === undefined) return [];
-        const out = elementSlot(node);
+        const out = elementSlot(node, sfx(node, context));
         unify(out, result);
         return ['array:' + out];
       }
@@ -613,12 +736,15 @@ export function inferTypes(model, { seeds } = {}) {
   }
 
   // The facts of a name: a parameter, local, module variable, function or constructor.
-  function bindingFacts(symbol, node) {
+  function bindingFacts(symbol, node, context) {
     const resolved = model.resolve(symbol);
     const decl = resolved?.valueDeclaration;
     if (resolved && classes.has(resolved)) return ['ctor:' + classes.get(resolved).order];
-    if (decl && (ts.isParameter(decl) || ts.isVariableDeclaration(decl))) return read(symbolSlot(resolved, decl));
-    if (decl && isFunctionNode(decl)) return [fnFact(decl)];
+    if (decl && (ts.isParameter(decl) || ts.isVariableDeclaration(decl))) return read(symbolSlot(resolved, decl, sfx(decl, context)));
+    if (decl && isFunctionNode(decl)) {
+      useAsValue(decl, context);
+      return [fnFact(decl, sfx(decl, context))];
+    }
     return checkerFacts(node);
   }
 
@@ -818,10 +944,10 @@ export function inferTypes(model, { seeds } = {}) {
         return context.thisClasses.map(info => 'class:' + info.order);
       case K.Identifier: {
         if (node.text === 'undefined') return ['undefined'];
-        return narrow(node, bindingFacts(checker.getSymbolAtLocation(node), node));
+        return narrow(node, bindingFacts(checker.getSymbolAtLocation(node), node, context));
       }
       case K.ArrayLiteralExpression: {
-        const element = elementSlot(node);
+        const element = elementSlot(node, sfx(node, context));
         for (const item of node.elements) {
           if (ts.isSpreadElement(item)) {
             const spread = arrayElement(typeOf(item.expression, context));
@@ -831,17 +957,18 @@ export function inferTypes(model, { seeds } = {}) {
         return ['array:' + element];
       }
       case K.ObjectLiteralExpression: {
-        const root = slot('rec:' + nodeId(node), 'record');
+        const s = sfx(node, context);
+        const root = slot('rec:' + nodeId(node) + s, 'record');
         for (const property of node.properties) {
           const name = property.name;
           const key = name && (ts.isIdentifier(name) || ts.isStringLiteral(name) || ts.isNumericLiteral(name)) ? name.text : undefined;
           let value;
           if (ts.isPropertyAssignment(property) && key !== undefined) value = typeOf(property.initializer, context);
           else if (ts.isShorthandPropertyAssignment(property)) {
-            value = bindingFacts(checker.getShorthandAssignmentValueSymbol(property), property.name);
+            value = bindingFacts(checker.getShorthandAssignmentValueSymbol(property), property.name, context);
           } else if (ts.isMethodDeclaration(property) && key !== undefined) {
-            walkFunction(property, []);
-            value = [fnFact(property)];
+            walkFunction(property, [], context.spec);
+            value = [fnFact(property, s)];
           } else {
             if (ts.isPropertyAssignment(property)) typeOf(property.initializer, context);
             note(property, 'object literal member with a computed name, spread or accessor');
@@ -849,7 +976,7 @@ export function inferTypes(model, { seeds } = {}) {
           }
           const info = recordInfo(root);
           if (info.dict === undefined && !info.fields.has(key)) {
-            info.fields.set(key, slot(`field:${nodeId(property)}`, key));
+            info.fields.set(key, slot(`field:${nodeId(property)}${s}`, key));
             changed = true;
           }
           add(info.dict ?? info.fields.get(key), value);
@@ -857,8 +984,8 @@ export function inferTypes(model, { seeds } = {}) {
         return ['record:' + find(root)];
       }
       case K.FunctionExpression: case K.ArrowFunction:
-        walkFunction(node, ts.isArrowFunction(node) ? context.thisClasses : []);
-        return [fnFact(node)];
+        walkFunction(node, ts.isArrowFunction(node) ? context.thisClasses : [], context.spec);
+        return [fnFact(node, sfx(node, context))];
       case K.PrefixUnaryExpression: {
         const operand = typeOf(node.operand, context);
         if (node.operator === K.ExclamationToken) return ['boolean'];
@@ -961,7 +1088,10 @@ export function inferTypes(model, { seeds } = {}) {
       case K.AmpersandAmpersandToken:
         return right.length ? [...right, ...left.filter(f => isEmpty(f) || PRIMITIVES.includes(f))] : [];
       // `a || b` is a truthy `a` or `b`.
-      case K.BarBarToken: return [...truthyFacts(node.left, left, context), ...right];
+      // `a || b` is a truthy `a` or `b`; `b` is never evaluated when `a` is always truthy.
+      case K.BarBarToken:
+        if (left.length && left.every(truthyOnly)) return left;
+        return [...truthyFacts(node.left, left, context), ...right];
       case K.QuestionQuestionToken: return [...left.filter(f => f !== 'null' && f !== 'undefined'), ...right];
       case K.CommaToken: return right;
       default: return ['boolean'];
@@ -973,13 +1103,13 @@ export function inferTypes(model, { seeds } = {}) {
     if (ts.isIdentifier(target)) {
       const symbol = model.resolve(checker.getSymbolAtLocation(target));
       const decl = symbol?.valueDeclaration;
-      if (decl && (ts.isParameter(decl) || ts.isVariableDeclaration(decl))) add(symbolSlot(symbol, decl), value);
+      if (decl && (ts.isParameter(decl) || ts.isVariableDeclaration(decl))) add(symbolSlot(symbol, decl, sfx(decl, context)), value);
       else note(target, 'assignment to an unknown binding');
       return;
     }
     if (ts.isPropertyAccessExpression(target)) {
       const receiver = typeOf(target.expression, context);
-      receivers.set(target, receiver);
+      noteReceiver(target, receiver);
       const key = target.name.text;
       let matched = false;
       for (const info of classesOf(receiver)) {
@@ -1023,14 +1153,20 @@ export function inferTypes(model, { seeds } = {}) {
 
   function property(node, context) {
     const key = node.name.text;
+    // A constant property of a function (`walkDOM.STOP`): a module constant.
+    const constant = functionConstant(node);
+    if (constant) return fromValue(constant.value);
     // Namespace and imported module members resolve through the checker.
     const symbol = model.valueAt(node);
     const decl = symbol?.valueDeclaration;
     if (symbol && classes.has(symbol)) return ['ctor:' + classes.get(symbol).order];
-    if (decl && isFunctionNode(decl)) return [fnFact(decl)];
+    if (decl && isFunctionNode(decl)) {
+      useAsValue(decl, context);
+      return [fnFact(decl)];
+    }
     if (decl && model.variables.has(symbol)) return read(symbolSlot(symbol, decl));
     const receiver = typeOf(node.expression, context);
-    receivers.set(node, receiver);
+    noteReceiver(node, receiver);
     const result = [];
     let matched = false;
     for (const info of classesOf(receiver)) {
@@ -1050,8 +1186,8 @@ export function inferTypes(model, { seeds } = {}) {
         const facts = read(propertySlot(owner, key));
         result.push(...facts);
         if (!alwaysAssigned(classesOf(receiver), key)) result.push('undefined');
-        else if (!facts.includes('undefined')) definiteReads.add(node);
-        else definiteReads.delete(node);
+        else if (!facts.includes('undefined')) definiteReads.add(nodeId(node) + sfx(node, context));
+        else definiteReads.delete(nodeId(node) + sfx(node, context));
       } else if (owner) result.push(...read(propertySlot(owner, key)));
       else if (!hoist(info, key)) note(node, `property ${key} is not declared by class ${info.name}`);
     }
@@ -1087,12 +1223,21 @@ export function inferTypes(model, { seeds } = {}) {
     }
     const direct = ts.isIdentifier(callee) || ts.isPropertyAccessExpression(callee) ? functionAt(callee) : undefined;
     if (direct) {
-      flowArguments(direct, node.arguments, context);
-      return read(returnSlot(direct));
+      if (!specializable(direct)) {
+        // A nested function of the copy the call runs in.
+        const s = sfx(direct, context);
+        flowArguments(direct, node.arguments, context, [s]);
+        return read(returnSlot(direct, s));
+      }
+      // A call of a top-level function runs its copy for the kinds of its arguments.
+      const s = variantFor(direct, node, node.arguments.map(argument => typeOf(argument, context)), context);
+      flowArguments(direct, node.arguments, context, [s]);
+      if (s) walkVariant(direct, s);
+      return read(returnSlot(direct, s));
     }
     if (ts.isPropertyAccessExpression(callee)) {
       const receiver = typeOf(callee.expression, context);
-      receivers.set(callee, receiver);
+      noteReceiver(callee, receiver);
       const key = callee.name.text;
       const instances = classesOf(receiver);
       if (instances.length) {
@@ -1124,8 +1269,8 @@ export function inferTypes(model, { seeds } = {}) {
       const held = recordsOf(receiver).flatMap(root => functionsOf(read(recordField(root, key))));
       if (held.length) return callFunctions(held, node.arguments, context);
       if (key === 'call' && functionsOf(receiver).length) return callFunctions(functionsOf(receiver), node.arguments.slice(1), context);
-    } else if (ts.isIdentifier(callee)) {
-      // A parameter or local holding a function value.
+    } else {
+      // A parameter, local or expression (`(f || g)(x)`) holding a function value.
       const held = functionsOf(typeOf(callee, context));
       if (held.length) return callFunctions(held, node.arguments, context);
     }
@@ -1137,26 +1282,36 @@ export function inferTypes(model, { seeds } = {}) {
 
   function callFunctions(list, args, context) {
     const result = [];
-    for (const fn of list) {
-      flowArguments(fn, args, context);
-      result.push(...read(returnSlot(fn)));
+    for (const { node: fn, s } of list) {
+      flowArguments(fn, args, context, [s]);
+      result.push(...read(returnSlot(fn, s)));
     }
     return result;
   }
 
   // ---- Statements ----
   const walked = new Set();
-  function walkFunction(fn, thisClasses) {
-    const context = { fn, thisClasses };
+  // `spec`: the specialized copy of a top-level function the code belongs to, if any.
+  function walkFunction(fn, thisClasses, spec) {
+    const context = { fn, thisClasses, spec };
+    const s = sfx(fn, context);
     if (!fn.body) return;
+    if (s) seedFunction(fn, s);
     if (ts.isBlock(fn.body)) {
       walkStatements(fn.body.statements, context);
-      if (!endsAbruptly(fn.body)) add(returnSlot(fn), ['undefined']);
-    } else add(returnSlot(fn), typeOf(fn.body, context));
+      if (!endsAbruptly(fn.body)) add(returnSlot(fn, s), ['undefined']);
+    } else add(returnSlot(fn, s), typeOf(fn.body, context));
     for (const parameter of fn.parameters) {
-      if (parameter.initializer) add(paramSlot(parameter), typeOf(parameter.initializer, context));
+      if (parameter.initializer) add(paramSlot(parameter, s), typeOf(parameter.initializer, context));
     }
     walked.add(fn);
+  }
+  // Each copy is walked once per round.
+  const walkedVariants = new Set();
+  function walkVariant(fn, s) {
+    if (walkedVariants.has(s)) return;
+    walkedVariants.add(s);
+    walkFunction(fn, shared.get(fn) ?? [], { fn, suffix: s });
   }
   function endsAbruptly(statement) {
     if (!statement) return false;
@@ -1175,7 +1330,7 @@ export function inferTypes(model, { seeds } = {}) {
         continue;
       }
       const symbol = checker.getSymbolAtLocation(declaration.name);
-      const target = symbolSlot(symbol, declaration);
+      const target = symbolSlot(symbol, declaration, sfx(declaration, context));
       if (declaration.initializer) add(target, typeOf(declaration.initializer, context));
       else add(target, ['undefined']);
       if (usedOutsideItsBlock(symbol)) add(target, ['undefined']);
@@ -1226,7 +1381,7 @@ export function inferTypes(model, { seeds } = {}) {
       case K.VariableStatement: declareList(statement.declarationList, context); return;
       case K.ExpressionStatement: typeOf(statement.expression, context); return;
       case K.ReturnStatement:
-        add(returnSlot(context.fn), statement.expression ? typeOf(statement.expression, context) : ['undefined']);
+        add(returnSlot(context.fn, sfx(context.fn, context)), statement.expression ? typeOf(statement.expression, context) : ['undefined']);
         return;
       case K.IfStatement:
         typeOf(statement.expression, context);
@@ -1255,7 +1410,7 @@ export function inferTypes(model, { seeds } = {}) {
         const initializer = statement.initializer;
         if (ts.isVariableDeclarationList(initializer)) {
           for (const declaration of initializer.declarations) {
-            if (ts.isIdentifier(declaration.name)) add(symbolSlot(checker.getSymbolAtLocation(declaration.name), declaration), facts);
+            if (ts.isIdentifier(declaration.name)) add(symbolSlot(checker.getSymbolAtLocation(declaration.name), declaration, sfx(declaration, context)), facts);
           }
         } else assignTo(initializer, facts, context);
         walkStatement(statement.statement, context);
@@ -1276,7 +1431,7 @@ export function inferTypes(model, { seeds } = {}) {
         walkStatement(statement.finallyBlock, context);
         return;
       case K.LabeledStatement: walkStatement(statement.statement, context); return;
-      case K.FunctionDeclaration: walkFunction(statement, []); return;
+      case K.FunctionDeclaration: walkFunction(statement, [], context.spec); return;
       default: return;
     }
   }
@@ -1313,16 +1468,18 @@ export function inferTypes(model, { seeds } = {}) {
     failures.clear();
     receivers.clear();
     definiteReads.clear();
+    walkedVariants.clear();
     for (const [root, kind] of roots) {
       if (kind === 'data') {
         add(propertySlot(declaringClass(root.info, root.member.key), root.member.key), initialFacts(root.member));
       } else if (kind === 'static') {
         add(staticSlot(root.info, root.member.key), initialFacts(root.member));
       } else if (kind === 'export') {
-        typeOf(root.value, { fn: undefined, thisClasses: [] });
+        typeOf(root.value, { fn: undefined, thisClasses: [], exported: true });
       } else if (kind === null) {
         add(symbolSlot(root.symbol, root.declaration), initialFacts(root));
-      } else {
+      } else if (!specializable(root) || valueUses.has(root) || exportUses.has(root)) {
+        // A top-level function runs as its copies; its shared copy only where it is a value.
         walkFunction(root, shared.get(root) ?? kind);
       }
     }
@@ -1364,14 +1521,14 @@ export function inferTypes(model, { seeds } = {}) {
         text = empty[0];
       } else if (kinds.has('fn')) {
         // A function value: its (unified) parameters and result.
-        const fn = functionsOf(rest)[0];
+        const { node: fn, s } = functionsOf(rest)[0];
         if (ts.isMethodDeclaration(fn) || usesThis(fn)) return { error: 'function value using `this`' };
         const params = fn.parameters.map(parameter => {
           if (!ts.isIdentifier(parameter.name) || parameter.dotDotDotToken) throw new SlotError('function value with a pattern or rest parameter');
-          const type = part(paramSlot(parameter), 'function parameter');
+          const type = part(paramSlot(parameter, s), 'function parameter');
           return `${parameter.name.text}: ${type}`;
         });
-        const result = find(returnSlot(fn)) === id ? { error: 'recursive' } : typeOfSlot(returnSlot(fn), classRef, stack);
+        const result = find(returnSlot(fn, s)) === id ? { error: 'recursive' } : typeOfSlot(returnSlot(fn, s), classRef, stack);
         if (result.error && result.error !== 'no evidence') throw new SlotError('function result: ' + result.error);
         const returns = result.error || result.text === 'undefined' ? 'void' : result.text;
         text = `((${params.join(', ')}) => ${returns})`;
@@ -1424,16 +1581,30 @@ export function inferTypes(model, { seeds } = {}) {
   return {
     rounds,
     failures: [...failures.values()],
-    parameter: (parameter, classRef) => resultFor(paramSlot(parameter), classRef),
-    variable: (declaration, classRef) => resultFor(symbolSlot(checker.getSymbolAtLocation(declaration.name), declaration), classRef),
+    // `s`: the variant suffix of the copy being lowered ('' for the shared copy).
+    parameter: (parameter, classRef, s = '') => resultFor(paramSlot(parameter, s), classRef),
+    variable: (declaration, classRef, s = '') => resultFor(symbolSlot(checker.getSymbolAtLocation(declaration.name), declaration, s), classRef),
     binding: (info, classRef) => resultFor(symbolSlot(info.symbol, info.declaration), classRef),
-    result: (fn, classRef) => resultFor(returnSlot(fn), classRef),
+    result: (fn, classRef, s = '') => resultFor(returnSlot(fn, s), classRef),
+    specializable,
+    // The copies of a top-level function that matter: one per call string, and the shared copy
+    // when the function is used as a value or has no direct calls.
+    copiesOf: fn => {
+      const list = [...variants].filter(([suffix, owner]) => owner === fn && walkedVariants.has(suffix)).map(([suffix]) => suffix);
+      return valueUses.has(fn) || !list.length ? ['', ...list] : list;
+    },
+    // The copy of a top-level function a call made by the copy `s` runs, or undefined when the
+    // call does not name a top-level function.
+    calleeVariant: (call, s = '') => {
+      const key = nodeId(call) + s;
+      return callVariants.has(key) ? callVariants.get(key) : undefined;
+    },
     // A hoisted field holds `undefined` until a subclass assigns it.
     property: (info, key, classRef) => isHoisted(info, key) ? typeOfSlot(propertySlot(info, key), classRef, new Set(), ['undefined'])
       : resultFor(propertySlot(info, key), classRef),
     declaringClass,
     isHoisted,
-    definiteReads,
+    isDefiniteRead: (node, s = '') => definiteReads.has(nodeId(node) + s),
     // Whether a property access may reach a member of a package class (or its static): false
     // only when its receiver is known to be something else.
     mayReachMember: node => {
@@ -1472,18 +1643,29 @@ export function coverage(model, types) {
       ts.forEachChild(node, visit);
     })(module.source);
   }
+  // A slot of a specialized function resolves when every copy that matters resolves it.
+  const topLevel = fn => {
+    let outer = fn;
+    for (let node = fn; node; node = node.parent) if (isFunctionNode(node)) outer = node;
+    return types.specializable(outer) ? outer : undefined;
+  };
+  const allCopies = (fn, resolve) => {
+    const outer = topLevel(fn);
+    const results = (outer ? types.copiesOf(outer) : ['']).map(resolve);
+    return results.find(result => result.error) ?? results[0];
+  };
   for (const fn of functions) {
     for (const parameter of fn.parameters) {
       if (!ts.isIdentifier(parameter.name)) continue;
-      count(parameter, checker.getTypeAtLocation(parameter), types.parameter(parameter, classRef));
+      count(parameter, checker.getTypeAtLocation(parameter), allCopies(fn, s => types.parameter(parameter, classRef, s)));
     }
     const signature = checker.getSignatureFromDeclaration(fn);
     const isCtor = [...model.classes.values()].some(info => info.decl === fn);
-    if (!isCtor) count(fn, signature && checker.getReturnTypeOfSignature(signature), types.result(fn, classRef));
+    if (!isCtor) count(fn, signature && checker.getReturnTypeOfSignature(signature), allCopies(fn, s => types.result(fn, classRef, s)));
     (function visit(node) {
       if (node !== fn && isFunctionNode(node)) return;
       if (ts.isVariableDeclaration(node) && ts.isIdentifier(node.name)) {
-        count(node, checker.getTypeAtLocation(node.name), types.variable(node, classRef));
+        count(node, checker.getTypeAtLocation(node.name), allCopies(fn, s => types.variable(node, classRef, s)));
       }
       ts.forEachChild(node, visit);
     })(fn.body);

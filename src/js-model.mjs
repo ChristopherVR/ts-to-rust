@@ -618,7 +618,31 @@ export function buildModel(program, pkg, { errors } = {}) {
       const fn = state?.status === 'done' ? state.scope.vars.get(info.name)?.value : undefined;
       if (!(fn instanceof JsFunction) || fn.node !== info.decl) continue;
       const own = ownKeys(fn).filter(key => key !== 'prototype' && key !== 'name' && key !== 'length');
-      if (own.length) info.properties = own.map(String);
+      if (!own.length) continue;
+      info.properties = own.map(String);
+      // Constant data properties become module constants (`walkDOM.STOP` -> `walkDOM_STOP`): a
+      // load-time value as a literal, or a symbol made by the assignment `F.key = Symbol('...')`
+      // (evaluated once, as at load time).
+      info.constants = new Map();
+      for (const key of own) {
+        const prop = fn.props.get(key);
+        if (typeof key === 'symbol' || !('value' in prop)) {
+          info.constantFailure = `property ${String(key)} of function ${info.name} is not a data property`;
+          continue;
+        }
+        let text = materialize(prop.value, heap).text;
+        if (typeof prop.value === 'symbol') {
+          const site = info.module.source.statements.map(statement => ts.isExpressionStatement(statement) && strip(statement.expression))
+            .find(expression => expression && ts.isBinaryExpression(expression) && expression.operatorToken.kind === ts.SyntaxKind.EqualsToken
+              && ts.isPropertyAccessExpression(expression.left) && ts.isIdentifier(expression.left.expression)
+              && expression.left.expression.text === info.name && expression.left.name.text === key);
+          const init = site && strip(site.right);
+          if (init && ts.isCallExpression(init) && ts.isIdentifier(init.expression) && init.expression.text === 'Symbol'
+              && init.arguments.length <= 1 && init.arguments.every(ts.isStringLiteral)) text = init.getText(info.module.source);
+        }
+        if (text === undefined) info.constantFailure = `property ${key} of function ${info.name} holds a value computed at load time`;
+        else info.constants.set(key, { value: prop.value, text });
+      }
     }
     // Module variables: the binding's value at the end of initialization.
     for (const info of variables.values()) {

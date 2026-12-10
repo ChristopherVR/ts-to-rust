@@ -172,8 +172,8 @@ export function stack(): string {
 
 test('JavaScript packages fail closed at their JavaScript source position', t => {
   const cases = [
-    [{ 'index.js': "function f(x) { return x; }\nfunction g() { return f(1) + f('a'); }\nexports.g = g;\n" }, 'g',
-      /index\.js:1:12: cannot infer the type of parameter x: conflicting types: number \| string/u],
+    [{ 'index.js': "function h() { var x = 1; x = 'a'; return x; }\nexports.h = h;\n" }, 'h',
+      /index\.js:1:1: cannot infer the type of the result: conflicting types: number \| string/u],
     [{ 'index.js': 'function f() { return arguments.length; }\nexports.f = f;\n' }, 'f', /index\.js:1:23: `arguments` is unsupported/u],
     [{ 'index.js': 'var x = 1;\nconsole.log(x);\nexports.x = x;\n' }, 'x',
       /index\.js:2:1: unsupported top-level statement in a JavaScript module/u],
@@ -393,6 +393,82 @@ export function main(): string {
   return run();
 }
 `, ['--compile-package', 'objects']);
+});
+
+// Helpers called with different kinds of arguments compile once per kind, like generics:
+// directly, through another helper and recursively.
+test('polymorphic helpers compile once per argument kind and match JavaScript', async t => {
+  const generated = await matchesNode(t, [{ poly: {
+    'package.json': JSON.stringify({ name: 'poly', version: '1.0.0', main: 'index.js', types: 'index.d.ts' }),
+    'index.d.ts': 'export declare function run(): string;\n',
+    'index.js': [
+      "'use strict';",
+      "function show(value) { return '<' + value + '>'; }",
+      'function count(list) { return list.length; }',
+      "function repeat(value, times) { return times > 0 ? show(value) + repeat(value, times - 1) : ''; }",
+      'function run() {',
+      "\treturn show(1) + show('a') + count([1, 2]) + count(['x']) + repeat(2, 2) + repeat('b', 1)",
+      "\t\t+ show(count([3]) === 1);",
+      '}',
+      'exports.run = run;',
+    ].join('\n'),
+  } }], `
+import { run } from 'poly';
+
+export function main(): string {
+  return run();
+}
+`, ['--compile-package', 'poly']);
+  assert.match(generated, /fn __tsr_m\d+_show_2\(/u);
+  assert.match(generated, /fn __tsr_m\d+_show_3\(/u);
+  assert.match(generated, /fn __tsr_m\d+_repeat_2\(/u);
+});
+
+// A top-level function shared with a prototype and called as `f.call(object, ...)`.
+test('functions using this called with call() take an explicit receiver and match JavaScript', async t => {
+  await matchesNode(t, [{ receiver: {
+    'package.json': JSON.stringify({ name: 'receiver', version: '1.0.0', main: 'index.js', types: 'index.d.ts' }),
+    'index.d.ts': 'export declare function run(): string;\n',
+    'index.js': [
+      "'use strict';",
+      'function Box(v) { this.v = v; }',
+      'function describe(prefix) { return prefix + this.v; }',
+      'Box.prototype.describe = describe;',
+      "function show(box) { return describe.call(box, 'v='); }",
+      "function run() { return show(new Box(3)) + ' ' + new Box(4).describe('w='); }",
+      'exports.run = run;',
+    ].join('\n'),
+  } }], `
+import { run } from 'receiver';
+
+export function main(): string {
+  return run();
+}
+`, ['--compile-package', 'receiver']);
+});
+
+// A function given constant properties at load time: the properties are module constants.
+test('constant properties of functions compile as module constants and match JavaScript', async t => {
+  await matchesNode(t, [{ walker: {
+    'package.json': JSON.stringify({ name: 'walker', version: '1.0.0', main: 'index.js', types: 'index.d.ts' }),
+    'index.d.ts': 'export declare function run(): string;\n',
+    'index.js': [
+      "'use strict';",
+      'function walk(n) {',
+      "\treturn n > walk.LIMIT ? walk.LABEL + n : walk.LABEL + walk.LIMIT;",
+      '}',
+      'walk.LIMIT = 3;',
+      "walk.LABEL = 'n=';",
+      "function run() { return walk(2) + ' ' + walk(5) + ' ' + walk.LIMIT; }",
+      'exports.run = run;',
+    ].join('\n'),
+  } }], `
+import { run } from 'walker';
+
+export function main(): string {
+  return run();
+}
+`, ['--compile-package', 'walker']);
 });
 
 // Flow narrowing in inference (`typeof`, `!= null`, truthiness and early exits),

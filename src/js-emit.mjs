@@ -8,7 +8,7 @@
 // Each output position maps back to its JavaScript source for diagnostics.
 import { dirname, relative } from 'node:path';
 import ts from 'typescript';
-import { JsError, jsFail, strip, SymbolMap } from './js-model.mjs';
+import { JsError, jsFail, ownersOf, strip, SymbolMap } from './js-model.mjs';
 
 const K = ts.SyntaxKind;
 const isFunctionNode = node => ts.isFunctionExpression(node) || ts.isFunctionDeclaration(node) || ts.isArrowFunction(node)
@@ -135,6 +135,172 @@ export function emitPackage(model, types, rootNames, { errors, memberNames } = {
     else if (declaration.info.init && !declaration.info.constant) scan(declaration.info.init);
   }
 
+  const nodeKey = node => node.getSourceFile().fileName + ':' + node.pos;
+  const owners = ownersOf(model);
+  // The non-arrow function whose `this` a `this` keyword reads.
+  const ownThisScope = node => ts.findAncestor(node.parent, ancestor => isFunctionNode(ancestor) && !ts.isArrowFunction(ancestor));
+  function readsThis(fn) {
+    let found = false;
+    (function visit(node) {
+      if (found) return;
+      if (node.kind === K.ThisKeyword && ownThisScope(node) === fn) found = true;
+      ts.forEachChild(node, visit);
+    })(fn);
+    return found;
+  }
+  // ---- Specialized copies of top-level functions ----
+  // Inference analyzes a top-level function once per tuple of argument kinds (src/infer.mjs).
+  // Every copy that reachable code runs is lowered; copies with the same typed text are one
+  // function, and each further distinct copy is emitted as `name_2`, `name_3`, ... with its
+  // call sites renamed, like a generic function instantiated per use.
+  const specializedAt = node => {
+    const decl = model.valueAt(node)?.valueDeclaration;
+    return decl && types.specializable(decl) && decl.name !== node ? decl : undefined;
+  };
+  // The call whose callee is this identifier (directly or as `ns.name`).
+  function callOf(identifier) {
+    let node = identifier;
+    if (ts.isPropertyAccessExpression(node.parent) && node.parent.name === node) node = node.parent;
+    while (ts.isParenthesizedExpression(node.parent)) node = node.parent;
+    return ts.isCallExpression(node.parent) && node.parent.expression === node ? node.parent : undefined;
+  }
+  // `F.key` read of a constant property of a top-level function: its function's info.
+  function constantRead(node) {
+    if (!node || !ts.isPropertyAccessExpression(node) || !ts.isIdentifier(strip(node.expression))) return undefined;
+    const info = model.functions.get(model.valueAt(strip(node.expression)));
+    return info?.constants?.has(node.name.text) ? info : undefined;
+  }
+  const constantName = (info, key) => `${info.name}_${key}`;
+  const moduleOf = decl => [...model.modules.values()].find(module => module.source === decl.getSourceFile());
+  const classRefIn = module => info => info.module === module ? info.name
+    : `import('${specifierFrom(module.file, info.module.file)}').${info.name}`;
+  const typed = (result, node, what) => {
+    if (result.error) jsFail(node, `cannot infer the type of ${what}: ${result.error}`);
+    return result.text;
+  };
+  // The lowering environment: the copy being lowered (`s`) and how its calls name the copies
+  // they run (`name`).
+  let env = { s: '', name: (decl, s) => nameOf(decl, s), constant: (info, key) => constantName(info, key) };
+  // The typed text of one copy, with the copies it calls named by their own keys.
+  const keys = new Map();
+  const pending = new Set();
+  function keyOf(decl, s) {
+    const id = nodeKey(decl) + s;
+    if (keys.has(id)) return keys.get(id);
+    if (pending.has(id)) return `${decl.name.text}${s}`;
+    pending.add(id);
+    const saved = env;
+    env = { s, name: (callee, calleeSuffix) => `${callee.name.text}#${keyOf(callee, calleeSuffix)}`, constant: (info, key) => constantName(info, key) };
+    let key;
+    try {
+      const out = new Output(decl.getSourceFile());
+      emitFunction(decl, out, classRefIn(moduleOf(decl)), typed, '_');
+      key = out.text;
+    } catch (error) {
+      if (!(error instanceof JsError)) throw error;
+      key = 'error';
+    } finally {
+      env = saved;
+      pending.delete(id);
+    }
+    keys.set(id, key);
+    return key;
+  }
+  const needed = new Map();
+  const work = [];
+  function need(decl, s) {
+    if (!needed.has(decl)) needed.set(decl, new Set());
+    if (needed.get(decl).has(s)) return;
+    needed.get(decl).add(s);
+    work.push([decl, s]);
+  }
+  function scanCalls(root, s) {
+    (function visit(node) {
+      if (ts.isIdentifier(node) && !constantRead(node.parent)) {
+        const decl = specializedAt(node);
+        if (decl) {
+          const call = callOf(node);
+          need(decl, call ? types.calleeVariant(call, s) ?? '' : '');
+        }
+      }
+      ts.forEachChild(node, visit);
+    })(root);
+  }
+  for (const name of roots) {
+    const decl = exportedSymbol(entry, name)?.valueDeclaration;
+    if (decl && types.specializable(decl)) need(decl, '');
+  }
+  for (const declaration of reachable) {
+    if (declaration.kind === 'class') {
+      const info = declaration.info;
+      scanCalls(info.decl, '');
+      for (const [key, member] of [...info.members, ...info.statics]) {
+        if (!liveMember(key)) continue;
+        for (const part of [member.fn, member.init, member.get, member.set]) if (part) scanCalls(part, '');
+      }
+    } else if (declaration.kind === 'variable' && declaration.info.init && !declaration.info.constant) {
+      scanCalls(declaration.info.init, '');
+    }
+  }
+  while (work.length) {
+    const [decl, s] = work.pop();
+    scanCalls(decl, s);
+  }
+  // The copies of a function in emission order: the shared copy first, then by discovery.
+  const order = suffixes => [...suffixes].sort((a, b) => (a === '' ? -1 : Number(a.slice(1))) - (b === '' ? -1 : Number(b.slice(1))));
+  // decl -> [{ name, s }] (one per distinct copy); `${decl}${s}` -> name.
+  const copies = new Map();
+  const copyName = new Map();
+  for (const [decl, suffixes] of needed) {
+    const distinct = new Map();
+    for (const s of order(suffixes)) {
+      const key = keyOf(decl, s);
+      if (!distinct.has(key)) {
+        const name = distinct.size === 0 ? decl.name.text : copyNameFor(decl, distinct.size + 1);
+        distinct.set(key, { name, s });
+      }
+      copyName.set(nodeKey(decl) + s, distinct.get(key).name);
+    }
+    copies.set(decl, [...distinct.values()]);
+  }
+  const nameOf = (decl, s) => copyName.get(nodeKey(decl) + s) ?? decl.name.text;
+  // `name_2`, `name_3`, ...: a further copy, named apart from the module's own top-level names.
+  function copyNameFor(decl, index) {
+    const taken = new Set(decl.getSourceFile().statements.flatMap(statement => ts.isFunctionDeclaration(statement) && statement.name
+      ? [statement.name.text]
+      : ts.isVariableStatement(statement) ? statement.declarationList.declarations.map(item => item.name.getText()) : []));
+    let name = `${decl.name.text}_${index}`;
+    while (taken.has(name)) name = `${name}_`;
+    return name;
+  }
+  function moduleEnv(module, imports) {
+    return {
+      s: '',
+      // A constant property of a function declared in another module is imported.
+      constant(info, key, base) {
+        const name = constantName(info, key);
+        if (info.module === module) return name;
+        const named = module.named.get(checker.getSymbolAtLocation(base));
+        if (!named) jsFail(base, `constant property ${key} of function ${info.name} read through a namespace`);
+        imports.add(JSON.stringify([named.namespace?.target ?? named.target, name, name]));
+        return name;
+      },
+      // A callee named through an import gets the import of its copy.
+      name(decl, s, target) {
+        const name = nameOf(decl, s);
+        if (ts.isIdentifier(target) && !ts.isPropertyAccessExpression(target.parent) && decl.getSourceFile() !== module.source) {
+          const named = module.named.get(checker.getSymbolAtLocation(target));
+          if (named && name !== decl.name.text) {
+            const local = target.text + name.slice(decl.name.text.length);
+            imports.add(JSON.stringify([named.namespace?.target ?? named.target, name, local]));
+            return local;
+          }
+        }
+        return name;
+      },
+    };
+  }
+
   const files = new Map();
   for (const module of model.modules.values()) files.set(module.file, emitModule(module));
   return files;
@@ -142,12 +308,11 @@ export function emitPackage(model, types, rootNames, { errors, memberNames } = {
   function emitModule(module) {
     const source = module.source;
     const out = new Output(source);
-    const classRef = info => info.module === module ? info.name
-      : `import('${specifierFrom(module.file, info.module.file)}').${info.name}`;
-    const typed = (result, node, what) => {
-      if (result.error) jsFail(node, `cannot infer the type of ${what}: ${result.error}`);
-      return result.text;
-    };
+    const classRef = classRefIn(module);
+    // Imports of specialized copies, recorded while the declarations are lowered.
+    const imports = new Set();
+    const body = new Output(source);
+    const moduleScope = moduleEnv(module, imports);
 
     // Imports used by reachable code.
     const used = new SymbolMap();
@@ -186,19 +351,42 @@ export function emitPackage(model, types, rootNames, { errors, memberNames } = {
     for (const declaration of module.declarations) {
       if (!reachable.has(declaration)) continue;
       // With `errors`, a declaration that cannot be lowered is recorded and left out.
-      const target = errors ? new Output(source) : out;
+      const target = errors ? new Output(source) : body;
+      env = moduleScope;
       try {
         emitDeclaration(declaration, target);
       } catch (error) {
         if (!errors || !(error instanceof JsError)) throw error;
         errors.push(error.message);
         continue;
+      } finally {
+        env = moduleScope;
       }
-      if (target !== out) out.append(target);
+      if (target !== body) body.append(target);
     }
     function emitDeclaration(declaration, out) {
-      if (declaration.kind === 'function') emitFunction(declaration.info.decl, out, classRef, typed);
-      else if (declaration.kind === 'variable') {
+      if (declaration.kind === 'function') {
+        const decl = declaration.info.decl;
+        if (declaration.info.constantFailure) jsFail(decl, declaration.info.constantFailure);
+        // With `errors`, a copy that cannot be lowered is recorded and left out on its own.
+        for (const { name, s } of copies.get(decl) ?? [{ name: decl.name.text, s: '' }]) {
+          env = { ...moduleScope, s };
+          const target = errors ? new Output(source) : out;
+          try {
+            emitFunction(decl, target, classRef, typed, name);
+          } catch (error) {
+            if (!errors || !(error instanceof JsError)) throw error;
+            if (!errors.includes(error.message)) errors.push(error.message);
+            continue;
+          }
+          if (target !== out) out.append(target);
+        }
+        // Its constant properties, as module constants.
+        for (const [key, { value, text }] of declaration.info.constants ?? []) {
+          const type = value === null ? 'null' : ['number', 'string', 'boolean', 'symbol', 'undefined'].includes(typeof value) ? typeof value : undefined;
+          out.add(`export const ${constantName(declaration.info, key)}${type ? ': ' + type : ''} = ${text};\n`, decl.getStart(source));
+        }
+      } else if (declaration.kind === 'variable') {
         const { info } = declaration;
         if (info.failure) jsFail(info.declaration, info.failure);
         if (info.constant) {
@@ -234,14 +422,19 @@ export function emitPackage(model, types, rootNames, { errors, memberNames } = {
       }
       if (declaration.info.module === module) {
         if (declaration.info.name !== exported.name) {
-          out.add(`export { ${declaration.info.name} as ${exported.name} };\n`, exported.node.getStart(source));
+          body.add(`export { ${declaration.info.name} as ${exported.name} };\n`, exported.node.getStart(source));
         }
         continue;
       }
       const name = declaration.info.name;
-      out.add(`export { ${name === exported.name ? name : name + ' as ' + exported.name} } from '${specifierFrom(module.file, declaration.info.module.file)}';\n`,
+      body.add(`export { ${name === exported.name ? name : name + ' as ' + exported.name} } from '${specifierFrom(module.file, declaration.info.module.file)}';\n`,
         exported.node.getStart(source));
     }
+    for (const entry of [...imports].sort()) {
+      const [from, name, local] = JSON.parse(entry);
+      out.add(`import { ${name === local ? name : `${name} as ${local}`} } from '${specifierFrom(module.file, from)}';\n`);
+    }
+    out.append(body);
     return { path: virtualPath(module.file), origin: module.file, text: out.text, map: out.map, source };
   }
 
@@ -251,7 +444,7 @@ export function emitPackage(model, types, rootNames, { errors, memberNames } = {
     let trailingOptional = true;
     const params = [...fn.parameters].reverse().map(parameter => {
       if (!ts.isIdentifier(parameter.name) || parameter.dotDotDotToken) jsFail(parameter, 'only plain named parameters are supported');
-      const inferred = types.parameter(parameter, classRef);
+      const inferred = types.parameter(parameter, classRef, env.s);
       const type = typed(inferred, parameter, 'parameter ' + parameter.name.text);
       const optional = trailingOptional && (inferred.nullable === 'undefined' || inferred.nullable === 'both') && !parameter.initializer;
       trailingOptional &&= optional;
@@ -263,7 +456,7 @@ export function emitPackage(model, types, rootNames, { errors, memberNames } = {
     }
     let returns = '';
     if (result) {
-      const inferred = types.result(fn, classRef);
+      const inferred = types.result(fn, classRef, env.s);
       returns = inferred.error === 'no evidence' ? 'void' : typed(inferred, fn, 'the result');
       if (returns === 'undefined') returns = 'void';
     }
@@ -276,14 +469,34 @@ export function emitPackage(model, types, rootNames, { errors, memberNames } = {
     out.slice(fn.body.getStart(fn.getSourceFile()), fn.body.end, edits);
   }
 
-  function emitFunction(fn, out, classRef, typed) {
-    const info = model.functions.get(checker.getSymbolAtLocation(fn.name));
-    if (info?.properties) {
-      jsFail(fn, `function ${fn.name.text} is given properties at load time (${info.properties.join(', ')}); functions with properties are unsupported`);
-    }
+  // A top-level function using `this` (a method shared with a prototype, called as
+  // `f.call(node, ...)`) takes it as an explicit first parameter `__this`, typed by the classes
+  // whose prototypes hold it; `f.call(x, ...)` becomes `f(x, ...)`.
+  function thisClassOf(fn) {
+    if (!readsThis(fn)) return undefined;
+    const chains = (owners.get(fn) ?? []).filter(owner => owner.role === 'method').map(owner => {
+      const list = [];
+      for (let info = owner.info; info; info = info.base) list.unshift(info);
+      return list;
+    });
+    if (!chains.length) jsFail(fn, '`this` in a function that no prototype holds');
+    let common;
+    for (let depth = 0; chains.every(chain => chain[depth] && chain[depth] === chains[0][depth]); depth++) common = chains[0][depth];
+    if (!common) jsFail(fn, '`this` in a function held by unrelated prototypes');
+    return common;
+  }
+  function emitFunction(fn, out, classRef, typed, name = fn.name.text) {
+    const self = thisClassOf(fn);
     const { params, returns } = signature(fn, classRef, typed);
-    out.add(`export function ${fn.name.text}(${params.join(', ')}): ${returns} `, fn.getStart(fn.getSourceFile()));
-    bodyText(fn, out, classRef, typed);
+    if (self) params.unshift(`__this: ${classRef(self)}`);
+    out.add(`export function ${name}(${params.join(', ')}): ${returns} `, fn.getStart(fn.getSourceFile()));
+    const saved = env;
+    env = { ...env, thisOf: self ? fn : undefined };
+    try {
+      bodyText(fn, out, classRef, typed);
+    } finally {
+      env = saved;
+    }
     out.add('\n');
   }
 
@@ -445,7 +658,7 @@ export function emitPackage(model, types, rootNames, { errors, memberNames } = {
         // by the checker from the annotated body.
         for (const parameter of node.parameters) {
           if (!ts.isIdentifier(parameter.name)) jsFail(parameter, 'only plain named parameters are supported');
-          const type = typed(types.parameter(parameter, classRef), parameter, 'parameter ' + parameter.name.text);
+          const type = typed(types.parameter(parameter, classRef, env.s), parameter, 'parameter ' + parameter.name.text);
           edits.push({ pos: parameter.name.end, end: parameter.name.end, text: ': ' + type });
         }
         if (ts.isArrowFunction(node) && node.parameters.length === 1 && !node.getChildren().some(child => child.kind === K.OpenParenToken)) {
@@ -456,7 +669,7 @@ export function emitPackage(model, types, rootNames, { errors, memberNames } = {
       }
       if (ts.isBlock(node) && isFunctionNode(node.parent) && node.parent.body === node && hoistedVars(node.parent).length) {
         const declared = hoistedVars(node.parent).map(declaration => {
-          const inferred = types.variable(declaration, classRef);
+          const inferred = types.variable(declaration, classRef, env.s);
           const type = typed(inferred, declaration, 'variable ' + declaration.name.text);
           // Not yet assigned is `undefined`; a type without it relies on the checker's
           // definite assignment analysis.
@@ -472,8 +685,40 @@ export function emitPackage(model, types, rootNames, { errors, memberNames } = {
         edits.push({ pos: node.end, end: node.end, text: '!', after: true });
       }
       // A hoisted field read through a handle whose every instance has assigned it.
-      if (ts.isPropertyAccessExpression(node) && !isWriteTarget(node) && types.definiteReads.has(node)) {
+      if (ts.isPropertyAccessExpression(node) && !isWriteTarget(node) && types.isDefiniteRead(node, env.s)) {
         edits.push({ pos: node.end, end: node.end, text: '!', after: true });
+      }
+      // `this` of a top-level function is its `__this` parameter.
+      if (node.kind === K.ThisKeyword && env.thisOf && ownThisScope(node) === env.thisOf) {
+        edits.push({ pos: node.getStart(source), end: node.end, text: '__this' });
+      }
+      // `f.call(x, ...)` of a top-level function taking `__this`.
+      if (ts.isCallExpression(node) && ts.isPropertyAccessExpression(strip(node.expression)) && strip(node.expression).name.text === 'call') {
+        const callee = strip(node.expression);
+        const target = strip(callee.expression);
+        const decl = (ts.isIdentifier(target) || ts.isPropertyAccessExpression(target)) && model.valueAt(target)?.valueDeclaration;
+        if (decl && types.specializable(decl) && readsThis(decl)) {
+          if (!node.arguments.length) jsFail(node, 'call() of a function using `this` needs a receiver');
+          edits.push({ pos: callee.expression.end, end: callee.end, text: '' });
+        }
+      }
+      // A constant property of a function is a module constant.
+      const owner = constantRead(node);
+      if (owner) {
+        if (isWriteTarget(node)) jsFail(node, `assignment to the constant property ${node.name.text} of function ${owner.name}`);
+        const base = strip(node.expression);
+        edits.push({ pos: node.getStart(source), end: node.end, text: env.constant(owner, node.name.text, base) });
+        return;
+      }
+      // A call of a top-level function names the copy for its instantiation.
+      if (ts.isCallExpression(node)) {
+        const callee = strip(node.expression);
+        const target = ts.isIdentifier(callee) ? callee : ts.isPropertyAccessExpression(callee) ? callee.name : undefined;
+        const decl = target && specializedAt(target);
+        if (decl) {
+          const name = env.name(decl, types.calleeVariant(node, env.s) ?? '', target);
+          if (name !== target.text) edits.push({ pos: target.getStart(source), end: target.end, text: name });
+        }
       }
       if (ts.isIdentifier(node) && node.text === 'arguments' && !checker.getSymbolAtLocation(node)?.valueDeclaration) {
         jsFail(node, '`arguments` is unsupported');
@@ -593,7 +838,7 @@ export function emitPackage(model, types, rootNames, { errors, memberNames } = {
       const inLoopHead = ts.isForInStatement(list.parent) || ts.isForOfStatement(list.parent);
       // A for-in/of head binds a fresh constant each iteration unless the body changes it.
       if (writes || !declaration.initializer && !inLoopHead) constant = false;
-      const inferred = types.variable(declaration, classRef);
+      const inferred = types.variable(declaration, classRef, env.s);
       const type = typed(inferred, declaration, 'variable ' + symbol.name);
       edits.push({ pos: declaration.name.end, end: declaration.name.end,
         text: inLoopHead ? '' : ': ' + type + (declaration.initializer ? '' : ' = undefined') });
