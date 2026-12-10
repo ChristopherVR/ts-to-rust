@@ -159,7 +159,7 @@ test('reading an inherited Object.prototype name panics instead of diverging', a
 test('dictionaries fail closed on prototype and sharing hazards', t => {
   const { write, compile } = workspace(t);
   for (const [source, message] of [
-    ['export function f(d: Record<string, number>): number { d.a = 1; return 0; }', /borrowed read-only/u],
+    ['function set(d: Record<string, number>): void { d.a = 1; }\nexport function f(): number { set({}); return 0; }', /needs a local/u],
     ['export function f(): number { const d: Record<string, number> = { __proto__: 1 }; return d.a ?? 0; }', /__proto__|TS/u],
     ['export function f(): number { const d: Record<string, number> = {}; const e = d; e.a = 1; return d.a ?? 0; }', /aliasing is unsupported/u],
   ]) {

@@ -473,7 +473,8 @@ impl<'m> Emitter<'m> {
                     }
                 }
                 // JavaScript returns `undefined` when control reaches the end of the body.
-                let falls_through = !guarantees_return(body);
+                let void = *result == Scalar::Void;
+                let falls_through = !void && !guarantees_return(body);
                 if falls_through && result.defined().is_none() {
                     return invalid(format!("missing guaranteed return in function {name}"));
                 }
@@ -482,12 +483,15 @@ impl<'m> Emitter<'m> {
                 let used = crate::effects::used_names(body);
                 for parameter in params {
                     let borrowed = parameter.ty.is_composite() && parameter.default.is_none();
+                    if parameter.mutable && (!parameter.ty.is_collection() || !borrowed) {
+                        return invalid("only array and dictionary parameters can be changed");
+                    }
                     self.bind_local(
                         &mut scope,
                         &parameter.name,
                         Local {
                             ty: parameter.ty,
-                            mutable: false,
+                            mutable: parameter.mutable,
                             borrowed,
                         },
                     )?;
@@ -510,6 +514,7 @@ impl<'m> Emitter<'m> {
                             });
                             format!("::core::option::Option<{}>", parameter.ty)
                         }
+                        None if parameter.mutable => format!("&mut {}", parameter.ty),
                         None => parameter.ty.parameter(),
                     };
                     // JavaScript ignores unused parameters; Rust wants them marked.
@@ -534,11 +539,16 @@ impl<'m> Emitter<'m> {
                 } else {
                     result.to_string()
                 };
+                let arrow = if void && !self.current_fallible {
+                    String::new()
+                } else {
+                    format!(" -> {result_type}")
+                };
                 let emitted = &self.emitted_globals[name.as_str()];
                 let header = self.output.borrow_mut().len();
                 writeln!(
                     self.output.borrow_mut(),
-                    "\n{}fn {emitted}({}) -> {result_type} {{",
+                    "\n{}fn {emitted}({}){arrow} {{",
                     visibility(*exported),
                     signature.join(", "),
                 )
@@ -546,7 +556,12 @@ impl<'m> Emitter<'m> {
                 for line in &defaults {
                     self.line(1, line);
                 }
-                if falls_through {
+                if void {
+                    self.statements(body, &mut scope, *result, 1, Loop::Outside)?;
+                    if self.current_fallible && !guarantees_return(body) {
+                        self.line(1, "::core::result::Result::Ok(())");
+                    }
+                } else if falls_through {
                     self.statements(body, &mut scope, *result, 1, Loop::Outside)?;
                     let none = if self.current_fallible {
                         "::core::result::Result::Ok(::core::option::Option::None)"
@@ -878,8 +893,27 @@ impl<'m> Emitter<'m> {
                     }
                     return Ok(());
                 }
+                if result == Scalar::Void {
+                    if !matches!(value, Expr::Void) {
+                        return invalid("a function returning nothing cannot return a value");
+                    }
+                    let unit = if self.current_fallible {
+                        " ::core::result::Result::Ok(())"
+                    } else {
+                        ""
+                    };
+                    self.line(depth, &format!("return{unit};"));
+                    return Ok(());
+                }
                 let expr = self.return_expression(value, scope, result)?;
                 self.line(depth, &format!("return {expr};"));
+            }
+            Stmt::Expr { value } => {
+                if !matches!(value, Expr::Call { .. }) {
+                    return invalid("only calls can be statements");
+                }
+                let rust = self.expression(value, scope)?.rust;
+                self.line(depth, &format!("{rust};"));
             }
             Stmt::ForEach { input, callback } => {
                 let label = self.loop_labels.get();
@@ -923,7 +957,7 @@ impl<'m> Emitter<'m> {
                 let Some(element) = binding.ty.dict_value() else {
                     return invalid("keyed assignment requires a dictionary");
                 };
-                if binding.borrowed || !binding.mutable {
+                if !binding.mutable {
                     return invalid("keyed assignment requires a mutable owned dictionary local");
                 }
                 let key = self
@@ -942,7 +976,7 @@ impl<'m> Emitter<'m> {
                 let Some(element) = binding.ty.element() else {
                     return invalid("push requires an array");
                 };
-                if binding.borrowed || !binding.mutable {
+                if !binding.mutable {
                     return invalid("push requires a mutable owned array local");
                 }
                 let value = self
@@ -2066,6 +2100,7 @@ impl<'m> Emitter<'m> {
                 callback,
                 initial,
             } => self.array_callback(*op, input, callback, initial.as_deref(), scope)?,
+            Expr::Void => return invalid("no value where one is required"),
             Expr::Copy { name } => {
                 let Some(local) = scope.get(name) else {
                     return invalid(format!("unknown parameter {name:?}"));
@@ -2407,6 +2442,23 @@ impl<'m> Emitter<'m> {
                     .iter()
                     .zip(*params)
                     .map(|(arg, param)| {
+                        if param.mutable {
+                            // Shared with the callee, which changes it in place.
+                            let Expr::Variable { name } = arg else {
+                                return invalid("a changed argument must be a local");
+                            };
+                            let Some(local) = scope.get(name).filter(|local| {
+                                local.ty == param.ty && local.mutable
+                            }) else {
+                                return invalid("a changed argument must be a mutable local of the parameter's type");
+                            };
+                            let emitted = self.emitted_name(name, scope);
+                            return Ok(if local.borrowed {
+                                format!("&mut *{emitted}")
+                            } else {
+                                format!("&mut {emitted}")
+                            });
+                        }
                         if param.default.is_some() {
                             let optional = Scalar::optional(param.ty).expect("checked default");
                             return self

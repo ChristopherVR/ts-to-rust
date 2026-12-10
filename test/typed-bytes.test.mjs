@@ -265,7 +265,7 @@ test('DataView fails closed on arbitrary backing buffers, view identity, or writ
     write('generated.rs', 'previous output');
     const result = compile();
     assert.notEqual(result.status, 0);
-    assert.match(result.stderr, /DataView|unsupported statement/u);
+    assert.match(result.stderr, /DataView|unsupported statement|unsupported call/u);
     assert.equal(readFileSync(join(root, 'generated.rs'), 'utf8'), 'previous output');
   });
 });

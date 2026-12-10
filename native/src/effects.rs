@@ -34,7 +34,9 @@ impl<'a> Effects<'a> {
                     self.assigned.insert(name);
                     self.expression(value);
                 }
-                Stmt::Let { value, .. } | Stmt::Return { value } => self.expression(value),
+                Stmt::Let { value, .. } | Stmt::Return { value } | Stmt::Expr { value } => {
+                    self.expression(value)
+                }
                 Stmt::If { test, yes, no } => {
                     self.expression(test);
                     self.statements(yes);
@@ -247,7 +249,10 @@ impl<'a> Effects<'a> {
             Expr::Variable { name } | Expr::Move { name } | Expr::Copy { name } => {
                 self.names.insert(name);
             }
-            Expr::Literal { .. } | Expr::TextLiteral { .. } | Expr::Undefined { .. } => {}
+            Expr::Literal { .. }
+            | Expr::TextLiteral { .. }
+            | Expr::Undefined { .. }
+            | Expr::Void => {}
         }
     }
 

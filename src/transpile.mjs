@@ -124,6 +124,9 @@ export function analyzeSource(source, program, project, { allowPackages = [] } =
   const funcs = new Map();
   const constants = new Map();
   const callables = new Map();
+  // Filled in before function bodies are lowered (see the parameter fixpoint below).
+  const mutatedParams = new Map();
+  const changingParams = new Set();
   const decoders = new Map();
 
   function canonical(symbol) {
@@ -371,6 +374,9 @@ export function analyzeSource(source, program, project, { allowPackages = [] } =
     // Shared module data never changes, so the emitter copies it instead.
     if (symbols.get(canonical(symbol))?.data) return value;
     const declaration = symbol?.valueDeclaration;
+    if (declaration && ts.isParameter(declaration) && changingParams.has(symbol)) {
+      fail(node, 'a parameter the function changes cannot be stored in a value (JavaScript would share it)');
+    }
     if (declaration && ts.isParameter(declaration) && declaration.parent === currentFunction) {
       // A borrowed parameter copied into a value: unobservable only when every caller passes a
       // fresh value or module data, which the call sites check once all bodies are lowered.
@@ -504,7 +510,7 @@ export function analyzeSource(source, program, project, { allowPackages = [] } =
     });
     const signature = checker.getSignatureFromDeclaration(implementation);
     const returned = signature && checker.getReturnTypeOfSignature(signature);
-    const result = returned && valueType(returned);
+    const result = returned && (returned.flags & ts.TypeFlags.Void ? 'void' : valueType(returned));
     if (!result || result === 'bytes' || result === 'dataview') {
       fail(implementation.type ?? implementation, 'unsupported result type: ' + (returned ? typeName(returned) : 'unknown'));
     }
@@ -1056,6 +1062,25 @@ export function analyzeSource(source, program, project, { allowPackages = [] } =
         const ir = fn.params.map((type, index) => {
           if (index >= args.length) return { kind: 'undefined', type };
           const argument = node.arguments[index];
+          if (mutatedParams.get(fn.declaration)?.has(index) && isCollection(type)) {
+            // The callee changes this array or dictionary in place: pass a mutable local.
+            const symbol = ts.isIdentifier(argument) && checker.getSymbolAtLocation(argument);
+            const local = symbol && locals.get(symbol);
+            if (!local || local.type !== type || (local.parameter && !local.changes)) {
+              fail(argument, 'a function that changes this array or dictionary needs a local (or a parameter it may change)');
+            }
+            if (iterating.has(symbol)) fail(argument, 'an array cannot change while for...of iterates it');
+            node.arguments.forEach((other, position) => {
+              if (position === index) return;
+              (function scan(child) {
+                if (ts.isIdentifier(child) && checker.getSymbolAtLocation(child) === symbol) {
+                  fail(other, 'an array passed to be changed cannot also be used in another argument');
+                }
+                ts.forEachChild(child, scan);
+              })(other);
+            });
+            return { kind: 'variable', name: local.name };
+          }
           if (isCollection(definedOf(type) ?? type)) {
             if (definedOf(type) || fn.optional[index]) {
               // An optional collection parameter is passed by value: the callee owns it.
@@ -1628,7 +1653,7 @@ export function analyzeSource(source, program, project, { allowPackages = [] } =
       const symbol = ts.isIdentifier(receiver) && checker.getSymbolAtLocation(receiver);
       const local = symbol && locals.get(symbol);
       if (elementOf(local?.type)) {
-        if (local.parameter) fail(receiver, 'array parameters are borrowed read-only; copy into a local array first');
+        if (local.parameter && !local.changes) fail(receiver, 'array parameters are borrowed read-only; copy into a local array first');
         if (iterating.has(symbol)) fail(update, 'an array cannot change while for...of iterates it');
         const element = elementOf(local.type);
         return update.arguments.map(arg => {
@@ -1637,6 +1662,12 @@ export function analyzeSource(source, program, project, { allowPackages = [] } =
         });
       }
     }
+    if (ts.isCallExpression(update)) {
+      // A call for its effect: a function returning nothing, or a result left unused.
+      const call = expression(update, locals);
+      if (call.ir.kind !== 'call') fail(update, 'only calls to module functions can be statements');
+      return [{ kind: 'expr', value: call.ir }];
+    }
     if (!ts.isBinaryExpression(update)) fail(statement, 'unsupported statement: ' + K[statement.kind]);
     const { left, right, operatorToken } = update;
     if (operatorToken.kind === K.EqualsToken && (ts.isElementAccessExpression(left) || ts.isPropertyAccessExpression(left))
@@ -1644,7 +1675,7 @@ export function analyzeSource(source, program, project, { allowPackages = [] } =
       const symbol = checker.getSymbolAtLocation(left.expression);
       const local = symbol && locals.get(symbol);
       if (dictOf(local?.type)) {
-        if (local.parameter) fail(left, 'dictionary parameters are borrowed read-only; copy into a local first');
+        if (local.parameter && !local.changes) fail(left, 'dictionary parameters are borrowed read-only; copy into a local first');
         const key = ts.isPropertyAccessExpression(left)
           ? { kind: 'textliteral', units: Array.from({ length: left.name.text.length }, (_, i) => left.name.text.charCodeAt(i)) }
           : expression(left.argumentExpression, locals);
@@ -1793,6 +1824,7 @@ export function analyzeSource(source, program, project, { allowPackages = [] } =
       }
     }
     if (ts.isReturnStatement(node)) {
+      if (!node.expression && result === 'void') return [{ kind: 'return', value: { kind: 'void' } }];
       if (!node.expression) {
         if (!definedOf(result)) fail(node, 'expected a return value');
         return [{ kind: 'return', value: { kind: 'undefined', type: result } }];
@@ -1837,6 +1869,53 @@ export function analyzeSource(source, program, project, { allowPackages = [] } =
     fail(node, 'unsupported statement: ' + K[node.kind]);
   }
 
+  // Collection parameters each function changes (push, keyed set, or passing them on to a
+  // parameter that changes): these are `&mut`, so caller and callee share the value as in
+  // JavaScript. Computed to a fixpoint over the call graph before any body is lowered.
+  {
+    const implementations = [...callables.values()].map(({ binding, implementation }) => ({ binding, implementation }));
+    const paramIndex = (implementation, node) => {
+      if (!ts.isIdentifier(node)) return -1;
+      const declaration = checker.getSymbolAtLocation(node)?.valueDeclaration;
+      return declaration && ts.isParameter(declaration) && declaration.parent === implementation
+        ? implementation.parameters.indexOf(declaration) : -1;
+    };
+    for (const { implementation } of implementations) mutatedParams.set(implementation, new Set());
+    let changed = true;
+    while (changed) {
+      changed = false;
+      for (const { implementation } of implementations) {
+        const mutated = mutatedParams.get(implementation);
+        const mark = index => {
+          if (index >= 0 && !mutated.has(index)) {
+            mutated.add(index);
+            changed = true;
+          }
+        };
+        (function scan(node) {
+          if (ts.isCallExpression(node) && ts.isPropertyAccessExpression(node.expression)
+              && node.expression.name.text === 'push') {
+            mark(paramIndex(implementation, node.expression.expression));
+          }
+          if (ts.isBinaryExpression(node) && ts.isAssignmentOperator(node.operatorToken.kind)
+              && (ts.isElementAccessExpression(node.left) || ts.isPropertyAccessExpression(node.left))) {
+            mark(paramIndex(implementation, node.left.expression));
+          }
+          if (ts.isCallExpression(node)) {
+            const callee = funcs.get(targetSymbol(node.expression));
+            const calleeMutated = callee && mutatedParams.get(callee.declaration);
+            if (calleeMutated) {
+              node.arguments.forEach((arg, index) => {
+                if (calleeMutated.has(index)) mark(paramIndex(implementation, arg));
+              });
+            }
+          }
+          ts.forEachChild(node, scan);
+        })(implementation.body);
+      }
+    }
+  }
+
   const emitted = [];
   const exposed = new Set();
   // Per function: arrays that `push` mutates (and so need `mut`), and arrays being iterated.
@@ -1873,6 +1952,16 @@ export function analyzeSource(source, program, project, { allowPackages = [] } =
         const symbol = checker.getSymbolAtLocation(node.left.expression);
         if (symbol) pushedArrays.add(symbol);
       }
+      if (ts.isCallExpression(node)) {
+        const callee = funcs.get(targetSymbol(node.expression));
+        const calleeMutated = callee && mutatedParams.get(callee.declaration);
+        node.arguments.forEach((arg, index) => {
+          if (calleeMutated?.has(index) && ts.isIdentifier(arg)) {
+            const symbol = checker.getSymbolAtLocation(arg);
+            if (symbol) pushedArrays.add(symbol);
+          }
+        });
+      }
       ts.forEachChild(node, scan);
     })(implementation);
     const params = implementation.parameters.map((param, index) => {
@@ -1882,13 +1971,19 @@ export function analyzeSource(source, program, project, { allowPackages = [] } =
         const binding = bindLocal(param.name, { type, parameter: true }, locals);
         return { name: binding.name, type, default: value };
       }
-      const binding = bindLocal(param.name, { type: fn.params[index], parameter: true }, locals);
-      return { name: binding.name, type: binding.type };
+      const changes = mutatedParams.get(implementation)?.has(index) && isCollection(fn.params[index]);
+      const binding = bindLocal(param.name, { type: fn.params[index], parameter: true, changes }, locals);
+      if (changes) changingParams.add(checker.getSymbolAtLocation(param.name));
+      return changes ? { name: binding.name, type: binding.type, mutable: true } : { name: binding.name, type: binding.type };
     });
     const body = implementation.body;
     if (ts.isBlock(body)) {
-      emitFunction(fn.name, params, fn.result,
-        body.statements.flatMap(node => statementsIr(node, locals, fn.result)), fn.exported);
+      const lowered = body.statements.flatMap(node => statementsIr(node, locals, fn.result));
+      // A final bare `return;` changes nothing.
+      if (fn.result === 'void' && lowered.at(-1)?.kind === 'return') lowered.pop();
+      emitFunction(fn.name, params, fn.result, lowered, fn.exported);
+    } else if (fn.result === 'void') {
+      emitFunction(fn.name, params, fn.result, updateIr(body, locals), fn.exported);
     } else {
       const value = coerce(expression(body, locals), fn.result, body);
       emitFunction(fn.name, params, fn.result, [{ kind: 'return', value }], fn.exported);

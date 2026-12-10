@@ -22,6 +22,8 @@ enum Def {
     Dict(Scalar),
     /// A regular expression match (`RegExpExecArray`).
     Match,
+    /// A function that returns nothing; only a result type.
+    Void,
 }
 
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
@@ -39,6 +41,7 @@ static TABLE: LazyLock<Mutex<Vec<Def>>> = LazyLock::new(|| {
         Def::Array(Scalar::F64),
         Def::Array(Scalar::BOOL),
         Def::Array(Scalar::TEXT),
+        Def::Void,
     ])
 });
 
@@ -54,6 +57,7 @@ impl Scalar {
     pub(crate) const NumberArray: Self = Self(7);
     pub(crate) const BoolArray: Self = Self(8);
     pub(crate) const TextArray: Self = Self(9);
+    pub(crate) const Void: Self = Self(10);
     const BOOL: Self = Self(1);
     const TEXT: Self = Self(5);
 
@@ -72,14 +76,14 @@ impl Scalar {
 
     pub(crate) fn optional(value: Self) -> Option<Self> {
         match value.def() {
-            Def::Optional(_) | Def::Bytes | Def::DataView => None,
+            Def::Optional(_) | Def::Bytes | Def::DataView | Def::Void => None,
             _ => Some(Self::intern(Def::Optional(value))),
         }
     }
 
     pub(crate) fn array(element: Self) -> Option<Self> {
         match element.def() {
-            Def::Optional(_) | Def::Bytes | Def::DataView => None,
+            Def::Optional(_) | Def::Bytes | Def::DataView | Def::Void => None,
             _ => Some(Self::intern(Def::Array(element))),
         }
     }
@@ -153,7 +157,7 @@ impl Scalar {
     pub(crate) fn is_owned(self) -> bool {
         !matches!(
             self.def(),
-            Def::F64 | Def::Bool | Def::Bytes | Def::DataView
+            Def::F64 | Def::Bool | Def::Bytes | Def::DataView | Def::Void
         ) && self != Self::OptionalNumber
             && self.defined() != Some(Self::Bool)
     }
@@ -182,6 +186,7 @@ impl Scalar {
             "array:bool" => Self::BoolArray,
             "array:text" => Self::TextArray,
             "match" => Self::intern(Def::Match),
+            "void" => Self::Void,
             _ => {
                 let inner = |prefix: &str| {
                     text.strip_prefix(prefix)
@@ -228,6 +233,7 @@ impl fmt::Display for Scalar {
             Def::Record(name) => f.write_str(&name),
             Def::Dict(value) => write!(f, "self::__tsr_dict::Dict<{value}>"),
             Def::Match => f.write_str("self::__tsr_regex::Match"),
+            Def::Void => f.write_str("()"),
         }
     }
 }

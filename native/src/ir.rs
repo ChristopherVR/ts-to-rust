@@ -192,6 +192,9 @@ pub(crate) struct Parameter {
     /// takes this value before the body runs.
     #[serde(default)]
     pub default: Option<Expr>,
+    /// The function changes this array or dictionary in place: it is passed as `&mut`.
+    #[serde(default)]
+    pub mutable: bool,
 }
 
 #[derive(Debug, Deserialize)]
@@ -433,6 +436,8 @@ pub(crate) enum Expr {
     DictValues {
         input: Box<Expr>,
     },
+    /// The missing value of `return;` in a function returning nothing.
+    Void,
     /// `items.map(callback)` and the other callback methods; `initial` is reduce's start value.
     ArrayCallback {
         op: CallbackOp,
@@ -459,6 +464,10 @@ pub(crate) enum Expr {
 #[derive(Debug, Deserialize)]
 #[serde(tag = "kind", rename_all = "lowercase", deny_unknown_fields)]
 pub(crate) enum Stmt {
+    /// A call whose result is unused, such as a function returning nothing.
+    Expr {
+        value: Expr,
+    },
     /// `items.forEach(callback)`.
     ForEach {
         input: Expr,
