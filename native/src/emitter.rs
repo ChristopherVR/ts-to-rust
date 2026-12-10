@@ -386,6 +386,12 @@ impl<'m> Emitter<'m> {
             }
             emitter.dict_helper = true;
         }
+        if emitter.output.borrow().contains("self::__tsr_symbol::") {
+            if emitter.uses_global_name("__tsr_symbol") {
+                return invalid("module binding conflicts with the symbol helper");
+            }
+            emitter.output.borrow_mut().push_str(SYMBOL_MODULE);
+        }
         if emitter.output.borrow().contains("self::__tsr_object::") {
             if emitter.uses_global_name("__tsr_object") {
                 return invalid("module binding conflicts with the object helper");
@@ -556,6 +562,7 @@ impl<'m> Emitter<'m> {
                         )
                         .expect("writing to a String cannot fail");
                     } else {
+                        let symbol = matches!(value, Expr::SymbolNew);
                         let value = self
                             .owned_value(value, &scope)?
                             .expect(*ty, "module data")?;
@@ -565,9 +572,14 @@ impl<'m> Emitter<'m> {
                         } else {
                             ""
                         };
+                        // A call without arguments is passed as the function itself.
+                        let init = match value.strip_suffix("()") {
+                            Some(function) if symbol => function.to_owned(),
+                            _ => format!("|| {value}"),
+                        };
                         writeln!(
                             self.output.borrow_mut(),
-                            "\n{allow}{}static {emitted}: ::std::sync::LazyLock<{ty}> = ::std::sync::LazyLock::new(|| {value});",
+                            "\n{allow}{}static {emitted}: ::std::sync::LazyLock<{ty}> = ::std::sync::LazyLock::new({init});",
                             visibility(*exported)
                         )
                         .expect("writing to a String cannot fail");
@@ -1132,6 +1144,10 @@ impl<'m> Emitter<'m> {
                         borrowed: false,
                     },
                 )?;
+                // A value that is always `undefined` is never read: nothing is stored.
+                if *ty == Scalar::unit() && expr == "()" {
+                    return Ok(());
+                }
                 let qualifier = if *mutable { "mut " } else { "" };
                 let name = self.emitted_name(name, scope);
                 self.line(depth, &format!("let {qualifier}{name}: {ty} = {expr};"));
@@ -3349,8 +3365,12 @@ impl<'m> Emitter<'m> {
                 }
                 let global_text = ty == Scalar::Text && scope.get(name).is_none();
                 let name = self.emitted_name(name, scope);
+                let global_data = scope.get(name).is_none() && is_data(ty) && !ty.is_owned();
                 let value = if global_text {
                     format!("{name}.to_vec()")
+                } else if global_data {
+                    // A copied value read out of its `LazyLock`.
+                    format!("*{name}")
                 } else if ty.is_owned() {
                     format!("{name}.clone()")
                 } else {
@@ -3971,6 +3991,10 @@ impl<'m> Emitter<'m> {
                 (Scalar::Bool, format!("{dict}.has({key}, {inherited})"))
             }
             Expr::Void => return invalid("no value where one is required"),
+            Expr::SymbolNew => (
+                Scalar::symbol(),
+                "self::__tsr_symbol::Symbol::fresh()".to_owned(),
+            ),
             Expr::Closure { ty, body, .. } => {
                 // Stored in a value: only as a plain `fn` pointer, which captures nothing.
                 let captures = crate::effects::used_names(body)
@@ -5241,8 +5265,25 @@ impl<'m> Emitter<'m> {
 
 /// Module constants that are built once into a shared static rather than a Rust `const`.
 fn is_data(ty: Scalar) -> bool {
-    ty.is_composite() || ty.defined().is_some()
+    ty.is_composite() || ty.defined().is_some() || ty == Scalar::symbol()
 }
+
+/// JavaScript symbols: ids from a counter, so each `Symbol()` differs from every other.
+const SYMBOL_MODULE: &str = "
+#[allow(dead_code)]
+pub mod __tsr_symbol {
+    static NEXT: ::std::sync::atomic::AtomicU64 = ::std::sync::atomic::AtomicU64::new(0);
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+    pub struct Symbol(u64);
+
+    impl Symbol {
+        pub fn fresh() -> Self {
+            Self(NEXT.fetch_add(1, ::std::sync::atomic::Ordering::Relaxed))
+        }
+    }
+}
+";
 
 const UNWRAP_MESSAGE: &str = "\"value is not undefined\"";
 
@@ -5649,6 +5690,7 @@ fn literal(ty: Scalar, value: &str) -> Result<String> {
         Scalar::F64 if valid_decimal(value) => {
             Ok(named_constant(value).unwrap_or_else(|| format!("{value}_f64")))
         }
+        _ if ty == Scalar::unit() && value == "undefined" => Ok("()".to_owned()),
         _ if ty == Scalar::bigint() && !value.starts_with('+') && value.parse::<i128>().is_ok() => {
             Ok(format!("{value}_i128"))
         }

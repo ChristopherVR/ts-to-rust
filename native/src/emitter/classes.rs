@@ -554,6 +554,28 @@ impl<'m> Emitter<'m> {
                 let value = temp(value, &mut place);
                 (Scalar::Void, format!("set({key}, {value})"))
             }
+            (
+                Mutation::Increment,
+                [
+                    Expr::Literal { value: delta, .. },
+                    Expr::Literal { value: prefix, .. },
+                ],
+            ) => {
+                if ty != Scalar::F64 || delta.parse::<f64>().is_err() {
+                    return invalid("increment requires a number field and a literal change");
+                }
+                let result = if prefix == "true" { "*n" } else { "old" };
+                let target = match &place.accessor {
+                    Some(field) => format!("o.mut_{field}()"),
+                    None => "v".to_owned(),
+                };
+                let binding = if place.accessor.is_some() { "o" } else { "v" };
+                let change = format!(
+                    "{}.with_mut(|{binding}| {{ let n = {target}; let old = *n; *n = old + ({delta}f64); {result} }})",
+                    place.receiver
+                );
+                return Ok((Scalar::F64, wrap_prelude(&place.prelude, change)));
+            }
             _ => return invalid("unsupported in-place change of a field"),
         };
         let target = match &place.accessor {

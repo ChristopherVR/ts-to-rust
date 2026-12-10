@@ -50,7 +50,7 @@ const isCollection = type => Boolean(elementOf(type) || dictOf(type) || keyOf(ty
 // An owned typed array with numeric elements (not a DataView's bytes).
 const numericTyped = type => ['u8', 'u32', 'i32'].includes(typedOf(type));
 // A dictionary read: a missing key and a stored `undefined` are both `undefined`.
-const dictRead = type => definedOf(dictOf(type)) ? dictOf(type) : optionalOf(dictOf(type));
+const dictRead = type => definedOf(dictOf(type)) || nullishOf(dictOf(type)) ? dictOf(type) : optionalOf(dictOf(type));
 // `fn<R;P1;P2>`: a function value's result and parameter types.
 const fnOf = type => {
   if (!type?.startsWith('fn<') || !type.endsWith('>')) return undefined;
@@ -555,6 +555,9 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
       return `typed<${TYPED_ARRAYS.get(bytes)}>`;
     }
     if (type.flags & F.BigIntLike) return 'bigint';
+    if (type.flags & F.ESSymbolLike) return 'symbol';
+    // Always `undefined` (a parameter only ever given `undefined`): Rust's `()`.
+    if (type.flags === F.Undefined) return 'unit';
     if (type.flags & F.Object && type.getCallSignatures().length && !type.getConstructSignatures().length
         && !checker.getPropertiesOfType(type).length && !indexes.length) {
       return functionType(type);
@@ -574,6 +577,8 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
   // optional, or `undefined` into an optional.
   function coerce(value, target, node) {
     if (value.type === target) return value.ir;
+    if (target === 'unit' && value.type === 'undefined' && !value.null) return UNIT;
+    if (value.type === 'unit') value = { type: 'undefined', ir: null };
     if (nullishOf(target)) return toNullish(value, target, node);
     // Owned bytes lend a read-only view (a Uint8Array, or the DataView over its buffer).
     if (target === 'bytes' && value.type === 'typed<u8>') return { kind: 'byteview', input: value.ir };
@@ -585,6 +590,7 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
     fail(node, `expected ${target}, got ${value.type === 'undefined' ? 'undefined' : value.type}`);
   }
 
+  const UNIT = { kind: 'literal', type: 'unit', value: 'undefined' };
   // A value flowing into `T | null | undefined`. An optional `T | null` or `T | undefined`
   // keeps the empty value its checked type names.
   function toNullish(value, target, node) {
@@ -747,7 +753,9 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
   function isDataInitializer(node) {
     node = node && stripAssertions(node);
     return Boolean(node) && (ts.isObjectLiteralExpression(node) || ts.isArrayLiteralExpression(node)
-      || isCollectionConstructor(node) || isTypedConstructor(node));
+      || isCollectionConstructor(node) || isTypedConstructor(node)
+      // `Symbol()` runs once, when the module loads: one identity for every use.
+      || ts.isCallExpression(node) && ts.isIdentifier(node.expression) && node.expression.text === 'Symbol' && builtin(node.expression));
   }
   // `new Uint8Array(...)` and the other owned typed arrays.
   function isTypedConstructor(node) {
@@ -1325,7 +1333,12 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
     }
     if (ts.isBinaryExpression(node) && node.operatorToken.kind === K.InstanceOfKeyword) return instanceOfIr(node, locals);
     if (ts.isElementAccessExpression(node) && !q(node) && objectOf(valueType(typeAt(node.expression)))) {
-      fail(node, 'computed member access on objects is unsupported');
+      const object = expression(node.expression, locals);
+      const access = indexAccess(node, locals);
+      if (!access) fail(node, 'computed member access on objects is unsupported');
+      const read = { type: dictRead(access.field.type), ir: { kind: 'dictget',
+        input: { kind: 'load', target: { kind: 'field', object: object.ir, field: access.field.ir } }, key: access.key } };
+      return narrowNullish(narrowRead(read, node), node);
     }
     if (ts.isCallExpression(node)) {
       const lowered = mapCall(node, locals) ?? regexCall(node, locals) ?? sortCall(node, locals) ?? callbackCall(node, locals)
@@ -1389,13 +1402,21 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
       if (!elementOf(type)) fail(node, 'array literal needs a supported element type; annotate it');
       return { type, ir: arrayElements(node.elements, type, locals) };
     }
+    if (ts.isCallExpression(node) && ts.isIdentifier(node.expression) && node.expression.text === 'Symbol'
+        && builtin(node.expression)) {
+      // A description is only shown by conversions, which are unsupported.
+      if (node.arguments.length > 1 || node.arguments.some(arg => !ts.isStringLiteralLike(arg))) {
+        fail(node, 'Symbol() takes no description or a string literal one');
+      }
+      return { type: 'symbol', ir: { kind: 'symbolnew' } };
+    }
     if (ts.isTypeOfExpression(node)) {
       // `typeof value` as a string: decided by the Rust type, and for an optional by which
       // value (if any) it holds.
       const value = expression(node.expression, locals);
       const word = text => ({ kind: 'textliteral', units: Array.from(text, char => char.charCodeAt(0)) });
       const kindOf = type => type === 'f64' ? 'number' : type === 'bool' ? 'boolean' : type === 'text' ? 'string'
-        : type === 'bigint' ? 'bigint' : fnOf(type) ? 'function' : 'object';
+        : type === 'bigint' ? 'bigint' : type === 'symbol' ? 'symbol' : fnOf(type) ? 'function' : 'object';
       if (nullishOf(value.type)) {
         const test = { kind: 'isundefined', value: value.ir, negate: false };
         const isNull = { kind: 'nullish', op: 'isnull', value: value.ir };
@@ -1621,6 +1642,7 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
       if (local?.viewOf) return viewValue(local);
       if (local) {
         const read = { type: local.type, ir: { kind: 'variable', name: local.name } };
+        if (local.type === 'unit') return { type: 'undefined', ir: null };
         if (nullishOf(local.type) && ts.isIdentifier(node)) return narrowNullish(read, node);
         // TypeScript proved this read of an optional local is defined (for example after an
         // `=== undefined` early return). Trust only narrowing of a declared `T | undefined`.
@@ -1686,6 +1708,14 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
     if ((ts.isPostfixUnaryExpression(node) || ts.isPrefixUnaryExpression(node))
         && (node.operator === K.PlusPlusToken || node.operator === K.MinusMinusToken)) {
       const local = ts.isIdentifier(node.operand) && locals.get(checker.getSymbolAtLocation(node.operand));
+      const operand = stripParens(node.operand);
+      const member = !local && ts.isPropertyAccessExpression(operand) && !q(operand) && memberAt(operand, true);
+      if (member?.kind === 'field' && member.type === 'f64' && !ctorFieldLocal(operand.expression, member)) {
+        // A number field changed in place, under one lock.
+        return { type: 'f64', ir: { kind: 'mutate', target: fieldTarget(operand, member, locals, true), op: 'increment',
+          args: [{ kind: 'literal', type: 'f64', value: node.operator === K.PlusPlusToken ? '1' : '-1' },
+            { kind: 'literal', type: 'bool', value: String(ts.isPrefixUnaryExpression(node)) }] } };
+      }
       if (!local || local.type !== 'f64' || !local.mutable || local.parameter) {
         fail(node, 'increment and decrement need a mutable number local');
       }
@@ -1795,7 +1825,7 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
       if (strictEquality.has(operator) && (nullishOf(left.type) || nullishOf(right.type))) {
         // Both sides as `T | null | undefined`, which compares the empty values apart.
         const type = nullishOf(left.type) ? left.type : right.type;
-        if (!['f64', 'bool', 'text'].includes(nullishOf(type)) && !objectOf(nullishOf(type))) {
+        if (!['f64', 'bool', 'text', 'symbol'].includes(nullishOf(type)) && !objectOf(nullishOf(type))) {
           fail(node, 'unsupported operand types for ' + strictEquality.get(operator));
         }
         return { type: 'bool', ir: { kind: 'binary', op: strictEquality.get(operator),
@@ -1809,6 +1839,10 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
           const type = definedOf(left.type) ? left.type : right.type;
           return { type: 'bool', ir: { kind: 'binary', op: strictEquality.get(operator),
             left: coerce(left, type, node.left), right: coerce(right, type, node.right) } };
+        }
+        if (left.type !== right.type && [left.type, right.type].every(type => type === 'symbol' || type === optionalOf('symbol'))) {
+          return { type: 'bool', ir: { kind: 'binary', op: strictEquality.get(operator),
+            left: coerce(left, optionalOf('symbol'), node.left), right: coerce(right, optionalOf('symbol'), node.right) } };
         }
         if (left.type !== right.type && ['f64', 'bool', 'text'].some(scalar => [left.type, right.type]
           .every(type => type === scalar || type === optionalOf(scalar)))) {
@@ -3196,7 +3230,8 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
     const local = symbol && locals.get(symbol);
     const value = local ? { type: local.type, ir: { kind: 'variable', name: local.name } } : expression(subject, locals);
     if (nullishOf(value.type)) {
-      const kindOf = type => type === 'f64' ? 'number' : type === 'bool' ? 'boolean' : type === 'text' ? 'string' : 'object';
+      const kindOf = type => type === 'f64' ? 'number' : type === 'bool' ? 'boolean' : type === 'text' ? 'string'
+        : type === 'symbol' ? 'symbol' : 'object';
       const inner = kindOf(nullishOf(value.type));
       let ir = literal.text === 'undefined' ? { kind: 'isundefined', value: value.ir, negate: false }
         : literal.text === 'object' && inner === 'object' ? { kind: 'isundefined', value: value.ir, negate: true }
@@ -3207,7 +3242,8 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
       return { type: 'bool', ir };
     }
     const defined = definedOf(value.type);
-    const kind = type => type === 'f64' ? 'number' : type === 'bool' ? 'boolean' : type === 'text' ? 'string' : 'object';
+    const kind = type => type === 'f64' ? 'number' : type === 'bool' ? 'boolean' : type === 'text' ? 'string'
+      : type === 'symbol' ? 'symbol' : 'object';
     const nullable = local?.nullable ?? Boolean(checker.getTypeAtLocation(subject).flags & ts.TypeFlags.Unknown
       ? false : (checker.getTypeAtLocation(subject).isUnion?.() && checker.getTypeAtLocation(subject).types
         .some(part => part.flags & ts.TypeFlags.Null)));
@@ -4411,7 +4447,10 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
     const kinds = new Map();
     for (const member of info.node.members) {
       if (ts.isSemicolonClassElement(member) || ts.isConstructorDeclaration(member)) continue;
-      if (ts.isIndexSignatureDeclaration(member)) fail(member, 'index signatures on classes are unsupported');
+      if (ts.isIndexSignatureDeclaration(member)) {
+        indexStorage(info, member);
+        continue;
+      }
       if (ts.isClassStaticBlockDeclaration(member)) fail(member, 'static initialization blocks are unsupported');
       for (const modifier of member.modifiers ?? []) {
         if (ts.isDecorator(modifier)) fail(modifier, 'decorators are unsupported');
@@ -4530,6 +4569,41 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
     }
   }
 
+  // A numeric index signature (`[index: number]: T | undefined`, an array-like class): the
+  // object's own index properties, a dictionary keyed by the index as JavaScript converts it to
+  // a property name (an index never written reads `undefined`).
+  function indexStorage(info, member) {
+    const [parameter] = member.parameters;
+    if (!parameter?.type || parameter.type.kind !== K.NumberKeyword) fail(member, 'only numeric index signatures are supported on classes');
+    if (member.modifiers?.length) fail(member, 'index signature modifiers are unsupported');
+    if (indexFieldOf(info.base)) fail(member, 'an index signature is declared once per class hierarchy');
+    const declared = checker.getTypeFromTypeNode(member.type);
+    const parts = declared.isUnion() ? declared.types : [declared];
+    if (!parts.some(part => part.flags & ts.TypeFlags.Undefined)) fail(member, 'an index signature type must include undefined');
+    const value = valueType(declared);
+    if (!value || !(definedOf(value) || nullishOf(value)) || hasFn(value) || isCollection(definedOf(value) ?? nullishOf(value))) {
+      fail(member, 'unsupported index signature type: ' + typeName(declared));
+    }
+    const type = `dict<${value}>`;
+    const field = { kind: 'field', key: '[index]', ir: fieldIrName(info, '__tsr_index'), type, class: info, decl: member,
+      initial: { kind: 'dictliteral', type, entries: [] } };
+    info.fields.push(field);
+    info.index = field;
+  }
+  function indexFieldOf(info) {
+    for (let current = info; current; current = current.base) if (current.index) return current.index;
+    return undefined;
+  }
+  // `object[i]` of an array-like class: the index storage and the key.
+  function indexAccess(node, locals) {
+    const info = classAtValue(node.expression);
+    const field = info && indexFieldOf(info);
+    if (!field) return undefined;
+    const index = expression(node.argumentExpression, locals);
+    if (index.type !== 'f64') fail(node.argumentExpression, 'an array-like object is indexed with numbers');
+    return { field, key: { kind: 'numbertext', value: index.ir } };
+  }
+
   // Function names and signatures of a class's constructor, methods and accessors.
   function bindMembers(info) {
     const prefix = snake(info.name);
@@ -4563,7 +4637,8 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
         const inherited = member.base?.[which + 'Binding'];
         // A getter may narrow the optional result of the getter it overrides (the dispatcher
         // wraps it).
-        const narrows = which === 'get' && inherited && definedOf(inherited.result) === signature.result;
+        const narrows = which === 'get' && inherited
+          && (definedOf(inherited.result) ?? nullishOf(inherited.result)) === signature.result;
         if (inherited && !narrows && JSON.stringify([inherited.params, inherited.result]) !== JSON.stringify([signature.params, signature.result])) {
           fail(decl, 'an overriding accessor must keep the type of the accessor it overrides');
         }
@@ -4734,6 +4809,7 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
     const self = { kind: 'variable', name: 'this' };
     const call = fn => {
       const ir = { kind: 'call', name: fn.name, args: [self, ...args.map(arg => ({ kind: 'variable', name: arg.name }))] };
+      if (fn.result !== binding.result && nullishOf(binding.result) === fn.result) return { kind: 'some', value: { kind: 'some', value: ir } };
       return fn.result !== binding.result && definedOf(binding.result) === fn.result ? { kind: 'some', value: ir } : ir;
     };
     const leave = fn => binding.result === 'void'
@@ -4829,7 +4905,13 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
       return assignMember(left, member, op, owned(expression(update.right, locals), update.right), update.right, locals);
     }
     if (ts.isElementAccessExpression(left) && !q(left) && objectOf(valueType(typeAt(left.expression)))) {
-      fail(left, 'computed member access on objects is unsupported');
+      if (update.operatorToken.kind !== K.EqualsToken) fail(left, 'compound assignment of an index property is unsupported');
+      const object = expression(left.expression, locals);
+      const access = indexAccess(left, locals);
+      if (!access) fail(left, 'computed member access on objects is unsupported');
+      const value = coerce(owned(expression(update.right, locals), update.right), dictOf(access.field.type), update.right);
+      return [{ kind: 'expr', value: { kind: 'mutate', target: { kind: 'field', object: object.ir, field: access.field.ir },
+        op: 'dictset', args: [access.key, value] } }];
     }
     return undefined;
   }

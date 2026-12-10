@@ -42,6 +42,10 @@ enum Def {
     Typed(Typed),
     /// A JavaScript `bigint` within the range of `i128`.
     BigInt,
+    /// A JavaScript `symbol`: a unique id compared by identity.
+    Symbol,
+    /// A value that is always `undefined` (a parameter only ever given `undefined`): `()`.
+    Unit,
     /// A function type's parameter that functions of the type change in place: the caller
     /// lends a collection it owns mutably.
     Mut(Scalar),
@@ -145,6 +149,14 @@ impl Scalar {
 
     pub(crate) fn typed_of(kind: Typed) -> Self {
         Self::intern(Def::Typed(kind))
+    }
+
+    pub(crate) fn symbol() -> Self {
+        Self::intern(Def::Symbol)
+    }
+
+    pub(crate) fn unit() -> Self {
+        Self::intern(Def::Unit)
     }
 
     pub(crate) fn bigint() -> Self {
@@ -362,6 +374,8 @@ impl Scalar {
                 | Def::Void
                 | Def::Fn(..)
                 | Def::BigInt
+                | Def::Unit
+                | Def::Symbol
                 | Def::Mut(_)
         ) && self != Self::OptionalNumber
             && self.defined() != Some(Self::Bool)
@@ -369,6 +383,9 @@ impl Scalar {
                 self.defined().and_then(Self::defined),
                 Some(Self::F64 | Self::Bool)
             )
+            && !self.defined().is_some_and(|inner| {
+                inner == Self::symbol() || inner.defined() == Some(Self::symbol())
+            })
     }
 
     /// How a parameter of this type is passed: arrays as slices, records by reference.
@@ -407,6 +424,8 @@ impl Scalar {
             "typed<i32>" => Self::typed_of(Typed::I32),
             "typed<view>" => Self::typed_of(Typed::View),
             "void" => Self::Void,
+            "unit" => Self::unit(),
+            "symbol" => Self::symbol(),
             _ => {
                 let inner = |prefix: &str| {
                     text.strip_prefix(prefix)
@@ -481,10 +500,11 @@ impl fmt::Display for Scalar {
             Def::Map(key, value) => write!(f, "self::__tsr_map::Map<{key}, {value}>"),
             Def::Set(key) => write!(f, "self::__tsr_map::Set<{key}>"),
             Def::Match => f.write_str("self::__tsr_regex::Match"),
-            Def::Void => f.write_str("()"),
+            Def::Void | Def::Unit => f.write_str("()"),
             Def::Fn(..) => write!(f, "fn{}", self.callable(None).expect("function type")),
             Def::Typed(kind) => write!(f, "::std::vec::Vec<{}>", kind.rust()),
             Def::BigInt => f.write_str("i128"),
+            Def::Symbol => f.write_str("self::__tsr_symbol::Symbol"),
             Def::Mut(inner) => write!(f, "&mut {inner}"),
         }
     }

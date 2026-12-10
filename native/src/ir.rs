@@ -58,6 +58,9 @@ pub(crate) enum Mutation {
     Clear,
     /// `dict[key] = value`.
     DictSet,
+    /// `object.n++` (or `--`, prefix or postfix) of a number field as a value: the
+    /// arguments are the literal change and whether the new value is the result.
+    Increment,
 }
 
 /// A compiled regular expression literal (see src/regex.mjs and native/src/regex.rs).
@@ -629,6 +632,8 @@ pub(crate) enum Expr {
     },
     /// The missing value of `return;` in a function returning nothing.
     Void,
+    /// `Symbol()`: a new symbol, unequal to every other.
+    SymbolNew,
     /// `items.map(callback)` and the other callback methods; `initial` is reduce's start value.
     ArrayCallback {
         op: CallbackOp,

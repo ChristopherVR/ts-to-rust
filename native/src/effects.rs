@@ -623,7 +623,8 @@ impl<'a> Effects<'a> {
             | Expr::NonFinite { .. }
             | Expr::TextLiteral { .. }
             | Expr::Undefined { .. }
-            | Expr::Void => {}
+            | Expr::Void
+            | Expr::SymbolNew => {}
         }
     }
 

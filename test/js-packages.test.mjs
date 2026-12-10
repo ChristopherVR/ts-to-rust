@@ -71,6 +71,7 @@ async function matchesNode(t, packages, source, flags) {
     'impl Show for Vec<u16> { fn show(self) -> String { String::from_utf16(&self).unwrap() } }',
     'impl Show for f64 { fn show(self) -> String { format!("{self}") } }',
     'impl Show for bool { fn show(self) -> String { format!("{self}") } }',
+    'impl<T: Show, E> Show for Result<T, E> { fn show(self) -> String { match self { Ok(value) => value.show(), Err(_) => String::from("<error>") } } }',
     'fn main() {',
     ...names.map(name => `    println!("{}", generated::${name}().show());`),
     '}',
@@ -740,12 +741,12 @@ export function main(): string {
   assert.match(rust, /__tsr_dict::Dict</u);
 });
 
-// An array-like class (numeric index storage, `Array.prototype.filter.call(this, ...)`)
-// type-checks; the Rust lane does not lower index signatures yet and fails closed.
-test('array-like classes type-check and fail closed in the Rust lane', t => {
-  const { write, compile } = workspace(t, [{ likes: {
+// An array-like class: numeric index storage written with `this[this.length++] = v`, where an
+// index never written reads `undefined` and a written `null` stays `null`.
+test('array-like classes match JavaScript', async t => {
+  await matchesNode(t, [{ likes: {
     'package.json': JSON.stringify({ name: 'likes', version: '1.0.0', main: 'index.js', types: 'index.d.ts' }),
-    'index.d.ts': 'export declare function run(): number;\n',
+    'index.d.ts': 'export declare function run(): string;\n',
     'index.js': [
       "'use strict';",
       "function List() {}",
@@ -757,24 +758,23 @@ test('array-like classes type-check and fail closed in the Rust lane', t => {
       "\tadd: function (value) {",
       "\t\tthis[this.length++] = value;",
       "\t},",
-      "\tbig: function () {",
-      "\t\treturn Array.prototype.filter.call(this, function (v) { return v > 1; });",
-      "\t},",
       "};",
+      "function show(value) {",
+      "\treturn String(value) + '/' + typeof value;",
+      "}",
       "function run() {",
       "\tvar list = new List();",
-      "\tlist.add(1);",
-      "\tlist.add(2);",
-      "\tlist.add(3);",
-      "\treturn (list.item(2) || 0) + list.big().length + list.length;",
+      "\tlist.add('a');",
+      "\tlist.add(null);",
+      "\tlist.add('c');",
+      "\tlist[1] = list[1] === null ? 'b' : 'x';",
+      "\tlist[0.5] = 'half';",
+      "\treturn [show(list.item(0)), show(list.item(1)), show(list.item(5)), show(list[4]), show(list[0.5]),",
+      "\t\tshow(list[-0]), String(list.length)].join(' ');",
       "}",
       "module.exports = { run: run };",
     ].join('\n'),
-  } }]);
-  write('entry.ts', "import { run } from 'likes';\nexport function main(): number { return run(); }\n");
-  const result = compile('--compile-package', 'likes');
-  assert.notEqual(result.status, 0);
-  assert.match(result.stderr, /index\.js:2:3: index signatures on classes are unsupported/u);
+  } }], "import { run } from 'likes';\nexport function main(): string { return run(); }\n", ['--compile-package', 'likes']);
 });
 
 // A three-level hierarchy whose constructors never call their bases (JavaScript never runs
@@ -835,4 +835,38 @@ export function main(): string {
   return run();
 }
 `, ['--compile-package', 'nodes']);
+});
+
+// A module symbol guarding constructors (compared by identity, its own type for typeof), and a
+// base constructor parameter only ever given `undefined` (its subclasses skip it).
+test('symbols and parameters that are always undefined match JavaScript', async t => {
+  await matchesNode(t, [{ guarded: {
+    'package.json': JSON.stringify({ name: 'guarded', version: '1.0.0', main: 'index.js', types: 'index.d.ts' }),
+    'index.d.ts': 'export declare function run(): string;\n',
+    'index.js': [
+      "'use strict';",
+      "var KEY = Symbol();",
+      "var OTHER = Symbol('other');",
+      "function check(key) {",
+      "\tif (key !== KEY) {",
+      "\t\tthrow new TypeError('Illegal constructor');",
+      "\t}",
+      "}",
+      "function Base(key) {",
+      "\tcheck(key);",
+      "}",
+      "function Leaf(key, name) {",
+      "\tcheck(key);",
+      "\tthis.name = name;",
+      "}",
+      "Leaf.prototype = Object.create(Base.prototype);",
+      "function run() {",
+      "\tvar leaf = new Leaf(KEY, 'x');",
+      "\tvar fresh = Symbol();",
+      "\treturn [leaf.name, typeof KEY, String(KEY === OTHER), String(fresh === KEY), String(KEY === KEY),",
+      "\t\tString(leaf instanceof Base)].join(' ');",
+      "}",
+      "module.exports = { run: run };",
+    ].join('\n'),
+  } }], "import { run } from 'guarded';\nexport function main(): string { return run(); }\n", ['--compile-package', 'guarded']);
 });
