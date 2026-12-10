@@ -357,7 +357,13 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
     if (!(type.flags & F.Object) && !objects || checker.isArrayType(type) || checker.isTupleType(type)
         || type.getCallSignatures().length || type.getConstructSignatures().length
         || checker.getIndexInfosOfType(type).length) return undefined;
-    const declarations = (type.aliasSymbol ?? type.symbol)?.declarations ?? [];
+    // The library's mapped types over a program type (`Partial<Limits>`, `Pick<T, 'a'>`) are
+    // records of the properties they map.
+    const mapped = ['Partial', 'Required', 'Readonly', 'Pick', 'Omit'].includes(type.aliasSymbol?.name)
+      && type.aliasSymbol.declarations?.every(decl => isDefaultLibrary(decl.getSourceFile()))
+      && type.aliasTypeArguments?.[0] && !(type.aliasTypeArguments[0].aliasSymbol ?? type.aliasTypeArguments[0].symbol)
+        ?.declarations?.some(decl => isDefaultLibrary(decl.getSourceFile()));
+    const declarations = mapped ? [] : (type.aliasSymbol ?? type.symbol)?.declarations ?? [];
     if (declarations.some(decl => isDefaultLibrary(decl.getSourceFile())
         || ts.isClassDeclaration(decl) || ts.isClassExpression(decl))) return undefined;
     const properties = checker.getPropertiesOfType(type);
