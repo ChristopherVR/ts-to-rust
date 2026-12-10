@@ -65,7 +65,7 @@ test('async, generic, curried and rest arrow shapes cannot replace existing outp
     ['export const f = (n: number) => () => n;', /returning a function value/u],
     ['export const f = (...[n]: number[]): number => n ?? 0;', /without rest/u],
     ['export const singular = 1 / 0;', /must produce a finite number/u],
-    ['function value(): number { return 1; } export const atLoad = value();', /module initializer only supports/u],
+    ['export const atLoad = Math.random();', /module initializer only supports/u],
   ]) {
     await t.test(source, child => {
       const { root, write, run } = workspace(child);

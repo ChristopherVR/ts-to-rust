@@ -49,7 +49,8 @@ const LOADER = `
     const module = { exports: {} };
     cache.set(file, module);
     const factory = (0, eval)('(function (exports, require, module) {' + sources[file]
-      + '\\n;module.__tsr_read = function (__tsr_name) { return eval(__tsr_name); };\\n})');
+      + '\\n;module.__tsr_read = function (__tsr_name) { return eval(__tsr_name); };'
+      + '\\nmodule.__tsr_has = function (__tsr_name) { try { eval(__tsr_name); return true; } catch (e) { return !(e instanceof ReferenceError); } };\\n})');
     const require = specifier => {
       const target = links[file][specifier];
       if (target === undefined) throw new Error('cannot load ' + specifier + ' at compile time');
@@ -108,7 +109,10 @@ export function createModuleEvaluator(program, checker, source, modules) {
     if (!record) return { error: 'module not loaded' };
     if (name === undefined) return { error: 'no name' };
     try {
-      const value = exported && Object.hasOwn(record.exports, name) ? record.exports[name] : record.__tsr_read(name);
+      // An exported constant lives on `exports` in the CommonJS output (TypeScript rewrites its
+      // uses to `exports.name`), so it is not a local of the module function.
+      const value = (exported || !record.__tsr_has(name)) && Object.hasOwn(record.exports, name) ? record.exports[name]
+        : record.__tsr_read(name);
       return { value };
     } catch (error) {
       return { error: String(error?.message ?? error) };

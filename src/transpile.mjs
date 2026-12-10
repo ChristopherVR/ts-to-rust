@@ -312,7 +312,11 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
   function recordType(type) {
     if (recordsByType.has(type)) return recordsByType.get(type);
     const F = ts.TypeFlags;
-    if (!(type.flags & F.Object) || checker.isArrayType(type) || checker.isTupleType(type)
+    // An intersection of plain object types (`Entry & { readonly category: Id }`) is one record.
+    const objects = type.isIntersection() && type.types.every(part => part.flags & F.Object && !checker.isArrayType(part)
+      && !checker.isTupleType(part) && !part.getCallSignatures().length && !part.getConstructSignatures().length
+      && !checker.getIndexInfosOfType(part).length);
+    if (!(type.flags & F.Object) && !objects || checker.isArrayType(type) || checker.isTupleType(type)
         || type.getCallSignatures().length || type.getConstructSignatures().length
         || checker.getIndexInfosOfType(type).length) return undefined;
     const declarations = (type.aliasSymbol ?? type.symbol)?.declarations ?? [];
@@ -476,6 +480,7 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
         const [only] = values;
         return values.size === 1 && only ? only : undefined;
       }
+      if (type.types.every(part => part.flags & F.Object)) return recordType(type);
       return undefined;
     }
     if (type.flags & (F.Number | F.NumberLiteral) && !(type.flags & F.EnumLiteral)) return 'f64';
@@ -865,7 +870,8 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
   function validateData(node) {
     node = stripAssertions(node);
     if (ts.isNumericLiteral(node) || ts.isStringLiteral(node) || ts.isNoSubstitutionTemplateLiteral(node)
-        || node.kind === K.TrueKeyword || node.kind === K.FalseKeyword || ts.isIdentifier(node)) return;
+        || node.kind === K.TrueKeyword || node.kind === K.FalseKeyword || ts.isIdentifier(node)
+        || ts.isRegularExpressionLiteral(node)) return;
     if (ts.isPrefixUnaryExpression(node) && node.operator === K.MinusToken) return validateData(node.operand);
     if (ts.isBinaryExpression(node) && (arithmetic.has(node.operatorToken.kind) || bitwise.has(node.operatorToken.kind))) {
       validateData(node.left);
@@ -873,6 +879,7 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
     }
     if (ts.isPropertyAccessExpression(node) && !q(node)) return validateData(node.expression);
     if (ts.isArrayLiteralExpression(node)) return node.elements.forEach(validateData);
+    if (ts.isTemplateExpression(node)) return node.templateSpans.forEach(span => validateData(span.expression));
     if (ts.isSpreadElement(node)) return validateData(node.expression);
     if (ts.isArrowFunction(node) || ts.isFunctionExpression(node)) return;
     if (isCollectionConstructor(node) || isTypedConstructor(node)) return (node.arguments ?? []).forEach(validateData);
@@ -894,7 +901,8 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
     // Array methods over data (`NAMES.map((name) => ...)`) only run compiled callbacks.
     if (ts.isCallExpression(node) && !q(node) && ts.isPropertyAccessExpression(node.expression) && !q(node.expression)
         && ['map', 'filter', 'flatMap', 'slice', 'join', 'some', 'every', 'find', 'findIndex', 'reduce', 'toLowerCase',
-          'toUpperCase', 'trim', 'split', 'concat'].includes(node.expression.name.text)) {
+          'toUpperCase', 'trim', 'split', 'concat', 'replace', 'replaceAll', 'trimStart', 'trimEnd', 'padStart', 'padEnd',
+          'repeat', 'substring'].includes(node.expression.name.text)) {
       validateData(node.expression.expression);
       return node.arguments.forEach(validateData);
     }
