@@ -61,6 +61,9 @@ pub(crate) enum Mutation {
     /// `object.n++` (or `--`, prefix or postfix) of a number field as a value: the
     /// arguments are the literal change and whether the new value is the result.
     Increment,
+    /// `typed[index] = value` of a typed array: converted to the element type; an index
+    /// outside the array writes nothing.
+    TypedSet,
 }
 
 /// A compiled regular expression literal (see src/regex.mjs and native/src/regex.rs).

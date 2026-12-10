@@ -3845,7 +3845,7 @@ impl<'m> Emitter<'m> {
                 };
                 let ty = self.expression_type(input, scope)?;
                 let (fits, method) = match expr {
-                    Expr::ArrayLength { .. } => (ty.element().is_some(), "len() as f64"),
+                    Expr::ArrayLength { .. } => (ty.is_sequence(), "len() as f64"),
                     Expr::TextLength { .. } => (ty == Scalar::Text, "len() as f64"),
                     _ => (ty.map_key().is_some(), "size()"),
                 };
@@ -4161,6 +4161,31 @@ impl<'m> Emitter<'m> {
                     _ => return invalid("typed array construction takes a length or a source"),
                 }
             }
+            Expr::TypedAt { input, index } if matches!(&**input, Expr::Load { .. }) => {
+                // One element of a typed array in a static cell, read under the lock.
+                let ty = self.expression_type(input, scope)?;
+                if !ty
+                    .typed()
+                    .is_some_and(|kind| kind != crate::types::Typed::View)
+                {
+                    return invalid(format!("typed index reads are unsupported for {ty}"));
+                }
+                let Expr::Load { target } = &**input else {
+                    unreachable!("matched a field read")
+                };
+                self.require_helpers(&["array_at"]);
+                let module = self.array_module().to_owned();
+                (
+                    Scalar::OptionalNumber,
+                    self.load_at(
+                        target,
+                        index,
+                        &module,
+                        ".map(::core::primitive::f64::from)",
+                        scope,
+                    )?,
+                )
+            }
             Expr::TypedAt { input, index } => {
                 let ty = self.expression_type(input, scope)?;
                 if !ty
@@ -4361,7 +4386,7 @@ impl<'m> Emitter<'m> {
                 };
                 self.require_helpers(&["array_at"]);
                 let module = self.array_module().to_owned();
-                (optional, self.load_at(target, index, &module, scope)?)
+                (optional, self.load_at(target, index, &module, "", scope)?)
             }
             Expr::ArrayAt { input, index } => {
                 let ty = self.expression_type(input, scope)?;
@@ -4782,7 +4807,7 @@ impl<'m> Emitter<'m> {
                             }
                             return self.record_borrow(arg, scope);
                         }
-                        if param.ty.element().is_some() {
+                        if param.ty.is_sequence() {
                             if self.expression_type(arg, scope)? != param.ty {
                                 return invalid(format!("call argument requires {}", param.ty));
                             }

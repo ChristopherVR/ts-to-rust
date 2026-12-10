@@ -96,7 +96,7 @@ test('CommonJS scalar entry exports are emitted as public Rust declarations', t 
 
 test('unsupported CommonJS initialization and ESM interop fail without overwriting output', async t => {
   const cases = [
-    { root: 'entry.cts', files: { 'entry.cts': 'let live = 7; export = live;' }, error: /only const declarations/u },
+    { root: 'entry.cts', files: { 'entry.cts': 'let live = 7; export = live;' }, error: /exporting mutable module state/u },
     { root: 'entry.cts', files: { 'entry.cts': 'export = { value: 7 };' }, error: /static CommonJS export =/u },
     { root: 'entry.cts', files: { 'entry.cts': 'const module = 42; export = module;' }, error: /CommonJS module wrapper/u },
     { root: 'entry.cts', files: { 'entry.cts': 'const Object = 42; export { Object };' }, error: /CommonJS module wrapper/u },

@@ -148,7 +148,7 @@ test('rejects byte-view truthiness, function-parameter writes, and module mutati
   for (const [typeScript, diagnostic] of [
     ['export function f(b: Uint8Array): number { while (b) { break; } return 0; }', /condition requires a boolean, number or string/],
     ['export function f(n: number): number { n += 1; return n; }', /assignment requires a mutable scalar let/],
-    ['export let global = 1;', /only const declarations/],
+    ['export let global = 1;', /exporting mutable module state/],
   ]) {
     writeFileSync(join(dir, 'source.ts'), typeScript);
     const result = compile(dir, 'source.ts');

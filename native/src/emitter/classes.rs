@@ -414,6 +414,7 @@ impl<'m> Emitter<'m> {
         target: &Target,
         index: &Expr,
         module: &str,
+        convert: &str,
         scope: &Scopes,
     ) -> Result<String> {
         let mut place = self.place_of(target, scope)?;
@@ -424,11 +425,11 @@ impl<'m> Emitter<'m> {
         place.prelude.push(format!("let {temp} = {index};"));
         let read = match &place.accessor {
             Some(field) => format!(
-                "{}.with(|o| self::{module}::at(o.ref_{field}().as_slice(), {temp}))",
+                "{}.with(|o| self::{module}::at(o.ref_{field}().as_slice(), {temp}){convert})",
                 place.receiver
             ),
             None => format!(
-                "{}.with(|v| self::{module}::at(v.as_slice(), {temp}))",
+                "{}.with(|v| self::{module}::at(v.as_slice(), {temp}){convert})",
                 place.receiver
             ),
         };
@@ -575,6 +576,35 @@ impl<'m> Emitter<'m> {
                     place.receiver
                 );
                 return Ok((Scalar::F64, wrap_prelude(&place.prelude, change)));
+            }
+            (Mutation::TypedSet, [index, value]) => {
+                let Some(kind) = ty
+                    .typed()
+                    .filter(|kind| *kind != crate::types::Typed::View && place.accessor.is_none())
+                else {
+                    return invalid("element writes require a typed array in a static cell");
+                };
+                let index = self
+                    .expression(index, scope)?
+                    .expect(Scalar::F64, "element index")?;
+                let index = temp(index, &mut place);
+                let value = self
+                    .expression(value, scope)?
+                    .expect(Scalar::F64, "element value")?;
+                let value = temp(value, &mut place);
+                let stored = self.typed_conversion(kind, &value);
+                self.require_helpers(&["typed_set"]);
+                let module = self.typed_module();
+                return Ok((
+                    Scalar::Void,
+                    wrap_prelude(
+                        &place.prelude,
+                        format!(
+                            "{}.with_mut(|v| self::{module}::set(v.as_mut_slice(), {index}, {stored}))",
+                            place.receiver
+                        ),
+                    ),
+                ));
             }
             _ => return invalid("unsupported in-place change of a field"),
         };

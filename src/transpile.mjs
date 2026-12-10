@@ -743,6 +743,101 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
     return ok;
   }
 
+  // A read of module state inside a function: a copy of its scalar value, or of one element or
+  // the length of a typed array (the whole array is never copied out, as JavaScript shares it).
+  // TypeScript's narrowing of the binding is not trusted: any call may change it.
+  function stateRead(node, binding) {
+    let function_ = node.parent;
+    while (function_ && !ts.isFunctionLike(function_)) function_ = function_.parent;
+    if (!function_) fail(node, 'module initializers cannot read mutable module state');
+    usedData.add(binding);
+    const ir = { kind: 'load', target: { kind: 'static', name: binding.irName } };
+    if (numericTyped(binding.type)) {
+      let use = node;
+      while (ts.isParenthesizedExpression(use.parent) || ts.isNonNullExpression(use.parent)) use = use.parent;
+      const parent = use.parent;
+      const fits = ts.isElementAccessExpression(parent) && parent.expression === use
+        || ts.isPropertyAccessExpression(parent) && parent.expression === use && parent.name.text === 'length';
+      if (!fits) fail(node, 'a typed array in mutable module state can only be read by element or length (JavaScript shares it)');
+    }
+    return { type: binding.type, ir };
+  }
+
+  // Writes of mutable module state: `x = v`, `x op= v`, `x++`, and `table[i] = v` of a typed
+  // array. The value is evaluated before the write takes the lock.
+  function stateUpdate(update, locals) {
+    const stateOf = node => {
+      node = stripParens(node);
+      if (!ts.isIdentifier(node) || locals.has(checker.getSymbolAtLocation(node))) return undefined;
+      const binding = symbols.get(targetSymbol(node));
+      if (!binding?.state) return undefined;
+      usedData.add(binding);
+      return binding;
+    };
+    if ((ts.isPrefixUnaryExpression(update) || ts.isPostfixUnaryExpression(update))
+        && (update.operator === K.PlusPlusToken || update.operator === K.MinusMinusToken)) {
+      const binding = stateOf(update.operand);
+      if (!binding) return undefined;
+      if (binding.type !== 'f64') fail(update.operand, 'update requires numeric module state');
+      const target = { kind: 'static', name: binding.irName };
+      return [{ kind: 'store', target, value: { kind: 'binary', op: update.operator === K.PlusPlusToken ? '+' : '-',
+        left: { kind: 'load', target }, right: { kind: 'literal', type: 'f64', value: '1' } } }];
+    }
+    if (ts.isCallExpression(update) && ts.isPropertyAccessExpression(update.expression)
+        && stateOf(update.expression.expression)) {
+      fail(update, `changing module state in place with ${update.expression.name.text} is unsupported`);
+    }
+    if (!ts.isBinaryExpression(update) || !assignment.has(update.operatorToken.kind)) return undefined;
+    const left = stripParens(update.left);
+    const op = assignment.get(update.operatorToken.kind);
+    if (ts.isElementAccessExpression(left) && !q(left)) {
+      const binding = stateOf(left.expression);
+      if (!binding) return undefined;
+      if (!numericTyped(binding.type)) fail(left, 'element writes of module state need a typed array');
+      if (op !== '=') fail(left, 'compound assignment to an element of module state is unsupported; compute the value first');
+      const index = expression(left.argumentExpression, locals);
+      const value = expression(update.right, locals);
+      if (index.type !== 'f64' || value.type !== 'f64') fail(left, 'typed array writes need a numeric index and value');
+      return [{ kind: 'expr', value: { kind: 'mutate', target: { kind: 'static', name: binding.irName }, op: 'typedset',
+        args: [index.ir, value.ir] } }];
+    }
+    const binding = stateOf(left);
+    if (!binding) return undefined;
+    if (numericTyped(binding.type)) fail(left, 'a typed array constant cannot be reassigned');
+    const target = { kind: 'static', name: binding.irName };
+    const value = owned(expression(update.right, locals), update.right);
+    if (op === '=') return [{ kind: 'store', target, value: coerce(value, binding.type, update.right) }];
+    const read = { kind: 'load', target };
+    if (op === '+=' && binding.type === 'text') {
+      return [{ kind: 'store', target, value: { kind: 'textconcat', left: read, right: toText(value, update.right) } }];
+    }
+    if (binding.type !== 'f64' || value.type !== 'f64') fail(update.right, 'arithmetic assignment requires numbers (or += on a string)');
+    return [{ kind: 'store', target, value: { kind: 'binary', op: op.slice(0, -1), left: read, right: value.ir } }];
+  }
+
+  // Mutable module state: a module-level `let`, or a typed array constant that functions write
+  // into. It lowers to a static cell; each read copies a scalar (or one element) out under a
+  // brief lock and each write stores under one, with every operand evaluated first, so no lock is
+  // held across a call or across another access to the same state.
+  function stateBinding(declaration, module, index, publicBinding) {
+    if (!ts.isIdentifier(declaration.name)) fail(declaration, 'module-level let requires a simple name');
+    if (publicBinding) fail(declaration, 'exporting mutable module state (a live binding) is unsupported');
+    const initializer = declaration.initializer && stripAssertions(declaration.initializer);
+    if (initializer && (ts.isArrowFunction(initializer) || ts.isFunctionExpression(initializer)
+        || ts.isRegularExpressionLiteral(initializer) || isEncoder(initializer) || isDecoder(initializer))) {
+      fail(declaration, 'module state holding a function, regular expression, TextEncoder or TextDecoder is unsupported');
+    }
+    const type = ownedType(checker.getTypeAtLocation(declaration.name));
+    if (!type || ['bytes', 'dataview'].includes(type) || hasFn(type) || typedOf(type) === 'view'
+        || isCollection(definedOf(type) ?? type) && !numericTyped(type)) {
+      fail(declaration, 'unsupported module state type: ' + typeName(checker.getTypeAtLocation(declaration.name)));
+    }
+    if (!initializer && !definedOf(type)) fail(declaration, 'module state without an initializer must admit undefined');
+    const name = moduleBindingName(declaration.name);
+    return { declaration, name, module, exported: false, data: true, state: true, type,
+      irName: module === source ? name : '__tsr_m' + index + '_' + name };
+  }
+
   // `const LOCAL = table.TABLE` or `const LOCAL = OTHER` of a composite type: another name for data.
   function isDataReference(declaration) {
     const node = declaration.initializer && stripAssertions(declaration.initializer);
@@ -1021,6 +1116,36 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
   }
   resolveClasses();
 
+  // Module-level bindings that function code changes. JavaScript module state is one shared
+  // global, so a module-level `let` and a typed array constant written by functions lower to a
+  // static cell (see `stateBinding`).
+  const moduleLevelDeclaration = symbol => {
+    const declaration = symbol?.valueDeclaration;
+    return declaration && ts.isVariableDeclaration(declaration) && ts.isVariableStatement(declaration.parent.parent)
+      && ts.isSourceFile(declaration.parent.parent.parent) && modules.has(declaration.getSourceFile())
+      ? declaration : undefined;
+  };
+  const changedByFunctions = new Set();
+  for (const module of modules.keys()) {
+    (function scan(node, inFunction) {
+      if (inFunction) {
+        let target = ts.isBinaryExpression(node) && ts.isAssignmentOperator(node.operatorToken.kind) ? node.left
+          : (ts.isPrefixUnaryExpression(node) || ts.isPostfixUnaryExpression(node))
+            && (node.operator === K.PlusPlusToken || node.operator === K.MinusMinusToken) ? node.operand
+            : ts.isCallExpression(node) && ts.isPropertyAccessExpression(node.expression)
+              && (FIELD_MUTATORS.has(node.expression.name.text) || node.expression.name.text === 'set') ? node.expression.expression
+              : undefined;
+        if (target) {
+          target = stripParens(target);
+          if (ts.isElementAccessExpression(target)) target = stripParens(target.expression);
+          const declaration = ts.isIdentifier(target) && moduleLevelDeclaration(canonical(checker.getSymbolAtLocation(target)));
+          if (declaration) changedByFunctions.add(declaration);
+        }
+      }
+      ts.forEachChild(node, child => scan(child, inFunction || ts.isFunctionLike(node) || ts.isClassStaticBlockDeclaration(node)));
+    })(module, false);
+  }
+
   for (const [module, index] of modules) {
     if (module.fileName.endsWith('.cts')) {
       for (const name of availableValueNames(module)) {
@@ -1054,8 +1179,17 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
       if (ts.isVariableStatement(statement)) {
         const hasExport = ensureModifiers(statement, [K.ExportKeyword]);
         const exported = hasExport && root;
-        for (const declaration of declarations(statement.declarationList)) {
+        const list = statement.declarationList;
+        const state = (list.flags & ts.NodeFlags.BlockScoped) === ts.NodeFlags.Let;
+        for (const declaration of state ? list.declarations : declarations(list)) {
           const publicBinding = exported || root && exportedBinding === checker.getSymbolAtLocation(declaration.name);
+          if (state || changedByFunctions.has(declaration) && declaration.initializer
+              && isTypedConstructor(stripAssertions(declaration.initializer))) {
+            const binding = stateBinding(declaration, module, index, publicBinding, hasExport);
+            declare(declaration.name, binding, symbols);
+            constants.set(declaration, binding);
+            continue;
+          }
           if (declaration.initializer && ts.isArrowFunction(declaration.initializer)) {
             if (declaration.type) fail(declaration, 'annotate the arrow parameters and return type directly');
             declareCallable(declaration, declaration.name, declaration.initializer, index, publicBinding);
@@ -1109,6 +1243,50 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
     }
     if (exportedBinding && !symbols.has(exportedBinding) && !funcs.has(exportedBinding)) {
       fail(assignments[0], 'CommonJS export = does not resolve to a supported scalar binding');
+    }
+  }
+
+  // Module data is built lazily on first use, while JavaScript builds it as the module loads,
+  // so an initializer that reads mutable module state, or calls a function that may reach it,
+  // would observe (or make) changes at a different time.
+  if ([...symbols.values()].some(binding => binding.state)) {
+    const reachesState = start => {
+      const seen = new Set();
+      let found = false;
+      (function visit(node) {
+        if (found) return;
+        if (ts.isIdentifier(node)) {
+          const symbol = canonical(checker.getSymbolAtLocation(node));
+          if (symbols.get(symbol)?.state) found = true;
+          for (const declaration of symbol?.declarations ?? []) {
+            if (found || seen.has(declaration) || !modules.has(declaration.getSourceFile())) continue;
+            const body = ts.isFunctionLike(declaration) ? declaration
+              : ts.isVariableDeclaration(declaration) && declaration.initializer
+                && ts.isFunctionLike(stripAssertions(declaration.initializer)) ? declaration.initializer : undefined;
+            if (body) {
+              seen.add(declaration);
+              visit(body);
+            }
+          }
+        }
+        ts.forEachChild(node, visit);
+      })(start);
+      return found;
+    };
+    for (const module of modules.keys()) {
+      for (const statement of module.statements) {
+        const initializers = ts.isVariableStatement(statement)
+          ? statement.declarationList.declarations.map(declaration => declaration.initializer)
+          : ts.isClassDeclaration(statement)
+            ? statement.members.filter(member => ts.isPropertyDeclaration(member)
+              && member.modifiers?.some(modifier => modifier.kind === K.StaticKeyword)).map(member => member.initializer)
+            : [];
+        for (const initializer of initializers) {
+          if (initializer && !ts.isFunctionLike(stripAssertions(initializer)) && reachesState(initializer)) {
+            fail(initializer, 'a module initializer that uses mutable module state, directly or through a function, is unsupported (module data is built lazily)');
+          }
+        }
+      }
     }
   }
 
@@ -1657,6 +1835,7 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
       const binding = symbols.get(symbol);
       if (!binding && funcs.get(symbol)) return functionReference(funcs.get(symbol), node);
       if (!binding) fail(node, 'unsupported expression; expected an initialized scalar binding or namespace constant');
+      if (binding.state) return stateRead(node, binding);
       if (binding.data) {
         usedData.add(binding);
         return { type: binding.type, ir: { kind: 'variable', name: binding.irName } };
@@ -3659,7 +3838,7 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
     if (ts.isBinaryExpression(update) && update.operatorToken.kind === K.CommaToken) {
       return [...updateIr(update.left, locals, statement), ...updateIr(update.right, locals, statement)];
     }
-    const changed = classUpdate(update, locals);
+    const changed = classUpdate(update, locals) ?? stateUpdate(update, locals);
     if (changed) return changed;
     if ((ts.isPrefixUnaryExpression(update) || ts.isPostfixUnaryExpression(update))
         && (update.operator === K.PlusPlusToken || update.operator === K.MinusMinusToken)) {
@@ -5792,6 +5971,12 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
       emittedData.add(binding);
       changed = true;
       currentFunction = binding.declaration;
+      if (binding.state) {
+        const value = binding.declaration.initializer || topLevelCode.length ? dataValue(binding)
+          : { kind: 'undefined', type: binding.type };
+        emitted.push({ kind: 'static', name: binding.irName, type: binding.type, exported: false, value });
+        continue;
+      }
       const value = dataValue(binding);
       if (binding.exported) exposed.add(binding.irName);
       emitted.push({ kind: 'constant', name: binding.irName, type: binding.type, exported: Boolean(binding.exported), value });
