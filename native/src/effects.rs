@@ -601,6 +601,11 @@ impl<'a> Effects<'a> {
                 self.expression(input);
                 self.expression(index);
             }
+            Expr::ArrayFill { length, value, .. } => {
+                self.expression(length);
+                self.expression(value);
+            }
+            Expr::ArrayRange { length } => self.expression(length),
             Expr::TypedNew { length, source, .. } => {
                 for value in [length, source].into_iter().flatten() {
                     self.expression(value);

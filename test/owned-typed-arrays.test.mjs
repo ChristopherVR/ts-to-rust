@@ -195,7 +195,7 @@ test('typed array changes that JavaScript would share fail closed', async t => {
     ['const x = new Uint8Array(bytes.buffer); return x[0] ?? 0;', /unsupported/u],
     ['const x = new Uint8Array(4); try { x.set(bytes, 2); } catch { return 1; } return 0;', /try block/u],
     ['const x = [1, 2]; try { x[5] = 1; } catch { return 1; } return 0;', /try block/u],
-    ['const x = new Uint8Array(4); const y = x; y[0] = 1; return x[0] ?? 0;', /aliasing is unsupported/u],
+    ['const x = new Uint8Array(4); const y = x; y[0] = 1; return x[0] ?? 0;', /aliasing is unsupported|alias of an array/u],
     ['const x = new Uint8Array(4); change2(x, x); return 0;', /cannot also be used in another argument/u],
     ['const x = new Uint32Array(4); x.sort(); return 0;', /unsupported/u],
     ['const x = new Uint8Array(4); x.set(x.subarray(1)); return 0;', /only be read by copying/u],

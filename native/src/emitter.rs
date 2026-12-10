@@ -465,9 +465,12 @@ impl<'m> Emitter<'m> {
     fn check_type(&self, ty: Scalar, containing: &mut Vec<String>) -> Result<()> {
         if let Some((params, result)) = ty.signature() {
             for param in params {
-                self.check_type(param, &mut Vec::new())?;
+                self.check_type(param.lent().unwrap_or(param), &mut Vec::new())?;
             }
             return self.check_type(result, &mut Vec::new());
+        }
+        if ty.lent().is_some() {
+            return invalid("a lent parameter type is only valid in a function type");
         }
         if let Some(inner) = ty.defined() {
             return self.check_type(inner, containing);
@@ -2280,15 +2283,24 @@ impl<'m> Emitter<'m> {
         let Some(Global::Function { params, result }) = self.globals.get(name) else {
             return invalid(format!("unknown function: {name:?}"));
         };
-        if params
-            .iter()
-            .any(|param| param.mutable || param.default.is_some())
-        {
-            return invalid(
-                "a function that changes its parameters or has default values cannot be used as a value",
-            );
+        if params.iter().any(|param| param.default.is_some()) {
+            return invalid("a function that has default values cannot be used as a value");
         }
-        Scalar::function(params.iter().map(|param| param.ty).collect(), *result).ok_or_else(|| {
+        // A parameter the function changes is lent mutably through the function type.
+        let params = params
+            .iter()
+            .map(|param| {
+                if param.mutable {
+                    Scalar::lent_of(param.ty)
+                } else {
+                    Some(param.ty)
+                }
+            })
+            .collect::<Option<Vec<_>>>()
+            .ok_or_else(|| {
+                CompileError::InvalidIr(format!("function {name} cannot be used as a value"))
+            })?;
+        Scalar::function(params, *result).ok_or_else(|| {
             CompileError::InvalidIr(format!("function {name} cannot be used as a value"))
         })
     }
@@ -2382,6 +2394,9 @@ impl<'m> Emitter<'m> {
         };
         if *own != ty || params.len() != types.len() {
             return invalid("closure parameters do not match its function type");
+        }
+        if types.iter().any(|param| param.lent().is_some()) {
+            return invalid("closures cannot take parameters they change in place");
         }
         self.check_type(ty, &mut Vec::new())?;
         let void = result == Scalar::Void;
@@ -2672,6 +2687,26 @@ impl<'m> Emitter<'m> {
 
     /// An argument for a parameter of a function value, passed as a function parameter is.
     fn value_argument(&self, arg: &Expr, ty: Scalar, scope: &Scopes) -> Result<String> {
+        if let Some(inner) = ty.lent() {
+            // Lent to the function value, which changes it in place.
+            let Expr::Variable { name } = arg else {
+                return invalid("a changed argument must be a local");
+            };
+            let Some(local) = scope
+                .get(name)
+                .filter(|local| local.ty == inner && local.mutable)
+            else {
+                return invalid(
+                    "a changed argument must be a mutable local of the parameter's type",
+                );
+            };
+            let emitted = self.emitted_name(name, scope);
+            return Ok(if local.borrowed {
+                format!("&mut *{emitted}")
+            } else {
+                format!("&mut {emitted}")
+            });
+        }
         if ty.record_name().is_some()
             || ty.dict_value().is_some()
             || ty.map_key().is_some()
@@ -4024,6 +4059,34 @@ impl<'m> Emitter<'m> {
             Expr::InstanceOf { value, class } => {
                 (Scalar::Bool, self.instance_of(value, class, scope)?)
             }
+            Expr::ArrayFill { ty, length, value } => {
+                let Some(element) = ty.element() else {
+                    return invalid("Array.fill requires an array type");
+                };
+                if !matches!(element, Scalar::F64 | Scalar::Bool | Scalar::Text) {
+                    return invalid("Array.fill requires numbers, booleans or strings");
+                }
+                let length = self
+                    .expression(length, scope)?
+                    .expect(Scalar::F64, "array length")?;
+                let value = self
+                    .owned_value(value, scope)?
+                    .expect(element, "fill value")?;
+                self.require_helpers(&["array_fill"]);
+                let helper = self.array_module().to_owned();
+                (*ty, format!("self::{helper}::filled({length}, {value})"))
+            }
+            Expr::ArrayRange { length } => {
+                let length = self
+                    .expression(length, scope)?
+                    .expect(Scalar::F64, "array length")?;
+                self.require_helpers(&["array_range"]);
+                let helper = self.array_module().to_owned();
+                (
+                    Scalar::NumberArray,
+                    format!("self::{helper}::range({length})"),
+                )
+            }
             Expr::TypedNew { ty, length, source } => {
                 let Some(kind) = ty.typed() else {
                     return invalid("typed array construction requires a typed array type");
@@ -5372,6 +5435,8 @@ fn is_fresh(value: &Expr) -> bool {
     matches!(
         value,
         Expr::Copy { .. }
+            | Expr::ArrayFill { .. }
+            | Expr::ArrayRange { .. }
             | Expr::ArrayCallback { .. }
             | Expr::ArraySort { .. }
             | Expr::MapFromPairs { .. }
@@ -5539,12 +5604,50 @@ fn identifier(name: &str) -> Result<()> {
 fn literal(ty: Scalar, value: &str) -> Result<String> {
     match ty {
         Scalar::Bool if matches!(value, "true" | "false") => Ok(value.to_owned()),
-        Scalar::F64 if valid_decimal(value) => Ok(format!("{value}_f64")),
+        Scalar::F64 if valid_decimal(value) => {
+            Ok(named_constant(value).unwrap_or_else(|| format!("{value}_f64")))
+        }
         _ if ty == Scalar::bigint() && !value.starts_with('+') && value.parse::<i128>().is_ok() => {
             Ok(format!("{value}_i128"))
         }
         _ => invalid(format!("invalid {ty} literal: {value:?}")),
     }
+}
+
+/// A literal equal to one of Rust's `f64` constants, spelled as the constant: Clippy rejects
+/// the digits (`approx_constant`), and the value is the same.
+fn named_constant(value: &str) -> Option<String> {
+    use ::core::f64::consts;
+    const NAMES: [(&str, f64); 19] = [
+        ("E", consts::E),
+        ("FRAC_1_PI", consts::FRAC_1_PI),
+        ("FRAC_1_SQRT_2", consts::FRAC_1_SQRT_2),
+        ("FRAC_2_PI", consts::FRAC_2_PI),
+        ("FRAC_2_SQRT_PI", consts::FRAC_2_SQRT_PI),
+        ("FRAC_PI_2", consts::FRAC_PI_2),
+        ("FRAC_PI_3", consts::FRAC_PI_3),
+        ("FRAC_PI_4", consts::FRAC_PI_4),
+        ("FRAC_PI_6", consts::FRAC_PI_6),
+        ("FRAC_PI_8", consts::FRAC_PI_8),
+        ("LN_10", consts::LN_10),
+        ("LN_2", consts::LN_2),
+        ("LOG10_E", consts::LOG10_E),
+        ("LOG2_E", consts::LOG2_E),
+        ("LOG2_10", consts::LOG2_10),
+        ("LOG10_2", consts::LOG10_2),
+        ("PI", consts::PI),
+        ("SQRT_2", consts::SQRT_2),
+        ("TAU", consts::TAU),
+    ];
+    let (sign, digits) = match value.strip_prefix('-') {
+        Some(rest) => ("-", rest),
+        None => ("", value),
+    };
+    let number = digits.parse::<f64>().ok()?;
+    NAMES
+        .iter()
+        .find(|(_, constant)| *constant == number)
+        .map(|(name, _)| format!("{sign}::core::f64::consts::{name}"))
 }
 
 fn valid_decimal(value: &str) -> bool {

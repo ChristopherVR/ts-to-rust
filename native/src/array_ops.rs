@@ -36,6 +36,27 @@ mod __tsr_array_ops {
     }
 
     // @end-helper
+    // @helper array_fill
+    /// `new Array(length).fill(value)`: the length must be a valid array length.
+    pub(super) fn filled<T: Clone>(length: f64, value: T) -> ::std::vec::Vec<T> {
+        if !(0.0..4_294_967_296.0).contains(&length) || length.fract() != 0.0 {
+            panic!("RangeError: Invalid array length");
+        }
+        ::std::vec![value; length as usize]
+    }
+
+    // @end-helper
+    // @helper array_range
+    /// The indexes of `Array.from({ length })`: ToLength, then a valid array length.
+    pub(super) fn range(length: f64) -> ::std::vec::Vec<f64> {
+        let length = if length.is_nan() || length <= 0.0 { 0.0 } else { length.trunc() };
+        if length >= 4_294_967_296.0 {
+            panic!("RangeError: Invalid array length");
+        }
+        (0..length as u32).map(f64::from).collect()
+    }
+
+    // @end-helper
     // @helper array_set
     /// A JavaScript array element write: an index inside the array replaces the element and
     /// the index at its end appends. Any other index would make a hole or a plain property,

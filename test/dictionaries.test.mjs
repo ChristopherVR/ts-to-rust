@@ -161,7 +161,7 @@ test('dictionaries fail closed on prototype and sharing hazards', t => {
   for (const [source, message] of [
     ['function set(d: Record<string, number>): void { d.a = 1; }\nexport function f(): number { set({}); return 0; }', /needs a local/u],
     ['export function f(): number { const d: Record<string, number> = { __proto__: 1 }; return d.a ?? 0; }', /__proto__|TS/u],
-    ['export function f(): number { const d: Record<string, number> = {}; const e = d; e.a = 1; return d.a ?? 0; }', /aliasing is unsupported/u],
+    ['export function f(): number { const d: Record<string, number> = {}; const e = d; e.a = 1; return d.a ?? 0; }', /aliasing is unsupported|alias of an array/u],
   ]) {
     write('entry.ts', source);
     const result = compile();

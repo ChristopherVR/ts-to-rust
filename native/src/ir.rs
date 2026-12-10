@@ -709,6 +709,17 @@ pub(crate) enum Expr {
         #[serde(rename = "type")]
         ty: Scalar,
     },
+    /// `new Array(length).fill(value)` of a primitive value.
+    ArrayFill {
+        #[serde(rename = "type")]
+        ty: Scalar,
+        length: Box<Expr>,
+        value: Box<Expr>,
+    },
+    /// The indexes `0..length` of `Array.from({ length })`, as numbers.
+    ArrayRange {
+        length: Box<Expr>,
+    },
     /// `new Uint8Array(length)`, or a typed array converted from an array or another typed
     /// array (`new Uint32Array(values)`).
     TypedNew {

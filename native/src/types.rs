@@ -42,6 +42,9 @@ enum Def {
     Typed(Typed),
     /// A JavaScript `bigint` within the range of `i128`.
     BigInt,
+    /// A function type's parameter that functions of the type change in place: the caller
+    /// lends a collection it owns mutably.
+    Mut(Scalar),
 }
 
 /// The element kind of an owned typed array.
@@ -141,6 +144,20 @@ impl Scalar {
 
     pub(crate) fn bigint() -> Self {
         Self::intern(Def::BigInt)
+    }
+
+    /// A function type's parameter that changes `inner` in place.
+    pub(crate) fn lent_of(inner: Self) -> Option<Self> {
+        (inner.is_collection() && inner.signature().is_none())
+            .then(|| Self::intern(Def::Mut(inner)))
+    }
+
+    /// The collection a function type's changed parameter lends mutably.
+    pub(crate) fn lent(self) -> Option<Self> {
+        match self.def() {
+            Def::Mut(inner) => Some(inner),
+            _ => None,
+        }
     }
 
     /// Arrays and typed arrays: values borrowed as Rust slices.
@@ -340,6 +357,7 @@ impl Scalar {
                 | Def::Void
                 | Def::Fn(..)
                 | Def::BigInt
+                | Def::Mut(_)
         ) && self != Self::OptionalNumber
             && self.defined() != Some(Self::Bool)
     }
@@ -394,6 +412,8 @@ impl Scalar {
                 } else if let Some(inner) = inner("map<") {
                     let (key, value) = inner.split_once(',')?;
                     Self::map(Self::parse(key)?, Self::parse(value)?)?
+                } else if let Some(inner) = inner("mut<") {
+                    Self::lent_of(Self::parse(inner)?)?
                 } else if let Some(inner) = inner("optional<") {
                     Self::optional(Self::parse(inner)?)?
                 } else if let Some(inner) = inner("fn<") {
@@ -450,6 +470,7 @@ impl fmt::Display for Scalar {
             Def::Fn(..) => write!(f, "fn{}", self.callable(None).expect("function type")),
             Def::Typed(kind) => write!(f, "::std::vec::Vec<{}>", kind.rust()),
             Def::BigInt => f.write_str("i128"),
+            Def::Mut(inner) => write!(f, "&mut {inner}"),
         }
     }
 }

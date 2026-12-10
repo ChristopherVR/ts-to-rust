@@ -184,6 +184,11 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
   const callables = new Map();
   // Filled in before function bodies are lowered (see the parameter fixpoint below).
   const mutatedParams = new Map();
+  // Function types (by the declaration of their call signature) -> the parameters a function
+  // passed as that type changes in place: unified with the functions passed, so callers lend
+  // those arguments mutably.
+  const mutSlots = new Map();
+  const NO_CHANGES = new Set();
   const changingParams = new Set();
   const decoders = new Map();
   // `TextEncoder` bindings (module constants and locals): they have no Rust value.
@@ -252,12 +257,26 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
       + inlineSuffix;
     if (!symbol || locals.has(symbol)) fail(node, 'duplicate or unresolved binding: ' + name);
     // Rust can interpret a local binding as a same-named module constant pattern.
-    if ([...symbols.values(), ...funcs.values(), ...locals.values()].some(candidate => candidate.name === name)) {
+    if ([...symbols.values(), ...locals.values()].some(candidate => candidate.name === name)
+        || [...funcs.values()].some(candidate => candidate.name === name && usesFunction(candidate))) {
       fail(node, 'shadowed binding: ' + name);
     }
     const binding = { name, ...value };
     locals.set(symbol, binding);
     return binding;
+  }
+
+  // Whether the function being lowered may refer to module function `fn` (which a local of the
+  // same Rust name would hide). Functions are not patterns, so other functions may reuse it.
+  function usesFunction(fn) {
+    if (!currentFunction) return true;
+    let found = false;
+    (function scan(node) {
+      if (found) return;
+      if (ts.isIdentifier(node) && funcs.get(targetSymbol(node)) === fn) found = true;
+      ts.forEachChild(node, scan);
+    })(currentFunction);
+    return found;
   }
 
   function declare(node, binding, map) {
@@ -568,6 +587,7 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
     while (ts.isParenthesizedExpression(node)) node = node.expression;
     symbol ??= checker.getSymbolAtLocation(node);
     const inlined = inlinedParams.has(symbol);
+    if (aliases.has(symbol)) fail(node, 'an alias of an array cannot be stored or returned (JavaScript would share it); use the original');
     // Shared module data never changes, so the emitter copies it instead.
     if (symbols.get(canonical(symbol))?.data) return value;
     // A value borrowed from a Map or Set being iterated: collections inside collections never
@@ -628,7 +648,12 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
   function isDataInitializer(node) {
     node = node && stripAssertions(node);
     return Boolean(node) && (ts.isObjectLiteralExpression(node) || ts.isArrayLiteralExpression(node)
-      || isCollectionConstructor(node));
+      || isCollectionConstructor(node) || isTypedConstructor(node));
+  }
+  // `new Uint8Array(...)` and the other owned typed arrays.
+  function isTypedConstructor(node) {
+    return ts.isNewExpression(node) && ts.isIdentifier(node.expression) && TYPED_ARRAYS.has(node.expression.text)
+      && builtin(node.expression);
   }
   // `new Map(...)` / `new Set(...)` of the built-in constructors.
   function isCollectionConstructor(node) {
@@ -648,11 +673,21 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
     if (ts.isArrayLiteralExpression(node)) return node.elements.forEach(validateData);
     if (ts.isSpreadElement(node)) return validateData(node.expression);
     if (ts.isArrowFunction(node) || ts.isFunctionExpression(node)) return;
-    if (isCollectionConstructor(node)) return (node.arguments ?? []).forEach(validateData);
+    if (isCollectionConstructor(node) || isTypedConstructor(node)) return (node.arguments ?? []).forEach(validateData);
     // Compiled functions cannot reach mutable module state or I/O, so calling one while
     // building data is unobservable apart from when a panic would surface.
     if (ts.isCallExpression(node) && !q(node) && ts.isIdentifier(node.expression)) {
       return node.arguments.forEach(validateData);
+    }
+    // `Array.from(...)` and `new Array(n).fill(v)` build fresh arrays.
+    if (ts.isCallExpression(node) && !q(node) && ts.isPropertyAccessExpression(node.expression) && !q(node.expression)
+        && (ts.isIdentifier(node.expression.expression) && node.expression.expression.text === 'Array'
+          && builtin(node.expression.expression) && node.expression.name.text === 'from'
+          || node.expression.name.text === 'fill' && ts.isNewExpression(stripParens(node.expression.expression)))) {
+      return node.arguments.forEach(validateData);
+    }
+    if (ts.isNewExpression(node) && ts.isIdentifier(node.expression) && node.expression.text === 'Array' && builtin(node.expression)) {
+      return (node.arguments ?? []).forEach(validateData);
     }
     // Array methods over data (`NAMES.map((name) => ...)`) only run compiled callbacks.
     if (ts.isCallExpression(node) && !q(node) && ts.isPropertyAccessExpression(node.expression) && !q(node.expression)
@@ -940,7 +975,7 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
             // A regex constant has no Rust value; its uses compile to calls on a static program.
             binding.regex = true;
           } else if (isDataInitializer(declaration.initializer) || isComposite(declaration)) {
-            const type = valueType(checker.getTypeAtLocation(declaration.name));
+            const type = ownedType(checker.getTypeAtLocation(declaration.name));
             if (!type || ['f64', 'bool', 'text', 'bytes', 'dataview'].includes(type)) {
               fail(declaration, 'unsupported module constant type: ' + typeName(checker.getTypeAtLocation(declaration.name)));
             }
@@ -1637,6 +1672,21 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
         if (input.type !== 'text') fail(node.arguments[0], 'TextEncoder.encode takes a string');
         return { type: 'typed<u8>', ir: { kind: 'textencode', input: input.ir } };
       }
+      if (ts.isPropertyAccessExpression(target) && !q(target) && target.name.text === 'fill' && node.arguments.length === 1) {
+        const made = stripParens(target.expression);
+        if (ts.isNewExpression(made) && ts.isIdentifier(made.expression) && made.expression.text === 'Array'
+            && builtin(made.expression) && made.arguments?.length === 1) {
+          // `new Array(length).fill(value)`: every element is the same primitive value.
+          const type = valueType(checker.getTypeAtLocation(node));
+          const element = elementOf(type);
+          if (!['f64', 'bool', 'text'].includes(element)) fail(node, 'new Array(n).fill(value) supports numbers, booleans and strings');
+          const length = expression(made.arguments[0], locals);
+          if (length.type !== 'f64') fail(made, 'new Array(n) needs a numeric length');
+          if (insideCaughtBlock(node)) fail(node, 'new Array(n) inside a try block with a catch clause is unsupported');
+          const value = coerce(expression(node.arguments[0], locals), element, node.arguments[0]);
+          return { type, ir: { kind: 'arrayfill', type, length: length.ir, value } };
+        }
+      }
       if (ts.isIdentifier(target) && (target.text === 'BigInt' || target.text === 'Number') && builtin(target)
           && node.arguments.length === 1) {
         const value = expression(node.arguments[0], locals);
@@ -1678,7 +1728,9 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
         if (!signature) fail(target, 'expected a function value');
         if (args.length !== signature.params.length) fail(node, 'a function value must be called with exactly its declared parameters');
         return { type: signature.result, ir: { kind: 'invoke', callee: callee.ir,
-          args: args.map((arg, index) => coerce(arg, signature.params[index], node.arguments[index])) } };
+          args: args.map((arg, index) => signature.params[index].startsWith('mut<')
+            ? lentArgument(node, index, signature.params[index].slice(4, -1), locals)
+            : coerce(arg, signature.params[index], node.arguments[index])) } };
       }
       if (ts.isPropertyAccessExpression(target) && !q(target)) {
         const name = target.name.text;
@@ -1758,6 +1810,28 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
     const { fixedLength, elementFlags } = type.target;
     return Number.isInteger(position) && position >= 0 && position < fixedLength
       && Boolean(elementFlags[position] & ts.ElementFlags.Required);
+  }
+
+  // An argument a function value changes in place: a local (or a parameter the function may
+  // change) that no other argument uses.
+  function lentArgument(node, index, type, locals) {
+    const argument = node.arguments[index];
+    const symbol = ts.isIdentifier(argument) && checker.getSymbolAtLocation(argument);
+    const local = symbol && locals.get(symbol);
+    if (!local || local.type !== type || (local.parameter && !local.changes) || local.loopBorrow) {
+      fail(argument, 'a function value that changes this array needs a local (or a parameter it may change)');
+    }
+    if (iterating.has(symbol)) fail(argument, 'an array cannot change while for...of iterates it');
+    node.arguments.forEach((other, position) => {
+      if (position === index) return;
+      (function scan(child) {
+        if (ts.isIdentifier(child) && checker.getSymbolAtLocation(child) === symbol && !copyingRead(child)) {
+          fail(other, 'an array passed to be changed cannot also be used in another argument');
+        }
+        ts.forEachChild(child, scan);
+      })(other);
+    });
+    return { kind: 'variable', name: local.name };
   }
 
   // The arguments of a call of a compiled function (or method or constructor) with
@@ -1952,6 +2026,19 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
     if (!ts.isPropertyAccessExpression(target) || q(target) || q(node)) return undefined;
     if (ts.isIdentifier(target.expression) && target.expression.text === 'Array' && builtin(target.expression)
         && target.name.text === 'from') {
+      const shape = node.arguments.length === 2 && stripAssertions(node.arguments[0]);
+      if (shape && ts.isObjectLiteralExpression(shape) && shape.properties.length === 1
+          && ts.isPropertyAssignment(shape.properties[0]) && !ts.isComputedPropertyName(shape.properties[0].name)
+          && shape.properties[0].name.text === 'length') {
+        // `Array.from({ length }, (_, index) => ...)`: the callback sees only the index.
+        const length = expression(shape.properties[0].initializer, locals);
+        if (length.type !== 'f64') fail(shape, 'Array.from needs a numeric length');
+        if (insideCaughtBlock(node)) fail(node, 'Array.from({ length }) inside a try block with a catch clause is unsupported');
+        const type = valueType(checker.getTypeAtLocation(node));
+        if (!elementOf(type)) fail(node, 'unsupported result type: ' + typeName(checker.getTypeAtLocation(node)));
+        const callback = lowerCallback(node.arguments[1], locals, { element: 'f64', result: elementOf(type), skipElement: true });
+        return { type, ir: { kind: 'arraycallback', op: 'map', input: { kind: 'arrayrange', length: length.ir }, callback } };
+      }
       if (node.arguments.length !== 1) fail(node, 'Array.from with a mapping function is unsupported');
       const part = iterableArray(node.arguments[0], locals);
       return { type: part.type, ir: { kind: 'arrayconcat', type: part.type, parts: [part.ir] } };
@@ -2280,12 +2367,13 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
     return { type: callType, ir };
   }
   function lowerCallback(fnNode, locals, { element, result, reduce, truthy, void: isVoid, index: indexType = 'f64',
-    owner = 'array' }) {
+    owner = 'array', skipElement = false }) {
     fnNode = stripParens(fnNode);
     const roles = reduce ? ['accumulator', 'element', 'index'] : owner === 'Set' ? ['element']
       : owner === 'sort' ? ['element', 'other'] : ['element', 'index'];
     const scope = new Map(locals);
     const callback = { type: result, body: [] };
+    if (ts.isIdentifier(fnNode) && skipElement) fail(fnNode, 'Array.from({ length }) needs an arrow function callback');
     if (ts.isIdentifier(fnNode)) {
       // A named function: JavaScript passes (element, index, array); only one-parameter
       // functions (two for reduce) are safe to call with exactly the values they declare.
@@ -2322,6 +2410,17 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
         fail(param, 'callback parameters must be plain names');
       }
       const role = roles[index];
+      if (skipElement && role === 'element') {
+        // The element of `Array.from({ length })` is undefined: the parameter must go unused.
+        const symbol = checker.getSymbolAtLocation(param.name);
+        (function scan(node) {
+          if (ts.isIdentifier(node) && node !== param.name && checker.getSymbolAtLocation(node) === symbol) {
+            fail(node, 'the element of Array.from({ length }) is undefined; use only the index');
+          }
+          ts.forEachChild(node, scan);
+        })(fnNode.body);
+        return;
+      }
       const type = role === 'accumulator' ? result : role === 'index' ? indexType : element;
       const declared = valueType(checker.getTypeAtLocation(param.name));
       if (declared !== type) fail(param, `callback parameter has type ${declared ?? 'unsupported'}, expected ${type}`);
@@ -2369,13 +2468,14 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
     const [signature] = type.getCallSignatures();
     if (type.getCallSignatures().length !== 1 || signature.typeParameters?.length || signature.thisParameter) return undefined;
     const params = [];
-    for (const param of signature.parameters) {
+    const slots = mutSlots.get(signature.declaration);
+    for (const [index, param] of signature.parameters.entries()) {
       const declaration = param.valueDeclaration;
       if (declaration && ts.isParameter(declaration)
           && (declaration.dotDotDotToken || declaration.questionToken || declaration.initializer)) return undefined;
       const value = valueType(checker.getTypeOfSymbol(param));
       if (!value || value === 'void' || hasFn(value)) return undefined;
-      params.push(value);
+      params.push(slots?.has(index) && isCollection(value) ? `mut<${value === 'bytes' ? 'typed<u8>' : value}>` : value);
     }
     const returned = checker.getReturnTypeOfSignature(signature);
     const result = returned.flags & ts.TypeFlags.Void ? 'void' : ownedType(returned);
@@ -2408,8 +2508,9 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
     if (fn.generic) fail(node, 'a generic function cannot be used as a value; wrap the call in an arrow function');
     if (fn.defaults.some(Boolean)) fail(node, 'a function with default parameter values cannot be used as a value');
     if (fn.rest) fail(node, 'a function with a rest parameter cannot be used as a value');
-    if (mutatedParams.get(fn.declaration)?.size) fail(node, 'a function that changes its parameters cannot be used as a value');
-    const type = `fn<${[fn.result, ...fn.params].join(';')}>`;
+    const changes = mutatedParams.get(fn.declaration) ?? NO_CHANGES;
+    const params = fn.params.map((type, index) => changes.has(index) && isCollection(type) ? `mut<${type}>` : type);
+    const type = `fn<${[fn.result, ...params].join(';')}>`;
     if (fn.params.some(hasFn)) fail(node, 'a function taking function values cannot itself be used as a value');
     return { type, ir: { kind: 'fnref', name: fn.name } };
   }
@@ -2439,8 +2540,7 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
     const callable = fnOf(definedOf(local.type) ?? local.type);
     if (ts.isCallExpression(parent) && parent.arguments.includes(node)) {
       if (callable) return true;
-      const callee = funcs.get(targetSymbol(parent.expression));
-      if (callee && mutatedParams.get(callee.declaration)?.has(parent.arguments.indexOf(node))) return true;
+      if (changedArguments(parent).has(parent.arguments.indexOf(node))) return true;
     }
     if (ts.isCallExpression(parent) && parent.expression === node && callable) {
       return Boolean(local.parameter || local.fnMut);
@@ -2497,6 +2597,9 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
     if (!fnNode.body) fail(fnNode, 'a function value needs a body');
     if (fnNode.parameters.length > signature.params.length) {
       fail(fnNode.parameters[signature.params.length], 'closure takes more parameters than its function type');
+    }
+    if (signature.params.some(param => param.startsWith('mut<'))) {
+      fail(fnNode, 'a closure for a function type whose functions change a parameter is unsupported; use a module function');
     }
     const scope = new Map(locals);
     const params = signature.params.map((paramType, index) => {
@@ -3061,10 +3164,9 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
       if (node.pos >= position) {
         if (changedLocals(node).includes(symbol)) found = true;
         if (ts.isCallExpression(node)) {
-          const callee = funcs.get(targetSymbol(node.expression));
-          const mutated = callee && mutatedParams.get(callee.declaration);
+          const mutated = changedArguments(node);
           node.arguments.forEach((argument, index) => {
-            if (mutated?.has(index) && ts.isIdentifier(argument) && checker.getSymbolAtLocation(argument) === symbol) found = true;
+            if (mutated.has(index) && ts.isIdentifier(argument) && checker.getSymbolAtLocation(argument) === symbol) found = true;
           });
         }
       }
@@ -3240,6 +3342,33 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
       if (expr.type === 'dataview' && mutable) fail(decl, 'mutable DataView bindings are not supported');
       if (isCollection(expr.type)) {
         const init = stripAssertions(decl.initializer);
+        const aliased = !mutable && ts.isIdentifier(init) && locals.get(checker.getSymbolAtLocation(init));
+        if (aliased && aliased.type === expr.type && !aliased.viewOf && ts.isIdentifier(decl.name)) {
+          // `const view = items`: the same array under another name, read only, so every use
+          // reads the original as JavaScript does.
+          const symbol = checker.getSymbolAtLocation(decl.name);
+          (function scan(node) {
+            if (ts.isIdentifier(node) && node !== decl.name && checker.getSymbolAtLocation(node) === symbol
+                && isWriteSite(node, aliased)) {
+              fail(node, 'an alias of an array, dictionary, Map or Set cannot change it; change the original');
+            }
+            ts.forEachChild(node, scan);
+          })(currentFunction);
+          aliases.add(symbol);
+          locals.set(symbol, aliased);
+          return [];
+        }
+        if (!mutable && dataRoot(init)) {
+          // Module data never changes, and this local cannot change it either: a copy is
+          // indistinguishable from the shared value.
+          if (!elementOf(expr.type)) fail(decl, 'only arrays read from module data can be bound to a local');
+          const symbol = checker.getSymbolAtLocation(decl.name);
+          if (pushedArrays.has(symbol)) fail(decl, 'an array read from module data cannot change (JavaScript would change the shared data)');
+          loopBorrowed.add(symbol);
+          const local = bindLocal(decl.name, { type: expr.type, mutable: false, loopBorrow: true }, locals);
+          return { kind: 'let', name: local.name, type: local.type, mutable: false,
+            value: { kind: 'arrayconcat', type: expr.type, parts: [expr.ir] } };
+        }
         if (!ts.isArrayLiteralExpression(init) && !ts.isObjectLiteralExpression(init) && !ts.isCallExpression(init)
             && !ts.isNewExpression(init)) {
           fail(decl, 'an array, dictionary, Map or Set local must own a fresh literal, new collection or call result; aliasing is unsupported');
@@ -3840,17 +3969,45 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
             mark(paramIndex(implementation, node.left.expression));
           }
           if (ts.isCallExpression(node)) {
-            const callee = funcs.get(targetSymbol(node.expression));
-            const calleeMutated = callee && mutatedParams.get(callee.declaration);
-            if (calleeMutated) {
-              node.arguments.forEach((arg, index) => {
-                if (calleeMutated.has(index)) mark(paramIndex(implementation, arg));
-              });
+            const calleeMutated = changedArguments(node);
+            node.arguments.forEach((arg, index) => {
+              if (calleeMutated.has(index)) mark(paramIndex(implementation, arg));
+            });
+          }
+          if (ts.isIdentifier(node) && !(ts.isCallExpression(node.parent) && node.parent.expression === node)) {
+            // A module function used as a value: the function type's changed parameters are
+            // the ones the function changes.
+            const fn = funcs.get(targetSymbol(node));
+            const own = fn && !fn.generic && mutatedParams.get(fn.declaration);
+            const declaration = own && signatureDeclaration(checker.getContextualType(node));
+            if (declaration) {
+              if (!mutSlots.has(declaration)) mutSlots.set(declaration, new Set());
+              const slots = mutSlots.get(declaration);
+              for (const index of own) {
+                if (!slots.has(index)) {
+                  slots.add(index);
+                  changed = true;
+                }
+              }
+              for (const index of slots) {
+                if (!own.has(index)) {
+                  own.add(index);
+                  changed = true;
+                }
+              }
             }
           }
           ts.forEachChild(node, scan);
         })(implementation.body);
       }
+    }
+    // Function-typed parameters spell the parameters they change, known only now.
+    for (const { binding, implementation } of implementations) {
+      if (!binding || binding.generic || !binding.params.some(hasFn)) continue;
+      const params = signatureOf(implementation).params;
+      binding.params.forEach((type, index) => {
+        if (hasFn(type)) binding.params[index] = params[index];
+      });
     }
     // A Uint8Array parameter the function changes is owned bytes the caller lends mutably.
     for (const { binding, implementation } of implementations) {
@@ -3868,6 +4025,20 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
       }
       mutatedParams.set(implementation, new Set());
     }
+  }
+
+  // The declaration of the one call signature of a function type.
+  function signatureDeclaration(type) {
+    const signatures = type?.getCallSignatures?.() ?? [];
+    return signatures.length === 1 ? signatures[0].declaration : undefined;
+  }
+
+  // The argument positions a call changes in place: a module function's changed parameters,
+  // or the changed parameters of a function value's type.
+  function changedArguments(call) {
+    const callee = funcs.get(targetSymbol(call.expression));
+    if (callee) return mutatedParams.get(callee.declaration) ?? NO_CHANGES;
+    return mutSlots.get(signatureDeclaration(checker.getTypeAtLocation(call.expression))) ?? NO_CHANGES;
   }
 
   // `x.set(...)`, `x.add(...)`, `x.delete(...)` or `x.clear()` on a Map or Set `x`, possibly
@@ -4703,6 +4874,16 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
   }
 
   // A collection read from a field, about to be kept by another value or returned.
+  // Whether `node` reads (through elements, properties and `!`) from module data.
+  function dataRoot(node) {
+    node = stripAssertions(node);
+    while (ts.isNonNullExpression(node) || ts.isParenthesizedExpression(node)
+        || (ts.isElementAccessExpression(node) || ts.isPropertyAccessExpression(node)) && !q(node)) {
+      node = node.expression;
+    }
+    return ts.isIdentifier(node) && Boolean(symbols.get(canonical(checker.getSymbolAtLocation(node)))?.data);
+  }
+
   function sharedRead(value) {
     let ir = value.ir;
     while (ir && (ir.kind === 'unwrap' || ir.kind === 'some' || ir.kind === 'group')) ir = ir.value;
@@ -4973,10 +5154,9 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
       }
       for (const symbol of changedLocals(node)) pushedArrays.add(symbol);
       if (ts.isCallExpression(node)) {
-        const callee = funcs.get(targetSymbol(node.expression));
-        const calleeMutated = callee && mutatedParams.get(callee.declaration);
+        const calleeMutated = changedArguments(node);
         node.arguments.forEach((arg, index) => {
-          if (calleeMutated?.has(index) && ts.isIdentifier(arg)) {
+          if (calleeMutated.has(index) && ts.isIdentifier(arg)) {
             const symbol = checker.getSymbolAtLocation(arg);
             if (symbol) pushedArrays.add(symbol);
           }
@@ -5048,6 +5228,8 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
   const iterating = new Set();
   // Bindings of a Map's or Set's keys and values while it is iterated (borrowed in Rust).
   const loopBorrowed = new Set();
+  // `const view = items` locals: other names of a collection local.
+  const aliases = new Set();
   function emitConstant(name, binding, exported) {
     if (exported) exposed.add(name);
     emitted.push({ kind: 'constant', name, type: binding.type, exported: Boolean(exported),
@@ -5100,10 +5282,9 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
       }
       for (const symbol of changedLocals(node)) pushedArrays.add(symbol);
       if (ts.isCallExpression(node)) {
-        const callee = funcs.get(targetSymbol(node.expression));
-        const calleeMutated = callee && mutatedParams.get(callee.declaration);
+        const calleeMutated = changedArguments(node);
         node.arguments.forEach((arg, index) => {
-          if (calleeMutated?.has(index) && ts.isIdentifier(arg)) {
+          if (calleeMutated.has(index) && ts.isIdentifier(arg)) {
             const symbol = checker.getSymbolAtLocation(arg);
             if (symbol) pushedArrays.add(symbol);
           }

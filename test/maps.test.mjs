@@ -260,7 +260,7 @@ test('Map and Set fail closed where JavaScript semantics would differ', t => {
     [`export function f(): number { ${map} m.forEach((v, k) => { m.set(k, v + 1); }); return m.size; }`, /cannot change while it is iterated/u],
     [`function g(x: Map<string, number>): void { x.clear(); }\nexport function f(): number { ${map} for (const [k] of m) { if (k) g(m); } return m.size; }`,
       /cannot change while it is iterated/u],
-    [`export function f(): number { ${map} const n = m; n.set("b", 2); return m.size; }`, /aliasing is unsupported/u],
+    [`export function f(): number { ${map} const n = m; n.set("b", 2); return m.size; }`, /aliasing is unsupported|alias of an array/u],
     ['const CACHE = new Map<string, number>();\nexport function f(k: string): number { CACHE.set(k, 1); return CACHE.size; }',
       /module-level Map is shared module data/u],
     [`export function f(): number { ${map} const r = m.set("b", 2); return r.size; }`, /Map\.set must be a statement/u],

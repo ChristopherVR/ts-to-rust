@@ -205,7 +205,7 @@ test('arrays fail closed where JavaScript reference identity would be observable
   const { write, compile } = workspace(t);
   for (const [source, message] of [
     ['function add(a: number[]): void { a.push(1); }\nexport function f(): number { add([1]); return 0; }', /needs a local/u],
-    ['export function f(): number { const a = [1]; const b = a; b.push(2); return a.length; }', /aliasing is unsupported/u],
+    ['export function f(): number { const a = [1]; const b = a; b.push(2); return a.length; }', /aliasing is unsupported|alias of an array/u],
     ['export function f(): number { const a = [1]; for (const x of a) { a.push(x); } return a.length; }', /cannot change while for\.\.\.of iterates/u],
     ['export function f(a: number[]): number[] { return a; }', /fresh array or an owned local/u],
     ['export function f(a: number[]): number { return a[0] + 1; }', /TS2532|TS18048|unsupported operand/u],
