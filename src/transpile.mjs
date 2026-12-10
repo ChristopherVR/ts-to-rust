@@ -1210,6 +1210,16 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
       return value;
     }
     if (isUndefined(node)) return { type: 'undefined', ir: null };
+    // `Object.create(null)` typed as a dictionary: an empty object without a prototype (a
+    // dictionary inherits nothing either).
+    if (ts.isCallExpression(node) && node.arguments.length === 1 && node.arguments[0].kind === K.NullKeyword
+        && ts.isPropertyAccessExpression(node.expression) && node.expression.name.text === 'create'
+        && ts.isIdentifier(node.expression.expression) && node.expression.expression.text === 'Object' && builtin(node.expression.expression)) {
+      const contextual = checker.getContextualType(node);
+      const type = contextual && definedOf(valueType(contextual)) || contextual && valueType(contextual);
+      if (!dictOf(type)) fail(node, 'Object.create(null) must be typed as a dictionary (Record<string, T>)');
+      return { type, ir: { kind: 'dictliteral', type, entries: [] } };
+    }
     if (ts.isObjectLiteralExpression(node)) {
       const contextual = checker.getContextualType(node);
       let type = contextual && valueType(contextual);

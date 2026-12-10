@@ -32,6 +32,35 @@ function usesThis(fn) {
   return found;
 }
 
+// `Object.create(null)` with the global `Object`.
+export function isObjectCreateNull(node) {
+  if (!ts.isCallExpression(node) || node.arguments.length !== 1 || strip(node.arguments[0]).kind !== ts.SyntaxKind.NullKeyword) return false;
+  const callee = strip(node.expression);
+  if (!ts.isPropertyAccessExpression(callee) || callee.name.text !== 'create') return false;
+  const base = strip(callee.expression);
+  if (!ts.isIdentifier(base) || base.text !== 'Object') return false;
+  // Not a local named Object.
+  for (let scope = node.parent; scope; scope = scope.parent) {
+    if (scope.locals?.has('Object')) return false;
+  }
+  return true;
+}
+
+// The method name of `Array.prototype.m.call(list, ...)` with the global `Array`.
+export function arrayPrototypeCall(node) {
+  if (!ts.isCallExpression(node) || !node.arguments.length) return undefined;
+  const callee = strip(node.expression);
+  if (!ts.isPropertyAccessExpression(callee) || callee.name.text !== 'call') return undefined;
+  const method = strip(callee.expression);
+  if (!ts.isPropertyAccessExpression(method)) return undefined;
+  const proto = strip(method.expression);
+  if (!ts.isPropertyAccessExpression(proto) || proto.name.text !== 'prototype') return undefined;
+  const base = strip(proto.expression);
+  if (!ts.isIdentifier(base) || base.text !== 'Array') return undefined;
+  for (let scope = node.parent; scope; scope = scope.parent) if (scope.locals?.has('Array')) return undefined;
+  return method.name.text;
+}
+
 const isFunctionNode = node => ts.isFunctionExpression(node) || ts.isFunctionDeclaration(node) || ts.isArrowFunction(node)
   || ts.isMethodDeclaration(node) || ts.isGetAccessorDeclaration(node) || ts.isSetAccessorDeclaration(node);
 
@@ -114,7 +143,7 @@ export function inferTypes(model, { seeds } = {}) {
       facts[find(id)].add(fact);
       changed = true;
       if (TRACE && TRACE.test(labels[find(id)] ?? '')) {
-        console.error(`trace ${labels[find(id)]}#${find(id)} += ${fact} at ${tracing ? where(tracing) : '?'}`);
+        console.error(`trace ${labels[find(id)]}#${find(id)} += ${fact} at ${tracing ? where(tracing) : "?"}` + (process.env.TSR_STACK ? new Error().stack.split("\n").slice(2, 7).join(" ") : ""));
       }
     }
   }
@@ -156,7 +185,7 @@ export function inferTypes(model, { seeds } = {}) {
   const records = new Map();
   function recordInfo(root) {
     root = find(root);
-    if (!records.has(root)) records.set(root, { fields: new Map(), optional: new Set(), dict: undefined });
+    if (!records.has(root)) records.set(root, { fields: new Map(), optional: new Set(), dict: undefined, origins: new Set() });
     return records.get(root);
   }
   function mergeRecords(a, b) {
@@ -183,6 +212,7 @@ export function inferTypes(model, { seeds } = {}) {
       }
     }
     for (const key of from.optional) into.optional.add(key);
+    for (const origin of from.origins) into.origins.add(origin);
     if (from.dict !== undefined) makeDictionary(a, from.dict);
     if (into.dict !== undefined) makeDictionary(a);
   }
@@ -280,7 +310,10 @@ export function inferTypes(model, { seeds } = {}) {
       const info = recordInfo(root);
       const held = [...info.fields].map(([key, field]) => [key, read(field).filter(part => part.startsWith('fn:')).sort()])
         .filter(([, list]) => list.length).map(([key, list]) => `${key}=${list.join('|')}`);
-      return `record{${held.join(',')}}`;
+      // A prototype-less object (`Object.create(null)`) is kinded by where it was created, so two
+      // unrelated dictionaries passed to one helper never merge their values.
+      const origins = info.origins.size ? `@${[...info.origins].sort((a, b) => a - b).join('+')}` : '';
+      return `record{${held.join(',')}}${origins}`;
     }
     const colon = fact.indexOf(':');
     return colon < 0 ? fact : fact.slice(0, colon);
@@ -344,6 +377,16 @@ export function inferTypes(model, { seeds } = {}) {
   }
   const isHoisted = (info, key) => hoisted.get(hoistKey(info, key)) === info;
   const propertySlot = (info, key) => slot(`prop:${info.order}:${key}`, `${info.name}.${key}`);
+  // The numeric index storage of an array-like class hierarchy (`this[i] = node`), by root.
+  const indexed = new Set();
+  const indexSlot = info => {
+    const root = chain(info)[0];
+    if (!indexed.has(root)) {
+      indexed.add(root);
+      changed = true;
+    }
+    return slot(`index:${root.order}`, `${root.name}[index]`);
+  };
   const staticSlot = (info, key) => slot(`static:${info.order}:${key}`, `${info.name}.${key}`);
   const subclassesOf = info => [...classes.values()].filter(other => other !== info && chain(other).includes(info));
   // Hoist `key` so that `info` declares it (or an ancestor already chosen). Only data fields
@@ -988,6 +1031,7 @@ export function inferTypes(model, { seeds } = {}) {
       case K.ObjectLiteralExpression: {
         const s = sfx(node, context);
         const root = slot('rec:' + nodeId(node) + s, 'record');
+        recordInfo(root);
         for (const property of node.properties) {
           const name = property.name;
           const key = name && (ts.isIdentifier(name) || ts.isStringLiteral(name) || ts.isNumericLiteral(name)) ? name.text : undefined;
@@ -1028,9 +1072,16 @@ export function inferTypes(model, { seeds } = {}) {
       case K.TypeOfExpression: typeOf(node.expression, context); return ['string'];
       case K.VoidExpression: typeOf(node.expression, context); return ['undefined'];
       case K.DeleteExpression: typeOf(node.expression, context); return ['boolean'];
-      case K.ConditionalExpression:
+      case K.ConditionalExpression: {
         typeOf(node.condition, context);
+        // An arm a pure condition proves unreachable: the expression is the other arm.
+        const dead = pureCondition(node.condition) ? deadBranch(node.condition, context) : undefined;
+        if (dead !== undefined) {
+          deadCode.add(nodeId(dead ? node.whenTrue : node.whenFalse) + sfx(node, context));
+          return typeOf(dead ? node.whenFalse : node.whenTrue, context);
+        }
         return [...typeOf(node.whenTrue, context), ...typeOf(node.whenFalse, context)];
+      }
       case K.BinaryExpression: return binary(node, context);
       case K.CallExpression: return call(node, context);
       case K.NewExpression: {
@@ -1057,9 +1108,13 @@ export function inferTypes(model, { seeds } = {}) {
         if (element !== undefined && index.every(fact => fact === 'number')) {
           return model.inBounds(node) ? read(element) : [...read(element), 'undefined'];
         }
+        // An instance of a class used as an array-like (`this[i]`): its index storage.
+        if (classesOf(object).length && index.every(fact => fact === 'number')) {
+          return classesOf(object).flatMap(info => model.inBounds(node) ? read(indexSlot(info)) : [...read(indexSlot(info)), 'undefined']);
+        }
         if (object.includes('string')) return ['string', 'undefined'];
         // A record read with a computed key is a dictionary; a missing key reads `undefined`.
-        if (recordsOf(object).length && index.every(fact => fact === 'string')) {
+        if (recordsOf(object).length && dictionaryKey(node, index, context)) {
           return recordsOf(object).flatMap(root => [...read(makeDictionary(root)), 'undefined']);
         }
         note(node, 'element access on a value that is not an array');
@@ -1124,8 +1179,63 @@ export function inferTypes(model, { seeds } = {}) {
         return [...truthyFacts(node.left, left, context), ...right];
       case K.QuestionQuestionToken: return [...left.filter(f => f !== 'null' && f !== 'undefined'), ...right];
       case K.CommaToken: return right;
+      case K.EqualsEqualsEqualsToken: case K.ExclamationEqualsEqualsToken: {
+        // Strict equality of pure operands whose values never share a type is constant.
+        const kind = fact => fact === 'null' || fact === 'undefined' || PRIMITIVES.includes(fact) || fact === 'symbol' ? fact
+          : /^(fn|ctor|method):/u.test(fact) ? 'function' : 'object';
+        const a = new Set(left.map(kind));
+        if (left.length && right.length && pureCondition(node.left) && pureCondition(node.right)
+            && !right.some(fact => a.has(kind(fact)))) {
+          foldedComparisons.add(nodeId(node) + sfx(node, context));
+        }
+        return ['boolean'];
+      }
       default: return ['boolean'];
     }
+  }
+
+  // A key of a dictionary read or write: a string, or `null`/`undefined`, which JavaScript
+  // converts to the key `"null"`/`"undefined"` (the lowering writes the conversion).
+  const convertedKeys = new Set();
+  function dictionaryKey(node, index, context) {
+    if (!index.length || !index.every(fact => fact === 'string' || isEmpty(fact))) return false;
+    if (index.some(isEmpty)) convertedKeys.add(nodeId(node) + sfx(node, context));
+    return true;
+  }
+
+  // Element writes to an array-like whose index may be `undefined`: the lowering asserts it.
+  const assertedIndexes = new Set();
+
+  // Unreachable branches: when a condition's guards leave a reference it tests no facts for
+  // one outcome, that outcome never happens. The result is the dead outcome (true or false).
+  const deadCode = new Set();
+  // Strict comparisons whose operands never share a type (always unequal).
+  const foldedComparisons = new Set();
+  function pureCondition(node) {
+    node = strip(node);
+    if (ts.isIdentifier(node) || node.kind === K.ThisKeyword || node.kind === K.NullKeyword || ts.isLiteralExpression(node)
+        || node.kind === K.TrueKeyword || node.kind === K.FalseKeyword) return true;
+    if (ts.isPropertyAccessExpression(node)) return pureCondition(node.expression);
+    if (ts.isTypeOfExpression(node)) return pureCondition(node.expression);
+    if (ts.isPrefixUnaryExpression(node) && node.operator === K.ExclamationToken) return pureCondition(node.operand);
+    if (ts.isBinaryExpression(node) && !ts.isAssignmentOperator(node.operatorToken.kind)) return pureCondition(node.left) && pureCondition(node.right);
+    return false;
+  }
+  function deadBranch(condition, context) {
+    const refs = [];
+    (function visit(node) {
+      node = strip(node);
+      const ref = refOf(node);
+      if (ref) refs.push([node, ref]);
+      else if (!isFunctionNode(node)) ts.forEachChild(node, visit);
+    })(condition);
+    for (const truth of [true, false]) {
+      for (const [node, ref] of refs) {
+        const facts = typeOf(node, context);
+        if (facts.length && !narrowBy(condition, truth, ref, facts).length) return truth;
+      }
+    }
+    return undefined;
   }
 
   function assignTo(target, value, context) {
@@ -1172,8 +1282,14 @@ export function inferTypes(model, { seeds } = {}) {
       const object = typeOf(target.expression, context);
       const index = typeOf(target.argumentExpression, context);
       const element = arrayElement(object);
-      if (element === undefined && recordsOf(object).length && index.every(fact => fact === 'string')) {
+      noteReceiver(target, object);
+      if (element === undefined && recordsOf(object).length && dictionaryKey(target, index, context)) {
         for (const root of recordsOf(object)) add(makeDictionary(root), value);
+      } else if (element === undefined && classesOf(object).length && index.length && index.every(fact => fact === 'number' || fact === 'undefined')) {
+        // An element write may run with an index that inference cannot prove defined; the
+        // lowering asserts it.
+        for (const info of classesOf(object)) add(indexSlot(info), value);
+        if (index.includes('undefined')) assertedIndexes.add(nodeId(target) + sfx(target, context));
       } else if (element !== undefined) add(element, value);
       else note(target, 'element assignment to a value that is not an array');
       return;
@@ -1251,6 +1367,13 @@ export function inferTypes(model, { seeds } = {}) {
         return ['undefined'];
       }
     }
+    // `Object.create(null)`: a fresh object without a prototype, a record (a dictionary once
+    // read or written with computed keys). It inherits no keys, so no key reads a built-in.
+    if (isObjectCreateNull(node)) {
+      const root = slot('rec:' + nodeId(node) + sfx(node, context), 'record');
+      recordInfo(root).origins.add(nodeId(node));
+      return ['record:' + find(root)];
+    }
     const direct = ts.isIdentifier(callee) || ts.isPropertyAccessExpression(callee) ? functionAt(callee) : undefined;
     if (direct) {
       if (!specializable(direct)) {
@@ -1264,6 +1387,20 @@ export function inferTypes(model, { seeds } = {}) {
       flowArguments(direct, node.arguments, context, [s]);
       if (s) walkVariant(direct, s);
       return read(returnSlot(direct, s));
+    }
+    // `Array.prototype.m.call(list, ...args)`: an array method on an array or array-like.
+    const arrayCall = arrayPrototypeCall(node);
+    if (arrayCall) {
+      const list = typeOf(node.arguments[0], context);
+      noteReceiver(callee, list);
+      const storage = classesOf(list).map(info => 'array:' + indexSlot(info));
+      const receiver = storage.length ? [storage[0]] : list.filter(fact => fact.startsWith('array:'));
+      for (const extra of storage.slice(1)) unify(Number(storage[0].slice(6)), Number(extra.slice(6)));
+      if (!receiver.length) {
+        note(node, 'Array.prototype method called on a value that is not an array or array-like');
+        return [];
+      }
+      return arrayMethod(receiver, arrayCall, shiftedCall(node), context);
     }
     if (ts.isPropertyAccessExpression(callee)) {
       const receiver = typeOf(callee.expression, context);
@@ -1291,6 +1428,14 @@ export function inferTypes(model, { seeds } = {}) {
         }
       }
       if (arrayElement(receiver) !== undefined) return arrayMethod(receiver, key, node, context);
+      // `re.test(x)` and `re.exec(x)` convert their argument with ToString: `undefined` and
+      // `null` are tested as the strings "undefined" and "null" (the lowering writes String(x)).
+      if (receiver.length && receiver.every(fact => fact === 'regexp') && (key === 'test' || key === 'exec') && node.arguments[0]) {
+        const argument = typeOf(node.arguments[0], context);
+        for (const rest of node.arguments.slice(1)) typeOf(rest, context);
+        if (argument.some(isEmpty)) convertedKeys.add(nodeId(node.arguments[0]) + sfx(node, context));
+        return checkerFacts(node);
+      }
       if (receiver.includes('string')) {
         for (const argument of node.arguments) typeOf(argument, context);
         return builtinResult(stringType(), key);
@@ -1308,6 +1453,13 @@ export function inferTypes(model, { seeds } = {}) {
     const facts = checkerFacts(node);
     if (!facts.length) note(node, 'call of an unresolved function');
     return facts;
+  }
+
+  // The call node seen as `list.m(...args)`: its arguments without the receiver.
+  const shifted = new WeakMap();
+  function shiftedCall(node) {
+    if (!shifted.has(node)) shifted.set(node, Object.create(node, { arguments: { value: node.arguments.slice(1) } }));
+    return shifted.get(node);
   }
 
   function callFunctions(list, args, context) {
@@ -1413,11 +1565,20 @@ export function inferTypes(model, { seeds } = {}) {
       case K.ReturnStatement:
         add(returnSlot(context.fn, sfx(context.fn, context)), statement.expression ? typeOf(statement.expression, context) : ['undefined']);
         return;
-      case K.IfStatement:
+      case K.IfStatement: {
         typeOf(statement.expression, context);
-        walkStatement(statement.thenStatement, context);
-        walkStatement(statement.elseStatement, context);
+        // A branch the condition's guards prove unreachable is not walked (its facts never
+        // happen) and lowers to an empty block.
+        const condition = strip(statement.expression);
+        const folded = foldedComparisons.has(nodeId(condition) + sfx(condition, context))
+          ? condition.operatorToken.kind === K.EqualsEqualsEqualsToken : undefined;
+        const dead = folded ?? deadBranch(statement.expression, context);
+        if (dead !== true) walkStatement(statement.thenStatement, context);
+        else if (folded === undefined) deadCode.add(nodeId(statement.thenStatement) + sfx(statement, context));
+        if (dead !== false) walkStatement(statement.elseStatement, context);
+        else if (statement.elseStatement && folded === undefined) deadCode.add(nodeId(statement.elseStatement) + sfx(statement, context));
         return;
+      }
       case K.WhileStatement: case K.DoStatement:
         typeOf(statement.expression, context);
         walkStatement(statement.statement, context);
@@ -1498,6 +1659,8 @@ export function inferTypes(model, { seeds } = {}) {
     failures.clear();
     receivers.clear();
     definiteReads.clear();
+    deadCode.clear();
+    foldedComparisons.clear();
     walkedVariants.clear();
     for (const [root, kind] of roots) {
       if (kind === 'data') {
@@ -1644,6 +1807,16 @@ export function inferTypes(model, { seeds } = {}) {
     // Whether the receiver of a property or element access may be `null` or `undefined` (in
     // some copy): JavaScript throws a TypeError there.
     mayBeEmpty: node => (receivers.get(node) ?? []).some(isEmpty),
+    // The element type of an array-like hierarchy root's index storage, or undefined.
+    isStringReceiver: node => {
+      const facts = receivers.get(node);
+      return Boolean(facts?.length) && facts.every(fact => fact === 'string');
+    },
+    isFoldedComparison: (node, s = '') => foldedComparisons.has(nodeId(node) + s),
+    isDead: (node, s = '') => deadCode.has(nodeId(node) + s),
+    assertsIndex: (node, s = '') => assertedIndexes.has(nodeId(node) + s),
+    convertsKey: (node, s = '') => convertedKeys.has(nodeId(node) + s),
+    indexType: (info, classRef) => indexed.has(info) ? resultFor(slot(`index:${info.order}`), classRef) : undefined,
     staticProperty: (info, key, classRef) => resultFor(staticSlot(info, key), classRef),
     ownProperties: info => [...own.get(info)].filter(key => declaringClass(info, key) === info
       && info.members.get(key)?.kind !== 'accessor' && info.members.get(key)?.kind !== 'method'),

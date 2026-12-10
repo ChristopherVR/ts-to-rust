@@ -76,7 +76,17 @@ It then
    element slot, records of field slots, and function values). A slot holding both `null` and `undefined` is typed `T | null | undefined` (JavaScript tells them apart, so neither is folded into the other); the Rust lane has no representation for that union yet and fails closed on it. Plain object literals are
    records: records flowing into one slot merge, and a field some of them lack is optional
    (`{ name: string; prefix?: string }`); a record read or written with computed string keys is
-   a dictionary, `Record<string, T | undefined>` (a missing key reads `undefined`). A plain
+   a dictionary, `Record<string, T | undefined>` (a missing key reads `undefined`). A key that
+   may be `null` or `undefined` is the string JavaScript converts it to (`dict[String(key)]`), as is
+   the argument of a regular expression's `test` or `exec`. `Object.create(null)` is a fresh
+   record without a prototype (so no key reads an inherited member); it is kinded by where it is
+   created, so two such dictionaries passed to one helper keep their own value types, and it
+   lowers to an empty dictionary. A class whose instances are indexed with numbers
+   (`this[this.length++] = node`, `list[i]`) is an array-like: its index storage is one slot
+   for the hierarchy, a numeric index signature `[index: number]: T | undefined` (an index
+   never written reads `undefined`), and `Array.prototype.m.call(list, ...)` types like
+   `list.m(...)` over it; an element write whose index may be `undefined` asserts it. The Rust
+   lane does not lower index signatures yet and fails closed on them. A plain
    object computed at load time is a record of its own properties. A function
    value has the function type of its parameter and result slots; functions flowing into one slot
    share them, and calls through parameters, locals, record fields, `f.call(thisArg, ...)` and
@@ -115,7 +125,12 @@ It then
    changes the local. `a && b` is `b` or a falsy `a`; `a || b` is a truthy `a` (a truthy
    `x && y` is a truthy `y`) or `b`, and only `a` when `a` is always truthy (an object or
    function). A `var` read outside its block before an initialized
-   declaration has run includes `undefined`. A slot whose facts have no single supported type
+   declaration has run includes `undefined`. A branch whose condition the facts of a reference
+   it tests make impossible (`typeof options === 'function'` when no caller passes a function)
+   is not walked and lowers to an empty block; a conditional expression with such a pure
+   condition is its other arm. `a === b` (or `!==`) of pure operands whose values never share a
+   type (a record and a symbol) is the constant `false` (`true`), and the branch it guards is not
+   walked. A slot whose facts have no single supported type
    (for example `number | string`, a function value, or no evidence) fails with that reason.
 4. lowers each reachable declaration to a typed TypeScript module. Declarations are tree-shaken
    from the names the program imports, and class members by name: a member is kept when the
@@ -138,8 +153,11 @@ It then
    `name_2`, `name_3`, ... with its call sites (and imports) renamed. A top-level function
    using `this` that prototypes hold (`Node.prototype.toString = nodeSerializeToString`) takes
    the receiver as an explicit first parameter typed by the lowest class holding it, and
-   `f.call(x, ...)` becomes `f(x, ...)`. The original function bodies are kept verbatim
-   otherwise.
+   `f.call(x, ...)` becomes `f(x, ...)`. A function whose result includes `undefined` and other
+   types and whose body can fall off its end ends with `return undefined;`, and
+   `s.charCodeAt()` (`charAt`, `codePointAt`) of a string passes the position 0 it defaults to.
+   A package class that only inferred types name (a parameter typed `DocumentType`) is declared
+   as well. The original function bodies are kept verbatim otherwise.
 
 The compiler host serves these modules in place of the JavaScript, so the TypeScript checker
 verifies every inferred type in strict mode and the normal lowering compiles the package like the
@@ -153,15 +171,14 @@ unresolved expression kinds, and how many declarations lower and type-check.
 compile time (a test compares the evaluated exports, prototypes, statics and property attributes
 with what Node builds). For a program building a DOM and serializing it, what remains is mostly
 JavaScript polymorphism that copies per argument kind do not remove: `DOMException`'s
-`number | string` first argument and `message`, a value that is a `NodeList` or a plain array
-(`doc.childNodes || []`, with `childNodes: null` on the prototype) passed to `find`, array-likes
-(`NodeList` instances indexed as `this[i]` and passed to `Array.prototype.find.call`),
-`Object.prototype.hasOwnProperty.call`, null-prototype dictionaries
-(`Object.create(null)`), a comparison the checker rejects because inference proves it false
-(`walkDOM`'s `childContext === walkDOM.STOP` in the serializer's copy), branches the
-checker types as `never` (`options.requireWellFormed` when no caller passes options), and
-values that are both `null` and `undefined`. The Rust lane does not yet represent symbols, primitive unions or
-`T | null | undefined`.
+`number | string` first argument and `message` (the number branch is taken only for valid codes,
+which inference cannot see), and a value that is a `NodeList` or a plain array
+(`doc.childNodes || []`, with `childNodes: null` on the prototype) passed to `find` and
+`hasOwn` (`Object.prototype.hasOwnProperty.call`). Everything else in that slice of xmldom
+type-checks. The Rust lane does not yet lower index signatures (`NodeList`,
+`NamedNodeMap`), symbols, primitive unions or `T | null | undefined`, and arrays, records and
+dictionaries are values there, while xmldom shares them by reference (the serializer's `buf`
+captured by its callbacks, `NamedNodeMap`'s nested buckets).
 
 ## Native source frontend
 
@@ -221,7 +238,7 @@ native boundary.
 - Checked package subpaths and private imports support exact keys, wildcards, and conditional targets. Static CommonJS TypeScript (`.cts`) supports `import = require(...)`, named scalar exports, and `export =` of a local scalar binding. Dependencies must resolve to checked source.
 - TypeScript `number` maps to `f64`, including signed zero, infinities and NaN from runtime arithmetic, and the `NaN` and `Infinity` globals (also in module constants; other constant arithmetic must stay finite). Booleans do not coerce into numbers. Supported built-in math functions are `abs`, `ceil`, `floor`, `sqrt`, `trunc`, JavaScript-compatible `round` and `sign` (which keeps the sign of zero), plus variadic `min` and `max` with JavaScript NaN and signed-zero behavior. The `**` operator, `**=` on a number local and `Math.pow` use IEEE `pow` with ECMAScript's special cases (a NaN exponent, and an infinite exponent of a base of magnitude 1, give NaN); results that are not exact may differ from V8 in the last bit where the platform `pow` rounds differently. Operations with equal operands such as `x / x` and `x === x` stay as written (they test for NaN) and still pass Clippy. Strings compare with `<`, `<=`, `>` and `>=` by UTF-16 code units.
 - The official TypeScript compiler API parses and type-checks the input and its imports. It never evaluates them. The front end lowers supported constructs to a versioned typed intermediate representation. A Rust backend validates the representation and emits source. Unsupported constructs fail without generating stubs.
-- Interfaces, type aliases and inferred object types with supported fields become Rust structs (records), including optional fields, object literals, shorthand properties and object spreads (also conditional `...(c ? {a} : {})`). Records are immutable values; sharing that would make object identity observable fails at conversion. `Record<string, T>` dictionaries keep JavaScript property order (array-index keys ascending, then insertion order); reading an inherited `Object.prototype` name panics. `Object.hasOwn(dict, key)` tests for an own key; `key in dict` also finds the names every object inherits from `Object.prototype`.
+- Interfaces, type aliases and inferred object types with supported fields become Rust structs (records), including optional fields, object literals, shorthand properties and object spreads (also conditional `...(c ? {a} : {})`). Records are immutable values; sharing that would make object identity observable fails at conversion. `Record<string, T>` dictionaries keep JavaScript property order (array-index keys ascending, then insertion order); reading an inherited `Object.prototype` name panics. `Object.create(null)` typed as a dictionary is an empty one. `Object.hasOwn(dict, key)` tests for an own key; `key in dict` also finds the names every object inherits from `Object.prototype`.
 - Discriminated unions and `switch` statements (without fall-through), template literals, number-to-string conversions, and the string methods `trim`, `trimStart`, `trimEnd`, `toUpperCase`, `toLowerCase`, `substring`, `padStart`, `padEnd`, `repeat`, `lastIndexOf` and `split`.
 - Regular expression literals, and `const` bindings of them (also read through a module namespace import, `ns.RE.test(s)`), compile to a backtracking matcher over UTF-16 that follows ECMAScript semantics, including flags, Unicode property escapes, case-insensitive matching, named groups and lookbehind. Matching has no backtracking budget, so a catastrophic pattern runs as long as it does in JavaScript. A `split` that would put an undefined capture into the result panics.
 - Optional chains (`a?.b.c`, `a?.[i]`, `a?.m()`) test their base once. `String(x)` of an optional string, number or boolean gives `"undefined"` when the value is missing.

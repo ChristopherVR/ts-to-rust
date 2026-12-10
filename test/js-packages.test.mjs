@@ -678,3 +678,101 @@ test('bare JavaScript packages need --compile-package', t => {
   write('entry.ts', "import { label } from 'shapes';\nexport function f(): string { return label('a', 2); }\n");
   assert.match(compile().stderr, /bare dependency requires an explicit tsconfig paths alias, --allow-package or --compile-package/u);
 });
+
+// Prototype-less dictionaries (`Object.create(null)`) with keys that may be `null` (converted
+// as JavaScript does), regular expression tests of values that may be `undefined`, branches and
+// comparisons inference proves impossible, an omitted `charCodeAt` position and a result that
+// falls off the end.
+const dicts = name => ({ [name]: {
+  'package.json': JSON.stringify({ name, version: '1.0.0', main: 'index.js', types: 'index.d.ts' }),
+  'index.d.ts': 'export declare function run(): string;\n',
+  'index.js': [
+    "'use strict';",
+    "var STOP = { stop: true };",
+    "function Bag() {",
+    "\tthis.index = Object.create(null);",
+    "}",
+    "Bag.prototype.put = function (key, value) {",
+    "\tthis.index[key] = value;",
+    "};",
+    "Bag.prototype.get = function (key) {",
+    "\tvar found = this.index[key];",
+    "\treturn found === undefined ? 'none' : found;",
+    "};",
+    "function label(code, options) {",
+    "\tvar opts = { upper: false };",
+    "\tif (typeof options === 'function') {",
+    "\t\topts = { upper: options() };",
+    "\t}",
+    "\tvar name = code === STOP ? 'stop' : code;",
+    "\treturn opts.upper ? name.toUpperCase() : name + ':' + name.charCodeAt();",
+    "}",
+    "function first(text) {",
+    "\tif (text.length > 1) {",
+    "\t\treturn text.charAt(0);",
+    "\t}",
+    "}",
+    "function valid(name) {",
+    "\treturn /^[a-z]+$/.test(name);",
+    "}",
+    "function run() {",
+    "\tvar bag = new Bag();",
+    "\tvar key = valid('A') ? 'k' : null;",
+    "\tbag.put('a', 'x');",
+    "\tbag.put(key, 'y');",
+    "\tvar maybe;",
+    "\tif (bag.get('a') === 'x') maybe = 'ok';",
+    "\treturn bag.get('a') + bag.get(key) + bag.get('b') + ' ' + label('abc', 2) + ' ' + first('hi') + first('h') + ' '",
+    "\t\t+ valid(maybe) + valid(undefined) + valid('Q');",
+    "}",
+    "module.exports = { run: run };",
+  ].join('\n'),
+} });
+
+test('null-prototype dictionaries, converted keys and unreachable branches match JavaScript', async t => {
+  const rust = await matchesNode(t, [dicts('dicts')], `
+import { run } from 'dicts';
+
+export function main(): string {
+  return run();
+}
+`, ['--compile-package', 'dicts']);
+  assert.match(rust, /__tsr_dict::Dict</u);
+});
+
+// An array-like class (numeric index storage, `Array.prototype.filter.call(this, ...)`)
+// type-checks; the Rust lane does not lower index signatures yet and fails closed.
+test('array-like classes type-check and fail closed in the Rust lane', t => {
+  const { write, compile } = workspace(t, [{ likes: {
+    'package.json': JSON.stringify({ name: 'likes', version: '1.0.0', main: 'index.js', types: 'index.d.ts' }),
+    'index.d.ts': 'export declare function run(): number;\n',
+    'index.js': [
+      "'use strict';",
+      "function List() {}",
+      "List.prototype = {",
+      "\tlength: 0,",
+      "\titem: function (i) {",
+      "\t\treturn i >= 0 && i < this.length ? this[i] : null;",
+      "\t},",
+      "\tadd: function (value) {",
+      "\t\tthis[this.length++] = value;",
+      "\t},",
+      "\tbig: function () {",
+      "\t\treturn Array.prototype.filter.call(this, function (v) { return v > 1; });",
+      "\t},",
+      "};",
+      "function run() {",
+      "\tvar list = new List();",
+      "\tlist.add(1);",
+      "\tlist.add(2);",
+      "\tlist.add(3);",
+      "\treturn (list.item(2) || 0) + list.big().length + list.length;",
+      "}",
+      "module.exports = { run: run };",
+    ].join('\n'),
+  } }]);
+  write('entry.ts', "import { run } from 'likes';\nexport function main(): number { return run(); }\n");
+  const result = compile('--compile-package', 'likes');
+  assert.notEqual(result.status, 0);
+  assert.match(result.stderr, /index\.js:2:3: index signatures on classes are unsupported/u);
+});

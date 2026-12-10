@@ -56,7 +56,7 @@ class Output {
 // `rootNames`: the exports the program imports (undefined: every export). `memberNames`: the
 // identifiers the program uses; class members are then tree-shaken by name (undefined: keep
 // every member of a reachable class).
-export function emitPackage(model, types, rootNames, { errors, memberNames } = {}) {
+export function emitPackage(model, types, rootNames, { errors, memberNames, extraClasses = [] } = {}) {
   const { checker } = model;
   const entry = model.modules.get(model.pkg.entry);
 
@@ -93,6 +93,9 @@ export function emitPackage(model, types, rootNames, { errors, memberNames } = {
     if (!entry.exports.has(name)) throw new Error(`${model.pkg.name} does not export ${name}`);
     mark(exportedSymbol(entry, name));
   }
+  // Classes that inferred types name (a parameter typed `DocumentType`) are declared too.
+  for (const info of extraClasses) mark(info.symbol);
+  const missingClasses = new Set();
   // A member name is used by a property access whose receiver may be a package object, or by
   // a string literal (a computed key).
   function use(name) {
@@ -172,8 +175,10 @@ export function emitPackage(model, types, rootNames, { errors, memberNames } = {
   }
   const constantName = (info, key) => `${info.name}_${key}`;
   const moduleOf = decl => [...model.modules.values()].find(module => module.source === decl.getSourceFile());
-  const classRefIn = module => info => info.module === module ? info.name
-    : `import('${specifierFrom(module.file, info.module.file)}').${info.name}`;
+  const classRefIn = module => info => {
+    if (!reachable.has(declarationOf.get(info.symbol))) missingClasses.add(info);
+    return info.module === module ? info.name : `import('${specifierFrom(module.file, info.module.file)}').${info.name}`;
+  };
   const typed = (result, node, what) => {
     if (result.error) jsFail(node, `cannot infer the type of ${what}: ${result.error}`);
     return result.text;
@@ -303,6 +308,10 @@ export function emitPackage(model, types, rootNames, { errors, memberNames } = {
 
   const files = new Map();
   for (const module of model.modules.values()) files.set(module.file, emitModule(module));
+  if (missingClasses.size) {
+    if (errors) errors.length = 0;
+    return emitPackage(model, types, rootNames, { errors, memberNames, extraClasses: [...extraClasses, ...missingClasses] });
+  }
   return files;
 
   function emitModule(module) {
@@ -463,8 +472,14 @@ export function emitPackage(model, types, rootNames, { errors, memberNames } = {
     return { params: parts, returns };
   }
 
-  function bodyText(fn, out, classRef, typed, extraEdits = []) {
+  // `returns`: the declared result. Falling off the end returns `undefined`; when the result
+  // also has other types, the end says so explicitly (TypeScript needs a reachable return).
+  function bodyText(fn, out, classRef, typed, extraEdits = [], returns = undefined) {
     const edits = [...extraEdits];
+    const last = fn.body.statements?.at(-1);
+    if (returns && /\| undefined$/u.test(returns) && !(last && (ts.isReturnStatement(last) || ts.isThrowStatement(last)))) {
+      edits.push({ pos: fn.body.end - 1, end: fn.body.end - 1, text: 'return undefined;\n', after: true });
+    }
     collectEdits(fn.body, edits, classRef, typed);
     out.slice(fn.body.getStart(fn.getSourceFile()), fn.body.end, edits);
   }
@@ -493,7 +508,7 @@ export function emitPackage(model, types, rootNames, { errors, memberNames } = {
     const saved = env;
     env = { ...env, thisOf: self ? fn : undefined };
     try {
-      bodyText(fn, out, classRef, typed);
+      bodyText(fn, out, classRef, typed, [], returns);
     } finally {
       env = saved;
     }
@@ -521,6 +536,13 @@ export function emitPackage(model, types, rootNames, { errors, memberNames } = {
     const heritage = info.base ? ' extends ' + classRef(info.base) : info.extendsError ? ' extends Error' : '';
     out.add(`export class ${info.name}${heritage} {\n`, info.decl.getStart(source));
     const assigned = types.definitelyAssigned(info);
+    // An array-like hierarchy (`this[i] = node`): numeric index storage, where an index never
+    // written reads `undefined`.
+    const index = types.indexType(info, classRef);
+    if (index) {
+      const type = typed(index, info.decl, `index storage of ${info.name}`);
+      out.add(`  [index: number]: ${/\bundefined$/u.test(type) ? type : type + ' | undefined'};\n`, info.decl.getStart(source));
+    }
     for (const key of types.ownProperties(info)) {
       if (info.members.get(key)?.kind === 'data') continue;
       const inferred = types.property(info, key, classRef);
@@ -638,7 +660,7 @@ export function emitPackage(model, types, rootNames, { errors, memberNames } = {
     if (ts.isArrowFunction(fn) || !ts.isBlock(fn.body)) jsFail(fn, 'prototype methods must be function expressions');
     const { params, returns } = signature(fn, classRef, typed);
     out.add(`  ${prefix}${key}(${params.join(', ')}): ${returns} `, fn.getStart(fn.getSourceFile()));
-    bodyText(fn, out, classRef, typed);
+    bodyText(fn, out, classRef, typed, [], returns);
     out.add('\n');
   }
 
@@ -679,6 +701,36 @@ export function emitPackage(model, types, rootNames, { errors, memberNames } = {
         const at = node.getStart(source) + 1;
         edits.push({ pos: at, end: at, text: ` let ${declared.join(', ')};`, after: true });
       }
+      // A branch inference proves unreachable is an empty block.
+      if (ts.isStatement(node) && ts.isIfStatement(node.parent) && node !== node.parent.expression && types.isDead(node, env.s)) {
+        edits.push({ pos: node.getStart(source), end: node.end, text: '{}' });
+        return;
+      }
+      // A conditional with an unreachable arm (its condition is pure) is its other arm.
+      if (ts.isConditionalExpression(node) && (types.isDead(node.whenTrue, env.s) || types.isDead(node.whenFalse, env.s))) {
+        const live = types.isDead(node.whenTrue, env.s) ? node.whenFalse : node.whenTrue;
+        edits.push({ pos: node.getStart(source), end: live.getStart(source), text: '(' });
+        edits.push({ pos: live.end, end: node.end, text: ')' });
+        visit(live);
+        return;
+      }
+      // `a === b` of pure operands that never share a type is always false (`!==` true).
+      if (ts.isBinaryExpression(node) && types.isFoldedComparison(node, env.s)) {
+        const value = node.operatorToken.kind === K.EqualsEqualsEqualsToken ? 'false' : 'true';
+        edits.push({ pos: node.getStart(source), end: node.end, text: value });
+        return;
+      }
+      // `s.charCodeAt()` and friends: a missing position is 0.
+      if (ts.isCallExpression(node) && !node.arguments.length && ts.isPropertyAccessExpression(strip(node.expression))
+          && ['charCodeAt', 'charAt', 'codePointAt'].includes(strip(node.expression).name.text)
+          && types.isStringReceiver(strip(node.expression))) {
+        const close = node.end - 1;
+        edits.push({ pos: close, end: close, text: '0' });
+      }
+      // An array-like element write whose index may be `undefined` asserts it.
+      if (ts.isElementAccessExpression(node) && types.assertsIndex(node, env.s)) {
+        edits.push({ pos: node.argumentExpression.end, end: node.argumentExpression.end, text: '!', after: true });
+      }
       if (ts.isVariableDeclarationList(node)) varList(node, edits, classRef, typed);
       // A read proved to be inside its array (see inBounds) is never `undefined`.
       if (ts.isElementAccessExpression(node) && !isWriteTarget(node) && model.inBounds(node)) {
@@ -688,8 +740,22 @@ export function emitPackage(model, types, rootNames, { errors, memberNames } = {
       // JavaScript; the access asserts its receiver (the native code panics, and a catch clause
       // around it fails closed).
       if ((ts.isPropertyAccessExpression(node) || ts.isElementAccessExpression(node)) && !node.questionDotToken
-          && types.mayBeEmpty(node)) {
+          && types.mayBeEmpty(node)
+          && !(ts.isPropertyAccessExpression(strip(node.expression)) && !isAssignmentTarget(strip(node.expression))
+            && types.isDefiniteRead(strip(node.expression), env.s))) {
         edits.push({ pos: node.expression.end, end: node.expression.end, text: '!', after: true });
+      }
+      // A dictionary key that may be `null` or `undefined` is the string JavaScript converts it to.
+      if (ts.isElementAccessExpression(node) && types.convertsKey(node, env.s)) {
+        const key = node.argumentExpression;
+        edits.push({ pos: key.getStart(source), end: key.getStart(source), text: 'String(' });
+        edits.push({ pos: key.end, end: key.end, text: ')', after: true });
+      }
+      // A regular expression's `test`/`exec` argument that may be `null` or `undefined`.
+      if (ts.isCallExpression(node) && node.arguments[0] && types.convertsKey(node.arguments[0], env.s)) {
+        const argument = node.arguments[0];
+        edits.push({ pos: argument.getStart(source), end: argument.getStart(source), text: 'String(' });
+        edits.push({ pos: argument.end, end: argument.end, text: ')', after: true });
       }
       // A hoisted field read through a handle whose every instance has assigned it.
       // An update (`x.n++`, `x.n += 1`) reads it first.
@@ -834,6 +900,8 @@ export function emitPackage(model, types, rootNames, { errors, memberNames } = {
         let found = false;
         (function visit(node) {
           if (found) return;
+          // Unreachable code lowers to nothing.
+          if (types.isDead(node, env.s)) return;
           if (ts.isBinaryExpression(node) && ts.isAssignmentOperator(node.operatorToken.kind)
               && ts.isIdentifier(strip(node.left)) && checker.getSymbolAtLocation(strip(node.left)) === symbol) found = true;
           if ((ts.isPrefixUnaryExpression(node) || ts.isPostfixUnaryExpression(node))
