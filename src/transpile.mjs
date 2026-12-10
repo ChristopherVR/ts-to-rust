@@ -40,6 +40,25 @@ const COLLECTIONS = new Set(['Map', 'ReadonlyMap', 'Set', 'ReadonlySet']);
 const isCollection = type => Boolean(elementOf(type) || dictOf(type) || keyOf(type));
 // A dictionary read: a missing key and a stored `undefined` are both `undefined`.
 const dictRead = type => definedOf(dictOf(type)) ? dictOf(type) : optionalOf(dictOf(type));
+// `fn<R;P1;P2>`: a function value's result and parameter types.
+const fnOf = type => {
+  if (!type?.startsWith('fn<') || !type.endsWith('>')) return undefined;
+  const inner = type.slice(3, -1);
+  const parts = [];
+  let depth = 0;
+  let start = 0;
+  for (let index = 0; index < inner.length; index++) {
+    if (inner[index] === '<') depth++;
+    else if (inner[index] === '>') depth--;
+    else if (inner[index] === ';' && !depth) {
+      parts.push(inner.slice(start, index));
+      start = index + 1;
+    }
+  }
+  parts.push(inner.slice(start));
+  return { result: parts[0], params: parts.slice(1) };
+};
+const hasFn = type => Boolean(type?.includes('fn<'));
 
 function fail(node, message) {
   const source = node.getSourceFile();
@@ -235,7 +254,7 @@ export function analyzeSource(source, program, project, { allowPackages = [] } =
       }
       let field = valueType(checker.getTypeOfSymbol(property));
       if (field && property.flags & ts.SymbolFlags.Optional && !definedOf(field)) field = optionalOf(field);
-      if (!field || field === 'bytes' || field === 'dataview') {
+      if (!field || field === 'bytes' || field === 'dataview' || hasFn(field)) {
         recordsByType.delete(type);
         return undefined;
       }
@@ -279,7 +298,7 @@ export function analyzeSource(source, program, project, { allowPackages = [] } =
         if (property.flags & (ts.SymbolFlags.Method | ts.SymbolFlags.Accessor)
             || !/^[A-Za-z_][A-Za-z0-9_]*$/u.test(property.name) || RESERVED.has(property.name)) return undefined;
         const type = valueType(checker.getTypeOfSymbol(property));
-        if (!type || type === 'bytes' || type === 'dataview') return undefined;
+        if (!type || type === 'bytes' || type === 'dataview' || hasFn(type)) return undefined;
         const defined = definedOf(type) ?? type;
         const known = fields.get(property.name);
         if (known && known.defined !== defined) return undefined;
@@ -345,7 +364,7 @@ export function analyzeSource(source, program, project, { allowPackages = [] } =
       if (!['f64', 'bool', 'text'].includes(key)) return undefined;
       if (type.symbol.name.endsWith('Set')) return `set<${key}>`;
       const value = valueTypeArgument && valueType(valueTypeArgument);
-      return value && value !== 'bytes' && value !== 'dataview' ? `map<${key},${value}>` : undefined;
+      return value && value !== 'bytes' && value !== 'dataview' && !hasFn(value) ? `map<${key},${value}>` : undefined;
     }
     if (type.isUnion()) {
       // `T | null` and `T | undefined` are both optional; a type with both empty values is not.
@@ -380,6 +399,10 @@ export function analyzeSource(source, program, project, { allowPackages = [] } =
     const bytes = type.symbol?.name;
     if ((bytes === 'Uint8Array' || bytes === 'DataView') && type.symbol.declarations?.every(
       decl => program.isSourceFileDefaultLibrary(decl.getSourceFile()))) return bytes === 'DataView' ? 'dataview' : 'bytes';
+    if (type.flags & F.Object && type.getCallSignatures().length && !type.getConstructSignatures().length
+        && !checker.getPropertiesOfType(type).length && !indexes.length) {
+      return functionType(type);
+    }
     return recordType(type);
   }
 
@@ -418,6 +441,13 @@ export function analyzeSource(source, program, project, { allowPackages = [] } =
     }
     if (!declaration || ts.isParameter(declaration)) {
       fail(node, 'a borrowed array parameter cannot be stored in a value; build a local array');
+    }
+    const closure = closureStack.at(-1);
+    if (closure && !(declaration.pos >= closure.pos && declaration.end <= closure.end)) {
+      fail(node, 'a closure cannot move a captured array or dictionary into a value');
+    }
+    if (closureRegions.some(region => node.pos >= region.start && node.pos <= region.end && region.reads.has(symbol))) {
+      fail(node, 'an array captured by a closure cannot be moved into a value while the closure can still be called');
     }
     let later = false;
     (function scan(child) {
@@ -471,6 +501,7 @@ export function analyzeSource(source, program, project, { allowPackages = [] } =
     if (ts.isPropertyAccessExpression(node) && !q(node)) return validateData(node.expression);
     if (ts.isArrayLiteralExpression(node)) return node.elements.forEach(validateData);
     if (ts.isSpreadElement(node)) return validateData(node.expression);
+    if (ts.isArrowFunction(node) || ts.isFunctionExpression(node)) return;
     if (isCollectionConstructor(node)) return (node.arguments ?? []).forEach(validateData);
     // Compiled functions cannot reach mutable module state or I/O, so calling one while
     // building data is unobservable apart from when a panic would surface.
@@ -539,6 +570,10 @@ export function analyzeSource(source, program, project, { allowPackages = [] } =
       const declared = checker.getTypeAtLocation(parameter);
       const type = declared.flags & ts.TypeFlags.Unknown ? unknownTypes[index] : valueType(declared);
       if (!type) fail(parameter, 'unsupported parameter type: ' + typeName(declared));
+      if (hasFn(type) && (parameter.initializer || !fnOf(definedOf(type) ?? type))) {
+        fail(parameter, parameter.initializer ? 'default values for function-typed parameters are unsupported'
+          : 'function values inside parameter types are unsupported');
+      }
       defaults.push(Boolean(parameter.initializer));
       if (parameter.initializer) {
         const external = definedOf(type) ? type : optionalOf(type);
@@ -550,6 +585,7 @@ export function analyzeSource(source, program, project, { allowPackages = [] } =
     const signature = checker.getSignatureFromDeclaration(implementation);
     const returned = signature && checker.getReturnTypeOfSignature(signature);
     const result = returned && (returned.flags & ts.TypeFlags.Void ? 'void' : valueType(returned));
+    if (hasFn(result)) fail(implementation.type ?? implementation, 'returning a function value (closure) is unsupported');
     if (!result || result === 'bytes' || result === 'dataview') {
       fail(implementation.type ?? implementation, 'unsupported result type: ' + (returned ? typeName(returned) : 'unknown'));
     }
@@ -886,6 +922,12 @@ export function analyzeSource(source, program, project, { allowPackages = [] } =
 
   function expression(node, locals) {
     if (chainValues.has(node)) return chainValues.get(node);
+    if (ts.isArrowFunction(node) || ts.isFunctionExpression(node)) return closureExpression(node, locals);
+    if (node.kind === K.ThisKeyword) fail(node, '`this` is unsupported');
+    if (ts.isIdentifier(node) && node.text === 'arguments' && !locals.get(checker.getSymbolAtLocation(node))
+        && !checker.getSymbolAtLocation(node)?.declarations?.some(decl => !program.isSourceFileDefaultLibrary(decl.getSourceFile()))) {
+      fail(node, '`arguments` is unsupported');
+    }
     if (ts.isPropertyAccessExpression(node) || ts.isElementAccessExpression(node) || ts.isCallExpression(node)
         || ts.isNonNullExpression(node)) {
       const chained = optionalChain(node, locals);
@@ -1140,6 +1182,7 @@ export function analyzeSource(source, program, project, { allowPackages = [] } =
         return read;
       }
       const binding = symbols.get(symbol);
+      if (!binding && funcs.get(symbol)) return functionReference(funcs.get(symbol), node);
       if (!binding) fail(node, 'unsupported expression; expected an initialized scalar binding or namespace constant');
       if (binding.data) {
         usedData.add(binding);
@@ -1339,7 +1382,21 @@ export function analyzeSource(source, program, project, { allowPackages = [] } =
           }
           return coerce(args[index], type, argument);
         });
+        checkClosureArguments(node, args, locals);
         return { type: fn.result, ir: { kind: 'call', name: fn.name, args: ir } };
+      }
+      const calleeNode = stripParens(target);
+      const callable = fnOf(valueType(typeAt(target)) ?? '');
+      if (!fn && callable && (ts.isIdentifier(calleeNode) ? Boolean(locals.get(targetSymbol(calleeNode))) || chainValues.has(calleeNode)
+          : ts.isPropertyAccessExpression(calleeNode) ? !q(calleeNode) && Boolean(dictOf(valueType(typeAt(calleeNode.expression)) ?? ''))
+          : ts.isElementAccessExpression(calleeNode) || ts.isNonNullExpression(calleeNode) || chainValues.has(calleeNode))) {
+        // A call of a function value: a function-typed parameter or local, or module data.
+        const callee = expression(target, locals);
+        const signature = fnOf(callee.type);
+        if (!signature) fail(target, 'expected a function value');
+        if (args.length !== signature.params.length) fail(node, 'a function value must be called with exactly its declared parameters');
+        return { type: signature.result, ir: { kind: 'invoke', callee: callee.ir,
+          args: args.map((arg, index) => coerce(arg, signature.params[index], node.arguments[index])) } };
       }
       if (ts.isPropertyAccessExpression(target) && !q(target)) {
         const name = target.name.text;
@@ -1831,6 +1888,267 @@ export function analyzeSource(source, program, project, { allowPackages = [] } =
     return coerce(owned(expression(node, locals), node), result, node);
   }
 
+  // Function values. A function type is spelled `fn<R;P1;P2>`; its parameters are passed as a
+  // function's are (borrowed composites), its result is owned. Closures capture locals by
+  // reference, as Rust closures do: a closure that changes a captured local holds it
+  // exclusively while it can still be called, so any other use of that local in that time,
+  // and changing a local a living closure reads, fail closed instead of relying on rustc.
+  const closureInfo = new Map();
+  const closureStack = [];
+  // Local closures still callable at a source range: [{ start, end, reads }] of the current function.
+  let closureRegions = [];
+
+  function functionType(type) {
+    const [signature] = type.getCallSignatures();
+    if (type.getCallSignatures().length !== 1 || signature.typeParameters?.length || signature.thisParameter) return undefined;
+    const params = [];
+    for (const param of signature.parameters) {
+      const declaration = param.valueDeclaration;
+      if (declaration && ts.isParameter(declaration)
+          && (declaration.dotDotDotToken || declaration.questionToken || declaration.initializer)) return undefined;
+      const value = valueType(checker.getTypeOfSymbol(param));
+      if (!value || value === 'void' || hasFn(value)) return undefined;
+      params.push(value);
+    }
+    const returned = checker.getReturnTypeOfSignature(signature);
+    const result = returned.flags & ts.TypeFlags.Void ? 'void' : valueType(returned);
+    if (!result || hasFn(result) || result === 'bytes' || result === 'dataview') return undefined;
+    return `fn<${[result, ...params].join(';')}>`;
+  }
+
+  // A module function used as a value.
+  function functionReference(fn, node) {
+    if (fn.generic) fail(node, 'a generic function cannot be used as a value; wrap the call in an arrow function');
+    if (fn.defaults.some(Boolean)) fail(node, 'a function with default parameter values cannot be used as a value');
+    if (mutatedParams.get(fn.declaration)?.size) fail(node, 'a function that changes its parameters cannot be used as a value');
+    const type = `fn<${[fn.result, ...fn.params].join(';')}>`;
+    if (fn.params.some(hasFn)) fail(node, 'a function taking function values cannot itself be used as a value');
+    return { type, ir: { kind: 'fnref', name: fn.name } };
+  }
+
+  // The symbol an identifier refers to, as a value (shorthand properties name their value).
+  function referenced(node) {
+    return ts.isShorthandPropertyAssignment(node.parent) && node.parent.name === node
+      ? checker.getShorthandAssignmentValueSymbol(node.parent) : checker.getSymbolAtLocation(node);
+  }
+
+  // Whether this reference to `local` changes it, or borrows it exclusively in Rust: an
+  // assignment or update, a push or keyed write, passing it to a parameter the callee changes,
+  // passing a function value on (`&mut f`) or calling one that needs `FnMut`.
+  function isWriteSite(id, local) {
+    let node = id;
+    while (ts.isParenthesizedExpression(node.parent) || ts.isNonNullExpression(node.parent)) node = node.parent;
+    const parent = node.parent;
+    if (ts.isBinaryExpression(parent) && ts.isAssignmentOperator(parent.operatorToken.kind) && parent.left === node) return true;
+    if ((ts.isPrefixUnaryExpression(parent) || ts.isPostfixUnaryExpression(parent))
+        && (parent.operator === K.PlusPlusToken || parent.operator === K.MinusMinusToken)) return true;
+    if ((ts.isPropertyAccessExpression(parent) || ts.isElementAccessExpression(parent)) && parent.expression === node) {
+      const grand = parent.parent;
+      if (ts.isBinaryExpression(grand) && ts.isAssignmentOperator(grand.operatorToken.kind) && grand.left === parent) return true;
+      if (ts.isPropertyAccessExpression(parent) && ts.isCallExpression(grand) && grand.expression === parent
+          && ['push', 'set', 'add', 'delete', 'clear'].includes(parent.name.text)) return true;
+    }
+    const callable = fnOf(definedOf(local.type) ?? local.type);
+    if (ts.isCallExpression(parent) && parent.arguments.includes(node)) {
+      if (callable) return true;
+      const callee = funcs.get(targetSymbol(parent.expression));
+      if (callee && mutatedParams.get(callee.declaration)?.has(parent.arguments.indexOf(node))) return true;
+    }
+    if (ts.isCallExpression(parent) && parent.expression === node && callable) {
+      return Boolean(local.parameter || local.fnMut);
+    }
+    return false;
+  }
+
+  // The outer locals a closure reads and the ones it changes (or borrows exclusively). Calling
+  // another local closure also uses what that one captures.
+  function closureCaptures(fnNode, locals) {
+    const reads = new Set();
+    const writes = new Set();
+    (function scan(node) {
+      if (ts.isIdentifier(node)) {
+        const symbol = referenced(node);
+        const local = symbol && locals.get(symbol);
+        if (local) {
+          reads.add(symbol);
+          if (isWriteSite(node, local)) writes.add(symbol);
+          const inner = closureInfo.get(local.closure);
+          if (inner) {
+            inner.reads.forEach(symbol => reads.add(symbol));
+            inner.writes.forEach(symbol => writes.add(symbol));
+          }
+        }
+      }
+      ts.forEachChild(node, scan);
+    })(fnNode.body);
+    return { reads, writes };
+  }
+
+  // An arrow function or function expression, lowered with the function type it is used as.
+  function rejectThis(fnNode) {
+    const thisParameter = fnNode.parameters.find(param => ts.isIdentifier(param.name) && param.name.text === 'this');
+    if (thisParameter) fail(thisParameter, '`this` is unsupported');
+  }
+
+  function closureExpression(fnNode, locals, expected) {
+    rejectThis(fnNode);
+    let type = expected;
+    if (!type) {
+      const contextual = checker.getContextualType(fnNode);
+      type = contextual && valueType(contextual);
+      if (definedOf(type)) type = definedOf(type);
+      if (!fnOf(type)) type = valueType(checker.getTypeAtLocation(fnNode));
+    }
+    const signature = fnOf(type);
+    if (!signature) fail(fnNode, 'unsupported function type: ' + typeName(checker.getTypeAtLocation(fnNode)));
+    if (fnNode.asteriskToken || fnNode.modifiers?.some(modifier => modifier.kind === K.AsyncKeyword)) {
+      fail(fnNode, 'async and generator functions are unsupported');
+    }
+    if (fnNode.typeParameters?.length) fail(fnNode, 'generic closures are unsupported');
+    if (ts.isFunctionExpression(fnNode) && fnNode.name) fail(fnNode, 'named function expressions are unsupported');
+    if (!fnNode.body) fail(fnNode, 'a function value needs a body');
+    if (fnNode.parameters.length > signature.params.length) {
+      fail(fnNode.parameters[signature.params.length], 'closure takes more parameters than its function type');
+    }
+    const scope = new Map(locals);
+    const params = signature.params.map((paramType, index) => {
+      const param = fnNode.parameters[index];
+      if (!param) return { name: '__tsr_arg' + index };
+      if (!ts.isIdentifier(param.name) || param.initializer || param.dotDotDotToken || param.questionToken) {
+        fail(param, 'closure parameters must be plain names, without defaults, rest or destructuring');
+      }
+      const declared = valueType(checker.getTypeAtLocation(param.name));
+      if (declared !== paramType) fail(param, `closure parameter has type ${declared ?? 'unsupported'}, expected ${paramType}`);
+      const binding = bindLocal(param.name, { type: paramType, mutable: false, parameter: true }, scope);
+      return { name: binding.name };
+    });
+    const captures = closureCaptures(fnNode, locals);
+    closureInfo.set(fnNode, captures);
+    const savedTruthy = truthyReturn;
+    truthyReturn = false;
+    closureStack.push(fnNode);
+    let body;
+    try {
+      const result = signature.result;
+      if (ts.isBlock(fnNode.body)) {
+        body = lowerList(fnNode.body.statements, scope, result);
+        if (result === 'void' && body.at(-1)?.kind === 'return') body.pop();
+      } else if (result === 'void') {
+        body = updateIr(fnNode.body, scope);
+      } else {
+        body = [{ kind: 'return', value: coerce(expression(fnNode.body, scope), result, fnNode.body) }];
+      }
+    } finally {
+      closureStack.pop();
+      truthyReturn = savedTruthy;
+    }
+    return { type, ir: { kind: 'closure', type, params, body } };
+  }
+
+  // `const f = (x) => ...` or a nested `function f(x) {...}`: a local closure. It cannot call
+  // itself, and while it can still be called (up to its last use, or the end of a loop that
+  // calls it) the locals it changes are not used elsewhere and the locals it reads do not change.
+  function localClosure(nameNode, fnNode, locals) {
+    rejectThis(fnNode);
+    const symbol = checker.getSymbolAtLocation(nameNode);
+    const references = [];
+    (function scan(node) {
+      if (ts.isIdentifier(node) && node !== nameNode && referenced(node) === symbol) references.push(node);
+      ts.forEachChild(node, scan);
+    })(currentFunction);
+    for (const reference of references) {
+      if (reference.pos >= fnNode.pos && reference.end <= fnNode.end) fail(reference, 'a closure cannot call itself (recursion is unsupported)');
+      if (reference.pos < fnNode.pos) fail(reference, 'a nested function must be declared before it is used');
+    }
+    const type = valueType(checker.getTypeAtLocation(nameNode));
+    if (!fnOf(type)) fail(nameNode, 'unsupported function type: ' + typeName(checker.getTypeAtLocation(nameNode)));
+    const value = closureExpression(fnNode, locals, type);
+    const captures = closureInfo.get(fnNode);
+    let end = fnNode.end;
+    for (const reference of references) {
+      end = Math.max(end, reference.end);
+      for (let parent = reference.parent; parent && parent !== currentFunction; parent = parent.parent) {
+        if (ts.isIterationStatement(parent, false) && !(fnNode.pos >= parent.pos && fnNode.end <= parent.end)) {
+          end = Math.max(end, parent.end);
+        }
+      }
+    }
+    const name = nameOf(nameNode);
+    (function scan(node) {
+      if (node === fnNode) return;
+      if (ts.isIdentifier(node) && node.pos >= fnNode.end && node.end <= end) {
+        const captured = referenced(node);
+        const local = captured && locals.get(captured);
+        if (local && captures.writes.has(captured)) {
+          fail(node, `${local.name} is changed by closure ${name} and cannot be used while ${name} can still be called`);
+        }
+        if (local && captures.reads.has(captured) && isWriteSite(node, local)) {
+          fail(node, `${local.name} is captured by closure ${name} and cannot change while ${name} can still be called`);
+        }
+      }
+      ts.forEachChild(node, scan);
+    })(currentFunction);
+    closureRegions.push({ start: fnNode.end, end, reads: captures.reads });
+    const passed = references.some(reference => {
+      let node = reference;
+      while (ts.isParenthesizedExpression(node.parent)) node = node.parent;
+      return ts.isCallExpression(node.parent) && node.parent.arguments.includes(node);
+    });
+    const binding = bindLocal(nameNode, { type, mutable: false, closure: fnNode, fnMut: captures.writes.size > 0 }, locals);
+    return { kind: 'let', name: binding.name, type, mutable: captures.writes.size > 0 || passed, value: value.ir };
+  }
+
+  // A closure passed as an argument borrows what it captures for the call: the call's other
+  // arguments cannot use what it changes, nor change or move what it reads.
+  function checkClosureArguments(node, args, locals) {
+    node.arguments.forEach((argument, index) => {
+      // A function value passed on is borrowed exclusively for the call.
+      let passed = stripParens(argument);
+      while (ts.isNonNullExpression(passed) || ts.isParenthesizedExpression(passed)) passed = passed.expression;
+      const symbol = ts.isIdentifier(passed) && checker.getSymbolAtLocation(passed);
+      const local = symbol && locals.get(symbol);
+      if (local && fnOf(definedOf(local.type) ?? local.type)) {
+        node.arguments.forEach((other, position) => {
+          if (position === index) return;
+          (function scan(child) {
+            if (ts.isIdentifier(child) && referenced(child) === symbol) {
+              fail(other, 'a function value passed as an argument cannot also be used in another argument');
+            }
+            ts.forEachChild(child, scan);
+          })(other);
+        });
+      }
+      const fnNode = stripParens(argument);
+      const captures = closureInfo.get(fnNode);
+      if (!captures) return;
+      node.arguments.forEach((other, position) => {
+        if (position === index) return;
+        (function scan(child) {
+          if (ts.isIdentifier(child)) {
+            const symbol = referenced(child);
+            if (captures.writes.has(symbol)) {
+              fail(other, 'a closure that changes a local cannot be passed with another argument that uses it');
+            }
+            if (captures.reads.has(symbol)) {
+              const local = locals.get(symbol);
+              if (local && isWriteSite(child, local)) {
+                fail(other, 'a closure argument reads a local that another argument changes');
+              }
+            }
+          }
+          ts.forEachChild(child, scan);
+        })(other);
+        const moved = JSON.stringify(args[position]?.ir ?? null);
+        for (const symbol of captures.reads) {
+          const local = locals.get(symbol);
+          if (local && moved.includes(`"kind":"move","name":${JSON.stringify(local.name)}`)) {
+            fail(other, 'a closure argument reads a local that another argument moves');
+          }
+        }
+      });
+    });
+  }
+
   function builtinCall(node, locals) {
     const target = node.expression;
     const args = () => node.arguments.map(arg => expression(arg, locals));
@@ -2204,6 +2522,11 @@ export function analyzeSource(source, program, project, { allowPackages = [] } =
       if (!mutable && ts.isIdentifier(decl.name) && ts.isRegularExpressionLiteral(stripAssertions(decl.initializer))) {
         return [];
       }
+      const initializer = stripParens(decl.initializer);
+      if (ts.isIdentifier(decl.name) && (ts.isArrowFunction(initializer) || ts.isFunctionExpression(initializer))) {
+        if (mutable) fail(decl, 'a local holding a function must be const');
+        return localClosure(decl.name, initializer, locals);
+      }
       const expr = expression(decl.initializer, locals);
       if (ts.isArrayBindingPattern(decl.name) && elementOf(expr.type)) return arrayPattern(decl, expr, mutable, locals);
       if (ts.isArrayBindingPattern(decl.name)) {
@@ -2234,6 +2557,19 @@ export function analyzeSource(source, program, project, { allowPackages = [] } =
       const type = decl.type || expr.type === 'undefined' || mutable && declared && definedOf(declared) === expr.type
         ? declared : expr.type;
       if (!type) fail(decl, 'unsupported local type: ' + typeName(checker.getTypeAtLocation(decl.name)));
+      if (hasFn(type)) {
+        if (mutable || !fnOf(definedOf(type) ?? type)) fail(decl, 'a function value local must be a const holding one function');
+        if (expr.ir.kind === 'variable') fail(decl, 'a function value cannot be copied into another local');
+        const symbol = checker.getSymbolAtLocation(decl.name);
+        let passed = false;
+        (function scan(node) {
+          if (ts.isIdentifier(node) && node !== decl.name && checker.getSymbolAtLocation(node) === symbol
+              && ts.isCallExpression(node.parent) && node.parent.arguments.includes(node)) passed = true;
+          ts.forEachChild(node, scan);
+        })(currentFunction);
+        const local = bindLocal(decl.name, { type, mutable: false }, locals);
+        return { kind: 'let', name: local.name, type, mutable: passed && !definedOf(type), value: coerce(expr, type, decl.initializer) };
+      }
       const local = bindLocal(decl.name, { type, mutable }, locals);
       return { kind: 'let', name: local.name, type, mutable, value: coerce(expr, type, decl.initializer) };
     });
@@ -2276,10 +2612,21 @@ export function analyzeSource(source, program, project, { allowPackages = [] } =
       const { prefix, ir } = mapChange(update, locals);
       return [...prefix, ir].map(value => ({ kind: 'expr', value }));
     }
+    if (ts.isCallExpression(update) && q(update) && isPure(update.expression)
+        && fnOf(definedOf(valueType(typeAt(update.expression)) ?? '') ?? '')) {
+      // `f?.(x)` for its effect: call the function value when it is defined.
+      const callee = expression(update.expression, locals);
+      const signature = fnOf(definedOf(callee.type) ?? '');
+      if (!signature) fail(update.expression, 'expected an optional function value');
+      if (update.arguments.length !== signature.params.length) fail(update, 'a function value must be called with exactly its declared parameters');
+      const args = update.arguments.map((arg, index) => coerce(expression(arg, locals), signature.params[index], arg));
+      return [{ kind: 'if', test: { kind: 'isundefined', value: callee.ir, negate: true },
+        yes: [{ kind: 'expr', value: { kind: 'invoke', callee: { kind: 'unwrap', value: callee.ir }, args } }] }];
+    }
     if (ts.isCallExpression(update)) {
       // A call for its effect: a function returning nothing, or a result left unused.
       const call = expression(update, locals);
-      if (call.ir.kind !== 'call') fail(update, 'only calls to module functions can be statements');
+      if (call.ir.kind !== 'call' && call.ir.kind !== 'invoke') fail(update, 'only calls to module functions can be statements');
       return [{ kind: 'expr', value: call.ir }];
     }
     if (!ts.isBinaryExpression(update)) fail(statement, 'unsupported statement: ' + K[statement.kind]);
@@ -2482,6 +2829,7 @@ export function analyzeSource(source, program, project, { allowPackages = [] } =
       return [{ kind: 'while', test: test.ir, body: block(node.statement, true) }];
     }
     if (ts.isSwitchStatement(node)) return switchIr(node, locals, result, inLoop);
+    if (ts.isFunctionDeclaration(node) && node.name && node.body) return [localClosure(node.name, node, locals)];
     if (ts.isThrowStatement(node)) {
       // `throw new Error(message)`: the function returns Err; callers propagate it.
       const thrown = node.expression;
@@ -2605,6 +2953,7 @@ export function analyzeSource(source, program, project, { allowPackages = [] } =
     const locals = new Map();
     currentFunction = implementation;
     pushedArrays = new Set();
+    closureRegions = [];
     (function scan(node) {
       if (ts.isCallExpression(node) && ts.isPropertyAccessExpression(node.expression)
           && node.expression.name.text === 'push' && ts.isIdentifier(node.expression.expression)) {

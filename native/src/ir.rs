@@ -538,6 +538,31 @@ pub(crate) enum Expr {
         input: Box<Expr>,
         name: String,
     },
+    /// An arrow or function expression of the function type `type`: passed as an argument, bound
+    /// to a local, or (when it captures nothing) stored in a value as a Rust `fn` pointer.
+    Closure {
+        #[serde(rename = "type")]
+        ty: Scalar,
+        params: Vec<ClosureParam>,
+        body: Vec<Stmt>,
+    },
+    /// A module function used as a value.
+    FnRef {
+        name: String,
+    },
+    /// A call of a function value: a function-typed parameter or local, or a function read out
+    /// of module data.
+    Invoke {
+        callee: Box<Expr>,
+        args: Vec<Expr>,
+    },
+}
+
+/// A closure parameter, typed by its function type.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct ClosureParam {
+    pub name: String,
 }
 
 #[derive(Debug, Deserialize)]

@@ -62,7 +62,7 @@ test('async, generic, curried and rest arrow shapes cannot replace existing outp
   for (const [source, error] of [
     ['export const f = async (n: number): Promise<number> => n;', /synchronous/u],
     ['export const f = <T>(n: T): T => n;', /non-generic|at least one supported export/u],
-    ['export const f = (n: number) => () => n;', /unsupported result type/u],
+    ['export const f = (n: number) => () => n;', /returning a function value/u],
     ['export const f = (...n: number[]): number => n.length;', /without rest/u],
     ['export const singular = 1 / 0;', /must produce a finite number/u],
     ['function value(): number { return 1; } export const atLoad = value();', /module initializer only supports/u],

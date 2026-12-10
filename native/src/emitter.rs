@@ -2,8 +2,8 @@ use crate::CompileError;
 use crate::effects::fallible_functions;
 use crate::ir::RegexOp;
 use crate::ir::{
-    Assign, Binary, Callback, CallbackOp, Encoding, Expr, Extremum, Field, Item, MapChange, Math,
-    Module, Parameter, Scalar, Stmt, Unary,
+    Assign, Binary, Callback, CallbackOp, ClosureParam, Encoding, Expr, Extremum, Field, Item,
+    MapChange, Math, Module, Parameter, Scalar, Stmt, Unary,
 };
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
@@ -95,7 +95,7 @@ pub(crate) struct Emitter<'m> {
     globals: HashMap<&'m str, Global<'m>>,
     emitted_globals: HashMap<&'m str, String>,
     fallible: HashSet<&'m str>,
-    current_fallible: bool,
+    current_fallible: std::cell::Cell<bool>,
     data_view: bool,
     /// The module throws its own errors: every failure is a `__tsr_error::Error`.
     throws: bool,
@@ -111,6 +111,32 @@ pub(crate) struct Emitter<'m> {
     loop_labels: std::cell::Cell<usize>,
     /// Enclosing callback bodies, innermost last: `return` leaves the labeled block.
     callbacks: RefCell<Vec<CallbackFrame>>,
+    /// Function-typed parameters that callers pass failing function values to.
+    fallible_params: HashSet<(&'m str, usize)>,
+    /// Closures (by address) whose bodies can fail.
+    fallible_closures: HashSet<usize>,
+    /// Function-valued locals in scope, by emitted name.
+    function_locals: RefCell<HashMap<String, FunctionLocal>>,
+    /// Per enclosing closure, innermost last: the locals it captures (it cannot move them).
+    captured: RefCell<Vec<HashSet<String>>>,
+}
+
+/// How a function-valued local is held in Rust.
+#[derive(Clone, Copy, PartialEq)]
+enum FunctionKind {
+    /// A function-typed parameter: `&mut dyn FnMut(..)`, or an `Option` of one.
+    Parameter,
+    /// A closure bound by `let`.
+    Closure,
+    /// A plain `fn` pointer (read from module data).
+    Pointer,
+}
+
+#[derive(Clone, Copy)]
+struct FunctionLocal {
+    kind: FunctionKind,
+    /// Calls return `Result` and propagate with `?`.
+    fallible: bool,
 }
 
 /// What a callback loop does with each value: given the value's and the element's Rust.
@@ -181,7 +207,8 @@ impl<'m> Emitter<'m> {
             used_names.insert(emitted.clone());
             emitted_globals.insert(name.as_str(), emitted);
         }
-        let (fallible, data_view, throws) = fallible_functions(module);
+        let (failing, data_view, throws) = fallible_functions(module);
+        let fallible = failing.functions;
         let mut records = HashMap::new();
         for record in &module.records {
             identifier(&record.name)?;
@@ -200,6 +227,9 @@ impl<'m> Emitter<'m> {
                 identifier(&field.name)?;
                 if matches!(field.ty, Scalar::Bytes | Scalar::DataView) {
                     return invalid("record fields cannot hold borrowed byte views");
+                }
+                if field.ty.has_function() {
+                    return invalid("record fields cannot hold functions");
                 }
                 let mut emitted = standardized_name(&field.name, false);
                 while !seen.insert(emitted.clone()) {
@@ -220,7 +250,7 @@ impl<'m> Emitter<'m> {
             data_view,
             throws,
             data_view_helper: std::cell::OnceCell::new(),
-            current_fallible: false,
+            current_fallible: std::cell::Cell::new(false),
             decode_helper: std::cell::OnceCell::new(),
             text_helpers: std::cell::OnceCell::new(),
             int_helpers: std::cell::OnceCell::new(),
@@ -231,6 +261,10 @@ impl<'m> Emitter<'m> {
             helper_fragments: RefCell::default(),
             loop_labels: std::cell::Cell::new(0),
             callbacks: RefCell::new(Vec::new()),
+            fallible_params: failing.params,
+            fallible_closures: failing.closures,
+            function_locals: RefCell::default(),
+            captured: RefCell::default(),
         };
         for record in &module.records {
             emitter.record(&record.name, &mut Vec::new())?;
@@ -360,6 +394,12 @@ impl<'m> Emitter<'m> {
     /// Checks that every record a type mentions exists, and that a record does not contain
     /// itself by value (Rust would need an infinitely large struct).
     fn check_type(&self, ty: Scalar, containing: &mut Vec<String>) -> Result<()> {
+        if let Some((params, result)) = ty.signature() {
+            for param in params {
+                self.check_type(param, &mut Vec::new())?;
+            }
+            return self.check_type(result, &mut Vec::new());
+        }
         if let Some(inner) = ty.defined() {
             return self.check_type(inner, containing);
         }
@@ -400,7 +440,7 @@ impl<'m> Emitter<'m> {
     fn item(&mut self, item: &'m Item) -> Result<()> {
         let mut scope = Scopes::default();
         scope.enter();
-        self.current_fallible = false;
+        self.current_fallible.set(false);
         match item {
             Item::Constant {
                 name,
@@ -437,9 +477,15 @@ impl<'m> Emitter<'m> {
                         let value = self
                             .owned_value(value, &scope)?
                             .expect(*ty, "module data")?;
+                        // `fn` pointer types count as complex to Clippy.
+                        let allow = if ty.has_function() {
+                            "#[allow(clippy::type_complexity)]\n"
+                        } else {
+                            ""
+                        };
                         writeln!(
                             self.output.borrow_mut(),
-                            "\n{}static {emitted}: ::std::sync::LazyLock<{ty}> = ::std::sync::LazyLock::new(|| {value});",
+                            "\n{allow}{}static {emitted}: ::std::sync::LazyLock<{ty}> = ::std::sync::LazyLock::new(|| {value});",
                             visibility(*exported)
                         )
                         .expect("writing to a String cannot fail");
@@ -474,6 +520,9 @@ impl<'m> Emitter<'m> {
                 if matches!(*result, Scalar::Bytes | Scalar::DataView) {
                     return invalid("functions cannot return borrowed byte views");
                 }
+                if result.has_function() {
+                    return invalid("returning a function value is unsupported");
+                }
                 self.check_type(*result, &mut Vec::new())?;
                 for param in params {
                     self.check_type(param.ty, &mut Vec::new())?;
@@ -492,7 +541,8 @@ impl<'m> Emitter<'m> {
                 let mut signature = Vec::with_capacity(params.len());
                 let mut defaults = Vec::new();
                 let used = crate::effects::used_names(body);
-                for parameter in params {
+                let function_uses = crate::effects::function_value_uses(body);
+                for (index, parameter) in params.iter().enumerate() {
                     let borrowed = parameter.ty.is_composite() && parameter.default.is_none();
                     if parameter.mutable && (!parameter.ty.is_collection() || !borrowed) {
                         return invalid("only array and dictionary parameters can be changed");
@@ -507,6 +557,32 @@ impl<'m> Emitter<'m> {
                         },
                     )?;
                     let emitted = scope.emitted(&parameter.name).expect("bound parameter");
+                    if parameter.ty.has_function() {
+                        let optional = parameter.ty.defined().is_some();
+                        if parameter.default.is_some()
+                            || (parameter.ty.signature().is_none() && !optional)
+                        {
+                            return invalid("unsupported function-typed parameter");
+                        }
+                        let fallible = self.fallible_params.contains(&(name.as_str(), index));
+                        self.function_locals.borrow_mut().insert(
+                            emitted.to_owned(),
+                            FunctionLocal {
+                                kind: FunctionKind::Parameter,
+                                fallible,
+                            },
+                        );
+                        let ty = self.function_parameter_type(parameter.ty, fallible)?;
+                        let prefix = if !used.contains(parameter.name.as_str()) {
+                            "_"
+                        } else if optional && function_uses.contains(parameter.name.as_str()) {
+                            "mut "
+                        } else {
+                            ""
+                        };
+                        signature.push(format!("{prefix}{emitted}: {ty}"));
+                        continue;
+                    }
                     let ty = match &parameter.default {
                         Some(default) => {
                             let value = self
@@ -534,15 +610,16 @@ impl<'m> Emitter<'m> {
                     let underscore = if unused { "_" } else { "" };
                     signature.push(format!("{underscore}{emitted}: {ty}"));
                 }
-                self.current_fallible = self.fallible.contains(name.as_str());
-                let result_type = if self.current_fallible && self.throws {
+                self.current_fallible
+                    .set(self.fallible.contains(name.as_str()));
+                let result_type = if self.current_fallible.get() && self.throws {
                     format!("::core::result::Result<{result}, self::__tsr_error::Error>")
-                } else if self.current_fallible && self.data_view {
+                } else if self.current_fallible.get() && self.data_view {
                     format!(
                         "::core::result::Result<{result}, self::{}::ReadError>",
                         self.data_view_module()
                     )
-                } else if self.current_fallible {
+                } else if self.current_fallible.get() {
                     format!(
                         "::core::result::Result<{result}, self::{}::TextDecodeError>",
                         self.decode_module()
@@ -550,7 +627,7 @@ impl<'m> Emitter<'m> {
                 } else {
                     result.to_string()
                 };
-                let arrow = if void && !self.current_fallible {
+                let arrow = if void && !self.current_fallible.get() {
                     String::new()
                 } else {
                     format!(" -> {result_type}")
@@ -569,12 +646,12 @@ impl<'m> Emitter<'m> {
                 }
                 if void {
                     self.statements(body, &mut scope, *result, 1, Loop::Outside)?;
-                    if self.current_fallible && !guarantees_return(body) {
+                    if self.current_fallible.get() && !guarantees_return(body) {
                         self.line(1, "::core::result::Result::Ok(())");
                     }
                 } else if falls_through {
                     self.statements(body, &mut scope, *result, 1, Loop::Outside)?;
-                    let none = if self.current_fallible {
+                    let none = if self.current_fallible.get() {
                         "::core::result::Result::Ok(::core::option::Option::None)"
                     } else {
                         "::core::option::Option::None"
@@ -591,6 +668,18 @@ impl<'m> Emitter<'m> {
                     self.output
                         .borrow_mut()
                         .insert_str(header + 1, "#[allow(clippy::unnecessary_unwrap)]\n");
+                }
+                // An optional function parameter is reborrowed at each use, even its last one;
+                // `dyn FnMut` parameter types count as complex to Clippy.
+                if self.output.borrow()[header..].contains(".as_deref_mut()") {
+                    self.output
+                        .borrow_mut()
+                        .insert_str(header + 1, "#[allow(clippy::needless_option_as_deref)]\n");
+                }
+                if params.iter().any(|param| param.ty.has_function()) {
+                    self.output
+                        .borrow_mut()
+                        .insert_str(header + 1, "#[allow(clippy::type_complexity)]\n");
                 }
                 self.export_alias(name, *exported);
             }
@@ -789,7 +878,7 @@ impl<'m> Emitter<'m> {
         if !ERRORS.contains(&name) {
             return invalid(format!("unsupported error constructor {name}"));
         }
-        if !self.current_fallible || !self.throws {
+        if !self.current_fallible.get() || !self.throws {
             return invalid("throw outside a fallible function");
         }
         let message = self
@@ -830,6 +919,14 @@ impl<'m> Emitter<'m> {
         in_loop: Loop,
     ) -> Result<()> {
         match node {
+            Stmt::Let {
+                name,
+                ty,
+                mutable,
+                value,
+            } if ty.signature().is_some() => {
+                self.function_let(name, *ty, *mutable, value, scope, depth)?
+            }
             Stmt::Let {
                 name,
                 ty,
@@ -908,7 +1005,7 @@ impl<'m> Emitter<'m> {
                     if !matches!(value, Expr::Void) {
                         return invalid("a function returning nothing cannot return a value");
                     }
-                    let unit = if self.current_fallible {
+                    let unit = if self.current_fallible.get() {
                         " ::core::result::Result::Ok(())"
                     } else {
                         ""
@@ -920,7 +1017,10 @@ impl<'m> Emitter<'m> {
                 self.line(depth, &format!("return {expr};"));
             }
             Stmt::Expr { value } => {
-                if !matches!(value, Expr::Call { .. } | Expr::MapChange { .. }) {
+                if !matches!(
+                    value,
+                    Expr::Call { .. } | Expr::MapChange { .. } | Expr::Invoke { .. }
+                ) {
                     return invalid("only calls can be statements");
                 }
                 let rust = self.expression(value, scope)?.rust;
@@ -1436,10 +1536,15 @@ impl<'m> Emitter<'m> {
         // An owned value in a place is borrowed; anything else is matched by value.
         let place = self.place(input, scope)?;
         let borrowed = defined.is_owned() && place.is_some();
-        let scrutinee = match (&place, borrowed) {
-            (Some((place, _)), true) => format!("{place}.as_ref()"),
-            (Some((place, _)), false) => place.clone(),
-            (None, _) => self.expression(input, scope)?.rust,
+        let callable = defined
+            .signature()
+            .map(|_| self.optional_function(input, scope))
+            .transpose()?;
+        let scrutinee = match (&place, borrowed, &callable) {
+            (_, _, Some((rust, _))) => rust.clone(),
+            (Some((place, _)), true, _) => format!("{place}.as_ref()"),
+            (Some((place, _)), false, _) => place.clone(),
+            (None, _, _) => self.expression(input, scope)?.rust,
         };
         let mut inner = scope.clone();
         inner.enter();
@@ -1453,6 +1558,11 @@ impl<'m> Emitter<'m> {
             },
         )?;
         let emitted = self.emitted_name(name, &inner).to_owned();
+        if let Some((_, local)) = callable {
+            self.function_locals
+                .borrow_mut()
+                .insert(emitted.clone(), local);
+        }
         let value = self.expression(then, &inner)?;
         let (result, method) = if value.ty.defined().is_some() {
             (value.ty, "and_then")
@@ -1497,6 +1607,458 @@ impl<'m> Emitter<'m> {
         ))
     }
 
+    /// A local the innermost enclosing closure captures: it is borrowed, never moved out.
+    fn is_captured(&self, name: &str) -> bool {
+        self.captured
+            .borrow()
+            .last()
+            .is_some_and(|outer| outer.contains(name))
+    }
+
+    /// The error type of every failing function in this module.
+    fn error_type(&self) -> String {
+        if self.throws {
+            "self::__tsr_error::Error".to_owned()
+        } else if self.data_view {
+            format!("self::{}::ReadError", self.data_view_module())
+        } else {
+            format!("self::{}::TextDecodeError", self.decode_module())
+        }
+    }
+
+    /// `(A, B) -> R` of a function type (its Rust parameter forms).
+    fn callable(&self, ty: Scalar) -> Result<String> {
+        ty.callable(None)
+            .ok_or_else(|| CompileError::InvalidIr(format!("expected a function type, got {ty}")))
+    }
+
+    /// `&mut dyn FnMut(A) -> R` for a function-typed parameter (an `Option` of it when optional).
+    fn function_parameter_type(&self, ty: Scalar, fallible: bool) -> Result<String> {
+        let (inner, optional) = match ty.defined() {
+            Some(inner) => (inner, true),
+            None => (ty, false),
+        };
+        let error = fallible.then(|| self.error_type());
+        let Some(callable) = inner.callable(error.as_deref()) else {
+            return invalid(format!("expected a function type, got {ty}"));
+        };
+        Ok(if optional {
+            format!("::core::option::Option<&mut dyn FnMut{callable}>")
+        } else {
+            format!("&mut dyn FnMut{callable}")
+        })
+    }
+
+    /// The function type of a module function used as a value.
+    fn function_reference_type(&self, name: &str) -> Result<Scalar> {
+        let Some(Global::Function { params, result }) = self.globals.get(name) else {
+            return invalid(format!("unknown function: {name:?}"));
+        };
+        if params
+            .iter()
+            .any(|param| param.mutable || param.default.is_some())
+        {
+            return invalid(
+                "a function that changes its parameters or has default values cannot be used as a value",
+            );
+        }
+        Scalar::function(params.iter().map(|param| param.ty).collect(), *result).ok_or_else(|| {
+            CompileError::InvalidIr(format!("function {name} cannot be used as a value"))
+        })
+    }
+
+    /// `let f = |..| ..;` for a closure, or `let f: fn(..) -> R = ..;` for a function read out
+    /// of module data. `mutable` when the closure changes what it captures or is passed on.
+    fn function_let(
+        &self,
+        name: &str,
+        ty: Scalar,
+        mutable: bool,
+        value: &Expr,
+        scope: &mut Scopes,
+        depth: usize,
+    ) -> Result<()> {
+        self.check_type(ty, &mut Vec::new())?;
+        let (rust, local) = match value {
+            Expr::Closure { ty: own, .. } => {
+                if *own != ty {
+                    return invalid("closure type differs from its binding");
+                }
+                let fallible = self
+                    .fallible_closures
+                    .contains(&(std::ptr::from_ref(value) as usize));
+                (
+                    self.closure(value, ty, fallible, scope)?,
+                    FunctionLocal {
+                        kind: FunctionKind::Closure,
+                        fallible,
+                    },
+                )
+            }
+            Expr::Variable { .. } | Expr::Group { .. } => {
+                return invalid("a function value cannot be copied into another local");
+            }
+            _ => (
+                self.expression(value, scope)?
+                    .expect(ty, "function local initializer")?,
+                FunctionLocal {
+                    kind: FunctionKind::Pointer,
+                    fallible: false,
+                },
+            ),
+        };
+        self.bind_local(
+            scope,
+            name,
+            Local {
+                ty,
+                mutable: false,
+                borrowed: false,
+            },
+        )?;
+        let emitted = self.emitted_name(name, scope).to_owned();
+        self.function_locals
+            .borrow_mut()
+            .insert(emitted.clone(), local);
+        let qualifier = if mutable { "mut " } else { "" };
+        let annotation = if local.kind == FunctionKind::Pointer {
+            format!(": fn{}", self.callable(ty)?)
+        } else {
+            String::new()
+        };
+        self.line(
+            depth,
+            &format!("let {qualifier}{emitted}{annotation} = {rust};"),
+        );
+        Ok(())
+    }
+
+    /// A closure expression `|a: A| -> R { .. }`. Its body is lowered like a function body:
+    /// `return` leaves the closure, and when `fallible` it returns `Result` (a `throw` or a
+    /// failing call leaves the closure with the error).
+    fn closure(
+        &self,
+        closure: &Expr,
+        ty: Scalar,
+        fallible: bool,
+        scope: &Scopes,
+    ) -> Result<String> {
+        let Expr::Closure {
+            ty: own,
+            params,
+            body,
+        } = closure
+        else {
+            return invalid("expected a closure");
+        };
+        let Some((types, result)) = ty.signature() else {
+            return invalid("a closure requires a function type");
+        };
+        if *own != ty || params.len() != types.len() {
+            return invalid("closure parameters do not match its function type");
+        }
+        self.check_type(ty, &mut Vec::new())?;
+        let void = result == Scalar::Void;
+        let falls_through = !void && !guarantees_return(body);
+        if falls_through && result.defined().is_none() {
+            return invalid("missing guaranteed return in a closure");
+        }
+        let used = crate::effects::used_names(body);
+        let mut inner = scope.clone();
+        inner.enter();
+        let mut signature = Vec::with_capacity(params.len());
+        for (ClosureParam { name }, param_ty) in params.iter().zip(&types) {
+            self.bind_local(
+                &mut inner,
+                name,
+                Local {
+                    ty: *param_ty,
+                    mutable: false,
+                    borrowed: param_ty.is_composite(),
+                },
+            )?;
+            let emitted = self.emitted_name(name, &inner);
+            let underscore = if used.contains(name.as_str()) {
+                ""
+            } else {
+                "_"
+            };
+            signature.push(format!("{underscore}{emitted}: {}", param_ty.parameter()));
+        }
+        let arrow = match (void, fallible) {
+            (true, false) => String::new(),
+            (_, false) => format!(" -> {result}"),
+            (_, true) => format!(
+                " -> ::core::result::Result<{result}, {}>",
+                self.error_type()
+            ),
+        };
+        self.captured.borrow_mut().push(
+            scope
+                .frames
+                .iter()
+                .flat_map(|frame| frame.keys().cloned())
+                .collect(),
+        );
+        let saved_output = self.output.replace(String::new());
+        let saved_callbacks = self.callbacks.replace(Vec::new());
+        let saved_fallible = self.current_fallible.replace(fallible);
+        let outcome = (|| {
+            if void {
+                self.statements(body, &mut inner, result, 1, Loop::Outside)?;
+                if fallible && !guarantees_return(body) {
+                    self.line(1, "::core::result::Result::Ok(())");
+                }
+            } else if falls_through {
+                self.statements(body, &mut inner, result, 1, Loop::Outside)?;
+                self.line(
+                    1,
+                    if fallible {
+                        "::core::result::Result::Ok(::core::option::Option::None)"
+                    } else {
+                        "::core::option::Option::None"
+                    },
+                );
+            } else if returns_in_tail(body) {
+                self.tail(body, &mut inner, result, 1)?;
+            } else {
+                self.statements(body, &mut inner, result, 1, Loop::Outside)?;
+            }
+            Ok(())
+        })();
+        self.current_fallible.set(saved_fallible);
+        self.callbacks.replace(saved_callbacks);
+        self.captured.borrow_mut().pop();
+        let text = self.output.replace(saved_output);
+        outcome?;
+        Ok(format!("|{}|{arrow} {{\n{text}}}", signature.join(", ")))
+    }
+
+    /// `|a: A| Ok(callee(a))`: a function value that cannot fail, where one that can is expected.
+    fn failing_wrapper(&self, callee: &str, ty: Scalar, scope: &Scopes) -> Result<String> {
+        let Some((params, result)) = ty.signature() else {
+            return invalid("expected a function type");
+        };
+        let names = (0..params.len())
+            .map(|index| self.fresh_local_name(&format!("__tsr_arg{index}"), scope))
+            .collect::<Vec<_>>();
+        let signature = names
+            .iter()
+            .zip(&params)
+            .map(|(name, param)| format!("{name}: {}", param.parameter()))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let call = format!("{callee}({})", names.join(", "));
+        let error = self.error_type();
+        Ok(if result == Scalar::Void {
+            format!(
+                "|{signature}| -> ::core::result::Result<(), {error}> {{ {call}; ::core::result::Result::Ok(()) }}"
+            )
+        } else {
+            format!(
+                "|{signature}| -> ::core::result::Result<{result}, {error}> {{ ::core::result::Result::Ok({call}) }}"
+            )
+        })
+    }
+
+    /// An argument for a function-typed parameter (`ty`, perhaps optional), which takes
+    /// `&mut dyn FnMut`, returning `Result` when `fallible`.
+    fn function_argument(
+        &self,
+        arg: &Expr,
+        ty: Scalar,
+        fallible: bool,
+        scope: &Scopes,
+    ) -> Result<String> {
+        let mut bare = arg;
+        while let Expr::Group { value } = bare {
+            bare = value;
+        }
+        if let Some(inner) = ty.defined() {
+            return match bare {
+                Expr::Undefined { .. } => Ok("::core::option::Option::None".to_owned()),
+                Expr::Some { value } => Ok(format!(
+                    "::core::option::Option::Some({})",
+                    self.function_argument(value, inner, fallible, scope)?
+                )),
+                Expr::Variable { name } => {
+                    let emitted = self.emitted_name(name, scope).to_owned();
+                    let local = self.function_locals.borrow().get(&emitted).copied();
+                    match local {
+                        Some(local)
+                            if local.kind == FunctionKind::Parameter
+                                && local.fallible == fallible
+                                && scope.get(name).is_some_and(|local| local.ty == ty) =>
+                        {
+                            Ok(format!("{emitted}.as_deref_mut()"))
+                        }
+                        _ => invalid("unsupported optional function argument"),
+                    }
+                }
+                _ => invalid("unsupported optional function argument"),
+            };
+        }
+        if ty.signature().is_none() {
+            return invalid(format!("expected a function type, got {ty}"));
+        }
+        match bare {
+            Expr::Closure { ty: own, .. } => {
+                if *own != ty {
+                    return invalid(format!(
+                        "closure of type {own} passed where {ty} is expected"
+                    ));
+                }
+                Ok(format!("&mut {}", self.closure(bare, ty, fallible, scope)?))
+            }
+            Expr::FnRef { name } => {
+                let own = self.function_reference_type(name)?;
+                if own != ty {
+                    return invalid(format!(
+                        "function {name} does not match the parameter type {ty}"
+                    ));
+                }
+                let emitted = &self.emitted_globals[name.as_str()];
+                match (self.fallible.contains(name.as_str()), fallible) {
+                    (false, true) => Ok(format!(
+                        "&mut {}",
+                        self.failing_wrapper(emitted, ty, scope)?
+                    )),
+                    (true, false) => invalid("a function that can throw is passed where it cannot"),
+                    _ => Ok(format!("&mut {emitted}")),
+                }
+            }
+            _ => {
+                let (callee, own, own_fallible) = self.callee(bare, scope)?;
+                if own != ty {
+                    return invalid(format!(
+                        "function value of type {own} passed where {ty} is expected"
+                    ));
+                }
+                let local = crate::effects::function_value_name(bare)
+                    .filter(|name| scope.get(name).is_some())
+                    .and_then(|name| {
+                        let emitted = self.emitted_name(name, scope);
+                        self.function_locals.borrow().get(emitted).copied()
+                    });
+                match (own_fallible, fallible) {
+                    (true, false) => {
+                        invalid("a function value that can throw is passed where it cannot")
+                    }
+                    (false, true)
+                        if local.is_some_and(|local| local.kind == FunctionKind::Parameter) =>
+                    {
+                        Ok(format!(
+                            "&mut {}",
+                            self.failing_wrapper(&callee, ty, scope)?
+                        ))
+                    }
+                    (false, true) => {
+                        // Borrow a local closure (or copy a `fn` pointer) once, outside the wrapper.
+                        let held = self.fresh_local_name("__tsr_function", scope);
+                        let borrow = if local.is_some() { "&mut " } else { "" };
+                        Ok(format!(
+                            "&mut {{ let {held} = {borrow}{callee}; move {} }}",
+                            self.failing_wrapper(&held, ty, scope)?
+                        ))
+                    }
+                    // A function-typed parameter is passed on with an implicit reborrow.
+                    _ if local.is_some_and(|local| local.kind == FunctionKind::Parameter) => {
+                        Ok(callee)
+                    }
+                    _ if local.is_some() => Ok(format!("&mut {callee}")),
+                    _ => Ok(format!("&mut ({callee})")),
+                }
+            }
+        }
+    }
+
+    /// A function value being called: its Rust, its function type, and whether it can fail.
+    fn callee(&self, callee: &Expr, scope: &Scopes) -> Result<(String, Scalar, bool)> {
+        match callee {
+            Expr::Group { value } => self.callee(value, scope),
+            Expr::Variable { name } if scope.get(name).is_some() => {
+                let local = scope.get(name).expect("checked local");
+                let emitted = self.emitted_name(name, scope).to_owned();
+                let Some(function) = self.function_locals.borrow().get(&emitted).copied() else {
+                    return invalid(format!("local binding is not callable: {name}"));
+                };
+                if local.ty.signature().is_none() {
+                    return invalid(format!("local binding is not callable: {name}"));
+                }
+                Ok((emitted, local.ty, function.fallible))
+            }
+            Expr::Unwrap { value } if matches!(&**value, Expr::Variable { .. }) => {
+                let (rust, local) = self.optional_function(value, scope)?;
+                let ty = self.expression_type(value, scope)?;
+                let defined = ty.defined().expect("optional function");
+                Ok((
+                    format!("{rust}.expect({UNWRAP_MESSAGE})"),
+                    defined,
+                    local.fallible,
+                ))
+            }
+            _ => {
+                let value = self.render_expression(callee, scope, true)?;
+                if value.ty.signature().is_none() {
+                    return invalid(format!("{} is not callable", value.ty));
+                }
+                Ok((value.rust, value.ty, false))
+            }
+        }
+    }
+
+    /// An optional function value as an `Option` that can be called through without moving
+    /// it: a parameter is reborrowed, a `fn` pointer is copied.
+    fn optional_function(&self, input: &Expr, scope: &Scopes) -> Result<(String, FunctionLocal)> {
+        if let Expr::Variable { name } = input
+            && let Some(local) = scope.get(name)
+            && local.ty.defined().and_then(Scalar::signature).is_some()
+        {
+            let emitted = self.emitted_name(name, scope).to_owned();
+            let function = self.function_locals.borrow().get(&emitted).copied();
+            return Ok(match function {
+                Some(function) if function.kind == FunctionKind::Parameter => {
+                    (format!("{emitted}.as_deref_mut()"), function)
+                }
+                _ => (
+                    emitted,
+                    FunctionLocal {
+                        kind: FunctionKind::Pointer,
+                        fallible: false,
+                    },
+                ),
+            });
+        }
+        let value = self.render_expression(input, scope, true)?;
+        if value.ty.defined().and_then(Scalar::signature).is_none() {
+            return invalid("expected an optional function value");
+        }
+        Ok((
+            value.rust,
+            FunctionLocal {
+                kind: FunctionKind::Pointer,
+                fallible: false,
+            },
+        ))
+    }
+
+    /// An argument for a parameter of a function value, passed as a function parameter is.
+    fn value_argument(&self, arg: &Expr, ty: Scalar, scope: &Scopes) -> Result<String> {
+        if ty.record_name().is_some() || ty.dict_value().is_some() || ty.map_key().is_some() {
+            if self.expression_type(arg, scope)? != ty {
+                return invalid(format!("call argument requires {ty}"));
+            }
+            return self.record_borrow(arg, scope);
+        }
+        if ty.element().is_some() {
+            if self.expression_type(arg, scope)? != ty {
+                return invalid(format!("call argument requires {ty}"));
+            }
+            return self.array_view(arg, scope);
+        }
+        self.expression(arg, scope)?.expect(ty, "call argument")
+    }
+
     /// The value a callback's `return` yields: like a function result, but never wrapped in
     /// `Ok` (a failing call inside propagates out of the enclosing function with `?`).
     fn callback_value(&self, value: &Expr, scope: &Scopes, result: Scalar) -> Result<String> {
@@ -1509,7 +2071,8 @@ impl<'m> Emitter<'m> {
                 Expr::Variable { name }
                     if scope
                         .get(name)
-                        .is_some_and(|local| local.ty == result && !local.borrowed) =>
+                        .is_some_and(|local| local.ty == result && !local.borrowed)
+                        && !self.is_captured(name) =>
                 {
                     Ok(self.emitted_name(name, scope).to_owned())
                 }
@@ -1734,6 +2297,7 @@ impl<'m> Emitter<'m> {
             Expr::DecodeText { fatal, .. } => *fatal,
             Expr::DataViewRead { .. } => true,
             Expr::Call { name, .. } => self.fallible.contains(name.as_str()),
+            Expr::Invoke { callee, .. } => self.callee(callee, scope)?.2,
             _ => false,
         };
         if direct {
@@ -1746,7 +2310,8 @@ impl<'m> Emitter<'m> {
                 Expr::Variable { name }
                     if scope
                         .get(name)
-                        .is_some_and(|local| local.ty == result && !local.borrowed) =>
+                        .is_some_and(|local| local.ty == result && !local.borrowed)
+                        && !self.is_captured(name) =>
                 {
                     self.emitted_name(name, scope).to_owned()
                 }
@@ -1764,13 +2329,14 @@ impl<'m> Emitter<'m> {
             && scope
                 .get(name)
                 .is_some_and(|local| local.ty == Scalar::Text && !local.borrowed)
+            && !self.is_captured(name)
         {
             self.emitted_name(name, scope).to_owned()
         } else {
             self.expression(expression, scope)?
                 .expect(result, "return value")?
         };
-        if self.current_fallible {
+        if self.current_fallible.get() {
             Ok(format!("::core::result::Result::Ok({value})"))
         } else {
             Ok(value)
@@ -2027,6 +2593,11 @@ impl<'m> Emitter<'m> {
                 if ty.is_collection() {
                     return invalid(format!(
                         "array or dictionary {name} can only be read, iterated, passed or returned"
+                    ));
+                }
+                if ty.has_function() {
+                    return invalid(format!(
+                        "function value {name} can only be called or passed as an argument"
                     ));
                 }
                 let global_text = ty == Scalar::Text && scope.get(name).is_none();
@@ -2527,6 +3098,89 @@ impl<'m> Emitter<'m> {
                 initial,
             } => self.array_callback(*op, input, callback, initial.as_deref(), scope)?,
             Expr::Void => return invalid("no value where one is required"),
+            Expr::Closure { ty, body, .. } => {
+                // Stored in a value: only as a plain `fn` pointer, which captures nothing.
+                let captures = crate::effects::used_names(body)
+                    .into_iter()
+                    .any(|name| scope.get(name).is_some());
+                if captures {
+                    return invalid(
+                        "a closure that captures locals cannot be stored in an array, record or map",
+                    );
+                }
+                if crate::effects::body_fails(body, &self.fallible) {
+                    return invalid("a function value stored in data cannot throw");
+                }
+                let closure = self.closure(expr, *ty, false, scope)?;
+                (*ty, format!("(({closure}) as fn{})", self.callable(*ty)?))
+            }
+            Expr::FnRef { name } => {
+                let ty = self.function_reference_type(name)?;
+                if self.fallible.contains(name.as_str()) {
+                    return invalid("a function value stored in data cannot throw");
+                }
+                let emitted = &self.emitted_globals[name.as_str()];
+                (ty, format!("({emitted} as fn{})", self.callable(ty)?))
+            }
+            Expr::Invoke {
+                callee: target,
+                args,
+            } => {
+                let (callee, ty, fallible) = self.callee(target, scope)?;
+                let Some((params, result)) = ty.signature() else {
+                    return invalid("only function values can be called");
+                };
+                if params.len() != args.len() {
+                    return invalid(format!(
+                        "function value expects {} arguments; got {}",
+                        params.len(),
+                        args.len()
+                    ));
+                }
+                // The call borrows the function value: arguments that use it again run first.
+                let reused = crate::effects::function_value_name(target).is_some_and(|name| {
+                    args.iter()
+                        .any(|arg| crate::effects::expression_names(arg).contains(name))
+                });
+                let args = args
+                    .iter()
+                    .zip(&params)
+                    .map(|(arg, param)| self.value_argument(arg, *param, scope))
+                    .collect::<Result<Vec<_>>>()?;
+                let propagation = if !fallible || !propagate {
+                    ""
+                } else if self.current_fallible.get() {
+                    "?"
+                } else {
+                    return invalid(
+                        "a failing function value is called where errors cannot propagate",
+                    );
+                };
+                if !reused {
+                    (
+                        result,
+                        format!("{callee}({}){propagation}", args.join(", ")),
+                    )
+                } else {
+                    if params.iter().any(|param| param.is_composite()) {
+                        return invalid(
+                            "a function value whose arguments call it again must take plain values",
+                        );
+                    }
+                    let temps = (0..args.len())
+                        .map(|index| self.fresh_local_name(&format!("__tsr_value{index}"), scope))
+                        .collect::<Vec<_>>();
+                    let lets = temps
+                        .iter()
+                        .zip(&args)
+                        .map(|(temp, arg)| format!("let {temp} = {arg}; "))
+                        .collect::<String>();
+                    (
+                        result,
+                        format!("{{ {lets}{callee}({}){propagation} }}", temps.join(", ")),
+                    )
+                }
+            }
             Expr::OptionalChain { input, name, then } => {
                 self.optional_chain(input, name, then, scope)?
             }
@@ -2703,7 +3357,9 @@ impl<'m> Emitter<'m> {
             Expr::Truthy { value } => {
                 if let Some((place, ty)) = self.place(value, scope)?
                     && ty.is_owned()
-                    && ty.defined().is_some_and(|inner| inner.is_composite())
+                    && ty
+                        .defined()
+                        .is_some_and(|inner| inner.is_composite() || inner.signature().is_some())
                 {
                     return Ok(Rendered {
                         ty: Scalar::Bool,
@@ -2808,7 +3464,7 @@ impl<'m> Emitter<'m> {
                 }
                 let structured = |ty: Scalar| {
                     let ty = ty.defined().unwrap_or(ty);
-                    ty.is_composite()
+                    ty.is_composite() || ty.signature().is_some()
                 };
                 if structured(left.ty) {
                     return invalid(
@@ -2870,7 +3526,12 @@ impl<'m> Emitter<'m> {
                 let args = args
                     .iter()
                     .zip(*params)
-                    .map(|(arg, param)| {
+                    .enumerate()
+                    .map(|(index, (arg, param))| {
+                        if param.ty.has_function() {
+                            let fallible = self.fallible_params.contains(&(name.as_str(), index));
+                            return self.function_argument(arg, param.ty, fallible, scope);
+                        }
                         if param.mutable {
                             // Shared with the callee, which changes it in place.
                             let Expr::Variable { name } = arg else {
@@ -2915,7 +3576,7 @@ impl<'m> Emitter<'m> {
                     .collect::<Result<Vec<_>>>()?;
                 let propagation = if !self.fallible.contains(name.as_str()) || !propagate {
                     ""
-                } else if self.current_fallible {
+                } else if self.current_fallible.get() {
                     "?"
                 } else {
                     // Only module data reaches here: JavaScript would throw while loading the

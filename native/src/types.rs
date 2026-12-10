@@ -3,7 +3,9 @@
 //! The IR spells a type as a string: the scalar names (`f64`, `bool`, `text`, `bytes`,
 //! `dataview`), the historical shorthands (`optionalnumber`, `optionaltext`, `array:f64`,
 //! `array:bool`, `array:text`), and the generic forms `array<T>`, `optional<T>`,
-//! `record<Name>`, `dict<T>`, `map<K,V>` and `set<K>` (keys are `f64`, `bool` or `text`). Equal spellings and shorthands intern to the same id.
+//! `record<Name>`, `dict<T>`, `map<K,V>` and `set<K>` (keys are `f64`, `bool` or `text`), and
+//! function types `fn<R;P1;P2>` (result first, then the parameters). Equal spellings and
+//! shorthands intern to the same id.
 
 use serde::{Deserialize, Deserializer};
 use std::fmt;
@@ -28,6 +30,8 @@ enum Def {
     Match,
     /// A function that returns nothing; only a result type.
     Void,
+    /// A function value: parameter types (passed as function parameters are) and the result.
+    Fn(Vec<Scalar>, Scalar),
 }
 
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
@@ -109,7 +113,7 @@ impl Scalar {
             return None;
         }
         match value.def() {
-            Def::Bytes | Def::DataView | Def::Void => None,
+            Def::Bytes | Def::DataView | Def::Void | Def::Fn(..) => None,
             _ => Some(Self::intern(Def::Map(key, value))),
         }
     }
@@ -163,6 +167,60 @@ impl Scalar {
         )
     }
 
+    /// A function type: its parameters are never themselves functions, and it returns a value
+    /// (or nothing) that is not a function or a borrowed byte view.
+    pub(crate) fn function(params: Vec<Self>, result: Self) -> Option<Self> {
+        let plain =
+            |ty: Self| ty.signature().is_none() && ty.defined().and_then(Self::signature).is_none();
+        if !params
+            .iter()
+            .all(|param| plain(*param) && *param != Self::Void)
+            || !plain(result)
+            || matches!(result, Self::Bytes | Self::DataView)
+        {
+            return None;
+        }
+        Some(Self::intern(Def::Fn(params, result)))
+    }
+
+    /// The parameters and result of a function type.
+    pub(crate) fn signature(self) -> Option<(Vec<Self>, Self)> {
+        match self.def() {
+            Def::Fn(params, result) => Some((params, result)),
+            _ => None,
+        }
+    }
+
+    /// Whether a type contains a function type anywhere inside it.
+    pub(crate) fn has_function(self) -> bool {
+        match self.def() {
+            Def::Fn(..) => true,
+            Def::Optional(inner) | Def::Array(inner) | Def::Dict(inner) | Def::Set(inner) => {
+                inner.has_function()
+            }
+            Def::Map(key, value) => key.has_function() || value.has_function(),
+            _ => false,
+        }
+    }
+
+    /// The Rust parameter list and result of a function type, as `(A, B) -> R` (no arrow for
+    /// a function returning nothing), with the result wrapped in `fallible` when given.
+    pub(crate) fn callable(self, fallible: Option<&str>) -> Option<String> {
+        let (params, result) = self.signature()?;
+        let params = params
+            .iter()
+            .map(|param| param.parameter())
+            .collect::<Vec<_>>()
+            .join(", ");
+        Some(match (result, fallible) {
+            (Self::Void, None) => format!("({params})"),
+            (result, None) => format!("({params}) -> {result}"),
+            (result, Some(error)) => {
+                format!("({params}) -> ::core::result::Result<{result}, {error}>")
+            }
+        })
+    }
+
     pub(crate) fn record(name: &str) -> Self {
         Self::intern(Def::Record(name.to_owned()))
     }
@@ -200,7 +258,7 @@ impl Scalar {
     pub(crate) fn is_owned(self) -> bool {
         !matches!(
             self.def(),
-            Def::F64 | Def::Bool | Def::Bytes | Def::DataView | Def::Void
+            Def::F64 | Def::Bool | Def::Bytes | Def::DataView | Def::Void | Def::Fn(..)
         ) && self != Self::OptionalNumber
             && self.defined() != Some(Self::Bool)
     }
@@ -213,6 +271,10 @@ impl Scalar {
             Def::Dict(value) => format!("&self::__tsr_dict::Dict<{value}>"),
             Def::Match => "&self::__tsr_regex::Match".to_owned(),
             Def::Map(..) | Def::Set(_) => format!("&{self}"),
+            Def::Fn(..) => format!(
+                "&mut dyn FnMut{}",
+                self.callable(None).expect("function type")
+            ),
             _ => self.to_string(),
         }
     }
@@ -247,6 +309,11 @@ impl Scalar {
                     Self::map(Self::parse(key)?, Self::parse(value)?)?
                 } else if let Some(inner) = inner("optional<") {
                     Self::optional(Self::parse(inner)?)?
+                } else if let Some(inner) = inner("fn<") {
+                    let mut parts = split_top_level(inner).into_iter();
+                    let result = Self::parse(parts.next()?)?;
+                    let params = parts.map(Self::parse).collect::<Option<Vec<_>>>()?;
+                    Self::function(params, result)?
                 } else {
                     let name = inner("record<")?;
                     let mut bytes = name.bytes();
@@ -285,6 +352,27 @@ impl fmt::Display for Scalar {
             Def::Set(key) => write!(f, "self::__tsr_map::Set<{key}>"),
             Def::Match => f.write_str("self::__tsr_regex::Match"),
             Def::Void => f.write_str("()"),
+            Def::Fn(..) => write!(f, "fn{}", self.callable(None).expect("function type")),
         }
     }
+}
+
+/// `a;b<c;d>;e` split at the semicolons outside angle brackets.
+fn split_top_level(text: &str) -> Vec<&str> {
+    let mut parts = Vec::new();
+    let mut depth = 0_usize;
+    let mut start = 0;
+    for (index, byte) in text.bytes().enumerate() {
+        match byte {
+            b'<' => depth += 1,
+            b'>' => depth = depth.saturating_sub(1),
+            b';' if depth == 0 => {
+                parts.push(&text[start..index]);
+                start = index + 1;
+            }
+            _ => {}
+        }
+    }
+    parts.push(&text[start..]);
+    parts
 }

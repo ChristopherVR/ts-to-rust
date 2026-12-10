@@ -1,6 +1,15 @@
 use crate::ir::{Expr, Item, Module, Stmt};
 use std::collections::{HashMap, HashSet};
 
+/// Which functions, function-typed parameters and closures can fail.
+pub(crate) struct Fallible<'a> {
+    pub functions: HashSet<&'a str>,
+    /// `(function, parameter index)`: some caller passes a function value that can fail.
+    pub params: HashSet<(&'a str, usize)>,
+    /// Closures (by the address of their `Expr::Closure`) whose body can fail.
+    pub closures: HashSet<usize>,
+}
+
 #[derive(Default)]
 struct Effects<'a> {
     fatal: bool,
@@ -10,6 +19,14 @@ struct Effects<'a> {
     names: HashSet<&'a str>,
     /// Locals the body changes: assignments, pushes, keyed sets and increments.
     assigned: HashSet<&'a str>,
+    /// Names called as function values.
+    invoked: Vec<&'a str>,
+    /// `(chain name, input name)` of optional chains over a local.
+    chains: Vec<(&'a str, &'a str)>,
+    /// Function values passed to module functions: `(callee, index, argument)`.
+    passed: Vec<(&'a str, usize, &'a Expr)>,
+    /// Closures in this body (not nested in other closures), with the local they are bound to.
+    closures: Vec<(Option<&'a str>, &'a Expr)>,
 }
 
 /// Every local name a body reads or writes.
@@ -25,6 +42,58 @@ pub(crate) fn used_names(body: &[Stmt]) -> HashSet<&str> {
     effects.names
 }
 
+/// Every local name an expression reads or writes.
+pub(crate) fn expression_names(expr: &Expr) -> HashSet<&str> {
+    let mut effects = Effects::default();
+    effects.expression(expr);
+    effects.names
+}
+
+/// Names a body calls as function values, passes to functions, or tests with an optional
+/// chain: an optional function parameter used so must be a `mut` binding.
+pub(crate) fn function_value_uses(body: &[Stmt]) -> HashSet<&str> {
+    let mut effects = Effects::default();
+    effects.statements(body);
+    let mut names: HashSet<&str> = effects.invoked.into_iter().collect();
+    names.extend(effects.chains.iter().map(|(_, input)| *input));
+    names.extend(
+        effects
+            .passed
+            .iter()
+            .filter_map(|(_, _, arg)| function_value_name(arg)),
+    );
+    names
+}
+
+/// Whether a body (of a closure stored as a plain `fn` pointer) can fail by itself.
+pub(crate) fn body_fails(body: &[Stmt], fallible: &HashSet<&str>) -> bool {
+    let mut effects = Effects::default();
+    effects.statements(body);
+    effects.fatal || effects.calls.iter().any(|name| fallible.contains(name))
+}
+
+/// The local a function-valued argument names, through `Some`, non-null assertions and
+/// parentheses.
+pub(crate) fn function_value_name(arg: &Expr) -> Option<&str> {
+    match arg {
+        Expr::Variable { name } => Some(name),
+        Expr::Some { value } | Expr::Unwrap { value } | Expr::Group { value } => {
+            function_value_name(value)
+        }
+        _ => None,
+    }
+}
+
+fn function_value(arg: &Expr) -> Option<&Expr> {
+    match arg {
+        Expr::Some { value } | Expr::Group { value } | Expr::Unwrap { value } => {
+            function_value(value)
+        }
+        Expr::Closure { .. } | Expr::FnRef { .. } | Expr::Variable { .. } => Some(arg),
+        _ => None,
+    }
+}
+
 impl<'a> Effects<'a> {
     fn statements(&mut self, statements: &'a [Stmt]) {
         for statement in statements {
@@ -34,6 +103,11 @@ impl<'a> Effects<'a> {
                     self.assigned.insert(name);
                     self.expression(value);
                 }
+                Stmt::Let {
+                    name,
+                    value: value @ Expr::Closure { .. },
+                    ..
+                } => self.closure(Some(name), value),
                 Stmt::Let { value, .. } | Stmt::Return { value } | Stmt::Expr { value } => {
                     self.expression(value)
                 }
@@ -100,9 +174,34 @@ impl<'a> Effects<'a> {
         self.statements(&callback.body);
     }
 
+    /// A closure's captures are uses of the enclosing body; its failures are its own.
+    fn closure(&mut self, local: Option<&'a str>, closure: &'a Expr) {
+        if let Expr::Closure { body, .. } = closure {
+            let mut inner = Effects::default();
+            inner.statements(body);
+            self.names.extend(inner.names);
+            self.assigned.extend(inner.assigned);
+            self.throws |= inner.throws;
+            self.data_view |= inner.data_view;
+            self.closures.push((local, closure));
+        }
+    }
+
     fn expression(&mut self, expr: &'a Expr) {
         match expr {
+            Expr::Closure { .. } => self.closure(None, expr),
+            Expr::FnRef { .. } => {}
+            Expr::Invoke { callee, args } => {
+                if let Some(name) = function_value_name(callee) {
+                    self.invoked.push(name);
+                }
+                self.expression(callee);
+                self.expressions(args);
+            }
             Expr::OptionalChain { input, name, then } => {
+                if let Expr::Variable { name: input } = &**input {
+                    self.chains.push((name, input));
+                }
                 self.names.insert(name);
                 self.expression(input);
                 self.expression(then);
@@ -138,6 +237,11 @@ impl<'a> Effects<'a> {
             Expr::DataView { input } => self.expression(input),
             Expr::Call { name, args } => {
                 self.calls.push(name);
+                for (index, arg) in args.iter().enumerate() {
+                    if let Some(value) = function_value(arg) {
+                        self.passed.push((name, index, value));
+                    }
+                }
                 self.expressions(args);
             }
             Expr::Conditional { test, yes, no } => {
@@ -297,34 +401,121 @@ impl<'a> Effects<'a> {
     }
 }
 
-/// Functions that can fail (directly or through calls), whether the module reads DataViews,
-/// and whether it throws its own errors.
-pub(crate) fn fallible_functions(module: &Module) -> (HashSet<&str>, bool, bool) {
-    let mut callers: HashMap<&str, Vec<&str>> = HashMap::new();
-    let mut result = HashSet::new();
-    let mut pending = Vec::new();
+/// A body that can fail: a function's or a closure's. Names resolve in `owner`'s scope.
+struct Node<'a> {
+    owner: &'a str,
+    closure: Option<usize>,
+    fatal: bool,
+    calls: Vec<&'a str>,
+    invoked: Vec<&'a str>,
+    passed: Vec<(&'a str, usize, &'a Expr)>,
+}
+
+/// Functions that can fail (directly, through calls, or by calling a function value that can
+/// fail), whether the module reads DataViews, and whether it throws its own errors. A
+/// function-typed parameter can fail when some caller passes a function value that can; a
+/// closure can fail when its body can (a `throw` in it leaves the closure, not its owner).
+pub(crate) fn fallible_functions(module: &Module) -> (Fallible<'_>, bool, bool) {
+    let mut nodes = Vec::new();
     let mut data_view = false;
     let mut throws = false;
+    // Per function: parameter names (by index) and closures bound to locals.
+    let mut params: HashMap<&str, Vec<&str>> = HashMap::new();
+    let mut locals: HashMap<(&str, &str), Vec<usize>> = HashMap::new();
     for item in &module.items {
-        if let Item::Function { name, body, .. } = item {
-            let mut effects = Effects::default();
-            effects.statements(body);
-            data_view |= effects.data_view;
-            throws |= effects.throws;
-            if effects.fatal && result.insert(name.as_str()) {
-                pending.push(name.as_str());
-            }
-            for callee in effects.calls {
-                callers.entry(callee).or_default().push(name);
+        if let Item::Function {
+            name,
+            body,
+            params: declared,
+            ..
+        } = item
+        {
+            params.insert(
+                name,
+                declared.iter().map(|param| param.name.as_str()).collect(),
+            );
+            let mut pending = vec![(None, body.as_slice())];
+            while let Some((closure, body)) = pending.pop() {
+                let mut effects = Effects::default();
+                effects.statements(body);
+                data_view |= effects.data_view;
+                throws |= effects.throws;
+                for (local, expr) in &effects.closures {
+                    let address = std::ptr::from_ref(*expr) as usize;
+                    if let Some(local) = local {
+                        locals.entry((name, local)).or_default().push(address);
+                    }
+                    if let Expr::Closure { body, .. } = expr {
+                        pending.push((Some(address), body.as_slice()));
+                    }
+                }
+                let mut invoked = effects.invoked;
+                for (chain, input) in &effects.chains {
+                    if invoked.contains(chain) {
+                        invoked.push(input);
+                    }
+                }
+                nodes.push(Node {
+                    owner: name,
+                    closure,
+                    fatal: effects.fatal,
+                    calls: effects.calls,
+                    invoked,
+                    passed: effects.passed,
+                });
             }
         }
     }
-    while let Some(fallible) = pending.pop() {
-        for caller in callers.remove(fallible).unwrap_or_default() {
-            if result.insert(caller) {
-                pending.push(caller);
+    let mut fallible = Fallible {
+        functions: HashSet::new(),
+        params: HashSet::new(),
+        closures: HashSet::new(),
+    };
+    let value_fails = |fallible: &Fallible<'_>, owner: &str, name: &str| {
+        params.get(owner).is_some_and(|names| {
+            names
+                .iter()
+                .position(|param| *param == name)
+                .is_some_and(|index| fallible.params.contains(&(owner, index)))
+        }) || locals.get(&(owner, name)).is_some_and(|closures| {
+            closures
+                .iter()
+                .any(|address| fallible.closures.contains(address))
+        })
+    };
+    let mut changed = true;
+    while changed {
+        changed = false;
+        for node in &nodes {
+            let fails = node.fatal
+                || node
+                    .calls
+                    .iter()
+                    .any(|callee| fallible.functions.contains(callee))
+                || node
+                    .invoked
+                    .iter()
+                    .any(|name| value_fails(&fallible, node.owner, name));
+            if fails {
+                changed |= match node.closure {
+                    Some(address) => fallible.closures.insert(address),
+                    None => fallible.functions.insert(node.owner),
+                };
+            }
+            for (callee, index, arg) in &node.passed {
+                let fails = match arg {
+                    Expr::Closure { .. } => fallible
+                        .closures
+                        .contains(&(std::ptr::from_ref(*arg) as usize)),
+                    Expr::FnRef { name } => fallible.functions.contains(name.as_str()),
+                    Expr::Variable { name } => value_fails(&fallible, node.owner, name),
+                    _ => false,
+                };
+                if fails {
+                    changed |= fallible.params.insert((callee, *index));
+                }
             }
         }
     }
-    (result, data_view, throws)
+    (fallible, data_view, throws)
 }
