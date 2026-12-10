@@ -221,6 +221,50 @@ element's `_nsMap`) are handles. The Rust lane does not yet lower index signatur
 `NamedNodeMap`) beyond reads and writes (`Array.prototype.m.call(list, ...)`, `delete list[i]`),
 primitive unions, or arrays and dictionaries of `T | null | undefined` values.
 
+## TypeScript packages compiled from source
+
+`--package-source NAME=DIR` (repeatable) compiles a TypeScript package from its own source
+under its own compiler options, whatever the options of the program importing it:
+
+```sh
+node bin/ts-to-rust.mjs --project tsconfig.json --package-source @scope/codec=../codec --input entry.ts --output entry.rs
+```
+
+`DIR` holds the package's `package.json` (its `name` must be `NAME`) and the `tsconfig.json`
+that supplies its options. Each package is a compilation unit of its own (`src/package-units.mjs`):
+
+- The package's program (every file of its tsconfig, its own options plus what lowering needs:
+  strict null checks, no implicit `any`, no ambient `types`) must type-check, and its declarations
+  must emit. A failure names the package, its tsconfig and the options that matter
+  (`exactOptionalPropertyTypes`, `noUncheckedIndexedAccess`, `module`, `moduleResolution`).
+- The importing program sees the package as a consumer of the published package does: through
+  the declaration files emitted from the package's program, at the paths `tsc` would write them,
+  checked under the importer's options. An import of `NAME` or `NAME/sub` resolves through the
+  package's `exports` (the `types` condition first), else `types`, `typings` or `main`. A file
+  belongs to the package whose root contains it however it is reached (the package name,
+  tsconfig `paths`, a workspace link or a relative path): such an import resolves to that file's
+  declarations, never to the source, and a file in the root that is not one of the package's
+  compiled sources fails.
+- One lowering pass covers every unit. Each question about a node, type, signature or symbol is
+  answered by the checker of the unit that owns it, so the package's files are lowered with the
+  types of their own options. A declaration of the surface is the package declaration it was
+  emitted from (same source file, same name path), so classes, functions and constants have one
+  identity on both sides; records are structural, so the same shape is one Rust struct.
+- A package imports only its own files, by relative paths (packages compiled from source do not
+  yet import other packages), and the program's input cannot be one of them. Lowering errors in
+  a package's files name the package and its options.
+
+Options change what code may be written, not what it does, and the lowering keeps JavaScript's
+semantics under either setting. With `exactOptionalPropertyTypes` off an optional field may hold
+an explicit `undefined`; a compiled record holds one empty value for a missing field and an
+explicit `undefined`, and the only operation that tells them apart, an object spread, is decided
+from the whole program's records (see records below). With `noUncheckedIndexedAccess` off an
+element or key read is typed as defined, but the compiled read still yields `undefined` past the
+end: it is never unwrapped on the strength of its type (using it where a defined value is needed
+fails at conversion, and says so), a destructured array element without a default must be a
+required tuple element, and a capture group (`m[1]`, `m.groups.name`) stays optional (check it
+with `??` or `!`).
+
 ## Native source frontend
 
 The standalone Rust graph binary also accepts a checked TypeScript entry without Node:
@@ -284,7 +328,7 @@ native boundary.
 - Checked package subpaths and private imports support exact keys, wildcards, and conditional targets. Static CommonJS TypeScript (`.cts`) supports `import = require(...)`, named scalar exports, and `export =` of a local scalar binding. Dependencies must resolve to checked source.
 - TypeScript `number` maps to `f64`, including signed zero, infinities and NaN from runtime arithmetic, and the `NaN` and `Infinity` globals (also in module constants; other constant arithmetic must stay finite). Booleans do not coerce into numbers. `Math.PI`, `Math.E` and the other `Math` constants are literals. Supported built-in math functions are `abs`, `ceil`, `floor`, `sqrt`, `trunc`, JavaScript-compatible `round` and `sign` (which keeps the sign of zero), plus variadic `min` and `max` with JavaScript NaN and signed-zero behavior, also over a spread number array (`Math.min(...xs)`, `Infinity` when it is empty). `sin`, `cos`, `tan`, `asin`, `acos`, `atan`, `atan2`, `sinh`, `cosh`, `tanh`, `asinh`, `acosh`, `atanh`, `exp`, `expm1`, `log`, `log1p`, `log2`, `log10` and variadic `hypot` give V8's results bit for bit: the embedded `__tsr_math_ops` runtime ports V8 13.6's fdlibm code (`src/base/ieee754.cc`, including its `exp(1) === Math.E` special case) and its `Math.hypot` builtin (infinities before NaN, then a compensated sum of squares scaled by the largest magnitude); only the functions a program calls are emitted. `Math.random()` is V8's xorshift128+ generator with its 53-bit conversion to a double in [0, 1); its seed comes from the standard library's randomly keyed hasher and the clock, once per thread, so the sequence differs from Node's as it does between Node runs (module data that calls it at load time still fails at conversion). `cbrt`, `imul`, `fround` and `clz32` are not supported yet. The `**` operator, `**=` on a number local and `Math.pow` follow V8: a NaN exponent, and an infinite exponent of a base of magnitude 1, give NaN, an exponent of 2 multiplies, an exponent of 0.5 is `Math.sqrt(x + 0)` (`Infinity` for `-Infinity`), and other exponents call the C library's `pow`, as V8 itself does (its `use_std_math_pow` default). Such results can differ between C libraries, and so between platforms, in the last bit, in V8 as in the compiled code. Operations with equal operands such as `x / x` and `x === x` stay as written (they test for NaN) and still pass Clippy. Strings compare with `<`, `<=`, `>` and `>=` by UTF-16 code units.
 - The official TypeScript compiler API parses and type-checks the input and its imports. It never evaluates them. The front end lowers supported constructs to a versioned typed intermediate representation. A Rust backend validates the representation and emits source. Unsupported constructs fail without generating stubs.
-- Interfaces, type aliases, inferred object types and intersections of them (`Entry & { category: Id }`) with supported fields become Rust structs (records), including optional fields, object literals, shorthand properties and object spreads (also conditional `...(c ? {a} : {})`). Records are immutable values; sharing that would make object identity observable fails at conversion. `const { a, b: c } = record` destructures fields other than collections (which JavaScript would share with the record). `Record<string, T>` dictionaries keep JavaScript property order (array-index keys ascending, then insertion order); reading an inherited `Object.prototype` name panics. `Object.create(null)` typed as a dictionary is an empty one. `Record<K, V>` (also `Readonly<...>`) keyed by a union of string literals whose keys or values a struct cannot hold (`'SHA-1'`, function values) is a dictionary in which every key of the union is present: reading it by a key of the union gives the value itself, and module data can hold such tables of `fn` pointers (`TABLE[name](data)`). Module data may spread dictionaries (`{ ...CORE, ...EXTENDED }`); it is computed at compile time. `Object.hasOwn(dict, key)` tests for an own key; `key in dict` also finds the names every object inherits from `Object.prototype`.
+- Interfaces, type aliases, inferred object types and intersections of them (`Entry & { category: Id }`) with supported fields become Rust structs (records), including optional fields, object literals, shorthand properties and object spreads (also conditional `...(c ? {a} : {})`). A record field that may be empty is one Rust `Option` for both a missing field and an explicit `undefined`; a spread copies an explicit `undefined` and skips a missing field, so every record the program creates (in any module or package unit, and module data computed at compile time) records which of the two each optional field may be, and a spread of an optional property keeps the earlier value when the field is never an explicit `undefined`, copies it when it is never missing, and fails at conversion when it may be either. A required property (`a: T | undefined`) is always present, and its spread copies it. Records are immutable values; sharing that would make object identity observable fails at conversion. `const { a, b: c } = record` destructures fields other than collections (which JavaScript would share with the record). `Record<string, T>` dictionaries keep JavaScript property order (array-index keys ascending, then insertion order); reading an inherited `Object.prototype` name panics. `Object.create(null)` typed as a dictionary is an empty one. `Record<K, V>` (also `Readonly<...>`) keyed by a union of string literals whose keys or values a struct cannot hold (`'SHA-1'`, function values) is a dictionary in which every key of the union is present: reading it by a key of the union gives the value itself, and module data can hold such tables of `fn` pointers (`TABLE[name](data)`). Module data may spread dictionaries (`{ ...CORE, ...EXTENDED }`); it is computed at compile time. `Object.hasOwn(dict, key)` tests for an own key; `key in dict` also finds the names every object inherits from `Object.prototype`.
 - Discriminated unions and `switch` statements (without fall-through), template literals, number-to-string conversions, and the string methods `trim`, `trimStart`, `trimEnd`, `toUpperCase`, `toLowerCase`, `substring`, `padStart`, `padEnd`, `repeat`, `lastIndexOf` and `split`.
 - Regular expression literals, and `const` bindings of them (also read through a module namespace import, `ns.RE.test(s)`), compile to a backtracking matcher over UTF-16 that follows ECMAScript semantics, including flags, Unicode property escapes, case-insensitive matching, named groups and lookbehind. Matching has no backtracking budget, so a catastrophic pattern runs as long as it does in JavaScript. A `split` that would put an undefined capture into the result panics.
 - Target assumption for host feature detection: compiled code runs without a JavaScript host, so `globalThis` holds only the ECMAScript built-ins. `typeof globalThis` is `'object'`, and `typeof globalThis.crypto` (any global that is not an ECMAScript built-in, such as `process`, `window`, `document`, `fetch` or `Blob`), or an optional chain from it (`typeof globalThis.crypto?.subtle`), is `'undefined'`, so such checks fold to constants and the host branch is removed. This differs from Node and browsers, which have those globals: code that would use them takes its fallback path. A read that would throw (`globalThis.crypto.subtle` without `?.`) is not folded.

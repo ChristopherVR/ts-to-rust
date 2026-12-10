@@ -6,7 +6,7 @@ const packageName = /^(?:@[a-z0-9_.-]+\/)?[a-z0-9_][a-z0-9_.-]*$/u;
 const safeConditions = /^(?:[a-zA-Z0-9_-]+)$/u;
 const unsupportedConditions = new Set(['types', 'typings', 'require']);
 
-function splitPackage(specifier) {
+export function splitPackage(specifier) {
   const parts = specifier.split('/');
   const rootLength = specifier.startsWith('@') ? 2 : 1;
   const name = parts.slice(0, rootLength).join('/');
@@ -57,7 +57,7 @@ function selectSubpath(map, key, conditions, fail) {
   return typeof selected === 'string' ? selected.replaceAll('*', () => best.capture) : selected;
 }
 
-function selectExport(exports, key, conditions, fail) {
+export function selectExport(exports, key, conditions, fail) {
   if (exports && typeof exports === 'object' && !Array.isArray(exports)) {
     const keys = Object.keys(exports);
     const subpaths = keys.filter(path => path.startsWith('.'));

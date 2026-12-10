@@ -1,9 +1,10 @@
-import { dirname } from 'node:path';
+import { dirname, resolve } from 'node:path';
 import ts from 'typescript';
 import vm from 'node:vm';
 import { lowerPackages, originOf, packageHost } from './js-lane.mjs';
 import { JsError } from './js-model.mjs';
 import { discoverModules, typeOnlyStatement } from './modules.mjs';
+import { loadUnits, unitContext, UnitMap, unitNotes, unitOptions } from './package-units.mjs';
 import { createModuleEvaluator } from './const-eval.mjs';
 import { alwaysCaptured, compileRegex, RegexError } from './regex.mjs';
 
@@ -92,7 +93,16 @@ function fail(node, message) {
   const origin = originOf(source, node.getStart(source));
   if (origin) throw new Error(`${origin.fileName}:${origin.line + 1}:${origin.character + 1}: ${message}`);
   const { line, character } = source.getLineAndCharacterOfPosition(node.getStart(source));
-  throw new Error(`${source.fileName}:${line + 1}:${character + 1}: ${message}`);
+  throw new Error(`${source.fileName}:${line + 1}:${character + 1}: ${message}${unitNotes.get(source) ?? ''}`);
+}
+
+// `file:line:column` of a node (and the package unit it belongs to), for messages.
+function nodePosition(node) {
+  const source = node.getSourceFile();
+  const origin = originOf(source, node.getStart(source));
+  if (origin) return `${origin.fileName}:${origin.line + 1}:${origin.character + 1}`;
+  const { line, character } = source.getLineAndCharacterOfPosition(node.getStart(source));
+  return `${source.fileName}:${line + 1}:${character + 1}${unitNotes.get(source) ?? ''}`;
 }
 
 function nameOf(node) {
@@ -143,12 +153,7 @@ function formatDiagnostic(diagnostic) {
   return `${diagnostic.file.fileName}:${line + 1}:${character + 1}: TS${diagnostic.code}: ${message}`;
 }
 
-export function analyzeFile(input, project, { allowPackages = [], compilePackages = [] } = {}) {
-  const defaults = {
-    target: ts.ScriptTarget.ES2022,
-    module: ts.ModuleKind.ESNext,
-    moduleResolution: ts.ModuleResolutionKind.Bundler,
-  };
+export function analyzeFile(input, project, { allowPackages = [], compilePackages = [], packageSources = [] } = {}) {
   let configured = {};
   if (project) {
     const config = ts.readConfigFile(project, ts.sys.readFile);
@@ -158,12 +163,12 @@ export function analyzeFile(input, project, { allowPackages = [], compilePackage
     configured = parsed.options;
   }
   // Never load project plugins or emit JavaScript. Ignore unrelated program roots.
-  const options = {
-    ...defaults, ...configured,
-    types: [], strict: true, strictNullChecks: true, noImplicitAny: true,
-    noCheck: false, noUnusedLocals: false, noUnusedParameters: false,
-    allowJs: false, noEmit: true,
-  };
+  const options = unitOptions(configured);
+  // TypeScript packages compiled from their own source, each under its own options; the
+  // program sees them through their declaration surfaces (see src/package-units.mjs).
+  const units = packageSources.length ? loadUnits(packageSources) : undefined;
+  const sourceHost = () => units ? units.wrapHost(ts.createCompilerHost(options), options) : undefined;
+  if (units?.owner(resolve(input))) throw new Error('Input belongs to a package compiled from source: ' + input);
   // JavaScript packages compiled from source reach the program as typed modules.
   let host;
   if (compilePackages.length) {
@@ -171,7 +176,7 @@ export function analyzeFile(input, project, { allowPackages = [], compilePackage
     try {
       // The program's own TypeScript modules (before the packages are typed, a package import
       // resolves to its declarations): every module that may import a compiled package.
-      const sources = ts.createProgram({ rootNames: [input], options }).getSourceFiles()
+      const sources = ts.createProgram({ rootNames: [input], options, host: sourceHost() }).getSourceFiles()
         .filter(file => !file.isDeclarationFile && !file.fileName.split(/[\\/]/u).includes('node_modules'))
         .map(file => file.fileName);
       lowered = lowerPackages(input, project && dirname(project), compilePackages, sources);
@@ -180,6 +185,9 @@ export function analyzeFile(input, project, { allowPackages = [], compilePackage
       throw error;
     }
     host = packageHost(options, lowered);
+    if (units) host = units.wrapHost(host, options);
+  } else {
+    host = sourceHost();
   }
   const program = ts.createProgram({ rootNames: [input], options, host });
   const source = program.getSourceFile(input);
@@ -187,33 +195,41 @@ export function analyzeFile(input, project, { allowPackages = [], compilePackage
   const diagnostics = ts.getPreEmitDiagnostics(program).filter(d => d.category === ts.DiagnosticCategory.Error);
   if (diagnostics.length) throw new Error(diagnostics.map(formatDiagnostic).join('\n'));
 
-  return analyzeSource(source, program, project, { allowPackages, compilePackages });
+  return analyzeSource(source, program, project, { allowPackages, compilePackages,
+    units: units && unitContext(program, units) });
 }
 
-export function analyzeSource(source, program, project, { allowPackages = [], compilePackages = [] } = {}) {
-  const checker = program.getTypeChecker();
-  const { numbers: modules, namespaceImports, dependencies } = discoverModules(source, program, project, allowPackages, fail, compilePackages);
-  const symbols = new Map();
-  const funcs = new Map();
-  const constants = new Map();
-  const callables = new Map();
+export function analyzeSource(source, program, project, { allowPackages = [], compilePackages = [], units } = {}) {
+  const checker = units ? units.checker : program.getTypeChecker();
+  const isDefaultLibrary = units ? units.isDefaultLibrary : file => program.isSourceFileDefaultLibrary(file);
+  // Maps keyed by symbols or declarations know a package's declarations by their identity in
+  // the package, whichever unit's checker produced them.
+  const keyed = () => units ? new UnitMap(units.key) : new Map();
+  // A symbol or declaration by its identity in the unit that declares it.
+  const identity = units ? units.key : item => item;
+  const { numbers: modules, namespaceImports, dependencies } = discoverModules(source, program, project, allowPackages, fail,
+    compilePackages, units);
+  const symbols = keyed();
+  const funcs = keyed();
+  const constants = keyed();
+  const callables = keyed();
   // Filled in before function bodies are lowered (see the parameter fixpoint below).
-  const mutatedParams = new Map();
+  const mutatedParams = keyed();
   // Function types (by the declaration of their call signature) -> the parameters a function
   // passed as that type changes in place: unified with the functions passed, so callers lend
   // those arguments mutably.
-  const mutSlots = new Map();
+  const mutSlots = keyed();
   const NO_CHANGES = new Set();
   const changingParams = new Set();
-  const decoders = new Map();
+  const decoders = keyed();
   // Top-level statements other than declarations (run at compile time).
   const topLevelCode = [];
   // `TextEncoder` bindings (module constants and locals): they have no Rust value.
   const encoders = new Set();
   // Classes (see the Classes section below).
-  const classBySymbol = new Map();
+  const classBySymbol = keyed();
   const classList = [];
-  const memberByDecl = new Map();
+  const memberByDecl = keyed();
   const takenFnNames = new Set();
   const pendingDispatch = [];
   const unitScans = new Map();
@@ -332,7 +348,7 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
         || type.getCallSignatures().length || type.getConstructSignatures().length
         || checker.getIndexInfosOfType(type).length) return undefined;
     const declarations = (type.aliasSymbol ?? type.symbol)?.declarations ?? [];
-    if (declarations.some(decl => program.isSourceFileDefaultLibrary(decl.getSourceFile())
+    if (declarations.some(decl => isDefaultLibrary(decl.getSourceFile())
         || ts.isClassDeclaration(decl) || ts.isClassExpression(decl))) return undefined;
     const properties = checker.getPropertiesOfType(type);
     if (!properties.length) return undefined;
@@ -447,6 +463,58 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
     return name && recordList.find(record => record.name === name).fields;
   }
 
+  // Missing fields and explicit `undefined`. A record field that may be empty is one Rust
+  // `Option`, so a missing field and a field holding `undefined` are the same value, while an
+  // object spread tells them apart (it copies an explicit `undefined` and skips a missing
+  // field). Whether a field may be missing, or hold an explicit `undefined`, depends on the code
+  // that creates the record and on that code's options (with exactOptionalPropertyTypes off, an
+  // optional field accepts `undefined`), and records are structural, so a value crosses modules
+  // and packages freely. The facts are therefore collected for each record field from every
+  // record the program creates, and a spread of an optional field is decided when lowering
+  // ends: it keeps the earlier value when the field is never an explicit `undefined`, copies the
+  // field when it is never missing, and fails when it may be either.
+  const presence = new Map();
+  const spreadSites = [];
+  const presenceKey = (type, field) => recordOf(type) + '.' + field;
+  const mayBeUndefined = type => type === 'undefined' || Boolean(definedOf(type) || nullishOf(type));
+  function notePresence(key, origin, node) {
+    if (!presence.has(key)) presence.set(key, { facts: new Set(), edges: new Set(), site: undefined });
+    const entry = presence.get(key);
+    for (const fact of origin.facts) entry.facts.add(fact);
+    if (origin.facts.includes('undefined')) entry.site ??= origin.site ?? node;
+    for (const edge of origin.edges) entry.edges.add(edge);
+  }
+  const joinOrigins = (...origins) => ({ facts: [...new Set(origins.flatMap(origin => origin.facts))],
+    edges: [...new Set(origins.flatMap(origin => origin.edges))], site: origins.find(origin => origin.site)?.site });
+  function decideSpreads() {
+    for (let changed = true; changed;) {
+      changed = false;
+      for (const entry of presence.values()) {
+        for (const edge of entry.edges) {
+          const other = presence.get(edge);
+          for (const fact of other?.facts ?? []) {
+            if (entry.facts.has(fact)) continue;
+            entry.facts.add(fact);
+            if (fact === 'undefined') entry.site ??= other.site;
+            changed = true;
+          }
+        }
+      }
+    }
+    for (const { key, node, fallback, read } of spreadSites) {
+      const facts = presence.get(key)?.facts ?? new Set();
+      if (!facts.has('undefined')) continue;
+      if (facts.has('missing')) {
+        const site = presence.get(key).site;
+        const where = site ? ' (for example at ' + nodePosition(site) + ')' : '';
+        fail(node, `spreading optional field ${key.slice(key.indexOf('.') + 1)} of ${key.slice(0, key.indexOf('.'))} is not exact: the field is missing in some records and holds an explicit undefined in others${where}; the compiled record cannot tell them apart, and JavaScript's spread copies an explicit undefined but skips a missing field`);
+      }
+      // Never missing: the spread copies the field.
+      for (const name of Object.keys(fallback)) delete fallback[name];
+      Object.assign(fallback, read);
+    }
+  }
+
   // Whether `valueType` gives owned bytes (`typed<u8>`, `typed<view>`) for a Uint8Array or
   // DataView: results, record fields and other values that keep them.
   let ownedBytes = false;
@@ -508,12 +576,12 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
       return tupleRecord(type);
     }
     if (checker.isArrayType(type) || type.symbol?.name === 'ArrayLike' && type.symbol.declarations?.every(
-      decl => program.isSourceFileDefaultLibrary(decl.getSourceFile()))) {
+      decl => isDefaultLibrary(decl.getSourceFile()))) {
       const element = valueType(checker.getTypeArguments(type)[0]);
       return element && !definedOf(element) && element !== 'bytes' && element !== 'dataview' ? arrayOf(element) : undefined;
     }
     if (COLLECTIONS.has(type.symbol?.name) && type.symbol.declarations?.every(
-      decl => program.isSourceFileDefaultLibrary(decl.getSourceFile()))) {
+      decl => isDefaultLibrary(decl.getSourceFile()))) {
       // Keys compare with SameValueZero; object keys (reference identity) are unsupported.
       const [keyType, valueTypeArgument] = checker.getTypeArguments(type);
       const key = keyType && valueType(keyType);
@@ -559,12 +627,12 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
       return value && value !== 'bytes' && value !== 'dataview' ? `dict<${value}>` : undefined;
     }
     if (['RegExpExecArray', 'RegExpMatchArray'].includes(type.symbol?.name ?? type.aliasSymbol?.name)
-        && (type.symbol ?? type.aliasSymbol).declarations?.every(decl => program.isSourceFileDefaultLibrary(decl.getSourceFile()))) {
+        && (type.symbol ?? type.aliasSymbol).declarations?.every(decl => isDefaultLibrary(decl.getSourceFile()))) {
       return 'match';
     }
     const bytes = type.symbol?.name;
     if ((bytes === 'Uint8Array' || bytes === 'DataView' || TYPED_ARRAYS.has(bytes)) && type.symbol.declarations?.every(
-      decl => program.isSourceFileDefaultLibrary(decl.getSourceFile()))) {
+      decl => isDefaultLibrary(decl.getSourceFile()))) {
       // A Uint8Array or DataView a value owns (a result, a record field) is owned bytes; a
       // parameter borrows a read-only view.
       if (bytes === 'DataView') return ownedBytes ? 'typed<view>' : 'dataview';
@@ -632,7 +700,22 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
     }
     if (value.type === 'undefined' && definedOf(target)) return { kind: 'undefined', type: target };
     if (definedOf(target) === value.type) return { kind: 'some', value: value.ir };
-    fail(node, `expected ${target}, got ${value.type === 'undefined' ? 'undefined' : value.type}`);
+    fail(node, `expected ${target}, got ${value.type === 'undefined' ? 'undefined' : value.type}`
+      + uncheckedHint(node, definedOf(value.type) === target));
+  }
+
+  // The compiler options of the unit `node` belongs to.
+  function optionsAt(node) {
+    return units ? units.optionsOf(node.getSourceFile()) : program.getCompilerOptions();
+  }
+
+  // Why a value the checker types as defined may be `undefined` here: with
+  // noUncheckedIndexedAccess off, an element or key read is typed without `undefined`, but the
+  // compiled read keeps JavaScript's `undefined` for a missing element.
+  function uncheckedHint(node, optionalOfExpected) {
+    return optionalOfExpected && !optionsAt(node).noUncheckedIndexedAccess
+      ? ' (an element or key read may be undefined at run time; noUncheckedIndexedAccess is off, so its checked type excludes undefined: check it, or use ?? or !)'
+      : '';
   }
 
   const UNIT = { kind: 'literal', type: 'unit', value: 'undefined' };
@@ -1524,7 +1607,7 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
     if (node.kind === K.SuperKeyword) fail(node, '`super` is only supported in super(...) and super.method() calls');
     if (ts.isClassExpression(node)) fail(node, 'class expressions are unsupported');
     if (ts.isIdentifier(node) && node.text === 'arguments' && !locals.get(checker.getSymbolAtLocation(node))
-        && !checker.getSymbolAtLocation(node)?.declarations?.some(decl => !program.isSourceFileDefaultLibrary(decl.getSourceFile()))) {
+        && !checker.getSymbolAtLocation(node)?.declarations?.some(decl => !isDefaultLibrary(decl.getSourceFile()))) {
       fail(node, '`arguments` is unsupported');
     }
     if (ts.isPropertyAccessExpression(node) && caughtBase(node.expression, locals)) {
@@ -1577,7 +1660,10 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
       if (lowered) return lowered;
     }
     function pair(left, right, type, operator, result = type) {
-      if (left.type !== type || right.type !== type) fail(node, 'unsupported operand types for ' + operator);
+      if (left.type !== type || right.type !== type) {
+        fail(node, 'unsupported operand types for ' + operator
+          + uncheckedHint(node, [left, right].some(side => definedOf(side.type) === type)));
+      }
       return { type: result, ir: { kind: 'binary', op: operator, left: left.ir, right: right.ir } };
     }
     if (ts.isNumericLiteral(node) || node.kind === K.TrueKeyword || node.kind === K.FalseKeyword) {
@@ -1749,6 +1835,10 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
         }
         return property.name.text;
       };
+      // Where a field's value comes from, for the presence facts above: a written value that may
+      // be `undefined` is an explicit `undefined`; a copied field is whatever its source is.
+      const written = (value, property) => ({ facts: mayBeUndefined(value.type) ? ['undefined'] : [], edges: [], site: property });
+      const MISSING = { facts: ['missing'], edges: [] };
       const seen = new Set();
       for (const property of node.properties) {
         if (ts.isSpreadAssignment(property)) {
@@ -1765,16 +1855,25 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
             for (const name of named) {
               const field = fieldOf(name);
               if (!field) fail(property, 'property is not part of the record type: ' + name);
+              const origins = [];
               const pick = branch => {
                 const found = branch.properties.find(candidate => plainName(candidate) === name);
-                if (found) return coerce(plainValue(found).value, field.type, found);
+                if (found) {
+                  const { value } = plainValue(found);
+                  origins.push(written(value, found));
+                  return coerce(value, field.type, found);
+                }
                 const previous = current.get(name);
-                if (previous) return previous.ir;
+                if (previous) {
+                  origins.push(previous.origin ?? MISSING);
+                  return previous.ir;
+                }
+                origins.push(MISSING);
                 if (definedOf(field.type)) return { kind: 'undefined', type: field.type };
                 fail(property, 'missing property ' + name);
               };
               const [yes, no] = [pick(branches[0]), pick(branches[1])];
-              current.set(name, { ir: { kind: 'conditional', test: test.ir, yes, no }, pure: false });
+              current.set(name, { ir: { kind: 'conditional', test: test.ir, yes, no }, pure: false, origin: joinOrigins(...origins) });
             }
             continue;
           }
@@ -1782,17 +1881,24 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
           const input = expression(spread, locals);
           const sourceFields = recordFields(input.type);
           if (!sourceFields) fail(spread, 'only records can be spread into a record');
+          const sourceType = checker.getNonNullableType(checker.getTypeAtLocation(spread));
           for (const sourceField of sourceFields) {
             const field = fieldOf(sourceField.name);
             if (!field) continue;
             const read = { type: sourceField.type, ir: { kind: 'field', input: input.ir, name: sourceField.name } };
             const previous = current.get(field.name);
-            if (definedOf(sourceField.type) && previous) {
-              // An absent optional source field leaves the earlier value in place.
+            const key = presenceKey(input.type, sourceField.name);
+            const copied = { facts: [], edges: mayBeUndefined(sourceField.type) ? [key] : [] };
+            // A required property is always present: the spread copies it, `undefined` or not.
+            const optional = Boolean(checker.getPropertyOfType(sourceType, sourceField.name)?.flags & ts.SymbolFlags.Optional);
+            if (definedOf(sourceField.type) && previous && optional) {
+              // An absent optional source field leaves the earlier value in place (decided with
+              // the program's presence facts once lowering ends; see `decideSpreads`).
               const fallback = { kind: 'bytefallback', left: read.ir, right: previous.ir };
-              current.set(field.name, { ir: fallback, pure: previous.pure });
+              spreadSites.push({ key, node: spread, fallback, read: coerce(read, field.type, spread) });
+              current.set(field.name, { ir: fallback, pure: previous.pure, origin: joinOrigins(previous.origin ?? MISSING, copied) });
             } else {
-              assign(field.name, { ir: coerce(read, field.type, spread), pure: true }, property);
+              assign(field.name, { ir: coerce(read, field.type, spread), pure: true, origin: copied }, property);
             }
           }
           continue;
@@ -1803,10 +1909,11 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
         const field = fieldOf(name);
         if (!field) fail(property, 'property is not part of the record type');
         const { value, pure } = plainValue(property);
-        assign(name, { ir: coerce(value, field.type, property), pure }, property);
+        assign(name, { ir: coerce(value, field.type, property), pure, origin: written(value, property) }, property);
       }
       const values = fields.map(field => {
         const value = current.get(field.name);
+        if (mayBeUndefined(field.type)) notePresence(presenceKey(type, field.name), value?.origin ?? MISSING, node);
         if (value) return value.ir;
         if (definedOf(field.type)) return { kind: 'undefined', type: field.type };
         fail(node, 'missing property ' + field.name);
@@ -2012,7 +2119,12 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
         const flag = stripParens(empty).kind === K.NullKeyword ? ts.TypeFlags.Null : ts.TypeFlags.Undefined;
         const declared = checker.getTypeAtLocation(operand);
         const parts = declared.isUnion() ? declared.types : [declared];
-        if (!parts.some(part => part.flags & flag)) {
+        // With noUncheckedIndexedAccess off, an element or key read is typed as defined; its empty
+        // value is JavaScript's `undefined` for a missing element.
+        const unchecked = !optionsAt(node).noUncheckedIndexedAccess
+          && !parts.some(part => part.flags & (ts.TypeFlags.Null | ts.TypeFlags.Undefined));
+        if (unchecked && flag === ts.TypeFlags.Null && isPure(operand)) return { type: 'bool', ir: negated ? TRUE : FALSE };
+        if (!parts.some(part => part.flags & flag) && !(unchecked && flag === ts.TypeFlags.Undefined)) {
           fail(node, 'comparison with the other empty value (null versus undefined) is unsupported');
         }
       }
@@ -2297,7 +2409,7 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
           && ts.isIdentifier(target.expression) && target.expression.text === 'Math') {
         const decls = checker.getSymbolAtLocation(target.expression)?.declarations;
         const name = target.name.text;
-        if (decls?.length && decls.every(decl => program.isSourceFileDefaultLibrary(decl.getSourceFile()))) {
+        if (decls?.length && decls.every(decl => isDefaultLibrary(decl.getSourceFile()))) {
           if (mathMethods.has(name) && args.length === 1 && args[0].type === 'f64') {
             return { type: 'f64', ir: { kind: 'math', name, value: args[0].ir } };
           }
@@ -3590,9 +3702,14 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
 
   // Reads of a regex match: m[n], m.index, m.length, m.groups.name (with ?. or !).
   function matchRead(node, locals) {
-    const typed = (type, ir) => {
+    // A capture group or named group read is typed as defined after narrowing, or (with
+    // noUncheckedIndexedAccess off) always: only the first is a proof that it matched.
+    const typed = (type, ir, unchecked = false) => {
       const wanted = valueType(checker.getTypeAtLocation(node));
-      if (wanted === definedOf(type)) return { type: wanted, ir: { kind: 'unwrap', value: ir } };
+      if (wanted === definedOf(type) && (!unchecked || optionsAt(node).noUncheckedIndexedAccess)) {
+        return { type: wanted, ir: { kind: 'unwrap', value: ir } };
+      }
+      if (wanted === definedOf(type)) return { type, ir };
       if (wanted && wanted !== type) return { type: wanted, ir: coerce({ type, ir }, wanted, node) };
       return { type, ir };
     };
@@ -3600,7 +3717,8 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
     if (ts.isElementAccessExpression(node) && !q(node) && isMatch(node.expression)
         && ts.isNumericLiteral(node.argumentExpression)) {
       const input = expression(node.expression, locals);
-      return typed('optionaltext', { kind: 'matchget', input: input.ir, index: Number(node.argumentExpression.text) });
+      const index = Number(node.argumentExpression.text);
+      return typed('optionaltext', { kind: 'matchget', input: input.ir, index }, index !== 0);
     }
     if (ts.isPropertyAccessExpression(node) && !q(node) && isMatch(node.expression)
         && (node.name.text === 'index' || node.name.text === 'length')) {
@@ -3613,7 +3731,7 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
       if (ts.isPropertyAccessExpression(groups) && groups.name.text === 'groups' && !q(groups)
           && isMatch(groups.expression)) {
         const input = expression(groups.expression, locals);
-        return typed('optionaltext', { kind: 'matchgroup', input: input.ir, name: node.name.text });
+        return typed('optionaltext', { kind: 'matchgroup', input: input.ir, name: node.name.text }, true);
       }
     }
     return undefined;
@@ -3783,7 +3901,7 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
 
   function builtin(identifier) {
     const declarations = checker.getSymbolAtLocation(identifier)?.declarations;
-    return declarations?.length && declarations.every(decl => program.isSourceFileDefaultLibrary(decl.getSourceFile()));
+    return declarations?.length && declarations.every(decl => isDefaultLibrary(decl.getSourceFile()));
   }
 
   function isEncoder(node) {
@@ -3908,7 +4026,7 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
 
   function decoderConfig(ctor) {
     const decls = checker.getSymbolAtLocation(ctor.expression)?.declarations;
-    if (!decls?.length || !decls.every(decl => program.isSourceFileDefaultLibrary(decl.getSourceFile()))) {
+    if (!decls?.length || !decls.every(decl => isDefaultLibrary(decl.getSourceFile()))) {
       fail(ctor, 'expected the built-in TextDecoder');
     }
     const args = ctor.arguments ?? [];
@@ -4025,6 +4143,15 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
           const fallback = coerce(expression(item.initializer, locals), elementOf(expr.type), item.initializer);
           value = { kind: 'bytefallback', left: value, right: fallback };
         } else if (declared === elementOf(expr.type)) {
+          // Only a required tuple element is always there (with noUncheckedIndexedAccess on, the
+          // checker types nothing else as defined). With it off the
+          // checker types any array element as defined, but the array may be shorter, and then
+          // JavaScript reads `undefined`.
+          const whole = checker.getNonNullableType(checker.getTypeAtLocation(decl.name));
+          if (!optionsAt(item).noUncheckedIndexedAccess && !(checker.isTupleType(whole) && position < whole.target.minLength)) {
+            fail(item, 'destructured array element may be missing (JavaScript then reads undefined), but its checked type '
+              + typeName(checker.getTypeAtLocation(item.name)) + ' excludes undefined (noUncheckedIndexedAccess is off); give it a default value or check the length');
+          }
           value = { kind: 'unwrap', value };
         } else if (declared !== optional) {
           fail(item, 'destructured binding type does not match the array element');
@@ -4506,7 +4633,7 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
       else if (ts.isAsExpression(node) || ts.isTypeAssertionExpression(node)) {
         const target = checker.getTypeAtLocation(node);
         const builtinError = target.symbol?.name === 'Error' && target.symbol.declarations?.every(
-          decl => program.isSourceFileDefaultLibrary(decl.getSourceFile()));
+          decl => isDefaultLibrary(decl.getSourceFile()));
         if (!(target.flags & (ts.TypeFlags.Any | ts.TypeFlags.Unknown)) && !builtinError) return undefined;
         node = node.expression;
       } else break;
@@ -5211,7 +5338,7 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
     const owner = classAtValue(node.expression);
     if (!owner) return undefined;
     if (owner.root === errorRoot && declarations.length
-        && declarations.every(decl => program.isSourceFileDefaultLibrary(decl.getSourceFile()))) {
+        && declarations.every(decl => isDefaultLibrary(decl.getSourceFile()))) {
       const field = errorRoot.members.get(node.name.text);
       if (field) return field;
     }
@@ -5634,7 +5761,7 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
 
   function isLibrary(symbol) {
     return Boolean(symbol?.declarations?.length)
-      && symbol.declarations.every(decl => program.isSourceFileDefaultLibrary(decl.getSourceFile()));
+      && symbol.declarations.every(decl => isDefaultLibrary(decl.getSourceFile()));
   }
 
   // What a piece of code may change in place: fields it changes directly (`ALL_FIELDS` for a
@@ -6092,7 +6219,8 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
     const references = [];
     for (const module of modules.keys()) {
       (function scan(child) {
-        if (ts.isPropertyAccessExpression(child) && checker.getSymbolAtLocation(child.name)?.declarations?.includes(method)) {
+        if (ts.isPropertyAccessExpression(child)
+            && checker.getSymbolAtLocation(child.name)?.declarations?.some(declaration => identity(declaration) === method)) {
           references.push(child);
         }
         ts.forEachChild(child, scan);
@@ -6107,7 +6235,7 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
     if (confinedClasses.has(info)) return confinedClasses.get(info);
     const ofClass = node => {
       const type = checker.getNonNullableType(checker.getTypeAtLocation(node));
-      return [type, ...(type.isUnion() ? type.types : [])].some(part => part.symbol === info.symbol);
+      return [type, ...(type.isUnion() ? type.types : [])].some(part => part.symbol && identity(part.symbol) === info.symbol);
     };
     let confined = true;
     for (const module of modules.keys()) {
@@ -6119,14 +6247,14 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
           || ts.isMethodDeclaration(node.parent) || ts.isImportSpecifier(node.parent) || ts.isNewExpression(node.parent))
           && node.parent.name === node || value && ts.isNewExpression(node.parent) && node.parent.expression === node;
         // The class name itself (a type reference, or the callee of `new`) is not a value.
-        const className = ts.isIdentifier(node) && checker.getSymbolAtLocation(node) === info.symbol;
+        const className = ts.isIdentifier(node) && identity(checker.getSymbolAtLocation(node)) === info.symbol;
         if (value && !declarationName && !className && ofClass(node)) {
           let use = node;
           while (ts.isParenthesizedExpression(use.parent) || ts.isNonNullExpression(use.parent)) use = use.parent;
           const parent = use.parent;
           let ok = ts.isPropertyAccessExpression(parent) && parent.expression === use;
           if (ts.isCallExpression(parent) && parent.arguments.includes(use)) {
-            const declaration = checker.getResolvedSignature(parent)?.declaration;
+            const declaration = identity(checker.getResolvedSignature(parent)?.declaration);
             ok = Boolean(declaration) && modules.has(declaration.getSourceFile());
           }
           if (ts.isNewExpression(use)) {
@@ -6441,6 +6569,10 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
       for (const [index, field] of fields.entries()) {
         const item = materialize(tupleOf(type) ? value[index] : value[field.name], field.type, node, depth + 1);
         if (!item) return undefined;
+        if (!tupleOf(type) && mayBeUndefined(field.type)) {
+          notePresence(presenceKey(type, field.name), !Object.hasOwn(value, field.name) ? { facts: ['missing'], edges: [] }
+            : value[field.name] === undefined ? { facts: ['undefined'], edges: [], site: node } : { facts: [], edges: [] }, node);
+        }
         values.push(item);
       }
       return { kind: 'recordliteral', type, fields: values };
@@ -6514,6 +6646,7 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
     }
   }
 
+  decideSpreads();
   // Only records the emitted code names, directly or through other records' fields.
   const named = text => [...text.matchAll(/record<([A-Za-z0-9]+)>/gu)].map(match => match[1]);
   const classIr = [...(errorRoot ? [errorRoot] : []), ...classList].map(info => ({ name: info.name,

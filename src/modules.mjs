@@ -15,8 +15,8 @@ function matchesAlias(path, pattern) {
     && path.length >= pattern.length - 1;
 }
 
-export function discoverModules(source, program, project, allowPackages, fail, compilePackages = []) {
-  const checker = program.getTypeChecker();
+export function discoverModules(source, program, project, allowPackages, fail, compilePackages = [], units) {
+  const checker = units ? units.checker : program.getTypeChecker();
   const { paths } = program.getCompilerOptions();
   const packages = allowlistedPackages(program, project, allowPackages);
   const numbers = new Map();
@@ -36,6 +36,24 @@ export function discoverModules(source, program, project, allowPackages, fail, c
     const target = checker.getSymbolAtLocation(specifier)?.declarations?.find(ts.isSourceFile);
     const reject = message => fail(specifier, message + ': ' + name);
     const relative = relativePath.test(name);
+    const from = units?.packageOf(owner.getSourceFile());
+    const into = target && units?.packageOf(target);
+    if (from || into) {
+      // A TypeScript package compiled from its own source (--package-source): the program
+      // imports it through its declaration surface (the checker maps that to the package's
+      // source), and the package imports only its own files, by relative paths.
+      if (from && (from !== into || !relative)) reject(`a package compiled from source imports only its own files (${from.name})`);
+      if (!target || target.isDeclarationFile || !/\.(?:ts|mts|cts)$/u.test(target.fileName)) {
+        reject('package dependency must resolve to TypeScript source');
+      }
+      if (!require && target.fileName.endsWith('.cts')) {
+        reject('ESM loading of CommonJS is unsupported; use a static TypeScript import = require');
+      }
+      if (pending.has(target)) fail(specifier, 'cyclic value imports/re-exports are unsupported: ' + name);
+      dependencies.set(specifier, target);
+      visit(target);
+      return;
+    }
     if (target && isCompiledPackageFile(target)) {
       // A JavaScript package compiled from source (--compile-package), already checked.
       if (!(relative && isCompiledPackageFile(owner.getSourceFile())) && !compilePackages.includes(name)) {
