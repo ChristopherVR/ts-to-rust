@@ -288,6 +288,19 @@ export function emitPackage(model, types, rootNames, { errors, memberNames } = {
   }
 
   // ---- Classes ----
+  // A derived constructor function that never calls its non-trivial base constructor.
+  function skipsBase(info) {
+    if (!info.base || info.superCall) return false;
+    for (let current = info.base; current; current = current.base) {
+      if (current.decl.parameters.length || current.decl.body.statements.length) return true;
+    }
+    return false;
+  }
+  // Whether a class's constructor assigns prototype data of fields moved onto a base.
+  function basePrologue(info) {
+    return [...info.members].some(([key, member]) => member.kind === 'data'
+      && types.declaringClass(info, key) !== info && types.isHoisted(types.declaringClass(info, key), key));
+  }
   function emitClass(info, out, classRef, typed) {
     const source = info.decl.getSourceFile();
     if (info.failures?.length) jsFail(info.failures[0].node, info.failures[0].message);
@@ -357,12 +370,30 @@ export function emitPackage(model, types, rootNames, { errors, memberNames } = {
       edits.push({ pos: ctor.body.getStart(source) + 1, end: ctor.body.getStart(source) + 1, text: ' super();' });
     }
     if (info.base && !info.superCall) {
-      let emptyBase = true;
-      for (let current = info.base; current; current = current.base) {
-        if (current.decl.parameters.length || current.decl.body.statements.length) emptyBase = false;
+      if (!skipsBase(info)) {
+        edits.push({ pos: ctor.body.getStart(source) + 1, end: ctor.body.getStart(source) + 1, text: ' super();' });
+      } else {
+        // JavaScript never runs the base constructor here: the base skips its own body.
+        if (info.base.base || info.base.extendsError || basePrologue(info.base)) {
+          jsFail(ctor, 'a derived constructor function must call its base constructor (Base.call(this, ...))');
+        }
+        const args = [...info.base.decl.parameters.map(() => 'undefined'), 'true'];
+        edits.push({ pos: ctor.body.getStart(source) + 1, end: ctor.body.getStart(source) + 1, text: ` super(${args.join(', ')});` });
       }
-      if (!emptyBase) jsFail(ctor, 'a derived constructor function must call its base constructor (Base.call(this, ...))');
-      edits.push({ pos: ctor.body.getStart(source) + 1, end: ctor.body.getStart(source) + 1, text: ' super();' });
+    }
+    // A base constructor that a subclass skips takes a flag that skips its body.
+    if ([...model.classes.values()].some(sub => sub.base === info && skipsBase(sub))) {
+      const statements = ctor.body.statements;
+      if (statements.length === 1 && ts.isIfStatement(statements[0]) && !statements[0].elseStatement) {
+        // One `if` without `else`: conjoin its condition rather than nest it.
+        const condition = statements[0].expression;
+        edits.push({ pos: condition.getStart(source), end: condition.getStart(source), text: '__tsr_skipBody === undefined && (' });
+        edits.push({ pos: condition.end, end: condition.end, text: ')', after: true });
+      } else {
+        edits.push({ pos: ctor.body.getStart(source) + 1, end: ctor.body.getStart(source) + 1, text: ' if (__tsr_skipBody === undefined) {', after: true });
+        edits.push({ pos: ctor.body.end - 1, end: ctor.body.end - 1, text: '}' });
+      }
+      params.push('__tsr_skipBody?: boolean');
     }
     if (info.superCall) {
       const call = info.superCall.call;

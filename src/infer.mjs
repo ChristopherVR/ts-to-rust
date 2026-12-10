@@ -287,9 +287,17 @@ export function inferTypes(model, { seeds } = {}) {
   // top-level statements of each constructor. Others may be read before they are written, as
   // `undefined`.
   const definite = new Map();
+  function skipsBase(info) {
+    if (!info.base || info.superCall) return false;
+    for (let current = info.base; current; current = current.base) {
+      if (current.decl.parameters.length || current.decl.body.statements.length) return true;
+    }
+    return false;
+  }
   function definitelyAssigned(info) {
     if (definite.has(info)) return definite.get(info);
-    const names = new Set(info.base ? definitelyAssigned(info.base) : []);
+    // A derived constructor that never calls its base constructor does not run its assignments.
+    const names = new Set(info.base && !skipsBase(info) ? definitelyAssigned(info.base) : []);
     for (const [key, member] of info.members) if (member.kind === 'data') names.add(key);
     for (const statement of info.decl.body.statements) {
       const expression = ts.isExpressionStatement(statement) && strip(statement.expression);
@@ -302,6 +310,10 @@ export function inferTypes(model, { seeds } = {}) {
     }
     definite.set(info, names);
     return names;
+  }
+  for (const info of classes.values()) {
+    // The base constructor a subclass skips runs with no arguments (and skips its body).
+    if (skipsBase(info)) for (const parameter of info.base.decl.parameters) add(paramSlot(parameter), ['undefined']);
   }
   for (const info of classes.values()) {
     const assigned = definitelyAssigned(info);
@@ -902,6 +914,20 @@ export function inferTypes(model, { seeds } = {}) {
     }
   }
 
+  // The facts a value can have when it is truthy: `x && y` is then a truthy `y`, `x || y` a
+  // truthy `x` or a truthy `y`, and a comparison `true`.
+  function truthyFacts(node, facts, context) {
+    node = strip(node);
+    if (ts.isBinaryExpression(node)) {
+      const operator = node.operatorToken.kind;
+      if (operator === K.AmpersandAmpersandToken) return truthyFacts(node.right, typeOf(node.right, context), context);
+      if (operator === K.BarBarToken) {
+        return [...truthyFacts(node.left, typeOf(node.left, context), context), ...truthyFacts(node.right, typeOf(node.right, context), context)];
+      }
+    }
+    return facts.filter(fact => !isEmpty(fact));
+  }
+
   function binary(node, context) {
     const operator = node.operatorToken.kind;
     if (operator === K.EqualsToken) {
@@ -934,13 +960,8 @@ export function inferTypes(model, { seeds } = {}) {
       // `a && b` is `b` or a falsy `a`: an empty value, `false`, `0`/`NaN` or `''`.
       case K.AmpersandAmpersandToken:
         return right.length ? [...right, ...left.filter(f => isEmpty(f) || PRIMITIVES.includes(f))] : [];
-      // `a || b` is a truthy `a` or `b`. A truthy `x && y` is a truthy `y`.
-      case K.BarBarToken: {
-        const and = strip(node.left);
-        const truthy = ts.isBinaryExpression(and) && and.operatorToken.kind === K.AmpersandAmpersandToken
-          ? typeOf(and.right, context) : left;
-        return [...truthy.filter(f => !isEmpty(f)), ...right];
-      }
+      // `a || b` is a truthy `a` or `b`.
+      case K.BarBarToken: return [...truthyFacts(node.left, left, context), ...right];
       case K.QuestionQuestionToken: return [...left.filter(f => f !== 'null' && f !== 'undefined'), ...right];
       case K.CommaToken: return right;
       default: return ['boolean'];

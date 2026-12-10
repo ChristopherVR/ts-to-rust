@@ -397,7 +397,8 @@ export function main(): string {
 
 // Flow narrowing in inference (`typeof`, `!= null`, truthiness and early exits),
 // `var`s hoisted to the top of their function, and class members the program never names
-// left out (`Box.prototype.spread` uses `arguments`, which does not compile).
+// left out (`Box.prototype.spread` uses `arguments`, which does not compile), and a derived
+// constructor function that skips its base constructor.
 const flow = name => ({ [name]: {
   'package.json': JSON.stringify({ name, version: '1.0.0', main: 'index.js', types: 'index.d.ts' }),
   'index.d.ts': 'export declare function run(): string;\nexport declare class Box { constructor(v: number); get(): number; }\n',
@@ -431,7 +432,19 @@ const flow = name => ({ [name]: {
     '};',
     'function run() {',
     "\treturn join(null, 'x') + ' ' + join('y', 'z') + ' ' + join('w', null) + ' ' + pick(null, 'b') + ' ' + pick('a', 'b')",
-    "\t\t+ ' ' + twice(1) + ' ' + twice(3);",
+    "\t\t+ ' ' + twice(1) + ' ' + twice(3) + ' ' + new Leaf(7).size + ' ' + guarded();",
+    '}',
+    // A derived constructor that never runs its base constructor (which would throw here).
+    'function Base(key) {',
+    "\tif (key !== 1) throw new TypeError('Illegal constructor');",
+    '}',
+    'function Leaf(size) {',
+    '\tthis.size = size;',
+    '}',
+    'Leaf.prototype = Object.create(Base.prototype);',
+    'Leaf.prototype.constructor = Leaf;',
+    'function guarded() {',
+    "\treturn new Base(1) instanceof Base ? 'base' : 'none';",
     '}',
     'module.exports = { run: run, Box: Box };',
   ].join('\n'),
@@ -442,7 +455,11 @@ test('flow narrowing, hoisted vars and member tree shaking match JavaScript', as
 import { run, Box } from 'flow';
 
 export function main(): string {
-  return run() + ' ' + new Box(4).get();
+  try {
+    return run() + ' ' + new Box(4).get();
+  } catch (e) {
+    return String(e);
+  }
 }
 `, ['--compile-package', 'flow']);
 });

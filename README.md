@@ -107,7 +107,9 @@ It then
    program names it, or reachable package code reads, writes or calls a property of that name on
    a receiver that may be a package object (receivers inferred to be strings, arrays, records or
    other values do not count), or uses the name as a string. Constructor functions become `class`
-   declarations with typed fields and members. `var` becomes `let`/`const` where every use is
+   declarations with typed fields and members; a derived constructor function that never calls its
+   base constructor passes a flag (`super(undefined, ..., true)`) that skips the base body, as
+   JavaScript never runs it. `var` becomes `let`/`const` where every use is
    inside its block and no closure captures a loop variable; otherwise every `var` of that
    function is declared with `let` at the top of its body (with an `undefined` initial value when
    its type includes it, else relying on the checker's definite assignment analysis) and each
@@ -128,7 +130,7 @@ with what Node builds). For a program building a DOM and serializing it, what re
 JavaScript polymorphism: `number | string` and `boolean | string` parameters, array-likes
 (`NodeList` instances indexed as `this[i]` and passed to `Array.prototype.find.call`),
 `Object.prototype.hasOwnProperty.call`, the `walkDOM` helper (a function given properties whose
-context argument differs per caller), derived constructors that skip their base constructor,
+context argument differs per caller), helpers shared by unrelated callers (`assign`, `find`),
 and values that are both `null` and `undefined`.
 
 ## Native source frontend
