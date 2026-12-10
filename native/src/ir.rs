@@ -5,87 +5,28 @@ use std::fmt;
 #[serde(deny_unknown_fields)]
 pub(crate) struct Module {
     pub version: u32,
+    #[serde(default)]
+    pub records: Vec<Record>,
     pub items: Vec<Item>,
 }
 
-#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq)]
-#[serde(rename_all = "lowercase")]
-pub(crate) enum Scalar {
-    F64,
-    Bool,
-    Bytes,
-    DataView,
-    OptionalNumber,
-    Text,
-    #[serde(rename = "optionaltext")]
-    OptionalText,
-    /// `number[]` / `readonly number[]`: an owned `Vec` in locals and results, a borrowed
-    /// slice in parameters.
-    #[serde(rename = "array:f64")]
-    NumberArray,
-    #[serde(rename = "array:bool")]
-    BoolArray,
-    #[serde(rename = "array:text")]
-    TextArray,
+pub(crate) use crate::types::Scalar;
+
+/// A TypeScript object type lowered to a Rust struct. Records are values: reading one
+/// copies it, so the compiler never lets JavaScript object identity become observable.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Record {
+    pub name: String,
+    pub fields: Vec<Field>,
 }
 
-impl Scalar {
-    /// The element type of an array.
-    pub(crate) fn element(self) -> Option<Self> {
-        match self {
-            Self::NumberArray => Some(Self::F64),
-            Self::BoolArray => Some(Self::Bool),
-            Self::TextArray => Some(Self::Text),
-            _ => None,
-        }
-    }
-
-    /// What a JavaScript index read of this array produces under `noUncheckedIndexedAccess`.
-    pub(crate) fn optional_element(self) -> Option<Self> {
-        match self {
-            Self::NumberArray => Some(Self::OptionalNumber),
-            Self::TextArray => Some(Self::OptionalText),
-            _ => None,
-        }
-    }
-
-    /// The defined value of an optional.
-    pub(crate) fn defined(self) -> Option<Self> {
-        match self {
-            Self::OptionalNumber => Some(Self::F64),
-            Self::OptionalText => Some(Self::Text),
-            _ => None,
-        }
-    }
-
-    /// Values that Rust moves rather than copies.
-    pub(crate) fn is_owned(self) -> bool {
-        matches!(
-            self,
-            Self::Text | Self::OptionalText | Self::NumberArray | Self::BoolArray | Self::TextArray
-        )
-    }
-
-    /// The borrowed slice type an array parameter uses.
-    pub(crate) fn slice(self) -> Option<String> {
-        self.element().map(|element| format!("&[{element}]"))
-    }
-}
-
-impl fmt::Display for Scalar {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(match self {
-            Self::F64 => "f64",
-            Self::Bool => "bool",
-            Self::Bytes | Self::DataView => "&[::core::primitive::u8]",
-            Self::OptionalNumber => "::core::option::Option<f64>",
-            Self::Text => "::std::vec::Vec<::core::primitive::u16>",
-            Self::OptionalText => "::core::option::Option<::std::vec::Vec<::core::primitive::u16>>",
-            Self::NumberArray => "::std::vec::Vec<f64>",
-            Self::BoolArray => "::std::vec::Vec<bool>",
-            Self::TextArray => "::std::vec::Vec<::std::vec::Vec<::core::primitive::u16>>",
-        })
-    }
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Field {
+    pub name: String,
+    #[serde(rename = "type")]
+    pub ty: Scalar,
 }
 
 #[derive(Debug, Deserialize)]
@@ -113,6 +54,10 @@ pub(crate) struct Parameter {
     pub name: String,
     #[serde(rename = "type")]
     pub ty: Scalar,
+    /// A JavaScript default: the parameter is optional to callers, and `undefined` (None)
+    /// takes this value before the body runs.
+    #[serde(default)]
+    pub default: Option<Expr>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -255,6 +200,30 @@ pub(crate) enum Expr {
     /// The defined value of an optional that TypeScript narrowed, or a non-null assertion.
     Unwrap {
         value: Box<Expr>,
+    },
+    /// `undefined` where an optional of `type` is expected.
+    Undefined {
+        #[serde(rename = "type")]
+        ty: Scalar,
+    },
+    /// A defined value flowing into an optional.
+    Some {
+        value: Box<Expr>,
+    },
+    /// An object literal of a record type: every field, in declaration order.
+    RecordLiteral {
+        #[serde(rename = "type")]
+        ty: Scalar,
+        fields: Vec<Expr>,
+    },
+    /// The last use of an owned local array, moved into a value such as a record field.
+    Move {
+        name: String,
+    },
+    /// `input.name` on a record.
+    Field {
+        input: Box<Expr>,
+        name: String,
     },
 }
 

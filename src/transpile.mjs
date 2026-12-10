@@ -23,6 +23,14 @@ const decoderLabels = new Map([['utf-8', 'utf8'], ['utf-16le', 'utf16le'], ['utf
 const extrema = new Set(['min', 'max']);
 const commonJsWrapperBindings = new Set(['exports', 'module', 'require', '__filename', '__dirname', 'Object']);
 
+// Type spellings shared with the native emitter (see native/src/types.rs).
+const arrayOf = type => `array<${type}>`;
+const elementOf = type => /^array<(.*)>$/u.exec(type ?? '')?.[1] ?? /^array:(.*)$/u.exec(type ?? '')?.[1];
+const optionalOf = type => type === 'f64' ? 'optionalnumber' : type === 'text' ? 'optionaltext' : `optional<${type}>`;
+const definedOf = type => type === 'optionalnumber' ? 'f64' : type === 'optionaltext' ? 'text'
+  : /^optional<(.*)>$/u.exec(type ?? '')?.[1];
+const recordOf = type => /^record<(.*)>$/u.exec(type ?? '')?.[1];
+
 function fail(node, message) {
   const source = node.getSourceFile();
   const { line, character } = source.getLineAndCharacterOfPosition(node.getStart(source));
@@ -155,7 +163,8 @@ export function analyzeSource(source, program, project, { allowPackages = [] } =
 
   function bindLocal(node, value, locals) {
     const symbol = checker.getSymbolAtLocation(node);
-    const name = nameOf(node);
+    // Locals are not public API, so a Rust keyword (`box`, `type`, ...) gains a trailing `_`.
+    const name = ts.isIdentifier(node) && RESERVED.has(node.text) && node.text !== '_' ? node.text + '_' : nameOf(node);
     if (!symbol || locals.has(symbol)) fail(node, 'duplicate or unresolved binding: ' + name);
     // Rust can interpret a local binding as a same-named module constant pattern.
     if ([...symbols.values(), ...funcs.values(), ...locals.values()].some(candidate => candidate.name === name)) {
@@ -182,17 +191,63 @@ export function analyzeSource(source, program, project, { allowPackages = [] } =
     return name;
   }
 
-  // `T[]`, `readonly T[]`, `Array<T>` and `ReadonlyArray<T>` of numbers, booleans or strings.
-  function arrayAnnotation(annotation) {
-    if (!annotation) return undefined;
-    const syntactic = ts.isArrayTypeNode(annotation)
-      || ts.isTypeOperatorNode(annotation) && annotation.operator === K.ReadonlyKeyword && ts.isArrayTypeNode(annotation.type)
-      || ts.isTypeReferenceNode(annotation) && ts.isIdentifier(annotation.typeName)
-        && ['Array', 'ReadonlyArray'].includes(annotation.typeName.text);
-    if (!syntactic) return undefined;
-    const type = valueType(checker.getTypeFromTypeNode(annotation));
-    if (!type?.startsWith('array:')) fail(annotation, 'arrays must hold numbers, booleans or strings');
-    return type;
+  // A TypeScript object type that is plain data becomes a record (a Rust struct). Records with
+  // the same fields share one struct, mirroring TypeScript's structural typing; a named
+  // interface or alias lends its name.
+  const recordsByType = new Map();
+  const recordsByShape = new Map();
+  const recordNames = new Set();
+  const recordList = [];
+  function recordType(type) {
+    if (recordsByType.has(type)) return recordsByType.get(type);
+    const F = ts.TypeFlags;
+    if (!(type.flags & F.Object) || checker.isArrayType(type) || checker.isTupleType(type)
+        || type.getCallSignatures().length || type.getConstructSignatures().length
+        || checker.getIndexInfosOfType(type).length) return undefined;
+    const declarations = (type.aliasSymbol ?? type.symbol)?.declarations ?? [];
+    if (declarations.some(decl => program.isSourceFileDefaultLibrary(decl.getSourceFile())
+        || ts.isClassDeclaration(decl) || ts.isClassExpression(decl))) return undefined;
+    const properties = checker.getPropertiesOfType(type);
+    if (!properties.length) return undefined;
+    const pending = { name: undefined };
+    recordsByType.set(type, undefined);
+    const fields = [];
+    for (const property of properties) {
+      if (property.flags & (ts.SymbolFlags.Method | ts.SymbolFlags.Accessor)
+          || !/^[A-Za-z_][A-Za-z0-9_]*$/u.test(property.name) || RESERVED.has(property.name)) {
+        recordsByType.delete(type);
+        return undefined;
+      }
+      let field = valueType(checker.getTypeOfSymbol(property));
+      if (field && property.flags & ts.SymbolFlags.Optional && !definedOf(field)) field = optionalOf(field);
+      if (!field || field === 'bytes' || field === 'dataview') {
+        recordsByType.delete(type);
+        return undefined;
+      }
+      fields.push({ name: property.name, type: field });
+    }
+    const shape = JSON.stringify(fields.map(f => [f.name, f.type]).sort());
+    let record = recordsByShape.get(shape);
+    if (!record) {
+      const source = type.aliasSymbol?.name ?? (type.symbol && !type.symbol.name.startsWith('__') ? type.symbol.name : 'Record');
+      let base = source.replace(/[^A-Za-z0-9]/gu, '');
+      base = /^[A-Za-z]/u.test(base) ? base[0].toUpperCase() + base.slice(1) : 'Record' + base;
+      let name = base;
+      for (let n = 2; recordNames.has(name); n++) name = base + n;
+      recordNames.add(name);
+      record = { name, fields };
+      recordsByShape.set(shape, record);
+      recordList.push(record);
+    }
+    pending.name = record.name;
+    const result = 'record<' + record.name + '>';
+    recordsByType.set(type, result);
+    return result;
+  }
+
+  function recordFields(type) {
+    const name = recordOf(type);
+    return name && recordList.find(record => record.name === name).fields;
   }
 
   // The compiler type of a checked TypeScript type, or undefined when it has none.
@@ -201,19 +256,104 @@ export function analyzeSource(source, program, project, { allowPackages = [] } =
     if (type.flags & (F.Number | F.NumberLiteral) && !(type.flags & F.EnumLiteral)) return 'f64';
     if (type.flags & (F.Boolean | F.BooleanLiteral)) return 'bool';
     if (type.flags & (F.String | F.StringLiteral)) return 'text';
+    if (checker.isTupleType(type)) {
+      // `as const` arrays are readonly tuples; a homogeneous one is an array.
+      const elements = new Set(checker.getTypeArguments(type).map(valueType));
+      const [element] = elements;
+      return elements.size === 1 && element && !definedOf(element) && element !== 'bytes' && element !== 'dataview'
+        ? arrayOf(element) : undefined;
+    }
     if (checker.isArrayType(type)) {
       const element = valueType(checker.getTypeArguments(type)[0]);
-      return ['f64', 'bool', 'text'].includes(element) ? 'array:' + element : undefined;
+      return element && !definedOf(element) && element !== 'bytes' && element !== 'dataview' ? arrayOf(element) : undefined;
     }
     if (type.isUnion()) {
       const defined = type.types.filter(part => !(part.flags & F.Undefined));
-      const types = new Set(defined.map(valueType));
+      // `boolean` is the union `true | false`.
+      const types = new Set(defined.map(part => part.flags & F.BooleanLiteral ? 'bool' : valueType(part)));
       if (types.size !== 1) return undefined;
       const [only] = types;
-      if (defined.length === type.types.length) return only;
-      return only === 'f64' ? 'optionalnumber' : only === 'text' ? 'optionaltext' : undefined;
+      if (!only || defined.length === type.types.length) return only;
+      return definedOf(only) || only === 'bytes' || only === 'dataview' ? undefined : optionalOf(only);
     }
-    return undefined;
+    const bytes = type.symbol?.name;
+    if ((bytes === 'Uint8Array' || bytes === 'DataView') && type.symbol.declarations?.every(
+      decl => program.isSourceFileDefaultLibrary(decl.getSourceFile()))) return bytes === 'DataView' ? 'dataview' : 'bytes';
+    return recordType(type);
+  }
+
+  // Convert a lowered value to `target` where TypeScript allows it: a defined value into an
+  // optional, or `undefined` into an optional.
+  function coerce(value, target, node) {
+    if (value.type === target) return value.ir;
+    if (value.type === 'undefined' && definedOf(target)) return { kind: 'undefined', type: target };
+    if (definedOf(target) === value.type) return { kind: 'some', value: value.ir };
+    fail(node, `expected ${target}, got ${value.type === 'undefined' ? 'undefined' : value.type}`);
+  }
+
+  // An array local placed into a value (record field, array element, pushed item) moves there.
+  // That is only invisible to the program if the local is never used again, and the move is
+  // not repeated by a loop the local outlives. A borrowed parameter cannot be given away.
+  function owned(value, node, symbol) {
+    if (value.ir?.kind !== 'variable' || !elementOf(value.type)) return value;
+    while (ts.isParenthesizedExpression(node)) node = node.expression;
+    symbol ??= checker.getSymbolAtLocation(node);
+    // Shared module data never changes, so the emitter copies it instead.
+    if (symbols.get(canonical(symbol))?.data) return value;
+    const declaration = symbol?.valueDeclaration;
+    if (!declaration || ts.isParameter(declaration)) {
+      fail(node, 'a borrowed array parameter cannot be stored in a value; build a local array');
+    }
+    let later = false;
+    (function scan(child) {
+      if (later) return;
+      const referenced = ts.isShorthandPropertyAssignment(child.parent) && child.parent.name === child
+        ? checker.getShorthandAssignmentValueSymbol(child.parent) : checker.getSymbolAtLocation(child);
+      if (ts.isIdentifier(child) && child.pos > node.pos && referenced === symbol) later = true;
+      else ts.forEachChild(child, scan);
+    })(currentFunction);
+    if (later) fail(node, 'an array stored in a value cannot be used afterwards (JavaScript would share it)');
+    for (let parent = node.parent; parent && parent !== currentFunction; parent = parent.parent) {
+      if (ts.isIterationStatement(parent, false) && !(declaration.pos >= parent.pos && declaration.end <= parent.end)) {
+        fail(node, 'an array declared outside a loop cannot be stored in a value inside it');
+      }
+    }
+    return { type: value.type, ir: { kind: 'move', name: value.ir.name } };
+  }
+
+  // Module data: object and array literals of literals, other module constants and
+  // arithmetic. Lowered to a lazily built shared static; never calls or other effects.
+  function stripAssertions(node) {
+    while (ts.isParenthesizedExpression(node) || ts.isAsExpression(node) || ts.isSatisfiesExpression(node)
+        || ts.isTypeAssertionExpression(node)) node = node.expression;
+    return node;
+  }
+  function isDataInitializer(node) {
+    node = node && stripAssertions(node);
+    return Boolean(node) && (ts.isObjectLiteralExpression(node) || ts.isArrayLiteralExpression(node));
+  }
+  function validateData(node) {
+    node = stripAssertions(node);
+    if (ts.isNumericLiteral(node) || ts.isStringLiteral(node) || ts.isNoSubstitutionTemplateLiteral(node)
+        || node.kind === K.TrueKeyword || node.kind === K.FalseKeyword || ts.isIdentifier(node)) return;
+    if (ts.isPrefixUnaryExpression(node) && node.operator === K.MinusToken) return validateData(node.operand);
+    if (ts.isBinaryExpression(node) && (arithmetic.has(node.operatorToken.kind) || bitwise.has(node.operatorToken.kind))) {
+      validateData(node.left);
+      return validateData(node.right);
+    }
+    if (ts.isPropertyAccessExpression(node) && !node.questionDotToken) return validateData(node.expression);
+    if (ts.isArrayLiteralExpression(node)) return node.elements.forEach(validateData);
+    if (ts.isObjectLiteralExpression(node)) {
+      return node.properties.forEach(property => {
+        if (ts.isPropertyAssignment(property)) validateData(property.initializer);
+        else if (!ts.isShorthandPropertyAssignment(property)) fail(property, 'module data supports plain properties only');
+      });
+    }
+    fail(node, 'module data initializers only support literals, other constants and arithmetic: ' + K[node.kind]);
+  }
+
+  function typeName(type) {
+    return checker.typeToString(type).slice(0, 80);
   }
 
   function isUndefined(node) {
@@ -229,27 +369,35 @@ export function analyzeSource(source, program, project, { allowPackages = [] } =
         || implementation.asteriskToken || implementation.modifiers?.some(modifier => modifier.kind !== K.ExportKeyword)) {
       fail(implementation, 'expected a named, synchronous, non-generic function implementation');
     }
+    const defaults = [];
     const params = implementation.parameters.map(parameter => {
-      if (parameter.modifiers?.length || parameter.dotDotDotToken || parameter.initializer
-          || parameter.questionToken || !ts.isIdentifier(parameter.name) || parameter.name.text === 'this') {
-        fail(parameter, 'only required named scalar parameters are supported');
+      if (parameter.modifiers?.length || parameter.dotDotDotToken
+          || !ts.isIdentifier(parameter.name) || parameter.name.text === 'this') {
+        fail(parameter, 'only named parameters without rest or modifiers are supported');
       }
-      const annotation = parameter.type;
-      if (annotation && ts.isTypeReferenceNode(annotation) && ts.isIdentifier(annotation.typeName)
-          && ['Uint8Array', 'DataView'].includes(annotation.typeName.text) && !annotation.typeArguments?.length
-          && checker.getSymbolAtLocation(annotation.typeName)?.declarations?.every(
-            decl => program.isSourceFileDefaultLibrary(decl.getSourceFile())
-          )) return annotation.typeName.text === 'DataView' ? 'dataview' : 'bytes';
-      const array = arrayAnnotation(annotation);
-      if (array) return array;
-      return annotation?.kind === K.StringKeyword ? 'text' : scalarAnnotation(annotation, parameter);
+      const type = valueType(checker.getTypeAtLocation(parameter));
+      if (!type) fail(parameter, 'unsupported parameter type: ' + typeName(checker.getTypeAtLocation(parameter)));
+      defaults.push(Boolean(parameter.initializer));
+      if (parameter.initializer) {
+        const external = definedOf(type) ? type : optionalOf(type);
+        if (!external || definedOf(type)) fail(parameter, 'a defaulted parameter must have a defined type');
+        return external;
+      }
+      return type;
     });
+    const signature = checker.getSignatureFromDeclaration(implementation);
+    const returned = signature && checker.getReturnTypeOfSignature(signature);
+    const result = returned && valueType(returned);
+    if (!result || result === 'bytes' || result === 'dataview') {
+      fail(implementation.type ?? implementation, 'unsupported result type: ' + (returned ? typeName(returned) : 'unknown'));
+    }
     const module = owner.getSourceFile();
     const name = moduleBindingName(nameNode);
     const binding = {
       name: module === source ? name : '__tsr_m' + moduleIndex + '_' + name,
-      module, params, exported, result: implementation.type?.kind === K.StringKeyword
-        ? 'text' : arrayAnnotation(implementation.type) ?? scalarAnnotation(implementation.type, implementation),
+      module, params, defaults, exported, result,
+      optional: params.map((type, index) => defaults[index]
+        || Boolean(definedOf(type)) && params.slice(index).every(later => definedOf(later))),
     };
     declare(nameNode, binding, funcs);
     callables.set(owner, { binding, implementation });
@@ -303,6 +451,13 @@ export function analyzeSource(source, program, project, { allowPackages = [] } =
           }
           const name = moduleBindingName(declaration.name);
           const binding = { declaration, name, module, exported: publicBinding };
+          if (isDataInitializer(declaration.initializer)) {
+            const type = valueType(checker.getTypeAtLocation(declaration.name));
+            if (!type || ['f64', 'bool', 'text', 'bytes', 'dataview'].includes(type)) {
+              fail(declaration, 'unsupported module constant type: ' + typeName(checker.getTypeAtLocation(declaration.name)));
+            }
+            Object.assign(binding, { data: true, type, irName: root ? name : '__tsr_m' + index + '_' + name });
+          }
           declare(declaration.name, binding, symbols);
           constants.set(declaration, binding);
         }
@@ -331,7 +486,7 @@ export function analyzeSource(source, program, project, { allowPackages = [] } =
           fail(node, 'module initializer reads a constant before its declaration');
         }
         const value = checkedConstant(referenced);
-        return { type: value.type, value: value.value };
+        return { type: value.type, value: value.value, units: value.units };
       }
       if (ts.isPrefixUnaryExpression(node) && node.operator === K.MinusToken) {
         return foldNumber(node, -numberValue(node.operand));
@@ -348,6 +503,9 @@ export function analyzeSource(source, program, project, { allowPackages = [] } =
           default: fail(node, 'unsupported module arithmetic operator');
         }
       }
+      if (ts.isStringLiteral(node) || ts.isNoSubstitutionTemplateLiteral(node)) {
+        return { type: 'text', units: Array.from({ length: node.text.length }, (_, i) => node.text.charCodeAt(i)) };
+      }
       return leafLiteral(node);
     }
     function numberValue(node) {
@@ -361,13 +519,13 @@ export function analyzeSource(source, program, project, { allowPackages = [] } =
     }
     if (!owner.initializer) fail(owner, 'const must have an initializer');
     const literal = read(owner.initializer);
-    if (owner.type && scalarAnnotation(owner.type, owner) !== literal.type) {
+    if (owner.type && valueType(checker.getTypeFromTypeNode(owner.type)) !== literal.type) {
       fail(owner, 'constant annotation does not match the scalar initializer');
     }
     Object.assign(binding, literal);
     return binding;
   }
-  for (const binding of constants.values()) checkedConstant(binding);
+  for (const binding of constants.values()) if (!binding.data) checkedConstant(binding);
 
   function targetSymbol(node) {
     if (ts.isIdentifier(node)) {
@@ -400,31 +558,78 @@ export function analyzeSource(source, program, project, { allowPackages = [] } =
     if (ts.isElementAccessExpression(node) && !node.questionDotToken) {
       const input = expression(node.expression, locals);
       const index = expression(node.argumentExpression, locals);
-      if (index.type === 'f64' && (input.type === 'array:f64' || input.type === 'array:text')) {
-        return { type: input.type === 'array:f64' ? 'optionalnumber' : 'optionaltext',
-          ir: { kind: 'arrayat', input: input.ir, index: index.ir } };
+      if (index.type === 'f64' && elementOf(input.type)) {
+        return { type: optionalOf(elementOf(input.type)), ir: { kind: 'arrayat', input: input.ir, index: index.ir } };
       }
       if (input.type !== 'bytes' || index.type !== 'f64') fail(node, 'expected a Uint8Array and a numeric index');
       return { type: 'optionalnumber', ir: { kind: 'byteat', input: input.ir, index: index.ir } };
     }
     if (ts.isArrayLiteralExpression(node)) {
-      const type = valueType(checker.getContextualType(node) ?? checker.getTypeAtLocation(node));
-      if (!type?.startsWith('array:')) fail(node, 'array literal needs a number, boolean or string element type; annotate it');
-      const element = type.slice('array:'.length);
+      const contextual = checker.getContextualType(node);
+      let type = contextual && valueType(contextual);
+      if (definedOf(type)) type = definedOf(type);
+      if (!elementOf(type)) type = valueType(checker.getTypeAtLocation(node));
+      if (!elementOf(type)) fail(node, 'array literal needs a supported element type; annotate it');
+      const element = elementOf(type);
       const items = node.elements.map(item => {
         if (ts.isSpreadElement(item) || ts.isOmittedExpression(item)) fail(item, 'array spreads and holes are unsupported');
-        const value = expression(item, locals);
-        if (value.type !== element) fail(item, 'array element must be ' + element);
-        return value.ir;
+        return coerce(owned(expression(item, locals), item), element, item);
       });
       return { type, ir: { kind: 'arrayliteral', type, items } };
     }
     if (ts.isNonNullExpression(node)) {
       const value = expression(node.expression, locals);
-      if (value.type === 'optionalnumber' || value.type === 'optionaltext') {
-        return { type: value.type === 'optionalnumber' ? 'f64' : 'text', ir: { kind: 'unwrap', value: value.ir } };
-      }
+      if (definedOf(value.type)) return { type: definedOf(value.type), ir: { kind: 'unwrap', value: value.ir } };
       return value;
+    }
+    if (isUndefined(node)) return { type: 'undefined', ir: null };
+    if (ts.isObjectLiteralExpression(node)) {
+      const contextual = checker.getContextualType(node);
+      let type = contextual && valueType(contextual);
+      if (definedOf(type)) type = definedOf(type);
+      if (!recordOf(type)) type = valueType(checker.getTypeAtLocation(node));
+      const fields = recordFields(type);
+      if (!fields) fail(node, 'object literal does not have a supported record type');
+      const given = new Map();
+      for (const property of node.properties) {
+        if (!(ts.isPropertyAssignment(property) || ts.isShorthandPropertyAssignment(property))
+            || !(ts.isIdentifier(property.name) || ts.isStringLiteral(property.name))) {
+          fail(property, 'object literals support plain and shorthand properties only');
+        }
+        if (given.has(property.name.text)) fail(property, 'repeated property');
+        given.set(property.name.text, property);
+      }
+      const values = fields.map(field => {
+        const property = given.get(field.name);
+        given.delete(field.name);
+        if (!property) {
+          if (definedOf(field.type)) return { kind: 'undefined', type: field.type };
+          fail(node, 'missing property ' + field.name);
+        }
+        if (ts.isShorthandPropertyAssignment(property)) {
+          // `{ name }` names the property; the value is the binding the checker resolves.
+          const symbol = checker.getShorthandAssignmentValueSymbol(property);
+          const local = symbol && locals.get(symbol);
+          if (!local) fail(property, 'shorthand property must name a local binding');
+          const value = { type: local.type, ir: { kind: 'variable', name: local.name } };
+          return coerce(owned(value, property.name, symbol), field.type, property);
+        }
+        return coerce(owned(expression(property.initializer, locals), property.initializer), field.type, property);
+      });
+      if (given.size) fail([...given.values()][0], 'property is not part of the record type');
+      return { type, ir: { kind: 'recordliteral', type, fields: values } };
+    }
+    if (ts.isPropertyAccessExpression(node) && !node.questionDotToken
+        && !(ts.isIdentifier(node.expression) && namespaceImports.has(checker.getSymbolAtLocation(node.expression)))
+        && recordOf(valueType(checker.getTypeAtLocation(node.expression)) ?? '')) {
+      const input = expression(node.expression, locals);
+      const field = recordFields(input.type)?.find(candidate => candidate.name === node.name.text);
+      if (!field) fail(node, 'unknown record field ' + node.name.text);
+      const read = { kind: 'field', input: input.ir, name: field.name };
+      // A narrowed optional field (records never change, so the narrowing holds).
+      const narrowed = definedOf(field.type) && valueType(checker.getTypeAtLocation(node));
+      if (narrowed && narrowed === definedOf(field.type)) return { type: narrowed, ir: { kind: 'unwrap', value: read } };
+      return { type: field.type, ir: read };
     }
     if (ts.isPropertyAccessExpression(node) && node.name.text === 'length' && !node.questionDotToken
         && !symbols.has(targetSymbol(node))) {
@@ -432,7 +637,7 @@ export function analyzeSource(source, program, project, { allowPackages = [] } =
       if (input.type === 'bytes' || input.type === 'text') {
         return { type: 'f64', ir: { kind: input.type === 'bytes' ? 'bytelength' : 'textlength', input: input.ir } };
       }
-      if (input.type.startsWith('array:')) return { type: 'f64', ir: { kind: 'arraylength', input: input.ir } };
+      if (elementOf(input.type)) return { type: 'f64', ir: { kind: 'arraylength', input: input.ir } };
     }
     if (ts.isIdentifier(node) || ts.isPropertyAccessExpression(node)) {
       const symbol = targetSymbol(node);
@@ -441,18 +646,23 @@ export function analyzeSource(source, program, project, { allowPackages = [] } =
         const read = { type: local.type, ir: { kind: 'variable', name: local.name } };
         // TypeScript proved this read of an optional local is defined (for example after an
         // `=== undefined` early return). Trust only narrowing of a declared `T | undefined`.
-        if ((local.type === 'optionalnumber' || local.type === 'optionaltext') && ts.isIdentifier(node)
+        if (definedOf(local.type) && ts.isIdentifier(node)
             && valueType(checker.getTypeOfSymbol(symbol)) === local.type) {
           const narrowed = valueType(checker.getTypeAtLocation(node));
-          if (narrowed === 'f64' || narrowed === 'text') return { type: narrowed, ir: { kind: 'unwrap', value: read.ir } };
+          if (narrowed === definedOf(local.type)) return { type: narrowed, ir: { kind: 'unwrap', value: read.ir } };
         }
         return read;
       }
       const binding = symbols.get(symbol);
       if (!binding) fail(node, 'unsupported expression; expected an initialized scalar binding or namespace constant');
+      if (binding.data) {
+        usedData.add(binding);
+        return { type: binding.type, ir: { kind: 'variable', name: binding.irName } };
+      }
       const useLocalConstant = binding.module === source && node.getSourceFile() === source
         && ts.isIdentifier(node) && checker.getSymbolAtLocation(node) === symbol;
-            const literal = { kind: 'literal', type: binding.type, value: binding.value };
+            const literal = binding.type === 'text' ? { kind: 'textliteral', units: binding.units }
+        : { kind: 'literal', type: binding.type, value: binding.value };
       return { type: binding.type, ir: useLocalConstant ? { kind: 'variable', name: binding.name }
         : { kind: 'group', value: literal } };
     }
@@ -474,6 +684,14 @@ export function analyzeSource(source, program, project, { allowPackages = [] } =
       return { type: 'dataview', ir: { kind: 'dataview', input: input.ir } };
     }
     if (ts.isParenthesizedExpression(node)) return expression(node.expression, locals);
+    if (ts.isAsExpression(node) || ts.isSatisfiesExpression(node) || ts.isTypeAssertionExpression(node)) {
+      // Type assertions are erased at runtime; the value must already have a compatible type.
+      const value = expression(node.expression, locals);
+      if (ts.isAsExpression(node) && ts.isConstTypeReference(node.type) || ts.isSatisfiesExpression(node)) return value;
+      const target = valueType(checker.getTypeAtLocation(node));
+      if (!target) fail(node, 'unsupported type assertion');
+      return { type: target, ir: coerce(value, target, node) };
+    }
     if (ts.isPrefixUnaryExpression(node)) {
       const arg = expression(node.operand, locals);
       if (node.operator === K.MinusToken && arg.type === 'f64') return { type: arg.type, ir: { kind: 'unary', op: '-', value: arg.ir } };
@@ -484,7 +702,7 @@ export function analyzeSource(source, program, project, { allowPackages = [] } =
     if (ts.isBinaryExpression(node) && strictEquality.has(node.operatorToken.kind)
         && (isUndefined(node.left) || isUndefined(node.right))) {
       const value = expression(isUndefined(node.left) ? node.right : node.left, locals);
-      if (value.type !== 'optionalnumber' && value.type !== 'optionaltext') {
+      if (!definedOf(value.type)) {
         fail(node, 'only an optional value can be compared with undefined');
       }
       return { type: 'bool', ir: { kind: 'isundefined', value: value.ir,
@@ -500,9 +718,9 @@ export function analyzeSource(source, program, project, { allowPackages = [] } =
       if (arithmetic.has(operator)) return pair(left, right, 'f64', arithmetic.get(operator));
       if (bitwise.has(operator)) return pair(left, right, 'f64', bitwise.get(operator));
       if (comparison.has(operator)) return pair(left, right, 'f64', comparison.get(operator), 'bool');
-      if (operator === K.QuestionQuestionToken && (left.type === 'optionalnumber' && right.type === 'f64'
-          || left.type === 'optionaltext' && right.type === 'text')) {
-        return { type: right.type, ir: { kind: 'bytefallback', left: left.ir, right: right.ir } };
+      if (operator === K.QuestionQuestionToken && definedOf(left.type)) {
+        const defined = definedOf(left.type);
+        return { type: defined, ir: { kind: 'bytefallback', left: left.ir, right: coerce(right, defined, node.right) } };
       }
       if (strictEquality.has(operator)) {
         if ([left.type, right.type].includes('dataview')) fail(node, 'DataView identity is not supported');
@@ -519,8 +737,13 @@ export function analyzeSource(source, program, project, { allowPackages = [] } =
       const test = condition(node.condition, locals);
       const yes = expression(node.whenTrue, locals);
       const no = expression(node.whenFalse, locals);
-      if (test.type !== 'bool' || yes.type !== no.type) fail(node, 'conditional requires a boolean and matching scalar branches');
-      return { type: yes.type, ir: { kind: 'conditional', test: test.ir, yes: yes.ir, no: no.ir } };
+      if (test.type !== 'bool') fail(node, 'conditional requires a boolean test');
+      if (yes.type === no.type && yes.type !== 'undefined') {
+        return { type: yes.type, ir: { kind: 'conditional', test: test.ir, yes: yes.ir, no: no.ir } };
+      }
+      const type = valueType(checker.getTypeAtLocation(node));
+      if (!type) fail(node, 'conditional branches need a common supported type');
+      return { type, ir: { kind: 'conditional', test: test.ir, yes: coerce(yes, type, node.whenTrue), no: coerce(no, type, node.whenFalse) } };
     }
     if (ts.isCallExpression(node)) {
       if (node.questionDotToken || node.typeArguments) fail(node, 'optional and generic calls are not supported');
@@ -538,8 +761,10 @@ export function analyzeSource(source, program, project, { allowPackages = [] } =
       }
       const args = node.arguments.map(arg => expression(arg, locals));
       const fn = funcs.get(targetSymbol(target));
-      if (fn && fn.params.length === args.length && args.every((arg, index) => arg.type === fn.params[index])) {
-        return { type: fn.result, ir: { kind: 'call', name: fn.name, args: args.map(arg => arg.ir) } };
+      if (fn && args.length <= fn.params.length && fn.params.every((_, index) => index < args.length || fn.optional[index])) {
+        const ir = fn.params.map((type, index) => index < args.length
+          ? coerce(args[index], type, node.arguments[index]) : { kind: 'undefined', type });
+        return { type: fn.result, ir: { kind: 'call', name: fn.name, args: ir } };
       }
       if (ts.isPropertyAccessExpression(target) && !target.questionDotToken) {
         const name = target.name.text;
@@ -608,7 +833,7 @@ export function analyzeSource(source, program, project, { allowPackages = [] } =
     }
     const value = expression(node, locals);
     if (value.type === 'bool') return value;
-    if (['f64', 'text', 'optionalnumber', 'optionaltext'].includes(value.type)) {
+    if (value.type === 'f64' || value.type === 'text' || definedOf(value.type)) {
       return { type: 'bool', ir: { kind: 'truthy', value: value.ir } };
     }
     fail(node, 'condition requires a boolean, number or string');
@@ -677,7 +902,7 @@ export function analyzeSource(source, program, project, { allowPackages = [] } =
       }
       if (expr.type === 'bytes' && mutable) fail(decl, 'mutable Uint8Array bindings are not supported');
       if (expr.type === 'dataview' && mutable) fail(decl, 'mutable DataView bindings are not supported');
-      if (expr.type.startsWith('array:')) {
+      if (elementOf(expr.type)) {
         if (!ts.isArrayLiteralExpression(decl.initializer) && !ts.isCallExpression(decl.initializer)) {
           fail(decl, 'an array local must own a fresh array literal or call result; aliasing is unsupported');
         }
@@ -685,11 +910,12 @@ export function analyzeSource(source, program, project, { allowPackages = [] } =
         const pushed = pushedArrays.has(checker.getSymbolAtLocation(decl.name));
         return { kind: 'let', name: local.name, type: local.type, mutable: pushed, value: expr.ir };
       }
-      const explicit = decl.type?.kind === K.StringKeyword ? 'text'
-        : decl.type && (valueType(checker.getTypeFromTypeNode(decl.type)) ?? scalarAnnotation(decl.type, decl));
-      if (explicit && explicit !== expr.type) fail(decl, 'local has the wrong scalar type');
-      const local = bindLocal(decl.name, { type: expr.type, mutable }, locals);
-      return { kind: 'let', name: local.name, type: local.type, mutable, value: expr.ir };
+      const declared = valueType(checker.getTypeAtLocation(decl.name));
+      const type = decl.type || expr.type === 'undefined' || mutable && declared && definedOf(declared) === expr.type
+        ? declared : expr.type;
+      if (!type) fail(decl, 'unsupported local type: ' + typeName(checker.getTypeAtLocation(decl.name)));
+      const local = bindLocal(decl.name, { type, mutable }, locals);
+      return { kind: 'let', name: local.name, type, mutable, value: coerce(expr, type, decl.initializer) };
     });
   }
 
@@ -714,15 +940,13 @@ export function analyzeSource(source, program, project, { allowPackages = [] } =
       const receiver = update.expression.expression;
       const symbol = ts.isIdentifier(receiver) && checker.getSymbolAtLocation(receiver);
       const local = symbol && locals.get(symbol);
-      if (local?.type.startsWith('array:')) {
+      if (elementOf(local?.type)) {
         if (local.parameter) fail(receiver, 'array parameters are borrowed read-only; copy into a local array first');
         if (iterating.has(symbol)) fail(update, 'an array cannot change while for...of iterates it');
-        const element = local.type.slice('array:'.length);
+        const element = elementOf(local.type);
         return update.arguments.map(arg => {
           if (ts.isSpreadElement(arg)) fail(arg, 'push spreads are unsupported');
-          const value = expression(arg, locals);
-          if (value.type !== element) fail(arg, 'pushed value must be ' + element);
-          return { kind: 'push', name: local.name, value: value.ir };
+          return { kind: 'push', name: local.name, value: coerce(owned(expression(arg, locals), arg), element, arg) };
         });
       }
     }
@@ -732,7 +956,8 @@ export function analyzeSource(source, program, project, { allowPackages = [] } =
     const local = ts.isIdentifier(left) && locals.get(checker.getSymbolAtLocation(left));
     if (!op || !local?.mutable) fail(left, 'assignment requires a mutable scalar let binding in this function');
     const expr = expression(right, locals);
-    if (expr.type !== local.type || op !== '=' && local.type !== 'f64' && !(op === '+=' && local.type === 'text')) {
+    if (op === '=') return [{ kind: 'assign', name: local.name, op, value: coerce(expr, local.type, right) }];
+    if (expr.type !== local.type || local.type !== 'f64' && !(op === '+=' && local.type === 'text')) {
       fail(right, 'assignment requires a matching scalar type; arithmetic assignment requires numbers');
     }
     return [{ kind: 'assign', name: local.name, op, value: expr.ir }];
@@ -775,7 +1000,7 @@ export function analyzeSource(source, program, project, { allowPackages = [] } =
       const scope = list.flags & ts.NodeFlags.BlockScoped;
       if (scope !== ts.NodeFlags.Const && scope !== ts.NodeFlags.Let) fail(list, 'for...of requires const or let');
       const input = expression(node.expression, locals);
-      const element = input.type === 'bytes' ? 'f64' : input.type.startsWith('array:') ? input.type.slice('array:'.length) : undefined;
+      const element = input.type === 'bytes' ? 'f64' : elementOf(input.type);
       if (!element) fail(node.expression, 'for...of requires an array or a Uint8Array');
       const iterated = ts.isIdentifier(node.expression) && checker.getSymbolAtLocation(node.expression);
       const bodyScope = new Map(locals);
@@ -791,10 +1016,11 @@ export function analyzeSource(source, program, project, { allowPackages = [] } =
       }
     }
     if (ts.isReturnStatement(node)) {
-      if (!node.expression) fail(node, 'expected a scalar return value');
-      const expr = expression(node.expression, locals);
-      if (expr.type !== result) fail(node, 'return value does not match function type');
-      return [{ kind: 'return', value: expr.ir }];
+      if (!node.expression) {
+        if (!definedOf(result)) fail(node, 'expected a return value');
+        return [{ kind: 'return', value: { kind: 'undefined', type: result } }];
+      }
+      return [{ kind: 'return', value: coerce(expression(node.expression, locals), result, node.expression) }];
     }
     if (ts.isIfStatement(node)) {
       const test = condition(node.expression, locals);
@@ -819,11 +1045,14 @@ export function analyzeSource(source, program, project, { allowPackages = [] } =
   const exposed = new Set();
   // Per function: arrays that `push` mutates (and so need `mut`), and arrays being iterated.
   let pushedArrays = new Set();
+  let currentFunction;
+  const usedData = new Set();
   const iterating = new Set();
   function emitConstant(name, binding, exported) {
     if (exported) exposed.add(name);
     emitted.push({ kind: 'constant', name, type: binding.type, exported: Boolean(exported),
-      value: { kind: 'literal', type: binding.type, value: binding.value } });
+      value: binding.type === 'text' ? { kind: 'textliteral', units: binding.units }
+        : { kind: 'literal', type: binding.type, value: binding.value } });
   }
   function emitFunction(name, params, result, body, exported) {
     if (exported) exposed.add(name);
@@ -831,6 +1060,7 @@ export function analyzeSource(source, program, project, { allowPackages = [] } =
   }
   function emitCallable({ binding: fn, implementation }) {
     const locals = new Map();
+    currentFunction = implementation;
     pushedArrays = new Set();
     (function scan(node) {
       if (ts.isCallExpression(node) && ts.isPropertyAccessExpression(node.expression)
@@ -841,6 +1071,12 @@ export function analyzeSource(source, program, project, { allowPackages = [] } =
       ts.forEachChild(node, scan);
     })(implementation);
     const params = implementation.parameters.map((param, index) => {
+      if (fn.defaults[index]) {
+        const type = definedOf(fn.params[index]);
+        const value = coerce(expression(param.initializer, locals), type, param.initializer);
+        const binding = bindLocal(param.name, { type, parameter: true }, locals);
+        return { name: binding.name, type, default: value };
+      }
       const binding = bindLocal(param.name, { type: fn.params[index], parameter: true }, locals);
       return { name: binding.name, type: binding.type };
     });
@@ -849,9 +1085,8 @@ export function analyzeSource(source, program, project, { allowPackages = [] } =
       emitFunction(fn.name, params, fn.result,
         body.statements.flatMap(node => statementsIr(node, locals, fn.result)), fn.exported);
     } else {
-      const result = expression(body, locals);
-      if (result.type !== fn.result) fail(body, 'return value does not match function type');
-      emitFunction(fn.name, params, fn.result, [{ kind: 'return', value: result.ir }], fn.exported);
+      const value = coerce(expression(body, locals), fn.result, body);
+      emitFunction(fn.name, params, fn.result, [{ kind: 'return', value }], fn.exported);
     }
   }
   for (const module of modules.keys()) {
@@ -861,9 +1096,11 @@ export function analyzeSource(source, program, project, { allowPackages = [] } =
           const callable = callables.get(declaration);
           if (callable) {
             emitCallable(callable);
-          } else if (module === source && constants.has(declaration)) {
+          } else if (module === source && constants.has(declaration) && !constants.get(declaration).data) {
             const binding = constants.get(declaration);
             emitConstant(binding.name, binding, binding.exported);
+          } else if (constants.get(declaration)?.data && module === source && constants.get(declaration).exported) {
+            usedData.add(constants.get(declaration));
           }
         }
       } else if (ts.isFunctionDeclaration(statement)) {
@@ -884,7 +1121,14 @@ export function analyzeSource(source, program, project, { allowPackages = [] } =
       }
       const variable = symbols.get(actual);
       const fn = funcs.get(actual);
-      if (variable) {
+      if (variable?.data) {
+        usedData.add(variable);
+        if (variable.irName !== name) {
+          exposed.add(name);
+          emitted.push({ kind: 'constant', name, type: variable.type, exported: true,
+            value: { kind: 'variable', name: variable.irName } });
+        }
+      } else if (variable) {
         emitConstant(name, variable, true);
       } else if (fn) {
         const args = fn.params.map((_, index) => '__tsr_m_arg' + index);
@@ -896,6 +1140,21 @@ export function analyzeSource(source, program, project, { allowPackages = [] } =
       }
     }
   }
+  // Data constants: those exported from the entry or read by emitted code, transitively.
+  const emittedData = new Set();
+  for (let changed = true; changed;) {
+    changed = false;
+    for (const binding of [...usedData]) {
+      if (emittedData.has(binding)) continue;
+      emittedData.add(binding);
+      changed = true;
+      currentFunction = binding.declaration;
+      validateData(binding.declaration.initializer);
+      const value = coerce(expression(binding.declaration.initializer, new Map()), binding.type, binding.declaration.initializer);
+      if (binding.exported) exposed.add(binding.irName);
+      emitted.push({ kind: 'constant', name: binding.irName, type: binding.type, exported: Boolean(binding.exported), value });
+    }
+  }
   if (!exposed.size) fail(source, 'input must contain at least one supported export; refusing empty output');
-  return { version: 1, items: emitted };
+  return { version: 1, records: recordList.map(({ name, fields }) => ({ name, fields })), items: emitted };
 }

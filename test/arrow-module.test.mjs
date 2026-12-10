@@ -58,12 +58,12 @@ test('typed const arrows preserve concise and block bodies across module imports
   assert.deepEqual(success(run(executable, [])).split(/\r?\n/u), expected);
 });
 
-test('async, generic and implicitly typed arrow shapes cannot replace existing output', async t => {
+test('async, generic, curried and rest arrow shapes cannot replace existing output', async t => {
   for (const [source, error] of [
     ['export const f = async (n: number): Promise<number> => n;', /synchronous/u],
     ['export const f = <T>(n: T): T => n;', /non-generic/u],
-    ['export const f = (n: number) => n;', /explicit number or boolean type/u],
-    ['export const f = (n: number = 1): number => n;', /required named scalar parameters/u],
+    ['export const f = (n: number) => () => n;', /unsupported result type/u],
+    ['export const f = (...n: number[]): number => n.length;', /without rest/u],
     ['export const singular = 1 / 0;', /must produce a finite number/u],
     ['function value(): number { return 1; } export const atLoad = value();', /module initializer only supports/u],
   ]) {

@@ -124,7 +124,8 @@ impl<'a> Effects<'a> {
             }
             Expr::TextFromCodes { args }
             | Expr::Extremum { args, .. }
-            | Expr::ArrayLiteral { items: args, .. } => self.expressions(args),
+            | Expr::ArrayLiteral { items: args, .. }
+            | Expr::RecordLiteral { fields: args, .. } => self.expressions(args),
             Expr::Group { value }
             | Expr::Unary { value, .. }
             | Expr::Math { value, .. }
@@ -132,9 +133,15 @@ impl<'a> Effects<'a> {
             | Expr::ArrayLength { input: value }
             | Expr::IsUndefined { value, .. }
             | Expr::Unwrap { value }
+            | Expr::Some { value }
+            | Expr::Field { input: value, .. }
             | Expr::ByteLength { input: value }
             | Expr::TextLength { input: value } => self.expression(value),
-            Expr::Literal { .. } | Expr::TextLiteral { .. } | Expr::Variable { .. } => {}
+            Expr::Literal { .. }
+            | Expr::TextLiteral { .. }
+            | Expr::Variable { .. }
+            | Expr::Undefined { .. }
+            | Expr::Move { .. } => {}
         }
     }
 

@@ -1,6 +1,7 @@
 mod effects;
 mod emitter;
 mod ir;
+mod types;
 
 use std::{error::Error, fmt};
 

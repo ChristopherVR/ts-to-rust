@@ -94,12 +94,12 @@ test('unsupported typed array semantics fail closed and preserve existing Rust o
     ['identity', 'if (bytes === bytes) return 1; return 0;', /identity/u],
     ['rest', 'const [first, ...rest] = bytes; return first ?? 0;', /unsupported Uint8Array binding/u],
     ['default', 'const [first = 0] = bytes; return first;', /unsupported Uint8Array binding/u],
-    ['unchecked read', 'return bytes[0];', /return value does not match function type/u],
-    ['shadowing', '', /explicit number or boolean/u],
+    ['unchecked read', 'return bytes[0];', /expected f64, got optionalnumber/u],
+    ['shadowing', '', /unsupported parameter type/u],
   ]) await t.test(label, child => {
     const { root, write, compile } = workspace(child);
     write('entry.ts', label === 'shadowing'
-      ? 'interface Uint8Array { length: number; } export function f(bytes: Uint8Array): number { return bytes.length; }'
+      ? 'interface Uint8Array { length(): number; } export function f(bytes: Uint8Array): number { return bytes.length(); }'
       : 'export function f(bytes: Uint8Array): number { ' + body + ' }');
     write('generated.rs', 'previous output');
     const result = compile();

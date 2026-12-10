@@ -1,0 +1,239 @@
+import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { createRequire } from 'node:module';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { test } from 'node:test';
+import { build } from 'esbuild';
+
+const cli = fileURLToPath(new URL('../bin/ts-to-rust.mjs', import.meta.url));
+const require = createRequire(import.meta.url);
+const TSCONFIG = JSON.stringify({ compilerOptions: { strict: true, noUncheckedIndexedAccess: true,
+  exactOptionalPropertyTypes: true, target: 'ES2022', module: 'ESNext', moduleResolution: 'Bundler' }, include: ['*.ts'] });
+
+function workspace(t) {
+  const root = mkdtempSync(join(tmpdir(), 'ts-rust-records-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  function run(command, args) {
+    const result = spawnSync(command, args, { cwd: root, encoding: 'utf8', timeout: 120_000, windowsHide: true });
+    assert.ifError(result.error);
+    return result;
+  }
+  const write = (path, text) => writeFileSync(join(root, path), text);
+  write('tsconfig.json', TSCONFIG);
+  return {
+    root, run, write,
+    compile: () => {
+      const emitter = process.env.TS_TO_RUST_TEST_EMITTER;
+      return run(process.execPath, [cli, '--project', 'tsconfig.json', '--input', 'entry.ts', '--output', 'generated.rs',
+        ...(emitter ? ['--emitter', emitter] : [])]);
+    },
+  };
+}
+
+function success({ status, stdout, stderr }) {
+  assert.equal(status, 0, stderr || stdout);
+  return stdout.trim();
+}
+
+const SHAPES = `
+export interface Point { x: number; y: number }
+export type Vec2 = { x: number; y: number };
+export interface Box { min: Point; max: Point; label?: string }
+export const ORIGIN_LABEL = 'origin';
+export const NS = { w: 'http://schemas.openxmlformats.org/wordprocessingml/2006/main', r: 'r' } as const;
+export const CORNERS: readonly Point[] = [{ x: 0, y: 0 }, { x: 2, y: 0 }, { x: 2, y: 3 }];
+export const PATH_DATA = { points: [{ x: 1, y: 1 }], closed: false };
+`;
+
+const SOURCE = `
+import { type Box, type Point, type Vec2, CORNERS, NS, ORIGIN_LABEL, PATH_DATA } from './shapes';
+
+export interface Run { text: string; size?: number }
+export interface Path { points: readonly Point[]; closed: boolean }
+
+export const DEFAULT_RUN: Run = { text: 'default' };
+
+export function nsLength(): number {
+  return NS.w.length * 10 + NS.r.length;
+}
+
+export function cornerSum(): number {
+  return centroid(CORNERS).x + CORNERS.length + nth(CORNERS, 2) + runSize(DEFAULT_RUN);
+}
+
+export function dataPath(): Path {
+  return { points: CORNERS, closed: PATH_DATA.closed };
+}
+
+export function dataPathCount(): number {
+  return dataPath().points.length * 10 + PATH_DATA.points.length + (dataPath().closed ? 100 : 0);
+}
+
+export function add(a: Point, b: Vec2): Point {
+  return { x: a.x + b.x, y: a.y + b.y };
+}
+
+/** Inferred anonymous record result, as in upstream preset geometry helpers. */
+export function gd(name: string, formula: string) {
+  return { name, formula };
+}
+
+export function gdSize(name: string): number {
+  const guide = gd(name, 'val 0');
+  return guide.name.length * 100 + guide.formula.length;
+}
+
+export function makeRun(text: string, size?: number): Run {
+  return size === undefined ? { text } : { text, size };
+}
+
+export function runSize(run: Run, fallback = 11): number {
+  if (run.size !== undefined) return run.size * 2;
+  return fallback;
+}
+
+export function labelOf(box: Box): string {
+  return box.label ?? ORIGIN_LABEL;
+}
+
+export function width(box: Box): number {
+  return box.max.x - box.min.x;
+}
+
+export function centroid(points: readonly Point[]): Point {
+  let x = 0;
+  let y = 0;
+  for (const point of points) {
+    x += point.x;
+    y += point.y;
+  }
+  const count = points.length === 0 ? 1 : points.length;
+  return { x: x / count, y: y / count };
+}
+
+export function nth(points: readonly Point[], index: number): number {
+  const point = points[index];
+  if (point === undefined) return -1;
+  return point.x * 10 + point.y;
+}
+
+export function find(points: readonly Point[], x: number): Point | undefined {
+  for (const point of points) if (point.x === x) return point;
+  return undefined;
+}
+
+export function square(size: number): Path {
+  const points: Point[] = [];
+  points.push({ x: 0, y: 0 }, { x: size, y: 0 }, { x: size, y: size });
+  return { points, closed: size > 0 };
+}
+
+export function perimeterPoints(size: number): number {
+  const path = square(size);
+  let total = 0;
+  for (const point of path.points) total += point.x + point.y;
+  return total + path.points.length * 1000 + (path.closed ? 1 : 0) + centroid(path.points).x;
+}
+
+export function boxOf(a: Point, b: Point, label?: string): Box {
+  const min = { x: Math.min(a.x, b.x), y: Math.min(a.y, b.y) };
+  const max = { x: Math.max(a.x, b.x), y: Math.max(a.y, b.y) };
+  return label === undefined ? { min, max } : { min, max, label };
+}
+`;
+
+test('records, optional fields and parameters, inferred results and moves match JavaScript', async t => {
+  const { root, run, write, compile } = workspace(t);
+  write('shapes.ts', SHAPES);
+  write('entry.ts', SOURCE);
+  await build({ absWorkingDir: root, entryPoints: ['entry.ts'], outfile: 'bundle.cjs',
+    bundle: true, platform: 'node', format: 'cjs', logLevel: 'silent' });
+  const js = require(join(root, 'bundle.cjs'));
+  const t16 = text => `t(${JSON.stringify(text)})`;
+  const p = (x, y) => `g::Point { x: ${x}_f64, y: ${y}_f64 }`;
+  const points = [[], [[1, 2]], [[1, 2], [3, -4], [5, 6]]];
+  const lines = [];
+  const rust = [];
+  const show = value => JSON.stringify(value);
+  lines.push(show(js.add({ x: 1, y: 2 }, { x: 3.5, y: -1 })));
+  rust.push(`{ let r = g::add(&${p(1, 2)}, &${p(3.5, -1)}); println!("{{\\"x\\":{},\\"y\\":{}}}", r.x, r.y); }`);
+  for (const name of ['', 'gd', 'adj1']) {
+    lines.push(String(js.gdSize(name)));
+    rust.push(`println!("{}", g::gd_size(${t16(name)}));`);
+  }
+  for (const size of [undefined, 0, 7]) {
+    lines.push(String(js.runSize(js.makeRun('x', size))), String(js.runSize(js.makeRun('x', size), 3)));
+    const arg = size === undefined ? 'None' : `Some(${size}_f64)`;
+    rust.push(`println!("{}", g::run_size(&g::make_run(t("x"), ${arg}), None));`,
+      `println!("{}", g::run_size(&g::make_run(t("x"), ${arg}), Some(3.0)));`);
+  }
+  for (const label of [undefined, '', 'named']) {
+    const box = js.boxOf({ x: 4, y: 1 }, { x: -2, y: 9 }, label);
+    lines.push(`${js.width(box)} ${js.labelOf(box)}`);
+    const arg = label === undefined ? 'None' : `Some(${t16(label)})`;
+    rust.push(`{ let b = g::box_of(&${p(4, 1)}, &${p(-2, 9)}, ${arg}); println!("{} {}", g::width(&b), String::from_utf16(&g::label_of(&b)).unwrap()); }`);
+  }
+  for (const list of points) {
+    const arr = `&[${list.map(([x, y]) => p(x, y)).join(', ')}]`;
+    const c = js.centroid(list.map(([x, y]) => ({ x, y })));
+    lines.push(`${c.x} ${c.y}`);
+    rust.push(`{ let c = g::centroid(${arr}); println!("{} {}", c.x, c.y); }`);
+    for (const index of [-1, 0, 1, 2, 5, 0.5]) {
+      lines.push(String(js.nth(list.map(([x, y]) => ({ x, y })), index)));
+      rust.push(`println!("{}", g::nth(${arr}, ${index}_f64));`);
+    }
+    for (const x of [1, 3, 9]) {
+      const found = js.find(list.map(([px, py]) => ({ x: px, y: py })), x);
+      lines.push(found ? `${found.x},${found.y}` : 'none');
+      rust.push(`println!("{}", g::find(${arr}, ${x}_f64).map_or("none".to_owned(), |f| format!("{},{}", f.x, f.y)));`);
+    }
+  }
+  lines.push(String(js.nsLength()), String(js.cornerSum()), String(js.dataPathCount()), String(js.DEFAULT_RUN.text.length));
+  rust.push('println!("{}", g::ns_length());', 'println!("{}", g::corner_sum());', 'println!("{}", g::data_path_count());',
+    'println!("{}", g::DEFAULT_RUN.text.len());');
+  for (const size of [0, 2, 5]) {
+    lines.push(String(js.perimeterPoints(size)));
+    rust.push(`println!("{}", g::perimeter_points(${size}_f64));`);
+  }
+
+  success(compile());
+  write('main.rs', [
+    '#[allow(unused_imports, dead_code)]',
+    'mod generated;',
+    'use generated as g;',
+    'fn t(text: &str) -> Vec<u16> { text.encode_utf16().collect() }',
+    'fn main() {',
+    ...rust.map(line => '    ' + line),
+    '}',
+  ].join('\n'));
+  const executable = join(root, process.platform === 'win32' ? 'main.exe' : 'main');
+  success(run('clippy-driver', ['--edition=2024', '-Dwarnings', 'main.rs', '-o', executable]));
+  const actual = success(run(executable, [])).split(/\r?\n/u);
+  assert.equal(actual.length, lines.length);
+  for (let index = 0; index < lines.length; index++) {
+    assert.equal(actual[index], lines[index], `line ${index}: ${rust[index]}`);
+  }
+});
+
+test('records fail closed where object identity or sharing would be observable', t => {
+  const { write, compile } = workspace(t);
+  write('shapes.ts', SHAPES);
+  for (const [source, message] of [
+    ['import type { Point } from "./shapes"; export function f(a: Point, b: Point): boolean { return a === b; }', /identity/u],
+    ['interface P { points: number[] } export function f(): number { const a: number[] = []; const p: P = { points: a }; a.push(1); return p.points.length; }',
+      /cannot be used afterwards/u],
+    ['interface P { points: number[] } export function f(a: number[]): number { const p: P = { points: a }; return p.points.length; }',
+      /borrowed array parameter/u],
+    ['interface P { points: number[] } export function f(): number { const a: number[] = []; let n = 0; for (let i = 0; i < 2; i++) { const p: P = { points: a }; n += p.points.length; } return n; }',
+      /outside a loop|used afterwards/u],
+    ['interface M { run(): number } export function f(m: M): number { return m.run(); }', /unsupported parameter type/u],
+  ]) {
+    write('entry.ts', source);
+    const result = compile();
+    assert.notEqual(result.status, 0, source);
+    assert.match(result.stderr, message, source);
+  }
+});
