@@ -106,7 +106,7 @@ export function analyzeFile(input, project, { allowPackages = [] } = {}) {
   const program = ts.createProgram([input], {
     ...defaults, ...configured,
     types: [], strict: true, strictNullChecks: true, noImplicitAny: true,
-    noCheck: false, noImplicitReturns: true, noUnusedLocals: false, noUnusedParameters: false,
+    noCheck: false, noUnusedLocals: false, noUnusedParameters: false,
     allowJs: false, noEmit: true,
   });
   const source = program.getSourceFile(input);
