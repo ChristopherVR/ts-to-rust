@@ -356,7 +356,7 @@ impl<'a> Effects<'a> {
 
     /// A closure's captures are uses of the enclosing body; its failures are its own.
     fn closure(&mut self, local: Option<&'a str>, closure: &'a Expr) {
-        if let Expr::Closure { body, .. } = closure {
+        if let Some(body) = nested_body(closure) {
             let mut inner = self.nested();
             inner.statements(body);
             self.has_try |= inner.has_try;
@@ -371,6 +371,10 @@ impl<'a> Effects<'a> {
     fn expression(&mut self, expr: &'a Expr) {
         match expr {
             Expr::Closure { .. } => self.closure(None, expr),
+            Expr::Async { .. } | Expr::Detached { .. } | Expr::PromiseNew { .. } => {
+                self.throws = true;
+                self.closure(None, expr);
+            }
             Expr::FnRef { .. } => {}
             Expr::ObjNew { fields, .. } => self.expressions(fields),
             Expr::Load { target } => self.target(target),
@@ -637,6 +641,71 @@ impl<'a> Effects<'a> {
             | Expr::Undefined { .. }
             | Expr::Void
             | Expr::SymbolNew => {}
+            Expr::Await { .. }
+            | Expr::PromiseValue { .. }
+            | Expr::PromiseOf { .. }
+            | Expr::PromiseReject { .. }
+            | Expr::NewError { .. }
+            | Expr::CaughtError { .. }
+            | Expr::ErrorObject { .. }
+            | Expr::Settle { .. }
+            | Expr::PromiseThen { .. }
+            | Expr::PromiseFinally { .. }
+            | Expr::PromiseCombine { .. }
+            | Expr::PromiseAllTuple { .. }
+            | Expr::QueueMicrotask { .. }
+            | Expr::SetTimeout { .. } => {
+                self.promise_parts(expr);
+            }
+        }
+    }
+
+    /// Promise operations: an `await` can fail (a rejection), every other failure is the
+    /// promise's; callbacks are bodies of their own, like closures.
+    fn promise_parts(&mut self, expr: &'a Expr) {
+        self.throws = true;
+        match expr {
+            Expr::Await { value, .. } => {
+                self.fatal = true;
+                self.expression(value);
+            }
+            Expr::PromiseValue { value }
+            | Expr::PromiseOf { value }
+            | Expr::ErrorObject { value }
+            | Expr::PromiseReject { error: value, .. }
+            | Expr::NewError { message: value, .. }
+            | Expr::PromiseCombine { input: value, .. } => self.expression(value),
+            Expr::CaughtError { name } => {
+                self.names.insert(name);
+            }
+            Expr::Settle { name, value, .. } => {
+                self.names.insert(name);
+                if let Some(value) = value {
+                    self.expression(value);
+                }
+            }
+            Expr::PromiseThen {
+                input,
+                fulfilled,
+                rejected,
+                ..
+            } => {
+                self.expression(input);
+                for callback in [fulfilled, rejected].into_iter().flatten() {
+                    self.expression(callback);
+                }
+            }
+            Expr::PromiseFinally { input, callback } => {
+                self.expression(input);
+                self.expression(callback);
+            }
+            Expr::PromiseAllTuple { items, .. } => self.expressions(items),
+            Expr::QueueMicrotask { callback } => self.expression(callback),
+            Expr::SetTimeout { callback, delay } => {
+                self.expression(callback);
+                self.expression(delay);
+            }
+            _ => {}
         }
     }
 
@@ -644,6 +713,18 @@ impl<'a> Effects<'a> {
         for expr in expressions {
             self.expression(expr);
         }
+    }
+}
+
+/// The body of a closure, an async block, a detached callback or a promise executor: a body
+/// whose failures are its own.
+pub(crate) fn nested_body(expr: &Expr) -> Option<&[Stmt]> {
+    match expr {
+        Expr::Closure { body, .. }
+        | Expr::Async { body, .. }
+        | Expr::Detached { body, .. }
+        | Expr::PromiseNew { body, .. } => Some(body),
+        _ => None,
     }
 }
 
@@ -715,8 +796,8 @@ pub(crate) fn fallible_functions(module: &Module) -> (Fallible<'_>, bool, bool) 
                     if let Some(local) = local {
                         locals.entry((name, local)).or_default().push(address);
                     }
-                    if let Expr::Closure { body, .. } = expr {
-                        pending.push((Some(address), body.as_slice()));
+                    if let Some(body) = nested_body(expr) {
+                        pending.push((Some(address), body));
                     }
                 }
                 for block in effects.tries {
@@ -798,4 +879,28 @@ pub(crate) fn fallible_functions(module: &Module) -> (Fallible<'_>, bool, bool) 
         }
     }
     (fallible, data_view, throws)
+}
+
+/// Whether an expression is one of the promise operations (rendered by emitter/promises.rs).
+pub(crate) fn is_promise_expression(expr: &Expr) -> bool {
+    matches!(
+        expr,
+        Expr::Async { .. }
+            | Expr::Await { .. }
+            | Expr::PromiseValue { .. }
+            | Expr::PromiseOf { .. }
+            | Expr::PromiseReject { .. }
+            | Expr::NewError { .. }
+            | Expr::CaughtError { .. }
+            | Expr::ErrorObject { .. }
+            | Expr::PromiseNew { .. }
+            | Expr::Settle { .. }
+            | Expr::PromiseThen { .. }
+            | Expr::PromiseFinally { .. }
+            | Expr::PromiseCombine { .. }
+            | Expr::PromiseAllTuple { .. }
+            | Expr::Detached { .. }
+            | Expr::QueueMicrotask { .. }
+            | Expr::SetTimeout { .. }
+    )
 }

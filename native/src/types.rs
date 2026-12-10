@@ -51,6 +51,12 @@ enum Def {
     Mut(Scalar),
     /// The result of a function that never returns (TypeScript's `never`): `Infallible`.
     Never,
+    /// A JavaScript promise of a value (`void` for nothing): a shared handle.
+    Promise(Scalar),
+    /// The resolving functions of a promise made by `new Promise(executor)`.
+    Resolver(Scalar),
+    /// A thrown or rejected JavaScript error.
+    Error,
 }
 
 /// The element kind of an owned typed array.
@@ -170,6 +176,45 @@ impl Scalar {
 
     pub(crate) fn bigint() -> Self {
         Self::intern(Def::BigInt)
+    }
+
+    /// A promise of `value` (`void` for a promise of nothing).
+    pub(crate) fn promise(value: Self) -> Option<Self> {
+        match value.def() {
+            Def::Bytes
+            | Def::DataView
+            | Def::Fn(..)
+            | Def::Mut(_)
+            | Def::Resolver(_)
+            | Def::Promise(_) => None,
+            _ => Some(Self::intern(Def::Promise(value))),
+        }
+    }
+
+    /// The value type of a promise.
+    pub(crate) fn promised(self) -> Option<Self> {
+        match self.def() {
+            Def::Promise(value) => Some(value),
+            _ => None,
+        }
+    }
+
+    /// The resolving functions of a promise of `value`.
+    pub(crate) fn resolver(value: Self) -> Self {
+        Self::intern(Def::Resolver(value))
+    }
+
+    /// The value type of a promise's resolving functions.
+    pub(crate) fn resolved_by(self) -> Option<Self> {
+        match self.def() {
+            Def::Resolver(value) => Some(value),
+            _ => None,
+        }
+    }
+
+    /// A JavaScript error value.
+    pub(crate) fn error() -> Self {
+        Self::intern(Def::Error)
     }
 
     /// A function type's parameter that changes `inner` in place.
@@ -450,6 +495,7 @@ impl Scalar {
             "never" => Self::intern(Def::Never),
             "unit" | "nullunit" => Self::unit(),
             "symbol" => Self::symbol(),
+            "error" => Self::error(),
             _ => {
                 let inner = |prefix: &str| {
                     text.strip_prefix(prefix)
@@ -464,6 +510,11 @@ impl Scalar {
                 } else if let Some(inner) = inner("map<") {
                     let (key, value) = inner.split_once(',')?;
                     Self::map(Self::parse(key)?, Self::parse(value)?)?
+                } else if let Some(inner) = inner("promise<") {
+                    Self::promise(Self::parse(inner)?)?
+                } else if let Some(inner) = inner("resolver<") {
+                    let value = Self::promise(Self::parse(inner)?)?.promised()?;
+                    Self::intern(Def::Resolver(value))
                 } else if let Some(inner) = inner("mut<") {
                     Self::lent_of(Self::parse(inner)?)?
                 } else if let Some(inner) = inner("optional<") {
@@ -531,6 +582,9 @@ impl fmt::Display for Scalar {
             Def::Symbol => f.write_str("self::__tsr_symbol::Symbol"),
             Def::Mut(inner) => write!(f, "&mut {inner}"),
             Def::Never => f.write_str("::core::convert::Infallible"),
+            Def::Promise(value) => write!(f, "self::__tsr_async::Promise<{value}>"),
+            Def::Resolver(value) => write!(f, "self::__tsr_async::Resolver<{value}>"),
+            Def::Error => f.write_str("self::__tsr_error::Error"),
         }
     }
 }

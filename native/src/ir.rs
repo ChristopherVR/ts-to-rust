@@ -818,6 +818,130 @@ pub(crate) enum Expr {
     BigIntNumber {
         value: Box<Expr>,
     },
+    // Promises and async functions (see native/src/emitter/promises.rs).
+    /// An async function's body: runs at once up to its first `await`; a `promise<result>`.
+    /// With `adopt`, its returns are promises (a value is a `PromiseValue`); with `owns`, it is
+    /// a whole function's body and takes over the function's parameters.
+    Async {
+        result: Scalar,
+        body: Vec<Stmt>,
+        #[serde(default)]
+        adopt: bool,
+        #[serde(default)]
+        owns: bool,
+    },
+    /// `await value`: a promise's value, or the value itself one job later. `fresh` when the
+    /// promise has no other consumer, so its value is not shared.
+    Await {
+        value: Box<Expr>,
+        #[serde(default)]
+        fresh: bool,
+    },
+    /// A value where a promise to adopt may also be returned: resolves at once.
+    PromiseValue {
+        value: Box<Expr>,
+    },
+    /// `Promise.resolve(value)`.
+    PromiseOf {
+        value: Box<Expr>,
+    },
+    /// `Promise.reject(error)`.
+    PromiseReject {
+        #[serde(rename = "type")]
+        ty: Scalar,
+        error: Box<Expr>,
+    },
+    /// `new Error(message)` (or another built-in error) as a value.
+    NewError {
+        name: String,
+        message: Box<Expr>,
+    },
+    /// A catch binding (or a rejection callback's parameter) as an error value.
+    CaughtError {
+        name: String,
+    },
+    /// An instance of a class extending `Error` as an error value.
+    ErrorObject {
+        value: Box<Expr>,
+    },
+    /// `new Promise((resolve, reject) => { body })`: the body runs at once.
+    PromiseNew {
+        #[serde(rename = "type")]
+        ty: Scalar,
+        #[serde(default)]
+        resolve: Option<String>,
+        #[serde(default)]
+        reject: Option<String>,
+        body: Vec<Stmt>,
+    },
+    /// `resolve(value)` or `reject(error)` of a `PromiseNew`'s resolving functions.
+    Settle {
+        name: String,
+        reject: bool,
+        #[serde(default)]
+        value: Option<Box<Expr>>,
+    },
+    /// `promise.then(fulfilled, rejected)` (and `.catch(rejected)`), with `Detached` callbacks.
+    PromiseThen {
+        #[serde(rename = "type")]
+        ty: Scalar,
+        input: Box<Expr>,
+        #[serde(default)]
+        fulfilled: Option<Box<Expr>>,
+        #[serde(default)]
+        rejected: Option<Box<Expr>>,
+    },
+    /// `promise.finally(callback)`.
+    PromiseFinally {
+        input: Box<Expr>,
+        callback: Box<Expr>,
+    },
+    /// `Promise.all`, `Promise.race` or `Promise.any` of an array of promises.
+    PromiseCombine {
+        op: Combinator,
+        #[serde(rename = "type")]
+        ty: Scalar,
+        input: Box<Expr>,
+    },
+    /// `Promise.all([a, b])` of promises of different types: a tuple.
+    PromiseAllTuple {
+        #[serde(rename = "type")]
+        ty: Scalar,
+        items: Vec<Expr>,
+    },
+    /// A callback that runs later, from a job: it owns copies of what it captures.
+    Detached {
+        params: Vec<DetachedParam>,
+        result: Scalar,
+        body: Vec<Stmt>,
+    },
+    /// `queueMicrotask(callback)`.
+    QueueMicrotask {
+        callback: Box<Expr>,
+    },
+    /// `setTimeout(callback, delay)`.
+    SetTimeout {
+        callback: Box<Expr>,
+        delay: Box<Expr>,
+    },
+}
+
+/// A promise combinator.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq)]
+#[serde(rename_all = "lowercase")]
+pub(crate) enum Combinator {
+    All,
+    Race,
+    Any,
+}
+
+/// A parameter of a `Detached` callback (`error` for a rejection's error).
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct DetachedParam {
+    pub name: String,
+    #[serde(rename = "type")]
+    pub ty: Scalar,
 }
 
 /// What is read from a caught error.

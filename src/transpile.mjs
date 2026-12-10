@@ -6,6 +6,7 @@ import { JsError } from './js-model.mjs';
 import { discoverModules, typeOnlyStatement } from './modules.mjs';
 import { loadUnits, unitContext, UnitMap, unitNotes, unitOptions } from './package-units.mjs';
 import { createModuleEvaluator } from './const-eval.mjs';
+import { createPromiseLowering } from './promises.mjs';
 import { alwaysCaptured, compileRegex, RegexError } from './regex.mjs';
 
 const K = ts.SyntaxKind;
@@ -248,6 +249,29 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
   let inlineSuffix = '';
   let errorRoot;
   let currentThis;
+  // Async functions and promises (see src/promises.mjs).
+  const promises = createPromiseLowering({
+    checker, fail, isDefaultLibrary, hasFn, elementOf,
+    isComposite: type => isCollection(type) || Boolean(recordOf(type)),
+    valueType: type => valueType(type), coerce: (value, target, node) => coerce(value, target, node),
+    owned: (value, node) => owned(value, node), returned: (value, node) => returned(value, node),
+    expression: (node, locals) => expression(node, locals), lowerList: (list, locals, result) => lowerList(list, locals, result),
+    updateIr: (node, locals) => updateIr(node, locals), bindLocal: (node, value, locals) => bindLocal(node, value, locals),
+    typeAt: node => typeAt(node), stripParens: node => stripParens(node), referenced: node => referenced(node),
+    isWriteSite: (node, local) => isWriteSite(node, local), builtin: node => builtin(node), dataRoot: node => dataRoot(node),
+    currentFunction: () => currentFunction, pushedArrays: () => pushedArrays, errorRoot: () => errorRoot,
+    withFunction: (fnNode, lower) => {
+      const savedTruthy = truthyReturn;
+      truthyReturn = false;
+      closureStack.push(fnNode);
+      try {
+        return lower();
+      } finally {
+        closureStack.pop();
+        truthyReturn = savedTruthy;
+      }
+    },
+  });
   let ctorState;
   const FIELD_MUTATORS = new Set(['push', 'set', 'add', 'delete', 'clear', 'pop', 'shift', 'unshift', 'splice', 'sort',
     'reverse', 'fill', 'copyWithin']);
@@ -554,6 +578,8 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
       }
       return typeSubst.get(type);
     }
+    const promised = promises.valueType(type);
+    if (promised !== undefined) return promised || undefined;
     const instance = classInstance(type);
     if (instance) return classType(instance);
     if (type.isIntersection()) {
@@ -717,6 +743,8 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
     if (value.type === target) return value.ir;
     // A call that never returns has every type (Rust's `!`).
     if (value.type === 'never') return { kind: 'diverge', value: value.ir, type: target };
+    const adopted = promises.coerce(value, target, node);
+    if (adopted) return adopted;
     if (target === 'unit' && value.type === 'undefined' && !value.null) return UNIT;
     if (target === 'nullunit' && value.type === 'undefined' && value.null) return UNIT;
     if (value.type === 'unit') value = { type: 'undefined', ir: null };
@@ -1192,7 +1220,8 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
 
   function declareCallable(owner, nameNode, implementation, moduleIndex, exported) {
     if (!nameNode || !implementation.body
-        || implementation.asteriskToken || implementation.modifiers?.some(modifier => modifier.kind !== K.ExportKeyword)) {
+        || implementation.asteriskToken
+        || implementation.modifiers?.some(modifier => modifier.kind !== K.ExportKeyword && modifier.kind !== K.AsyncKeyword)) {
       fail(implementation, 'expected a named, synchronous function implementation');
     }
     const module = owner.getSourceFile();
@@ -1425,7 +1454,7 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
       } else if (ts.isClassDeclaration(statement)) {
         // Declared above.
       } else if (ts.isFunctionDeclaration(statement)) {
-        const exported = ensureModifiers(statement, [K.ExportKeyword]) && root;
+        const exported = ensureModifiers(statement, [K.ExportKeyword, K.AsyncKeyword]) && root;
         declareCallable(statement, statement.name, statement, index,
           exported || root && exportedBinding === checker.getSymbolAtLocation(statement.name));
       } else if ((ts.isForStatement(statement) || ts.isForOfStatement(statement) || ts.isWhileStatement(statement)
@@ -1671,6 +1700,8 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
     if (node.kind === K.ThisKeyword) return thisValue(node);
     if (node.kind === K.SuperKeyword) fail(node, '`super` is only supported in super(...) and super.method() calls');
     if (ts.isClassExpression(node)) fail(node, 'class expressions are unsupported');
+    const promised = promises.expression(node, locals);
+    if (promised) return promised;
     if (ts.isIdentifier(node) && node.text === 'arguments' && !locals.get(checker.getSymbolAtLocation(node))
         && !checker.getSymbolAtLocation(node)?.declarations?.some(decl => !isDefaultLibrary(decl.getSourceFile()))) {
       fail(node, '`arguments` is unsupported');
@@ -3369,8 +3400,8 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
     if (!ts.isArrowFunction(fnNode) && !(ts.isFunctionExpression(fnNode) && !fnNode.name)) {
       fail(fnNode, 'a callback must be an arrow function, an anonymous function expression or a function name');
     }
-    if (fnNode.asteriskToken || fnNode.modifiers?.length || fnNode.typeParameters) {
-      fail(fnNode, 'async, generator and generic callbacks are unsupported');
+    if (fnNode.asteriskToken || fnNode.modifiers?.some(modifier => modifier.kind !== K.AsyncKeyword) || fnNode.typeParameters) {
+      fail(fnNode, 'generator and generic callbacks are unsupported');
     }
     if (fnNode.parameters.length > roles.length) {
       fail(fnNode.parameters[roles.length], `the ${owner} argument of a callback is unsupported`);
@@ -3403,7 +3434,9 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
     truthyReturn = truthy;
     try {
       const body = fnNode.body;
-      if (ts.isBlock(body)) {
+      if (promises.isAsync(fnNode)) {
+        callback.body = promises.asyncCallback(fnNode, scope, locals, isVoid ? 'void' : result);
+      } else if (ts.isBlock(body)) {
         callback.body = lowerList(body.statements, scope, result);
       } else if (isVoid) {
         callback.body = updateIr(body, scope);
@@ -3629,7 +3662,7 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
     const signature = fnOf(type);
     if (!signature) fail(fnNode, 'unsupported function type: ' + typeName(checker.getTypeAtLocation(fnNode)));
     if (fnNode.asteriskToken || fnNode.modifiers?.some(modifier => modifier.kind === K.AsyncKeyword)) {
-      fail(fnNode, 'async and generator functions are unsupported');
+      fail(fnNode, 'async and generator function values are unsupported (async arrows are supported as callbacks)');
     }
     if (fnNode.typeParameters?.length) fail(fnNode, 'generic closures are unsupported');
     if (ts.isFunctionExpression(fnNode) && fnNode.name) fail(fnNode, 'named function expressions are unsupported');
@@ -4589,8 +4622,12 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
           return { kind: 'let', name: local.name, type: local.type, mutable: false,
             value: { kind: 'arrayconcat', type: expr.type, parts: [expr.ir] } };
         }
+        if (ts.isAwaitExpression(init) && expr.ir.kind === 'await' && pushedArrays.has(checker.getSymbolAtLocation(decl.name))) {
+          fail(decl, 'an awaited array, dictionary, Map or Set cannot change (every await of the promise shares it in JavaScript); copy it');
+        }
         if (!ts.isArrayLiteralExpression(init) && !ts.isObjectLiteralExpression(init) && !ts.isCallExpression(init)
-            && !ts.isNewExpression(init) && !writtenBack(decl, init, locals)) {
+            && !ts.isNewExpression(init) && !(ts.isAwaitExpression(init) && expr.ir.kind === 'await')
+            && !writtenBack(decl, init, locals)) {
           fail(decl, 'an array, dictionary, Map or Set local must own a fresh literal, new collection or call result; aliasing is unsupported');
         }
         const local = bindLocal(decl.name, { type: expr.type, mutable: false }, locals);
@@ -4707,6 +4744,8 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
     if (ts.isBinaryExpression(update) && update.operatorToken.kind === K.CommaToken) {
       return [...updateIr(update.left, locals, statement), ...updateIr(update.right, locals, statement)];
     }
+    const promised = promises.statement(update, locals);
+    if (promised) return promised;
     if (ts.isBinaryExpression(update) && update.operatorToken.kind === K.EqualsToken && !chainValues.has(update.right)
         && ts.isBinaryExpression(stripParens(update.right)) && stripParens(update.right).operatorToken.kind === K.EqualsToken) {
       // `a = b = value;`: the value is evaluated once and is the value of every assignment
@@ -5580,7 +5619,7 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
         if (ts.isDecorator(modifier)) fail(modifier, 'decorators are unsupported');
         if (modifier.kind === K.AccessorKeyword) fail(modifier, 'auto-accessor fields are unsupported');
         if (modifier.kind === K.DeclareKeyword) fail(modifier, '`declare` fields are unsupported');
-        if (modifier.kind === K.AsyncKeyword) fail(modifier, 'async methods are unsupported');
+        if (modifier.kind === K.AsyncKeyword && member.asteriskToken) fail(modifier, 'async generators are unsupported');
       }
       const name = member.name;
       if (!name || ts.isComputedPropertyName(name)) fail(member, 'computed member names are unsupported');
@@ -7035,7 +7074,10 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
       rebound.push({ kind: 'let', name: local.name, type: local.type, mutable: true, value: { kind: 'variable', name: entry.name } });
     });
     const body = implementation.body;
-    if (ts.isBlock(body)) {
+    if (promises.isAsync(implementation)) {
+      emitFunction(fn.name, params, fn.result, [{ kind: 'return', value: promises.asyncBody(implementation, locals, fn.result, rebound) }],
+        fn.exported);
+    } else if (ts.isBlock(body)) {
       const lowered = [...rebound, ...lowerList(body.statements, locals, fn.result)];
       // A final bare `return;` changes nothing.
       if (fn.result === 'void' && lowered.at(-1)?.kind === 'return') lowered.pop();

@@ -1,5 +1,6 @@
 mod classes;
 mod errors;
+mod promises;
 
 use crate::CompileError;
 use crate::effects::fallible_functions;
@@ -160,6 +161,8 @@ pub(crate) struct Emitter<'m> {
     try_labels: std::cell::Cell<usize>,
     /// Catch bindings in scope, by emitted name.
     caught: RefCell<HashSet<String>>,
+    /// Promises and async functions.
+    promises: promises::PromiseState,
 }
 
 /// How a function-valued local is held in Rust.
@@ -252,6 +255,8 @@ impl<'m> Emitter<'m> {
             used_names.insert(emitted.clone());
             emitted_globals.insert(name.as_str(), emitted);
         }
+        let promise_state =
+            promises::exported_promises(module, &mut emitted_globals, &mut used_names);
         let (failing, data_view, throws) = fallible_functions(module);
         let fallible = failing.functions;
         let mut records = HashMap::new();
@@ -328,6 +333,7 @@ impl<'m> Emitter<'m> {
             frames: RefCell::default(),
             try_labels: std::cell::Cell::new(0),
             caught: RefCell::default(),
+            promises: promise_state,
         };
         for record in &module.records {
             emitter.record(&record.name, &mut Vec::new())?;
@@ -336,7 +342,7 @@ impl<'m> Emitter<'m> {
         for item in &module.items {
             emitter.item(item)?;
         }
-        if emitter.throws {
+        if emitter.throws || emitter.output.borrow().contains("self::__tsr_async::") {
             if emitter.uses_global_name("__tsr_error") {
                 return invalid("module binding conflicts with the error helper");
             }
@@ -408,6 +414,16 @@ impl<'m> Emitter<'m> {
                 return invalid("module binding conflicts with the object helper");
             }
             emitter.output.borrow_mut().push_str(classes::OBJECT_MODULE);
+        }
+        if emitter.output.borrow().contains("self::__tsr_async::") {
+            if emitter.uses_global_name("__tsr_async") {
+                return invalid("module binding conflicts with the promise runtime");
+            }
+            emitter.output.borrow_mut().push('\n');
+            emitter
+                .output
+                .borrow_mut()
+                .push_str(include_str!("async_runtime.rs"));
         }
         if emitter.output.borrow().contains("self::__tsr_map::") {
             if emitter.uses_global_name("__tsr_map") {
@@ -830,7 +846,7 @@ impl<'m> Emitter<'m> {
                 writeln!(
                     self.output.borrow_mut(),
                     "\n{}fn {emitted}({}){arrow} {{",
-                    visibility(*exported),
+                    self.function_visibility(name, *exported),
                     signature.join(", "),
                 )
                 .expect("writing to a String cannot fail");
@@ -891,7 +907,11 @@ impl<'m> Emitter<'m> {
                         "#[allow(unused_mut, unused_assignments, clippy::needless_late_init)]\n",
                     );
                 }
-                self.export_alias(name, *exported);
+                if self.wrapped_export(name) {
+                    self.promise_export(name, &signature, *result);
+                } else {
+                    self.export_alias(name, *exported);
+                }
             }
         }
         Ok(())
@@ -1348,7 +1368,8 @@ impl<'m> Emitter<'m> {
                         | Expr::Mutate { .. }
                         | Expr::ArrayPop { .. }
                         | Expr::Diverge { .. }
-                ) {
+                ) && !crate::effects::is_promise_expression(value)
+                {
                     return invalid("only calls can be statements");
                 }
                 let rust = self.expression(value, scope)?.rust;
@@ -3555,7 +3576,35 @@ impl<'m> Emitter<'m> {
                 wrap(format!("{left} {op} {right}"))
             }
         };
+        if crate::effects::is_promise_expression(expr) {
+            let rendered = self.promise_expression(expr, scope, propagate)?;
+            return Ok(Rendered {
+                rust: if parenthesize && !rendered.rust.ends_with(".await") {
+                    wrap(rendered.rust)
+                } else {
+                    rendered.rust
+                },
+                ty: rendered.ty,
+            });
+        }
         let (ty, rust) = match expr {
+            Expr::Async { .. }
+            | Expr::Await { .. }
+            | Expr::PromiseValue { .. }
+            | Expr::PromiseOf { .. }
+            | Expr::PromiseReject { .. }
+            | Expr::NewError { .. }
+            | Expr::CaughtError { .. }
+            | Expr::ErrorObject { .. }
+            | Expr::PromiseNew { .. }
+            | Expr::Settle { .. }
+            | Expr::PromiseThen { .. }
+            | Expr::PromiseFinally { .. }
+            | Expr::PromiseCombine { .. }
+            | Expr::PromiseAllTuple { .. }
+            | Expr::Detached { .. }
+            | Expr::QueueMicrotask { .. }
+            | Expr::SetTimeout { .. } => unreachable!("promise expressions are rendered above"),
             Expr::Literal { ty, value } => (*ty, literal(*ty, value)?),
             Expr::NonFinite { value } => (
                 Scalar::F64,
@@ -6091,6 +6140,7 @@ fn is_fresh(value: &Expr) -> bool {
             | Expr::TypedNew { .. }
             | Expr::TextEncode { .. }
             | Expr::BufferView { .. }
+            | Expr::Await { fresh: true, .. }
     )
 }
 

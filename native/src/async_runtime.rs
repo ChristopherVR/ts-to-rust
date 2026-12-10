@@ -335,6 +335,14 @@ pub mod __tsr_async {
             )
         }
 
+        /// `promise.finally(onFinally)` with an `onFinally` that returns no promise.
+        pub fn finally_value(
+            &self,
+            on_finally: impl FnOnce() -> Result<(), Error> + Send + 'static,
+        ) -> Self {
+            self.finally(move || on_finally().map(|()| Promise::direct(())))
+        }
+
         /// Erases the value type, for `Promise.all` over promises of different types.
         pub fn erased(&self) -> Erased {
             let promise = self.clone();
@@ -719,5 +727,17 @@ pub mod __tsr_async {
         promise
             .outcome()
             .expect("the promise settles before the event loop runs out of work")
+    }
+
+    /// `run` for a start that can fail before it makes its promise (as a throw while
+    /// evaluating an async function's arguments does): the failure is the result.
+    ///
+    /// # Panics
+    ///
+    /// As `run` does.
+    pub fn run_result<T: Clone + Send + 'static>(
+        start: impl FnOnce() -> Result<Promise<T>, Error>,
+    ) -> Result<T, Error> {
+        run(|| start().unwrap_or_else(Promise::rejected))
     }
 }

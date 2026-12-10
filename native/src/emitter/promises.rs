@@ -1,0 +1,755 @@
+//! Promises and async functions. An async function's body is a Rust `async` block run by the
+//! embedded event loop (native/src/async_runtime.rs): `spawn` polls it at once, so it runs
+//! synchronously up to its first `await`, and each `await` resumes it from the awaited
+//! promise's reaction job, as JavaScript does. Callbacks that run later (`then`, `finally`,
+//! `queueMicrotask`, `setTimeout`) are `move` closures. Both own copies of what they capture:
+//! numbers, strings, records, class handles and promises are copied (none of them can change
+//! in place, or they are shared handles), and a captured array, dictionary, Map or Set is a
+//! private copy read through a borrow, so it can never be returned or stored (JavaScript
+//! would share it). The frontend rejects captures of locals that change.
+
+use super::{Emitter, Local, Loop, Rendered, Result, Scopes, invalid, returns_in_tail, visibility};
+use crate::ir::{Combinator, Expr, Item, Module, Scalar, Stmt};
+use std::cell::Cell;
+use std::collections::HashMap;
+use std::fmt::Write as _;
+
+const ERROR: &str = "self::__tsr_error::Error";
+const ASYNC: &str = "self::__tsr_async";
+
+/// Emitter state for promises.
+#[derive(Default)]
+pub(super) struct PromiseState {
+    /// The code being emitted is an async block's body (`await` is valid).
+    in_async: Cell<bool>,
+    /// Exported functions returning promises: their public name, which runs the event loop.
+    exports: HashMap<String, String>,
+}
+
+/// Exported functions that return a promise get a public wrapper that runs the program to
+/// completion (`__tsr_async::run`); the promise-returning function becomes private, under a
+/// fresh name that every call site uses.
+pub(super) fn exported_promises<'m>(
+    module: &'m Module,
+    emitted: &mut HashMap<&'m str, String>,
+    used: &mut std::collections::HashSet<String>,
+) -> PromiseState {
+    let mut state = PromiseState::default();
+    for item in &module.items {
+        if let Item::Function {
+            name,
+            exported: true,
+            result,
+            ..
+        } = item
+            && result.promised().is_some()
+        {
+            let public = emitted[name.as_str()].clone();
+            let mut internal = format!("__tsr_async_{public}");
+            while used.contains(&internal) {
+                internal.push('_');
+            }
+            used.insert(internal.clone());
+            emitted.insert(name.as_str(), internal);
+            state.exports.insert(name.clone(), public);
+        }
+    }
+    state
+}
+
+impl Emitter<'_> {
+    /// Whether an exported function returning a promise is emitted privately (and wrapped).
+    pub(super) fn wrapped_export(&self, name: &str) -> bool {
+        self.promises.exports.contains_key(name)
+    }
+
+    pub(super) fn function_visibility(&self, name: &str, exported: bool) -> &'static str {
+        visibility(exported && !self.wrapped_export(name))
+    }
+
+    /// The public wrapper of an exported function returning a promise: it runs the program
+    /// until no job or timer is left and returns how the promise settled.
+    pub(super) fn promise_export(&self, name: &str, signature: &[String], result: Scalar) {
+        let Some(public) = self.promises.exports.get(name) else {
+            return;
+        };
+        let Some(value) = result.promised() else {
+            return;
+        };
+        let internal = &self.emitted_globals[name];
+        let args = signature
+            .iter()
+            .map(|param| {
+                let name = param.split(':').next().unwrap_or_default().trim();
+                name.strip_prefix("mut ").unwrap_or(name).to_owned()
+            })
+            .collect::<Vec<_>>();
+        let fallible = self.fallible.contains(name);
+        let (run, start) = match (fallible, args.is_empty()) {
+            (false, true) => ("run", internal.clone()),
+            (false, false) => ("run", format!("|| {internal}({})", args.join(", "))),
+            (true, _) => ("run_result", format!("|| {internal}({})", args.join(", "))),
+        };
+        let allow = if signature.iter().any(|param| param.contains("dyn FnMut")) {
+            "#[allow(clippy::type_complexity)]\n"
+        } else {
+            ""
+        };
+        writeln!(
+            self.output.borrow_mut(),
+            "\n/// Runs `{name}` to completion: every job and timer it leads to, as Node.js runs a\n/// program before it exits.\n{allow}pub fn {public}({}) -> ::core::result::Result<{value}, {ERROR}> {{\n    {ASYNC}::{run}({start})\n}}",
+            signature.join(", ")
+        )
+        .expect("writing to a String cannot fail");
+        if public != name {
+            writeln!(
+                self.output.borrow_mut(),
+                "pub use self::{public} as {name};"
+            )
+            .expect("writing to a String cannot fail");
+        }
+    }
+
+    /// Promise expressions (see `Expr::Async` and the variants after it).
+    pub(super) fn promise_expression(
+        &self,
+        expr: &Expr,
+        scope: &Scopes,
+        propagate: bool,
+    ) -> Result<Rendered> {
+        let (ty, rust) = match expr {
+            Expr::Async {
+                result,
+                body,
+                adopt,
+                owns,
+            } => {
+                let promised = self.promise_of(*result)?;
+                let (prelude, mut inner, opening) = self.captures(body, scope, *owns)?;
+                let returns = if *adopt { promised } else { *result };
+                let text = self.body_text(body, &mut inner, returns, true, &opening)?;
+                let spawn = if *adopt { "spawn_promise" } else { "spawn" };
+                (
+                    promised,
+                    wrap(
+                        &prelude,
+                        format!("{ASYNC}::{spawn}(async move {{\n{text}}})"),
+                    ),
+                )
+            }
+            Expr::Await { value, .. } => {
+                if !self.promises.in_async.get() {
+                    return invalid("await outside an async function");
+                }
+                let ty = if matches!(**value, Expr::Void) {
+                    Scalar::Void
+                } else {
+                    self.expression_type(value, scope)?
+                };
+                let (result, call) = match ty.promised() {
+                    Some(inner) => (
+                        inner,
+                        format!(
+                            "{ASYNC}::wait({}).await",
+                            self.expression(value, scope)?.rust
+                        ),
+                    ),
+                    None if ty == Scalar::Void => {
+                        let effect = if matches!(**value, Expr::Void) {
+                            String::new()
+                        } else {
+                            format!("{}; ", self.expression(value, scope)?.rust)
+                        };
+                        (ty, format!("{{ {effect}{ASYNC}::wait_value(()).await }}"))
+                    }
+                    None => (
+                        ty,
+                        format!(
+                            "{ASYNC}::wait_value({}).await",
+                            self.owned_result(value, scope, ty)?
+                        ),
+                    ),
+                };
+                let rust = if propagate {
+                    self.must_propagate(&call)?
+                } else {
+                    call
+                };
+                (result, rust)
+            }
+            Expr::PromiseValue { value } => {
+                let ty = self.value_type(value, scope)?;
+                let value = if ty == Scalar::Void {
+                    "()".to_owned()
+                } else {
+                    self.owned_result(value, scope, ty)?
+                };
+                (
+                    self.promise_of(ty)?,
+                    format!("{ASYNC}::Promise::<{ty}>::direct({value})"),
+                )
+            }
+            Expr::PromiseOf { value } => {
+                let ty = self.value_type(value, scope)?;
+                if ty.promised().is_some() {
+                    (ty, self.expression(value, scope)?.rust)
+                } else if ty == Scalar::Void {
+                    (
+                        self.promise_of(ty)?,
+                        format!("{ASYNC}::Promise::resolved(())"),
+                    )
+                } else {
+                    let value = self.owned_result(value, scope, ty)?;
+                    (
+                        self.promise_of(ty)?,
+                        format!("{ASYNC}::Promise::<{ty}>::resolved({value})"),
+                    )
+                }
+            }
+            Expr::PromiseReject { ty, error } => {
+                let Some(value) = ty.promised() else {
+                    return invalid("Promise.reject needs a promise type");
+                };
+                let error = self.error_value(error, scope)?;
+                (
+                    *ty,
+                    format!("{ASYNC}::Promise::<{value}>::rejected({error})"),
+                )
+            }
+            Expr::NewError { .. } | Expr::CaughtError { .. } | Expr::ErrorObject { .. } => {
+                (Scalar::error(), self.error_value(expr, scope)?)
+            }
+            Expr::PromiseNew {
+                ty,
+                resolve,
+                reject,
+                body,
+            } => (*ty, self.promise_new(*ty, resolve, reject, body, scope)?),
+            Expr::Settle {
+                name,
+                reject,
+                value,
+            } => {
+                let Some(local) = scope.get(name) else {
+                    return invalid(format!("unknown resolving function {name}"));
+                };
+                let Some(promised) = local.ty.resolved_by() else {
+                    return invalid(format!("{name} is not a resolving function"));
+                };
+                let resolver = self.emitted_name(name, scope);
+                let call = match (reject, value) {
+                    (true, Some(value)) => {
+                        format!("{resolver}.reject({})", self.error_value(value, scope)?)
+                    }
+                    (true, None) => return invalid("reject needs an error"),
+                    (false, None) if promised == Scalar::Void => {
+                        format!("{resolver}.resolve(())")
+                    }
+                    (false, None) => return invalid("resolve needs a value"),
+                    (false, Some(value)) => {
+                        let ty = self.expression_type(value, scope)?;
+                        if ty.promised() == Some(promised) {
+                            format!(
+                                "{resolver}.resolve_promise({})",
+                                self.expression(value, scope)?.rust
+                            )
+                        } else if ty != promised {
+                            return invalid(format!("resolve of {promised} with {ty}"));
+                        } else if ty == Scalar::Void {
+                            format!("{resolver}.resolve(())")
+                        } else {
+                            format!(
+                                "{resolver}.resolve({})",
+                                self.owned_result(value, scope, ty)?
+                            )
+                        }
+                    }
+                };
+                (Scalar::Void, call)
+            }
+            Expr::PromiseThen {
+                ty,
+                input,
+                fulfilled,
+                rejected,
+            } => {
+                let input_ty = self.expression_type(input, scope)?;
+                let (Some(value), Some(result)) = (input_ty.promised(), ty.promised()) else {
+                    return invalid("then needs promises");
+                };
+                // Callbacks returning promises: values are returned as `Promise::direct`.
+                let returns = [fulfilled, rejected]
+                    .into_iter()
+                    .flatten()
+                    .find_map(|callback| match &**callback {
+                        Expr::Detached { result, .. } => Some(*result),
+                        _ => None,
+                    })
+                    .unwrap_or(result);
+                let adopting = returns == *ty;
+                if !adopting && returns != result {
+                    return invalid("then callbacks return the derived promise's value");
+                }
+                let on_fulfilled = match fulfilled {
+                    Some(callback) => self.detached(callback, scope, &[value], returns)?,
+                    None if value != result => {
+                        return invalid("a missing fulfillment callback passes the value on");
+                    }
+                    None if adopting => format!(
+                        "|value| ::core::result::Result::Ok({ASYNC}::Promise::direct(value))"
+                    ),
+                    None => "::core::result::Result::Ok".to_owned(),
+                };
+                let on_rejected = match rejected {
+                    Some(callback) => {
+                        self.detached(callback, scope, &[Scalar::error()], returns)?
+                    }
+                    None => "::core::result::Result::Err".to_owned(),
+                };
+                let (receiver, _) = self.receiver(input, scope)?;
+                let method = if adopting { "then_promise" } else { "then" };
+                (
+                    *ty,
+                    format!("{receiver}.{method}({on_fulfilled}, {on_rejected})"),
+                )
+            }
+            Expr::PromiseFinally { input, callback } => {
+                let ty = self.expression_type(input, scope)?;
+                if ty.promised().is_none() {
+                    return invalid("finally needs a promise");
+                }
+                let Expr::Detached { result, .. } = &**callback else {
+                    return invalid("finally needs a callback");
+                };
+                let method = if *result == Scalar::Void {
+                    "finally_value"
+                } else if result.promised().is_some() {
+                    "finally"
+                } else {
+                    return invalid("a finally callback returns nothing or a promise");
+                };
+                let callback = self.detached(callback, scope, &[], *result)?;
+                let (receiver, _) = self.receiver(input, scope)?;
+                (ty, format!("{receiver}.{method}({callback})"))
+            }
+            Expr::PromiseCombine { op, ty, input } => {
+                let input_ty = self.expression_type(input, scope)?;
+                let Some(element) = input_ty.element() else {
+                    return invalid("promise combinators take an array");
+                };
+                let value = element.promised().unwrap_or(element);
+                let expected = match op {
+                    Combinator::All => Scalar::array(value).and_then(Scalar::promise),
+                    Combinator::Race | Combinator::Any => Scalar::promise(value),
+                };
+                if expected != Some(*ty) {
+                    return invalid("promise combinator result type");
+                }
+                let fresh = super::is_fresh(input);
+                let items = if fresh {
+                    self.expression(input, scope)?.rust
+                } else {
+                    self.array_view(input, scope)?
+                };
+                let items = match (element.promised().is_some(), fresh) {
+                    (true, true) => items,
+                    (true, false) => format!("{items}.to_vec()"),
+                    (false, true) => format!(
+                        "{items}.into_iter().map({ASYNC}::Promise::resolved).collect::<::std::vec::Vec<_>>()"
+                    ),
+                    (false, false) => format!(
+                        "{items}.iter().cloned().map({ASYNC}::Promise::resolved).collect::<::std::vec::Vec<_>>()"
+                    ),
+                };
+                let name = match op {
+                    Combinator::All => "all",
+                    Combinator::Race => "race",
+                    Combinator::Any => "any",
+                };
+                (*ty, format!("{ASYNC}::{name}({items})"))
+            }
+            Expr::PromiseAllTuple { ty, items } => (*ty, self.all_tuple(*ty, items, scope)?),
+            Expr::Detached { .. } => return invalid("a callback outside a promise operation"),
+            Expr::QueueMicrotask { callback } => {
+                let callback = self.detached(callback, scope, &[], Scalar::Void)?;
+                (
+                    Scalar::Void,
+                    format!("{ASYNC}::queue_microtask({callback})"),
+                )
+            }
+            Expr::SetTimeout { callback, delay } => {
+                let delay = self
+                    .expression(delay, scope)?
+                    .expect(Scalar::F64, "timer delay")?;
+                let callback = self.detached(callback, scope, &[], Scalar::Void)?;
+                (
+                    Scalar::Void,
+                    format!("{ASYNC}::set_timeout({delay}, {callback})"),
+                )
+            }
+            _ => return invalid("expected a promise expression"),
+        };
+        Ok(Rendered { ty, rust })
+    }
+
+    /// The type of a value a promise operation takes: `Void` for the missing value.
+    fn value_type(&self, value: &Expr, scope: &Scopes) -> Result<Scalar> {
+        if matches!(value, Expr::Void) {
+            return Ok(Scalar::Void);
+        }
+        let ty = self.expression_type(value, scope)?;
+        if ty == Scalar::Void {
+            return invalid("a promise of nothing takes no value");
+        }
+        Ok(ty)
+    }
+
+    fn promise_of(&self, value: Scalar) -> Result<Scalar> {
+        Scalar::promise(value).map_or_else(|| invalid(format!("no promise of {value}")), Ok)
+    }
+
+    /// A value a promise takes: fresh, an owned local (moved) or a copy.
+    fn owned_result(&self, value: &Expr, scope: &Scopes, ty: Scalar) -> Result<String> {
+        self.return_value(value, scope, ty)
+    }
+
+    /// An error value: `new Error(message)`, a caught error or an error object.
+    fn error_value(&self, expr: &Expr, scope: &Scopes) -> Result<String> {
+        match expr {
+            Expr::NewError { name, message } => {
+                const ERRORS: [&str; 7] = [
+                    "Error",
+                    "TypeError",
+                    "RangeError",
+                    "SyntaxError",
+                    "ReferenceError",
+                    "EvalError",
+                    "URIError",
+                ];
+                if !ERRORS.contains(&name.as_str()) {
+                    return invalid(format!("unsupported error constructor {name}"));
+                }
+                let message = self
+                    .expression(message, scope)?
+                    .expect(Scalar::Text, "error message")?;
+                Ok(format!("{ERROR}::new({name:?}, {message})"))
+            }
+            Expr::CaughtError { name } => match scope.emitted(name) {
+                Some(emitted) if self.caught.borrow().contains(emitted) => {
+                    Ok(format!("{emitted}.clone()"))
+                }
+                _ => invalid(format!("{name:?} is not a caught error")),
+            },
+            Expr::ErrorObject { value } => {
+                let thrown = self.thrown_object(value, scope)?;
+                thrown
+                    .strip_prefix("::core::result::Result::Err(")
+                    .and_then(|rest| rest.strip_suffix(')'))
+                    .map(str::to_owned)
+                    .map_or_else(|| invalid("unexpected error object"), Ok)
+            }
+            _ => invalid("expected an error value"),
+        }
+    }
+
+    /// What a body that runs later captures: copies made before it (the prelude), the scope
+    /// it sees them in, and the borrows that open it. With `owns`, it is a whole function's
+    /// body and moves the parameters in instead of copying them.
+    fn captures(
+        &self,
+        body: &[Stmt],
+        scope: &Scopes,
+        owns: bool,
+    ) -> Result<(Vec<String>, Scopes, Vec<String>)> {
+        let mut used = crate::effects::used_names(body)
+            .into_iter()
+            .filter(|name| scope.get(name).is_some())
+            .collect::<Vec<_>>();
+        used.sort_unstable();
+        let mut inner = scope.clone();
+        inner.enter();
+        let mut prelude = Vec::new();
+        let mut opening = Vec::new();
+        for name in used {
+            let local = scope.get(name).expect("a captured local");
+            let emitted = scope.emitted(name).expect("a captured local").to_owned();
+            if self.caught.borrow().contains(&emitted) {
+                prelude.push(format!("let {emitted} = {emitted}.clone();"));
+                continue;
+            }
+            if local.ty.has_function() {
+                return invalid(format!(
+                    "an async function or promise callback cannot capture the function value {name}"
+                ));
+            }
+            if matches!(local.ty, Scalar::Bytes | Scalar::DataView) || local.ty.lent().is_some() {
+                return invalid(format!(
+                    "an async function or promise callback cannot capture the borrowed bytes {name}"
+                ));
+            }
+            if owns && local.mutable {
+                return invalid(format!(
+                    "an async function cannot change the parameter {name} in place"
+                ));
+            }
+            if !local.ty.is_owned() {
+                // Copied into the `move` block.
+                continue;
+            }
+            if local.ty.is_collection() || local.borrowed {
+                // A private copy, read through a borrow as the original was.
+                let copy = if local.borrowed {
+                    format!("{emitted}.to_owned()")
+                } else {
+                    format!("{emitted}.clone()")
+                };
+                prelude.push(format!("let __tsr_own_{emitted} = {copy};"));
+                opening.push(format!("let {emitted} = &__tsr_own_{emitted};"));
+                inner.bind(
+                    name,
+                    Local {
+                        ty: local.ty,
+                        mutable: false,
+                        borrowed: true,
+                    },
+                    emitted,
+                )?;
+            } else if !owns {
+                prelude.push(format!("let {emitted} = {emitted}.clone();"));
+            }
+        }
+        Ok((prelude, inner, opening))
+    }
+
+    /// The statements of a body that runs on its own: an async block's, a callback's or an
+    /// executor's. It returns `Result<returns, Error>`: a `throw` or failing call leaves it.
+    fn body_text(
+        &self,
+        body: &[Stmt],
+        inner: &mut Scopes,
+        returns: Scalar,
+        in_async: bool,
+        opening: &[String],
+    ) -> Result<String> {
+        let saved_output = self.output.replace(String::new());
+        let saved_callbacks = self.callbacks.replace(Vec::new());
+        let saved_frames = self.frames.replace(Vec::new());
+        let saved_fallible = self.current_fallible.replace(true);
+        let saved_async = self.promises.in_async.replace(in_async);
+        self.captured
+            .borrow_mut()
+            .push(std::collections::HashSet::new());
+        let outcome = (|| {
+            for line in opening {
+                self.line(1, line);
+            }
+            let leaves = self.leaves(body);
+            let fallthrough = match returns.promised() {
+                Some(Scalar::Void) => Some(format!(
+                    "::core::result::Result::Ok({ASYNC}::Promise::direct(()))"
+                )),
+                Some(value) if value.defined().is_some() => Some(format!(
+                    "::core::result::Result::Ok({ASYNC}::Promise::direct(::core::option::Option::None))"
+                )),
+                Some(_) => None,
+                None if returns == Scalar::Void => Some("::core::result::Result::Ok(())".into()),
+                None if returns.defined().is_some() => {
+                    Some("::core::result::Result::Ok(::core::option::Option::None)".into())
+                }
+                None => None,
+            };
+            if !leaves && fallthrough.is_none() {
+                return invalid("missing guaranteed return in an async function or callback");
+            }
+            if leaves && returns_in_tail(body) && returns != Scalar::Void {
+                self.tail(body, inner, returns, 1)?;
+            } else {
+                self.statements(body, inner, returns, 1, Loop::Outside)?;
+                if !leaves && let Some(fallthrough) = fallthrough {
+                    self.line(1, &fallthrough);
+                }
+            }
+            Ok(())
+        })();
+        self.captured.borrow_mut().pop();
+        self.promises.in_async.set(saved_async);
+        self.current_fallible.set(saved_fallible);
+        self.callbacks.replace(saved_callbacks);
+        self.frames.replace(saved_frames);
+        let text = self.output.replace(saved_output);
+        outcome?;
+        Ok(text)
+    }
+
+    /// A callback that runs later: `move |params| -> Result<returns, Error> { .. }`, owning
+    /// copies of what it captures. A rejection callback's parameter is a caught error.
+    fn detached(
+        &self,
+        callback: &Expr,
+        scope: &Scopes,
+        params: &[Scalar],
+        returns: Scalar,
+    ) -> Result<String> {
+        let Expr::Detached {
+            params: declared,
+            result,
+            body,
+        } = callback
+        else {
+            return invalid("expected a callback");
+        };
+        if *result != returns || declared.len() > params.len() {
+            return invalid("callback does not match its use");
+        }
+        let (prelude, mut inner, opening) = self.captures(body, scope, false)?;
+        let used = crate::effects::used_names(body);
+        let mut signature = Vec::with_capacity(params.len());
+        for (index, ty) in params.iter().enumerate() {
+            let rust = if *ty == Scalar::error() {
+                ERROR.to_owned()
+            } else {
+                ty.to_string()
+            };
+            let Some(param) = declared.get(index) else {
+                signature.push(format!("_: {rust}"));
+                continue;
+            };
+            if param.ty != *ty {
+                return invalid("callback parameter type does not match");
+            }
+            self.bind_local(
+                &mut inner,
+                &param.name,
+                Local {
+                    ty: if *ty == Scalar::error() {
+                        Scalar::Void
+                    } else {
+                        *ty
+                    },
+                    mutable: false,
+                    borrowed: false,
+                },
+            )?;
+            let emitted = self.emitted_name(&param.name, &inner).to_owned();
+            if *ty == Scalar::error() {
+                self.caught.borrow_mut().insert(emitted.clone());
+            }
+            let name = if used.contains(param.name.as_str()) {
+                emitted
+            } else {
+                "_".to_owned()
+            };
+            signature.push(format!("{name}: {rust}"));
+        }
+        let text = self.body_text(body, &mut inner, returns, false, &opening)?;
+        let returns = if returns == Scalar::error() {
+            ERROR.to_owned()
+        } else {
+            returns.to_string()
+        };
+        Ok(wrap(
+            &prelude,
+            format!(
+                "move |{}| -> ::core::result::Result<{returns}, {ERROR}> {{\n{text}}}",
+                signature.join(", ")
+            ),
+        ))
+    }
+
+    /// `new Promise((resolve, reject) => { body })`: the executor runs at once; a throw in it
+    /// rejects the promise (unless it was already resolved).
+    fn promise_new(
+        &self,
+        ty: Scalar,
+        resolve: &Option<String>,
+        reject: &Option<String>,
+        body: &[Stmt],
+        scope: &Scopes,
+    ) -> Result<String> {
+        let Some(value) = ty.promised() else {
+            return invalid("new Promise needs a promise type");
+        };
+        let resolver_ty = Scalar::resolver(value);
+        let used = crate::effects::used_names(body);
+        let mut inner = scope.clone();
+        inner.enter();
+        let promise = self.fresh_local_name("__tsr_promise", scope);
+        let fallback = self.fresh_local_name("__tsr_resolver", scope);
+        let mut lines = Vec::new();
+        let mut names = Vec::new();
+        for name in [resolve, reject].into_iter().flatten() {
+            self.bind_local(
+                &mut inner,
+                name,
+                Local {
+                    ty: resolver_ty,
+                    mutable: false,
+                    borrowed: false,
+                },
+            )?;
+            if used.contains(name.as_str()) {
+                names.push(self.emitted_name(name, &inner).to_owned());
+            }
+        }
+        lines.push(format!(
+            "let ({promise}, {fallback}) = {ASYNC}::Promise::<{value}>::with_resolvers();"
+        ));
+        for name in &names {
+            lines.push(format!("let {name} = {fallback}.clone();"));
+        }
+        let text = self.body_text(body, &mut inner, Scalar::Void, false, &[])?;
+        let outcome = self.fresh_local_name("__tsr_executor", scope);
+        lines.push(format!(
+            "#[allow(clippy::redundant_closure_call)]\nlet {outcome}: ::core::result::Result<(), {ERROR}> = (|| -> ::core::result::Result<(), {ERROR}> {{\n{text}}})();"
+        ));
+        lines.push(format!(
+            "if let ::core::result::Result::Err(__tsr_error) = {outcome} {{ {fallback}.reject(__tsr_error); }}"
+        ));
+        Ok(format!("{{\n{}\n{promise}\n}}", lines.join("\n")))
+    }
+
+    /// `Promise.all([a, b])` over promises (or values) of different types: a tuple record.
+    fn all_tuple(&self, ty: Scalar, items: &[Expr], scope: &Scopes) -> Result<String> {
+        let Some(record) = ty.promised().and_then(Scalar::record_name) else {
+            return invalid("Promise.all of a tuple makes a tuple record");
+        };
+        let fields = &self.records[record.as_str()];
+        if fields.len() != items.len() {
+            return invalid("Promise.all tuple length");
+        }
+        let values = self.fresh_local_name("__tsr_values", scope);
+        let mut erased = Vec::with_capacity(items.len());
+        let mut built = Vec::with_capacity(items.len());
+        for (index, (item, (field, emitted))) in items.iter().zip(fields).enumerate() {
+            let item_ty = self.expression_type(item, scope)?;
+            if item_ty.promised() == Some(field.ty) {
+                let (receiver, _) = self.receiver(item, scope)?;
+                erased.push(format!("{receiver}.erased()"));
+            } else if item_ty == field.ty {
+                erased.push(format!(
+                    "{ASYNC}::Promise::<{item_ty}>::resolved({}).erased()",
+                    self.owned_result(item, scope, item_ty)?
+                ));
+            } else {
+                return invalid("Promise.all tuple element type");
+            }
+            built.push(format!(
+                "{emitted}: {ASYNC}::take::<{}>(&mut {values}, {index})",
+                field.ty
+            ));
+        }
+        Ok(format!(
+            "{ASYNC}::all_erased(::std::vec![{}], |mut {values}| {record} {{ {} }})",
+            erased.join(", "),
+            built.join(", ")
+        ))
+    }
+}
+
+fn wrap(prelude: &[String], value: String) -> String {
+    if prelude.is_empty() {
+        value
+    } else {
+        format!("{{\n{}\n{value}\n}}", prelude.join("\n"))
+    }
+}

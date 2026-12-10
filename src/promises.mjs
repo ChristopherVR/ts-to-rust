@@ -1,0 +1,535 @@
+// Async functions and promises (see "Async functions and promises" in README.md).
+//
+// An async function becomes a function returning `promise<T>` whose body is one `async` IR
+// expression: the emitter runs it as a Rust `async` block on the embedded event loop, eagerly up
+// to its first `await`, as JavaScript does. Callbacks that run later (`then`, `catch`,
+// `finally`, `queueMicrotask`, `setTimeout`) and async arrows are `detached`: they own copies
+// of what they capture, which is exact only when nothing changes those locals, so captures of
+// locals that change anywhere in the enclosing function fail closed.
+import ts from 'typescript';
+
+const K = ts.SyntaxKind;
+const promisedOf = type => /^promise<(.*)>$/u.exec(type ?? '')?.[1];
+const ERRORS = ['Error', 'TypeError', 'RangeError', 'SyntaxError', 'ReferenceError', 'EvalError', 'URIError'];
+// Globals that need the host platform layer (a later milestone).
+const HOST_GLOBALS = new Set(['fetch', 'Worker', 'SharedWorker', 'DecompressionStream', 'CompressionStream',
+  'XMLHttpRequest', 'WebSocket', 'OffscreenCanvas', 'createImageBitmap', 'requestAnimationFrame', 'Blob', 'FileReader',
+  'Response', 'Request', 'ReadableStream', 'WritableStream', 'TransformStream', 'BroadcastChannel', 'MessageChannel']);
+// Timer and job APIs whose scheduling is not modelled yet.
+const UNSUPPORTED_SCHEDULING = new Set(['setInterval', 'clearInterval', 'clearTimeout', 'setImmediate', 'clearImmediate',
+  'requestIdleCallback']);
+
+export { promisedOf };
+
+export function createPromiseLowering(ctx) {
+  const { checker, fail, isDefaultLibrary } = ctx;
+
+  const isAsync = node => Boolean(node?.modifiers?.some(modifier => modifier.kind === K.AsyncKeyword));
+
+  function libraryDeclared(symbol) {
+    return Boolean(symbol?.declarations?.length)
+      && symbol.declarations.every(decl => isDefaultLibrary(decl.getSourceFile()));
+  }
+
+  // The standard `Promise<T>` interface (not a user class or a structural thenable).
+  function isPromiseType(type) {
+    const symbol = type?.getSymbol?.() ?? type?.symbol;
+    return symbol?.name === 'Promise' && libraryDeclared(symbol);
+  }
+
+  // A value with a `then` member that is not a standard promise: awaiting or resolving with it
+  // calls that method, which is not compiled.
+  function isThenable(type) {
+    if (!type || isPromiseType(type)) return false;
+    if (type.isUnion?.()) return type.types.some(isThenable);
+    if (!(type.flags & ts.TypeFlags.Object)) return type.flags & (ts.TypeFlags.Any | ts.TypeFlags.Unknown) ? true : false;
+    return Boolean(checker.getPropertyOfType(type, 'then'));
+  }
+
+  // `Promise<T>` → `promise<T>` (`promise<void>` for `Promise<void>`); '' when T has no promise.
+  function valueType(type) {
+    if (!isPromiseType(type)) return undefined;
+    const [argument] = checker.getTypeArguments(type) ?? [];
+    if (!argument) return '';
+    // A promise that never fulfills (`Promise<never>`, from `Promise.reject`) holds no value.
+    if (argument.flags & (ts.TypeFlags.Void | ts.TypeFlags.Undefined | ts.TypeFlags.Never)) return 'promise<void>';
+    const inner = ctx.valueType(argument);
+    if (!inner || ['bytes', 'dataview', 'unit', 'nullunit'].includes(inner) || ctx.hasFn(inner) || inner.startsWith('mut<')
+        || inner.includes('promise<') || inner.includes('resolver<')) return '';
+    return `promise<${inner}>`;
+  }
+
+  // A plain value where a promise is expected (an async body that also returns promises): a
+  // promise already resolved with it.
+  function coerce(value, target, node) {
+    const inner = promisedOf(target);
+    if (!inner) return undefined;
+    // `Promise.reject(error)` is a promise of any type.
+    if (value.ir?.kind === 'promisereject') return { ...value.ir, type: target };
+    if (promisedOf(value.type)) return undefined;
+    if (inner === 'void') {
+      if (value.ir?.kind !== 'void') fail(node, `expected ${target}, got ${value.type}`);
+      return { kind: 'promisevalue', value: { kind: 'void' } };
+    }
+    return { kind: 'promisevalue', value: ctx.coerce(value, inner, node) };
+  }
+
+  // The return statements of a function body (not of functions nested in it).
+  function returnsOf(body) {
+    const found = [];
+    (function scan(node) {
+      if (ts.isFunctionLike(node) && node !== body) return;
+      if (ts.isReturnStatement(node)) found.push(node);
+      ts.forEachChild(node, scan);
+    })(body);
+    return found;
+  }
+
+  // Whether a body returns promises (then every returned value is adopted as a promise).
+  function adopts(fnNode) {
+    if (!ts.isBlock(fnNode.body)) return isPromiseType(ctx.typeAt(fnNode.body));
+    let adopt = false;
+    for (const statement of returnsOf(fnNode.body)) {
+      if (!statement.expression) continue;
+      const type = ctx.typeAt(statement.expression);
+      if (isPromiseType(type)) adopt = true;
+      else if (isThenable(type)) fail(statement, 'returning a thenable that is not a Promise from an async function is unsupported');
+    }
+    if (adopt) {
+      const bare = returnsOf(fnNode.body).find(statement => !statement.expression);
+      if (bare) fail(bare, 'a bare `return;` in an async function that also returns a promise is unsupported');
+    }
+    return adopt;
+  }
+
+  // The statements of a body lowered to return `result`.
+  function bodyStatements(fnNode, scope, result) {
+    const body = fnNode.body;
+    if (ts.isBlock(body)) {
+      const lowered = ctx.lowerList(body.statements, scope, result);
+      if (result === 'void' && lowered.at(-1)?.kind === 'return') lowered.pop();
+      return lowered;
+    }
+    if (result === 'void') return ctx.updateIr(body, scope);
+    if (promisedOf(result) === 'void' && !isPromiseType(ctx.typeAt(body))) {
+      return [...ctx.updateIr(body, scope), { kind: 'return', value: { kind: 'promisevalue', value: { kind: 'void' } } }];
+    }
+    return [{ kind: 'return', value: ctx.coerce(ctx.returned(ctx.expression(body, scope), body), result, body) }];
+  }
+
+  // The body of an async function, method or arrow returning `promise<T>`: an `async` block.
+  // `owns`: the whole function's body, which owns the function's parameters.
+  function asyncBody(fnNode, scope, result, prefix = [], owns = true) {
+    if (fnNode.asteriskToken) fail(fnNode, 'async generators are unsupported');
+    const inner = promisedOf(result);
+    if (!inner) fail(fnNode.type ?? fnNode, 'an async function must return a Promise of a supported type');
+    const adopt = adopts(fnNode);
+    const body = [...prefix, ...bodyStatements(fnNode, scope, adopt ? result : inner)];
+    return { kind: 'async', result: inner, body, adopt, owns };
+  }
+
+  // Whether a local is changed anywhere in the function being lowered.
+  function changes(symbol, local) {
+    if (ctx.pushedArrays().has(symbol)) return true;
+    let written = false;
+    (function scan(node) {
+      if (written) return;
+      if (ts.isIdentifier(node) && ctx.referenced(node) === symbol && ctx.isWriteSite(node, local)) written = true;
+      ts.forEachChild(node, scan);
+    })(ctx.currentFunction());
+    return written;
+  }
+
+  // A body that runs later reads copies of the outer locals it uses: they must not change.
+  function checkCaptures(fnNode, locals, what) {
+    (function scan(node) {
+      if (ts.isIdentifier(node)) {
+        const symbol = ctx.referenced(node);
+        const local = symbol && locals.get(symbol);
+        if (local && !local.caught && !local.resolver) {
+          if (ctx.hasFn(local.type)) fail(node, `${what} cannot capture the function value ${node.text}`);
+          if (local.type === 'bytes' || local.type === 'dataview') fail(node, `${what} cannot capture the borrowed bytes ${node.text}`);
+          if (local.mutable && changes(symbol, local) || ctx.pushedArrays().has(symbol)) {
+            fail(node, `${what} cannot capture ${node.text}, which changes (JavaScript would share the variable)`);
+          }
+          if (local.parameter && ctx.isComposite(local.type) && !isAsync(ctx.currentFunction())) {
+            fail(node, `${what} cannot capture the parameter ${node.text}: its caller may change it later`);
+          }
+        }
+      }
+      ts.forEachChild(node, scan);
+    })(fnNode.body);
+  }
+
+  // A composite argument to an async call is copied into its promise: it must be a fresh value
+  // or a local nothing changes (JavaScript would share it).
+  function checkAsyncArguments(node, locals) {
+    for (const arg of node.arguments) {
+      const type = ctx.valueType(ctx.typeAt(arg));
+      if (!type || !ctx.isComposite(type)) continue;
+      let base = ctx.stripParens(arg);
+      while (ts.isNonNullExpression(base) || ts.isAsExpression(base)) base = ctx.stripParens(base.expression);
+      if (ts.isPropertyAccessExpression(base) || ts.isElementAccessExpression(base)) {
+        if (ctx.dataRoot(base)) continue;
+        fail(arg, 'an async call copies this argument, which JavaScript would share with the field it is read from; pass a copy (for example [...x])');
+      }
+      if (!ts.isIdentifier(base)) continue;
+      const symbol = checker.getSymbolAtLocation(base);
+      const local = symbol && locals.get(symbol);
+      if (!local) {
+        if (ctx.dataRoot(base)) continue;
+        fail(arg, 'an async call copies this argument, which JavaScript would share; pass a copy (for example [...x])');
+      }
+      if (local.parameter && !isAsync(ctx.currentFunction())) {
+        fail(arg, 'an async call copies this parameter, which its caller may still change; pass a copy (for example [...x])');
+      }
+      if (local.mutable && changes(symbol, local) || ctx.pushedArrays().has(symbol)) {
+        fail(arg, 'an async call copies this argument, which changes later; pass a copy (for example [...x])');
+      }
+    }
+  }
+
+  // An error value: `new Error(message)`, a caught error or an object of a class extending Error.
+  function errorValue(node, locals) {
+    const bare = ctx.stripParens(node);
+    if (ts.isIdentifier(bare)) {
+      const local = locals.get(checker.getSymbolAtLocation(bare));
+      if (local?.caught) return { kind: 'caughterror', name: local.name };
+    }
+    if (ts.isNewExpression(bare) && ts.isIdentifier(bare.expression) && ERRORS.includes(bare.expression.text)
+        && ctx.builtin(bare.expression)) {
+      const args = bare.arguments ?? [];
+      if (args.length > 1) fail(bare, 'error options such as `cause` are unsupported');
+      const message = args.length ? ctx.expression(args[0], locals) : { type: 'text', ir: { kind: 'textliteral', units: [] } };
+      if (message.type !== 'text') fail(args[0], 'error message must be a string');
+      return { kind: 'newerror', name: bare.expression.text, message: message.ir };
+    }
+    const type = ctx.valueType(ctx.typeAt(bare));
+    if (type?.startsWith('class<')) {
+      const value = ctx.expression(bare, locals);
+      if (!ctx.errorRoot() || value.type !== `class<${ctx.errorRoot().name}>`) {
+        fail(node, 'only objects of classes extending Error can be rejection reasons');
+      }
+      return { kind: 'errorobject', value: value.ir };
+    }
+    fail(node, 'a rejection reason must be `new Error(message)` (or another built-in error), a caught error or an Error object');
+  }
+
+  function plainFunction(fnNode, what) {
+    fnNode = ctx.stripParens(fnNode);
+    if (!ts.isArrowFunction(fnNode) && !(ts.isFunctionExpression(fnNode) && !fnNode.name)) {
+      fail(fnNode, `${what} must be an arrow function or an anonymous function expression`);
+    }
+    if (fnNode.asteriskToken || fnNode.typeParameters?.length) fail(fnNode, `${what} cannot be a generator or generic`);
+    if (fnNode.parameters.some(param => !ts.isIdentifier(param.name) || param.initializer || param.dotDotDotToken
+        || param.questionToken)) {
+      fail(fnNode, `${what} parameters must be plain names`);
+    }
+    return fnNode;
+  }
+
+  function returnTypeOf(fnNode) {
+    const signature = checker.getSignatureFromDeclaration(fnNode);
+    return signature && checker.getReturnTypeOfSignature(signature);
+  }
+
+  // A callback that runs later: `{ kind: 'detached', params, result, body }`. `params` are the
+  // value types it receives ('error' for a rejection reason); `result` what it returns, or
+  // `adoptAs` (a promise type) when it returns promises.
+  function detached(fnNode, locals, params, result, what, adoptAs) {
+    fnNode = plainFunction(fnNode, what);
+    if (fnNode.parameters.length > params.length) fail(fnNode.parameters[params.length], `${what} takes too many parameters`);
+    checkCaptures(fnNode, locals, what);
+    const scope = new Map(locals);
+    const declared = fnNode.parameters.map((param, index) => {
+      const type = params[index];
+      if (type === 'error') {
+        return { name: ctx.bindLocal(param.name, { type: 'caught', caught: true }, scope).name, type: 'error' };
+      }
+      const actual = ctx.valueType(checker.getTypeAtLocation(param.name));
+      if (actual !== type) fail(param, `${what} parameter has type ${actual ?? 'unsupported'}, expected ${type}`);
+      return { name: ctx.bindLocal(param.name, { type, mutable: false }, scope).name, type };
+    });
+    let returns = result;
+    if (isAsync(fnNode)) {
+      const type = valueType(returnTypeOf(fnNode));
+      if (!type) fail(fnNode, `unsupported async ${what}`);
+      if (adoptAs ? type !== adoptAs : type !== result && result !== 'void') fail(fnNode, `${what} result type does not match`);
+      const ir = ctx.withFunction(fnNode, () => asyncBody(fnNode, scope, type, [], false));
+      // A callback whose result is ignored (a timer's) discards the promise.
+      const body = result === 'void' && !adoptAs ? [{ kind: 'expr', value: ir }] : [{ kind: 'return', value: ir }];
+      return { kind: 'detached', params: declared, result: adoptAs ? type : result, body };
+    }
+    if (adoptAs) returns = adoptAs;
+    const body = ctx.withFunction(fnNode, () => bodyStatements(fnNode, scope, returns));
+    return { kind: 'detached', params: declared, result: returns, body };
+  }
+
+  // `new Promise((resolve, reject) => { ... })`: the executor runs at once.
+  function newPromise(node, locals) {
+    const type = valueType(ctx.typeAt(node));
+    if (!type) fail(node, 'unsupported promise type: ' + checker.typeToString(ctx.typeAt(node)));
+    const [executor, ...rest] = node.arguments ?? [];
+    if (!executor || rest.length) fail(node, 'new Promise takes one executor function');
+    const fnNode = plainFunction(executor, 'a Promise executor');
+    if (isAsync(fnNode)) fail(fnNode, 'an async Promise executor is unsupported');
+    if (fnNode.parameters.length > 2) fail(fnNode.parameters[2], 'a Promise executor takes resolve and reject');
+    const scope = new Map(locals);
+    const resolver = `resolver<${promisedOf(type)}>`;
+    const [resolve, reject] = fnNode.parameters.map((param, index) =>
+      ctx.bindLocal(param.name, { type: resolver, resolver: index ? 'reject' : 'resolve', mutable: false }, scope).name);
+    // Resolving functions may only be called (or captured by callbacks that call them).
+    for (const param of fnNode.parameters) {
+      const symbol = checker.getSymbolAtLocation(param.name);
+      (function scan(child) {
+        if (ts.isIdentifier(child) && child !== param.name && ctx.referenced(child) === symbol
+            && !(ts.isCallExpression(child.parent) && child.parent.expression === child)) {
+          fail(child, 'resolve and reject can only be called');
+        }
+        ts.forEachChild(child, scan);
+      })(fnNode.body);
+    }
+    const body = bodyStatements(fnNode, scope, 'void');
+    const ir = { kind: 'promisenew', type, body };
+    if (resolve) ir.resolve = resolve;
+    if (reject) ir.reject = reject;
+    return { type, ir };
+  }
+
+  // `resolve(value)` / `reject(error)`.
+  function settle(node, local, locals) {
+    const value = promisedOf(local.type.replace(/^resolver</u, 'promise<'));
+    if (node.arguments.length > 1) fail(node, 'resolve and reject take one argument');
+    const [arg] = node.arguments;
+    if (local.resolver === 'reject') {
+      if (!arg) fail(node, 'reject needs an error');
+      return { type: 'void', ir: { kind: 'settle', name: local.name, reject: true, value: errorValue(arg, locals) } };
+    }
+    if (!arg) {
+      if (value !== 'void') fail(node, 'resolve needs a value');
+      return { type: 'void', ir: { kind: 'settle', name: local.name, reject: false } };
+    }
+    const argType = ctx.typeAt(arg);
+    if (isThenable(argType)) fail(arg, 'resolving with a thenable that is not a Promise is unsupported');
+    const lowered = ctx.expression(arg, locals);
+    if (value === 'void' && !promisedOf(lowered.type)) {
+      return { type: 'void', ir: { kind: 'settle', name: local.name, reject: false } };
+    }
+    const ir = promisedOf(lowered.type) ? lowered.ir : ctx.coerce(ctx.owned(lowered, arg), value, arg);
+    return { type: 'void', ir: { kind: 'settle', name: local.name, reject: false, value: ir } };
+  }
+
+  // `promise.then(..)`, `.catch(..)`, `.finally(..)`.
+  function promiseMethod(node, locals) {
+    const access = node.expression;
+    const method = access.name.text;
+    const input = ctx.expression(access.expression, locals);
+    const value = promisedOf(input.type);
+    if (!value) fail(access.expression, 'expected a promise');
+    if (method === 'finally') {
+      if (node.arguments.length !== 1) fail(node, 'finally takes one callback');
+      const ret = returnTypeOf(plainFunction(node.arguments[0], 'a finally callback'));
+      const result = isPromiseType(ret) ? valueType(ret) : 'void';
+      if (!result) fail(node.arguments[0], 'unsupported finally callback result');
+      const callback = detached(node.arguments[0], locals, [], result, 'a finally callback');
+      return { type: input.type, ir: { kind: 'promisefinally', input: input.ir, callback } };
+    }
+    const type = valueType(ctx.typeAt(node));
+    if (!type) fail(node, 'unsupported promise type: ' + checker.typeToString(ctx.typeAt(node)));
+    const result = promisedOf(type);
+    const [first, second, ...rest] = node.arguments;
+    if (rest.length || method === 'catch' && second) fail(node, `${method} takes too many arguments`);
+    const callbacks = method === 'catch' ? [undefined, first] : [first, second];
+    const present = argument => argument && !(ts.isIdentifier(argument) && argument.text === 'undefined')
+      && argument.kind !== K.NullKeyword;
+    // Every callback returns the value (or every one returns a promise, adopted).
+    const adopt = callbacks.some(callback => present(callback) && adopts(plainFunction(callback, `a ${method} callback`))
+      || present(callback) && isAsync(ctx.stripParens(callback)));
+    const ir = { kind: 'promisethen', type, input: input.ir };
+    if (present(callbacks[0])) ir.fulfilled = detached(callbacks[0], locals, [value], result, `a ${method} callback`, adopt ? type : undefined);
+    if (present(callbacks[1])) ir.rejected = detached(callbacks[1], locals, ['error'], result, `a ${method} callback`, adopt ? type : undefined);
+    return { type, ir };
+  }
+
+  // `Promise.resolve`, `Promise.reject`, `Promise.all`, `Promise.race`, `Promise.any`.
+  function promiseStatic(node, locals) {
+    const name = node.expression.name.text;
+    const resultType = () => {
+      const type = valueType(ctx.typeAt(node));
+      if (type) return type;
+      const contextual = checker.getContextualType(node);
+      return (contextual && valueType(contextual)) || 'promise<void>';
+    };
+    if (name === 'resolve') {
+      const [arg, ...rest] = node.arguments;
+      if (rest.length) fail(node, 'Promise.resolve takes one value');
+      if (!arg) return { type: 'promise<void>', ir: { kind: 'promiseof', value: { kind: 'void' } } };
+      if (isThenable(ctx.typeAt(arg))) fail(arg, 'Promise.resolve of a thenable that is not a Promise is unsupported');
+      const value = ctx.expression(arg, locals);
+      if (promisedOf(value.type)) return value;
+      const type = valueType(ctx.typeAt(node));
+      if (!type) fail(node, 'unsupported promise type');
+      if (promisedOf(type) === 'void') return { type, ir: { kind: 'promiseof', value: { kind: 'void' } } };
+      return { type, ir: { kind: 'promiseof', value: ctx.coerce(ctx.owned(value, arg), promisedOf(type), arg) } };
+    }
+    if (name === 'reject') {
+      if (node.arguments.length !== 1) fail(node, 'Promise.reject takes one error');
+      const type = resultType();
+      return { type, ir: { kind: 'promisereject', type, error: errorValue(node.arguments[0], locals) } };
+    }
+    if (name === 'all' || name === 'race' || name === 'any') {
+      if (node.arguments.length !== 1) fail(node, `Promise.${name} takes one array`);
+      const [arg] = node.arguments;
+      const type = valueType(ctx.typeAt(node));
+      if (!type) fail(node, 'unsupported promise type: ' + checker.typeToString(ctx.typeAt(node)));
+      const result = promisedOf(type);
+      const literal = ctx.stripParens(arg);
+      if (name === 'all' && result.startsWith('record<')) {
+        if (!ts.isArrayLiteralExpression(literal) || literal.elements.some(ts.isSpreadElement)) {
+          fail(arg, 'Promise.all of a tuple needs an array literal');
+        }
+        const items = literal.elements.map(element => {
+          if (isThenable(ctx.typeAt(element))) fail(element, 'thenables that are not Promises are unsupported');
+          const item = ctx.expression(element, locals);
+          return promisedOf(item.type) ? item.ir : ctx.owned(item, element).ir;
+        });
+        return { type, ir: { kind: 'promisealltuple', type, items } };
+      }
+      const element = name === 'all' ? ctx.elementOf(result) : result;
+      if (!element) fail(node, `unsupported Promise.${name} result`);
+      let input;
+      if (ts.isArrayLiteralExpression(literal) && !literal.elements.some(ts.isSpreadElement)) {
+        const items = literal.elements.map(item => {
+          if (isThenable(ctx.typeAt(item))) fail(item, 'thenables that are not Promises are unsupported');
+          const value = ctx.expression(item, locals);
+          if (value.type === `promise<${element}>`) return value.ir;
+          if (value.ir.kind === 'promisereject') return { ...value.ir, type: `promise<${element}>` };
+          return { kind: 'promiseof', value: ctx.coerce(ctx.owned(value, item), element, item) };
+        });
+        input = { kind: 'arrayliteral', type: `array<promise<${element}>>`, items };
+      } else {
+        const value = ctx.expression(arg, locals);
+        const items = ctx.elementOf(value.type);
+        if (items !== `promise<${element}>` && items !== element) fail(arg, `Promise.${name} needs an array of promises of ${element}`);
+        if (isThenable(ctx.typeAt(arg).getNumberIndexType?.())) fail(arg, 'thenables that are not Promises are unsupported');
+        input = value.ir;
+      }
+      return { type, ir: { kind: 'promisecombine', op: name, type, input } };
+    }
+    if (name === 'allSettled') fail(node, 'Promise.allSettled is unsupported');
+    fail(node, `Promise.${name} is unsupported`);
+  }
+
+  function isPromiseGlobal(node) {
+    return ts.isIdentifier(node) && node.text === 'Promise' && ctx.builtin(node);
+  }
+
+  // Calls a statement makes for their effect: timers and microtasks.
+  function scheduling(node, locals) {
+    const callee = node.expression;
+    if (callee.text === 'queueMicrotask') {
+      if (node.arguments.length !== 1) fail(node, 'queueMicrotask takes one callback');
+      return { kind: 'queuemicrotask', callback: detached(node.arguments[0], locals, [], 'void', 'a queueMicrotask callback') };
+    }
+    const [callback, delay, ...rest] = node.arguments;
+    if (!callback || rest.length) fail(node, 'setTimeout takes a callback and a delay (extra arguments are unsupported)');
+    let delayIr = { kind: 'literal', type: 'f64', value: '0' };
+    if (delay) {
+      const value = ctx.expression(delay, locals);
+      if (value.type !== 'f64') fail(delay, 'a timer delay must be a number');
+      delayIr = value.ir;
+    }
+    return { kind: 'settimeout', callback: detached(callback, locals, [], 'void', 'a setTimeout callback'), delay: delayIr };
+  }
+
+  function isGlobalCall(node, name) {
+    return ts.isCallExpression(node) && ts.isIdentifier(node.expression) && node.expression.text === name
+      && ctx.builtin(node.expression);
+  }
+
+  // Promise expressions; undefined for anything else.
+  function expression(node, locals) {
+    if (ts.isAwaitExpression(node)) {
+      let fn = node.parent;
+      while (fn && !ts.isFunctionLike(fn)) fn = fn.parent;
+      if (!isAsync(fn)) fail(node, 'await is only supported directly inside an async function');
+      if (ts.isForOfStatement(node.parent) && node.parent.awaitModifier) fail(node.parent, 'for await is unsupported');
+      const type = ctx.typeAt(node.expression);
+      if (isThenable(type)) fail(node.expression, 'awaiting a thenable that is not a Promise is unsupported');
+      const operand = ctx.stripParens(node.expression);
+      const value = ctx.expression(node.expression, locals);
+      const inner = promisedOf(value.type);
+      const fresh = !(ts.isIdentifier(operand) || ts.isPropertyAccessExpression(operand) || ts.isElementAccessExpression(operand));
+      if (inner) return { type: inner, ir: { kind: 'await', value: value.ir, fresh } };
+      return { type: value.type, ir: { kind: 'await', value: ctx.owned(value, node.expression).ir ?? value.ir, fresh: true } };
+    }
+    const head = ts.isCallExpression(node) || ts.isNewExpression(node) ? node.expression : node;
+    if (ts.isIdentifier(head) && (HOST_GLOBALS.has(head.text) || UNSUPPORTED_SCHEDULING.has(head.text)) && ctx.builtin(head)) {
+      if (HOST_GLOBALS.has(head.text)) fail(head, `${head.text} needs the host platform layer, which is not available yet`);
+      fail(head, `${head.text} is unsupported`);
+    }
+    if (ts.isPropertyAccessExpression(node) && node.name.text === 'subtle' && ts.isIdentifier(node.expression)
+        && node.expression.text === 'crypto') {
+      fail(node, 'crypto.subtle needs the host platform layer, which is not available yet');
+    }
+    if (ts.isPropertyAccessExpression(node) && node.name.text === 'nextTick' && ts.isIdentifier(node.expression)
+        && node.expression.text === 'process') {
+      fail(node, 'process.nextTick is unsupported');
+    }
+    if (ts.isNewExpression(node) && isPromiseGlobal(node.expression)) return newPromise(node, locals);
+    if (!ts.isCallExpression(node)) return undefined;
+    const callee = node.expression;
+    if (ts.isIdentifier(callee)) {
+      const local = locals.get(checker.getSymbolAtLocation(callee));
+      if (local?.resolver) return settle(node, local, locals);
+      if ((callee.text === 'queueMicrotask' || callee.text === 'setTimeout') && ctx.builtin(callee)) {
+        fail(node, `${callee.text} can only be called as a statement`);
+      }
+    }
+    if (ts.isPropertyAccessExpression(callee) && isPromiseGlobal(callee.expression)) return promiseStatic(node, locals);
+    if (ts.isPropertyAccessExpression(callee) && ['then', 'catch', 'finally'].includes(callee.name.text)
+        && !callee.questionDotToken) {
+      const receiver = ctx.typeAt(callee.expression);
+      if (isPromiseType(receiver)) return promiseMethod(node, locals);
+      if (callee.name.text === 'then' && isThenable(receiver)) fail(node, 'thenables that are not Promises are unsupported');
+    }
+    if (isPromiseType(ctx.typeAt(node))) checkAsyncArguments(node, locals);
+    return undefined;
+  }
+
+  // Statements: `await x;`, `void promise;`, scheduling calls and promise operations for
+  // their effect. Undefined for anything else.
+  function statement(node, locals) {
+    if (ts.isVoidExpression(node)) {
+      const value = expression(ctx.stripParens(node.expression), locals) ?? ctx.expression(node.expression, locals);
+      if (!promisedOf(value.type) && value.ir.kind !== 'call' && value.ir.kind !== 'invoke') {
+        fail(node, '`void` is supported for promises and calls only');
+      }
+      return [{ kind: 'expr', value: value.ir }];
+    }
+    if (isGlobalCall(node, 'queueMicrotask') || isGlobalCall(node, 'setTimeout')) {
+      return [{ kind: 'expr', value: scheduling(node, locals) }];
+    }
+    if (ts.isAwaitExpression(node) || ts.isCallExpression(node) || ts.isNewExpression(node)) {
+      const value = expression(node, locals);
+      if (value) return [{ kind: 'expr', value: value.ir }];
+    }
+    return undefined;
+  }
+
+  // An async arrow passed where a callback runs at once (`items.map(async x => ...)`): its
+  // body is a detached `async` block returning `result` (a promise type).
+  function asyncCallback(fnNode, scope, locals, result) {
+    checkCaptures(fnNode, locals, 'an async callback');
+    if (result === 'void') {
+      // `forEach(async x => ...)`: each promise is discarded.
+      const type = valueType(returnTypeOf(fnNode));
+      if (!type) fail(fnNode, 'unsupported async callback result');
+      return [{ kind: 'expr', value: ctx.withFunction(fnNode, () => asyncBody(fnNode, scope, type, [], false)) }];
+    }
+    if (!promisedOf(result)) fail(fnNode, 'an async callback must be used where a Promise is expected');
+    return [{ kind: 'return', value: ctx.withFunction(fnNode, () => asyncBody(fnNode, scope, result, [], false)) }];
+  }
+
+  return { isAsync, valueType, coerce, asyncBody, asyncCallback, expression, statement, isPromiseType };
+}
