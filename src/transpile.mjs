@@ -33,6 +33,8 @@ const elementOf = type => /^array<(.*)>$/u.exec(type ?? '')?.[1] ?? /^array:(.*)
 const optionalOf = type => type === 'f64' ? 'optionalnumber' : type === 'text' ? 'optionaltext' : `optional<${type}>`;
 const definedOf = type => type === 'optionalnumber' ? 'f64' : type === 'optionaltext' ? 'text'
   : /^optional<(.*)>$/u.exec(type ?? '')?.[1];
+// `T | null | undefined`: an optional of an optional in Rust (None is undefined, Some(None) null).
+const nullishOf = type => /^nullish<(.*)>$/u.exec(type ?? '')?.[1];
 const recordOf = type => /^record<(.*)>$/u.exec(type ?? '')?.[1];
 const dictOf = type => /^dict<(.*)>$/u.exec(type ?? '')?.[1];
 // `map<K,V>` and `set<K>`: JavaScript Map and Set with number, string or boolean keys.
@@ -504,9 +506,12 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
       return value && value !== 'bytes' && value !== 'dataview' && !hasFn(value) ? `map<${key},${value}>` : undefined;
     }
     if (type.isUnion()) {
-      // `T | null` and `T | undefined` are both optional; a type with both empty values is not.
+      // `T | null` and `T | undefined` are both optional; a type with both empty values is
+      // `nullish<T>`, which tells them apart.
       if (type.types.some(part => part.flags & F.Null) && type.types.some(part => part.flags & F.Undefined)) {
-        return undefined;
+        const defined = checker.getNonNullableType(type);
+        const inner = !(defined.flags & F.Never) && valueType(defined);
+        return inner && !definedOf(inner) && !['bytes', 'dataview'].includes(inner) && !hasFn(inner) ? `nullish<${inner}>` : undefined;
       }
       const defined = type.types.filter(part => !(part.flags & (F.Undefined | F.Null)));
       const instances = defined.map(classInstance);
@@ -569,6 +574,7 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
   // optional, or `undefined` into an optional.
   function coerce(value, target, node) {
     if (value.type === target) return value.ir;
+    if (nullishOf(target)) return toNullish(value, target, node);
     // Owned bytes lend a read-only view (a Uint8Array, or the DataView over its buffer).
     if (target === 'bytes' && value.type === 'typed<u8>') return { kind: 'byteview', input: value.ir };
     if (target === 'dataview' && (value.type === 'typed<u8>' || value.type === 'typed<view>')) {
@@ -577,6 +583,46 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
     if (value.type === 'undefined' && definedOf(target)) return { kind: 'undefined', type: target };
     if (definedOf(target) === value.type) return { kind: 'some', value: value.ir };
     fail(node, `expected ${target}, got ${value.type === 'undefined' ? 'undefined' : value.type}`);
+  }
+
+  // A value flowing into `T | null | undefined`. An optional `T | null` or `T | undefined`
+  // keeps the empty value its checked type names.
+  function toNullish(value, target, node) {
+    const inner = nullishOf(target);
+    if (value.type === 'undefined') {
+      return value.null ? { kind: 'some', value: { kind: 'undefined', type: optionalOf(inner) } } : { kind: 'undefined', type: target };
+    }
+    if (value.type === inner) return { kind: 'some', value: { kind: 'some', value: value.ir } };
+    if (value.type === optionalOf(inner)) {
+      const declared = checker.getTypeAtLocation(node);
+      const parts = declared.isUnion() ? declared.types : [declared];
+      if (parts.some(part => part.flags & ts.TypeFlags.Null) && !parts.some(part => part.flags & ts.TypeFlags.Undefined)) {
+        return { kind: 'some', value: value.ir };
+      }
+      return { kind: 'nullish', op: 'fromundefined', value: value.ir };
+    }
+    fail(node, `expected ${target}, got ${value.type}`);
+  }
+  // A `T | null | undefined` value read where TypeScript narrowed its type: the narrower value.
+  function narrowNullish(value, node) {
+    const inner = nullishOf(value.type);
+    if (!inner) return value;
+    const declared = checker.getTypeAtLocation(node);
+    const narrowed = valueType(declared);
+    if (narrowed === inner) return { type: inner, ir: { kind: 'unwrap', value: { kind: 'unwrap', value: value.ir } } };
+    if (narrowed === optionalOf(inner)) {
+      const parts = declared.isUnion() ? declared.types : [declared];
+      return parts.some(part => part.flags & ts.TypeFlags.Undefined)
+        ? { type: narrowed, ir: { kind: 'nullish', op: 'flatten', value: value.ir } }
+        : { type: narrowed, ir: { kind: 'unwrap', value: value.ir } };
+    }
+    return value;
+  }
+  // A test of the defined value of a `T | null | undefined` (false when it is empty).
+  function nullishTest(value, test) {
+    const name = '__tsr_chain' + chainCount++;
+    const then = test({ type: optionalOf(nullishOf(value.type)), ir: { kind: 'variable', name } });
+    return { kind: 'bytefallback', left: { kind: 'optionalchain', input: value.ir, name, then }, right: FALSE };
   }
 
   // An array local placed into a value (record field, array element, pushed item) moves there.
@@ -1343,8 +1389,37 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
       if (!elementOf(type)) fail(node, 'array literal needs a supported element type; annotate it');
       return { type, ir: arrayElements(node.elements, type, locals) };
     }
+    if (ts.isTypeOfExpression(node)) {
+      // `typeof value` as a string: decided by the Rust type, and for an optional by which
+      // value (if any) it holds.
+      const value = expression(node.expression, locals);
+      const word = text => ({ kind: 'textliteral', units: Array.from(text, char => char.charCodeAt(0)) });
+      const kindOf = type => type === 'f64' ? 'number' : type === 'bool' ? 'boolean' : type === 'text' ? 'string'
+        : type === 'bigint' ? 'bigint' : fnOf(type) ? 'function' : 'object';
+      if (nullishOf(value.type)) {
+        const test = { kind: 'isundefined', value: value.ir, negate: false };
+        const isNull = { kind: 'nullish', op: 'isnull', value: value.ir };
+        const defined = word(kindOf(nullishOf(value.type)));
+        return { type: 'text', ir: { kind: 'conditional', test, yes: word('undefined'), no: kindOf(nullishOf(value.type)) === 'object'
+          ? defined : { kind: 'conditional', test: isNull, yes: word('object'), no: defined } } };
+      }
+      if (definedOf(value.type)) {
+        const declared = checker.getTypeAtLocation(node.expression);
+        const empty = (declared.isUnion() ? declared.types : [declared]).some(part => part.flags & ts.TypeFlags.Null)
+          ? 'object' : 'undefined';
+        return { type: 'text', ir: { kind: 'conditional', test: { kind: 'isundefined', value: value.ir, negate: false },
+          yes: word(empty), no: word(kindOf(definedOf(value.type))) } };
+      }
+      if (value.type === 'undefined') return { type: 'text', ir: word(value.null ? 'object' : 'undefined') };
+      if (!isPure(node.expression)) fail(node, 'typeof of an expression with side effects is unsupported');
+      return { type: 'text', ir: word(kindOf(value.type)) };
+    }
     if (ts.isNonNullExpression(node)) {
       const value = expression(node.expression, locals);
+      if (nullishOf(value.type)) {
+        if (insideCaughtBlock(node)) fail(node, 'a non-null assertion inside a try block with a catch clause is unsupported');
+        return { type: nullishOf(value.type), ir: { kind: 'unwrap', value: { kind: 'unwrap', value: value.ir } } };
+      }
       if (definedOf(value.type)) {
         // The native code panics where JavaScript continues with `undefined` (and may throw a
         // TypeError later); a catch clause could observe the difference.
@@ -1353,7 +1428,7 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
       }
       return value;
     }
-    if (isUndefined(node)) return { type: 'undefined', ir: null };
+    if (isUndefined(node)) return { type: 'undefined', ir: null, null: stripParens(node).kind === K.NullKeyword };
     // `Object.create(null)` typed as a dictionary: an empty object without a prototype (a
     // dictionary inherits nothing either).
     if (ts.isCallExpression(node) && node.arguments.length === 1 && node.arguments[0].kind === K.NullKeyword
@@ -1546,6 +1621,7 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
       if (local?.viewOf) return viewValue(local);
       if (local) {
         const read = { type: local.type, ir: { kind: 'variable', name: local.name } };
+        if (nullishOf(local.type) && ts.isIdentifier(node)) return narrowNullish(read, node);
         // TypeScript proved this read of an optional local is defined (for example after an
         // `=== undefined` early return). Trust only narrowing of a declared `T | undefined`.
         const declared = checker.getTypeOfSymbol(symbol);
@@ -1651,6 +1727,19 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
       const empty = isUndefined(node.left) ? node.left : node.right;
       const operand = empty === node.left ? node.right : node.left;
       const value = expression(operand, locals);
+      const negated = node.operatorToken.kind === K.ExclamationEqualsEqualsToken
+        || node.operatorToken.kind === K.ExclamationEqualsToken;
+      if (nullishOf(value.type)) {
+        // `T | null | undefined` tells the empty values apart.
+        const ir = loose(node) ? { kind: 'nullish', op: 'isempty', value: value.ir }
+          : stripParens(empty).kind === K.NullKeyword ? { kind: 'nullish', op: 'isnull', value: value.ir }
+            : { kind: 'isundefined', value: value.ir, negate: false };
+        return { type: 'bool', ir: negated ? { kind: 'unary', op: '!', value: ir } : ir };
+      }
+      // A value TypeScript narrowed to a defined type (`x.item !== null` after assigning it).
+      if (!definedOf(value.type) && value.type !== 'undefined' && isPure(operand)) {
+        return { type: 'bool', ir: negated ? TRUE : FALSE };
+      }
       if (!definedOf(value.type)) {
         fail(node, 'only an optional value can be compared with undefined or null');
       }
@@ -1702,6 +1791,15 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
       if (operator === K.QuestionQuestionToken && definedOf(left.type)) {
         const defined = definedOf(left.type);
         return { type: defined, ir: { kind: 'bytefallback', left: left.ir, right: coerce(right, defined, node.right) } };
+      }
+      if (strictEquality.has(operator) && (nullishOf(left.type) || nullishOf(right.type))) {
+        // Both sides as `T | null | undefined`, which compares the empty values apart.
+        const type = nullishOf(left.type) ? left.type : right.type;
+        if (!['f64', 'bool', 'text'].includes(nullishOf(type)) && !objectOf(nullishOf(type))) {
+          fail(node, 'unsupported operand types for ' + strictEquality.get(operator));
+        }
+        return { type: 'bool', ir: { kind: 'binary', op: strictEquality.get(operator),
+          left: coerce(left, type, node.left), right: coerce(right, type, node.right) } };
       }
       if (strictEquality.has(operator)) {
         if ([left.type, right.type].includes('dataview')) fail(node, 'DataView identity is not supported');
@@ -3041,8 +3139,15 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
   }
 
   // ECMAScript ToString for the values string concatenation and templates accept.
-  function toText(value, node) {
+  function toText(value, node, empty = undefined) {
     if (value.type === 'text') return value.ir;
+    if (nullishOf(value.type) && ['text', 'f64', 'bool'].includes(nullishOf(value.type))) {
+      // "undefined", "null" or the defined value's text.
+      const name = '__tsr_chain' + chainCount++;
+      const then = toText({ type: optionalOf(nullishOf(value.type)), ir: { kind: 'variable', name } }, node, 'null');
+      const right = { kind: 'textliteral', units: Array.from('undefined', char => char.charCodeAt(0)) };
+      return { kind: 'bytefallback', left: { kind: 'optionalchain', input: value.ir, name, then }, right };
+    }
     if (value.type === 'caught' || value.ir?.kind === 'caughtobject') {
       if (errorRoot && classList.some(info => extendsClass(info, errorRoot) && info.members.has('toString'))) {
         fail(node, 'converting a caught error to a string with an overridden toString is unsupported');
@@ -3059,7 +3164,7 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
       // An optional value: its defined value's text, else "undefined" or "null" (its type has
       // only one of them; see valueType).
       const declared = checker.getTypeAtLocation(node);
-      const empty = (declared.isUnion() ? declared.types : [declared]).some(part => part.flags & ts.TypeFlags.Null)
+      empty ??= (declared.isUnion() ? declared.types : [declared]).some(part => part.flags & ts.TypeFlags.Null)
         ? 'null' : 'undefined';
       const right = { kind: 'textliteral', units: Array.from(empty, char => char.charCodeAt(0)) };
       if (defined === 'text') return { kind: 'bytefallback', left: value.ir, right };
@@ -3090,6 +3195,17 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
     const symbol = ts.isIdentifier(subject) && checker.getSymbolAtLocation(subject);
     const local = symbol && locals.get(symbol);
     const value = local ? { type: local.type, ir: { kind: 'variable', name: local.name } } : expression(subject, locals);
+    if (nullishOf(value.type)) {
+      const kindOf = type => type === 'f64' ? 'number' : type === 'bool' ? 'boolean' : type === 'text' ? 'string' : 'object';
+      const inner = kindOf(nullishOf(value.type));
+      let ir = literal.text === 'undefined' ? { kind: 'isundefined', value: value.ir, negate: false }
+        : literal.text === 'object' && inner === 'object' ? { kind: 'isundefined', value: value.ir, negate: true }
+          : literal.text === 'object' ? { kind: 'nullish', op: 'isnull', value: value.ir }
+            : literal.text === inner ? nullishTest(value, defined => ({ kind: 'isundefined', value: defined.ir, negate: true }))
+              : FALSE;
+      if (!equality.get(node.operatorToken.kind)) ir = ir === FALSE ? TRUE : { kind: 'unary', op: '!', value: ir };
+      return { type: 'bool', ir };
+    }
     const defined = definedOf(value.type);
     const kind = type => type === 'f64' ? 'number' : type === 'bool' ? 'boolean' : type === 'text' ? 'string' : 'object';
     const nullable = local?.nullable ?? Boolean(checker.getTypeAtLocation(subject).flags & ts.TypeFlags.Unknown
@@ -3136,6 +3252,7 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
     }
     const value = expression(node, locals);
     if (value.type === 'bool') return value;
+    if (nullishOf(value.type)) return { type: 'bool', ir: nullishTest(value, inner => ({ kind: 'truthy', value: inner.ir })) };
     if (value.type === 'f64' || value.type === 'text' || definedOf(value.type)) {
       return { type: 'bool', ir: { kind: 'truthy', value: value.ir } };
     }
@@ -4444,7 +4561,10 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
         member[which + 'Binding'] = { name: memberFnName(`${prefix}_${which}_${snake(member.key)}`),
           module: info.node.getSourceFile(), declaration: decl, ...signature, thisType };
         const inherited = member.base?.[which + 'Binding'];
-        if (inherited && JSON.stringify([inherited.params, inherited.result]) !== JSON.stringify([signature.params, signature.result])) {
+        // A getter may narrow the optional result of the getter it overrides (the dispatcher
+        // wraps it).
+        const narrows = which === 'get' && inherited && definedOf(inherited.result) === signature.result;
+        if (inherited && !narrows && JSON.stringify([inherited.params, inherited.result]) !== JSON.stringify([signature.params, signature.result])) {
           fail(decl, 'an overriding accessor must keep the type of the accessor it overrides');
         }
       }
@@ -4508,6 +4628,7 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
   }
 
   function narrowRead(value, node) {
+    if (nullishOf(value.type)) return narrowNullish(value, node);
     if (definedOf(value.type) && valueType(checker.getTypeAtLocation(node)) === definedOf(value.type)) {
       return { type: definedOf(value.type), ir: { kind: 'unwrap', value: value.ir } };
     }
@@ -4611,7 +4732,10 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
   function emitDispatcher({ binding, implementation, overriders }) {
     const args = binding.params.map((type, index) => ({ name: '__tsr_a' + index, type }));
     const self = { kind: 'variable', name: 'this' };
-    const call = fn => ({ kind: 'call', name: fn.name, args: [self, ...args.map(arg => ({ kind: 'variable', name: arg.name }))] });
+    const call = fn => {
+      const ir = { kind: 'call', name: fn.name, args: [self, ...args.map(arg => ({ kind: 'variable', name: arg.name }))] };
+      return fn.result !== binding.result && definedOf(binding.result) === fn.result ? { kind: 'some', value: ir } : ir;
+    };
     const leave = fn => binding.result === 'void'
       ? [{ kind: 'expr', value: call(fn) }, { kind: 'return', value: { kind: 'void' } }]
       : [{ kind: 'return', value: call(fn) }];
@@ -5010,7 +5134,7 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
     const fieldLocals = new Map();
     const fields = chain.flatMap(link => link.fields);
     for (const field of fields) {
-      const name = '__tsr_field_' + field.ir;
+      const name = '__tsr_field_' + field.ir.replace(/_/gu, 'u_');
       fieldLocals.set(field, name);
       locals.set(Symbol(name), { name, type: field.type, mutable: true });
       body.push(definedOf(field.type)

@@ -394,9 +394,10 @@ export function inferTypes(model, { seeds } = {}) {
   // A write through a handle to a property no class declares (an expando, `node._owner = x`
   // outside the class's own code) declares it the same way.
   function hoist(info, key, write = false) {
-    const declarers = subclassesOf(info).filter(sub => own.get(sub).has(key) && !chain(sub.base).some(up => own.get(up).has(key)));
+    const declares = sub => own.get(sub).has(key) || sub.members.get(key)?.kind === 'accessor';
+    const declarers = subclassesOf(info).filter(sub => declares(sub) && !chain(sub.base).some(declares));
     if (!declarers.length && !(write || hoisted.has(hoistKey(info, key)))) return false;
-    if (subclassesOf(info).some(sub => ['method', 'accessor'].includes(sub.members.get(key)?.kind))) return false;
+    if (subclassesOf(info).some(sub => sub.members.get(key)?.kind === 'method')) return false;
     let target = info;
     const previous = hoisted.get(hoistKey(info, key));
     if (previous) {
@@ -410,6 +411,21 @@ export function inferTypes(model, { seeds } = {}) {
     for (const declarer of [...declarers, ...(previous ? [previous] : [])]) unify(propertySlot(target, key), propertySlot(declarer, key));
     changed = true;
     return true;
+  }
+  // A property used through a handle that may be instances of several classes is declared by
+  // their lowest common class (the handle's type), unless that class already has it.
+  function hoistToCommon(list, key, write = false) {
+    if (list.length < 2) return;
+    const chains = list.map(chain);
+    let common;
+    for (let depth = 0; chains.every(c => c[depth] && c[depth] === chains[0][depth]); depth++) common = chains[0][depth];
+    if (!common || declaringClass(common, key) || model.findMember(common, key)) return;
+    hoist(common, key, write);
+  }
+  // The base class whose field an accessor of `info` overrides.
+  function overriddenField(info, key) {
+    const owner = info.base && declaringClass(info.base, key);
+    return owner && own.get(owner).has(key) ? owner : undefined;
   }
   // Whether every instance a receiver of these classes can be has assigned `key` by the end of
   // its constructor chain.
@@ -1252,6 +1268,7 @@ export function inferTypes(model, { seeds } = {}) {
       noteReceiver(target, receiver);
       const key = target.name.text;
       let matched = false;
+      hoistToCommon(classesOf(receiver), key, true);
       for (const info of classesOf(receiver)) {
         matched = true;
         const member = model.findMember(info, key);
@@ -1315,6 +1332,7 @@ export function inferTypes(model, { seeds } = {}) {
     noteReceiver(node, receiver);
     const result = [];
     let matched = false;
+    hoistToCommon(classesOf(receiver), key);
     for (const info of classesOf(receiver)) {
       matched = true;
       const member = model.findMember(info, key);
@@ -1676,6 +1694,17 @@ export function inferTypes(model, { seeds } = {}) {
         walkFunction(root, shared.get(root) ?? kind);
       }
     }
+    // An accessor overriding a base class's field (`Object.defineProperty(Sub.prototype, 'data',
+    // { get, set })` under a field of the base) reads and writes the same property.
+    for (const info of classes.values()) {
+      for (const [key, member] of info.members) {
+        if (member.kind !== 'accessor') continue;
+        const owner = overriddenField(info, key);
+        if (!owner) continue;
+        if (member.get) add(propertySlot(owner, key), read(returnSlot(member.get)));
+        if (member.set?.parameters[0]) unify(propertySlot(owner, key), paramSlot(member.set.parameters[0]));
+      }
+    }
   }
 
   // ---- Results ----
@@ -1795,6 +1824,8 @@ export function inferTypes(model, { seeds } = {}) {
     // A hoisted field holds `undefined` until a subclass assigns it.
     property: (info, key, classRef) => isHoisted(info, key) ? typeOfSlot(propertySlot(info, key), classRef, new Set(), ['undefined'])
       : resultFor(propertySlot(info, key), classRef),
+    // The values written to a property (without the `undefined` of a hoisted field).
+    stored: (info, key, classRef) => resultFor(propertySlot(info, key), classRef),
     declaringClass,
     isHoisted,
     isDefiniteRead: (node, s = '') => definiteReads.has(nodeId(node) + s),

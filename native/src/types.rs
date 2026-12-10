@@ -116,8 +116,13 @@ impl Scalar {
         Self((table.len() - 1) as u32)
     }
 
+    /// `T | undefined` or `T | null` (one empty value), or `T | null | undefined`: an
+    /// optional of an optional (`None` is `undefined`, `Some(None)` is `null`).
     pub(crate) fn optional(value: Self) -> Option<Self> {
         match value.def() {
+            Def::Optional(inner) if !matches!(inner.def(), Def::Optional(_)) => {
+                Some(Self::intern(Def::Optional(value)))
+            }
             Def::Optional(_) | Def::Bytes | Def::DataView | Def::Void => None,
             _ => Some(Self::intern(Def::Optional(value))),
         }
@@ -360,6 +365,10 @@ impl Scalar {
                 | Def::Mut(_)
         ) && self != Self::OptionalNumber
             && self.defined() != Some(Self::Bool)
+            && !matches!(
+                self.defined().and_then(Self::defined),
+                Some(Self::F64 | Self::Bool)
+            )
     }
 
     /// How a parameter of this type is passed: arrays as slices, records by reference.
@@ -416,6 +425,12 @@ impl Scalar {
                     Self::lent_of(Self::parse(inner)?)?
                 } else if let Some(inner) = inner("optional<") {
                     Self::optional(Self::parse(inner)?)?
+                } else if let Some(inner) = inner("nullish<") {
+                    let inner = Self::parse(inner)?;
+                    if inner.defined().is_some() {
+                        return None;
+                    }
+                    Self::optional(Self::optional(inner)?)?
                 } else if let Some(inner) = inner("fn<") {
                     let mut parts = split_top_level(inner).into_iter();
                     let result = Self::parse(parts.next()?)?;

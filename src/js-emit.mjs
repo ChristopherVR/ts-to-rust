@@ -543,10 +543,27 @@ export function emitPackage(model, types, rootNames, { errors, memberNames, extr
       const type = typed(index, info.decl, `index storage of ${info.name}`);
       out.add(`  [index: number]: ${/\bundefined$/u.test(type) ? type : type + ' | undefined'};\n`, info.decl.getStart(source));
     }
+    const inherits = (sub, base) => {
+      for (let up = sub.base; up; up = up.base) if (up === base) return true;
+      return false;
+    };
+    // A subclass defining a property as an accessor (`Object.defineProperty(Sub.prototype,
+    // 'data', { get, set })`) overrides it: the base declares an accessor pair over its own
+    // storage, which reads and writes exactly like the field (TypeScript cannot override a field
+    // with an accessor).
+    const overridden = key => [...model.classes.values()].some(sub => sub !== info
+      && sub.members.get(key)?.kind === 'accessor' && liveMember(key) && inherits(sub, info));
+    const accessors = (key, type) => `  get ${key}(): ${type} { return this.__tsr_${key}; }\n`
+      + `  set ${key}(value: ${typed(types.stored(info, key, classRef), info.decl, `property ${info.name}.${key}`)}) `
+      + `{ this.__tsr_${key} = value; }\n`;
     for (const key of types.ownProperties(info)) {
       if (info.members.get(key)?.kind === 'data') continue;
       const inferred = types.property(info, key, classRef);
       const type = typed(inferred, info.decl, `property ${info.name}.${key}`);
+      if (!assigned.has(key) && overridden(key)) {
+        out.add(`  __tsr_${key}: ${type} = undefined;\n` + accessors(key, type), info.decl.getStart(source));
+        continue;
+      }
       out.add(assigned.has(key) ? `  ${key}: ${type};\n` : `  ${key}: ${type} = undefined;\n`, info.decl.getStart(source));
     }
     // Prototype data of a field hoisted onto a base class is assigned by the constructor instead
@@ -579,6 +596,11 @@ export function emitPackage(model, types, rootNames, { errors, memberNames, extr
     for (const [key, member] of info.members) {
       if (member.kind !== 'data' || movedUp(key) || !liveMember(key)) continue;
       const type = typed(types.property(info, key, classRef), member.node, `property ${info.name}.${key}`);
+      if (!member.readonly && overridden(key)) {
+        emitInitializer(`  __tsr_${key}: ${type} = `, member);
+        out.add(accessors(key, type));
+        continue;
+      }
       emitInitializer(`  ${member.readonly ? 'readonly ' : ''}${key}: ${type} = `, member);
     }
     for (const [key, member] of info.statics) {
@@ -609,7 +631,7 @@ export function emitPackage(model, types, rootNames, { errors, memberNames, extr
         edits.push({ pos: ctor.body.getStart(source) + 1, end: ctor.body.getStart(source) + 1, text: ' super();' });
       } else {
         // JavaScript never runs the base constructor here: the base skips its own body.
-        if (info.base.base || info.base.extendsError || basePrologue(info.base)) {
+        if (info.base.superCall || info.base.extendsError || basePrologue(info.base)) {
           jsFail(ctor, 'a derived constructor function must call its base constructor (Base.call(this, ...))');
         }
         const args = [...info.base.decl.parameters.map(() => 'undefined'), 'true'];
@@ -619,7 +641,9 @@ export function emitPackage(model, types, rootNames, { errors, memberNames, extr
     // A base constructor that a subclass skips takes a flag that skips its body.
     if ([...model.classes.values()].some(sub => sub.base === info && skipsBase(sub))) {
       const statements = ctor.body.statements;
-      if (statements.length === 1 && ts.isIfStatement(statements[0]) && !statements[0].elseStatement) {
+      if (!statements.length) {
+        // Nothing to skip.
+      } else if (statements.length === 1 && ts.isIfStatement(statements[0]) && !statements[0].elseStatement) {
         // One `if` without `else`: conjoin its condition rather than nest it.
         const condition = statements[0].expression;
         edits.push({ pos: condition.getStart(source), end: condition.getStart(source), text: '__tsr_skipBody === undefined && (' });
@@ -646,8 +670,13 @@ export function emitPackage(model, types, rootNames, { errors, memberNames, extr
       if (!liveMember(key)) continue;
       if (member.kind === 'method') emitMethod(key, member.fn, out, classRef, typed, '');
       if (member.kind === 'accessor') {
+        // A setter overriding a base class's property takes what the property stores; a getter
+        // may narrow its type.
+        const owner = info.base && types.declaringClass(info.base, key);
+        const overrides = owner && (types.ownProperties(owner).includes(key) || owner.members.get(key)?.kind === 'data');
+        const where = owner && [member.node, `property ${owner.name}.${key}`];
         if (member.get) emitAccessor(key, member.get, 'get', out, classRef, typed);
-        if (member.set) emitAccessor(key, member.set, 'set', out, classRef, typed);
+        if (member.set) emitAccessor(key, member.set, 'set', out, classRef, typed, overrides && typed(types.stored(owner, key, classRef), ...where));
       }
     }
     for (const [key, member] of info.statics) {
@@ -664,9 +693,12 @@ export function emitPackage(model, types, rootNames, { errors, memberNames, extr
     out.add('\n');
   }
 
-  function emitAccessor(key, fn, which, out, classRef, typed) {
-    const { params, returns } = signature(fn, classRef, typed, { result: which === 'get' });
-    out.add(which === 'get' ? `  get ${key}(): ${returns} ` : `  set ${key}(${params.join(', ')}) `, fn.getStart(fn.getSourceFile()));
+  function emitAccessor(key, fn, which, out, classRef, typed, type) {
+    const { params, returns } = signature(fn, classRef, typed, { result: which === 'get' && !type });
+    // A setter's parameter is never optional.
+    const parameter = fn.parameters[0] && (type ? `${fn.parameters[0].name.text}: ${type}`
+      : params[0].replace(/^(\w+)\?: (.*)$/u, '$1: $2 | undefined'));
+    out.add(which === 'get' ? `  get ${key}(): ${type ?? returns} ` : `  set ${key}(${parameter ?? ''}) `, fn.getStart(fn.getSourceFile()));
     bodyText(fn, out, classRef, typed);
     out.add('\n');
   }

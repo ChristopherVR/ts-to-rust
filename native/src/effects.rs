@@ -575,6 +575,7 @@ impl<'a> Effects<'a> {
             | Expr::IsUndefined { value, .. }
             | Expr::Unwrap { value }
             | Expr::Some { value }
+            | Expr::Nullish { value, .. }
             | Expr::InstanceOf { value, .. }
             | Expr::Field { input: value, .. }
             | Expr::DictKeys { input: value }

@@ -131,6 +131,21 @@ pub(crate) enum TextOp {
     ParseFloat,
 }
 
+/// Operations on a `T | null | undefined` value (`Option<Option<T>>`: `None` is
+/// `undefined`, `Some(None)` is `null`).
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq)]
+#[serde(rename_all = "lowercase")]
+pub(crate) enum NullishOp {
+    /// A `T | undefined` optional as `T | null | undefined`.
+    FromUndefined,
+    /// `value === null`.
+    IsNull,
+    /// `value == null`: `null` or `undefined`.
+    IsEmpty,
+    /// The `T | undefined` that TypeScript narrowed a value to (`null` excluded).
+    Flatten,
+}
+
 /// Array methods that take a callback, lowered inline as loops.
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq)]
 #[serde(rename_all = "lowercase")]
@@ -462,6 +477,11 @@ pub(crate) enum Expr {
     },
     /// A defined value flowing into an optional.
     Some {
+        value: Box<Expr>,
+    },
+    /// An operation on a `T | null | undefined` value.
+    Nullish {
+        op: NullishOp,
         value: Box<Expr>,
     },
     /// An object literal of a record type: every field, in declaration order.

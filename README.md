@@ -73,7 +73,7 @@ It then
 3. infers a type for every binding, parameter, property and function result (`src/infer.mjs`):
    a whole-program fixpoint over sets of facts (`number`, `string`, `boolean`, `null`,
    `undefined`, regular expressions, instances of the package's classes, arrays of a unified
-   element slot, records of field slots, and function values). A slot holding both `null` and `undefined` is typed `T | null | undefined` (JavaScript tells them apart, so neither is folded into the other); the Rust lane has no representation for that union yet and fails closed on it. Plain object literals are
+   element slot, records of field slots, and function values). A slot holding both `null` and `undefined` is typed `T | null | undefined` (JavaScript tells them apart, so neither is folded into the other; the Rust lane keeps them apart too). Plain object literals are
    records: records flowing into one slot merge, and a field some of them lack is optional
    (`{ name: string; prefix?: string }`); a record read or written with computed string keys is
    a dictionary, `Record<string, T | undefined>` (a missing key reads `undefined`). A key that
@@ -111,7 +111,12 @@ It then
    constructor assignment), or written from outside its class (an expando such as
    `map._owner = el`), and used through a base-typed handle is declared on the lowest base class
    that needs it, as `T | undefined` with an `undefined` default: reading a property an object
-   lacks gives `undefined`. A read through a handle whose every possible class assigns the field
+   lacks gives `undefined`. So is a property a subclass defines as an accessor
+   (`Object.defineProperty(Sub.prototype, 'data', { get, set })`) and that is used through a base
+   handle or also held as data by other classes: the base declares it as an accessor pair over
+   its own storage, which the subclass's accessors override (the getter may return a narrower
+   type; the setter takes what the property stores). A property used through a handle that may be
+   instances of several classes is declared by their lowest common class. A read through a handle whose every possible class assigns the field
    in its constructor chain is proved defined (`!`). Prototype data of a moved field is assigned
    by the subclass constructor right after its base constructor, which must not read it.
    Regular expression values are `RegExp`; `Symbol()` values are `symbol`. Inference is
@@ -139,7 +144,7 @@ It then
    other values do not count), or uses the name as a string. Constructor functions become `class`
    declarations with typed fields and members; a derived constructor function that never calls its
    base constructor passes a flag (`super(undefined, ..., true)`) that skips the base body, as
-   JavaScript never runs it. `var` becomes `let`/`const` where every use is
+   JavaScript never runs it; a chain of such constructors skips every base. `var` becomes `let`/`const` where every use is
    inside its block and no closure captures a loop variable; otherwise every `var` of that
    function is declared with `let` at the top of its body (with an `undefined` initial value when
    its type includes it, else relying on the checker's definite assignment analysis) and each
@@ -176,7 +181,7 @@ which inference cannot see), and a value that is a `NodeList` or a plain array
 (`doc.childNodes || []`, with `childNodes: null` on the prototype) passed to `find` and
 `hasOwn` (`Object.prototype.hasOwnProperty.call`). Everything else in that slice of xmldom
 type-checks. The Rust lane does not yet lower index signatures (`NodeList`,
-`NamedNodeMap`), symbols, primitive unions or `T | null | undefined`, and arrays, records and
+`NamedNodeMap`), symbols or primitive unions, and arrays, records and
 dictionaries are values there, while xmldom shares them by reference (the serializer's `buf`
 captured by its callbacks, `NamedNodeMap`'s nested buckets).
 
@@ -245,6 +250,7 @@ native boundary.
 - Discriminated unions and `switch` statements (without fall-through), template literals, number-to-string conversions, and the string methods `trim`, `trimStart`, `trimEnd`, `toUpperCase`, `toLowerCase`, `substring`, `padStart`, `padEnd`, `repeat`, `lastIndexOf` and `split`.
 - Regular expression literals, and `const` bindings of them (also read through a module namespace import, `ns.RE.test(s)`), compile to a backtracking matcher over UTF-16 that follows ECMAScript semantics, including flags, Unicode property escapes, case-insensitive matching, named groups and lookbehind. Matching has no backtracking budget, so a catastrophic pattern runs as long as it does in JavaScript. A `split` that would put an undefined capture into the result panics.
 - Optional chains (`a?.b.c`, `a?.[i]`, `a?.m()`) test their base once. `String(x)` of an optional string, number or boolean gives `"undefined"` when the value is missing.
+- `T | null` and `T | undefined` are a Rust `Option<T>` (the checked type says which empty value `None` is). `T | null | undefined` (a number, string, boolean or class instance) is `Option<Option<T>>`, which keeps them apart: `None` is `undefined` and `Some(None)` is `null`. Values of `T`, `T | null`, `T | undefined`, `null` and `undefined` flow into it (parameters, locals, results, fields); `=== null`, `=== undefined`, `== null` (either), their negations, `===` with another value (also `null` against `undefined`, which differ), truthiness, `typeof` (`"object"` for `null`), `String(x)` and `+` (`"null"` or `"undefined"`), and non-null assertions follow JavaScript. Where TypeScript narrows such a value (after `if (x === null) return;`, a local or field read is `T | undefined`), the read is the narrower value. `x !== null` of a value TypeScript already proved defined is constant. Arrays and other collections of these values are unsupported.
 - Generic functions and functions with `unknown` parameters are compiled once per distinct set of argument types used in the module. Calls may give explicit type arguments (`brand<Twips>(n)`). A branded primitive (`number & { readonly [brand]: 'twips' }`, with no methods in the object part) is the primitive itself, and ambient `declare const` statements (such as a `unique symbol` brand key) are skipped: they have no run-time value. `typeof` tests on such parameters, and conditions that fold to constants, remove dead branches. Exported generic functions are not exposed.
 - `throw new Error(message)` and the other built-in error constructors make the function return Rust `Result<T, Error>`, where the error's `Display` matches `Error.prototype.toString`. Callers propagate the error with `?`. Module-level data that calls a fallible function panics on error, and data is initialized lazily on first use. A `RangeError` from a built-in operation (such as `repeat` with a negative count) panics, unless the module has a `try` statement (see below). Classes extending `Error` can be thrown too (see below). Throwing other values is not supported.
 - `try`/`catch`/`finally` (also `catch` without a binding and `try`/`finally`), nested, in loops, closures, callbacks and methods, follow JavaScript completion semantics. A `try` block is a labeled Rust block: a failing call or `throw` inside it leaves the block with the error (through the `__tsr_catch!` macro in place of `?`), and the catch clause runs on it. Without `finally`, `return`, `break` and `continue` leave the block directly; with one, they record a completion, the `finally` block runs, and the completion is replayed after it, while a `return`, `throw`, `break` or `continue` in the `finally` block overrides it. A function whose every failure is caught no longer returns `Result`: fallibility is computed per `try` block in the same fixpoint as functions and closures. The catch binding (`unknown` or `any`) supports `e.message`, `e.name`, `String(e)`, template and `+` conversion (`Error.prototype.toString`), assertions to `Error` such as `(e as Error).message`, `e instanceof Error` (always true: only errors can be thrown), `e instanceof TypeError` and the other built-in error constructors, `e instanceof C` for classes extending `Error` (narrowing `e` to the thrown object, so its fields and methods can be used), and `throw e`, which rethrows the same error. Name and message are read from the thrown object, so changes after the throw are seen. In a module with a `try` statement, built-in RangeErrors are errors instead of panics, so they can be caught: `repeat` with a negative or infinite count or a result longer than JavaScript strings can be, and `padStart`/`padEnd` beyond that length (a literal count or length proved to be in range stays infallible); `DataView` range errors and fatal `TextDecoder` errors are catchable too, with JavaScript's names and messages. Other uses of the catch binding (other properties, passing or storing it, comparing it), destructuring it, `{ cause }` options, `String(e)` when an error class overrides `toString`, and non-null assertions inside a `try` block with a `catch` fail at conversion.

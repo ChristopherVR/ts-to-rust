@@ -1,0 +1,119 @@
+import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { createRequire } from 'node:module';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { test } from 'node:test';
+import { build } from 'esbuild';
+
+const cli = fileURLToPath(new URL('../bin/ts-to-rust.mjs', import.meta.url));
+const require = createRequire(import.meta.url);
+const TSCONFIG = JSON.stringify({ compilerOptions: { strict: true, target: 'ES2022', module: 'ESNext',
+  moduleResolution: 'Bundler' }, include: ['*.ts'] });
+
+function workspace(t) {
+  const root = mkdtempSync(join(tmpdir(), 'ts-rust-nullish-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const run = (command, args) => {
+    const result = spawnSync(command, args, { cwd: root, encoding: 'utf8', timeout: 120_000, windowsHide: true });
+    assert.ifError(result.error);
+    return result;
+  };
+  const write = (path, text) => writeFileSync(join(root, path), text);
+  write('tsconfig.json', TSCONFIG);
+  const compile = () => {
+    const emitter = process.env.TS_TO_RUST_TEST_EMITTER;
+    return run(process.execPath, [cli, '--project', 'tsconfig.json', '--input', 'entry.ts', '--output', 'generated.rs',
+      ...(emitter ? ['--emitter', emitter] : [])]);
+  };
+  return { root, run, write, compile };
+}
+
+function success({ status, stdout, stderr }) {
+  assert.equal(status, 0, stderr || stdout);
+  return stdout.trim();
+}
+
+// `T | null | undefined` keeps null and undefined apart: comparisons, `==`, truthiness,
+// `typeof`, String(), narrowing and identity of class instances.
+const SOURCE = `
+class Item { constructor(public name: string) {} }
+class Holder {
+  text: string | null | undefined = undefined;
+  count: number | null | undefined = null;
+  item: Item | null | undefined = undefined;
+}
+function describe(value: string | null | undefined): string {
+  const parts: string[] = [String(value), '' + value, typeof value];
+  parts.push(value === null ? 'is-null' : 'not-null');
+  parts.push(value === undefined ? 'is-undefined' : 'not-undefined');
+  parts.push(value == null ? 'empty' : 'set');
+  parts.push(value != undefined ? 'set' : 'empty');
+  parts.push(value ? 'truthy' : 'falsy');
+  parts.push(!value ? 'not' : 'yes');
+  parts.push(typeof value === 'object' ? 'object' : 'other');
+  parts.push(typeof value === 'string' ? 'string' : 'other');
+  if (value === null) return parts.join(',') + ';null';
+  const rest: string | undefined = value;
+  if (rest === undefined) return parts.join(',') + ';undefined';
+  return parts.join(',') + ';' + rest.toUpperCase();
+}
+function pick(n: number): string | null | undefined {
+  if (n === 0) return null;
+  if (n === 1) return undefined;
+  return n === 2 ? '' : 'v' + n;
+}
+function fromNull(flag: boolean): string | null {
+  return flag ? 'x' : null;
+}
+function fromUndefined(flag: boolean): string | undefined {
+  return flag ? 'y' : undefined;
+}
+function same(a: string | null | undefined, b: string | null | undefined): string {
+  return String(a === b) + String(a !== b) + String(a === 'v3');
+}
+export function main(): string {
+  const out: string[] = [];
+  for (let n = 0; n < 4; n++) out.push(describe(pick(n)));
+  let value: string | null | undefined = fromNull(false);
+  out.push(describe(value));
+  value = fromUndefined(false);
+  out.push(describe(value));
+  value = fromNull(true);
+  out.push(describe(value));
+  out.push(same(null, undefined) + same(null, null) + same(undefined, undefined) + same('v3', pick(3)));
+  const holder = new Holder();
+  const before = String(holder.text) + String(holder.count) + String(holder.item === undefined) + String(holder.item === null);
+  holder.text = null;
+  holder.count = 0;
+  const item = new Item('a');
+  holder.item = item;
+  const count = holder.count;
+  out.push(before + String(holder.text) + String(count) + String(holder.count === 0) + String(holder.item === item)
+    + String(holder.item !== null && holder.item.name === 'a') + String(holder.item!.name));
+  holder.item = null;
+  out.push(String(holder.item === null) + String(holder.item == undefined) + typeof holder.count + typeof holder.item);
+  return out.join('\\n');
+}
+`;
+
+test('values that may be null or undefined keep them apart and match JavaScript', async t => {
+  const { root, run, write, compile } = workspace(t);
+  write('entry.ts', SOURCE);
+  await build({ absWorkingDir: root, entryPoints: ['entry.ts'], outfile: 'bundle.cjs',
+    bundle: true, platform: 'node', format: 'cjs', logLevel: 'silent' });
+  const expected = require(join(root, 'bundle.cjs')).main();
+  success(compile());
+  write('main.rs', [
+    '#[allow(dead_code, unused_imports)]',
+    'mod generated;',
+    'fn main() {',
+    '    println!("{}", String::from_utf16(&generated::main()).unwrap());',
+    '}',
+  ].join('\n'));
+  const executable = join(root, process.platform === 'win32' ? 'main.exe' : 'main');
+  success(run('clippy-driver', ['--edition=2024', '-Dwarnings', 'main.rs', '-o', executable]));
+  assert.deepEqual(success(run(executable, [])).split(/\r?\n/u), expected.split('\n'));
+});

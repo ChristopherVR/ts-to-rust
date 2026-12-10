@@ -776,3 +776,63 @@ test('array-like classes type-check and fail closed in the Rust lane', t => {
   assert.notEqual(result.status, 0);
   assert.match(result.stderr, /index\.js:2:3: index signatures on classes are unsupported/u);
 });
+
+// A three-level hierarchy whose constructors never call their bases (JavaScript never runs
+// them), and properties a base holds as data that a subclass overrides with accessors.
+const nodes = name => ({ [name]: {
+  'package.json': JSON.stringify({ name, version: '1.0.0', main: 'index.js', types: 'index.d.ts' }),
+  'index.d.ts': 'export declare function run(): string;\n',
+  'index.js': [
+    "'use strict';",
+    'function Node(tag) {',
+    '\tthis.tag = tag;',
+    '}',
+    "Node.prototype = { nodeValue: '', kind: 1 };",
+    'function extend(C, B) {',
+    '\tfunction t() {}',
+    '\tt.prototype = B.prototype;',
+    '\tC.prototype = new t();',
+    '\tC.prototype.constructor = C;',
+    '}',
+    'function Element(tag) {',
+    '\tNode.call(this, tag);',
+    '}',
+    'extend(Element, Node);',
+    'function CharacterData() {}',
+    'extend(CharacterData, Node);',
+    'function Text(text) {',
+    '\tthis.data = text;',
+    '}',
+    'extend(Text, CharacterData);',
+    "Object.defineProperty(CharacterData.prototype, 'data', {",
+    "\tget: function () { return this._data !== undefined ? this._data : ''; },",
+    '\tset: function (v) { this._data = v; this.size = v.length; },',
+    '});',
+    "Object.defineProperty(CharacterData.prototype, 'nodeValue', {",
+    '\tget: function () { return this.data; },',
+    '\tset: function (v) { this.data = v; },',
+    '});',
+    'function show(node) {',
+    "\treturn String(node.nodeValue) + '/' + String(node.data) + '/' + String(node.size);",
+    '}',
+    'function run() {',
+    "\tvar e = new Element('p');",
+    "\tvar t = new Text('hello');",
+    "\tvar before = show(e) + ' ' + show(t);",
+    "\te.data = 'own';",
+    "\tt.nodeValue = 'bye';",
+    "\treturn before + ' ' + show(e) + ' ' + show(t) + ' ' + e.tag;",
+    '}',
+    'module.exports = { run: run };',
+  ].join('\n'),
+} });
+
+test('constructors skipping a chain of bases and accessors overriding base data match JavaScript', async t => {
+  await matchesNode(t, [nodes('nodes')], `
+import { run } from 'nodes';
+
+export function main(): string {
+  return run();
+}
+`, ['--compile-package', 'nodes']);
+});

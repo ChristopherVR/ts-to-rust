@@ -6,7 +6,7 @@ use crate::effects::fallible_functions;
 use crate::ir::RegexOp;
 use crate::ir::{
     Assign, Binary, Callback, CallbackOp, ClosureParam, Encoding, Expr, Extremum, Field, Item,
-    MapChange, Math, Module, Parameter, Scalar, Stmt, Unary,
+    MapChange, Math, Module, NullishOp, Parameter, Scalar, Stmt, Unary,
 };
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
@@ -4239,6 +4239,44 @@ impl<'m> Emitter<'m> {
                     return invalid(format!("{} cannot be optional", value.ty));
                 };
                 (ty, format!("::core::option::Option::Some({})", value.rust))
+            }
+            Expr::Nullish { op, value } => {
+                let value = self.owned_value(value, scope)?;
+                let inner = value.ty.defined();
+                let nullish = inner.is_some_and(|inner| inner.defined().is_some());
+                match op {
+                    NullishOp::FromUndefined => {
+                        let Some(ty) = inner.filter(|_| !nullish).and_then(Scalar::optional) else {
+                            return invalid("expected a T | undefined value");
+                        };
+                        let Some(ty) = Scalar::optional(ty) else {
+                            return invalid("expected a T | undefined value");
+                        };
+                        (
+                            ty,
+                            format!("{}.map(::core::option::Option::Some)", value.rust),
+                        )
+                    }
+                    _ if !nullish => return invalid("expected a T | null | undefined value"),
+                    NullishOp::IsNull => (
+                        Scalar::Bool,
+                        format!(
+                            "::core::matches!({}, ::core::option::Option::Some(::core::option::Option::None))",
+                            value.rust
+                        ),
+                    ),
+                    NullishOp::IsEmpty => (
+                        Scalar::Bool,
+                        format!(
+                            "!::core::matches!({}, ::core::option::Option::Some(::core::option::Option::Some(_)))",
+                            value.rust
+                        ),
+                    ),
+                    NullishOp::Flatten => (
+                        inner.expect("a nullish value"),
+                        format!("{}.flatten()", value.rust),
+                    ),
+                }
             }
             Expr::RecordLiteral { ty, fields } => {
                 let Some(name) = ty.record_name() else {

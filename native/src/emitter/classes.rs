@@ -107,7 +107,16 @@ impl<'m> Emitter<'m> {
                     ));
                 }
                 let names = seen.entry(root).or_default();
-                let mut emitted = standardized_name(&field.name, false);
+                // Accessors and locals prefix the name (`ref_x`, `__tsr_field_x`), so it
+                // must not start with or repeat an underscore to stay snake case.
+                let mut emitted = standardized_name(&field.name, false)
+                    .split('_')
+                    .filter(|part| !part.is_empty())
+                    .collect::<Vec<_>>()
+                    .join("_");
+                if emitted.is_empty() || identifier(&emitted).is_err() {
+                    emitted.insert_str(0, "field_");
+                }
                 while !names.insert(emitted.clone()) {
                     emitted.push('_');
                 }

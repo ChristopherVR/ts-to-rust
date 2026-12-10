@@ -78,7 +78,7 @@ test('native Rust round-tripping matches JavaScript on signal quantization bound
 test('reports unsupported syntax and keeps the previous output untouched', t => {
   const dir = scratch(t);
   writeFileSync(join(dir, 'output.rs'), 'previous output\n');
-  writeFileSync(join(dir, 'unsupported.ts'), 'export function text(x: number): number { return (typeof x).length; }\n');
+  writeFileSync(join(dir, 'unsupported.ts'), 'export function text(x: number): number { return String.raw`a${x}`.length; }\n');
   const result = compile(dir, 'unsupported.ts');
   assert.equal(result.status, 1);
   assert.match(result.stderr, /unsupported\.ts:1:\d+: unsupported expression/);
