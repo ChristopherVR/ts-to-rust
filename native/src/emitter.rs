@@ -5309,6 +5309,8 @@ impl<'m> Emitter<'m> {
                     MathCall::Atan2 => return invalid("Math.atan2 takes two numbers"),
                     // The array evaluates each argument once, left to right.
                     MathCall::Hypot => format!("&[{}]", args.join(", ")),
+                    MathCall::Random if args.is_empty() => String::new(),
+                    MathCall::Random => return invalid("Math.random takes no arguments"),
                 };
                 (Scalar::F64, self.math_call(name, name.fragments(), &args))
             }

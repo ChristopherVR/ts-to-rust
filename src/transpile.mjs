@@ -2242,7 +2242,8 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
           if (extrema.has(name) && args.every(arg => arg.type === 'f64')) {
             return { type: 'f64', ir: { kind: 'extremum', op: name, args: args.map(arg => arg.ir) } };
           }
-          if ((name === 'atan2' && args.length === 2 || name === 'hypot') && args.every(arg => arg.type === 'f64')) {
+          if ((name === 'atan2' && args.length === 2 || name === 'hypot' || name === 'random' && !args.length)
+              && args.every(arg => arg.type === 'f64')) {
             return { type: 'f64', ir: { kind: 'mathcall', name, args: args.map(arg => arg.ir) } };
           }
         }

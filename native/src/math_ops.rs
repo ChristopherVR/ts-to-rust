@@ -1417,4 +1417,45 @@ mod __tsr_math_ops {
         }
     }
     // @end-helper
+
+    // @helper math_random
+    // Math.random as V8 13.6 computes it (src/numbers/math-random.cc): xorshift128+, whose
+    // new first state word's high 53 bits divided by 2**53 give a double in [0, 1). V8 seeds
+    // both words from one 64-bit seed through MurmurHash3; this takes the seed from std's
+    // randomly keyed hasher and the clock, once per thread, so the sequence differs from
+    // Node's (as it does between Node runs).
+    pub(super) fn random() -> f64 {
+        use std::hash::{BuildHasher, Hasher};
+        fn murmur(mut h: u64) -> u64 {
+            h ^= h >> 33;
+            h = h.wrapping_mul(0xFF51_AFD7_ED55_8CCD);
+            h ^= h >> 33;
+            h = h.wrapping_mul(0xC4CE_B9FE_1A85_EC53);
+            h ^ (h >> 33)
+        }
+        fn seed() -> (u64, u64) {
+            let mut hasher = std::collections::hash_map::RandomState::new().build_hasher();
+            let nanos = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |elapsed| elapsed.as_nanos());
+            hasher.write_u128(nanos);
+            let seed = hasher.finish();
+            (murmur(seed), murmur(!seed))
+        }
+        thread_local! {
+            static STATE: std::cell::Cell<(u64, u64)> = std::cell::Cell::new(seed());
+        }
+        STATE.with(|state| {
+            let (state0, state1) = state.get();
+            let mut s1 = state0;
+            let s0 = state1;
+            s1 ^= s1 << 23;
+            s1 ^= s1 >> 17;
+            s1 ^= s0;
+            s1 ^= s0 >> 26;
+            state.set((s0, s1));
+            (s0 >> 11) as f64 / 9_007_199_254_740_992.0
+        })
+    }
+    // @end-helper
 }

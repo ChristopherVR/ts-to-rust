@@ -1,0 +1,36 @@
+// Math.random: V8's xorshift128+ seeded per thread from the OS. Its sequence cannot match
+// Node's, so the test compares properties that hold for every run.
+import { test } from 'node:test';
+import { compareStrings, rejects } from './support/compare.mjs';
+
+const SOURCE = `
+export function samples(): string {
+  const seen = new Set<number>();
+  let inRange = true;
+  let integral = true;
+  let low = 0;
+  for (let i = 0; i < 4000; i++) {
+    const r = Math.random();
+    if (r < 0) inRange = false;
+    if (r >= 1) inRange = false;
+    if (r * 2 ** 53 !== Math.floor(r * 2 ** 53)) integral = false;
+    if (r < 0.5) low += 1;
+    seen.add(r);
+  }
+  const bytes = new Uint8Array(16);
+  for (let i = 0; i < 16; i++) bytes[i] = Math.floor(Math.random() * 256);
+  let bytesOk = true;
+  for (const b of bytes) if (b > 255) bytesOk = false;
+  return [inRange, integral, seen.size > 3990, Math.abs(low - 2000) < 300, bytesOk].join(' ');
+}
+`;
+
+test('Math.random gives distinct doubles in [0, 1) with 53 random bits', async t => {
+  await compareStrings(t, SOURCE, ['samples']);
+});
+
+test('Math.random in module data computed at load time fails closed', async t => {
+  await rejects(t, [
+    ['module constant', 'const R = Math.random();\nexport function f(): number { return R; }\n', /module initializer only supports/u],
+  ]);
+});

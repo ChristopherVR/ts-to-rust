@@ -1010,7 +1010,7 @@ printable!(Math {
     Sinh => "sinh", Cosh => "cosh", Tanh => "tanh", Asinh => "asinh", Acosh => "acosh", Atanh => "atanh",
     Exp => "exp", Expm1 => "expm1", Log => "log", Log1p => "log1p", Log2 => "log2", Log10 => "log10",
 });
-printable!(MathCall { Atan2 => "atan2", Hypot => "hypot" });
+printable!(MathCall { Atan2 => "atan2", Hypot => "hypot", Random => "random" });
 
 impl Math {
     /// The helper fragments (`native/src/math_ops.rs`) of a function computed as V8 does, or
@@ -1050,6 +1050,7 @@ impl MathCall {
         match self {
             Self::Atan2 => &["math_words", "math_atan", "math_atan2"],
             Self::Hypot => &["math_hypot"],
+            Self::Random => &["math_random"],
         }
     }
 }
