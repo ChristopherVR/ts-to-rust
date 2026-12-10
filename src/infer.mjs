@@ -2061,6 +2061,26 @@ export function inferTypes(model, { seeds } = {}) {
     assertsIndex: (node, s = '') => assertedIndexes.has(nodeId(node) + s),
     convertsKey: (node, s = '') => convertedKeys.has(nodeId(node) + s),
     writesDictionary: (node, s = '') => dictionaryWrites.has(nodeId(node) + s),
+    // A function used as a value (its shared copy runs), or one the program may import.
+    usedAsValue: fn => valueUses.has(fn),
+    exported: fn => exportUses.has(fn),
+    // The fields of a parameter holding one plain record of function values (the callbacks of
+    // `walkDOM(node, context, { enter: ..., exit: ... })`): [{ key, type }], or undefined.
+    functionRecord: (parameter, classRef, s = '') => {
+      const list = read(paramSlot(parameter, s));
+      if (!list.length || !list.every(fact => fact.startsWith('record:'))) return undefined;
+      const info = recordInfo(Number(list[0].slice(7)));
+      if (info.dict !== undefined || !info.fields.size) return undefined;
+      const fields = [];
+      for (const [key, field] of info.fields) {
+        const facts = read(field);
+        if (!facts.length || !facts.every(fact => fact.startsWith('fn:') || fact === 'undefined')) return undefined;
+        const type = resultFor(field, classRef);
+        if (type.error) return undefined;
+        fields.push({ key, type: type.text });
+      }
+      return fields;
+    },
     indexType: (info, classRef) => indexed.has(info) ? resultFor(slot(`index:${info.order}`), classRef) : undefined,
     staticProperty: (info, key, classRef) => resultFor(staticSlot(info, key), classRef),
     // Handle classes of shared collection kinds, and the collection type each holds.

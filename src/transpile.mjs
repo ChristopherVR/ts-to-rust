@@ -575,6 +575,8 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
     if (type.flags & F.ESSymbolLike) return 'symbol';
     // Always `undefined` (a parameter only ever given `undefined`): Rust's `()`.
     if (type.flags === F.Undefined) return 'unit';
+    // Always `null` (a field only ever holding `null`): also `()`, read as `null`.
+    if (type.flags === F.Null) return 'nullunit';
     if (type.flags & F.Object && type.getCallSignatures().length && !type.getConstructSignatures().length
         && !checker.getPropertiesOfType(type).length && !indexes.length) {
       return functionType(type);
@@ -619,7 +621,9 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
   function coerce(value, target, node) {
     if (value.type === target) return value.ir;
     if (target === 'unit' && value.type === 'undefined' && !value.null) return UNIT;
+    if (target === 'nullunit' && value.type === 'undefined' && value.null) return UNIT;
     if (value.type === 'unit') value = { type: 'undefined', ir: null };
+    if (value.type === 'nullunit') value = { type: 'undefined', ir: null, null: true };
     if (nullishOf(target)) return toNullish(value, target, node);
     // Owned bytes lend a read-only view (a Uint8Array, or the DataView over its buffer).
     if (target === 'bytes' && value.type === 'typed<u8>') return { kind: 'byteview', input: value.ir };
@@ -1034,7 +1038,7 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
     // A rest parameter receives a fresh array of the remaining arguments.
     const rest = Boolean(implementation.parameters.at(-1)?.dotDotDotToken);
     const optional = params.map((type, index) => defaults[index] || rest && index === params.length - 1
-      || Boolean(definedOf(type)) && params.slice(index).every(later => definedOf(later)));
+      || params.slice(index).every(later => definedOf(later) || later === 'unit'));
     return { params, defaults, result, optional, rest };
   }
 
@@ -1871,6 +1875,7 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
       if (local) {
         const read = { type: local.type, ir: { kind: 'variable', name: local.name } };
         if (local.type === 'unit') return { type: 'undefined', ir: null };
+        if (local.type === 'nullunit') return { type: 'undefined', ir: null, null: true };
         if (nullishOf(local.type) && ts.isIdentifier(node)) return narrowNullish(read, node);
         // TypeScript proved this read of an optional local is defined (for example after an
         // `=== undefined` early return). Trust only narrowing of a declared `T | undefined`.
@@ -2082,6 +2087,17 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
       if (logical.has(operator) && left.type === right.type && (left.type === 'f64' || left.type === 'text')) {
         // `n || 0`, `s || 'default'`: the right side runs only when the left does not decide.
         return { type: left.type, ir: { kind: 'choose', and: operator === K.AmpersandAmpersandToken, left: left.ir, right: right.ir } };
+      }
+      // `a || b` of a pure, possibly empty `a`: `a` when it is truthy (then defined), else `b`.
+      if (operator === K.BarBarToken && isPure(node.left) && (definedOf(left.type) || nullishOf(left.type))) {
+        const type = valueType(checker.getTypeAtLocation(node));
+        const inner = nullishOf(left.type) ?? definedOf(left.type);
+        const unwrapped = nullishOf(left.type) ? { kind: 'unwrap', value: { kind: 'unwrap', value: left.ir } } : { kind: 'unwrap', value: left.ir };
+        if (type && (['f64', 'bool', 'text', 'symbol'].includes(inner) || objectOf(inner))) {
+          const test = condition(node.left, locals);
+          return { type, ir: { kind: 'conditional', test: test.ir, yes: coerce({ type: inner, ir: unwrapped }, type, node.left),
+            no: coerce(right, type, node.right) } };
+        }
       }
       if (logical.has(operator)) return pair(left, right, 'bool', logical.get(operator));
       if (operator === K.InKeyword && left.type === 'text' && dictOf(right.type)) {
@@ -2299,7 +2315,7 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
         if (mutatedParams.get(fn.declaration)?.has(index)) fail(node, 'a function that changes its rest parameter is unsupported');
         return args[index].ir;
       }
-      if (index >= args.length) return { kind: 'undefined', type };
+      if (index >= args.length) return type === 'unit' ? UNIT : { kind: 'undefined', type };
       const argument = argNodes[index];
       if (mutatedParams.get(fn.declaration)?.has(index) && isCollection(type)) {
         // The callee changes this array or dictionary in place: pass a mutable local.
@@ -3589,6 +3605,11 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
       const then = toText({ type: defined, ir: { kind: 'variable', name } }, node);
       return { kind: 'bytefallback', left: { kind: 'optionalchain', input: value.ir, name, then }, right };
     }
+    // A value that is always `undefined` or always `null` (nothing is stored).
+    if (value.type === 'unit' || value.type === 'nullunit' || value.type === 'undefined' && value.ir === null) {
+      const word = value.type === 'nullunit' || value.null ? 'null' : 'undefined';
+      return { kind: 'textliteral', units: Array.from(word, char => char.charCodeAt(0)) };
+    }
     fail(node, 'only strings, numbers and booleans convert to strings here');
   }
 
@@ -3695,6 +3716,13 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
       const operand = condition(node.operand, locals).ir;
       if (constantOf(operand) !== undefined) return { type: 'bool', ir: constantOf(operand) ? FALSE : TRUE };
       return { type: 'bool', ir: { kind: 'unary', op: '!', value: operand } };
+    }
+    // A pure read of a function value (always truthy) or of a value only ever `undefined` or
+    // `null` (always falsy) is a constant.
+    if (isPure(node)) {
+      const type = valueType(checker.getTypeAtLocation(node));
+      if (type && hasFn(type) && !definedOf(type)) return { type: 'bool', ir: TRUE };
+      if (type === 'unit' || type === 'nullunit') return { type: 'bool', ir: FALSE };
     }
     const value = expression(node, locals);
     if (value.type === 'bool') return value;
@@ -6172,9 +6200,32 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
       return changes ? { name: binding.name, type: binding.type, mutable: true } : { name: binding.name, type: binding.type };
     });
     if (fn.thisType) params.unshift({ name: 'this', type: fn.thisType });
+    // A parameter the body assigns (JavaScript parameters are locals) is copied into a mutable
+    // local of the same name.
+    const rebound = [];
+    implementation.parameters.forEach((param, index) => {
+      const symbol = ts.isIdentifier(param.name) && checker.getSymbolAtLocation(param.name);
+      const local = symbol && locals.get(symbol);
+      if (!local || fn.defaults[index] || isCollection(local.type) || hasFn(local.type)) return;
+      let assigned = false;
+      (function scan(node) {
+        if (ts.isBinaryExpression(node) && ts.isAssignmentOperator(node.operatorToken.kind) && ts.isIdentifier(stripParens(node.left))
+            && checker.getSymbolAtLocation(stripParens(node.left)) === symbol) assigned = true;
+        if ((ts.isPrefixUnaryExpression(node) || ts.isPostfixUnaryExpression(node))
+            && (node.operator === K.PlusPlusToken || node.operator === K.MinusMinusToken) && ts.isIdentifier(stripParens(node.operand))
+            && checker.getSymbolAtLocation(stripParens(node.operand)) === symbol) assigned = true;
+        ts.forEachChild(node, scan);
+      })(implementation.body);
+      if (!assigned) return;
+      local.mutable = true;
+      delete local.parameter;
+      const entry = params[index + (fn.thisType ? 1 : 0)];
+      entry.name = `__tsr_in_${local.name}`;
+      rebound.push({ kind: 'let', name: local.name, type: local.type, mutable: true, value: { kind: 'variable', name: entry.name } });
+    });
     const body = implementation.body;
     if (ts.isBlock(body)) {
-      const lowered = lowerList(body.statements, locals, fn.result);
+      const lowered = [...rebound, ...lowerList(body.statements, locals, fn.result)];
       // A final bare `return;` changes nothing.
       if (fn.result === 'void' && lowered.at(-1)?.kind === 'return') lowered.pop();
       emitFunction(fn.name, params, fn.result, lowered, fn.exported);

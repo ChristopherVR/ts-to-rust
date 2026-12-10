@@ -117,3 +117,46 @@ test('values that may be null or undefined keep them apart and match JavaScript'
   success(run('clippy-driver', ['--edition=2024', '-Dwarnings', 'main.rs', '-o', executable]));
   assert.deepEqual(success(run(executable, [])).split(/\r?\n/u), expected.split('\n'));
 });
+
+async function matches(t, source) {
+  const { root, run, write, compile } = workspace(t);
+  write('entry.ts', source);
+  await build({ absWorkingDir: root, entryPoints: ['entry.ts'], outfile: 'bundle.cjs',
+    bundle: true, platform: 'node', format: 'cjs', logLevel: 'silent' });
+  const expected = require(join(root, 'bundle.cjs')).main();
+  success(compile());
+  write('main.rs', [
+    '#[allow(dead_code, unused_imports)]',
+    'mod generated;',
+    'fn main() {',
+    '    println!("{}", String::from_utf16(&generated::main()).unwrap());',
+    '}',
+  ].join('\n'));
+  const executable = join(root, process.platform === 'win32' ? 'main.exe' : 'main');
+  success(run('clippy-driver', ['--edition=2024', '-Dwarnings', 'main.rs', '-o', executable]));
+  assert.equal(success(run(executable, [])), expected);
+}
+
+// A value only ever `null`, an omitted parameter only ever `undefined`, parameters the body
+// assigns, and `a || b` of a value that may be empty.
+test('null-only values, omitted undefined parameters, assigned parameters and || of empty values match JavaScript', async t => {
+  await matches(t, `
+interface Options { strict: boolean; filter: null }
+function describe(options: Options, label: string, extra?: undefined): string {
+  return label + String(options.filter) + String(options.strict) + String(extra);
+}
+function normalize(namespace: string | null | undefined, count: number): string {
+  namespace = namespace || null;
+  count += 1;
+  return String(namespace) + count;
+}
+function first(a: string | undefined, b: string): string {
+  return a || b;
+}
+export function main(): string {
+  const options: Options = { strict: false, filter: null };
+  return [describe(options, 'x'), normalize('', 1), normalize(undefined, 2), normalize(null, 3), normalize('ns', 4),
+    first(undefined, 'b'), first('', 'c'), first('a', 'd')].join(' ');
+}
+`);
+});

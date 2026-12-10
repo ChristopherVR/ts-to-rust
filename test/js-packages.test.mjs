@@ -934,3 +934,32 @@ test('shared arrays and dictionaries are handles and match JavaScript', async t 
   assert.match(rust, /SharedDict1TsrObject/u);
   assert.match(rust, /fn __tsr_m\d+_squares\(n: f64\) -> ::std::vec::Vec<f64>/u);
 });
+
+// A record of callbacks (`walk(list, { enter: ..., exit: ... })`) read only through calls and
+// tests is passed field by field; a call without one of the fields passes `undefined`.
+test('records of callbacks are passed field by field and match JavaScript', async t => {
+  const rust = await matchesNode(t, [{ visit: {
+    'package.json': JSON.stringify({ name: 'visit', version: '1.0.0', main: 'index.js', types: 'index.d.ts' }),
+    'index.d.ts': 'export declare function run(): string;\n',
+    'index.js': [
+      "'use strict';",
+      'function walk(list, callbacks) {',
+      '\tfor (var i = 0; i < list.length; i++) {',
+      '\t\tvar depth = callbacks.enter(list[i]);',
+      '\t\tif (callbacks.exit) callbacks.exit(list[i], depth);',
+      '\t}',
+      '}',
+      'function run() {',
+      '\tvar out = [];',
+      "\twalk(['a', 'bb'], {",
+      "\t\tenter: function (item) { out.push('<' + item); return item.length; },",
+      "\t\texit: function (item, depth) { out.push(item + depth + '>'); },",
+      '\t});',
+      "\twalk(['c'], { enter: function (item) { out.push(item); return 0; } });",
+      "\treturn out.join('');",
+      '}',
+      'exports.run = run;',
+    ].join('\n'),
+  } }], "import { run } from 'visit';\nexport function main(): string { return run(); }\n", ['--compile-package', 'visit']);
+  assert.doesNotMatch(rust, /callbacks:/u);
+});

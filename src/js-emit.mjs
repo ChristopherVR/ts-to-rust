@@ -58,6 +58,21 @@ class Output {
 // every member of a reachable class).
 export function emitPackage(model, types, rootNames, { errors, memberNames, extraClasses = [] } = {}) {
   const { checker } = model;
+  const referencesTo = new Map();
+  for (const module of model.modules.values()) {
+    (function visit(node) {
+      if (ts.isIdentifier(node)) {
+        const decl = model.valueAt(node)?.valueDeclaration;
+        if (decl && ts.isFunctionDeclaration(decl) && decl.name !== node) {
+          if (!referencesTo.has(decl)) referencesTo.set(decl, []);
+          referencesTo.get(decl).push(node);
+        }
+      }
+      ts.forEachChild(node, visit);
+    })(module.source);
+  }
+  const splitCache = new Map();
+  const exportNodes = new Set([...model.modules.values()].flatMap(module => [...module.exports.values()].map(exported => exported.node)));
   const entry = model.modules.get(model.pkg.entry);
 
   // ---- Reachability from the names the program imports ----
@@ -475,19 +490,85 @@ export function emitPackage(model, types, rootNames, { errors, memberNames, extr
     return { path: virtualPath(module.file), origin: module.file, text: out.text, map: out.map, source };
   }
 
+  // ---- Records of callbacks passed field by field ----
+  // A parameter of a top-level function that holds a plain record of function values, read
+  // only as `p.key(...)` calls and `p.key` tests, where every call passes an object literal of
+  // function expressions: each field is its own parameter (`p_key`), and calls pass the
+  // literal's values in field order (a missing field is `undefined`). The record never escapes,
+  // so its identity cannot be observed, and evaluating function expressions has no effect, so
+  // their order does not matter. Callbacks not using `this` cannot see the record either.
+  function splitParameter(parameter, s, classRef) {
+    const key = nodeKey(parameter) + s;
+    if (splitCache.has(key)) return splitCache.get(key);
+    splitCache.set(key, undefined);
+    const fn = parameter.parent;
+    const index = fn.parameters.indexOf(parameter);
+    if (!ts.isFunctionDeclaration(fn) || !types.specializable(fn) || types.usedAsValue(fn) || !ts.isIdentifier(parameter.name)
+        || s === '' && types.exported(fn)) return undefined;
+    const fields = types.functionRecord(parameter, classRef, s);
+    if (!fields) return undefined;
+    const keys = new Set(fields.map(field => field.key));
+    const symbol = checker.getSymbolAtLocation(parameter.name);
+    let ok = true;
+    (function visit(node) {
+      if (!ok) return;
+      if (ts.isIdentifier(node) && node !== parameter.name && checker.getSymbolAtLocation(node) === symbol) {
+        const access = node.parent;
+        const use = access && ts.isPropertyAccessExpression(access) && access.expression === node && keys.has(access.name.text) ? access.parent : undefined;
+        const tested = use && (ts.isIfStatement(use) && use.expression === access || ts.isPrefixUnaryExpression(use) && use.operator === K.ExclamationToken
+          || ts.isBinaryExpression(use) && [K.AmpersandAmpersandToken, K.BarBarToken].includes(use.operatorToken.kind)
+          || ts.isConditionalExpression(use) && use.condition === access);
+        if (!(use && (ts.isCallExpression(use) && use.expression === access || tested))) ok = false;
+      }
+      ts.forEachChild(node, visit);
+    })(fn.body);
+    for (const reference of referencesTo.get(fn) ?? []) {
+      // `walkDOM.STOP` and `exports.walkDOM = walkDOM` (the program's copy is checked above).
+      if (constantRead(reference.parent) || ts.findAncestor(reference, node => exportNodes.has(node))) continue;
+      const call = callOf(reference);
+      const argument = call && call.expression === reference && call.arguments[index];
+      if (!argument || !ts.isObjectLiteralExpression(argument) || !argument.properties.every(property => ts.isPropertyAssignment(property)
+          && ts.isIdentifier(property.name) && keys.has(property.name.text)
+          && (ts.isFunctionExpression(strip(property.initializer)) || ts.isArrowFunction(strip(property.initializer))))) ok = false;
+    }
+    if (!ok) return undefined;
+    const taken = new Set();
+    (function visit(node) {
+      if (ts.isIdentifier(node)) taken.add(node.text);
+      ts.forEachChild(node, visit);
+    })(fn);
+    const split = fields.map(field => {
+      let name = `${parameter.name.text}_${field.key}`;
+      while (taken.has(name)) name += '_';
+      taken.add(name);
+      return { ...field, name };
+    });
+    splitCache.set(key, split);
+    return split;
+  }
+
   // ---- Functions ----
   function signature(fn, classRef, typed, { result = true } = {}) {
     const parts = [];
     let trailingOptional = true;
     const params = [...fn.parameters].reverse().map(parameter => {
       if (!ts.isIdentifier(parameter.name) || parameter.dotDotDotToken) jsFail(parameter, 'only plain named parameters are supported');
+      const split = ts.isFunctionDeclaration(fn) && splitParameter(parameter, env.s, classRef);
+      if (split) {
+        trailingOptional = false;
+        return { parameter, split };
+      }
       const inferred = types.parameter(parameter, classRef, env.s);
       const type = typed(inferred, parameter, 'parameter ' + parameter.name.text);
       const optional = trailingOptional && (inferred.nullable === 'undefined' || inferred.nullable === 'both') && !parameter.initializer;
       trailingOptional &&= optional;
       return { parameter, type, optional };
     }).reverse();
-    for (const { parameter, type, optional } of params) {
+    for (const { parameter, type, optional, split } of params) {
+      if (split) {
+        for (const field of split) parts.push(`${field.name}: ${field.type}`);
+        continue;
+      }
       const name = parameter.name.text;
       parts.push(optional ? `${name}?: ${type.replace(/ \| undefined$/u, '')}` : `${name}: ${type}`);
     }
@@ -735,6 +816,7 @@ export function emitPackage(model, types, rootNames, { errors, memberNames, extr
   function collectEdits(root, edits, classRef, typed) {
     const source = root.getSourceFile();
     const chained = [];
+    const splitArguments = [];
     (function visit(node) {
       if (isFunctionNode(node) && node !== root) {
         // Nested functions and callbacks: annotate their parameters; results are inferred
@@ -859,6 +941,27 @@ export function emitPackage(model, types, rootNames, { errors, memberNames, extr
       if (ts.isIdentifier(node) && node.text === 'arguments' && !checker.getSymbolAtLocation(node)?.valueDeclaration) {
         jsFail(node, '`arguments` is unsupported');
       }
+      // A record of callbacks passed field by field: `p.key` is the parameter `p_key`.
+      if (ts.isPropertyAccessExpression(node) && ts.isIdentifier(node.expression)) {
+        const decl = checker.getSymbolAtLocation(node.expression)?.valueDeclaration;
+        const split = decl && ts.isParameter(decl) && ts.isFunctionDeclaration(decl.parent) && splitParameter(decl, env.s, classRef);
+        const field = split && split.find(item => item.key === node.name.text);
+        if (field) {
+          edits.push({ pos: node.getStart(source), end: node.end, text: field.name });
+          return;
+        }
+      }
+      if (ts.isCallExpression(node)) {
+        const callee = strip(node.expression);
+        const decl = ts.isIdentifier(callee) ? specializedAt(callee) : undefined;
+        if (decl) {
+          const calleeS = types.calleeVariant(node, env.s) ?? '';
+          decl.parameters.forEach((parameter, index) => {
+            const split = splitParameter(parameter, calleeS, classRef);
+            if (split && node.arguments[index]) splitArguments.push({ literal: node.arguments[index], split });
+          });
+        }
+      }
       // A shared array or dictionary is a handle: a literal creating one is wrapped, and a use of
       // the collection itself goes through the handle's `items`.
       if (ts.isArrayLiteralExpression(node) || ts.isObjectLiteralExpression(node) || ts.isCallExpression(node)) {
@@ -888,6 +991,18 @@ export function emitPackage(model, types, rootNames, { errors, memberNames, extr
       }
       ts.forEachChild(node, visit);
     })(root);
+    for (const { literal, split } of splitArguments.reverse()) {
+      const values = split.map(field => {
+        const property = literal.properties.find(item => item.name.text === field.key);
+        if (!property) return 'undefined';
+        const value = property.initializer;
+        const inside = edits.filter(edit => edit.pos >= value.getStart(source) && edit.end <= value.end);
+        const text = new Output(source);
+        text.slice(value.getStart(source), value.end, inside);
+        return text.text;
+      });
+      edits.push({ pos: literal.getStart(source), end: literal.end, text: values.join(', ') });
+    }
     for (const { statement, outer, inner } of chained) {
       const target = inner.left;
       const inside = edits.filter(edit => edit.pos >= target.getStart(source) && edit.end <= target.end);

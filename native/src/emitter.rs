@@ -144,6 +144,12 @@ pub(crate) struct Emitter<'m> {
     declared: RefCell<HashSet<String>>,
     /// The current function declares such locals.
     declares: std::cell::Cell<bool>,
+    /// The `let` being emitted is never read afterwards (code after it was decided away).
+    unread_let: std::cell::Cell<bool>,
+    /// Every local name the body being emitted reads or writes, and how deeply statement lists
+    /// of that body are nested.
+    body_names: RefCell<HashSet<String>>,
+    body_depth: std::cell::Cell<usize>,
     /// `try` statements (by address) whose block can fail.
     fallible_tries: HashSet<usize>,
     /// The module has a `try` statement: built-in RangeErrors fail instead of panicking.
@@ -314,6 +320,9 @@ impl<'m> Emitter<'m> {
             class_order,
             declared: RefCell::default(),
             declares: std::cell::Cell::new(false),
+            unread_let: std::cell::Cell::new(false),
+            body_names: RefCell::new(HashSet::new()),
+            body_depth: std::cell::Cell::new(0),
             fallible_tries: failing.tries,
             catches: failing.catches,
             frames: RefCell::default(),
@@ -943,6 +952,31 @@ impl<'m> Emitter<'m> {
         depth: usize,
         in_loop: Loop,
     ) -> Result<()> {
+        self.enter_body(items);
+        let emitted = self.statement_list(items, scope, result, depth, in_loop);
+        self.body_depth.set(self.body_depth.get() - 1);
+        emitted
+    }
+
+    /// Entering the outermost statement list of a body records the names it uses.
+    fn enter_body(&self, items: &[Stmt]) {
+        if self.body_depth.get() == 0 {
+            *self.body_names.borrow_mut() = crate::effects::used_names(items)
+                .into_iter()
+                .map(str::to_owned)
+                .collect();
+        }
+        self.body_depth.set(self.body_depth.get() + 1);
+    }
+
+    fn statement_list(
+        &self,
+        items: &[Stmt],
+        scope: &mut Scopes,
+        result: Scalar,
+        depth: usize,
+        in_loop: Loop,
+    ) -> Result<()> {
         let mut index = 0;
         while index < items.len() {
             if let Stmt::Let {
@@ -998,6 +1032,12 @@ impl<'m> Emitter<'m> {
                     continue;
                 }
             }
+            if let Stmt::Let { name, ty, .. } = &items[index]
+                && ty.signature().is_none()
+            {
+                self.unread_let
+                    .set(!self.body_names.borrow().contains(name.as_str()));
+            }
             self.statement(&items[index], scope, result, depth, in_loop)?;
             index += 1;
         }
@@ -1007,6 +1047,19 @@ impl<'m> Emitter<'m> {
     /// A body whose every path ends in `return`, written with tail expressions so that the
     /// final value needs no `return` keyword.
     fn tail(&self, body: &[Stmt], scope: &mut Scopes, result: Scalar, depth: usize) -> Result<()> {
+        self.enter_body(body);
+        let emitted = self.tail_list(body, scope, result, depth);
+        self.body_depth.set(self.body_depth.get() - 1);
+        emitted
+    }
+
+    fn tail_list(
+        &self,
+        body: &[Stmt],
+        scope: &mut Scopes,
+        result: Scalar,
+        depth: usize,
+    ) -> Result<()> {
         let Some((last, prefix)) = body.split_last() else {
             return invalid("empty tail block");
         };
@@ -1130,6 +1183,7 @@ impl<'m> Emitter<'m> {
                 mutable,
                 value,
             } => {
+                let unread = self.unread_let.replace(false);
                 if matches!(*ty, Scalar::Bytes | Scalar::DataView) && *mutable {
                     return invalid("mutable byte slice bindings are not supported");
                 }
@@ -1153,6 +1207,10 @@ impl<'m> Emitter<'m> {
                 )?;
                 // A value that is always `undefined` is never read: nothing is stored.
                 if *ty == Scalar::unit() && expr == "()" {
+                    return Ok(());
+                }
+                if unread {
+                    self.line(depth, &format!("let _: {ty} = {expr};"));
                     return Ok(());
                 }
                 let qualifier = if *mutable { "mut " } else { "" };

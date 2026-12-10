@@ -424,7 +424,7 @@ impl Scalar {
             "typed<i32>" => Self::typed_of(Typed::I32),
             "typed<view>" => Self::typed_of(Typed::View),
             "void" => Self::Void,
-            "unit" => Self::unit(),
+            "unit" | "nullunit" => Self::unit(),
             "symbol" => Self::symbol(),
             _ => {
                 let inner = |prefix: &str| {

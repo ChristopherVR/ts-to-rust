@@ -143,6 +143,12 @@ for the names every importing module imports. It then
    shared whose sharing a finer analysis would prove invisible, which keeps exact semantics at
    the cost of a handle. `a = d[k] = v;` with a dictionary `d` and a name or literal key becomes
    `d[k] = v; a = d[k];` (reading the entry back gives the value just written).
+   A parameter that only ever holds a record of functions (`walkDOM(node, ctx, { enter, exit })`)
+   and is used only to call or test its fields (`callbacks.enter(n)`, `if (callbacks.exit)`)
+   is passed field by field (`callbacks_enter`, `callbacks_exit`): each call passes the
+   literal's function expressions in field order and `undefined` for a field it lacks, so each
+   specialized copy sees function values or `undefined` alone. An exported function keeps the
+   record in its unspecialized copy.
    Regular expression values are `RegExp`; `Symbol()` values are `symbol`. Inference is
    flow-sensitive where TypeScript's narrowing is: a read of a local, parameter or one-level
    property path (`x`, `this.x`, `o.x`) sees only the facts its guards allow (`typeof`,
@@ -208,8 +214,7 @@ type-checks; the collections it shares by reference (the serializer's `buf` capt
 callbacks, the namespace lists stored in walk contexts, `NamedNodeMap`'s nested buckets and an
 element's `_nsMap`) are handles. The Rust lane does not yet lower index signatures (`NodeList`,
 `NamedNodeMap`) beyond reads and writes (`Array.prototype.m.call(list, ...)`, `delete list[i]`),
-primitive unions, records holding functions, or arrays and dictionaries of
-`T | null | undefined` values.
+primitive unions, or arrays and dictionaries of `T | null | undefined` values.
 
 ## Native source frontend
 
@@ -284,7 +289,9 @@ native boundary.
 - `throw new Error(message)` and the other built-in error constructors make the function return Rust `Result<T, Error>`, where the error's `Display` matches `Error.prototype.toString`. Callers propagate the error with `?`. Module-level data that calls a fallible function panics on error, and data is initialized lazily on first use. A `RangeError` from a built-in operation (such as `repeat` with a negative count) panics, unless the module has a `try` statement (see below). Classes extending `Error` can be thrown too (see below). Throwing other values is not supported.
 - `try`/`catch`/`finally` (also `catch` without a binding and `try`/`finally`), nested, in loops, closures, callbacks and methods, follow JavaScript completion semantics. A `try` block is a labeled Rust block: a failing call or `throw` inside it leaves the block with the error (through the `__tsr_catch!` macro in place of `?`), and the catch clause runs on it. Without `finally`, `return`, `break` and `continue` leave the block directly; with one, they record a completion, the `finally` block runs, and the completion is replayed after it, while a `return`, `throw`, `break` or `continue` in the `finally` block overrides it. A function whose every failure is caught no longer returns `Result`: fallibility is computed per `try` block in the same fixpoint as functions and closures. The catch binding (`unknown` or `any`) supports `e.message`, `e.name`, `String(e)`, template and `+` conversion (`Error.prototype.toString`), assertions to `Error` such as `(e as Error).message`, `e instanceof Error` (always true: only errors can be thrown), `e instanceof TypeError` and the other built-in error constructors, `e instanceof C` for classes extending `Error` (narrowing `e` to the thrown object, so its fields and methods can be used), and `throw e`, which rethrows the same error. Name and message are read from the thrown object, so changes after the throw are seen. In a module with a `try` statement, built-in RangeErrors are errors instead of panics, so they can be caught: `repeat` with a negative or infinite count or a result longer than JavaScript strings can be, and `padStart`/`padEnd` beyond that length (a literal count or length proved to be in range stays infallible); `DataView` range errors and fatal `TextDecoder` errors are catchable too, with JavaScript's names and messages. Other uses of the catch binding (other properties, passing or storing it, comparing it), destructuring it, `{ cause }` options, `String(e)` when an error class overrides `toString`, and non-null assertions inside a `try` block with a `catch` fail at conversion.
 - Functions may return nothing (`void`), fall off the end when their result type includes `undefined`, and appear as call statements.
-- A parameter or local typed `undefined` alone is Rust's `()`: nothing is stored, and reads are `undefined`.
+- A parameter or local typed `undefined` alone is Rust's `()`: nothing is stored, and reads are `undefined`. A value typed `null` alone (a record field only ever `null`) is `()` too and reads `null`; a trailing `undefined`-only parameter may be omitted. Testing a function value is `true`, testing an `undefined`-only or `null`-only value is `false`. A local that code decided away never reads is bound to `_`.
+- A parameter the body assigns (`namespace = namespace || null;`, `count += 1`) is copied into a mutable local, as JavaScript parameters are locals.
+- `a || b` where `a` is a pure read that may be empty (`T | undefined`, `T | null | undefined`) gives `a` when it is truthy, else `b`, converted to the expression's checked type.
 - `symbol` values are ids from a counter, compared by identity: `Symbol()` (no description or a string literal one; a module constant is created once), `===`, `typeof` (`"symbol"`). Descriptions, conversions, `Symbol.for` and well-known symbols are unsupported.
 - `let x: T;` without an initializer declares a number, boolean, string or record local that TypeScript proves is assigned before it is read (a Rust `let mut x: T;`); when `T` admits `undefined` it starts as `undefined`. Collections and function values still need an initializer.
 - Rest parameters (`function add(...values: number[])`) of module functions, methods and constructors take a borrowed slice: each call gathers its remaining arguments, including spread arrays (`add(1, ...xs)`), into a fresh array. A function with a rest parameter cannot be used as a value, and one that changes its rest parameter fails at conversion.
