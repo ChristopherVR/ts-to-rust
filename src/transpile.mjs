@@ -1088,6 +1088,13 @@ export function analyzeSource(source, program, project, { allowPackages = [] } =
       if (!ts.isNumericLiteral(radix) || node.arguments.length > 1) fail(radix, 'toString radix must be a numeric literal');
       return { type: 'text', ir: { kind: 'numberradix', value: value.ir, radix: Number(radix.text) } };
     }
+    if (elementOf(receiverType) && name === 'slice' && node.arguments.length <= 2) {
+      const input = expression(target.expression, locals);
+      const [start, end] = expectTypes(args(), ['f64', 'f64']);
+      const ir = { kind: 'arrayslice', input: input.ir, start: start ?? { kind: 'literal', type: 'f64', value: '0' } };
+      if (end) ir.end = end;
+      return { type: input.type, ir };
+    }
     if (receiverType !== 'text') return undefined;
     const search = { includes: 'includes', startsWith: 'startswith', endsWith: 'endswith', indexOf: 'indexof' };
     const ops = { trim: ['trim', []], trimStart: ['trimstart', []], trimEnd: ['trimend', []],
@@ -1296,6 +1303,44 @@ export function analyzeSource(source, program, project, { allowPackages = [] } =
     return { encoding, keep_bom: keepBom, fatal };
   }
 
+  // `const [a, , b = x, ...rest] = items`: element reads (undefined past the end, as the
+  // binding's type says) and a sliced rest. A non-local array is held in a hidden local first.
+  function arrayPattern(decl, expr, mutable, locals) {
+    const statements = [];
+    let source = expr.ir;
+    if (!ts.isIdentifier(decl.initializer)) {
+      const name = '__tsr_items' + (locals.size + statements.length);
+      statements.push({ kind: 'let', name, type: expr.type, mutable: false, value: expr.ir });
+      source = { kind: 'variable', name };
+      locals.set(Symbol(name), { name, type: expr.type, mutable: false });
+    }
+    const index = value => ({ kind: 'literal', type: 'f64', value: String(value) });
+    decl.name.elements.forEach((item, position) => {
+      if (ts.isOmittedExpression(item)) return;
+      if (!ts.isIdentifier(item.name) || item.propertyName) fail(item, 'nested destructuring is unsupported');
+      const declared = valueType(checker.getTypeAtLocation(item.name));
+      if (!declared) fail(item, 'unsupported destructured binding type');
+      let value;
+      if (item.dotDotDotToken) {
+        value = { kind: 'arrayslice', input: source, start: index(position) };
+      } else {
+        value = { kind: 'arrayat', input: source, index: index(position) };
+        const optional = optionalOf(elementOf(expr.type));
+        if (item.initializer) {
+          const fallback = coerce(expression(item.initializer, locals), elementOf(expr.type), item.initializer);
+          value = { kind: 'bytefallback', left: value, right: fallback };
+        } else if (declared === elementOf(expr.type)) {
+          value = { kind: 'unwrap', value };
+        } else if (declared !== optional) {
+          fail(item, 'destructured binding type does not match the array element');
+        }
+      }
+      const local = bindLocal(item.name, { type: declared, mutable }, locals);
+      statements.push({ kind: 'let', name: local.name, type: local.type, mutable, value });
+    });
+    return statements;
+  }
+
   function declarationsIr(list, locals) {
     const scope = list.flags & ts.NodeFlags.BlockScoped;
     if (scope !== ts.NodeFlags.Const && scope !== ts.NodeFlags.Let) fail(list, 'only const or let local declarations are supported');
@@ -1306,6 +1351,7 @@ export function analyzeSource(source, program, project, { allowPackages = [] } =
         return [];
       }
       const expr = expression(decl.initializer, locals);
+      if (ts.isArrayBindingPattern(decl.name) && elementOf(expr.type)) return arrayPattern(decl, expr, mutable, locals);
       if (ts.isArrayBindingPattern(decl.name)) {
         if (mutable || decl.type || expr.type !== 'bytes' || !ts.isIdentifier(decl.initializer))
           fail(decl, 'only const destructuring of a Uint8Array binding is supported');

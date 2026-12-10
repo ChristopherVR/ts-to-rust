@@ -114,6 +114,11 @@ impl<'a> Effects<'a> {
             | Expr::ArrayJoin {
                 input: left,
                 separator: right,
+            }
+            | Expr::ArraySlice {
+                input: left,
+                start: right,
+                end: None,
             } => {
                 self.expression(left);
                 self.expression(right);
@@ -147,6 +152,15 @@ impl<'a> Effects<'a> {
                 if let Some(replacement) = replacement {
                     self.expression(replacement);
                 }
+            }
+            Expr::ArraySlice {
+                input,
+                start,
+                end: Some(end),
+            } => {
+                self.expression(input);
+                self.expression(start);
+                self.expression(end);
             }
             Expr::RegexCall { input, args, .. } | Expr::TextOp { input, args, .. } => {
                 self.expression(input);

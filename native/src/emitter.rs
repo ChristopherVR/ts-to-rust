@@ -729,16 +729,7 @@ impl<'m> Emitter<'m> {
                     return invalid("mutable byte slice bindings are not supported");
                 }
                 self.check_type(*ty, &mut Vec::new())?;
-                if ty.is_collection()
-                    && !matches!(
-                        value,
-                        Expr::ArrayLiteral { .. }
-                            | Expr::DictLiteral { .. }
-                            | Expr::DictKeys { .. }
-                            | Expr::DictValues { .. }
-                            | Expr::Call { .. }
-                    )
-                {
+                if ty.is_collection() && !is_fresh(value) {
                     return invalid(
                         "an array local must own a fresh array; aliasing is unsupported",
                     );
@@ -1047,12 +1038,7 @@ impl<'m> Emitter<'m> {
                 {
                     self.emitted_name(name, scope).to_owned()
                 }
-                Expr::ArrayLiteral { .. }
-                | Expr::DictLiteral { .. }
-                | Expr::DictKeys { .. }
-                | Expr::DictValues { .. }
-                | Expr::Call { .. }
-                | Expr::Move { .. } => self
+                _ if is_fresh(bare) || matches!(bare, Expr::Move { .. }) => self
                     .expression(bare, scope)?
                     .expect(result, "returned array")?,
                 _ => {
@@ -1720,8 +1706,31 @@ impl<'m> Emitter<'m> {
                 let index = self
                     .expression(index, scope)?
                     .expect(Scalar::F64, "array index")?;
+                self.require_helpers(&["array_at"]);
                 let module = self.array_module();
                 (optional, format!("self::{module}::at({input}, {index})"))
+            }
+            Expr::ArraySlice { input, start, end } => {
+                let ty = self.expression_type(input, scope)?;
+                if ty.element().is_none() {
+                    return invalid(format!("slice is unsupported for {ty}"));
+                }
+                let input = self.array_view(input, scope)?;
+                let start = self
+                    .expression(start, scope)?
+                    .expect(Scalar::F64, "slice start")?;
+                let end = match end {
+                    Some(end) => self
+                        .expression(end, scope)?
+                        .expect(Scalar::F64, "slice end")?,
+                    None => "::core::primitive::f64::INFINITY".to_owned(),
+                };
+                self.require_helpers(&["array_slice"]);
+                let module = self.array_module();
+                (
+                    ty,
+                    format!("self::{module}::slice({input}, {start}, {end})"),
+                )
             }
             Expr::IsUndefined { value, negate } => {
                 let method = if *negate { "is_some" } else { "is_none" };
@@ -2431,6 +2440,21 @@ fn regex_node(node: &crate::ir::RegexNode, groups: usize) -> Result<String> {
             format!("self::__tsr_regex::Node::BackReference({index})")
         }
     })
+}
+
+/// An expression that builds a new array or dictionary, which a local may own outright.
+fn is_fresh(value: &Expr) -> bool {
+    matches!(
+        value,
+        Expr::ArrayLiteral { .. }
+            | Expr::ArraySlice { .. }
+            | Expr::DictLiteral { .. }
+            | Expr::DictKeys { .. }
+            | Expr::DictValues { .. }
+            | Expr::Call { .. }
+            | Expr::RegexCall { .. }
+            | Expr::TextOp { .. }
+    )
 }
 
 /// Whether every path through the body's last statement returns, through if/else only.

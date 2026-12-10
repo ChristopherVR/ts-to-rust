@@ -346,6 +346,12 @@ pub(crate) enum Expr {
         op: NumberTest,
         value: Box<Expr>,
     },
+    /// `items.slice(start, end)`: a fresh array.
+    ArraySlice {
+        input: Box<Expr>,
+        start: Box<Expr>,
+        end: Option<Box<Expr>>,
+    },
     /// `items.join(separator)` on a string or number array.
     ArrayJoin {
         input: Box<Expr>,
