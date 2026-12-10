@@ -963,3 +963,29 @@ test('records of callbacks are passed field by field and match JavaScript', asyn
   } }], "import { run } from 'visit';\nexport function main(): string { return run(); }\n", ['--compile-package', 'visit']);
   assert.doesNotMatch(rust, /callbacks:/u);
 });
+
+// `Array.prototype.filter/indexOf.call(this, ...)` on an array-like class runs the built-in's
+// algorithm over the class's `length` and the indexes it has.
+test('Array.prototype.filter and indexOf called on array-like objects match JavaScript', async t => {
+  await matchesNode(t, [{ listing: {
+    'package.json': JSON.stringify({ name: 'listing', version: '1.0.0', main: 'index.js', types: 'index.d.ts' }),
+    'index.d.ts': 'export declare function run(): string;\n',
+    'index.js': [
+      "'use strict';",
+      'function Item(name) { this.name = name; }',
+      'function List() {}',
+      'List.prototype.length = 0;',
+      'List.prototype.add = function (item) { this[this.length] = item; this.length++; };',
+      'List.prototype.filter = function (predicate) { return Array.prototype.filter.call(this, predicate); };',
+      'List.prototype.indexOf = function (item) { return Array.prototype.indexOf.call(this, item); };',
+      'function run() {',
+      '\tvar list = new List();',
+      "\tvar a = new Item('a'), b = new Item('bb'), c = new Item('ccc');",
+      '\tlist.add(a); list.add(b); list.add(c);',
+      '\tvar long = list.filter(function (item) { return item.name.length > 1; });',
+      "\treturn long.length + ',' + long[1].name + ',' + list.indexOf(b) + ',' + list.indexOf(new Item('x'));",
+      '}',
+      'exports.run = run;',
+    ].join('\n'),
+  } }], "import { run } from 'listing';\nexport function main(): string { return run(); }\n", ['--compile-package', 'listing']);
+});

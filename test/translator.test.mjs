@@ -96,7 +96,7 @@ test('rejects imported runtime side effects, TypeScript errors, and JS coercion'
   result = compile(dir, 'source.ts');
   assert.equal(result.status, 1);
   assert.match(result.stderr, /TS2322/);
-  writeFileSync(join(dir, 'source.ts'), 'export function f(x: number, y: number): boolean { return x == y; }\n');
+  writeFileSync(join(dir, 'source.ts'), 'export function f(x: number | undefined, y: number | null): boolean { return x == y; }\n');
   result = compile(dir, 'source.ts');
   assert.equal(result.status, 1);
   assert.match(result.stderr, /unsupported binary operator: ==/);

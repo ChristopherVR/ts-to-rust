@@ -9,6 +9,7 @@
 import { dirname, relative } from 'node:path';
 import ts from 'typescript';
 import { JsError, jsFail, ownersOf, strip, SymbolMap } from './js-model.mjs';
+import { arrayPrototypeCall } from './infer.mjs';
 
 const K = ts.SyntaxKind;
 const isFunctionNode = node => ts.isFunctionExpression(node) || ts.isFunctionDeclaration(node) || ts.isArrowFunction(node)
@@ -192,6 +193,9 @@ export function emitPackage(model, types, rootNames, { errors, memberNames, extr
   const moduleOf = decl => [...model.modules.values()].find(module => module.source === decl.getSourceFile());
   // Handle classes of shared collections that the lowered code names.
   const usedWrappers = new Set();
+  // `Array.prototype.filter/indexOf.call(list, ...)` over an array-like class: the built-in's
+  // algorithm over that class (its `length`, the indexes it has, `===`), by helper name.
+  const arrayLikeHelpers = new Map();
   const classRefIn = module => info => {
     if (info.wrapper) usedWrappers.add(info);
     else if (!reachable.has(declarationOf.get(info.symbol))) missingClasses.add(info);
@@ -350,6 +354,11 @@ export function emitPackage(model, types, rootNames, { errors, memberNames, extr
 }
 `;
     }
+  }
+  for (const helper of arrayLikeHelpers.values()) {
+    const file = files.get(helper.module.file);
+    file.map.push({ at: file.text.length, origin: helper.module.source.getStart?.() ?? 0, mapped: false });
+    file.text += helper.text;
   }
   if (missingClasses.size) {
     if (errors) errors.length = 0;
@@ -813,6 +822,50 @@ export function emitPackage(model, types, rootNames, { errors, memberNames, extr
   }
 
   // ---- Edits inside function bodies ----
+  // The helper running `Array.prototype.filter.call(list, predicate)` or
+  // `Array.prototype.indexOf.call(list, item)` on instances of one array-like class hierarchy
+  // declared in this module. The predicate or item is a parameter, whose type the helper takes;
+  // a predicate declared with one parameter ignores the index and list JavaScript also passes.
+  function arrayLikeHelper(node, classRef, typed) {
+    const method = arrayPrototypeCall(node);
+    if (method !== 'filter' && method !== 'indexOf' || node.arguments.length !== 2) return undefined;
+    const roots = types.arrayLikeCall(node, env.s);
+    if (roots?.length !== 1 || classRef(roots[0]) !== roots[0].name) return undefined;
+    const [root] = roots;
+    const argument = strip(node.arguments[1]);
+    const parameter = ts.isIdentifier(argument) && model.valueAt(argument)?.valueDeclaration;
+    if (!parameter || !ts.isParameter(parameter)) return undefined;
+    const inferred = types.indexType(root, classRef);
+    if (!inferred) return undefined;
+    const element = typed(inferred, node, `index storage of ${root.name}`);
+    const given = typed(types.parameter(parameter, classRef, env.s), parameter, 'parameter ' + parameter.name.getText());
+    const name = `${method}${root.name}Builtin${arrayLikeHelpers.size}`;
+    const elements = element.includes('|') ? `(${element})[]` : `${element}[]`;
+    const read = /\bundefined$/u.test(element) ? 'list[index]' : 'list[index]!';
+    const text = method === 'filter' ? `export function ${name}(list: ${root.name}, predicate: ${given}): ${elements} {
+  const found: ${elements} = [];
+  const length = list.length;
+  for (let index = 0; index < length; index++) {
+    if (index in list) {
+      const value: ${element} = ${read};
+      if (predicate(value)) found.push(value);
+    }
+  }
+  return found;
+}
+` : `export function ${name}(list: ${root.name}, item: ${given}): number {
+  const length = list.length;
+  for (let index = 0; index < length; index++) {
+    if (index in list && list[index] === item) return index;
+  }
+  return -1;
+}
+`;
+    const key = `${root.name}|${method}|${given}`;
+    if (!arrayLikeHelpers.has(key)) arrayLikeHelpers.set(key, { name, module: root.module, text });
+    return arrayLikeHelpers.get(key).name;
+  }
+
   function collectEdits(root, edits, classRef, typed) {
     const source = root.getSourceFile();
     const chained = [];
@@ -894,6 +947,8 @@ export function emitPackage(model, types, rootNames, { errors, memberNames, extr
         edits.push({ pos: key.getStart(source), end: key.getStart(source), text: 'String(' });
         edits.push({ pos: key.end, end: key.end, text: ')', after: true });
       }
+      const arrayLike = arrayLikeHelper(node, classRef, typed);
+      if (arrayLike) edits.push({ pos: node.expression.getStart(source), end: node.expression.end, text: arrayLike });
       // A regular expression's `test`/`exec` argument, or a `hasOwnProperty.call` key, that may be
       // `null` or `undefined`.
       for (const argument of ts.isCallExpression(node) ? node.arguments : []) {
@@ -1008,9 +1063,12 @@ export function emitPackage(model, types, rootNames, { errors, memberNames, extr
       const inside = edits.filter(edit => edit.pos >= target.getStart(source) && edit.end <= target.end);
       const text = new Output(source);
       text.slice(target.getStart(source), target.end, inside);
-      edits.push({ pos: outer.getStart(source), end: inner.getStart(source), text: '{ ' });
+      // Braces only where one statement is expected (an `if` or loop body).
+      const braces = !ts.isBlock(statement.parent) && !ts.isSourceFile(statement.parent) && !ts.isCaseClause(statement.parent)
+        && !ts.isDefaultClause(statement.parent) && !ts.isModuleBlock(statement.parent);
+      edits.push({ pos: outer.getStart(source), end: inner.getStart(source), text: braces ? '{ ' : '' });
       edits.push({ pos: inner.end, end: outer.end, text: `; ${outer.left.text} = ${text.text}${statement.getText(source).endsWith(';') ? '' : ';'}`, after: true });
-      edits.push({ pos: statement.end, end: statement.end, text: ' }', after: true });
+      if (braces) edits.push({ pos: statement.end, end: statement.end, text: ' }', after: true });
     }
     // Two insertions at one position keep their order: the parameter type before `)`.
     edits.sort((a, b) => a.pos - b.pos || (a.after ? 1 : 0) - (b.after ? 1 : 0));

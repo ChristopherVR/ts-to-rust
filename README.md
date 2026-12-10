@@ -149,6 +149,11 @@ for the names every importing module imports. It then
    literal's function expressions in field order and `undefined` for a field it lacks, so each
    specialized copy sees function values or `undefined` alone. An exported function keeps the
    record in its unspecialized copy.
+   `Array.prototype.filter.call(list, predicate)` and `Array.prototype.indexOf.call(list, item)`
+   on instances of one array-like class (`NodeList`) call a generated helper that runs the
+   built-in's algorithm over the class: its `length` read once, the indexes it has
+   (`index in list`), `===`; the predicate (a parameter) is typed with one parameter, so the
+   index and list JavaScript also passes are unobservable.
    Regular expression values are `RegExp`; `Symbol()` values are `symbol`. Inference is
    flow-sensitive where TypeScript's narrowing is: a read of a local, parameter or one-level
    property path (`x`, `this.x`, `o.x`) sees only the facts its guards allow (`typeof`,
@@ -291,7 +296,9 @@ native boundary.
 - Functions may return nothing (`void`), fall off the end when their result type includes `undefined`, and appear as call statements.
 - A parameter or local typed `undefined` alone is Rust's `()`: nothing is stored, and reads are `undefined`. A value typed `null` alone (a record field only ever `null`) is `()` too and reads `null`; a trailing `undefined`-only parameter may be omitted. Testing a function value is `true`, testing an `undefined`-only or `null`-only value is `false`. A local that code decided away never reads is bound to `_`.
 - A parameter the body assigns (`namespace = namespace || null;`, `count += 1`) is copied into a mutable local, as JavaScript parameters are locals.
-- `a || b` where `a` is a pure read that may be empty (`T | undefined`, `T | null | undefined`) gives `a` when it is truthy, else `b`, converted to the expression's checked type.
+- `a || b` where `a` is a pure read that may be empty (`T | undefined`, `T | null | undefined`) gives `a` when it is truthy, else `b`, converted to the expression's checked type (`options || {}`); `a && b` of a pure optional object read gives `b` when `a` is set, else `a`'s empty value. `a && f();` and `a || f();` as statements are `if`s. `(test && 'text') || ... || fallback` chains of non-empty string literals choose between the literals.
+- `==` and `!=` between a number, string or boolean and a value of the same kind or an empty one are `===` and `!==` (no conversion applies).
+- `for (const key in dict)` visits the keys present when the loop starts, in JavaScript's order, skipping a key deleted before the loop reaches it. `index in list` of an array-like class tests its index storage.
 - `symbol` values are ids from a counter, compared by identity: `Symbol()` (no description or a string literal one; a module constant is created once), `===`, `typeof` (`"symbol"`). Descriptions, conversions, `Symbol.for` and well-known symbols are unsupported.
 - `let x: T;` without an initializer declares a number, boolean, string or record local that TypeScript proves is assigned before it is read (a Rust `let mut x: T;`); when `T` admits `undefined` it starts as `undefined`. Collections and function values still need an initializer.
 - Rest parameters (`function add(...values: number[])`) of module functions, methods and constructors take a borrowed slice: each call gathers its remaining arguments, including spread arrays (`add(1, ...xs)`), into a fresh array. A function with a rest parameter cannot be used as a value, and one that changes its rest parameter fails at conversion.

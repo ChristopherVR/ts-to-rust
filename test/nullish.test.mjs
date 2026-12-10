@@ -160,3 +160,51 @@ export function main(): string {
 }
 `);
 });
+
+// `a && b` of an optional object, `a && f();` as a statement, `for...in` over a dictionary,
+// `==` between a number and a maybe-undefined number, `(test && 'text') || ...` chains and
+// `options || {}`.
+test('logical values, for...in, loose scalar equality and string choice chains match JavaScript', async t => {
+  await matches(t, `
+class Box { constructor(public label: string) {} }
+interface Options { prefix?: string }
+function label(box: Box | undefined): string | undefined {
+  return box && box.label;
+}
+function encode(c: string): string {
+  return (c == '<' && '&lt;') || (c == '>' && '&gt;') || (c == '&' && '&amp;') || '&#' + c.charCodeAt(0) + ';';
+}
+function prefixed(options?: Options): string {
+  const opt: Options = options || {};
+  return (opt.prefix ?? '-') + 'x';
+}
+function pick(flag: boolean): Box | undefined {
+  return flag ? new Box('b') : undefined;
+}
+function pickNumber(flag: boolean): number | undefined {
+  return flag ? 2 : undefined;
+}
+export function main(): string {
+  const out: string[] = [];
+  const box = pick(true);
+  out.push(String(label(box)), String(label(undefined)));
+  const log: string[] = [];
+  box && log.push('yes');
+  const none = pick(false);
+  none && log.push('no');
+  none || log.push('fallback');
+  out.push(log.join('+'));
+  const dict: Record<string, number> = Object.create(null);
+  dict['b'] = 1; dict['2'] = 2; dict['a'] = 3; dict['1'] = 4;
+  for (const key in dict) {
+    out.push(key + '=' + dict[key]);
+  }
+  const kind = pickNumber(true);
+  const other = pickNumber(false);
+  out.push(String(kind == 2) + String(other == 2) + String(kind != 3) + String(other != 2));
+  out.push(encode('<') + encode('>') + encode('&') + encode('z'));
+  out.push(prefixed() + prefixed({ prefix: 'p' }));
+  return out.join(' ');
+}
+`);
+});

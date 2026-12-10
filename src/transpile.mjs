@@ -2028,9 +2028,39 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
           & (ts.TypeFlags.Boolean | ts.TypeFlags.BooleanLiteral)) {
         return condition(node, locals);
       }
+      // `(test && 'text') || ...`: each `test` decides between its truthy string literal and
+      // the rest of the chain.
+      if (node.operatorToken.kind === K.BarBarToken) {
+        const pick = (part, otherwise) => {
+          part = stripParens(part);
+          if (ts.isBinaryExpression(part) && part.operatorToken.kind === K.BarBarToken) {
+            const rest = pick(part.right, otherwise);
+            return rest && pick(part.left, rest);
+          }
+          const literal = ts.isBinaryExpression(part) && part.operatorToken.kind === K.AmpersandAmpersandToken && stripParens(part.right);
+          if (!literal || !ts.isStringLiteralLike(literal) || !literal.text
+              || !(checker.getTypeAtLocation(part.left).flags & (ts.TypeFlags.Boolean | ts.TypeFlags.BooleanLiteral))) return undefined;
+          const test = condition(part.left, locals);
+          return { type: 'text', ir: { kind: 'conditional', test: test.ir, yes: expression(literal, locals).ir, no: otherwise.ir } };
+        };
+        const leftPart = stripParens(node.left);
+        if (ts.isBinaryExpression(leftPart) && leftPart.operatorToken.kind === K.AmpersandAmpersandToken
+            || ts.isBinaryExpression(leftPart) && leftPart.operatorToken.kind === K.BarBarToken) {
+          const otherwise = expression(node.right, locals);
+          const chosen = otherwise.type === 'text' ? pick(node.left, otherwise) : undefined;
+          if (chosen) return chosen;
+        }
+      }
       const left = expression(node.left, locals);
       const right = expression(node.right, locals);
-      const operator = node.operatorToken.kind;
+      let operator = node.operatorToken.kind;
+      // `==` / `!=` where one side is a number, string or boolean and the other one of the same
+      // kind or empty: no conversion applies, so it is `===` / `!==`.
+      if ((operator === K.EqualsEqualsToken || operator === K.ExclamationEqualsToken) && ['f64', 'text', 'bool'].some(scalar =>
+        [left.type, right.type].includes(scalar) && [left.type, right.type].every(type => type === scalar
+          || type === optionalOf(scalar) || nullishOf(type) === scalar))) {
+        operator = operator === K.EqualsEqualsToken ? K.EqualsEqualsEqualsToken : K.ExclamationEqualsEqualsToken;
+      }
       if (operator === K.PlusToken && (left.type === 'text' || right.type === 'text')) {
         return { type: 'text', ir: { kind: 'textconcat', left: toText(left, node.left), right: toText(right, node.right) } };
       }
@@ -2093,13 +2123,31 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
         const type = valueType(checker.getTypeAtLocation(node));
         const inner = nullishOf(left.type) ?? definedOf(left.type);
         const unwrapped = nullishOf(left.type) ? { kind: 'unwrap', value: { kind: 'unwrap', value: left.ir } } : { kind: 'unwrap', value: left.ir };
-        if (type && (['f64', 'bool', 'text', 'symbol'].includes(inner) || objectOf(inner))) {
+        if (type && !['bytes', 'dataview'].includes(inner)) {
           const test = condition(node.left, locals);
           return { type, ir: { kind: 'conditional', test: test.ir, yes: coerce({ type: inner, ir: unwrapped }, type, node.left),
             no: coerce(right, type, node.right) } };
         }
       }
+      // `a && b` of a pure object read that may be empty: `b` when `a` is set, else `a`'s empty value.
+      if (operator === K.AmpersandAmpersandToken && isPure(node.left) && objectOf(definedOf(left.type) ?? '')) {
+        const type = valueType(checker.getTypeAtLocation(node));
+        if (type) {
+          // An optional object is falsy only when empty, and holds one empty value (see valueType).
+          const declared = checker.getTypeAtLocation(node.left);
+          const empty = { type: 'undefined', ir: null, null: (declared.isUnion() ? declared.types : [declared]).some(part => part.flags & ts.TypeFlags.Null) };
+          const test = condition(node.left, locals);
+          return { type, ir: { kind: 'conditional', test: test.ir, yes: coerce(right, type, node.right), no: coerce(empty, type, node.left) } };
+        }
+      }
       if (logical.has(operator)) return pair(left, right, 'bool', logical.get(operator));
+      // `index in list` of an array-like class: whether the index storage has the index.
+      const indexed = operator === K.InKeyword && left.type === 'f64' && objectOf(right.type)
+        && indexFieldOf(classAtValue(node.right));
+      if (indexed) {
+        return { type: 'bool', ir: { kind: 'dicthas', input: { kind: 'load', target: { kind: 'field', object: right.ir, field: indexed.ir } },
+          key: { kind: 'numbertext', value: left.ir }, inherited: false } };
+      }
       if (operator === K.InKeyword && left.type === 'text' && dictOf(right.type)) {
         // `in` also finds the names every object inherits from Object.prototype.
         return { type: 'bool', ir: { kind: 'dicthas', input: right.ir, key: left.ir, inherited: true } };
@@ -4517,6 +4565,13 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
     }
     if (ts.isExpressionStatement(node)) {
       const call = stripParens(node.expression);
+      // `a && f();` / `a || f();` as statements: `f()` runs when `a` is truthy (falsy).
+      if (ts.isBinaryExpression(call) && (call.operatorToken.kind === K.AmpersandAmpersandToken || call.operatorToken.kind === K.BarBarToken)) {
+        const test = condition(call.left, locals);
+        const ir = call.operatorToken.kind === K.AmpersandAmpersandToken ? test.ir : { kind: 'unary', op: '!', value: test.ir };
+        if (constantOf(ir) !== undefined) return constantOf(ir) ? updateIr(call.right, locals) : [];
+        return [{ kind: 'if', test: ir, yes: updateIr(call.right, locals) }];
+      }
       if (ts.isCallExpression(call) && ts.isPropertyAccessExpression(call.expression)
           && call.expression.name.text === 'forEach' && !q(call.expression) && !q(call)
           && collectionType(call.expression.expression)) {
@@ -4543,6 +4598,24 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
       const bodyScope = new Map(scope);
       const body = lowerList((ts.isBlock(node.statement) ? node.statement.statements : [node.statement]), bodyScope, result, true);
       return [{ kind: 'for', init, test: test?.ir ?? null, update, body }];
+    }
+    if (ts.isForInStatement(node)) {
+      // `for (const key in dict)`: the keys present when the loop starts, in JavaScript's order,
+      // skipping a key deleted before the loop reaches it (dictionaries have no inherited
+      // enumerable keys).
+      const list = node.initializer;
+      if (!ts.isVariableDeclarationList(list) || list.declarations.length !== 1 || !ts.isIdentifier(list.declarations[0].name)
+          || list.declarations[0].type || !(list.flags & ts.NodeFlags.BlockScoped)) fail(list, 'for...in requires one const or let binding');
+      if (!isPure(node.expression)) fail(node.expression, 'for...in requires a variable or property read');
+      const input = expression(node.expression, locals);
+      if (!dictOf(input.type)) fail(node.expression, 'for...in requires a dictionary');
+      const again = expression(node.expression, locals);
+      const bodyScope = new Map(locals);
+      const mutable = (list.flags & ts.NodeFlags.BlockScoped) === ts.NodeFlags.Let;
+      const local = bindLocal(list.declarations[0].name, { type: 'text', mutable }, bodyScope);
+      const body = lowerList((ts.isBlock(node.statement) ? node.statement.statements : [node.statement]), bodyScope, result, true);
+      const present = { kind: 'dicthas', input: again.ir, key: { kind: 'variable', name: local.name }, inherited: false };
+      return [{ kind: 'forof', name: local.name, mutable, input: { kind: 'dictkeys', input: input.ir }, body: [{ kind: 'if', test: present, yes: body }] }];
     }
     if (ts.isForOfStatement(node)) {
       if (node.awaitModifier) fail(node, 'for await is unsupported');

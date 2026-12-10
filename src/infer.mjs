@@ -742,6 +742,21 @@ export function inferTypes(model, { seeds } = {}) {
 
   function callbackFlow(callback, element, context, extra = []) {
     callback = callback && strip(callback);
+    if (callback && !ts.isFunctionExpression(callback) && !ts.isArrowFunction(callback)) {
+      // A function value (a parameter, a variable): each function it may hold is called.
+      const held = functionsOf(typeOf(callback, context));
+      for (const { node: fn, s } of held) {
+        const [first, second] = fn.parameters;
+        if (first && element !== undefined) unify(paramSlot(first, s), element);
+        if (second) add(paramSlot(second, s), ['number']);
+        extra.forEach((facts, index) => {
+          const parameter = fn.parameters[index + 2];
+          if (parameter) add(paramSlot(parameter, s), facts);
+        });
+      }
+      for (const other of held.slice(1)) unify(returnSlot(held[0].node, held[0].s), returnSlot(other.node, other.s));
+      return held.length ? returnSlot(held[0].node, held[0].s) : undefined;
+    }
     if (!callback || !(ts.isFunctionExpression(callback) || ts.isArrowFunction(callback))) return undefined;
     const s = sfx(callback, context);
     const [first, second] = callback.parameters;
@@ -1356,6 +1371,9 @@ export function inferTypes(model, { seeds } = {}) {
   // A key of a dictionary read or write: a string, or `null`/`undefined`, which JavaScript
   // converts to the key `"null"`/`"undefined"` (the lowering writes the conversion).
   const convertedKeys = new Set();
+  // `Array.prototype.m.call(list, ...)` whose receiver is only instances of array-like classes:
+  // the roots of their hierarchies.
+  const arrayLikeCalls = new Map();
   function dictionaryKey(node, index, context) {
     if (!index.length || !index.every(fact => fact === 'string' || isEmpty(fact))) return false;
     if (index.some(isEmpty)) convertedKeys.add(nodeId(node) + sfx(node, context));
@@ -1565,6 +1583,11 @@ export function inferTypes(model, { seeds } = {}) {
       noteReceiver(callee, list);
       collectionUse(node.arguments[0], list, context);
       const storage = classesOf(list).map(info => 'array:' + indexSlot(info));
+      if (storage.length && storage.length === list.length) {
+        arrayLikeCalls.set(nodeId(node) + sfx(node, context), [...new Set(classesOf(list).map(info => chain(info)[0]))]);
+      } else {
+        arrayLikeCalls.delete(nodeId(node) + sfx(node, context));
+      }
       const receiver = storage.length ? [storage[0]] : list.filter(fact => fact.startsWith('array:'));
       for (const extra of storage.slice(1)) unify(Number(storage[0].slice(6)), Number(extra.slice(6)));
       if (!receiver.length) {
@@ -2060,6 +2083,7 @@ export function inferTypes(model, { seeds } = {}) {
     isDead: (node, s = '') => deadCode.has(nodeId(node) + s),
     assertsIndex: (node, s = '') => assertedIndexes.has(nodeId(node) + s),
     convertsKey: (node, s = '') => convertedKeys.has(nodeId(node) + s),
+    arrayLikeCall: (node, s = '') => arrayLikeCalls.get(nodeId(node) + s),
     writesDictionary: (node, s = '') => dictionaryWrites.has(nodeId(node) + s),
     // A function used as a value (its shared copy runs), or one the program may import.
     usedAsValue: fn => valueUses.has(fn),
