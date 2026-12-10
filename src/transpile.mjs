@@ -640,10 +640,11 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
       return definedOf(only) || only === 'dataview' ? undefined : optionalOf(only);
     }
     const indexes = checker.getIndexInfosOfType(type);
-    if (type.flags & F.Object && indexes.length === 1 && indexes[0].keyType.flags & F.String
+    if (type.flags & F.Object && indexes.length === 1 && indexes[0].keyType.flags & (F.String | F.Number)
         && !checker.getPropertiesOfType(type).length && !type.getCallSignatures().length) {
-      // `Record<string, T>` and `{ [key: string]: T }`: a string-keyed dictionary.
-      const value = valueType(indexes[0].type);
+      // `Record<string, T>` and `{ [key: string]: T }`: a string-keyed dictionary. A numeric key
+      // (`Record<number, T>`) is the property name JavaScript converts it to (ToString).
+      const value = ownedType(indexes[0].type);
       return value && value !== 'bytes' && value !== 'dataview' ? `dict<${value}>` : undefined;
     }
     if (['RegExpExecArray', 'RegExpMatchArray'].includes(type.symbol?.name ?? type.aliasSymbol?.name)
@@ -1741,8 +1742,9 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
         if (!field || !Number.isInteger(Number(position.text))) fail(node, 'a tuple is read by a literal index within its length');
         return { type: field.type, ir: { kind: 'field', input: input.ir, name: field.name } };
       }
-      if (index.type === 'text' && dictOf(input.type)) {
-        return presentRead(node, node.expression, { type: dictRead(input.type), ir: { kind: 'dictget', input: input.ir, key: index.ir } });
+      if ((index.type === 'text' || index.type === 'f64') && dictOf(input.type)) {
+        const key = index.type === 'f64' ? { kind: 'numbertext', value: index.ir } : index.ir;
+        return presentRead(node, node.expression, { type: dictRead(input.type), ir: { kind: 'dictget', input: input.ir, key } });
       }
       if (index.type === 'f64' && elementOf(input.type)) {
         const read = { kind: 'arrayat', input: input.ir, index: index.ir };
@@ -4781,8 +4783,8 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
         const key = ts.isPropertyAccessExpression(left)
           ? { kind: 'textliteral', units: Array.from({ length: left.name.text.length }, (_, i) => left.name.text.charCodeAt(i)) }
           : expression(left.argumentExpression, locals);
-        if (ts.isElementAccessExpression(left) && key.type !== 'text') fail(left, 'dictionary keys must be strings');
-        return [{ kind: 'dictset', name: local.name, key: key.ir ?? key,
+        if (ts.isElementAccessExpression(left) && key.type !== 'text' && key.type !== 'f64') fail(left, 'dictionary keys must be strings or numbers');
+        return [{ kind: 'dictset', name: local.name, key: key.type === 'f64' ? { kind: 'numbertext', value: key.ir } : key.ir ?? key,
           value: coerce(owned(expression(right, locals), right), dictOf(local.type), right) }];
       }
     }
