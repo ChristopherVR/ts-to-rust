@@ -621,6 +621,13 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
     if (ts.isCallExpression(node) && !q(node) && ts.isIdentifier(node.expression)) {
       return node.arguments.forEach(validateData);
     }
+    // Array methods over data (`NAMES.map((name) => ...)`) only run compiled callbacks.
+    if (ts.isCallExpression(node) && !q(node) && ts.isPropertyAccessExpression(node.expression) && !q(node.expression)
+        && ['map', 'filter', 'flatMap', 'slice', 'join', 'some', 'every', 'find', 'findIndex', 'reduce', 'toLowerCase',
+          'toUpperCase', 'trim', 'split', 'concat'].includes(node.expression.name.text)) {
+      validateData(node.expression.expression);
+      return node.arguments.forEach(validateData);
+    }
     if (ts.isObjectLiteralExpression(node)) {
       return node.properties.forEach(property => {
         if (ts.isPropertyAssignment(property)) validateData(property.initializer);
@@ -1748,6 +1755,19 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
       return { type, ir: { kind: 'setfrom', type, input: values.ir } };
     }
     const [key, value] = mapOf(type);
+    const pairType = checker.getTypeAtLocation(source);
+    const pair = checker.isArrayType(pairType) && checker.getTypeArguments(pairType)[0];
+    if (!ts.isArrayLiteralExpression(source) && pair && checker.isTupleType(pair) && pair.target.fixedLength === 2
+        && !pair.target.hasRestElement && pair.target.elementFlags.every(flag => flag & ts.ElementFlags.Required)) {
+      // `new Map(pairs)` of an array of [key, value] tuples.
+      const input = expression(source, locals);
+      const element = elementOf(input.type);
+      const fields = element && tupleOf(element);
+      const fits = fields ? fields[0].type === key && fields[1].type === value
+        : element && elementOf(element) === key && key === value;
+      if (!fits) fail(source, `new Map pairs of ${input.type} do not match ${type}`);
+      return { type, ir: { kind: 'mapfrompairs', type, input: input.ir } };
+    }
     if (!ts.isArrayLiteralExpression(source)) {
       fail(source, 'new Map takes an array literal of [key, value] pairs or another Map of the same type');
     }

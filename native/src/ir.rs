@@ -415,6 +415,13 @@ pub(crate) enum Expr {
         left: Box<Expr>,
         right: Box<Expr>,
     },
+    /// `new Map(pairs)` of an array of `[key, value]` tuples (records `_0`/`_1`, or arrays
+    /// of two elements of one type).
+    MapFromPairs {
+        #[serde(rename = "type")]
+        ty: Scalar,
+        input: Box<Expr>,
+    },
     /// `left ** right` and `Math.pow(left, right)`: IEEE `pow` with ECMAScript's NaN cases.
     Pow {
         left: Box<Expr>,

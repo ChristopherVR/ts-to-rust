@@ -349,6 +349,7 @@ impl<'a> Effects<'a> {
                 }
                 self.callback(callback);
             }
+            Expr::MapFromPairs { input, .. } => self.expression(input),
             Expr::ArrayPop { name } => {
                 self.names.insert(name);
                 self.assigned.insert(name);

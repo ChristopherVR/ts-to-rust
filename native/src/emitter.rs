@@ -3397,6 +3397,42 @@ impl<'m> Emitter<'m> {
                 };
                 (*ty, rust)
             }
+            Expr::MapFromPairs { ty, input } => {
+                let (Some(key), Some(value)) = (ty.map_key(), ty.map_value()) else {
+                    return invalid("new Map requires a Map type");
+                };
+                let array = self.expression_type(input, scope)?;
+                let Some(pair) = array.element() else {
+                    return invalid("new Map requires an array of pairs");
+                };
+                let values = if is_fresh(input) {
+                    self.expression(input, scope)?.rust
+                } else {
+                    format!("{}.to_vec()", self.array_view(input, scope)?)
+                };
+                let entry = if pair.record_name().is_some() {
+                    let (first, k) = self.field(pair, "_0")?;
+                    let (second, v) = self.field(pair, "_1")?;
+                    if first != key || second != value {
+                        return invalid("Map pair types differ from the Map");
+                    }
+                    format!("(pair.{k}, pair.{v})")
+                } else if pair.element() == Some(key) && key == value {
+                    if key.is_owned() {
+                        "(pair[0].clone(), pair[1].clone())".to_owned()
+                    } else {
+                        "(pair[0], pair[1])".to_owned()
+                    }
+                } else {
+                    return invalid("new Map requires [key, value] pairs");
+                };
+                (
+                    *ty,
+                    format!(
+                        "self::__tsr_map::Map::<{key}, {value}>::from_entries({values}.into_iter().map(|pair| {entry}).collect())"
+                    ),
+                )
+            }
             Expr::SetFrom { ty, input } => {
                 let Some(key) = ty.map_key().filter(|_| ty.is_set()) else {
                     return invalid("new Set requires a Set type");
@@ -4833,6 +4869,7 @@ fn is_fresh(value: &Expr) -> bool {
         Expr::Copy { .. }
             | Expr::ArrayCallback { .. }
             | Expr::ArraySort { .. }
+            | Expr::MapFromPairs { .. }
             | Expr::ArrayLiteral { .. }
             | Expr::ArraySlice { .. }
             | Expr::DictLiteral { .. }
