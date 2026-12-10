@@ -1,6 +1,7 @@
 import { realpathSync } from 'node:fs';
 import { dirname, isAbsolute } from 'node:path';
 import ts from 'typescript';
+import { isCompiledPackageFile } from './js-lane.mjs';
 import { allowlistedPackages, insideDirectory } from './package-resolution.mjs';
 
 const K = ts.SyntaxKind;
@@ -14,7 +15,7 @@ function matchesAlias(path, pattern) {
     && path.length >= pattern.length - 1;
 }
 
-export function discoverModules(source, program, project, allowPackages, fail) {
+export function discoverModules(source, program, project, allowPackages, fail, compilePackages = []) {
   const checker = program.getTypeChecker();
   const { paths } = program.getCompilerOptions();
   const packages = allowlistedPackages(program, project, allowPackages);
@@ -35,12 +36,17 @@ export function discoverModules(source, program, project, allowPackages, fail) {
     const target = checker.getSymbolAtLocation(specifier)?.declarations?.find(ts.isSourceFile);
     const reject = message => fail(specifier, message + ': ' + name);
     const relative = relativePath.test(name);
-    if (name.startsWith('#')) {
+    if (target && isCompiledPackageFile(target)) {
+      // A JavaScript package compiled from source (--compile-package), already checked.
+      if (!(relative && isCompiledPackageFile(owner.getSourceFile())) && !compilePackages.includes(name)) {
+        reject('compiled JavaScript packages are imported by their package name');
+      }
+    } else if (name.startsWith('#')) {
       packages.projectImport(specifier, target, reject);
     } else if (!(relative && packages.contains(specifier, target, reject))
         && !packages.claim(specifier, target, reject)) {
       if (!relative && !Object.keys(paths ?? {}).some(pattern => matchesAlias(name, pattern))) {
-        reject('bare dependency requires an explicit tsconfig paths alias or --allow-package');
+        reject('bare dependency requires an explicit tsconfig paths alias, --allow-package or --compile-package');
       }
       if (!target || target.isDeclarationFile || !/\.(?:ts|mts|cts)$/u.test(target.fileName)
           || target.fileName.split(/[\\/]/u).includes('node_modules')) {

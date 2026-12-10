@@ -2564,6 +2564,10 @@ impl<'m> Emitter<'m> {
             return Ok(self.emitted_name(name, scope).to_owned());
         }
         if let Some((place, _)) = self.place(expression, scope)? {
+            // A narrowed optional place (`x.as_ref().expect(..)`) is already a reference.
+            if matches!(expression, Expr::Unwrap { .. }) {
+                return Ok(place);
+            }
             return Ok(format!("&{place}"));
         }
         Ok(format!(

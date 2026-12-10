@@ -1,5 +1,7 @@
 import { dirname } from 'node:path';
 import ts from 'typescript';
+import { lowerPackages, originOf, packageHost } from './js-lane.mjs';
+import { JsError } from './js-model.mjs';
 import { discoverModules, typeOnlyStatement } from './modules.mjs';
 import { alwaysCaptured, compileRegex, RegexError } from './regex.mjs';
 
@@ -62,6 +64,9 @@ const hasFn = type => Boolean(type?.includes('fn<'));
 
 function fail(node, message) {
   const source = node.getSourceFile();
+  // Typed modules lowered from a JavaScript package report their JavaScript position.
+  const origin = originOf(source, node.getStart(source));
+  if (origin) throw new Error(`${origin.fileName}:${origin.line + 1}:${origin.character + 1}: ${message}`);
   const { line, character } = source.getLineAndCharacterOfPosition(node.getStart(source));
   throw new Error(`${source.fileName}:${line + 1}:${character + 1}: ${message}`);
 }
@@ -108,11 +113,13 @@ function leafLiteral(node) {
 function formatDiagnostic(diagnostic) {
   const message = ts.flattenDiagnosticMessageText(diagnostic.messageText, '\n');
   if (!diagnostic.file || diagnostic.start === undefined) return 'TS' + diagnostic.code + ': ' + message;
+  const origin = originOf(diagnostic.file, diagnostic.start);
+  if (origin) return `${origin.fileName}:${origin.line + 1}:${origin.character + 1}: TS${diagnostic.code}: ${message}`;
   const { line, character } = diagnostic.file.getLineAndCharacterOfPosition(diagnostic.start);
   return `${diagnostic.file.fileName}:${line + 1}:${character + 1}: TS${diagnostic.code}: ${message}`;
 }
 
-export function analyzeFile(input, project, { allowPackages = [] } = {}) {
+export function analyzeFile(input, project, { allowPackages = [], compilePackages = [] } = {}) {
   const defaults = {
     target: ts.ScriptTarget.ES2022,
     module: ts.ModuleKind.ESNext,
@@ -127,23 +134,36 @@ export function analyzeFile(input, project, { allowPackages = [] } = {}) {
     configured = parsed.options;
   }
   // Never load project plugins or emit JavaScript. Ignore unrelated program roots.
-  const program = ts.createProgram([input], {
+  const options = {
     ...defaults, ...configured,
     types: [], strict: true, strictNullChecks: true, noImplicitAny: true,
     noCheck: false, noUnusedLocals: false, noUnusedParameters: false,
     allowJs: false, noEmit: true,
-  });
+  };
+  // JavaScript packages compiled from source reach the program as typed modules.
+  let host;
+  if (compilePackages.length) {
+    let lowered;
+    try {
+      lowered = lowerPackages(input, project && dirname(project), compilePackages);
+    } catch (error) {
+      if (error instanceof JsError) throw new Error(error.message);
+      throw error;
+    }
+    host = packageHost(options, lowered);
+  }
+  const program = ts.createProgram({ rootNames: [input], options, host });
   const source = program.getSourceFile(input);
   if (!source) throw new Error('Input TypeScript file could not be loaded: ' + input);
   const diagnostics = ts.getPreEmitDiagnostics(program).filter(d => d.category === ts.DiagnosticCategory.Error);
   if (diagnostics.length) throw new Error(diagnostics.map(formatDiagnostic).join('\n'));
 
-  return analyzeSource(source, program, project, { allowPackages });
+  return analyzeSource(source, program, project, { allowPackages, compilePackages });
 }
 
-export function analyzeSource(source, program, project, { allowPackages = [] } = {}) {
+export function analyzeSource(source, program, project, { allowPackages = [], compilePackages = [] } = {}) {
   const checker = program.getTypeChecker();
-  const { numbers: modules, namespaceImports, dependencies } = discoverModules(source, program, project, allowPackages, fail);
+  const { numbers: modules, namespaceImports, dependencies } = discoverModules(source, program, project, allowPackages, fail, compilePackages);
   const symbols = new Map();
   const funcs = new Map();
   const constants = new Map();

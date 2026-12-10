@@ -1,0 +1,174 @@
+// The JavaScript lane: compile selected CommonJS packages from their own source.
+//
+//   1. src/js-packages.mjs loads the package's module graph (static relative requires).
+//   2. src/js-model.mjs reads modules, exports, functions and constructor functions.
+//   3. src/infer.mjs infers a type for every binding, parameter, property and result.
+//   4. src/js-emit.mjs lowers each module to a typed TypeScript module.
+// The single hook into the rest of the compiler is the compiler host: it serves those typed
+// modules in place of the JavaScript and resolves the package name to the typed entry, so
+// the checker verifies every inferred type and the normal TypeScript lowering compiles them.
+import { readFileSync } from 'node:fs';
+import { dirname, resolve } from 'node:path';
+import ts from 'typescript';
+import { loadPackage } from './js-packages.mjs';
+import { buildModel } from './js-model.mjs';
+import { coverage, inferTypes } from './infer.mjs';
+import { emitPackage, mapPosition, virtualPath } from './js-emit.mjs';
+
+// Typed module source file -> its JavaScript origin, for diagnostics.
+const origins = new WeakMap();
+
+export function originOf(sourceFile, position) {
+  const file = origins.get(sourceFile);
+  if (!file) return undefined;
+  const js = file.source;
+  const { line, character } = js.getLineAndCharacterOfPosition(mapPosition(file, position));
+  return { fileName: file.origin, line, character };
+}
+
+export function isCompiledPackageFile(sourceFile) {
+  return origins.has(sourceFile);
+}
+
+const inferenceOptions = {
+  allowJs: true, checkJs: false, noEmit: true, strict: true, target: ts.ScriptTarget.ES2022,
+  module: ts.ModuleKind.CommonJS, moduleResolution: ts.ModuleResolutionKind.Node10, types: [], noLib: false,
+};
+
+// The names a TypeScript module imports from a package: named imports, or every export for a
+// namespace import.
+function importedNames(input, name) {
+  const source = ts.createSourceFile(input, readFileSync(input, 'utf8'), ts.ScriptTarget.ES2022, true);
+  const names = new Set();
+  let all = false;
+  for (const statement of source.statements) {
+    if (!(ts.isImportDeclaration(statement) || ts.isExportDeclaration(statement)) || !statement.moduleSpecifier
+        || !ts.isStringLiteral(statement.moduleSpecifier) || statement.moduleSpecifier.text !== name) continue;
+    const bindings = ts.isImportDeclaration(statement) ? statement.importClause?.namedBindings : statement.exportClause;
+    if (!bindings || ts.isNamespaceImport(bindings) || ts.isNamespaceExport(bindings)) all = true;
+    else for (const element of bindings.elements) names.add((element.propertyName ?? element.name).text);
+  }
+  return all ? undefined : names;
+}
+
+// Model and inferred types of one loaded package. With `errors`, unsupported top-level
+// statements are collected instead of failing (for coverage reports).
+function analyzePackage(pkg, errors) {
+  const roots = [...pkg.modules.keys(), ...(pkg.types ? [pkg.types] : [])];
+  const program = ts.createProgram(roots, inferenceOptions);
+  const model = buildModel(program, pkg, { errors });
+  const runtimeExports = name => {
+    const entry = model.modules.get(pkg.entry);
+    const exported = entry.exports.get(name);
+    if (!exported) return undefined;
+    const value = exported.value;
+    const symbol = model.resolve(ts.isPropertyAccessExpression(value)
+      ? model.checker.getSymbolAtLocation(value.name) : model.checker.getSymbolAtLocation(value));
+    if (model.classes.has(symbol)) return { kind: 'class', info: model.classes.get(symbol) };
+    if (model.functions.has(symbol)) return { kind: 'function', decl: model.functions.get(symbol).decl };
+    return undefined;
+  };
+  const declarations = pkg.types && program.getSourceFile(pkg.types);
+  const types = inferTypes(model, { seeds: { declarations, exports: runtimeExports, packageName: pkg.name } });
+  return { model, types };
+}
+
+// Analyze the packages and return the typed modules that replace their JavaScript.
+export function lowerPackages(input, projectRoot, names) {
+  const packages = names.map(name => loadPackage(name, dirname(input), projectRoot));
+  const virtual = new Map();
+  for (const pkg of packages) {
+    const { model, types } = analyzePackage(pkg);
+    const files = emitPackage(model, types, importedNames(input, pkg.name));
+    for (const file of files.values()) virtual.set(resolve(file.path), file);
+    pkg.virtualEntry = resolve(virtualPath(pkg.entry));
+  }
+  return { packages, virtual };
+}
+
+// Inference coverage of a whole package: every binding, parameter, property and result of
+// its JavaScript, whether reachable from a program or not.
+export function packageCoverage(name, fromDirectory) {
+  const pkg = loadPackage(name, fromDirectory);
+  const errors = [];
+  const { model, types } = analyzePackage(pkg, errors);
+  const relativeTo = message => message.replaceAll(pkg.folder.replaceAll('\\', '/') + '/', '').replaceAll(pkg.folder + '\\', '');
+  const kinds = new Map();
+  for (const failure of types.failures) {
+    const kind = failure.kind.replace(/ (?:of class|by class) [A-Za-z_$][\w$]*$|: [A-Za-z_$][\w$]*$/u, '')
+      .replace(/^(property|assignment to property|class [\w$]+ has no method) [\w$]+/u, (_, head) => head.startsWith('class') ? 'class has no method' : head);
+    kinds.set(kind, (kinds.get(kind) ?? 0) + 1);
+  }
+  // Lower every declaration the package exports (dropping those that fail) and check the typed
+  // modules: what still blocks compiling the whole package.
+  const loweringErrors = [];
+  const files = emitPackage(model, types, undefined, { errors: loweringErrors });
+  const virtual = new Map([...files.values()].map(file => [resolve(file.path), file]));
+  pkg.virtualEntry = resolve(virtualPath(pkg.entry));
+  const options = { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.ESNext, moduleResolution: ts.ModuleResolutionKind.Bundler,
+    strict: true, noEmit: true, types: [] };
+  const checked = ts.createProgram({ rootNames: [pkg.virtualEntry], options,
+    host: packageHost(options, { virtual, packages: [pkg] }) });
+  const diagnostics = new Map();
+  for (const diagnostic of ts.getPreEmitDiagnostics(checked)) {
+    if (diagnostic.category !== ts.DiagnosticCategory.Error) continue;
+    const key = 'TS' + diagnostic.code;
+    diagnostics.set(key, (diagnostics.get(key) ?? 0) + 1);
+  }
+  const loweringKinds = new Map();
+  for (const message of loweringErrors) {
+    const kind = message.replace(/^.*?:\d+:\d+: /u, '').replace(/^cannot infer the type of (?:(?:parameter|variable|property|static) )?(?!the )\S+: /u,
+      'cannot infer: ').replace(/^cannot infer the type of the result: /u, 'cannot infer: ');
+    loweringKinds.set(kind, (loweringKinds.get(kind) ?? 0) + 1);
+  }
+  const byCount = map => Object.fromEntries([...map].sort((a, b) => b[1] - a[1] || (a[0] < b[0] ? -1 : 1)));
+  return {
+    package: pkg.name,
+    declarations: [...model.modules.values()].reduce((sum, module) => sum + module.declarations.length, 0),
+    declarationsLowered: [...model.modules.values()].reduce((sum, module) => sum + module.declarations.length, 0) - loweringErrors.length,
+    loweringFailures: byCount(loweringKinds),
+    typeCheckErrors: byCount(diagnostics),
+    modules: model.modules.size,
+    classes: model.classes.size,
+    rounds: types.rounds,
+    unsupportedTopLevel: errors.map(relativeTo),
+    slots: coverage(model, types),
+    unresolvedExpressions: Object.fromEntries([...kinds].sort((a, b) => b[1] - a[1] || (a[0] < b[0] ? -1 : 1))),
+  };
+}
+
+// A compiler host serving the typed package modules and resolving the package names.
+export function packageHost(options, lowered) {
+  const host = ts.createCompilerHost(options);
+  const { virtual, packages } = lowered;
+  const byName = new Map(packages.map(pkg => [pkg.name, pkg]));
+  const sources = new Map();
+  const getSourceFile = host.getSourceFile.bind(host);
+  host.getSourceFile = (fileName, languageVersion, onError, shouldCreate) => {
+    const file = virtual.get(resolve(fileName));
+    if (!file) return getSourceFile(fileName, languageVersion, onError, shouldCreate);
+    if (!sources.has(file)) {
+      const source = ts.createSourceFile(fileName, file.text, languageVersion, true, ts.ScriptKind.TS);
+      origins.set(source, file);
+      sources.set(file, source);
+    }
+    return sources.get(file);
+  };
+  const fileExists = host.fileExists.bind(host);
+  host.fileExists = fileName => virtual.has(resolve(fileName)) || fileExists(fileName);
+  const readFile = host.readFile.bind(host);
+  host.readFile = fileName => virtual.get(resolve(fileName))?.text ?? readFile(fileName);
+  host.resolveModuleNameLiterals = (literals, containingFile, redirected, compilerOptions) => literals.map(literal => {
+    const name = literal.text;
+    const fromVirtual = virtual.get(resolve(containingFile));
+    if (fromVirtual && name.startsWith('.')) {
+      const target = resolve(dirname(containingFile), name.replace(/\.js$/u, '.ts'));
+      if (virtual.has(target)) return { resolvedModule: { resolvedFileName: target, extension: ts.Extension.Ts, isExternalLibraryImport: false } };
+      return { resolvedModule: undefined };
+    }
+    const pkg = byName.get(name);
+    if (pkg) return { resolvedModule: { resolvedFileName: pkg.virtualEntry, extension: ts.Extension.Ts, isExternalLibraryImport: false } };
+    return ts.resolveModuleName(name, containingFile, compilerOptions, host, undefined, redirected);
+  });
+  return host;
+}

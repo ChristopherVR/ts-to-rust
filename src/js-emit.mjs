@@ -1,0 +1,440 @@
+// Lower a JavaScript package's modules to typed TypeScript modules that the rest of the
+// compiler checks and compiles like any other source. The original text of every function
+// body is kept; the lowering only
+//   - turns `require()` bindings and `exports` into ESM imports and exports,
+//   - turns constructor functions and their prototypes into class declarations,
+//   - adds the inferred type of every parameter, result, local and property,
+//   - turns `var` into block-scoped `let`/`const` where that cannot change behavior.
+// Each output position maps back to its JavaScript source for diagnostics.
+import { dirname, relative } from 'node:path';
+import ts from 'typescript';
+import { JsError, jsFail, strip, SymbolMap } from './js-model.mjs';
+
+const K = ts.SyntaxKind;
+const isFunctionNode = node => ts.isFunctionExpression(node) || ts.isFunctionDeclaration(node) || ts.isArrowFunction(node)
+  || ts.isMethodDeclaration(node) || ts.isGetAccessorDeclaration(node) || ts.isSetAccessorDeclaration(node);
+
+export function virtualPath(file) {
+  return file.replace(/\.c?js$/u, '') + '.ts';
+}
+
+function specifierFrom(fromFile, toFile) {
+  let path = relative(dirname(fromFile), toFile).replaceAll('\\', '/').replace(/\.c?js$/u, '.js');
+  if (!path.startsWith('.')) path = './' + path;
+  return path;
+}
+
+class Output {
+  constructor(source) {
+    this.source = source;
+    this.text = '';
+    this.map = [];
+  }
+  append(other) {
+    for (const chunk of other.map) this.map.push({ ...chunk, at: chunk.at + this.text.length });
+    this.text += other.text;
+  }
+  add(text, origin) {
+    if (!text) return;
+    this.map.push({ at: this.text.length, origin: origin ?? this.map.at(-1)?.origin ?? 0, mapped: origin !== undefined });
+    this.text += text;
+  }
+  // Original text in [start, end) with the edits inside it applied.
+  slice(start, end, edits) {
+    const inside = edits.filter(edit => edit.pos >= start && edit.end <= end).sort((a, b) => a.pos - b.pos || a.end - b.end);
+    let cursor = start;
+    for (const edit of inside) {
+      if (edit.pos < cursor) continue;
+      this.add(this.source.text.slice(cursor, edit.pos), cursor);
+      this.add(edit.text, edit.pos);
+      cursor = edit.end;
+    }
+    this.add(this.source.text.slice(cursor, end), cursor);
+  }
+}
+
+export function emitPackage(model, types, rootNames, { errors } = {}) {
+  const { checker } = model;
+  const entry = model.modules.get(model.pkg.entry);
+
+  // ---- Reachability from the names the program imports ----
+  const reachable = new Set();
+  const queue = [];
+  const declarationOf = new SymbolMap();
+  for (const module of model.modules.values()) {
+    for (const declaration of module.declarations) declarationOf.set(declaration.info.symbol, declaration);
+  }
+  function mark(symbol) {
+    const declaration = symbol && declarationOf.get(symbol);
+    if (!declaration || reachable.has(declaration)) return;
+    reachable.add(declaration);
+    queue.push(declaration);
+  }
+  function exportedSymbol(module, name) {
+    const exported = module.exports.get(name);
+    if (!exported) return undefined;
+    const value = exported.value;
+    return model.resolve(ts.isPropertyAccessExpression(value) ? checker.getSymbolAtLocation(value.name)
+      : checker.getSymbolAtLocation(value));
+  }
+  const roots = rootNames === undefined ? [...entry.exports.keys()] : [...rootNames];
+  for (const name of roots) {
+    if (!entry.exports.has(name)) throw new Error(`${model.pkg.name} does not export ${name}`);
+    mark(exportedSymbol(entry, name));
+  }
+  function scan(node) {
+    (function visit(child) {
+      if (ts.isIdentifier(child)) {
+        const symbol = checker.getSymbolAtLocation(child);
+        if (symbol) mark(model.resolve(symbol));
+      }
+      ts.forEachChild(child, visit);
+    })(node);
+  }
+  while (queue.length) {
+    const declaration = queue.pop();
+    if (declaration.kind === 'class') {
+      const info = declaration.info;
+      if (info.base) mark(info.base.symbol);
+      scan(info.decl);
+      for (const member of [...info.members.values(), ...info.statics.values()]) {
+        for (const part of [member.fn, member.init, member.get, member.set]) if (part) scan(part);
+      }
+    } else if (declaration.kind === 'function') scan(declaration.info.decl);
+    else scan(declaration.info.init);
+  }
+
+  const files = new Map();
+  for (const module of model.modules.values()) files.set(module.file, emitModule(module));
+  return files;
+
+  function emitModule(module) {
+    const source = module.source;
+    const out = new Output(source);
+    const classRef = info => info.module === module ? info.name
+      : `import('${specifierFrom(module.file, info.module.file)}').${info.name}`;
+    const typed = (result, node, what) => {
+      if (result.error) jsFail(node, `cannot infer the type of ${what}: ${result.error}`);
+      return result.text;
+    };
+
+    // Imports used by reachable code.
+    const used = new SymbolMap();
+    for (const declaration of module.declarations) {
+      if (!reachable.has(declaration)) continue;
+      const node = declaration.kind === 'variable' ? declaration.info.init : declaration.info.decl;
+      const nodes = [node];
+      if (declaration.kind === 'class') {
+        for (const member of [...declaration.info.members.values(), ...declaration.info.statics.values()]) {
+          nodes.push(...[member.fn, member.init, member.get, member.set].filter(Boolean));
+        }
+      }
+      for (const root of nodes) {
+        (function visit(child) {
+          if (ts.isIdentifier(child)) used.set(checker.getSymbolAtLocation(child), true);
+          ts.forEachChild(child, visit);
+        })(root);
+      }
+    }
+    // Exports another module or the program uses: those whose declaration is reachable.
+    const exportsUsed = [...module.exports.values()].filter(exported => module === entry ? roots.includes(exported.name)
+      : reachable.has(declarationOf.get(exportedSymbol(module, exported.name))));
+    for (const namespace of module.namespaces.values()) {
+      if (!used.has(namespace.symbol)) continue;
+      if (!namespace.target) jsFail(namespace.declaration, 'unresolved require');
+      out.add(`import * as ${namespace.name} from '${specifierFrom(module.file, namespace.target)}';\n`);
+    }
+    for (const named of module.named.values()) {
+      if (!used.has(named.symbol)) continue;
+      const target = named.namespace?.target ?? named.target;
+      const alias = named.imported === named.name ? named.name : `${named.imported} as ${named.name}`;
+      out.add(`import { ${alias} } from '${specifierFrom(module.file, target)}';\n`);
+    }
+
+    for (const declaration of module.declarations) {
+      if (!reachable.has(declaration)) continue;
+      // With `errors`, a declaration that cannot be lowered is recorded and left out.
+      const target = errors ? new Output(source) : out;
+      try {
+        emitDeclaration(declaration, target);
+      } catch (error) {
+        if (!errors || !(error instanceof JsError)) throw error;
+        errors.push(error.message);
+        continue;
+      }
+      if (target !== out) out.append(target);
+    }
+    function emitDeclaration(declaration, out) {
+      if (declaration.kind === 'function') emitFunction(declaration.info.decl, out, classRef, typed);
+      else if (declaration.kind === 'variable') {
+        const { info } = declaration;
+        // An object literal constant takes the checker's type of the literal.
+        const inferred = types.variable(info.declaration, classRef);
+        const annotation = inferred.error && ts.isObjectLiteralExpression(info.init) ? ''
+          : ': ' + typed(inferred, info.declaration, info.name);
+        out.add(`export const ${info.name}${annotation} = `, info.declaration.getStart(source));
+        const edits = [];
+        collectEdits(info.init, edits, classRef, typed);
+        out.slice(info.init.getStart(source), info.init.end, edits);
+        out.add(';\n');
+      } else emitClass(declaration.info, out, classRef, typed);
+    }
+
+    // Exports: `exports.name = local` and `exports.name = namespace.member`. Declarations are
+    // exported under their own name already.
+    for (const exported of exportsUsed) {
+      const value = strip(exported.value);
+      const symbol = exportedSymbol(module, exported.name);
+      const declaration = declarationOf.get(symbol);
+      if (!declaration) {
+        if (errors) continue;
+        jsFail(value, 'exports must name a function, constructor function or constant of the package');
+      }
+      if (declaration.info.module === module) {
+        if (declaration.info.name !== exported.name) {
+          out.add(`export { ${declaration.info.name} as ${exported.name} };\n`, exported.node.getStart(source));
+        }
+        continue;
+      }
+      const name = declaration.info.name;
+      out.add(`export { ${name === exported.name ? name : name + ' as ' + exported.name} } from '${specifierFrom(module.file, declaration.info.module.file)}';\n`,
+        exported.node.getStart(source));
+    }
+    return { path: virtualPath(module.file), origin: module.file, text: out.text, map: out.map, source };
+  }
+
+  // ---- Functions ----
+  function signature(fn, classRef, typed, { result = true } = {}) {
+    const parts = [];
+    let trailingOptional = true;
+    const params = [...fn.parameters].reverse().map(parameter => {
+      if (!ts.isIdentifier(parameter.name) || parameter.dotDotDotToken) jsFail(parameter, 'only plain named parameters are supported');
+      const inferred = types.parameter(parameter, classRef);
+      const type = typed(inferred, parameter, 'parameter ' + parameter.name.text);
+      const optional = trailingOptional && inferred.nullable === 'undefined' && !parameter.initializer;
+      trailingOptional &&= optional;
+      return { parameter, type, optional };
+    }).reverse();
+    for (const { parameter, type, optional } of params) {
+      const name = parameter.name.text;
+      parts.push(optional ? `${name}?: ${type.replace(/ \| undefined$/u, '')}` : `${name}: ${type}`);
+    }
+    let returns = '';
+    if (result) {
+      const inferred = types.result(fn, classRef);
+      returns = inferred.error === 'no evidence' ? 'void' : typed(inferred, fn, 'the result');
+      if (returns === 'undefined') returns = 'void';
+    }
+    return { params: parts, returns };
+  }
+
+  function bodyText(fn, out, classRef, typed, extraEdits = []) {
+    const edits = [...extraEdits];
+    collectEdits(fn.body, edits, classRef, typed);
+    out.slice(fn.body.getStart(fn.getSourceFile()), fn.body.end, edits);
+  }
+
+  function emitFunction(fn, out, classRef, typed) {
+    const { params, returns } = signature(fn, classRef, typed);
+    out.add(`export function ${fn.name.text}(${params.join(', ')}): ${returns} `, fn.getStart(fn.getSourceFile()));
+    bodyText(fn, out, classRef, typed);
+    out.add('\n');
+  }
+
+  // ---- Classes ----
+  function emitClass(info, out, classRef, typed) {
+    const source = info.decl.getSourceFile();
+    out.add(`export class ${info.name}${info.base ? ' extends ' + classRef(info.base) : ''} {\n`, info.decl.getStart(source));
+    const assigned = types.definitelyAssigned(info);
+    for (const key of types.ownProperties(info)) {
+      if (info.members.get(key)?.kind === 'data') continue;
+      const inferred = types.property(info, key, classRef);
+      const type = typed(inferred, info.decl, `property ${info.name}.${key}`);
+      out.add(assigned.has(key) ? `  ${key}: ${type};\n` : `  ${key}: ${type} = undefined;\n`, info.decl.getStart(source));
+    }
+    for (const [key, member] of info.members) {
+      if (member.kind !== 'data') continue;
+      const type = typed(types.property(info, key, classRef), member.node, `property ${info.name}.${key}`);
+      out.add(`  ${key}: ${type} = `, member.node.getStart(source));
+      const edits = [];
+      collectEdits(member.init, edits, classRef, typed);
+      out.slice(member.init.getStart(source), member.init.end, edits);
+      out.add(';\n');
+    }
+    for (const [key, member] of info.statics) {
+      if (member.kind === 'method') continue;
+      const type = typed(types.staticProperty(info, key, classRef), member.node, `static ${info.name}.${key}`);
+      out.add(`  static ${key}: ${type} = `, member.node.getStart(source));
+      const edits = [];
+      collectEdits(member.init, edits, classRef, typed);
+      out.slice(member.init.getStart(source), member.init.end, edits);
+      out.add(';\n');
+    }
+    // Constructor.
+    const ctor = info.decl;
+    const { params } = signature(ctor, classRef, typed, { result: false });
+    const edits = [];
+    if (info.base && !info.superCall) {
+      let emptyBase = true;
+      for (let current = info.base; current; current = current.base) {
+        if (current.decl.parameters.length || current.decl.body.statements.length) emptyBase = false;
+      }
+      if (!emptyBase) jsFail(ctor, 'a derived constructor function must call its base constructor (Base.call(this, ...))');
+      edits.push({ pos: ctor.body.getStart(source) + 1, end: ctor.body.getStart(source) + 1, text: ' super();' });
+    }
+    if (info.superCall) {
+      const call = info.superCall.call;
+      const end = call.arguments.length > 1 ? call.arguments[1].getStart(source) : call.arguments[0].end;
+      edits.push({ pos: call.getStart(source), end, text: 'super(' });
+    }
+    out.add(`  constructor(${params.join(', ')}) `, ctor.getStart(source));
+    bodyText(ctor, out, classRef, typed, edits);
+    out.add('\n');
+    for (const [key, member] of info.members) {
+      if (member.kind === 'method') emitMethod(key, member.fn, out, classRef, typed, '');
+      if (member.kind === 'accessor') {
+        if (member.get) emitAccessor(key, member.get, 'get', out, classRef, typed);
+        if (member.set) emitAccessor(key, member.set, 'set', out, classRef, typed);
+      }
+    }
+    for (const [key, member] of info.statics) {
+      if (member.kind === 'method') emitMethod(key, member.fn, out, classRef, typed, 'static ');
+    }
+    out.add('}\n');
+  }
+
+  function emitMethod(key, fn, out, classRef, typed, prefix) {
+    if (ts.isArrowFunction(fn) || !ts.isBlock(fn.body)) jsFail(fn, 'prototype methods must be function expressions');
+    const { params, returns } = signature(fn, classRef, typed);
+    out.add(`  ${prefix}${key}(${params.join(', ')}): ${returns} `, fn.getStart(fn.getSourceFile()));
+    bodyText(fn, out, classRef, typed);
+    out.add('\n');
+  }
+
+  function emitAccessor(key, fn, which, out, classRef, typed) {
+    const { params, returns } = signature(fn, classRef, typed, { result: which === 'get' });
+    out.add(which === 'get' ? `  get ${key}(): ${returns} ` : `  set ${key}(${params.join(', ')}) `, fn.getStart(fn.getSourceFile()));
+    bodyText(fn, out, classRef, typed);
+    out.add('\n');
+  }
+
+  // ---- Edits inside function bodies ----
+  function collectEdits(root, edits, classRef, typed) {
+    const source = root.getSourceFile();
+    (function visit(node) {
+      if (isFunctionNode(node) && node !== root) {
+        // Nested functions and callbacks: annotate their parameters; results are inferred
+        // by the checker from the annotated body.
+        for (const parameter of node.parameters) {
+          if (!ts.isIdentifier(parameter.name)) jsFail(parameter, 'only plain named parameters are supported');
+          const type = typed(types.parameter(parameter, classRef), parameter, 'parameter ' + parameter.name.text);
+          edits.push({ pos: parameter.name.end, end: parameter.name.end, text: ': ' + type });
+        }
+        if (ts.isArrowFunction(node) && node.parameters.length === 1 && !node.getChildren().some(child => child.kind === K.OpenParenToken)) {
+          const parameter = node.parameters[0];
+          edits.push({ pos: parameter.getStart(source), end: parameter.getStart(source), text: '(' });
+          edits.push({ pos: parameter.name.end, end: parameter.name.end, text: ')', after: true });
+        }
+      }
+      if (ts.isVariableDeclarationList(node)) varList(node, edits, classRef, typed);
+      // A read proved to be inside its array (see inBounds) is never `undefined`.
+      if (ts.isElementAccessExpression(node) && !isWriteTarget(node) && model.inBounds(node)) {
+        edits.push({ pos: node.end, end: node.end, text: '!', after: true });
+      }
+      if (ts.isIdentifier(node) && node.text === 'arguments' && !checker.getSymbolAtLocation(node)?.valueDeclaration) {
+        jsFail(node, '`arguments` is unsupported');
+      }
+      ts.forEachChild(node, visit);
+    })(root);
+    // Two insertions at one position keep their order: the parameter type before `)`.
+    edits.sort((a, b) => a.pos - b.pos || (a.after ? 1 : 0) - (b.after ? 1 : 0));
+  }
+
+  function varList(list, edits, classRef, typed) {
+    const source = list.getSourceFile();
+    const flags = list.flags & ts.NodeFlags.BlockScoped;
+    const scopeOf = declarationList => {
+      const parent = declarationList.parent;
+      if (ts.isForStatement(parent) || ts.isForInStatement(parent) || ts.isForOfStatement(parent)) return parent;
+      const statement = parent;
+      if (ts.isCaseClause(statement.parent) || ts.isDefaultClause(statement.parent)) return statement.parent.parent;
+      return statement.parent;
+    };
+    let constant = true;
+    for (const declaration of list.declarations) {
+      if (!ts.isIdentifier(declaration.name)) jsFail(declaration, 'destructuring declarations are unsupported');
+      const symbol = checker.getSymbolAtLocation(declaration.name);
+      if (flags === 0) {
+        // `var`: every use must be inside one declaration's block, after it; a loop variable
+        // must not be captured by a closure (each iteration would get its own binding).
+        const declarations = symbol.declarations.filter(ts.isVariableDeclaration);
+        const fn = ts.findAncestor(list, isFunctionNode) ?? source;
+        (function visit(node) {
+          if (ts.isIdentifier(node) && checker.getSymbolAtLocation(node) === symbol
+              && !declarations.some(decl => decl.name === node)) {
+            const ok = declarations.some(decl => {
+              const scope = scopeOf(decl.parent);
+              return node.pos >= decl.pos && node.end <= scope.end;
+            });
+            if (!ok) jsFail(node, `var ${symbol.name} is used outside the block that declares it`);
+            const closure = ts.findAncestor(node, isFunctionNode);
+            const loop = declarations.map(decl => scopeOf(decl.parent)).find(scope => ts.isIterationStatement(scope, false)
+              && node.pos >= scope.pos && node.end <= scope.end);
+            if (closure && closure !== fn && loop && closure.pos > loop.pos) {
+              jsFail(node, `loop variable ${symbol.name} is captured by a closure`);
+            }
+          }
+          ts.forEachChild(node, visit);
+        })(fn);
+      }
+      const writes = (() => {
+        let found = false;
+        const fn = ts.findAncestor(list, isFunctionNode) ?? source;
+        (function visit(node) {
+          if (found) return;
+          if (ts.isBinaryExpression(node) && ts.isAssignmentOperator(node.operatorToken.kind)
+              && ts.isIdentifier(strip(node.left)) && checker.getSymbolAtLocation(strip(node.left)) === symbol) found = true;
+          if ((ts.isPrefixUnaryExpression(node) || ts.isPostfixUnaryExpression(node))
+              && (node.operator === K.PlusPlusToken || node.operator === K.MinusMinusToken)
+              && ts.isIdentifier(strip(node.operand)) && checker.getSymbolAtLocation(strip(node.operand)) === symbol) found = true;
+          ts.forEachChild(node, visit);
+        })(fn);
+        return found || symbol.declarations.length > 1;
+      })();
+      const inLoopHead = ts.isForInStatement(list.parent) || ts.isForOfStatement(list.parent);
+      // A for-in/of head binds a fresh constant each iteration unless the body changes it.
+      if (writes || !declaration.initializer && !inLoopHead) constant = false;
+      const inferred = types.variable(declaration, classRef);
+      const type = typed(inferred, declaration, 'variable ' + symbol.name);
+      edits.push({ pos: declaration.name.end, end: declaration.name.end,
+        text: inLoopHead ? '' : ': ' + type + (declaration.initializer ? '' : ' = undefined') });
+    }
+    if (flags === 0) {
+      const keyword = list.getFirstToken(source);
+      edits.push({ pos: keyword.getStart(source), end: keyword.end, text: constant ? 'const' : 'let' });
+    }
+  }
+}
+
+function isWriteTarget(node) {
+  let current = node;
+  while (ts.isParenthesizedExpression(current.parent)) current = current.parent;
+  const parent = current.parent;
+  return ts.isBinaryExpression(parent) && ts.isAssignmentOperator(parent.operatorToken.kind) && parent.left === current
+    || (ts.isPrefixUnaryExpression(parent) || ts.isPostfixUnaryExpression(parent))
+      && (parent.operator === K.PlusPlusToken || parent.operator === K.MinusMinusToken);
+}
+
+export function mapPosition(file, position) {
+  const map = file.map;
+  let low = 0;
+  let high = map.length - 1;
+  while (low < high) {
+    const middle = (low + high + 1) >> 1;
+    if (map[middle].at <= position) low = middle;
+    else high = middle - 1;
+  }
+  const chunk = map[low];
+  if (!chunk) return 0;
+  return chunk.mapped ? chunk.origin + (position - chunk.at) : chunk.origin;
+}
