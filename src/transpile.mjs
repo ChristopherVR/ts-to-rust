@@ -305,6 +305,18 @@ export function analyzeSource(source, program, project, { allowPackages = [] } =
   // The compiler type of a checked TypeScript type, or undefined when it has none.
   function valueType(type) {
     const F = ts.TypeFlags;
+    if (type.flags & F.TypeParameter) return typeSubst.get(type);
+    if (type.isIntersection()) {
+      // `T & {}` (NonNullable<T>) of an instantiated type parameter.
+      const parameters = type.types.filter(part => part.flags & F.TypeParameter);
+      const rest = type.types.filter(part => !(part.flags & F.TypeParameter));
+      if (parameters.length === 1 && rest.every(part => part.flags & F.Object && !checker.getPropertiesOfType(part).length
+          && !checker.getIndexInfosOfType(part).length && !part.getCallSignatures().length)) {
+        const value = typeSubst.get(parameters[0]);
+        return value && (definedOf(value) ?? value);
+      }
+      return undefined;
+    }
     if (type.flags & (F.Number | F.NumberLiteral) && !(type.flags & F.EnumLiteral)) return 'f64';
     if (type.flags & (F.Boolean | F.BooleanLiteral)) return 'bool';
     if (type.flags & (F.String | F.StringLiteral)) return 'text';
@@ -315,7 +327,8 @@ export function analyzeSource(source, program, project, { allowPackages = [] } =
       return elements.size === 1 && element && !definedOf(element) && element !== 'bytes' && element !== 'dataview'
         ? arrayOf(element) : undefined;
     }
-    if (checker.isArrayType(type)) {
+    if (checker.isArrayType(type) || type.symbol?.name === 'ArrayLike' && type.symbol.declarations?.every(
+      decl => program.isSourceFileDefaultLibrary(decl.getSourceFile()))) {
       const element = valueType(checker.getTypeArguments(type)[0]);
       return element && !definedOf(element) && element !== 'bytes' && element !== 'dataview' ? arrayOf(element) : undefined;
     }
@@ -487,19 +500,19 @@ export function analyzeSource(source, program, project, { allowPackages = [] } =
     return Boolean(symbol) && !symbol.declarations?.length;
   }
 
-  function declareCallable(owner, nameNode, implementation, moduleIndex, exported) {
-    if (!nameNode || !implementation.body || implementation.typeParameters
-        || implementation.asteriskToken || implementation.modifiers?.some(modifier => modifier.kind !== K.ExportKeyword)) {
-      fail(implementation, 'expected a named, synchronous, non-generic function implementation');
-    }
+  // A function's Rust signature: parameter types (an `unknown` parameter takes the type in
+  // `unknownTypes`), which parameters have defaults, and the result. Type parameters resolve
+  // through `typeSubst`.
+  function signatureOf(implementation, unknownTypes = []) {
     const defaults = [];
-    const params = implementation.parameters.map(parameter => {
+    const params = implementation.parameters.map((parameter, index) => {
       if (parameter.modifiers?.length || parameter.dotDotDotToken
           || !ts.isIdentifier(parameter.name) || parameter.name.text === 'this') {
         fail(parameter, 'only named parameters without rest or modifiers are supported');
       }
-      const type = valueType(checker.getTypeAtLocation(parameter));
-      if (!type) fail(parameter, 'unsupported parameter type: ' + typeName(checker.getTypeAtLocation(parameter)));
+      const declared = checker.getTypeAtLocation(parameter);
+      const type = declared.flags & ts.TypeFlags.Unknown ? unknownTypes[index] : valueType(declared);
+      if (!type) fail(parameter, 'unsupported parameter type: ' + typeName(declared));
       defaults.push(Boolean(parameter.initializer));
       if (parameter.initializer) {
         const external = definedOf(type) ? type : optionalOf(type);
@@ -514,16 +527,114 @@ export function analyzeSource(source, program, project, { allowPackages = [] } =
     if (!result || result === 'bytes' || result === 'dataview') {
       fail(implementation.type ?? implementation, 'unsupported result type: ' + (returned ? typeName(returned) : 'unknown'));
     }
+    const optional = params.map((type, index) => defaults[index]
+      || Boolean(definedOf(type)) && params.slice(index).every(later => definedOf(later)));
+    return { params, defaults, result, optional };
+  }
+
+  function declareCallable(owner, nameNode, implementation, moduleIndex, exported) {
+    if (!nameNode || !implementation.body
+        || implementation.asteriskToken || implementation.modifiers?.some(modifier => modifier.kind !== K.ExportKeyword)) {
+      fail(implementation, 'expected a named, synchronous function implementation');
+    }
     const module = owner.getSourceFile();
     const name = moduleBindingName(nameNode);
-    const binding = {
-      name: module === source ? name : '__tsr_m' + moduleIndex + '_' + name,
-      module, params, defaults, exported, result, declaration: implementation,
-      optional: params.map((type, index) => defaults[index]
-        || Boolean(definedOf(type)) && params.slice(index).every(later => definedOf(later))),
-    };
+    const base = { name: module === source ? name : '__tsr_m' + moduleIndex + '_' + name,
+      module, exported, declaration: implementation };
+    // Generic functions, and functions with `unknown` parameters, are compiled once per
+    // combination of types they are called with.
+    const generic = Boolean(implementation.typeParameters?.length) || implementation.parameters
+      .some(parameter => checker.getTypeAtLocation(parameter).flags & ts.TypeFlags.Unknown);
+    const binding = generic ? { ...base, generic: true, instances: new Map() }
+      : { ...base, ...signatureOf(implementation) };
     declare(nameNode, binding, funcs);
     callables.set(owner, { binding, implementation });
+  }
+
+  // Type parameter -> Rust value type, while lowering one instance of a generic function.
+  let typeSubst = new Map();
+  const pendingInstances = [];
+  function bindTypes(declared, actual, subst) {
+    const F = ts.TypeFlags;
+    if (!declared || !actual) return;
+    if (declared.flags & F.TypeParameter) {
+      const type = valueType(actual);
+      if (!type) return;
+      if (subst.has(declared) && subst.get(declared) !== type) {
+        fail(undefined, 'a type parameter is used with two different types in one call');
+      }
+      subst.set(declared, type);
+      return;
+    }
+    const strip = type => type.isUnion() ? type.types.filter(part => !(part.flags & (F.Undefined | F.Null))) : [type];
+    const [d, a] = [strip(declared), strip(actual)];
+    if (d.length === 1 && (d[0] !== declared || a.length !== 1 || a[0] !== actual)) {
+      if (a.length === 1) bindTypes(d[0], a[0], subst);
+      return;
+    }
+    const elementOfType = type => checker.isArrayType(type) || type.symbol?.name === 'ArrayLike'
+      ? checker.getTypeArguments(type)[0] : undefined;
+    if (elementOfType(declared) && elementOfType(actual)) {
+      bindTypes(elementOfType(declared), elementOfType(actual), subst);
+      return;
+    }
+    const index = type => {
+      const infos = type.flags & F.Object ? checker.getIndexInfosOfType(type) : [];
+      return infos.length === 1 ? infos[0].type : undefined;
+    };
+    if (index(declared) && index(actual)) bindTypes(index(declared), index(actual), subst);
+  }
+  function instantiate(fn, node) {
+    const implementation = fn.declaration;
+    const resolved = checker.getResolvedSignature(node);
+    const subst = new Map(typeSubst);
+    const unknownTypes = [];
+    implementation.parameters.forEach((parameter, index) => {
+      const declared = checker.getTypeAtLocation(parameter);
+      const argument = node.arguments[index];
+      if (declared.flags & ts.TypeFlags.Unknown) {
+        if (!argument) fail(node, 'an unknown parameter needs an argument');
+        unknownTypes[index] = valueType(checker.getTypeAtLocation(argument));
+        if (!unknownTypes[index]) fail(argument, 'unsupported argument type: ' + typeName(checker.getTypeAtLocation(argument)));
+        return;
+      }
+      const actualSymbol = resolved?.parameters[index];
+      const actual = actualSymbol && checker.getTypeOfSymbolAtLocation(actualSymbol, node);
+      bindTypes(declared, actual, subst);
+      if (argument) bindTypes(declared, checker.getTypeAtLocation(argument), subst);
+    });
+    const declaredSignature = checker.getSignatureFromDeclaration(implementation);
+    if (declaredSignature && resolved) {
+      bindTypes(checker.getReturnTypeOfSignature(declaredSignature), checker.getReturnTypeOfSignature(resolved), subst);
+    }
+    for (const parameter of implementation.typeParameters ?? []) {
+      const type = checker.getTypeAtLocation(parameter);
+      if (!subst.has(type)) fail(node, 'cannot infer a supported type for ' + parameter.name.text);
+    }
+    const saved = typeSubst;
+    typeSubst = subst;
+    let signature;
+    try {
+      signature = signatureOf(implementation, unknownTypes);
+    } finally {
+      typeSubst = saved;
+    }
+    const key = JSON.stringify([signature.params, signature.result]);
+    let instance = fn.instances.get(key);
+    if (!instance) {
+      if (fn.instances.size >= 32) fail(node, 'too many instantiations of a generic function');
+      const suffix = signature.params.map(type => type.replace(/[^A-Za-z0-9]+/gu, '_').replace(/^_|_$/gu, ''))
+        .join('_') || 'unit';
+      let name = `${fn.name}_of_${suffix}`;
+      const taken = candidate => [...fn.instances.values()].some(other => other.name === candidate)
+        || [...funcs.values(), ...symbols.values()].some(other => other.name === candidate);
+      for (let n = 2; taken(name); n++) name = `${fn.name}_of_${suffix}_${n}`;
+      instance = { ...fn, ...signature, generic: false, name, exported: false, subst, unknownTypes };
+      delete instance.instances;
+      fn.instances.set(key, instance);
+      pendingInstances.push({ binding: instance, implementation });
+    }
+    return instance;
   }
 
   for (const [module, index] of modules) {
@@ -903,7 +1014,9 @@ export function analyzeSource(source, program, project, { allowPackages = [] } =
         const read = { type: local.type, ir: { kind: 'variable', name: local.name } };
         // TypeScript proved this read of an optional local is defined (for example after an
         // `=== undefined` early return). Trust only narrowing of a declared `T | undefined`.
-        if (definedOf(local.type) && ts.isIdentifier(node) && mayBeEmpty(checker.getTypeOfSymbol(symbol))
+        const declared = checker.getTypeOfSymbol(symbol);
+        if (definedOf(local.type) && ts.isIdentifier(node)
+            && (mayBeEmpty(declared) || declared.flags & (ts.TypeFlags.Unknown | ts.TypeFlags.TypeParameter))
             && !mayBeEmpty(checker.getTypeAtLocation(node))) {
           return { type: definedOf(local.type), ir: { kind: 'unwrap', value: read.ir } };
         }
@@ -1001,6 +1114,13 @@ export function analyzeSource(source, program, project, { allowPackages = [] } =
       return { type: 'bool', ir: { kind: 'isundefined', value: value.ir, negate } };
     }
     if (ts.isBinaryExpression(node)) {
+      const typeofIr = typeofTest(node, locals);
+      if (typeofIr) return typeofIr;
+      // A boolean `&&` / `||` is a condition: a decided left side skips the right.
+      if (logical.has(node.operatorToken.kind) && checker.getTypeAtLocation(node).flags
+          & (ts.TypeFlags.Boolean | ts.TypeFlags.BooleanLiteral)) {
+        return condition(node, locals);
+      }
       const left = expression(node.left, locals);
       const right = expression(node.right, locals);
       const operator = node.operatorToken.kind;
@@ -1032,6 +1152,9 @@ export function analyzeSource(source, program, project, { allowPackages = [] } =
     }
     if (ts.isConditionalExpression(node)) {
       const test = condition(node.condition, locals);
+      if (constantOf(test.ir) !== undefined) {
+        return expression(constantOf(test.ir) ? node.whenTrue : node.whenFalse, locals);
+      }
       const yes = expression(node.whenTrue, locals);
       const no = expression(node.whenFalse, locals);
       if (test.type !== 'bool') fail(node, 'conditional requires a boolean test');
@@ -1057,7 +1180,8 @@ export function analyzeSource(source, program, project, { allowPackages = [] } =
         }
       }
       const args = node.arguments.map(arg => expression(arg, locals));
-      const fn = funcs.get(targetSymbol(target));
+      let fn = funcs.get(targetSymbol(target));
+      if (fn?.generic) fn = instantiate(fn, node);
       if (fn && args.length <= fn.params.length && fn.params.every((_, index) => index < args.length || fn.optional[index])) {
         const ir = fn.params.map((type, index) => {
           if (index >= args.length) return { kind: 'undefined', type };
@@ -1269,7 +1393,7 @@ export function analyzeSource(source, program, project, { allowPackages = [] } =
     try {
       const body = fnNode.body;
       if (ts.isBlock(body)) {
-        callback.body = body.statements.flatMap(statement => statementsIr(statement, scope, result));
+        callback.body = lowerList(body.statements, scope, result);
       } else if (isVoid) {
         callback.body = updateIr(body, scope);
       } else {
@@ -1490,15 +1614,67 @@ export function analyzeSource(source, program, project, { allowPackages = [] } =
 
   // A value tested only for truthiness: ECMAScript ToBoolean of numbers, strings and optional
   // bytes. `&&`, `||` and `!` keep their short-circuit order; the operands' values never escape.
+  const TRUE = { kind: 'literal', type: 'bool', value: 'true' };
+  const FALSE = { kind: 'literal', type: 'bool', value: 'false' };
+  const constantOf = ir => ir?.kind === 'literal' && ir.type === 'bool' ? ir.value === 'true' : undefined;
+  // `typeof value === 'number'` and the like: decided by the value's Rust type, or a test of
+  // whether an optional is empty.
+  function typeofTest(node, locals) {
+    if (!ts.isBinaryExpression(node)) return undefined;
+    const equality = new Map([[K.EqualsEqualsEqualsToken, true], [K.EqualsEqualsToken, true],
+      [K.ExclamationEqualsEqualsToken, false], [K.ExclamationEqualsToken, false]]);
+    if (!equality.has(node.operatorToken.kind)) return undefined;
+    const [operand, literal] = ts.isTypeOfExpression(stripParens(node.left)) ? [stripParens(node.left), stripParens(node.right)]
+      : ts.isTypeOfExpression(stripParens(node.right)) ? [stripParens(node.right), stripParens(node.left)] : [];
+    if (!operand) return undefined;
+    if (!ts.isStringLiteral(literal)) fail(literal, 'typeof must be compared with a string literal');
+    const subject = operand.expression;
+    const symbol = ts.isIdentifier(subject) && checker.getSymbolAtLocation(subject);
+    const local = symbol && locals.get(symbol);
+    const value = local ? { type: local.type, ir: { kind: 'variable', name: local.name } } : expression(subject, locals);
+    const defined = definedOf(value.type);
+    const kind = type => type === 'f64' ? 'number' : type === 'bool' ? 'boolean' : type === 'text' ? 'string' : 'object';
+    const nullable = local?.nullable ?? Boolean(checker.getTypeAtLocation(subject).flags & ts.TypeFlags.Unknown
+      ? false : (checker.getTypeAtLocation(subject).isUnion?.() && checker.getTypeAtLocation(subject).types
+        .some(part => part.flags & ts.TypeFlags.Null)));
+    const empty = nullable ? 'object' : 'undefined';
+    let ir;
+    if (!defined) {
+      ir = kind(value.type) === literal.text ? TRUE : FALSE;
+    } else if (literal.text === empty && kind(defined) === literal.text) {
+      ir = TRUE;
+    } else if (literal.text === empty) {
+      ir = { kind: 'isundefined', value: value.ir, negate: false };
+    } else if (kind(defined) === literal.text) {
+      ir = { kind: 'isundefined', value: value.ir, negate: true };
+    } else {
+      ir = FALSE;
+    }
+    if (!equality.get(node.operatorToken.kind)) {
+      ir = constantOf(ir) === undefined ? { kind: 'unary', op: '!', value: ir } : constantOf(ir) ? FALSE : TRUE;
+    }
+    return { type: 'bool', ir };
+  }
+
   function condition(node, locals) {
     while (ts.isParenthesizedExpression(node)) node = node.expression;
+    const typeofIr = typeofTest(node, locals);
+    if (typeofIr) return typeofIr;
     if (ts.isBinaryExpression(node) && logical.has(node.operatorToken.kind)) {
       const left = condition(node.left, locals);
+      // A decided left side: the right side is not evaluated (nor lowered, as TypeScript's
+      // narrowing there may describe a type this instance does not have).
+      const and = node.operatorToken.kind === K.AmpersandAmpersandToken;
+      if (constantOf(left.ir) !== undefined) {
+        return constantOf(left.ir) === and ? condition(node.right, locals) : left;
+      }
       const right = condition(node.right, locals);
       return { type: 'bool', ir: { kind: 'binary', op: logical.get(node.operatorToken.kind), left: left.ir, right: right.ir } };
     }
     if (ts.isPrefixUnaryExpression(node) && node.operator === K.ExclamationToken) {
-      return { type: 'bool', ir: { kind: 'unary', op: '!', value: condition(node.operand, locals).ir } };
+      const operand = condition(node.operand, locals).ir;
+      if (constantOf(operand) !== undefined) return { type: 'bool', ir: constantOf(operand) ? FALSE : TRUE };
+      return { type: 'bool', ir: { kind: 'unary', op: '!', value: operand } };
     }
     const value = expression(node, locals);
     if (value.type === 'bool') return value;
@@ -1736,7 +1912,7 @@ export function analyzeSource(source, program, project, { allowPackages = [] } =
     if (fallback && !Array.isArray(fallback)) fallback = [];
     const scoped = body => {
       const scope = new Map(locals);
-      return body.flatMap(stmt => statementsIr(stmt, scope, result, nested));
+      return lowerList(body, scope, result, nested);
     };
     const testIr = expressions => expressions.map(test => {
       const left = expression(subject, locals);
@@ -1763,11 +1939,23 @@ export function analyzeSource(source, program, project, { allowPackages = [] } =
     return chain ?? [];
   }
 
+  // Lower a statement list, stopping after a statement that always leaves it: what follows
+  // is unreachable (a decided typeof test can make it so) and may be mistyped for this instance.
+  function lowerList(statements, locals, result, inLoop) {
+    const lowered = [];
+    for (const statement of statements) {
+      const ir = statementsIr(statement, locals, result, inLoop);
+      lowered.push(...ir);
+      if (ir.some(item => ['return', 'throw', 'break', 'continue'].includes(item.kind))) break;
+    }
+    return lowered;
+  }
+
   function statementsIr(node, locals, result, inLoop = false) {
     const block = (child, nestedInLoop = inLoop) => {
       const nested = new Map(locals);
       const statements = ts.isBlock(child) ? child.statements : [child];
-      return statements.flatMap(stmt => statementsIr(stmt, nested, result, nestedInLoop));
+      return lowerList(statements, nested, result, nestedInLoop);
     };
     if (ts.isVariableStatement(node)) {
       ensureModifiers(node, []);
@@ -1794,8 +1982,7 @@ export function analyzeSource(source, program, project, { allowPackages = [] } =
       }
       const update = node.incrementor ? updateIr(node.incrementor, scope) : [];
       const bodyScope = new Map(scope);
-      const body = (ts.isBlock(node.statement) ? node.statement.statements : [node.statement])
-        .flatMap(stmt => statementsIr(stmt, bodyScope, result, true));
+      const body = lowerList((ts.isBlock(node.statement) ? node.statement.statements : [node.statement]), bodyScope, result, true);
       return [{ kind: 'for', init, test: test?.ir ?? null, update, body }];
     }
     if (ts.isForOfStatement(node)) {
@@ -1816,8 +2003,7 @@ export function analyzeSource(source, program, project, { allowPackages = [] } =
       const local = bindLocal(list.declarations[0].name, { type: element, mutable }, bodyScope);
       if (iterated) iterating.add(iterated);
       try {
-        const body = (ts.isBlock(node.statement) ? node.statement.statements : [node.statement])
-          .flatMap(stmt => statementsIr(stmt, bodyScope, result, true));
+        const body = lowerList((ts.isBlock(node.statement) ? node.statement.statements : [node.statement]), bodyScope, result, true);
         return [{ kind: 'forof', name: local.name, mutable, input: input.ir, body }];
       } finally {
         if (iterated) iterating.delete(iterated);
@@ -1835,6 +2021,12 @@ export function analyzeSource(source, program, project, { allowPackages = [] } =
     if (ts.isIfStatement(node)) {
       const test = condition(node.expression, locals);
       if (test.type !== 'bool') fail(node.expression, 'if requires a boolean condition');
+      if (constantOf(test.ir) !== undefined) {
+        // Only the branch this instance takes is compiled.
+        const live = constantOf(test.ir) ? node.thenStatement : node.elseStatement;
+        const statements = live ? block(live) : [];
+        return statements.some(statement => statement.kind === 'let') ? [{ kind: 'if', test: TRUE, yes: statements }] : statements;
+      }
       const ir = { kind: 'if', test: test.ir, yes: block(node.thenStatement) };
       if (node.elseStatement) ir.no = block(node.elseStatement);
       return [ir];
@@ -1937,6 +2129,16 @@ export function analyzeSource(source, program, project, { allowPackages = [] } =
     emitted.push({ kind: 'function', name, params, result, body, exported });
   }
   function emitCallable({ binding: fn, implementation }) {
+    if (fn.generic) return;
+    const saved = typeSubst;
+    typeSubst = fn.subst ?? new Map();
+    try {
+      emitCallableBody(fn, implementation);
+    } finally {
+      typeSubst = saved;
+    }
+  }
+  function emitCallableBody(fn, implementation) {
     const locals = new Map();
     currentFunction = implementation;
     pushedArrays = new Set();
@@ -1978,7 +2180,7 @@ export function analyzeSource(source, program, project, { allowPackages = [] } =
     });
     const body = implementation.body;
     if (ts.isBlock(body)) {
-      const lowered = body.statements.flatMap(node => statementsIr(node, locals, fn.result));
+      const lowered = lowerList(body.statements, locals, fn.result);
       // A final bare `return;` changes nothing.
       if (fn.result === 'void' && lowered.at(-1)?.kind === 'return') lowered.pop();
       emitFunction(fn.name, params, fn.result, lowered, fn.exported);
@@ -2009,6 +2211,8 @@ export function analyzeSource(source, program, project, { allowPackages = [] } =
       }
     }
   }
+  // Instances of generic functions, including those other instances call.
+  while (pendingInstances.length) emitCallable(pendingInstances.shift());
   const moduleSymbol = checker.getSymbolAtLocation(source);
   const valueNames = availableValueNames(source);
   if (moduleSymbol) {
@@ -2033,6 +2237,8 @@ export function analyzeSource(source, program, project, { allowPackages = [] } =
         }
       } else if (variable) {
         emitConstant(name, variable, true);
+      } else if (fn?.generic) {
+        // Compiled per use: an exported generic has no single Rust signature.
       } else if (fn) {
         const args = fn.params.map((_, index) => '__tsr_m_arg' + index);
         const signature = fn.params.map((type, index) => ({ name: args[index], type }));
