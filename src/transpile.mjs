@@ -2475,6 +2475,27 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
   function mapCall(node, locals) {
     const target = node.expression;
     if (!ts.isPropertyAccessExpression(target) || q(target) || q(node)) return undefined;
+    if (ts.isIdentifier(target.expression) && TYPED_ARRAYS.has(target.expression.text) && builtin(target.expression)
+        && target.name.text === 'from') {
+      // `Uint8Array.from(source, mapFn?)`: the source's elements (an array or a typed array,
+      // read in order), each passed through `mapFn(value, index)` when given, then converted
+      // as the typed array stores them (ToUint8 for Uint8Array), as `new Uint8Array(numbers)`.
+      const type = `typed<${TYPED_ARRAYS.get(target.expression.text)}>`;
+      if (node.arguments.length < 1 || node.arguments.length > 2 || node.arguments.some(ts.isSpreadElement)) {
+        fail(node, `${target.expression.text}.from takes a source and an optional mapping function (no thisArg)`);
+      }
+      let source = expression(node.arguments[0], locals);
+      if (node.arguments.length === 2) {
+        const element = elementOf(source.type);
+        if (!element) fail(node.arguments[0], `${target.expression.text}.from with a mapping function needs an array source`);
+        const callback = lowerCallback(node.arguments[1], locals, { element, result: 'f64' });
+        source = { type: arrayOf('f64'), ir: { kind: 'arraycallback', op: 'map', input: source.ir, callback } };
+      }
+      if (source.type !== arrayOf('f64') && !numericTyped(source.type) && source.type !== 'bytes') {
+        fail(node.arguments[0], `${target.expression.text}.from needs a number array or a typed array`);
+      }
+      return { type, ir: { kind: 'typednew', type, source: source.ir } };
+    }
     if (ts.isIdentifier(target.expression) && target.expression.text === 'Array' && builtin(target.expression)
         && target.name.text === 'from') {
       const shape = node.arguments.length === 2 && stripAssertions(node.arguments[0]);
