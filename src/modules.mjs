@@ -15,7 +15,7 @@ function matchesAlias(path, pattern) {
     && path.length >= pattern.length - 1;
 }
 
-export function discoverModules(source, program, project, allowPackages, fail, compilePackages = [], units) {
+export function discoverModules(source, program, project, allowPackages, fail, compilePackages = [], units, interop) {
   const checker = units ? units.checker : program.getTypeChecker();
   const { paths } = program.getCompilerOptions();
   const packages = allowlistedPackages(program, project, allowPackages);
@@ -172,6 +172,10 @@ export function discoverModules(source, program, project, allowPackages, fail, c
       if (ts.isImportEqualsDeclaration(statement)) {
         if (statement.isTypeOnly) continue;
         const reference = statement.moduleReference;
+        if (ts.isExternalModuleReference(reference) && ts.isStringLiteral(reference.expression)
+            && interop?.interopName(reference.expression.text)) {
+          fail(statement, 'import = require of an interop package is unsupported; use an import declaration');
+        }
         if (!ts.isExternalModuleReference(reference) || statement.modifiers?.length) {
           fail(statement, 'expected a non-exported static TypeScript import = require');
         }
@@ -179,6 +183,10 @@ export function discoverModules(source, program, project, allowPackages, fail, c
         if (!symbol) fail(statement, 'unresolved CommonJS import');
         visitDependency(reference.expression, statement, true);
         namespaceImports.add(symbol);
+      } else if ((ts.isImportDeclaration(statement) || ts.isExportDeclaration(statement))
+          && interop?.importStatement(statement, fail)) {
+        // A package kept as JavaScript (--interop-package): not a module of the program.
+        continue;
       } else if (ts.isImportDeclaration(statement)) {
         const clause = statement.importClause;
         if (clause?.isTypeOnly) continue;

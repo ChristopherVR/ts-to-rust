@@ -270,6 +270,101 @@ no evidence. The constructs the Rust lane gained for xmldom (each covered by
   optional number, `str[i]` (`undefined` out of range), and a module function as a
   `replace` callback (called with the arguments it declares).
 
+## JavaScript packages kept as JavaScript (interop mode)
+
+`--interop-package NAME` (repeatable) keeps an installed package as JavaScript: the program's own
+TypeScript compiles to Rust as usual, and the package runs at run time in a QuickJS engine
+embedded in the generated code. It is opt in per package; compiling a package from source
+(`--compile-package`, `--package-source`) stays the default, and one package cannot be selected
+both ways.
+
+```sh
+node bin/ts-to-rust.mjs --project tsconfig.json --interop-package @xmldom/xmldom --input entry.ts --output entry.rs
+```
+
+The generated module then needs the `rquickjs` crate (QuickJS is C, built by the `cc` crate,
+so a C compiler must be available; on Windows the MSVC environment). Its first lines name the
+dependency, and the compiler writes it beside the output as `entry.deps.toml`, to add to the
+crate's `Cargo.toml`:
+
+```toml
+[dependencies]
+rquickjs = { version = "=0.15.0", features = ["loader"] }
+```
+
+A module without interop imports does not need it (and no `.deps.toml` is written).
+
+**Bundling.** The package's JavaScript is found by Node's resolution from the importing file
+(`exports` with the `import`, `node` and `default` conditions, else `main`), and every file it
+loads is embedded in the generated module as a string, so the binary is self-contained. A CommonJS
+file reaches others through static `require('...')` calls, resolved as Node's `require` does
+(relative files, JSON files and other installed packages); a small CommonJS loader provides
+`require`, `module`, `exports`, `__filename` and `__dirname`. An ES module reaches others
+through static `import`/`export ... from` and is loaded by QuickJS's own module loader. Module
+ids are the owning package's name and the path inside it, so the output has no machine-specific
+paths. A non-literal `require`, dynamic `import()`, an ES module importing CommonJS and
+`require` of an ES module fail when bundling. Node.js built-in modules are not provided: a
+`require('fs')` (or an import from `node:fs`) succeeds, and touching the module fails with an
+error naming it (`Node.js built-in module 'fs' is not available in interop mode
+(fs.readFileSync)`). Node's globals (`process`, `Buffer`, timers) are not defined. `console.log`,
+`info` and `debug` (standard output) and `warn` and `error` (standard error) print strings,
+numbers, booleans, `null` and `undefined` as Node does; other values fail. A package is loaded
+when the program first uses it, not at startup.
+
+**The boundary** is typed by the package's declaration files under the program's checker:
+
+- Named, default and namespace imports (`import * as ns`) of functions, classes and constants.
+  A call uses the signature the checker resolves (overloads resolve statically; a generic
+  signature must be instantiated with concrete types at the call). `new C(...)`, methods,
+  property reads and writes (`obj.p = v`) and static members of classes work on objects of the
+  package. A default import of CommonJS is `module.exports` (its `default` when it was compiled
+  from an ES module), as with esbuild and TypeScript's `esModuleInterop`.
+- Numbers, strings (as UTF-16, lone surrogates included), booleans, `null`/`undefined`
+  (`T | null`, `T | undefined`, `T | null | undefined`), arrays and plain records (interfaces
+  and object types without methods) are copied at each call, in both directions. A record's
+  optional field that is `undefined` in Rust is left out of the JavaScript object.
+- Class instances and other objects with methods or accessors stay in JavaScript. Rust holds a
+  handle (`__tsr_js::Object`, `Send + Sync`, cheap to clone); handles to one object are equal,
+  so `===` across the boundary is JavaScript identity, exactly. A handle is released when its
+  last Rust copy is dropped.
+- A Rust closure or function passed for a parameter of a function type is a callback: JavaScript
+  calls it with arguments checked against the declared parameter types, and its result goes
+  back. A callback can call into the package again. It is valid only during the call it was
+  passed to: a package that stores it and calls it later gets a `TypeError`.
+- A thrown JavaScript error becomes the compiler's error value with its `name` and `message`
+  (`catch (error)` sees them, and a function that calls into the package returns `Result`). An
+  error a Rust callback throws reaches the JavaScript caller as an `Error` of the same name and
+  message.
+- Every value JavaScript returns is checked against its declared type at the boundary; a value
+  of another type is a `TypeError` naming the operation (`interop boundary: the result of
+  counter-kit.lie must be a number, got a string`), never coerced. A result typed as a class of
+  the package must be an instance of it.
+
+**Threading.** The engine runs on its own thread, started on first use. Each operation is a
+message to it; the calling thread blocks on the reply and, while it waits, runs the callbacks
+JavaScript calls (the JavaScript thread waits for each callback's result in turn, serving any
+calls the callback makes), so Rust -> JavaScript -> Rust -> JavaScript re-entrancy does not
+deadlock and the Rust side stays `Send + Sync`. Calls from several Rust threads are served one
+at a time, as JavaScript is single-threaded (a call from another thread may run while a callback
+is pending, as at an `await`).
+
+**Fails closed** at compile time with the reason: boundary types the boundary cannot express
+(`any`, `unknown`, `symbol`, `bigint`, enums, tuples, dictionaries, unions it cannot tell apart
+at run time such as `string | number`, built-in objects such as `Date` or `Map`, uninstantiated
+generics), function values other than callback arguments (an imported function or class used as
+a value, a function returned by JavaScript, a callback with optional or rest parameters), rest
+parameters and spread arguments, computed member access (`obj[key]`), `instanceof` with a
+package class, compound assignment to a property, re-exporting the package, `import = require`
+and side-effect-only imports, and module-level values computed by the package (create them in
+a function). Async is not supported yet: a declared `Promise` result fails at compile time, and
+a Promise where another value is declared fails at run time.
+
+Interop trades the compiled lane's guarantees for coverage: the package runs unmodified with
+JavaScript semantics, but in an interpreter (slower than compiled code), with a C dependency,
+copying data at every crossing, and type errors that the compiled lane finds at compile time
+surface at run time at the boundary. Compiling from source gives native code with no engine and
+no copies, for the subset of JavaScript the compiler supports.
+
 ## TypeScript packages compiled from source
 
 `--package-source NAME=DIR` (repeatable) compiles a TypeScript package from its own source
@@ -399,7 +494,7 @@ native boundary.
 - Function values. A parameter of a function type `(a: A) => R` takes `&mut dyn FnMut(A') -> R`, where `A'` is how a function parameter of type `A` is passed (slices and references for composites) and the result is owned; an optional one (`f?: ...`) takes an `Option` of it and supports `f?.(x)`, `if (f) f(x)` and `f?.(x) ?? d`. A function-typed parameter can also have a default (`round: (n: number) => number = Math.round`): a module function that cannot throw, a built-in `Math` function of one number (wrapped in a closure), or an arrow function that uses no parameters or locals; callers then pass an `Option`, and the parameter cannot also take throwing functions. Arguments can be arrow or anonymous function expressions (lowered to Rust closures that capture locals by reference, `FnMut` when they change them; missing trailing parameters are ignored), module functions with exactly the parameter's signature, or function values in scope (passed on with a reborrow). `const f = (x: number) => ...` and nested `function f() {}` declarations become local closures; module data can hold arrays and `Record<string, F>` dictionaries of module functions and non-capturing arrows as Rust `fn` pointers, called as `TABLE[i]!(x)`. A closure or function-typed parameter that can throw returns `Result`, found by a fixpoint over the module; a `throw` in a closure leaves the closure. JavaScript sharing stays unobservable: while a closure can still be called (up to its last use, or the end of a loop that calls it), the locals it changes cannot be used elsewhere and the locals it reads cannot change, including through the call's other arguments. A module function that changes an array parameter can be passed as a function value too: the function type's parameter becomes `&mut` (`&mut dyn FnMut(&mut Vec<f64>, &[f64])`) for every function passed as that type (found with the parameter fixpoint), and callers of the value lend a local they own; closures cannot take such parameters. A function can return a function value that captures nothing (a module function, a non-capturing arrow, or one read from such a table; optionally `undefined`) as a Rust `fn` pointer, called directly (`pick(flag)(x)`) or with `?.()`. Returning a capturing closure or a function parameter, storing a capturing closure in an array, record or map, functions in record fields or Map values, recursion of local closures, `this`, `arguments`, closure parameters with defaults, rest or destructuring, generic functions as values, and throwing functions in module data fail at conversion.
 - `Map<K, V>`, `ReadonlyMap`, `Set<K>` and `ReadonlySet` with number, string or boolean keys (any supported value type) use the embedded `__tsr_map` runtime: hashed, insertion-ordered, SameValueZero keys (NaN is one key, `-0` is stored as `+0`); re-setting a key keeps its position and delete-then-add moves it to the end. Supported: `new Map()`, `new Map([[k, v], ...])`, `new Map(map)`, `new Set()`, `new Set(iterable)`, `get`, `has`, `size`, `set`/`add` (statements, chainable), `delete`, `clear`, `for (const [k, v] of map)`, `keys()`/`values()`/`entries()` loops, `for (const v of set)`, `forEach`, and `[...x]` or `Array.from(x)` of arrays, Sets and Map keys or values (array spreads such as `[a, ...xs]` work generally). The grouping idiom `const list = m.get(k) ?? []; list.push(x); m.set(k, list);` (also with `new Map()` or `new Set()` as the fallback) changes a copy that the set stores back; it is accepted only when `m` is a local, `k` is a `const` name or a property chain on one, and the statements in between use `list` only through its members and `for...of`, mention neither `m` nor any other function, write no property and cannot leave early, and `list` is not used after the set, so nothing can observe that JavaScript changed the stored array itself. Like arrays, a local owns its collection, parameters borrow it (`&mut` when the function changes it) and module-level collections are read-only data. Changing a collection while it is iterated, object keys (reference identity), [key, value] tuples outside `for...of`, iterator objects, changing a Map or Set read out of another value, and `WeakMap`/`WeakSet` fail at conversion.
 - Classes. Instances are objects with JavaScript identity: every class of one hierarchy has the Rust type of its root, `Root = Handle<RootTsrObject>`, a shared `Arc<RwLock<..>>` handle that is `Send + Sync`. Copying a handle aliases the object (as in JavaScript), so instances can be locals, parameters, results, record fields, array elements and Map values, and `===` compares identity. The object is an enum with one variant per concrete class holding the fields of its whole chain. Supported: fields with initializers, optional, `readonly`, `#private`, `private` and `protected` fields, parameter properties, constructors, methods, getters and setters, static fields (lazily initialized shared cells) and static methods, abstract classes and methods, abstract `readonly` properties (an abstract getter: each concrete subclass implements it with `get`; a subclass field of that name fails), `extends` with `super(...)` and `super.method()`, overriding with dynamic dispatch through base-typed handles (closed-world: a dispatcher function tests the object's class, deepest override first), `instanceof` across the hierarchy, `this` in methods, accessors, constructors and arrow functions inside them, `object.n++` (and `--`, prefix or postfix) of a number field as a value, and `new C(args)`. Methods are module functions taking `this: &Root`. A lock is held only while a field is read, written or changed in place: arguments and values are evaluated into temporaries first, so no lock is held across a call and re-entrant methods cannot deadlock. Constructors build the fields of the whole chain as locals (base constructor bodies run inline, as `super(...)` does) and create the object at the end, or before the first statement of the class's own constructor that uses `this` other than to read and assign fields; that needs every field assigned first. Reading an array, dictionary, Map or Set held in a field copies it, so a read that the surrounding statement (a whole `for...of`, or a callback) may change in place, and storing or returning such a read (JavaScript would share it), fail at conversion. A read consumed at once by an element read or by `join`, `slice`, `indexOf`, `lastIndexOf`, `includes` or `at` only needs its index or arguments not to change the field. A method returning an array field (`guides(): string[] { return this.lines; }`) returns a copy when the sharing cannot be observed: the class is not exported and has no base or subclass, its instances are only receivers, arguments of compiled functions and `const` locals holding a `new` object (never stored, returned or aliased), and every call is the last use of such a local in its function, outside closures and outside any loop that does not also create it. Classes extending `Error` share a root holding `name` (`"Error"` unless the class sets it) and `message`; `throw new MyError(...)` returns an `Err` whose `Display` matches `toString`, and the error carries the thrown object (`error.value`, an `Arc<dyn Any + Send + Sync>`) for a future `catch`. TypeScript's narrowing of an optional field (`if (this.x !== undefined) use(this.x)`) is trusted: if a call in between resets the field, the read panics where JavaScript would continue with `undefined`. Reference cycles between objects (such as parent pointers) are not collected yet and leak until a cycle collector lands; `Handle::downgrade` is the hook for weak back-references. Class expressions, decorators, generic classes, mixins and `extends` of other values, subclassing built-ins other than `Error`, index signatures other than one numeric `[index: number]: T | undefined` per hierarchy (stored as a dictionary keyed by the index converted to a property name, read and written with `object[i]`), computed member names and other computed member access, static blocks, `accessor` and `declare` fields, overloads, function-valued fields, methods used as values, `this` in static methods, `super.property`, fields redeclared in subclasses (other than `Error`'s `name` and `message`), `return` in constructors, a base constructor using `this` other than for its fields, and methods changing collection parameters in place fail at conversion.
-- There is no support yet for `WeakMap`/`WeakSet`, async generators and `for await` (see Async functions and promises), labelled loop control, default imports or exports, namespace re-export objects, cycles of modules that read each other while loading, JavaScript packages beyond the patterns described above (`@xmldom/xmldom`'s `DOMParser` does not compile yet), dynamic module loading, other DOM/Node APIs or I/O. Unsupported TypeScript fails at conversion. Native performance depends on the workload and has not been benchmarked.
+- There is no support yet for `WeakMap`/`WeakSet`, async generators and `for await` (see Async functions and promises), labelled loop control, default imports or exports, namespace re-export objects, cycles of modules that read each other while loading, JavaScript packages beyond the patterns described above (`@xmldom/xmldom`'s `DOMParser` does not compile yet; it runs through interop mode), dynamic module loading, other DOM/Node APIs or I/O. Unsupported TypeScript fails at conversion. Native performance depends on the workload and has not been benchmarked.
 
 Tests compile emitted Rust and compare its behavior across signal quantization, finance and eligibility rules, including exhaustive two-byte prefixes, floating-point boundaries and rejected coercions. They also check deterministic output and reject unsupported input without replacing a valid artifact.
 

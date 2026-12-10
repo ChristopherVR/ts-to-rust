@@ -4,6 +4,7 @@ import vm from 'node:vm';
 import { lowerPackages, originOf, packageHost } from './js-lane.mjs';
 import { JsError } from './js-model.mjs';
 import { discoverModules, typeOnlyStatement } from './modules.mjs';
+import { checkInteropPackages, createInterop } from './interop.mjs';
 import { loadUnits, unitContext, UnitMap, unitNotes, unitOptions } from './package-units.mjs';
 import { createModuleEvaluator } from './const-eval.mjs';
 import { createPromiseLowering } from './promises.mjs';
@@ -167,7 +168,10 @@ function formatDiagnostic(diagnostic) {
   return `${diagnostic.file.fileName}:${line + 1}:${character + 1}: TS${diagnostic.code}: ${message}`;
 }
 
-export function analyzeFile(input, project, { allowPackages = [], compilePackages = [], packageSources = [] } = {}) {
+export function analyzeFile(input, project, { allowPackages = [], compilePackages = [], packageSources = [], interopPackages = [] } = {}) {
+  checkInteropPackages(interopPackages);
+  const both = interopPackages.find(name => compilePackages.includes(name));
+  if (both) throw new Error(`--interop-package ${both}: the package is also selected by --compile-package`);
   let configured = {};
   if (project) {
     const config = ts.readConfigFile(project, ts.sys.readFile);
@@ -209,11 +213,11 @@ export function analyzeFile(input, project, { allowPackages = [], compilePackage
   const diagnostics = ts.getPreEmitDiagnostics(program).filter(d => d.category === ts.DiagnosticCategory.Error);
   if (diagnostics.length) throw new Error(diagnostics.map(formatDiagnostic).join('\n'));
 
-  return analyzeSource(source, program, project, { allowPackages, compilePackages,
+  return analyzeSource(source, program, project, { allowPackages, compilePackages, interopPackages,
     units: units && unitContext(program, units) });
 }
 
-export function analyzeSource(source, program, project, { allowPackages = [], compilePackages = [], units } = {}) {
+export function analyzeSource(source, program, project, { allowPackages = [], compilePackages = [], units, interopPackages = [] } = {}) {
   const checker = units ? units.checker : program.getTypeChecker();
   const isDefaultLibrary = units ? units.isDefaultLibrary : file => program.isSourceFileDefaultLibrary(file);
   // Maps keyed by symbols or declarations know a package's declarations by their identity in
@@ -221,8 +225,14 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
   const keyed = () => units ? new UnitMap(units.key) : new Map();
   // A symbol or declaration by its identity in the unit that declares it.
   const identity = units ? units.key : item => item;
+  // Packages kept as JavaScript (--interop-package, src/interop.mjs).
+  const interop = createInterop(interopPackages, { checker, fail, isDefaultLibrary,
+    expression: (node, locals) => expression(node, locals), coerce: (value, target, node) => coerce(value, target, node),
+    valueType: type => valueType(type), typeAt: node => typeAt(node), stripParens: node => stripParens(node),
+    q: node => q(node), checkClosureArguments: (node, args, locals) => checkClosureArguments(node, args, locals),
+    recordFields: name => recordList.find(record => record.name === name).fields });
   const { numbers: modules, namespaceImports, dependencies } = discoverModules(source, program, project, allowPackages, fail,
-    compilePackages, units);
+    compilePackages, units, interop);
   const symbols = keyed();
   const funcs = keyed();
   const constants = keyed();
@@ -582,6 +592,8 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
       }
       return typeSubst.get(type);
     }
+    const handle = interop.valueType(type);
+    if (handle) return handle;
     const promised = promises.valueType(type);
     if (promised !== undefined) return promised || undefined;
     const instance = classInstance(type);
@@ -1775,6 +1787,8 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
       const chained = optionalChain(node, locals);
       if (chained) return chained;
     }
+    const js = interop.expression(node, locals);
+    if (js) return js;
     if (ts.isCallExpression(node)) {
       const lowered = classCall(node, locals);
       if (lowered) return lowered;
@@ -4890,7 +4904,7 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
         return statements;
       }
     }
-    const changed = classUpdate(update, locals) ?? stateUpdate(update, locals);
+    const changed = interop.update(update, locals) ?? classUpdate(update, locals) ?? stateUpdate(update, locals);
     if (changed) return changed;
     if (ts.isDeleteExpression(update)) return deleteIr(update, locals);
     if ((ts.isPrefixUnaryExpression(update) || ts.isPostfixUnaryExpression(update))
@@ -5284,6 +5298,8 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
       return declarationsIr(node.declarationList, locals);
     }
     if (ts.isExpressionStatement(node)) {
+      const js = interop.update(node.expression, locals);
+      if (js) return js;
       const call = stripParens(node.expression);
       // `a && f();` / `a || f();` as statements: `f()` runs when `a` is truthy (falsy).
       if (ts.isBinaryExpression(call) && (call.operatorToken.kind === K.AmpersandAmpersandToken || call.operatorToken.kind === K.BarBarToken)) {
@@ -7431,12 +7447,14 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
   const classIr = [...(errorRoot ? [errorRoot] : []), ...classList].map(info => ({ name: info.name,
     ...(info.base ? { base: info.base.name } : {}), abstract: Boolean(info.abstract), error: Boolean(info.synthetic),
     fields: info.fields.map(field => ({ name: field.ir, type: field.type })) }));
-  const reachable = new Set(named(JSON.stringify(emitted) + JSON.stringify(classIr)));
+  const interopIr = interop.ir();
+  const reachable = new Set(named(JSON.stringify(emitted) + JSON.stringify(classIr)
+    + (interopIr ? interopIr.types.filter(type => type.t === 'record').map(type => `record<${type.name}>`).join() : '')));
   for (const name of reachable) {
     for (const field of recordList.find(record => record.name === name).fields) {
       for (const inner of named(field.type)) reachable.add(inner);
     }
   }
   const records = recordList.filter(record => reachable.has(record.name)).map(({ name, fields }) => ({ name, fields }));
-  return { version: 1, records, regexes: regexPrograms, classes: classIr, items: emitted };
+  return { version: 1, records, regexes: regexPrograms, classes: classIr, items: emitted, ...(interopIr ? { interop: interopIr } : {}) };
 }

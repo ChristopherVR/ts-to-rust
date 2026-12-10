@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 import { spawnSync } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
-import { readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
+import { existsSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
 import { basename, dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
@@ -11,7 +11,7 @@ import { analyzeFile } from '../src/transpile.mjs';
 
 const root = fileURLToPath(new URL('..', import.meta.url));
 const projectUsage = 'Usage: ts-to-rust project --project tsconfig.json [--project ...] --report report.json [--root dir --inventory sources.json] [--emitter path] [--allow-package name]...';
-const usage = 'Usage: ts-to-rust [--project tsconfig.json] [--emitter path] [--allow-package name]... [--compile-package name]... [--package-source name=dir]... --input file.ts|file.mts|file.cts --output file.rs';
+const usage = 'Usage: ts-to-rust [--project tsconfig.json] [--emitter path] [--allow-package name]... [--compile-package name]... [--package-source name=dir]... [--interop-package name]... --input file.ts|file.mts|file.cts --output file.rs';
 const inferUsage = 'Usage: ts-to-rust infer --package name [--from dir] [--report report.json]';
 const maximumBytes = 16 * 1024 * 1024;
 
@@ -76,7 +76,7 @@ try {
       options: { input: { type: 'string' }, output: { type: 'string' }, project: { type: 'string' },
         emitter: { type: 'string' }, 'allow-package': { type: 'string', multiple: true },
         'compile-package': { type: 'string', multiple: true }, 'package-source': { type: 'string', multiple: true },
-        help: { type: 'boolean' } },
+        'interop-package': { type: 'string', multiple: true }, help: { type: 'boolean' } },
     });
     if (values.help) console.log(usage);
     else {
@@ -84,8 +84,19 @@ try {
         throw new Error(usage);
       }
       const ir = analyzeFile(resolve(values.input), values.project && resolve(values.project), { allowPackages: values['allow-package'],
-        compilePackages: values['compile-package'], packageSources: values['package-source'] });
-      writeAtomically(resolve(values.output), emitNative(ir, values.emitter));
+        compilePackages: values['compile-package'], packageSources: values['package-source'],
+        interopPackages: values['interop-package'] });
+      const rust = emitNative(ir, values.emitter);
+      const output = resolve(values.output);
+      // Interop mode: the Cargo dependencies the generated module needs, beside it.
+      const dependencies = output.replace(/\.rs$/u, '.deps.toml');
+      const dependency = /^\/\/ Cargo dependency: (.*)$/mu.exec(rust.split('\n', 3).slice(0, 2).join('\n'))?.[1];
+      if (dependency) {
+        writeAtomically(dependencies, `# Cargo dependencies of ${basename(output)} (interop mode).\n[dependencies]\n${dependency}\n`);
+      } else if (existsSync(dependencies)) {
+        unlinkSync(dependencies);
+      }
+      writeAtomically(output, rust);
     }
   }
 } catch (error) {

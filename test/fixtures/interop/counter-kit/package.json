@@ -1,0 +1,6 @@
+{
+  "name": "counter-kit",
+  "version": "1.0.0",
+  "main": "lib/index.js",
+  "types": "index.d.ts"
+}
