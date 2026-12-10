@@ -101,6 +101,7 @@ pub(crate) struct Emitter<'m> {
     text_helpers: std::cell::OnceCell<String>,
     int_helpers: std::cell::OnceCell<String>,
     array_helpers: std::cell::OnceCell<String>,
+    dict_helper: bool,
     helper_fragments: RefCell<HashSet<&'static str>>,
     loop_labels: std::cell::Cell<usize>,
 }
@@ -206,6 +207,7 @@ impl<'m> Emitter<'m> {
             text_helpers: std::cell::OnceCell::new(),
             int_helpers: std::cell::OnceCell::new(),
             array_helpers: std::cell::OnceCell::new(),
+            dict_helper: false,
             helper_fragments: RefCell::default(),
             loop_labels: std::cell::Cell::new(0),
         };
@@ -215,7 +217,23 @@ impl<'m> Emitter<'m> {
         for item in &module.items {
             emitter.item(item)?;
         }
+        if emitter.output.contains("self::__tsr_dict::") {
+            if emitter.uses_global_name("__tsr_dict") {
+                return invalid("module binding conflicts with the dictionary helper");
+            }
+            emitter.dict_helper = true;
+        }
+        let dict_helper = emitter.dict_helper;
         let enabled = emitter.helper_fragments.into_inner();
+        if dict_helper {
+            emit_helper(
+                &mut emitter.output,
+                include_str!("dict.rs"),
+                &enabled,
+                "__tsr_dict",
+                "__tsr_dict",
+            );
+        }
         for (module, placeholder, template) in [
             (
                 emitter.decode_helper.get(),
@@ -256,7 +274,7 @@ impl<'m> Emitter<'m> {
         if let Some(inner) = ty.defined() {
             return self.check_type(inner, containing);
         }
-        if let Some(element) = ty.element() {
+        if let Some(element) = ty.element().or_else(|| ty.dict_value()) {
             return self.check_type(element, &mut Vec::new());
         }
         if let Some(name) = ty.record_name() {
@@ -380,8 +398,7 @@ impl<'m> Emitter<'m> {
                 let mut signature = Vec::with_capacity(params.len());
                 let mut defaults = Vec::new();
                 for parameter in params {
-                    let borrowed = parameter.ty.element().is_some()
-                        || (parameter.ty.record_name().is_some() && parameter.default.is_none());
+                    let borrowed = parameter.ty.is_composite() && parameter.default.is_none();
                     self.bind_local(
                         &mut scope,
                         &parameter.name,
@@ -629,8 +646,15 @@ impl<'m> Emitter<'m> {
                     return invalid("mutable byte slice bindings are not supported");
                 }
                 self.check_type(*ty, &mut Vec::new())?;
-                if ty.element().is_some()
-                    && !matches!(value, Expr::ArrayLiteral { .. } | Expr::Call { .. })
+                if ty.is_collection()
+                    && !matches!(
+                        value,
+                        Expr::ArrayLiteral { .. }
+                            | Expr::DictLiteral { .. }
+                            | Expr::DictKeys { .. }
+                            | Expr::DictValues { .. }
+                            | Expr::Call { .. }
+                    )
                 {
                     return invalid(
                         "an array local must own a fresh array; aliasing is unsupported",
@@ -656,8 +680,8 @@ impl<'m> Emitter<'m> {
                 let Some(binding) = scope.get(name).filter(|binding| binding.mutable) else {
                     return invalid(format!("cannot assign to non-mutable local {name:?}"));
                 };
-                if binding.ty.element().is_some() {
-                    return invalid("array locals cannot be reassigned");
+                if binding.ty.is_collection() {
+                    return invalid("array and dictionary locals cannot be reassigned");
                 }
                 let name = self.emitted_name(name, scope);
                 if *op == Assign::Add && binding.ty == Scalar::Text {
@@ -710,6 +734,25 @@ impl<'m> Emitter<'m> {
                 update,
                 body,
             } => self.for_loop(init, test.as_ref(), update, body, scope, result, depth)?,
+            Stmt::DictSet { name, key, value } => {
+                let Some(binding) = scope.get(name) else {
+                    return invalid(format!("unknown dictionary local {name:?}"));
+                };
+                let Some(element) = binding.ty.dict_value() else {
+                    return invalid("keyed assignment requires a dictionary");
+                };
+                if binding.borrowed || !binding.mutable {
+                    return invalid("keyed assignment requires a mutable owned dictionary local");
+                }
+                let key = self
+                    .expression(key, scope)?
+                    .expect(Scalar::Text, "dictionary key")?;
+                let value = self
+                    .owned_value(value, scope)?
+                    .expect(element, "dictionary value")?;
+                let name = self.emitted_name(name, scope);
+                self.line(depth, &format!("{name}.set({key}, {value});"));
+            }
             Stmt::Push { name, value } => {
                 let Some(binding) = scope.get(name) else {
                     return invalid(format!("unknown array local {name:?}"));
@@ -912,7 +955,7 @@ impl<'m> Emitter<'m> {
                 .render_with_effect(bare, scope, false, false)?
                 .expect(result, "fallible return");
         }
-        let value = if result.element().is_some() {
+        let value = if result.is_collection() {
             match bare {
                 Expr::Variable { name }
                     if scope
@@ -921,7 +964,12 @@ impl<'m> Emitter<'m> {
                 {
                     self.emitted_name(name, scope).to_owned()
                 }
-                Expr::ArrayLiteral { .. } | Expr::Call { .. } | Expr::Move { .. } => self
+                Expr::ArrayLiteral { .. }
+                | Expr::DictLiteral { .. }
+                | Expr::DictKeys { .. }
+                | Expr::DictValues { .. }
+                | Expr::Call { .. }
+                | Expr::Move { .. } => self
                     .expression(bare, scope)?
                     .expect(result, "returned array")?,
                 _ => {
@@ -1000,7 +1048,7 @@ impl<'m> Emitter<'m> {
     /// A value that a new owner keeps: shared module data (which never changes) is copied.
     fn owned_value(&self, expression: &Expr, scope: &Scopes<'_>) -> Result<Rendered> {
         if let Some((place, ty)) = self.place(expression, scope)?
-            && ty.element().is_some()
+            && ty.is_collection()
             && !matches!(expression, Expr::Variable { name } if scope.get(name).is_some())
         {
             return Ok(Rendered {
@@ -1022,6 +1070,15 @@ impl<'m> Emitter<'m> {
             .ok_or_else(|| {
                 CompileError::InvalidIr(format!("record {record_name} has no field {name}"))
             })
+    }
+
+    /// A method receiver: a place when there is one (borrowed in place), else the value.
+    fn receiver(&self, expression: &Expr, scope: &Scopes<'_>) -> Result<(String, Scalar)> {
+        if let Some(place) = self.place(expression, scope)? {
+            return Ok(place);
+        }
+        let value = self.render_expression(expression, scope, true)?;
+        Ok((value.rust, value.ty))
     }
 
     /// Borrow a record for a `&Record` parameter.
@@ -1169,9 +1226,9 @@ impl<'m> Emitter<'m> {
                     .ok_or_else(|| {
                         CompileError::InvalidIr(format!("unknown scalar binding: {name:?}"))
                     })?;
-                if ty.element().is_some() {
+                if ty.is_collection() {
                     return invalid(format!(
-                        "array {name} can only be measured, indexed, iterated, passed or returned"
+                        "array or dictionary {name} can only be read, iterated, passed or returned"
                     ));
                 }
                 let global_text = ty == Scalar::Text && scope.get(name).is_none();
@@ -1206,6 +1263,61 @@ impl<'m> Emitter<'m> {
                     format!("::std::vec![{}]", items.join(", "))
                 };
                 (*ty, rust)
+            }
+            Expr::DictLiteral { ty, entries } => {
+                let Some(element) = ty.dict_value() else {
+                    return invalid("dictionary literal requires a dictionary type");
+                };
+                let entries = entries
+                    .iter()
+                    .map(|entry| {
+                        let value = self
+                            .owned_value(&entry.value, scope)?
+                            .expect(element, "dictionary value")?;
+                        Ok(format!("(::std::vec!{:?}, {value})", entry.key))
+                    })
+                    .collect::<Result<Vec<_>>>()?;
+                let entries = if entries.is_empty() {
+                    "::std::vec::Vec::new()".to_owned()
+                } else {
+                    format!("::std::vec![{}]", entries.join(", "))
+                };
+                (
+                    *ty,
+                    format!("self::__tsr_dict::Dict::<{element}>::from_entries({entries})"),
+                )
+            }
+            Expr::DictGet { input, key } => {
+                let (dict, ty) = self.receiver(input, scope)?;
+                let Some(value) = ty.dict_value() else {
+                    return invalid("keyed read requires a dictionary");
+                };
+                let key = self.text_view(key, scope)?;
+                // A missing key and a stored `undefined` read the same in JavaScript.
+                if value.defined().is_some() {
+                    (value, format!("{dict}.get({key}).flatten()"))
+                } else {
+                    let Some(optional) = Scalar::optional(value) else {
+                        return invalid(format!("{value} cannot be optional"));
+                    };
+                    (optional, format!("{dict}.get({key})"))
+                }
+            }
+            Expr::DictKeys { input } | Expr::DictValues { input } => {
+                let (dict, ty) = self.receiver(input, scope)?;
+                let Some(value) = ty.dict_value() else {
+                    return invalid("Object.keys and Object.values require a dictionary");
+                };
+                if matches!(expr, Expr::DictKeys { .. }) {
+                    self.require_helpers(&["dict_order", "dict_keys"]);
+                    (Scalar::TextArray, format!("{dict}.keys()"))
+                } else {
+                    let Some(array) = Scalar::array(value) else {
+                        return invalid("Object.values of optional values is unsupported");
+                    };
+                    self.require_helpers(&["dict_order", "dict_values"]);
+                    (array, format!("{dict}.values()"))
+                }
             }
             Expr::Move { name } => {
                 let Some(local) = scope.get(name).filter(|local| !local.borrowed) else {
@@ -1254,9 +1366,9 @@ impl<'m> Emitter<'m> {
             }
             Expr::Field { input, name } => {
                 if let Some((place, ty)) = self.place(expr, scope)? {
-                    if ty.element().is_some() {
+                    if ty.is_collection() {
                         return invalid(format!(
-                            "array field {name} can only be measured, indexed, iterated, passed or returned"
+                            "collection field {name} can only be read, iterated, passed or returned"
                         ));
                     }
                     let value = if ty.is_owned() {
@@ -1386,7 +1498,7 @@ impl<'m> Emitter<'m> {
                 }
                 let structured = |ty: Scalar| {
                     let ty = ty.defined().unwrap_or(ty);
-                    ty.record_name().is_some() || ty.element().is_some()
+                    ty.is_composite()
                 };
                 if structured(left.ty) {
                     return invalid(
@@ -1455,7 +1567,7 @@ impl<'m> Emitter<'m> {
                                 .expression(arg, scope)?
                                 .expect(optional, "defaulted argument");
                         }
-                        if param.ty.record_name().is_some() {
+                        if param.ty.record_name().is_some() || param.ty.dict_value().is_some() {
                             if self.expression_type(arg, scope)? != param.ty {
                                 return invalid(format!("call argument requires {}", param.ty));
                             }
@@ -1729,10 +1841,20 @@ impl<'m> Emitter<'m> {
                 let Some(defined) = value.ty.defined() else {
                     return invalid("?? requires an optional value");
                 };
+                let fallback = self.expression(right, scope)?;
+                if fallback.ty == value.ty {
+                    // `a ?? b` with an optional `b` stays optional; `b` is still evaluated lazily.
+                    let optional = self.fresh_local_name("__tsr_optional", scope);
+                    return Ok(Rendered {
+                        ty: value.ty,
+                        rust: format!(
+                            "{{ let {optional} = {}; if {optional}.is_some() {{ {optional} }} else {{ {} }} }}",
+                            value.rust, fallback.rust
+                        ),
+                    });
+                }
                 let value = value.rust;
-                let default = self
-                    .expression(right, scope)?
-                    .expect(defined, "?? fallback")?;
+                let default = fallback.expect(defined, "?? fallback")?;
                 // `??` evaluates its right side only when needed. A literal or local read has no
                 // observable effect, so it may be evaluated eagerly.
                 let mut cheap = &**right;
@@ -1823,7 +1945,7 @@ impl<'m> Emitter<'m> {
 
 /// Module constants that are built once into a shared static rather than a Rust `const`.
 fn is_data(ty: Scalar) -> bool {
-    ty.record_name().is_some() || ty.element().is_some() || ty.defined().is_some()
+    ty.is_composite() || ty.defined().is_some()
 }
 
 const UNWRAP_MESSAGE: &str = "\"value is not undefined\"";

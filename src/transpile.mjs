@@ -30,6 +30,10 @@ const optionalOf = type => type === 'f64' ? 'optionalnumber' : type === 'text' ?
 const definedOf = type => type === 'optionalnumber' ? 'f64' : type === 'optionaltext' ? 'text'
   : /^optional<(.*)>$/u.exec(type ?? '')?.[1];
 const recordOf = type => /^record<(.*)>$/u.exec(type ?? '')?.[1];
+const dictOf = type => /^dict<(.*)>$/u.exec(type ?? '')?.[1];
+const isCollection = type => Boolean(elementOf(type) || dictOf(type));
+// A dictionary read: a missing key and a stored `undefined` are both `undefined`.
+const dictRead = type => definedOf(dictOf(type)) ? dictOf(type) : optionalOf(dictOf(type));
 
 function fail(node, message) {
   const source = node.getSourceFile();
@@ -276,6 +280,13 @@ export function analyzeSource(source, program, project, { allowPackages = [] } =
       if (!only || defined.length === type.types.length) return only;
       return definedOf(only) || only === 'bytes' || only === 'dataview' ? undefined : optionalOf(only);
     }
+    const indexes = checker.getIndexInfosOfType(type);
+    if (type.flags & F.Object && indexes.length === 1 && indexes[0].keyType.flags & F.String
+        && !checker.getPropertiesOfType(type).length && !type.getCallSignatures().length) {
+      // `Record<string, T>` and `{ [key: string]: T }`: a string-keyed dictionary.
+      const value = valueType(indexes[0].type);
+      return value && value !== 'bytes' && value !== 'dataview' ? `dict<${value}>` : undefined;
+    }
     const bytes = type.symbol?.name;
     if ((bytes === 'Uint8Array' || bytes === 'DataView') && type.symbol.declarations?.every(
       decl => program.isSourceFileDefaultLibrary(decl.getSourceFile()))) return bytes === 'DataView' ? 'dataview' : 'bytes';
@@ -295,7 +306,7 @@ export function analyzeSource(source, program, project, { allowPackages = [] } =
   // That is only invisible to the program if the local is never used again, and the move is
   // not repeated by a loop the local outlives. A borrowed parameter cannot be given away.
   function owned(value, node, symbol) {
-    if (value.ir?.kind !== 'variable' || !elementOf(value.type)) return value;
+    if (value.ir?.kind !== 'variable' || !isCollection(value.type)) return value;
     while (ts.isParenthesizedExpression(node)) node = node.expression;
     symbol ??= checker.getSymbolAtLocation(node);
     // Shared module data never changes, so the emitter copies it instead.
@@ -558,6 +569,9 @@ export function analyzeSource(source, program, project, { allowPackages = [] } =
     if (ts.isElementAccessExpression(node) && !node.questionDotToken) {
       const input = expression(node.expression, locals);
       const index = expression(node.argumentExpression, locals);
+      if (index.type === 'text' && dictOf(input.type)) {
+        return { type: dictRead(input.type), ir: { kind: 'dictget', input: input.ir, key: index.ir } };
+      }
       if (index.type === 'f64' && elementOf(input.type)) {
         return { type: optionalOf(elementOf(input.type)), ir: { kind: 'arrayat', input: input.ir, index: index.ir } };
       }
@@ -587,6 +601,19 @@ export function analyzeSource(source, program, project, { allowPackages = [] } =
       const contextual = checker.getContextualType(node);
       let type = contextual && valueType(contextual);
       if (definedOf(type)) type = definedOf(type);
+      if (dictOf(type)) {
+        const entries = node.properties.map(property => {
+          if (!ts.isPropertyAssignment(property)
+              || !(ts.isIdentifier(property.name) || ts.isStringLiteral(property.name) || ts.isNumericLiteral(property.name))) {
+            fail(property, 'dictionary literals support plain properties with literal keys only');
+          }
+          const key = ts.isNumericLiteral(property.name) ? String(Number(property.name.text)) : property.name.text;
+          if (key === '__proto__') fail(property, '__proto__ in an object literal sets the prototype; unsupported');
+          const value = coerce(owned(expression(property.initializer, locals), property.initializer), dictOf(type), property);
+          return { key: Array.from({ length: key.length }, (_, i) => key.charCodeAt(i)), value };
+        });
+        return { type, ir: { kind: 'dictliteral', type, entries } };
+      }
       if (!recordOf(type)) type = valueType(checker.getTypeAtLocation(node));
       const fields = recordFields(type);
       if (!fields) fail(node, 'object literal does not have a supported record type');
@@ -618,6 +645,14 @@ export function analyzeSource(source, program, project, { allowPackages = [] } =
       });
       if (given.size) fail([...given.values()][0], 'property is not part of the record type');
       return { type, ir: { kind: 'recordliteral', type, fields: values } };
+    }
+    if (ts.isPropertyAccessExpression(node) && !node.questionDotToken
+        && !(ts.isIdentifier(node.expression) && namespaceImports.has(checker.getSymbolAtLocation(node.expression)))
+        && dictOf(valueType(checker.getTypeAtLocation(node.expression)) ?? '')) {
+      const input = expression(node.expression, locals);
+      const key = node.name.text;
+      return { type: dictRead(input.type), ir: { kind: 'dictget', input: input.ir,
+        key: { kind: 'textliteral', units: Array.from({ length: key.length }, (_, i) => key.charCodeAt(i)) } } };
     }
     if (ts.isPropertyAccessExpression(node) && !node.questionDotToken
         && !(ts.isIdentifier(node.expression) && namespaceImports.has(checker.getSymbolAtLocation(node.expression)))
@@ -718,6 +753,9 @@ export function analyzeSource(source, program, project, { allowPackages = [] } =
       if (arithmetic.has(operator)) return pair(left, right, 'f64', arithmetic.get(operator));
       if (bitwise.has(operator)) return pair(left, right, 'f64', bitwise.get(operator));
       if (comparison.has(operator)) return pair(left, right, 'f64', comparison.get(operator), 'bool');
+      if (operator === K.QuestionQuestionToken && definedOf(left.type) && right.type === left.type) {
+        return { type: left.type, ir: { kind: 'bytefallback', left: left.ir, right: right.ir } };
+      }
       if (operator === K.QuestionQuestionToken && definedOf(left.type)) {
         const defined = definedOf(left.type);
         return { type: defined, ir: { kind: 'bytefallback', left: left.ir, right: coerce(right, defined, node.right) } };
@@ -800,6 +838,12 @@ export function analyzeSource(source, program, project, { allowPackages = [] } =
             ir: { kind: 'text' + name.toLowerCase(),
               input: input.ir, args: args.map(arg => arg.ir) } };
         }
+      }
+      if (ts.isPropertyAccessExpression(target) && !target.questionDotToken && ts.isIdentifier(target.expression)
+          && target.expression.text === 'Object' && builtin(target.expression)
+          && ['keys', 'values'].includes(target.name.text) && args.length === 1 && dictOf(args[0].type)) {
+        const kind = target.name.text === 'keys' ? 'dictkeys' : 'dictvalues';
+        return { type: kind === 'dictkeys' ? arrayOf('text') : arrayOf(dictOf(args[0].type)), ir: { kind, input: args[0].ir } };
       }
       if (ts.isPropertyAccessExpression(target) && !target.questionDotToken
           && ts.isIdentifier(target.expression) && target.expression.text === 'Math') {
@@ -902,9 +946,10 @@ export function analyzeSource(source, program, project, { allowPackages = [] } =
       }
       if (expr.type === 'bytes' && mutable) fail(decl, 'mutable Uint8Array bindings are not supported');
       if (expr.type === 'dataview' && mutable) fail(decl, 'mutable DataView bindings are not supported');
-      if (elementOf(expr.type)) {
-        if (!ts.isArrayLiteralExpression(decl.initializer) && !ts.isCallExpression(decl.initializer)) {
-          fail(decl, 'an array local must own a fresh array literal or call result; aliasing is unsupported');
+      if (isCollection(expr.type)) {
+        const init = stripAssertions(decl.initializer);
+        if (!ts.isArrayLiteralExpression(init) && !ts.isObjectLiteralExpression(init) && !ts.isCallExpression(init)) {
+          fail(decl, 'an array or dictionary local must own a fresh literal or call result; aliasing is unsupported');
         }
         const local = bindLocal(decl.name, { type: expr.type, mutable: false }, locals);
         const pushed = pushedArrays.has(checker.getSymbolAtLocation(decl.name));
@@ -952,6 +997,20 @@ export function analyzeSource(source, program, project, { allowPackages = [] } =
     }
     if (!ts.isBinaryExpression(update)) fail(statement, 'unsupported statement: ' + K[statement.kind]);
     const { left, right, operatorToken } = update;
+    if (operatorToken.kind === K.EqualsToken && (ts.isElementAccessExpression(left) || ts.isPropertyAccessExpression(left))
+        && !left.questionDotToken && ts.isIdentifier(left.expression)) {
+      const symbol = checker.getSymbolAtLocation(left.expression);
+      const local = symbol && locals.get(symbol);
+      if (dictOf(local?.type)) {
+        if (local.parameter) fail(left, 'dictionary parameters are borrowed read-only; copy into a local first');
+        const key = ts.isPropertyAccessExpression(left)
+          ? { kind: 'textliteral', units: Array.from({ length: left.name.text.length }, (_, i) => left.name.text.charCodeAt(i)) }
+          : expression(left.argumentExpression, locals);
+        if (ts.isElementAccessExpression(left) && key.type !== 'text') fail(left, 'dictionary keys must be strings');
+        return [{ kind: 'dictset', name: local.name, key: key.ir ?? key,
+          value: coerce(owned(expression(right, locals), right), dictOf(local.type), right) }];
+      }
+    }
     const op = assignment.get(operatorToken.kind);
     const local = ts.isIdentifier(left) && locals.get(checker.getSymbolAtLocation(left));
     if (!op || !local?.mutable) fail(left, 'assignment requires a mutable scalar let binding in this function');
@@ -1066,6 +1125,12 @@ export function analyzeSource(source, program, project, { allowPackages = [] } =
       if (ts.isCallExpression(node) && ts.isPropertyAccessExpression(node.expression)
           && node.expression.name.text === 'push' && ts.isIdentifier(node.expression.expression)) {
         const symbol = checker.getSymbolAtLocation(node.expression.expression);
+        if (symbol) pushedArrays.add(symbol);
+      }
+      if (ts.isBinaryExpression(node) && node.operatorToken.kind === K.EqualsToken
+          && (ts.isElementAccessExpression(node.left) || ts.isPropertyAccessExpression(node.left))
+          && ts.isIdentifier(node.left.expression)) {
+        const symbol = checker.getSymbolAtLocation(node.left.expression);
         if (symbol) pushedArrays.add(symbol);
       }
       ts.forEachChild(node, scan);

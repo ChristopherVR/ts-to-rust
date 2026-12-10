@@ -50,6 +50,13 @@ pub(crate) enum Item {
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
+pub(crate) struct DictEntry {
+    pub key: Vec<u16>,
+    pub value: Expr,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub(crate) struct Parameter {
     pub name: String,
     #[serde(rename = "type")]
@@ -216,6 +223,25 @@ pub(crate) enum Expr {
         ty: Scalar,
         fields: Vec<Expr>,
     },
+    /// An object literal used as a string-keyed dictionary.
+    DictLiteral {
+        #[serde(rename = "type")]
+        ty: Scalar,
+        entries: Vec<DictEntry>,
+    },
+    /// `dict[key]` / `dict.key`: the value, or `undefined` (None) for a missing key.
+    DictGet {
+        input: Box<Expr>,
+        key: Box<Expr>,
+    },
+    /// `Object.keys(dict)`.
+    DictKeys {
+        input: Box<Expr>,
+    },
+    /// `Object.values(dict)`.
+    DictValues {
+        input: Box<Expr>,
+    },
     /// The last use of an owned local array, moved into a value such as a record field.
     Move {
         name: String,
@@ -261,6 +287,12 @@ pub(crate) enum Stmt {
         test: Option<Expr>,
         update: Vec<Stmt>,
         body: Vec<Stmt>,
+    },
+    /// `dict[key] = value` on an owned local dictionary, as a statement.
+    DictSet {
+        name: String,
+        key: Expr,
+        value: Expr,
     },
     /// `items.push(value)` on an owned local array, as a statement.
     Push {

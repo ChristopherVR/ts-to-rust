@@ -19,6 +19,7 @@ enum Def {
     Optional(Scalar),
     Array(Scalar),
     Record(String),
+    Dict(Scalar),
 }
 
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
@@ -81,6 +82,31 @@ impl Scalar {
         }
     }
 
+    pub(crate) fn dict(value: Self) -> Option<Self> {
+        match value.def() {
+            Def::Bytes | Def::DataView => None,
+            _ => Some(Self::intern(Def::Dict(value))),
+        }
+    }
+
+    /// The value type of a string-keyed dictionary.
+    pub(crate) fn dict_value(self) -> Option<Self> {
+        match self.def() {
+            Def::Dict(value) => Some(value),
+            _ => None,
+        }
+    }
+
+    /// Arrays, dictionaries and records: composite values with JavaScript reference identity.
+    pub(crate) fn is_composite(self) -> bool {
+        matches!(self.def(), Def::Array(_) | Def::Dict(_) | Def::Record(_))
+    }
+
+    /// Arrays and dictionaries: values that locals own exclusively and may mutate.
+    pub(crate) fn is_collection(self) -> bool {
+        matches!(self.def(), Def::Array(_) | Def::Dict(_))
+    }
+
     pub(crate) fn record(name: &str) -> Self {
         Self::intern(Def::Record(name.to_owned()))
     }
@@ -128,6 +154,7 @@ impl Scalar {
         match self.def() {
             Def::Array(element) => format!("&[{element}]"),
             Def::Record(name) => format!("&{name}"),
+            Def::Dict(value) => format!("&self::__tsr_dict::Dict<{value}>"),
             _ => self.to_string(),
         }
     }
@@ -151,6 +178,8 @@ impl Scalar {
                 };
                 if let Some(inner) = inner("array<") {
                     Self::array(Self::parse(inner)?)?
+                } else if let Some(inner) = inner("dict<") {
+                    Self::dict(Self::parse(inner)?)?
                 } else if let Some(inner) = inner("optional<") {
                     Self::optional(Self::parse(inner)?)?
                 } else {
@@ -186,6 +215,7 @@ impl fmt::Display for Scalar {
             Def::Optional(value) => write!(f, "::core::option::Option<{value}>"),
             Def::Array(element) => write!(f, "::std::vec::Vec<{element}>"),
             Def::Record(name) => f.write_str(&name),
+            Def::Dict(value) => write!(f, "self::__tsr_dict::Dict<{value}>"),
         }
     }
 }

@@ -40,6 +40,10 @@ impl<'a> Effects<'a> {
                     self.statements(body);
                 }
                 Stmt::Push { value, .. } => self.expression(value),
+                Stmt::DictSet { key, value, .. } => {
+                    self.expression(key);
+                    self.expression(value);
+                }
                 Stmt::ForOf { input, body, .. } => {
                     self.expression(input);
                     self.statements(body);
@@ -88,6 +92,10 @@ impl<'a> Effects<'a> {
             | Expr::ArrayAt {
                 input: left,
                 index: right,
+            }
+            | Expr::DictGet {
+                input: left,
+                key: right,
             } => {
                 self.expression(left);
                 self.expression(right);
@@ -122,6 +130,11 @@ impl<'a> Effects<'a> {
                     self.expression(replacement);
                 }
             }
+            Expr::DictLiteral { entries, .. } => {
+                for entry in entries {
+                    self.expression(&entry.value);
+                }
+            }
             Expr::TextFromCodes { args }
             | Expr::Extremum { args, .. }
             | Expr::ArrayLiteral { items: args, .. }
@@ -135,6 +148,8 @@ impl<'a> Effects<'a> {
             | Expr::Unwrap { value }
             | Expr::Some { value }
             | Expr::Field { input: value, .. }
+            | Expr::DictKeys { input: value }
+            | Expr::DictValues { input: value }
             | Expr::ByteLength { input: value }
             | Expr::TextLength { input: value } => self.expression(value),
             Expr::Literal { .. }
