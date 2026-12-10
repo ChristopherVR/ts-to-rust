@@ -1,4 +1,4 @@
-use crate::ir::{Expr, Item, Module, Stmt};
+use crate::ir::{Expr, Item, Module, Stmt, Target};
 use std::collections::{HashMap, HashSet};
 
 /// Which functions, function-typed parameters and closures can fail.
@@ -154,13 +154,23 @@ impl<'a> Effects<'a> {
                     self.expression(input);
                     self.callback(callback);
                 }
-                Stmt::Break | Stmt::Continue => {}
-                Stmt::Throw { message, .. } => {
+                Stmt::Break | Stmt::Continue | Stmt::Declare { .. } | Stmt::Unreachable => {}
+                Stmt::Throw { message: value, .. } | Stmt::ThrowObject { value } => {
                     self.fatal = true;
                     self.throws = true;
-                    self.expression(message);
+                    self.expression(value);
+                }
+                Stmt::Store { target, value } => {
+                    self.target(target);
+                    self.expression(value);
                 }
             }
+        }
+    }
+
+    fn target(&mut self, target: &'a Target) {
+        if let Target::Field { object, .. } = target {
+            self.expression(object);
         }
     }
 
@@ -191,6 +201,12 @@ impl<'a> Effects<'a> {
         match expr {
             Expr::Closure { .. } => self.closure(None, expr),
             Expr::FnRef { .. } => {}
+            Expr::ObjNew { fields, .. } => self.expressions(fields),
+            Expr::Load { target } => self.target(target),
+            Expr::Mutate { target, args, .. } => {
+                self.target(target);
+                self.expressions(args);
+            }
             Expr::Invoke { callee, args } => {
                 if let Some(name) = function_value_name(callee) {
                     self.invoked.push(name);
@@ -364,6 +380,7 @@ impl<'a> Effects<'a> {
             | Expr::IsUndefined { value, .. }
             | Expr::Unwrap { value }
             | Expr::Some { value }
+            | Expr::InstanceOf { value, .. }
             | Expr::Field { input: value, .. }
             | Expr::DictKeys { input: value }
             | Expr::MapCopy { input: value }

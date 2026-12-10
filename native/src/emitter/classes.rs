@@ -1,0 +1,786 @@
+//! Classes: objects with identity, shared through `Arc<RwLock<..>>` handles.
+//!
+//! Every class of one hierarchy has the Rust type of its root, `Root` (an alias of
+//! `self::__tsr_object::Handle<RootTsrObject>`), so upcasts and downcasts are free. The object
+//! is an enum with one variant per concrete class, holding the fields of the class's whole
+//! chain from the root down; `ref_x` / `mut_x` accessors reach a field in whichever variant
+//! holds it. Methods are module functions taking `this: &Root`; overridden methods dispatch
+//! through functions the front end writes with `instanceof` tests.
+//!
+//! Locking discipline: a lock is taken inside `Handle::with` / `Handle::with_mut` and released
+//! when the closure returns. Every value a write needs is evaluated into a temporary first, and
+//! a closure only clones, assigns or changes a field in place, so no lock is ever held across a
+//! call or across the evaluation of another expression.
+
+use super::{ClassInfo, Emitter, Global, Result, Scopes, identifier, invalid, standardized_name};
+use crate::ir::{Expr, Module, Mutation, Scalar, Target};
+use std::collections::{HashMap, HashSet};
+use std::fmt::Write as _;
+
+/// A resolved load or store target: the statements that evaluate the object, the receiver
+/// expression whose `with` / `with_mut` locks it, the field's type, and the accessor suffix
+/// (None for a static field, whose cell holds the value itself).
+struct Place {
+    prelude: Vec<String>,
+    receiver: String,
+    ty: Scalar,
+    accessor: Option<String>,
+}
+
+impl<'m> Emitter<'m> {
+    /// Validates the class table: unique names, known bases without cycles, field types, and
+    /// a Rust name for every field that is unique within its hierarchy.
+    #[allow(clippy::type_complexity)]
+    pub(super) fn classes(
+        module: &'m Module,
+        globals: &HashMap<&'m str, Global<'m>>,
+    ) -> Result<(HashMap<&'m str, ClassInfo<'m>>, Vec<&'m str>)> {
+        let mut declared = HashMap::new();
+        let mut order = Vec::new();
+        for class in &module.classes {
+            identifier(&class.name)?;
+            if Scalar::parse(&format!("class<{}>", class.name)).is_none()
+                || globals.contains_key(class.name.as_str())
+                || class.name.starts_with("__tsr")
+                || class.name.ends_with("TsrObject")
+                || module
+                    .records
+                    .iter()
+                    .any(|record| record.name == class.name)
+            {
+                return invalid(format!(
+                    "invalid or conflicting class name {:?}",
+                    class.name
+                ));
+            }
+            if declared.insert(class.name.as_str(), class).is_some() {
+                return invalid(format!("duplicate class {:?}", class.name));
+            }
+            order.push(class.name.as_str());
+        }
+        // Each class's chain, root first.
+        let mut chains = HashMap::new();
+        for class in &module.classes {
+            let mut chain = vec![class];
+            let mut current = class;
+            while let Some(base) = &current.base {
+                let Some(next) = declared.get(base.as_str()) else {
+                    return invalid(format!("class {} extends unknown class {base}", class.name));
+                };
+                if chain.iter().any(|known| known.name == next.name) {
+                    return invalid(format!("class {} extends itself", class.name));
+                }
+                chain.push(next);
+                current = next;
+            }
+            chain.reverse();
+            if chain.iter().skip(1).any(|link| link.error) {
+                return invalid("only a root class can describe thrown errors");
+            }
+            chains.insert(class.name.as_str(), chain);
+        }
+        // Rust field names, unique within each hierarchy.
+        let mut emitted_fields: HashMap<(&str, &str), String> = HashMap::new();
+        let mut seen: HashMap<&str, HashSet<String>> = HashMap::new();
+        let mut ir_names: HashMap<&str, HashSet<&str>> = HashMap::new();
+        for class in &module.classes {
+            let root = chains[class.name.as_str()][0].name.as_str();
+            for field in &class.fields {
+                if matches!(field.ty, Scalar::Bytes | Scalar::DataView) {
+                    return invalid("class fields cannot hold borrowed byte views");
+                }
+                if field.ty.has_function() {
+                    return invalid("class fields cannot hold functions");
+                }
+                if field.name.is_empty()
+                    || !field
+                        .name
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b == b'_')
+                {
+                    return invalid(format!("invalid field name {:?}", field.name));
+                }
+                if !ir_names.entry(root).or_default().insert(&field.name) {
+                    return invalid(format!(
+                        "field {} is declared twice in the {root} hierarchy",
+                        field.name
+                    ));
+                }
+                let names = seen.entry(root).or_default();
+                let mut emitted = standardized_name(&field.name, false);
+                while !names.insert(emitted.clone()) {
+                    emitted.push('_');
+                }
+                emitted_fields.insert((class.name.as_str(), field.name.as_str()), emitted);
+            }
+        }
+        let mut classes = HashMap::new();
+        for class in &module.classes {
+            let chain = &chains[class.name.as_str()];
+            let fields = chain
+                .iter()
+                .flat_map(|link| {
+                    link.fields.iter().map(|field| {
+                        (
+                            field,
+                            emitted_fields[&(link.name.as_str(), field.name.as_str())].clone(),
+                        )
+                    })
+                })
+                .collect();
+            classes.insert(
+                class.name.as_str(),
+                ClassInfo {
+                    root: chain[0].name.clone(),
+                    base: class.base.as_deref(),
+                    is_abstract: class.is_abstract,
+                    error: class.error,
+                    chain: fields,
+                },
+            );
+        }
+        for info in classes.values() {
+            if info.error
+                && !["name", "message"].iter().all(|name| {
+                    info.chain
+                        .iter()
+                        .any(|(field, _)| field.name == *name && field.ty == Scalar::Text)
+                })
+            {
+                return invalid("the Error root class needs text fields name and message");
+            }
+        }
+        Ok((classes, order))
+    }
+
+    /// Whether `class` is `ancestor` or extends it.
+    fn extends(&self, class: &str, ancestor: &str) -> bool {
+        let mut current = Some(class);
+        while let Some(name) = current {
+            if name == ancestor {
+                return true;
+            }
+            current = self.classes.get(name).and_then(|info| info.base);
+        }
+        false
+    }
+
+    /// The concrete classes of a hierarchy, in declaration order.
+    fn variants(&self, root: &str) -> Vec<&'m str> {
+        self.class_order
+            .iter()
+            .copied()
+            .filter(|name| {
+                let info = &self.classes[name];
+                info.root == root && !info.is_abstract
+            })
+            .collect()
+    }
+
+    /// A field of a hierarchy by its IR name: its type, Rust name, and declaring class.
+    fn class_field(&self, root: &str, name: &str) -> Result<(Scalar, String, &'m str)> {
+        for class in &self.class_order {
+            let info = &self.classes[class];
+            if info.root != root {
+                continue;
+            }
+            let own = info.chain.len() - info.base.map_or(0, |base| self.classes[base].chain.len());
+            if let Some((field, emitted)) = info.chain[info.chain.len() - own..]
+                .iter()
+                .find(|(field, _)| field.name == name)
+            {
+                return Ok((field.ty, emitted.clone(), class));
+            }
+        }
+        invalid(format!("class {root} has no field {name}"))
+    }
+
+    /// The handle types, object enums and field accessors of every hierarchy.
+    pub(super) fn class_types(&self) -> Result<()> {
+        let mut roots: Vec<&str> = Vec::new();
+        for name in &self.class_order {
+            let root = self.classes[name].root.as_str();
+            if !roots.contains(&root) {
+                roots.push(root);
+            }
+        }
+        for name in &self.class_order {
+            for (field, _) in &self.classes[name].chain {
+                self.check_type(field.ty, &mut Vec::new())?;
+            }
+        }
+        let mut text = String::new();
+        for root in roots {
+            let object = format!("{root}TsrObject");
+            writeln!(
+                text,
+                "\n/// A shared handle to an instance of a class in the `{root}` hierarchy.\npub type {root} = self::__tsr_object::Handle<{object}>;"
+            )
+            .expect("writing to a String");
+            for name in &self.class_order {
+                if *name != root && self.classes[name].root == root {
+                    writeln!(text, "#[allow(dead_code)]\npub type {name} = {root};")
+                        .expect("writing to a String");
+                }
+            }
+            let variants = self.variants(root);
+            writeln!(
+                text,
+                "\n/// Instances of the `{root}` hierarchy: one variant per concrete class, holding the\n/// fields of its chain from the root down.\n#[allow(dead_code, clippy::large_enum_variant)]\npub enum {object} {{"
+            )
+            .expect("writing to a String");
+            for variant in &variants {
+                let fields = &self.classes[variant].chain;
+                if fields.is_empty() {
+                    writeln!(text, "    {variant} {{}},").expect("writing to a String");
+                    continue;
+                }
+                writeln!(text, "    {variant} {{").expect("writing to a String");
+                for (field, emitted) in fields {
+                    writeln!(text, "        {emitted}: {},", field.ty)
+                        .expect("writing to a String");
+                }
+                writeln!(text, "    }},").expect("writing to a String");
+            }
+            text.push_str("}\n");
+            let mut accessors = String::new();
+            for name in &self.class_order {
+                let info = &self.classes[name];
+                if info.root != root {
+                    continue;
+                }
+                let inherited = info.base.map_or(0, |base| self.classes[base].chain.len());
+                for (field, emitted) in &info.chain[inherited..] {
+                    let holders = variants
+                        .iter()
+                        .filter(|variant| self.extends(variant, name))
+                        .map(|variant| format!("Self::{variant} {{ {emitted}, .. }}"))
+                        .collect::<Vec<_>>();
+                    for (prefix, reference) in [("ref", "&"), ("mut", "&mut ")] {
+                        let receiver = if prefix == "ref" {
+                            "&self"
+                        } else {
+                            "&mut self"
+                        };
+                        let body = if variants.is_empty() {
+                            "match *self {}".to_owned()
+                        } else if holders.is_empty() {
+                            format!(
+                                "::core::unreachable!(\"no concrete class holds field {}\")",
+                                field.name
+                            )
+                        } else {
+                            let other = if holders.len() == variants.len() {
+                                String::new()
+                            } else {
+                                format!(
+                                    "\n            _ => ::core::unreachable!(\"field {} of another class\"),",
+                                    field.name
+                                )
+                            };
+                            format!(
+                                "match self {{\n            {} => {emitted},{other}\n        }}",
+                                holders.join(" | ")
+                            )
+                        };
+                        writeln!(
+                            accessors,
+                            "    pub fn {prefix}_{emitted}({receiver}) -> {reference}{} {{\n        {body}\n    }}",
+                            field.ty
+                        )
+                        .expect("writing to a String");
+                    }
+                }
+            }
+            if !accessors.is_empty() {
+                writeln!(
+                    text,
+                    "\n#[allow(dead_code, clippy::match_single_binding)]\nimpl {object} {{\n{accessors}}}"
+                )
+                .expect("writing to a String");
+            }
+        }
+        self.output.borrow_mut().push_str(&text);
+        Ok(())
+    }
+
+    /// `static NAME: LazyLock<Handle<T>>` for a static class field.
+    pub(super) fn static_item(
+        &self,
+        name: &str,
+        ty: Scalar,
+        exported: bool,
+        value: &Expr,
+        scope: &Scopes,
+    ) -> Result<()> {
+        self.check_type(ty, &mut Vec::new())?;
+        if matches!(ty, Scalar::Bytes | Scalar::DataView) || ty.has_function() {
+            return invalid("static fields cannot hold byte views or functions");
+        }
+        let value = self
+            .owned_value(value, scope)?
+            .expect(ty, "static field initializer")?;
+        let emitted = &self.emitted_globals[name];
+        writeln!(
+            self.output.borrow_mut(),
+            "\n{}static {emitted}: ::std::sync::LazyLock<self::__tsr_object::Handle<{ty}>> = ::std::sync::LazyLock::new(|| self::__tsr_object::Handle::new({value}));",
+            super::visibility(exported)
+        )
+        .expect("writing to a String cannot fail");
+        Ok(())
+    }
+
+    /// The object (or static cell) a target names, evaluated once.
+    fn place_of(&self, target: &Target, scope: &Scopes) -> Result<Place> {
+        match target {
+            Target::Static { name } => match self.globals.get(name.as_str()) {
+                Some(Global::Static(ty)) => Ok(Place {
+                    prelude: Vec::new(),
+                    receiver: self.emitted_globals[name.as_str()].clone(),
+                    ty: *ty,
+                    accessor: None,
+                }),
+                _ => invalid(format!("unknown static field {name}")),
+            },
+            Target::Field { object, field } => {
+                let ty = self.expression_type(object, scope)?;
+                let Some(root) = ty.class_name() else {
+                    return invalid(format!("field {field} read from non-object {ty}"));
+                };
+                let (field_ty, emitted, _) = self.class_field(&root, field)?;
+                let (prelude, receiver) = match self.place(object, scope)? {
+                    Some((place, _)) => (Vec::new(), place),
+                    None => {
+                        let temp = self.fresh_local_name("__tsr_object", scope);
+                        let value = self.expression(object, scope)?.rust;
+                        (vec![format!("let {temp} = {value};")], temp)
+                    }
+                };
+                Ok(Place {
+                    prelude,
+                    receiver,
+                    ty: field_ty,
+                    accessor: Some(emitted),
+                })
+            }
+        }
+    }
+
+    /// A read of a field: `object.with(|o| o.ref_x().clone())`.
+    pub(super) fn load(&self, target: &Target, scope: &Scopes) -> Result<(Scalar, String)> {
+        let place = self.place_of(target, scope)?;
+        let copy = |value: &str| {
+            if place.ty.is_owned() {
+                format!("{value}.clone()")
+            } else {
+                format!("*{value}")
+            }
+        };
+        let read = match &place.accessor {
+            Some(field) => format!(
+                "{}.with(|o| {})",
+                place.receiver,
+                copy(&format!("o.ref_{field}()"))
+            ),
+            None => format!("{}.with(|v| {})", place.receiver, copy("v")),
+        };
+        Ok((place.ty, wrap_prelude(&place.prelude, read)))
+    }
+
+    /// `object.with(|o| o.ref_x().len() as f64)`: the length of a field's array, string or
+    /// collection read under the lock instead of copying the value out.
+    pub(super) fn load_len(&self, target: &Target, method: &str, scope: &Scopes) -> Result<String> {
+        let place = self.place_of(target, scope)?;
+        let read = match &place.accessor {
+            Some(field) => format!("{}.with(|o| o.ref_{field}().{method})", place.receiver),
+            None => format!("{}.with(|v| v.{method})", place.receiver),
+        };
+        Ok(wrap_prelude(&place.prelude, read))
+    }
+
+    /// `object.items[i]`: the element read under the lock instead of copying the whole array.
+    /// The index is evaluated first, as JavaScript does once it has the array.
+    pub(super) fn load_at(
+        &self,
+        target: &Target,
+        index: &Expr,
+        module: &str,
+        scope: &Scopes,
+    ) -> Result<String> {
+        let mut place = self.place_of(target, scope)?;
+        let index = self
+            .expression(index, scope)?
+            .expect(Scalar::F64, "array index")?;
+        let temp = self.fresh_local_name("__tsr_index", scope);
+        place.prelude.push(format!("let {temp} = {index};"));
+        let read = match &place.accessor {
+            Some(field) => format!(
+                "{}.with(|o| self::{module}::at(o.ref_{field}().as_slice(), {temp}))",
+                place.receiver
+            ),
+            None => format!(
+                "{}.with(|v| self::{module}::at(v.as_slice(), {temp}))",
+                place.receiver
+            ),
+        };
+        Ok(wrap_prelude(&place.prelude, read))
+    }
+
+    /// `object.x = value`: the value is evaluated first, then written under a brief lock.
+    pub(super) fn store(&self, target: &Target, value: &Expr, scope: &Scopes) -> Result<String> {
+        let mut place = self.place_of(target, scope)?;
+        let rendered = self
+            .owned_value(value, scope)?
+            .expect(place.ty, "stored value")?;
+        let simple = matches!(
+            value,
+            Expr::Literal { .. } | Expr::TextLiteral { .. } | Expr::Undefined { .. }
+        ) || matches!(value, Expr::Variable { name } if scope.get(name).is_some());
+        let value = if simple {
+            rendered
+        } else {
+            let temp = self.fresh_local_name("__tsr_value", scope);
+            place.prelude.push(format!("let {temp} = {rendered};"));
+            temp
+        };
+        let write = match &place.accessor {
+            Some(field) => format!(
+                "{}.with_mut(|o| *o.mut_{field}() = {value})",
+                place.receiver
+            ),
+            None => format!("{}.with_mut(|v| *v = {value})", place.receiver),
+        };
+        Ok(if place.prelude.is_empty() {
+            format!("{write};")
+        } else {
+            format!("{{ {} {write}; }}", place.prelude.join(" "))
+        })
+    }
+
+    /// An in-place change of a collection held in a field: arguments first, then one lock.
+    pub(super) fn mutate(
+        &self,
+        target: &Target,
+        op: Mutation,
+        args: &[Expr],
+        scope: &Scopes,
+    ) -> Result<(Scalar, String)> {
+        let mut place = self.place_of(target, scope)?;
+        let ty = place.ty;
+        let mut temps = Vec::new();
+        let mut temp = |rust: String, place: &mut Place| {
+            let name = self.fresh_local_name(&format!("__tsr_arg{}", temps.len()), scope);
+            place.prelude.push(format!("let {name} = {rust};"));
+            temps.push(name.clone());
+            name
+        };
+        let (result, call) = match (op, args) {
+            (Mutation::Push, [_, ..]) => {
+                // Every value is evaluated before any is pushed, as JavaScript does.
+                let Some(element) = ty.element() else {
+                    return invalid("push requires an array field");
+                };
+                let mut values = Vec::new();
+                for value in args {
+                    let value = self
+                        .owned_value(value, scope)?
+                        .expect(element, "pushed element")?;
+                    values.push(temp(value, &mut place));
+                }
+                match values.as_slice() {
+                    [value] => (Scalar::Void, format!("push({value})")),
+                    _ => (Scalar::Void, format!("extend([{}])", values.join(", "))),
+                }
+            }
+            (Mutation::Set, [key, value]) => {
+                let (Some(key_ty), Some(value_ty)) = (ty.map_key(), ty.map_value()) else {
+                    return invalid("set requires a Map field");
+                };
+                let key = self.expression(key, scope)?.expect(key_ty, "Map key")?;
+                let key = temp(key, &mut place);
+                let value = self
+                    .owned_value(value, scope)?
+                    .expect(value_ty, "Map value")?;
+                let value = temp(value, &mut place);
+                (Scalar::Void, format!("set({key}, {value});"))
+            }
+            (Mutation::Add, [value]) => {
+                let Some(key_ty) = ty.map_key().filter(|_| ty.is_set()) else {
+                    return invalid("add requires a Set field");
+                };
+                let value = self.expression(value, scope)?.expect(key_ty, "Set value")?;
+                let value = temp(value, &mut place);
+                (Scalar::Void, format!("add({value});"))
+            }
+            (Mutation::Delete, [key]) => {
+                let Some(key_ty) = ty.map_key() else {
+                    return invalid("delete requires a Map or Set field");
+                };
+                let key = self.expression(key, scope)?.expect(key_ty, "Map key")?;
+                let key = temp(key, &mut place);
+                let query = if key_ty == Scalar::Text {
+                    format!("{key}.as_slice()")
+                } else {
+                    format!("&{key}")
+                };
+                (Scalar::Bool, format!("delete({query})"))
+            }
+            (Mutation::Clear, []) => {
+                if ty.map_key().is_none() {
+                    return invalid("clear requires a Map or Set field");
+                }
+                (Scalar::Void, "clear()".to_owned())
+            }
+            (Mutation::DictSet, [key, value]) => {
+                let Some(value_ty) = ty.dict_value() else {
+                    return invalid("keyed assignment requires a dictionary field");
+                };
+                let key = self
+                    .expression(key, scope)?
+                    .expect(Scalar::Text, "dictionary key")?;
+                let key = temp(key, &mut place);
+                let value = self
+                    .owned_value(value, scope)?
+                    .expect(value_ty, "dictionary value")?;
+                let value = temp(value, &mut place);
+                (Scalar::Void, format!("set({key}, {value})"))
+            }
+            _ => return invalid("unsupported in-place change of a field"),
+        };
+        let target = match &place.accessor {
+            Some(field) => format!("o.mut_{field}()"),
+            None => "v".to_owned(),
+        };
+        let binding = if place.accessor.is_some() { "o" } else { "v" };
+        let change = if call.ends_with(';') {
+            format!(
+                "{}.with_mut(|{binding}| {{ {target}.{call} }})",
+                place.receiver
+            )
+        } else {
+            format!("{}.with_mut(|{binding}| {target}.{call})", place.receiver)
+        };
+        Ok((result, wrap_prelude(&place.prelude, change)))
+    }
+
+    /// `Handle::new(Root::Class { .. })`: a new object of a concrete class.
+    pub(super) fn object_new(
+        &self,
+        class: &str,
+        fields: &[Expr],
+        scope: &Scopes,
+    ) -> Result<(Scalar, String)> {
+        let Some(info) = self.classes.get(class) else {
+            return invalid(format!("unknown class {class}"));
+        };
+        if info.is_abstract {
+            return invalid(format!(
+                "cannot create an instance of abstract class {class}"
+            ));
+        }
+        if info.chain.len() != fields.len() {
+            return invalid(format!("class {class} needs a value for every field"));
+        }
+        let values = info
+            .chain
+            .iter()
+            .zip(fields)
+            .map(|((field, emitted), value)| {
+                let value = self
+                    .owned_value(value, scope)?
+                    .expect(field.ty, "object field")?;
+                Ok(if value == *emitted {
+                    value
+                } else {
+                    format!("{emitted}: {value}")
+                })
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let root = &info.root;
+        let body = if values.is_empty() {
+            "{}".to_owned()
+        } else {
+            format!("{{ {} }}", values.join(", "))
+        };
+        Ok((
+            Scalar::class(root),
+            format!("self::__tsr_object::Handle::new({root}TsrObject::{class} {body})"),
+        ))
+    }
+
+    /// `value instanceof class`, reading the object's variant under a brief lock.
+    pub(super) fn instance_of(&self, value: &Expr, class: &str, scope: &Scopes) -> Result<String> {
+        let ty = self.expression_type(value, scope)?;
+        let (handle, optional) = match ty.defined() {
+            Some(inner) => (inner, true),
+            None => (ty, false),
+        };
+        let Some(root) = handle.class_name() else {
+            return invalid("instanceof requires an object");
+        };
+        let Some(info) = self.classes.get(class) else {
+            return invalid(format!("unknown class {class}"));
+        };
+        let variants = self.variants(&root);
+        let matching = if info.root == root {
+            variants
+                .iter()
+                .filter(|variant| self.extends(variant, class))
+                .map(|variant| format!("{root}TsrObject::{variant} {{ .. }}"))
+                .collect::<Vec<_>>()
+        } else {
+            Vec::new()
+        };
+        let test = if matching.is_empty() {
+            "|_| false".to_owned()
+        } else if matching.len() == variants.len() {
+            "|_| true".to_owned()
+        } else {
+            format!("|o| ::core::matches!(o, {})", matching.join(" | "))
+        };
+        if optional {
+            let input = match self.place(value, scope)? {
+                Some((place, _)) => format!("{place}.as_ref()"),
+                None => format!(
+                    "{}.as_ref()",
+                    self.render_expression(value, scope, true)?.rust
+                ),
+            };
+            return Ok(format!("{input}.is_some_and(|object| object.with({test}))"));
+        }
+        let receiver = match self.place(value, scope)? {
+            Some((place, _)) => place,
+            None => self.render_expression(value, scope, true)?.rust,
+        };
+        Ok(format!("{receiver}.with({test})"))
+    }
+
+    /// `a === b` on objects: identity, not contents.
+    pub(super) fn identity(
+        &self,
+        left: &Expr,
+        right: &Expr,
+        negate: bool,
+        scope: &Scopes,
+    ) -> Result<String> {
+        let ty = self.expression_type(left, scope)?;
+        if self.expression_type(right, scope)? != ty {
+            return invalid("identity comparison of different types");
+        }
+        let not = if negate { "!" } else { "" };
+        if ty.is_class() {
+            let left = self.record_borrow(left, scope)?;
+            let right = self.record_borrow(right, scope)?;
+            return Ok(format!(
+                "{not}self::__tsr_object::Handle::same({left}, {right})"
+            ));
+        }
+        let side = |value: &Expr| -> Result<String> {
+            Ok(match self.place(value, scope)? {
+                Some((place, _)) => format!("{place}.as_ref()"),
+                None => format!(
+                    "{}.as_ref()",
+                    self.render_expression(value, scope, true)?.rust
+                ),
+            })
+        };
+        Ok(format!(
+            "{not}::core::cmp::PartialEq::eq(&{}, &{})",
+            side(left)?,
+            side(right)?
+        ))
+    }
+
+    /// `Err(Error::object(name, message, object))` for `throw object`.
+    pub(super) fn thrown_object(&self, value: &Expr, scope: &Scopes) -> Result<String> {
+        if !self.current_fallible.get() || !self.throws {
+            return invalid("throw outside a fallible function");
+        }
+        let ty = self.expression_type(value, scope)?;
+        let Some(root) = ty.class_name() else {
+            return invalid("only objects of classes extending Error can be thrown");
+        };
+        if !self
+            .classes
+            .get(root.as_str())
+            .is_some_and(|info| info.error)
+        {
+            return invalid("only objects of classes extending Error can be thrown");
+        }
+        let (_, name, _) = self.class_field(&root, "name")?;
+        let (_, message, _) = self.class_field(&root, "message")?;
+        let value = self.expression(value, scope)?.rust;
+        let temp = self.fresh_local_name("__tsr_thrown", scope);
+        Ok(format!(
+            "::core::result::Result::Err({{ let {temp} = {value}; self::__tsr_error::Error::object({temp}.with(|o| o.ref_{name}().clone()), {temp}.with(|o| o.ref_{message}().clone()), {temp}) }})"
+        ))
+    }
+}
+
+fn wrap_prelude(prelude: &[String], value: String) -> String {
+    if prelude.is_empty() {
+        value
+    } else {
+        format!("{{ {} {value} }}", prelude.join(" "))
+    }
+}
+
+/// The runtime of shared objects.
+pub(super) const OBJECT_MODULE: &str = r#"
+pub mod __tsr_object {
+    //! Class instances: objects with JavaScript reference identity behind `Arc<RwLock<..>>`
+    //! handles (`Send + Sync`). Copies of a handle alias one object. A lock is held only inside
+    //! `with` / `with_mut`, for a field read, write or in-place change, never across a call.
+    //! Reference cycles between objects are not collected yet: they leak.
+    #![allow(dead_code)]
+
+    pub struct Handle<T>(::std::sync::Arc<::std::sync::RwLock<T>>);
+
+    impl<T> Handle<T> {
+        pub fn new(value: T) -> Self {
+            Self(::std::sync::Arc::new(::std::sync::RwLock::new(value)))
+        }
+
+        /// Reads the object under a shared lock released when `read` returns.
+        pub fn with<R>(&self, read: impl FnOnce(&T) -> R) -> R {
+            read(&self.0.read().unwrap_or_else(::std::sync::PoisonError::into_inner))
+        }
+
+        /// Changes the object under an exclusive lock released when `write` returns.
+        pub fn with_mut<R>(&self, write: impl FnOnce(&mut T) -> R) -> R {
+            write(&mut self.0.write().unwrap_or_else(::std::sync::PoisonError::into_inner))
+        }
+
+        /// JavaScript `===` on objects: the same object.
+        pub fn same(&self, other: &Self) -> bool {
+            ::std::sync::Arc::ptr_eq(&self.0, &other.0)
+        }
+
+        /// A reference that does not keep the object alive: the hook for back-pointers once a
+        /// cycle collector lands.
+        pub fn downgrade(&self) -> ::std::sync::Weak<::std::sync::RwLock<T>> {
+            ::std::sync::Arc::downgrade(&self.0)
+        }
+    }
+
+    impl<T> ::core::clone::Clone for Handle<T> {
+        fn clone(&self) -> Self {
+            Self(::std::sync::Arc::clone(&self.0))
+        }
+    }
+
+    impl<T> ::core::cmp::PartialEq for Handle<T> {
+        fn eq(&self, other: &Self) -> bool {
+            self.same(other)
+        }
+    }
+
+    impl<T> ::core::cmp::Eq for Handle<T> {}
+
+    impl<T> ::core::fmt::Debug for Handle<T> {
+        fn fmt(&self, f: &mut ::core::fmt::Formatter<'_>) -> ::core::fmt::Result {
+            write!(f, "[object {:p}]", ::std::sync::Arc::as_ptr(&self.0))
+        }
+    }
+}
+"#;

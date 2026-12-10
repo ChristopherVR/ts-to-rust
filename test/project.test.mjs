@@ -43,7 +43,7 @@ test('reports distinct skipped, unsupported, unresolved, and emitter failures', 
     'tsconfig.json': { include: ['src/**/*'], exclude: ['src/excluded.ts'], compilerOptions },
     'src/ok.ts': 'export const two: number = 2;',
     'src/needed.ts': 'import { answer } from "./missing"; export const n: number = answer;',
-    'src/classes.ts': 'export class Example {}',
+    'src/classes.ts': 'export class Example<T> { value?: T }',
     'src/excluded.ts': 'export const one: number = 1;',
   });
   const report = auditProjects([join(root, 'tsconfig.json')], () => { throw new Error('sample emitter failure'); });
@@ -74,7 +74,7 @@ test('does not confuse a package declaration with a complete runtime dependency'
 test('CLI writes only a report on a blocked mixed project', t => {
   const root = fixture(t, {
     'tsconfig.json': { include: ['*.ts'], compilerOptions },
-    'index.ts': 'export class Example {}',
+    'index.ts': 'export class Example<T> { value?: T }',
     'previous.rs': 'do not overwrite\n',
   });
   const result = spawnSync(process.execPath, [resolve('bin/ts-to-rust.mjs'), 'project', '--project', 'tsconfig.json',

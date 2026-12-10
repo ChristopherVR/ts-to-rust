@@ -1,3 +1,5 @@
+mod classes;
+
 use crate::CompileError;
 use crate::effects::fallible_functions;
 use crate::ir::RegexOp;
@@ -26,6 +28,18 @@ enum Global<'m> {
         params: &'m [Parameter],
         result: Scalar,
     },
+    /// A static class field: a shared cell.
+    Static(Scalar),
+}
+
+/// A class: its hierarchy's root, and the fields of its chain from the root down.
+struct ClassInfo<'m> {
+    root: String,
+    base: Option<&'m str>,
+    is_abstract: bool,
+    error: bool,
+    /// Every field an instance of this class holds, root fields first, with its Rust name.
+    chain: Vec<(&'m Field, String)>,
 }
 
 struct Rendered {
@@ -119,6 +133,14 @@ pub(crate) struct Emitter<'m> {
     function_locals: RefCell<HashMap<String, FunctionLocal>>,
     /// Per enclosing closure, innermost last: the locals it captures (it cannot move them).
     captured: RefCell<Vec<HashSet<String>>>,
+    /// Classes by name.
+    classes: HashMap<&'m str, ClassInfo<'m>>,
+    /// Class names in declaration order.
+    class_order: Vec<&'m str>,
+    /// Locals declared without a value (fields under construction), by emitted name.
+    declared: RefCell<HashSet<String>>,
+    /// The current function declares such locals.
+    declares: std::cell::Cell<bool>,
 }
 
 /// How a function-valued local is held in Rust.
@@ -182,6 +204,9 @@ impl<'m> Emitter<'m> {
                         result: *result,
                     },
                 ),
+                Item::Static {
+                    name, exported, ty, ..
+                } => (name, exported, Global::Static(*ty)),
             };
             identifier(name)?;
             if globals.insert(name.as_str(), global).is_some() {
@@ -192,12 +217,13 @@ impl<'m> Emitter<'m> {
         if !has_exports {
             return invalid("module has no exported item");
         }
+        let (classes, class_order) = Self::classes(module, &globals)?;
         let mut emitted_globals = HashMap::new();
         let mut used_names: HashSet<String> =
             globals.keys().map(|name| (*name).to_owned()).collect();
         for item in &module.items {
             let (name, is_const) = match item {
-                Item::Constant { name, .. } => (name, true),
+                Item::Constant { name, .. } | Item::Static { name, .. } => (name, true),
                 Item::Function { name, .. } => (name, false),
             };
             let mut emitted = standardized_name(name, is_const);
@@ -215,6 +241,10 @@ impl<'m> Emitter<'m> {
             if Scalar::parse(&format!("record<{}>", record.name)).is_none()
                 || used_names.contains(&record.name)
                 || record.name.starts_with("__tsr")
+                || classes.contains_key(record.name.as_str())
+                || class_order
+                    .iter()
+                    .any(|class| record.name == format!("{class}TsrObject"))
             {
                 return invalid(format!(
                     "invalid or conflicting record name {:?}",
@@ -265,10 +295,15 @@ impl<'m> Emitter<'m> {
             fallible_closures: failing.closures,
             function_locals: RefCell::default(),
             captured: RefCell::default(),
+            classes,
+            class_order,
+            declared: RefCell::default(),
+            declares: std::cell::Cell::new(false),
         };
         for record in &module.records {
             emitter.record(&record.name, &mut Vec::new())?;
         }
+        emitter.class_types()?;
         for item in &module.items {
             emitter.item(item)?;
         }
@@ -280,14 +315,14 @@ impl<'m> Emitter<'m> {
             if let Some(decode) = emitter.decode_helper.get() {
                 writeln!(
                     emitter.output.borrow_mut(),
-                    "\nimpl ::core::convert::From<self::{decode}::TextDecodeError> for self::__tsr_error::Error {{\n    fn from(_: self::{decode}::TextDecodeError) -> Self {{\n        Self {{ name: \"TypeError\", message: \"The encoded data was not valid for encoding utf-8\".encode_utf16().collect() }}\n    }}\n}}"
+                    "\nimpl ::core::convert::From<self::{decode}::TextDecodeError> for self::__tsr_error::Error {{\n    fn from(_: self::{decode}::TextDecodeError) -> Self {{\n        Self::new(\"TypeError\", \"The encoded data was not valid for encoding utf-8\".encode_utf16().collect())\n    }}\n}}"
                 )
                 .expect("writing to a String cannot fail");
             }
             if let Some(view) = emitter.data_view_helper.get() {
                 writeln!(
                     emitter.output.borrow_mut(),
-                    "\nimpl ::core::convert::From<self::{view}::ReadError> for self::__tsr_error::Error {{\n    fn from(_: self::{view}::ReadError) -> Self {{\n        Self {{ name: \"RangeError\", message: \"Offset is outside the bounds of the DataView\".encode_utf16().collect() }}\n    }}\n}}"
+                    "\nimpl ::core::convert::From<self::{view}::ReadError> for self::__tsr_error::Error {{\n    fn from(_: self::{view}::ReadError) -> Self {{\n        Self::new(\"RangeError\", \"Offset is outside the bounds of the DataView\".encode_utf16().collect())\n    }}\n}}"
                 )
                 .expect("writing to a String cannot fail");
             }
@@ -332,6 +367,12 @@ impl<'m> Emitter<'m> {
                 return invalid("module binding conflicts with the dictionary helper");
             }
             emitter.dict_helper = true;
+        }
+        if emitter.output.borrow().contains("self::__tsr_object::") {
+            if emitter.uses_global_name("__tsr_object") {
+                return invalid("module binding conflicts with the object helper");
+            }
+            emitter.output.borrow_mut().push_str(classes::OBJECT_MODULE);
         }
         if emitter.output.borrow().contains("self::__tsr_map::") {
             if emitter.uses_global_name("__tsr_map") {
@@ -409,6 +450,16 @@ impl<'m> Emitter<'m> {
             .or_else(|| ty.map_value())
         {
             return self.check_type(element, &mut Vec::new());
+        }
+        if let Some(root) = ty.class_name() {
+            if !self
+                .classes
+                .get(root.as_str())
+                .is_some_and(|info| info.root == root)
+            {
+                return invalid(format!("unknown class hierarchy {root}"));
+            }
+            return Ok(());
         }
         if let Some(name) = ty.record_name() {
             if containing.contains(&name) {
@@ -510,6 +561,12 @@ impl<'m> Emitter<'m> {
                 .expect("writing to a String cannot fail");
                 self.export_alias(name, *exported);
             }
+            Item::Static {
+                name,
+                ty,
+                exported,
+                value,
+            } => self.static_item(name, *ty, *exported, value, &scope)?,
             Item::Function {
                 name,
                 params,
@@ -542,8 +599,10 @@ impl<'m> Emitter<'m> {
                 let mut defaults = Vec::new();
                 let used = crate::effects::used_names(body);
                 let function_uses = crate::effects::function_value_uses(body);
+                self.declares.set(false);
                 for (index, parameter) in params.iter().enumerate() {
-                    let borrowed = parameter.ty.is_composite() && parameter.default.is_none();
+                    let borrowed = (parameter.ty.is_composite() || parameter.ty.is_class())
+                        && parameter.default.is_none();
                     if parameter.mutable && (!parameter.ty.is_collection() || !borrowed) {
                         return invalid("only array and dictionary parameters can be changed");
                     }
@@ -680,6 +739,14 @@ impl<'m> Emitter<'m> {
                     self.output
                         .borrow_mut()
                         .insert_str(header + 1, "#[allow(clippy::type_complexity)]\n");
+                }
+                // Fields under construction are declared first and assigned as the constructor
+                // body runs, as JavaScript does.
+                if self.declares.get() {
+                    self.output.borrow_mut().insert_str(
+                        header + 1,
+                        "#[allow(unused_mut, unused_assignments, clippy::needless_late_init)]\n",
+                    );
                 }
                 self.export_alias(name, *exported);
             }
@@ -830,8 +897,13 @@ impl<'m> Emitter<'m> {
                 };
                 self.line(depth, &tail);
             }
-            Stmt::Throw { name, message } => {
-                let error = self.thrown(name, message, scope)?;
+            Stmt::Unreachable => self.line(depth, UNREACHABLE),
+            Stmt::Throw { .. } | Stmt::ThrowObject { .. } => {
+                let error = match last {
+                    Stmt::Throw { name, message } => self.thrown(name, message, scope)?,
+                    Stmt::ThrowObject { value } => self.thrown_object(value, scope)?,
+                    _ => unreachable!("matched a throw"),
+                };
                 if in_callback {
                     // The error leaves the enclosing function, not just the callback.
                     self.line(depth, &format!("return {error};"));
@@ -885,7 +957,7 @@ impl<'m> Emitter<'m> {
             .expression(message, scope)?
             .expect(Scalar::Text, "error message")?;
         Ok(format!(
-            "::core::result::Result::Err(self::__tsr_error::Error {{ name: {name:?}, message: {message} }})"
+            "::core::result::Result::Err(self::__tsr_error::Error::new({name:?}, {message}))"
         ))
     }
 
@@ -962,10 +1034,18 @@ impl<'m> Emitter<'m> {
                 let Some(binding) = scope.get(name).filter(|binding| binding.mutable) else {
                     return invalid(format!("cannot assign to non-mutable local {name:?}"));
                 };
-                if binding.ty.is_collection() {
-                    return invalid("array and dictionary locals cannot be reassigned");
-                }
                 let name = self.emitted_name(name, scope);
+                if binding.ty.is_collection() {
+                    // A field under construction takes its first value (or a fresh one).
+                    if !self.declared.borrow().contains(name) || *op != Assign::Set {
+                        return invalid("array and dictionary locals cannot be reassigned");
+                    }
+                    let expr = self
+                        .owned_value(value, scope)?
+                        .expect(binding.ty, "assignment")?;
+                    self.line(depth, &format!("{name} = {expr};"));
+                    return Ok(());
+                }
                 if *op == Assign::Add && binding.ty == Scalar::Text {
                     let expr = self
                         .expression(value, scope)?
@@ -1019,7 +1099,10 @@ impl<'m> Emitter<'m> {
             Stmt::Expr { value } => {
                 if !matches!(
                     value,
-                    Expr::Call { .. } | Expr::MapChange { .. } | Expr::Invoke { .. }
+                    Expr::Call { .. }
+                        | Expr::MapChange { .. }
+                        | Expr::Invoke { .. }
+                        | Expr::Mutate { .. }
                 ) {
                     return invalid("only calls can be statements");
                 }
@@ -1198,6 +1281,34 @@ impl<'m> Emitter<'m> {
                 let error = self.thrown(name, message, scope)?;
                 self.line(depth, &format!("return {error};"));
             }
+            Stmt::ThrowObject { value } => {
+                let error = self.thrown_object(value, scope)?;
+                self.line(depth, &format!("return {error};"));
+            }
+            Stmt::Store { target, value } => {
+                let store = self.store(target, value, scope)?;
+                self.line(depth, &store);
+            }
+            Stmt::Declare { name, ty } => {
+                self.check_type(*ty, &mut Vec::new())?;
+                if matches!(*ty, Scalar::Bytes | Scalar::DataView) || ty.has_function() {
+                    return invalid("only values can be declared without an initializer");
+                }
+                self.bind_local(
+                    scope,
+                    name,
+                    Local {
+                        ty: *ty,
+                        mutable: true,
+                        borrowed: false,
+                    },
+                )?;
+                let emitted = self.emitted_name(name, scope).to_owned();
+                self.declared.borrow_mut().insert(emitted.clone());
+                self.declares.set(true);
+                self.line(depth, &format!("let mut {emitted}: {ty};"));
+            }
+            Stmt::Unreachable => self.line(depth, UNREACHABLE),
             Stmt::Break | Stmt::Continue => {
                 let statement = match (in_loop, node) {
                     (Loop::Outside, _) => return invalid("loop control outside a loop"),
@@ -1774,7 +1885,7 @@ impl<'m> Emitter<'m> {
                 Local {
                     ty: *param_ty,
                     mutable: false,
-                    borrowed: param_ty.is_composite(),
+                    borrowed: param_ty.is_composite() || param_ty.is_class(),
                 },
             )?;
             let emitted = self.emitted_name(name, &inner);
@@ -2044,7 +2155,11 @@ impl<'m> Emitter<'m> {
 
     /// An argument for a parameter of a function value, passed as a function parameter is.
     fn value_argument(&self, arg: &Expr, ty: Scalar, scope: &Scopes) -> Result<String> {
-        if ty.record_name().is_some() || ty.dict_value().is_some() || ty.map_key().is_some() {
+        if ty.record_name().is_some()
+            || ty.dict_value().is_some()
+            || ty.map_key().is_some()
+            || ty.is_class()
+        {
             if self.expression_type(arg, scope)? != ty {
                 return invalid(format!("call argument requires {ty}"));
             }
@@ -2991,6 +3106,24 @@ impl<'m> Emitter<'m> {
                 let key = self.map_query(key_ty, key, scope)?;
                 (Scalar::Bool, format!("{map}.has({key})"))
             }
+            Expr::ArrayLength { input } | Expr::TextLength { input } | Expr::MapSize { input }
+                if matches!(&**input, Expr::Load { .. }) =>
+            {
+                // The length of a field's value, read under the lock without copying it.
+                let Expr::Load { target } = &**input else {
+                    unreachable!("matched a field read")
+                };
+                let ty = self.expression_type(input, scope)?;
+                let (fits, method) = match expr {
+                    Expr::ArrayLength { .. } => (ty.element().is_some(), "len() as f64"),
+                    Expr::TextLength { .. } => (ty == Scalar::Text, "len() as f64"),
+                    _ => (ty.map_key().is_some(), "size()"),
+                };
+                if !fits {
+                    return invalid(format!("length or size of {ty} is unsupported"));
+                }
+                (Scalar::F64, self.load_len(target, method, scope)?)
+            }
             Expr::MapSize { input } => {
                 let (map, ty) = self.receiver(input, scope)?;
                 if ty.map_key().is_none() {
@@ -3184,6 +3317,12 @@ impl<'m> Emitter<'m> {
             Expr::OptionalChain { input, name, then } => {
                 self.optional_chain(input, name, then, scope)?
             }
+            Expr::ObjNew { class, fields } => self.object_new(class, fields, scope)?,
+            Expr::Load { target } => self.load(target, scope)?,
+            Expr::InstanceOf { value, class } => {
+                (Scalar::Bool, self.instance_of(value, class, scope)?)
+            }
+            Expr::Mutate { target, op, args } => self.mutate(target, *op, args, scope)?,
             Expr::Copy { name } => {
                 let Some(local) = scope.get(name) else {
                     return invalid(format!("unknown parameter {name:?}"));
@@ -3266,6 +3405,18 @@ impl<'m> Emitter<'m> {
             Expr::ArrayLength { input } => {
                 let input = self.array_view(input, scope)?;
                 (Scalar::F64, wrap(format!("{input}.len() as f64")))
+            }
+            Expr::ArrayAt { input, index } if matches!(&**input, Expr::Load { .. }) => {
+                let ty = self.expression_type(input, scope)?;
+                let Some(optional) = ty.optional_element() else {
+                    return invalid(format!("index reads are unsupported for {ty}"));
+                };
+                let Expr::Load { target } = &**input else {
+                    unreachable!("matched a field read")
+                };
+                self.require_helpers(&["array_at"]);
+                let module = self.array_module().to_owned();
+                (optional, self.load_at(target, index, &module, scope)?)
             }
             Expr::ArrayAt { input, index } => {
                 let ty = self.expression_type(input, scope)?;
@@ -3457,6 +3608,18 @@ impl<'m> Emitter<'m> {
                 };
                 (Scalar::Bool, wrap(format!("{left} {op} {right}")))
             }
+            Expr::Binary { op, left, right }
+                if matches!(
+                    op,
+                    Binary::Eq | Binary::Ne | Binary::RustEq | Binary::RustNe
+                ) && {
+                    let ty = self.expression_type(left, scope)?;
+                    ty.defined().unwrap_or(ty).is_class()
+                } =>
+            {
+                let negate = matches!(op, Binary::Ne | Binary::RustNe);
+                (Scalar::Bool, self.identity(left, right, negate, scope)?)
+            }
             Expr::Binary { op, left, right } => {
                 let left = self.render_expression(left, scope, true)?;
                 if matches!(left.ty, Scalar::Bytes | Scalar::DataView) {
@@ -3558,6 +3721,7 @@ impl<'m> Emitter<'m> {
                         if param.ty.record_name().is_some()
                             || param.ty.dict_value().is_some()
                             || param.ty.map_key().is_some()
+                            || param.ty.is_class()
                         {
                             if self.expression_type(arg, scope)? != param.ty {
                                 return invalid(format!("call argument requires {}", param.ty));
@@ -3961,6 +4125,8 @@ fn is_data(ty: Scalar) -> bool {
 
 const UNWRAP_MESSAGE: &str = "\"value is not undefined\"";
 
+const UNREACHABLE: &str = "::core::unreachable!(\"abstract method without an implementation\")";
+
 /// Whether `expr` certainly does not read the local `name`, so evaluating it earlier is
 /// unobservable. Unknown shapes answer false.
 fn independent(expr: &Expr, name: &str) -> bool {
@@ -4069,29 +4235,82 @@ fn regex_node(node: &crate::ir::RegexNode, groups: usize) -> Result<String> {
     })
 }
 
-/// The error a module that throws reports: the JavaScript error's name and message.
+/// The error a module that throws reports: the JavaScript error's name and message, and for an
+/// instance of a class extending `Error`, the thrown object (for `catch` and `instanceof`).
 const ERROR_MODULE: &str = r#"
 pub mod __tsr_error {
-    /// A thrown JavaScript error: its constructor name and its message (UTF-16).
-    #[derive(Clone, Debug, PartialEq, Eq)]
+    #![allow(dead_code)]
+
+    /// A thrown JavaScript error: its name and message (UTF-16) when it was thrown and, for an
+    /// instance of a class extending `Error`, the thrown object itself.
+    #[derive(Clone)]
     pub struct Error {
-        pub name: &'static str,
+        pub name: ::std::vec::Vec<u16>,
         pub message: ::std::vec::Vec<u16>,
+        pub value: ::core::option::Option<
+            ::std::sync::Arc<dyn ::core::any::Any + ::core::marker::Send + ::core::marker::Sync>,
+        >,
+    }
+
+    impl Error {
+        /// A built-in error (`Error`, `TypeError`, `RangeError`, ...).
+        pub fn new(name: &str, message: ::std::vec::Vec<u16>) -> Self {
+            Self { name: name.encode_utf16().collect(), message, value: ::core::option::Option::None }
+        }
+
+        /// A thrown object with the `name` and `message` it had when it was thrown.
+        pub fn object<T: ::core::any::Any + ::core::marker::Send + ::core::marker::Sync>(
+            name: ::std::vec::Vec<u16>,
+            message: ::std::vec::Vec<u16>,
+            value: T,
+        ) -> Self {
+            Self { name, message, value: ::core::option::Option::Some(::std::sync::Arc::new(value)) }
+        }
+    }
+
+    fn write_units(f: &mut ::core::fmt::Formatter<'_>, units: &[u16]) -> ::core::fmt::Result {
+        for c in ::core::char::decode_utf16(units.iter().copied()) {
+            ::core::fmt::Write::write_char(f, c.unwrap_or(::core::char::REPLACEMENT_CHARACTER))?;
+        }
+        Ok(())
     }
 
     impl ::core::fmt::Display for Error {
         fn fmt(&self, f: &mut ::core::fmt::Formatter<'_>) -> ::core::fmt::Result {
-            // `Error.prototype.toString`: the name, then `: message` when there is one.
-            f.write_str(self.name)?;
-            if !self.message.is_empty() {
+            // `Error.prototype.toString`: the name and the message, joined by `: ` when both
+            // are non-empty.
+            write_units(f, &self.name)?;
+            if !self.name.is_empty() && !self.message.is_empty() {
                 f.write_str(": ")?;
-                for c in ::core::char::decode_utf16(self.message.iter().copied()) {
-                    ::core::fmt::Write::write_char(f, c.unwrap_or(::core::char::REPLACEMENT_CHARACTER))?;
-                }
             }
-            Ok(())
+            write_units(f, &self.message)
         }
     }
+
+    impl ::core::fmt::Debug for Error {
+        fn fmt(&self, f: &mut ::core::fmt::Formatter<'_>) -> ::core::fmt::Result {
+            f.debug_struct("Error")
+                .field("name", &::std::string::String::from_utf16_lossy(&self.name))
+                .field("message", &::std::string::String::from_utf16_lossy(&self.message))
+                .finish_non_exhaustive()
+        }
+    }
+
+    impl ::core::cmp::PartialEq for Error {
+        fn eq(&self, other: &Self) -> bool {
+            self.name == other.name
+                && self.message == other.message
+                && match (&self.value, &other.value) {
+                    (::core::option::Option::None, ::core::option::Option::None) => true,
+                    (::core::option::Option::Some(a), ::core::option::Option::Some(b)) => {
+                        ::std::sync::Arc::ptr_eq(a, b)
+                    }
+                    _ => false,
+                }
+        }
+    }
+
+    impl ::core::cmp::Eq for Error {}
 
     impl ::std::error::Error for Error {}
 }
@@ -4123,7 +4342,9 @@ fn is_fresh(value: &Expr) -> bool {
 /// Whether every path through the body's last statement returns, through if/else only.
 fn returns_in_tail(body: &[Stmt]) -> bool {
     match body.last() {
-        Some(Stmt::Return { .. } | Stmt::Throw { .. }) => true,
+        Some(
+            Stmt::Return { .. } | Stmt::Throw { .. } | Stmt::ThrowObject { .. } | Stmt::Unreachable,
+        ) => true,
         Some(Stmt::If {
             yes, no: Some(no), ..
         }) => returns_in_tail(yes) && returns_in_tail(no),
@@ -4158,7 +4379,9 @@ fn standardized_name(name: &str, is_const: bool) -> String {
 
 fn guarantees_return(body: &[Stmt]) -> bool {
     body.iter().any(|statement| match statement {
-        Stmt::Return { .. } | Stmt::Throw { .. } => true,
+        Stmt::Return { .. } | Stmt::Throw { .. } | Stmt::ThrowObject { .. } | Stmt::Unreachable => {
+            true
+        }
         Stmt::If {
             yes, no: Some(no), ..
         } => guarantees_return(yes) && guarantees_return(no),

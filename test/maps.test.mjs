@@ -276,7 +276,7 @@ test('Map and Set fail closed where JavaScript semantics would differ', t => {
     [`export function f(): number { ${map} let n = 0; m.forEach((v, k, all) => { n += all.size; }); return n; }`, /Map argument of a callback/u],
     ['export function f(): number { const s = new Set<string>(["a"]); let n = 0; s.forEach((v, again) => { n += v.length + again.length; }); return n; }',
       /passes each value twice/u],
-    ['export class M extends Map<string, number> {}\nexport function f(): number { return 1; }', /ClassDeclaration/u],
+    ['export class M extends Map<string, number> {}\nexport function f(): number { return 1; }', /subclassing the built-in Map is unsupported/u],
   ]) {
     write('entry.ts', source);
     const result = compile();

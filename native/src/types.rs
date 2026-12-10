@@ -3,9 +3,10 @@
 //! The IR spells a type as a string: the scalar names (`f64`, `bool`, `text`, `bytes`,
 //! `dataview`), the historical shorthands (`optionalnumber`, `optionaltext`, `array:f64`,
 //! `array:bool`, `array:text`), and the generic forms `array<T>`, `optional<T>`,
-//! `record<Name>`, `dict<T>`, `map<K,V>` and `set<K>` (keys are `f64`, `bool` or `text`), and
-//! function types `fn<R;P1;P2>` (result first, then the parameters). Equal spellings and
-//! shorthands intern to the same id.
+//! `record<Name>`, `dict<T>`, `map<K,V>` and `set<K>` (keys are `f64`, `bool` or `text`),
+//! function types `fn<R;P1;P2>` (result first, then the parameters), and `class<Root>`: a
+//! shared handle to an object of any class in the hierarchy rooted at `Root`. Equal spellings
+//! and shorthands intern to the same id.
 
 use serde::{Deserialize, Deserializer};
 use std::fmt;
@@ -32,6 +33,8 @@ enum Def {
     Void,
     /// A function value: parameter types (passed as function parameters are) and the result.
     Fn(Vec<Scalar>, Scalar),
+    /// A shared handle to a class instance, named by the root of its hierarchy.
+    Class(String),
 }
 
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
@@ -246,6 +249,23 @@ impl Scalar {
         }
     }
 
+    /// A handle to an instance of a class in the hierarchy rooted at `root`.
+    pub(crate) fn class(root: &str) -> Self {
+        Self::intern(Def::Class(root.to_owned()))
+    }
+
+    /// The root class of a handle type.
+    pub(crate) fn class_name(self) -> Option<String> {
+        match self.def() {
+            Def::Class(name) => Some(name),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn is_class(self) -> bool {
+        matches!(self.def(), Def::Class(_))
+    }
+
     /// The struct name of a record.
     pub(crate) fn record_name(self) -> Option<String> {
         match self.def() {
@@ -267,7 +287,7 @@ impl Scalar {
     pub(crate) fn parameter(self) -> String {
         match self.def() {
             Def::Array(element) => format!("&[{element}]"),
-            Def::Record(name) => format!("&{name}"),
+            Def::Record(name) | Def::Class(name) => format!("&{name}"),
             Def::Dict(value) => format!("&self::__tsr_dict::Dict<{value}>"),
             Def::Match => "&self::__tsr_regex::Match".to_owned(),
             Def::Map(..) | Def::Set(_) => format!("&{self}"),
@@ -314,6 +334,14 @@ impl Scalar {
                     let result = Self::parse(parts.next()?)?;
                     let params = parts.map(Self::parse).collect::<Option<Vec<_>>>()?;
                     Self::function(params, result)?
+                } else if let Some(name) = inner("class<") {
+                    let mut bytes = name.bytes();
+                    if !bytes.next().is_some_and(|b| b.is_ascii_uppercase())
+                        || !bytes.all(|b| b.is_ascii_alphanumeric())
+                    {
+                        return None;
+                    }
+                    Self::class(name)
                 } else {
                     let name = inner("record<")?;
                     let mut bytes = name.bytes();
@@ -346,7 +374,7 @@ impl fmt::Display for Scalar {
             Def::Text => f.write_str("::std::vec::Vec<::core::primitive::u16>"),
             Def::Optional(value) => write!(f, "::core::option::Option<{value}>"),
             Def::Array(element) => write!(f, "::std::vec::Vec<{element}>"),
-            Def::Record(name) => f.write_str(&name),
+            Def::Record(name) | Def::Class(name) => f.write_str(&name),
             Def::Dict(value) => write!(f, "self::__tsr_dict::Dict<{value}>"),
             Def::Map(key, value) => write!(f, "self::__tsr_map::Map<{key}, {value}>"),
             Def::Set(key) => write!(f, "self::__tsr_map::Set<{key}>"),

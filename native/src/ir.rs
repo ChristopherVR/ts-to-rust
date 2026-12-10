@@ -9,7 +9,55 @@ pub(crate) struct Module {
     pub records: Vec<Record>,
     #[serde(default)]
     pub regexes: Vec<RegexProgram>,
+    /// Classes: objects with identity, shared through `Arc<RwLock<..>>` handles.
+    #[serde(default)]
+    pub classes: Vec<Class>,
     pub items: Vec<Item>,
+}
+
+/// A class. Every class of one hierarchy shares the handle type of its root (`class<Root>`);
+/// each concrete (non-abstract) class is one variant of the root's object enum, holding the
+/// fields of the whole chain from the root down.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Class {
+    pub name: String,
+    #[serde(default)]
+    pub base: Option<String>,
+    #[serde(rename = "abstract", default)]
+    pub is_abstract: bool,
+    /// The root of the `Error` hierarchy: its `name` and `message` fields describe a throw.
+    #[serde(default)]
+    pub error: bool,
+    /// The fields this class declares (names are unique within the hierarchy).
+    pub fields: Vec<Field>,
+}
+
+/// Where a field read, write or in-place change happens: a field of an object, or a static
+/// class field (a module-level shared cell).
+#[derive(Debug, Deserialize)]
+#[serde(tag = "kind", rename_all = "lowercase", deny_unknown_fields)]
+pub(crate) enum Target {
+    Field { object: Box<Expr>, field: String },
+    Static { name: String },
+}
+
+/// An in-place change of a collection stored in an object field or a static field.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq)]
+#[serde(rename_all = "lowercase")]
+pub(crate) enum Mutation {
+    /// `array.push(value)`.
+    Push,
+    /// `map.set(key, value)`.
+    Set,
+    /// `set.add(value)`.
+    Add,
+    /// `collection.delete(key)`: whether the key was present.
+    Delete,
+    /// `collection.clear()`.
+    Clear,
+    /// `dict[key] = value`.
+    DictSet,
 }
 
 /// A compiled regular expression literal (see src/regex.mjs and native/src/regex.rs).
@@ -172,6 +220,14 @@ pub(crate) enum Item {
         params: Vec<Parameter>,
         result: Scalar,
         body: Vec<Stmt>,
+    },
+    /// A static class field: a lazily initialized, shared cell.
+    Static {
+        name: String,
+        #[serde(rename = "type")]
+        ty: Scalar,
+        exported: bool,
+        value: Expr,
     },
 }
 
@@ -556,6 +612,27 @@ pub(crate) enum Expr {
         callee: Box<Expr>,
         args: Vec<Expr>,
     },
+    /// A new object of the concrete class `class`: its fields' values, root fields first.
+    ObjNew {
+        class: String,
+        fields: Vec<Expr>,
+    },
+    /// A read of an object field or a static field (a copy of its value; handles are shared).
+    Load {
+        target: Target,
+    },
+    /// `value instanceof class`.
+    InstanceOf {
+        value: Box<Expr>,
+        class: String,
+    },
+    /// An in-place change of a collection held in a field.
+    Mutate {
+        target: Target,
+        op: Mutation,
+        #[serde(default)]
+        args: Vec<Expr>,
+    },
 }
 
 /// A closure parameter, typed by its function type.
@@ -645,6 +722,23 @@ pub(crate) enum Stmt {
         name: String,
         message: Expr,
     },
+    /// `throw value` of an instance of a class extending `Error`.
+    ThrowObject {
+        value: Expr,
+    },
+    /// `target = value` for an object field or a static field.
+    Store {
+        target: Target,
+        value: Expr,
+    },
+    /// A local declared without a value, assigned before it is read (a field being constructed).
+    Declare {
+        name: String,
+        #[serde(rename = "type")]
+        ty: Scalar,
+    },
+    /// A point no execution reaches (an abstract method no concrete class inherits).
+    Unreachable,
 }
 
 macro_rules! printable {

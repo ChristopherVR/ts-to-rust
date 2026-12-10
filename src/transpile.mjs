@@ -152,6 +152,22 @@ export function analyzeSource(source, program, project, { allowPackages = [] } =
   const mutatedParams = new Map();
   const changingParams = new Set();
   const decoders = new Map();
+  // Classes (see the Classes section below).
+  const classBySymbol = new Map();
+  const classList = [];
+  const memberByDecl = new Map();
+  const takenFnNames = new Set();
+  const pendingDispatch = [];
+  const unitScans = new Map();
+  const inlinedParams = new Set();
+  let inlineCount = 0;
+  let inlineSuffix = '';
+  let errorRoot;
+  let currentThis;
+  let ctorState;
+  const FIELD_MUTATORS = new Set(['push', 'set', 'add', 'delete', 'clear', 'pop', 'shift', 'unshift', 'splice', 'sort',
+    'reverse', 'fill', 'copyWithin']);
+  const ALL_FIELDS = Symbol('every field');
 
   function canonical(symbol) {
     const visited = new Set();
@@ -182,7 +198,7 @@ export function analyzeSource(source, program, project, { allowPackages = [] } =
           for (const name of availableValueNames(target)) if (name !== 'default') names.add(name);
         }
       } else if (statement.modifiers?.some(modifier => modifier.kind === K.ExportKeyword)) {
-        if (ts.isFunctionDeclaration(statement) && statement.name) names.add(statement.name.text);
+        if ((ts.isFunctionDeclaration(statement) || ts.isClassDeclaration(statement)) && statement.name) names.add(statement.name.text);
         if (ts.isVariableStatement(statement)) {
           for (const declaration of statement.declarationList.declarations) {
             if (ts.isIdentifier(declaration.name)) names.add(declaration.name.text);
@@ -196,7 +212,8 @@ export function analyzeSource(source, program, project, { allowPackages = [] } =
   function bindLocal(node, value, locals) {
     const symbol = checker.getSymbolAtLocation(node);
     // Locals are not public API, so a Rust keyword (`box`, `type`, ...) gains a trailing `_`.
-    const name = ts.isIdentifier(node) && RESERVED.has(node.text) && node.text !== '_' ? node.text + '_' : nameOf(node);
+    const name = (ts.isIdentifier(node) && RESERVED.has(node.text) && node.text !== '_' ? node.text + '_' : nameOf(node))
+      + inlineSuffix;
     if (!symbol || locals.has(symbol)) fail(node, 'duplicate or unresolved binding: ' + name);
     // Rust can interpret a local binding as a same-named module constant pattern.
     if ([...symbols.values(), ...funcs.values(), ...locals.values()].some(candidate => candidate.name === name)) {
@@ -329,7 +346,15 @@ export function analyzeSource(source, program, project, { allowPackages = [] } =
   // The compiler type of a checked TypeScript type, or undefined when it has none.
   function valueType(type) {
     const F = ts.TypeFlags;
-    if (type.flags & F.TypeParameter) return typeSubst.get(type);
+    if (type.flags & F.TypeParameter) {
+      if (type.isThisType) {
+        const constraint = checker.getBaseConstraintOfType(type);
+        return constraint && constraint !== type ? valueType(constraint) : undefined;
+      }
+      return typeSubst.get(type);
+    }
+    const instance = classInstance(type);
+    if (instance) return classType(instance);
     if (type.isIntersection()) {
       // `T & {}` (NonNullable<T>) of an instantiated type parameter.
       const parameters = type.types.filter(part => part.flags & F.TypeParameter);
@@ -372,6 +397,13 @@ export function analyzeSource(source, program, project, { allowPackages = [] } =
         return undefined;
       }
       const defined = type.types.filter(part => !(part.flags & (F.Undefined | F.Null)));
+      const instances = defined.map(classInstance);
+      if (defined.length > 1 && instances.every(Boolean)) {
+        // Classes of one hierarchy share its handle type.
+        if (new Set(instances.map(info => info.root)).size !== 1) return undefined;
+        const handle = classType(instances[0]);
+        return defined.length === type.types.length ? handle : optionalOf(handle);
+      }
       if (defined.length > 1 && defined.every(part => part.flags & F.Object && !checker.isArrayType(part)
           && !checker.isTupleType(part))) {
         const record = unionRecordType(type, defined);
@@ -406,6 +438,14 @@ export function analyzeSource(source, program, project, { allowPackages = [] } =
     return recordType(type);
   }
 
+  // The compiled class whose instances have this type.
+  function classInstance(type) {
+    if (!(type.flags & ts.TypeFlags.Object) || !type.symbol || !(type.symbol.flags & ts.SymbolFlags.Class)
+        || type.getConstructSignatures().length) return undefined;
+    const info = classBySymbol.get(type.symbol);
+    return info?.root ? info : undefined;
+  }
+
   // Convert a lowered value to `target` where TypeScript allows it: a defined value into an
   // optional, or `undefined` into an optional.
   function coerce(value, target, node) {
@@ -419,19 +459,23 @@ export function analyzeSource(source, program, project, { allowPackages = [] } =
   // That is only invisible to the program if the local is never used again, and the move is
   // not repeated by a loop the local outlives. A borrowed parameter cannot be given away.
   function owned(value, node, symbol) {
+    if (sharedRead(value)) {
+      fail(node, 'storing an array, dictionary, Map or Set read from a field into another value would share it in JavaScript; copy it explicitly (for example [...x])');
+    }
     if (value.ir?.kind !== 'variable' || !isCollection(value.type)) return value;
     while (ts.isParenthesizedExpression(node)) node = node.expression;
     symbol ??= checker.getSymbolAtLocation(node);
+    const inlined = inlinedParams.has(symbol);
     // Shared module data never changes, so the emitter copies it instead.
     if (symbols.get(canonical(symbol))?.data) return value;
     // A value borrowed from a Map or Set being iterated: collections inside collections never
     // change in place, so a copy is indistinguishable from the shared value.
     if (loopBorrowed.has(symbol)) return { type: value.type, ir: { kind: 'copy', name: value.ir.name } };
     const declaration = symbol?.valueDeclaration;
-    if (declaration && ts.isParameter(declaration) && changingParams.has(symbol)) {
+    if (!inlined && declaration && ts.isParameter(declaration) && changingParams.has(symbol)) {
       fail(node, 'a parameter the function changes cannot be stored in a value (JavaScript would share it)');
     }
-    if (declaration && ts.isParameter(declaration) && declaration.parent === currentFunction) {
+    if (!inlined && declaration && ts.isParameter(declaration) && declaration.parent === currentFunction) {
       // A borrowed parameter copied into a value: unobservable only when every caller passes a
       // fresh value or module data, which the call sites check once all bodies are lowered.
       const index = currentFunction.parameters.indexOf(declaration);
@@ -439,7 +483,7 @@ export function analyzeSource(source, program, project, { allowPackages = [] } =
       escaping.get(currentFunction).add(index);
       return { type: value.type, ir: { kind: 'copy', name: value.ir.name } };
     }
-    if (!declaration || ts.isParameter(declaration)) {
+    if (!declaration || (!inlined && ts.isParameter(declaration))) {
       fail(node, 'a borrowed array parameter cannot be stored in a value; build a local array');
     }
     const closure = closureStack.at(-1);
@@ -560,10 +604,12 @@ export function analyzeSource(source, program, project, { allowPackages = [] } =
   // A function's Rust signature: parameter types (an `unknown` parameter takes the type in
   // `unknownTypes`), which parameters have defaults, and the result. Type parameters resolve
   // through `typeSubst`.
-  function signatureOf(implementation, unknownTypes = []) {
+  function signatureOf(implementation, unknownTypes = [], propertyModifiers = false) {
     const defaults = [];
     const params = implementation.parameters.map((parameter, index) => {
-      if (parameter.modifiers?.length || parameter.dotDotDotToken
+      const allowed = [K.PublicKeyword, K.PrivateKeyword, K.ProtectedKeyword, K.ReadonlyKeyword];
+      if (parameter.modifiers?.length && !(propertyModifiers && parameter.modifiers.every(modifier => allowed.includes(modifier.kind)))
+          || parameter.dotDotDotToken
           || !ts.isIdentifier(parameter.name) || parameter.name.text === 'this') {
         fail(parameter, 'only named parameters without rest or modifiers are supported');
       }
@@ -694,7 +740,7 @@ export function analyzeSource(source, program, project, { allowPackages = [] } =
         .join('_') || 'unit';
       let name = `${fn.name}_of_${suffix}`;
       const taken = candidate => [...fn.instances.values()].some(other => other.name === candidate)
-        || [...funcs.values(), ...symbols.values()].some(other => other.name === candidate);
+        || [...funcs.values(), ...symbols.values()].some(other => other.name === candidate) || takenFnNames.has(candidate);
       for (let n = 2; taken(name); n++) name = `${fn.name}_of_${suffix}_${n}`;
       instance = { ...fn, ...signature, generic: false, name, exported: false, subst, unknownTypes };
       delete instance.instances;
@@ -703,6 +749,16 @@ export function analyzeSource(source, program, project, { allowPackages = [] } =
     }
     return instance;
   }
+
+  // Classes first: function signatures and constants may name them.
+  for (const [module, index] of modules) {
+    for (const statement of module.statements) {
+      if (ts.isClassDeclaration(statement)) {
+        declareClass(statement, index, module === source && Boolean(statement.modifiers?.some(modifier => modifier.kind === K.ExportKeyword)));
+      }
+    }
+  }
+  resolveClasses();
 
   for (const [module, index] of modules) {
     if (module.fileName.endsWith('.cts')) {
@@ -765,6 +821,8 @@ export function analyzeSource(source, program, project, { allowPackages = [] } =
           declare(declaration.name, binding, symbols);
           constants.set(declaration, binding);
         }
+      } else if (ts.isClassDeclaration(statement)) {
+        // Declared above.
       } else if (ts.isFunctionDeclaration(statement)) {
         const exported = ensureModifiers(statement, [K.ExportKeyword]) && root;
         declareCallable(statement, statement.name, statement, index,
@@ -923,7 +981,9 @@ export function analyzeSource(source, program, project, { allowPackages = [] } =
   function expression(node, locals) {
     if (chainValues.has(node)) return chainValues.get(node);
     if (ts.isArrowFunction(node) || ts.isFunctionExpression(node)) return closureExpression(node, locals);
-    if (node.kind === K.ThisKeyword) fail(node, '`this` is unsupported');
+    if (node.kind === K.ThisKeyword) return thisValue(node);
+    if (node.kind === K.SuperKeyword) fail(node, '`super` is only supported in super(...) and super.method() calls');
+    if (ts.isClassExpression(node)) fail(node, 'class expressions are unsupported');
     if (ts.isIdentifier(node) && node.text === 'arguments' && !locals.get(checker.getSymbolAtLocation(node))
         && !checker.getSymbolAtLocation(node)?.declarations?.some(decl => !program.isSourceFileDefaultLibrary(decl.getSourceFile()))) {
       fail(node, '`arguments` is unsupported');
@@ -932,6 +992,22 @@ export function analyzeSource(source, program, project, { allowPackages = [] } =
         || ts.isNonNullExpression(node)) {
       const chained = optionalChain(node, locals);
       if (chained) return chained;
+    }
+    if (ts.isCallExpression(node)) {
+      const lowered = classCall(node, locals);
+      if (lowered) return lowered;
+    }
+    if (ts.isPropertyAccessExpression(node) && !q(node)) {
+      const lowered = memberRead(node, locals);
+      if (lowered) return lowered;
+    }
+    if (ts.isNewExpression(node)) {
+      const lowered = newObject(node, locals);
+      if (lowered) return lowered;
+    }
+    if (ts.isBinaryExpression(node) && node.operatorToken.kind === K.InstanceOfKeyword) return instanceOfIr(node, locals);
+    if (ts.isElementAccessExpression(node) && !q(node) && objectOf(valueType(typeAt(node.expression)))) {
+      fail(node, 'computed member access on objects is unsupported');
     }
     if (ts.isCallExpression(node)) {
       const lowered = mapCall(node, locals) ?? regexCall(node, locals) ?? callbackCall(node, locals)
@@ -1309,6 +1385,12 @@ export function analyzeSource(source, program, project, { allowPackages = [] } =
       if (strictEquality.has(operator)) {
         if ([left.type, right.type].includes('dataview')) fail(node, 'DataView identity is not supported');
         if (left.type === 'bytes' || right.type === 'bytes') fail(node, 'Uint8Array identity is not supported');
+        if (objectOf(left.type) && objectOf(right.type) && left.type !== right.type) {
+          // Object identity, one side possibly undefined.
+          const type = definedOf(left.type) ? left.type : right.type;
+          return { type: 'bool', ir: { kind: 'binary', op: strictEquality.get(operator),
+            left: coerce(left, type, node.left), right: coerce(right, type, node.right) } };
+        }
         if (left.type !== right.type && [left.type, right.type].every(type => type === 'optionalnumber' || type === 'f64')) {
           return { type: 'bool', ir: { kind: 'bytecompare', op: strictEquality.get(operator), left: left.ir, right: right.ir } };
         }
@@ -1350,40 +1432,7 @@ export function analyzeSource(source, program, project, { allowPackages = [] } =
       let fn = funcs.get(targetSymbol(target));
       if (fn?.generic) fn = instantiate(fn, node);
       if (fn && args.length <= fn.params.length && fn.params.every((_, index) => index < args.length || fn.optional[index])) {
-        const ir = fn.params.map((type, index) => {
-          if (index >= args.length) return { kind: 'undefined', type };
-          const argument = node.arguments[index];
-          if (mutatedParams.get(fn.declaration)?.has(index) && isCollection(type)) {
-            // The callee changes this array or dictionary in place: pass a mutable local.
-            const symbol = ts.isIdentifier(argument) && checker.getSymbolAtLocation(argument);
-            const local = symbol && locals.get(symbol);
-            if (!local || local.type !== type || (local.parameter && !local.changes) || local.loopBorrow) {
-              fail(argument, 'a function that changes this array or dictionary needs a local (or a parameter it may change)');
-            }
-            if (iterating.has(symbol)) fail(argument, keyOf(type) ? 'a Map or Set cannot change while it is iterated'
-              : 'an array cannot change while for...of iterates it');
-            node.arguments.forEach((other, position) => {
-              if (position === index) return;
-              (function scan(child) {
-                if (ts.isIdentifier(child) && checker.getSymbolAtLocation(child) === symbol) {
-                  fail(other, 'an array passed to be changed cannot also be used in another argument');
-                }
-                ts.forEachChild(child, scan);
-              })(other);
-            });
-            return { kind: 'variable', name: local.name };
-          }
-          if (isCollection(definedOf(type) ?? type)) {
-            if (definedOf(type) || fn.optional[index]) {
-              // An optional collection parameter is passed by value: the callee owns it.
-              return coerce(owned(args[index], argument), type, argument);
-            }
-            escapingChecks.push({ declaration: fn.declaration, index, node: argument });
-          }
-          return coerce(args[index], type, argument);
-        });
-        checkClosureArguments(node, args, locals);
-        return { type: fn.result, ir: { kind: 'call', name: fn.name, args: ir } };
+        return { type: fn.result, ir: { kind: 'call', name: fn.name, args: callArguments(fn, node, args, locals) } };
       }
       const calleeNode = stripParens(target);
       const callable = fnOf(valueType(typeAt(target)) ?? '');
@@ -1455,6 +1504,49 @@ export function analyzeSource(source, program, project, { allowPackages = [] } =
       fail(node, 'unsupported call; only supported scalar functions and selected built-in Math operations are allowed');
     }
     fail(node, 'unsupported expression: ' + K[node.kind]);
+  }
+
+  // The arguments of a call of a compiled function (or method or constructor) with
+  // parameters `fn.params`: changed collections pass a local, kept ones are checked later.
+  function callArguments(fn, node, args, locals) {
+    const argNodes = node.arguments ?? [];
+    if (!(args.length <= fn.params.length && fn.params.every((_, index) => index < args.length || fn.optional[index]))) {
+      fail(node, 'the arguments do not match the parameters of the function called');
+    }
+    const ir = fn.params.map((type, index) => {
+      if (index >= args.length) return { kind: 'undefined', type };
+      const argument = argNodes[index];
+      if (mutatedParams.get(fn.declaration)?.has(index) && isCollection(type)) {
+        // The callee changes this array or dictionary in place: pass a mutable local.
+        const symbol = ts.isIdentifier(argument) && checker.getSymbolAtLocation(argument);
+        const local = symbol && locals.get(symbol);
+        if (!local || local.type !== type || (local.parameter && !local.changes) || local.loopBorrow) {
+          fail(argument, 'a function that changes this array or dictionary needs a local (or a parameter it may change)');
+        }
+        if (iterating.has(symbol)) fail(argument, keyOf(type) ? 'a Map or Set cannot change while it is iterated'
+          : 'an array cannot change while for...of iterates it');
+        argNodes.forEach((other, position) => {
+          if (position === index) return;
+          (function scan(child) {
+            if (ts.isIdentifier(child) && checker.getSymbolAtLocation(child) === symbol) {
+              fail(other, 'an array passed to be changed cannot also be used in another argument');
+            }
+            ts.forEachChild(child, scan);
+          })(other);
+        });
+        return { kind: 'variable', name: local.name };
+      }
+      if (isCollection(definedOf(type) ?? type)) {
+        if (definedOf(type) || fn.optional[index]) {
+          // An optional collection parameter is passed by value: the callee owns it.
+          return coerce(owned(args[index], argument), type, argument);
+        }
+        escapingChecks.push({ declaration: fn.declaration, index, node: argument });
+      }
+      return coerce(args[index], type, argument);
+    });
+    checkClosureArguments(node, args, locals);
+    return ir;
   }
 
   // The compiler type of a Map or Set expression, or undefined.
@@ -1573,6 +1665,8 @@ export function analyzeSource(source, program, project, { allowPackages = [] } =
             || ts.isVariableDeclaration(parent) && parent.initializer === context)) {
           fail(node, `use ${kind}.delete as a statement, a condition, a return value or an initializer`);
         }
+        const viaField = fieldDelete(node, locals);
+        if (viaField) return viaField;
         const { prefix, ir } = mapChange(node, locals);
         if (prefix.length) fail(node, `chain ${kind}.delete only as a statement`);
         return { type: 'bool', ir };
@@ -2036,7 +2130,7 @@ export function analyzeSource(source, program, project, { allowPackages = [] } =
       } else if (result === 'void') {
         body = updateIr(fnNode.body, scope);
       } else {
-        body = [{ kind: 'return', value: coerce(expression(fnNode.body, scope), result, fnNode.body) }];
+        body = [{ kind: 'return', value: coerce(returned(expression(fnNode.body, scope), fnNode.body), result, fnNode.body) }];
       }
     } finally {
       closureStack.pop();
@@ -2101,14 +2195,14 @@ export function analyzeSource(source, program, project, { allowPackages = [] } =
   // A closure passed as an argument borrows what it captures for the call: the call's other
   // arguments cannot use what it changes, nor change or move what it reads.
   function checkClosureArguments(node, args, locals) {
-    node.arguments.forEach((argument, index) => {
+    (node.arguments ?? []).forEach((argument, index) => {
       // A function value passed on is borrowed exclusively for the call.
       let passed = stripParens(argument);
       while (ts.isNonNullExpression(passed) || ts.isParenthesizedExpression(passed)) passed = passed.expression;
       const symbol = ts.isIdentifier(passed) && checker.getSymbolAtLocation(passed);
       const local = symbol && locals.get(symbol);
       if (local && fnOf(definedOf(local.type) ?? local.type)) {
-        node.arguments.forEach((other, position) => {
+        (node.arguments ?? []).forEach((other, position) => {
           if (position === index) return;
           (function scan(child) {
             if (ts.isIdentifier(child) && referenced(child) === symbol) {
@@ -2121,7 +2215,7 @@ export function analyzeSource(source, program, project, { allowPackages = [] } =
       const fnNode = stripParens(argument);
       const captures = closureInfo.get(fnNode);
       if (!captures) return;
-      node.arguments.forEach((other, position) => {
+      (node.arguments ?? []).forEach((other, position) => {
         if (position === index) return;
         (function scan(child) {
           if (ts.isIdentifier(child)) {
@@ -2582,6 +2676,8 @@ export function analyzeSource(source, program, project, { allowPackages = [] } =
     if (ts.isBinaryExpression(update) && update.operatorToken.kind === K.CommaToken) {
       return [...updateIr(update.left, locals, statement), ...updateIr(update.right, locals, statement)];
     }
+    const changed = classUpdate(update, locals);
+    if (changed) return changed;
     if ((ts.isPrefixUnaryExpression(update) || ts.isPostfixUnaryExpression(update))
         && (update.operator === K.PlusPlusToken || update.operator === K.MinusMinusToken)) {
       let operand = update.operand;
@@ -2626,7 +2722,9 @@ export function analyzeSource(source, program, project, { allowPackages = [] } =
     if (ts.isCallExpression(update)) {
       // A call for its effect: a function returning nothing, or a result left unused.
       const call = expression(update, locals);
-      if (call.ir.kind !== 'call' && call.ir.kind !== 'invoke') fail(update, 'only calls to module functions can be statements');
+      if (call.ir.kind !== 'call' && call.ir.kind !== 'invoke' && call.ir.kind !== 'mutate') {
+        fail(update, 'only calls to module functions can be statements');
+      }
       return [{ kind: 'expr', value: call.ir }];
     }
     if (!ts.isBinaryExpression(update)) fail(statement, 'unsupported statement: ' + K[statement.kind]);
@@ -2808,7 +2906,7 @@ export function analyzeSource(source, program, project, { allowPackages = [] } =
         return [{ kind: 'return', value: { kind: 'undefined', type: result } }];
       }
       if (truthyReturn) return [{ kind: 'return', value: callbackReturn(node.expression, locals, result) }];
-      return [{ kind: 'return', value: coerce(expression(node.expression, locals), result, node.expression) }];
+      return [{ kind: 'return', value: coerce(returned(expression(node.expression, locals), node.expression), result, node.expression) }];
     }
     if (ts.isIfStatement(node)) {
       const test = condition(node.expression, locals);
@@ -2833,6 +2931,11 @@ export function analyzeSource(source, program, project, { allowPackages = [] } =
     if (ts.isThrowStatement(node)) {
       // `throw new Error(message)`: the function returns Err; callers propagate it.
       const thrown = node.expression;
+      if (thrown && objectOf(valueType(typeAt(thrown)))) {
+        const value = expression(thrown, locals);
+        if (!errorRoot || classOf(value.type) !== errorRoot.name) fail(node, 'only objects of classes extending Error can be thrown');
+        return [{ kind: 'throwobject', value: value.ir }];
+      }
       const errors = ['Error', 'TypeError', 'RangeError', 'SyntaxError', 'ReferenceError', 'EvalError', 'URIError'];
       if (!thrown || !ts.isNewExpression(thrown) || !ts.isIdentifier(thrown.expression)
           || !errors.includes(thrown.expression.text) || !builtin(thrown.expression)) {
@@ -2865,6 +2968,10 @@ export function analyzeSource(source, program, project, { allowPackages = [] } =
       return declaration && ts.isParameter(declaration) && declaration.parent === implementation
         ? implementation.parameters.indexOf(declaration) : -1;
     };
+    const classImplementations = classList.flatMap(info => [info.ctor,
+      ...info.methods.flatMap(member => member.kind === 'method' ? [member.decl] : [member.get, member.set])])
+      .filter(decl => decl?.body);
+    implementations.push(...classImplementations.map(implementation => ({ implementation })));
     for (const { implementation } of implementations) mutatedParams.set(implementation, new Set());
     let changed = true;
     while (changed) {
@@ -2900,6 +3007,15 @@ export function analyzeSource(source, program, project, { allowPackages = [] } =
         })(implementation.body);
       }
     }
+    for (const implementation of classImplementations) {
+      for (const index of mutatedParams.get(implementation)) {
+        const parameter = implementation.parameters[index];
+        if (isCollection(valueType(checker.getTypeAtLocation(parameter)) ?? '')) {
+          fail(parameter, 'methods and constructors cannot change array, dictionary, Map or Set parameters in place yet');
+        }
+      }
+      mutatedParams.set(implementation, new Set());
+    }
   }
 
   // `x.set(...)`, `x.add(...)`, `x.delete(...)` or `x.clear()` on a Map or Set `x`, possibly
@@ -2915,6 +3031,1127 @@ export function analyzeSource(source, program, project, { allowPackages = [] } =
         || !['set', 'add', 'delete', 'clear'].includes(node.expression.name.text)) return false;
     const receiver = changedMap(node);
     return ts.isIdentifier(receiver) && COLLECTIONS.has(checker.getTypeAtLocation(receiver).symbol?.name);
+  }
+
+
+  // ---- Classes ----
+  // Class instances are objects with identity: every class of one hierarchy lowers to the
+  // shared handle type of its root (`class<Root>`, an `Arc<RwLock<..>>` in Rust). Methods,
+  // accessors and constructors become module functions taking the object as `this`; overridden
+  // members dispatch through generated functions that test the object's class.
+  function classOf(type) { return /^class<(.*)>$/u.exec(type ?? '')?.[1]; }
+  function objectOf(type) { return classOf(definedOf(type) ?? type); }
+  function classType(info) { return `class<${info.root.name}>`; }
+  function snake(text) {
+    return text.replace(/^#/u, '').replace(/([a-z0-9])([A-Z])/gu, '$1_$2')
+      .replace(/([A-Z]+)([A-Z][a-z])/gu, '$1_$2').toLowerCase().replace(/[^a-z0-9_]/gu, '_');
+  }
+
+  function className(text) {
+    let base = text.replace(/[^A-Za-z0-9]/gu, '');
+    base = /^[A-Z]/u.test(base) ? base : /^[a-z]/u.test(base) ? base[0].toUpperCase() + base.slice(1) : 'Class' + base;
+    if (base.endsWith('TsrObject')) base += 'Class';
+    let name = base;
+    for (let n = 2; recordNames.has(name); n++) name = base + n;
+    recordNames.add(name);
+    return name;
+  }
+
+  function memberFnName(base) {
+    const taken = candidate => takenFnNames.has(candidate)
+      || [...funcs.values(), ...symbols.values()].some(other => other.name === candidate || other.irName === candidate);
+    let name = base;
+    for (let n = 2; taken(name); n++) name = `${base}_${n}`;
+    takenFnNames.add(name);
+    return name;
+  }
+
+  function declareClass(node, moduleIndex, exported) {
+    if (!node.name) fail(node, 'anonymous (default-exported) classes are unsupported');
+    for (const modifier of node.modifiers ?? []) {
+      if (ts.isDecorator(modifier)) fail(modifier, 'decorators are unsupported');
+      if (modifier.kind !== K.ExportKeyword && modifier.kind !== K.AbstractKeyword) {
+        fail(modifier, 'unsupported class modifier: ' + modifier.getText());
+      }
+    }
+    if (node.typeParameters?.length) fail(node, 'generic classes are unsupported');
+    const symbol = checker.getSymbolAtLocation(node.name);
+    if (!symbol || classBySymbol.has(symbol)) fail(node.name, 'duplicate or unresolved class: ' + node.name.text);
+    const info = { node, symbol, tsName: node.name.text, name: className(node.name.text), moduleIndex, exported,
+      abstract: Boolean(node.modifiers?.some(modifier => modifier.kind === K.AbstractKeyword)),
+      fields: [], members: new Map(), statics: new Map(), redeclared: [], methods: [] };
+    classBySymbol.set(symbol, info);
+    classList.push(info);
+  }
+
+  // The synthetic root of every class extending Error: `name` ("Error" unless a class changes
+  // it) and `message` ("" unless the constructor is given one).
+  function errorClass() {
+    if (errorRoot) return errorRoot;
+    errorRoot = { synthetic: true, tsName: 'Error', name: className('JsError'), abstract: true, error: true,
+      fields: [], members: new Map(), statics: new Map(), redeclared: [], methods: [], depth: 0 };
+    errorRoot.root = errorRoot;
+    errorRoot.irNames = new Set();
+    for (const [key, value] of [['name', 'Error'], ['message', '']]) {
+      const field = { kind: 'field', key, ir: key, type: 'text', class: errorRoot,
+        initial: { kind: 'textliteral', units: Array.from({ length: value.length }, (_, i) => value.charCodeAt(i)) } };
+      errorRoot.irNames.add(key);
+      errorRoot.fields.push(field);
+      errorRoot.members.set(key, field);
+    }
+    errorRoot.ctorSignature = { params: ['optionaltext'], defaults: [false], optional: [true] };
+    return errorRoot;
+  }
+
+  function extendsClass(info, ancestor) {
+    for (let current = info; current; current = current.base) if (current === ancestor) return true;
+    return false;
+  }
+
+  function inheritedMember(info, key) {
+    for (let current = info.base; current; current = current.base) {
+      const member = current.members.get(key);
+      if (member) return member;
+    }
+    return undefined;
+  }
+
+  function fieldIrName(info, key) {
+    const names = info.root.irNames ??= new Set();
+    let base = key.replace(/^#/u, '');
+    if (!/^[A-Za-z_][A-Za-z0-9_]*$/u.test(base) || RESERVED.has(base)) base = 'field_' + base.replace(/[^A-Za-z0-9_]/gu, '');
+    let name = base;
+    for (let n = 2; names.has(name); n++) name = `${base}_${n}`;
+    names.add(name);
+    return name;
+  }
+
+  // Resolve bases, members and signatures once every module's classes are declared.
+  function resolveClasses() {
+    for (const info of classList) {
+      const extend = info.node.heritageClauses?.find(clause => clause.token === K.ExtendsKeyword);
+      if (!extend) continue;
+      const [heritage] = extend.types;
+      const target = heritage.expression;
+      if (ts.isIdentifier(target) && builtin(target) && target.text !== 'Error') {
+        fail(heritage, `subclassing the built-in ${target.text} is unsupported (only Error can be extended)`);
+      }
+      if (heritage.typeArguments?.length) fail(heritage, 'extending a generic class is unsupported');
+      if (ts.isIdentifier(target) && builtin(target)) {
+        if (target.text !== 'Error') {
+          fail(heritage, `subclassing the built-in ${target.text} is unsupported (only Error can be extended)`);
+        }
+        info.base = errorClass();
+        continue;
+      }
+      const named = ts.isIdentifier(target) ? target : ts.isPropertyAccessExpression(target) ? target.name : undefined;
+      const base = named && classBySymbol.get(canonical(checker.getSymbolAtLocation(named)));
+      if (!base) {
+        fail(heritage, 'extends must name a class declared in the compiled modules (mixins, class expressions and other values are unsupported)');
+      }
+      info.base = base;
+    }
+    const depth = info => info.base ? depth(info.base) + 1 : 0;
+    const ordered = [...classList].sort((a, b) => depth(a) - depth(b));
+    for (const info of ordered) {
+      info.depth = depth(info);
+      info.root = info.base ? info.base.root : info;
+    }
+    for (const info of ordered) collectMembers(info);
+    for (const info of ordered) bindMembers(info);
+  }
+
+  function collectMembers(info) {
+    const ctors = info.node.members.filter(ts.isConstructorDeclaration);
+    if (ctors.length > 1 || ctors.some(ctor => !ctor.body)) fail(ctors[0], 'constructor overloads are unsupported');
+    info.ctor = ctors[0];
+    if (info.ctor && info.ctor.parameters.some(param => ts.getDecorators(param)?.length)) {
+      fail(info.ctor, 'decorators are unsupported');
+    }
+    const kinds = new Map();
+    for (const member of info.node.members) {
+      if (ts.isSemicolonClassElement(member) || ts.isConstructorDeclaration(member)) continue;
+      if (ts.isIndexSignatureDeclaration(member)) fail(member, 'index signatures on classes are unsupported');
+      if (ts.isClassStaticBlockDeclaration(member)) fail(member, 'static initialization blocks are unsupported');
+      for (const modifier of member.modifiers ?? []) {
+        if (ts.isDecorator(modifier)) fail(modifier, 'decorators are unsupported');
+        if (modifier.kind === K.AccessorKeyword) fail(modifier, 'auto-accessor fields are unsupported');
+        if (modifier.kind === K.DeclareKeyword) fail(modifier, '`declare` fields are unsupported');
+        if (modifier.kind === K.AsyncKeyword) fail(modifier, 'async methods are unsupported');
+      }
+      const name = member.name;
+      if (!name || ts.isComputedPropertyName(name)) fail(member, 'computed member names are unsupported');
+      if (!ts.isIdentifier(name) && !ts.isPrivateIdentifier(name)) fail(name, 'member names must be identifiers or #private names');
+      const key = name.text;
+      const isStatic = Boolean(member.modifiers?.some(modifier => modifier.kind === K.StaticKeyword));
+      const isAbstract = Boolean(member.modifiers?.some(modifier => modifier.kind === K.AbstractKeyword));
+      const slot = (isStatic ? 'static ' : '') + key;
+      const kind = ts.isGetAccessorDeclaration(member) || ts.isSetAccessorDeclaration(member) ? 'accessor'
+        : ts.isMethodDeclaration(member) ? 'method' : 'field';
+      if (kinds.has(slot) && (kinds.get(slot) !== 'accessor' || kind !== 'accessor')) {
+        fail(member, kind === 'method' ? 'overloaded methods are unsupported' : 'duplicate member: ' + key);
+      }
+      kinds.set(slot, kind);
+      if (info.root === errorRoot && key === 'toString' && !isStatic) {
+        fail(member, 'overriding toString on an Error subclass is unsupported');
+      }
+      if (ts.isPropertyDeclaration(member)) {
+        if (isAbstract) fail(member, 'abstract properties are unsupported');
+        if (member.questionToken && member.exclamationToken) fail(member, 'unsupported field declaration');
+        const symbol = checker.getSymbolAtLocation(name);
+        const declared = checker.getTypeOfSymbol(symbol);
+        let type = valueType(declared);
+        if (type && member.questionToken && !definedOf(type)) type = optionalOf(type);
+        if (!type) fail(member, 'unsupported field type: ' + typeName(declared));
+        if (hasFn(type)) fail(member, 'fields holding functions are unsupported; declare a method instead');
+        if (type === 'bytes' || type === 'dataview') fail(member, 'fields holding a Uint8Array or DataView are unsupported');
+        if (isStatic) {
+          const field = { kind: 'static', key, type, class: info, decl: member,
+            irName: memberFnName(`${snake(info.name)}_${snake(key)}`) };
+          info.statics.set(key, field);
+          memberByDecl.set(member, field);
+          continue;
+        }
+        const previous = inheritedMember(info, key);
+        if (previous) {
+          if (previous.kind === 'field' && previous.class === errorRoot && !ts.isPrivateIdentifier(name) && type === 'text') {
+            // `name = 'MyError'`: Error's own field, set when this class's fields initialize.
+            info.redeclared.push({ field: previous, decl: member });
+            memberByDecl.set(member, previous);
+            continue;
+          }
+          fail(member, 'redeclaring or overriding an inherited field is unsupported: ' + key);
+        }
+        const field = { kind: 'field', key, ir: fieldIrName(info, key), type, class: info, decl: member,
+          initializer: member.initializer, definite: Boolean(member.exclamationToken) };
+        info.fields.push(field);
+        info.members.set(key, field);
+        memberByDecl.set(member, field);
+        continue;
+      }
+      if (ts.isMethodDeclaration(member)) {
+        if (member.asteriskToken) fail(member, 'generator methods are unsupported');
+        if (member.questionToken) fail(member, 'optional methods are unsupported');
+        if (member.typeParameters?.length) fail(member, 'generic methods are unsupported');
+        if (!member.body && !isAbstract) fail(member, 'overloaded methods are unsupported');
+        const method = { kind: 'method', key, class: info, decl: member, static: isStatic, abstract: isAbstract };
+        if (!isStatic && !ts.isPrivateIdentifier(name)) {
+          const previous = inheritedMember(info, key);
+          if (previous && previous.kind !== 'method') fail(member, 'a method cannot override an inherited field or accessor: ' + key);
+          method.base = previous;
+        }
+        (isStatic ? info.statics : info.members).set(key, method);
+        memberByDecl.set(member, method);
+        info.methods.push(method);
+        continue;
+      }
+      // Accessors: a get/set pair is one member.
+      if (isStatic) fail(member, 'static accessors are unsupported');
+      let accessor = info.members.get(key);
+      if (!accessor) {
+        accessor = { kind: 'accessor', key, class: info, abstract: isAbstract };
+        const previous = !ts.isPrivateIdentifier(name) && inheritedMember(info, key);
+        if (previous && previous.kind !== 'accessor') fail(member, 'an accessor cannot override an inherited field or method: ' + key);
+        accessor.base = previous || undefined;
+        info.members.set(key, accessor);
+        info.methods.push(accessor);
+      }
+      const which = ts.isGetAccessorDeclaration(member) ? 'get' : 'set';
+      if (accessor[which]) fail(member, 'duplicate accessor: ' + key);
+      if (!member.body && !isAbstract) fail(member, 'an accessor needs a body');
+      accessor[which] = member;
+      memberByDecl.set(member, accessor);
+    }
+    for (const accessor of info.members.values()) {
+      if (accessor.kind !== 'accessor' || !accessor.base) continue;
+      // Overriding one half of an accessor hides the inherited other half in JavaScript.
+      if (Boolean(accessor.get) !== Boolean(accessor.base.get) || Boolean(accessor.set) !== Boolean(accessor.base.set)) {
+        fail(accessor.get ?? accessor.set, 'an accessor override must define the same get and set halves as the accessor it overrides');
+      }
+    }
+    // Parameter properties: `constructor(private readonly x: number)`.
+    for (const param of info.ctor?.parameters ?? []) {
+      const modifiers = ts.getModifiers(param) ?? [];
+      if (!modifiers.length) continue;
+      if (!ts.isIdentifier(param.name)) fail(param, 'parameter properties must be plain names');
+      const key = param.name.text;
+      if (info.members.has(key) || inheritedMember(info, key)) fail(param, 'redeclaring or overriding an inherited field is unsupported: ' + key);
+      const symbols = checker.getSymbolsOfParameterPropertyDeclaration(param, key);
+      const property = symbols.find(symbol => symbol.flags & ts.SymbolFlags.Property) ?? symbols[1];
+      let type = property && valueType(checker.getTypeOfSymbol(property));
+      if (type && param.questionToken && !definedOf(type)) type = optionalOf(type);
+      if (!type) fail(param, 'unsupported field type: ' + typeName(checker.getTypeAtLocation(param)));
+      if (hasFn(type)) fail(param, 'fields holding functions are unsupported; declare a method instead');
+      if (type === 'bytes' || type === 'dataview') fail(param, 'fields holding a Uint8Array or DataView are unsupported');
+      const field = { kind: 'field', key, ir: fieldIrName(info, key), type, class: info, decl: param, paramProperty: param };
+      info.fields.push(field);
+      info.members.set(key, field);
+      memberByDecl.set(param, field);
+    }
+  }
+
+  // Function names and signatures of a class's constructor, methods and accessors.
+  function bindMembers(info) {
+    const prefix = snake(info.name);
+    const owner = ctorOwnerOf(info);
+    if (info.ctor) info.ctorSignature = signatureOf(info.ctor, [], true);
+    if (!info.abstract) {
+      const signature = owner?.ctorSignature ?? { params: [], defaults: [], optional: [] };
+      info.ctorBinding = { name: memberFnName(prefix + '_new'), module: info.node.getSourceFile(),
+        declaration: owner?.ctor ?? info.node, params: signature.params, defaults: signature.defaults,
+        optional: signature.optional, result: classType(info) };
+    }
+    const thisType = classType(info);
+    for (const member of info.methods) {
+      if (member.kind === 'method') {
+        const signature = signatureOf(member.decl);
+        member.binding = { name: memberFnName(`${prefix}_${member.static ? 'static_' : ''}${snake(member.key)}`),
+          module: info.node.getSourceFile(), declaration: member.decl, ...signature,
+          thisType: member.static ? undefined : thisType };
+        if (member.base?.binding && JSON.stringify([member.base.binding.params, member.base.binding.defaults, member.base.binding.result])
+            !== JSON.stringify([signature.params, signature.defaults, signature.result])) {
+          fail(member.decl, 'an overriding method must keep the parameter and result types of the method it overrides');
+        }
+        continue;
+      }
+      for (const which of ['get', 'set']) {
+        const decl = member[which];
+        if (!decl) continue;
+        const signature = signatureOf(decl);
+        member[which + 'Binding'] = { name: memberFnName(`${prefix}_${which}_${snake(member.key)}`),
+          module: info.node.getSourceFile(), declaration: decl, ...signature, thisType };
+        const inherited = member.base?.[which + 'Binding'];
+        if (inherited && JSON.stringify([inherited.params, inherited.result]) !== JSON.stringify([signature.params, signature.result])) {
+          fail(decl, 'an overriding accessor must keep the type of the accessor it overrides');
+        }
+      }
+    }
+  }
+
+  // The class whose constructor parameters `new C(...)` takes: C's own, or the nearest base's.
+  function ctorOwnerOf(info) {
+    for (let current = info; current; current = current.base) {
+      if (current.synthetic || current.ctor) return current;
+    }
+    return undefined;
+  }
+
+  // The class member a property access names: a field, static field, method or accessor.
+  function memberAt(node, quiet = false) {
+    const symbol = checker.getSymbolAtLocation(node.name);
+    const declarations = symbol?.declarations ?? [];
+    const found = new Set(declarations.map(decl => memberByDecl.get(decl)).filter(Boolean));
+    if (found.size > 1) {
+      if (quiet) return [...found][0];
+      fail(node, 'a member read through a union of classes is unsupported');
+    }
+    if (found.size) return [...found][0];
+    const owner = classAtValue(node.expression);
+    if (!owner) return undefined;
+    if (owner.root === errorRoot && declarations.length
+        && declarations.every(decl => program.isSourceFileDefaultLibrary(decl.getSourceFile()))) {
+      const field = errorRoot.members.get(node.name.text);
+      if (field) return field;
+    }
+    if (quiet) return undefined;
+    fail(node, `unsupported member ${node.name.text} of class ${owner.tsName}`);
+  }
+
+  // The compiled class of an expression's type, if it has one.
+  function classAtValue(node) {
+    if (node.kind === K.SuperKeyword || node.kind === K.ThisKeyword) {
+      const type = checker.getTypeAtLocation(node);
+      const constraint = type.flags & ts.TypeFlags.TypeParameter ? checker.getBaseConstraintOfType(type) : type;
+      return constraint?.symbol && classBySymbol.get(constraint.symbol);
+    }
+    const type = checker.getNonNullableType(typeAt(node));
+    const resolved = type.flags & ts.TypeFlags.TypeParameter ? checker.getBaseConstraintOfType(type) : type;
+    if (!resolved?.symbol || !(resolved.symbol.flags & ts.SymbolFlags.Class)) return undefined;
+    return classBySymbol.get(resolved.symbol);
+  }
+
+  function thisValue(node) {
+    if (currentThis) return currentThis;
+    if (ctorState) {
+      fail(node, 'here `this` can only read and assign fields: the object does not exist yet (a base class constructor, a field initializer, or a constructor statement before every field is set)');
+    }
+    fail(node, '`this` is only supported inside instance methods, accessors and constructors of compiled classes');
+  }
+
+  // Inside a constructor, before the object exists, `this.field` is a local.
+  function ctorFieldLocal(receiver, member) {
+    if (!ctorState || ctorState.allocated || stripParens(receiver).kind !== K.ThisKeyword) return undefined;
+    return ctorState.fieldLocals.get(member);
+  }
+
+  function narrowRead(value, node) {
+    if (definedOf(value.type) && valueType(checker.getTypeAtLocation(node)) === definedOf(value.type)) {
+      return { type: definedOf(value.type), ir: { kind: 'unwrap', value: value.ir } };
+    }
+    return value;
+  }
+
+  // A field, static field or getter read.
+  function memberRead(node, locals) {
+    if (node.expression.kind === K.SuperKeyword) fail(node, 'super.property is unsupported; only super.method() calls are');
+    const member = memberAt(node);
+    if (!member) return undefined;
+    if (member.kind === 'method') fail(node, 'a method cannot be used as a value; wrap the call in an arrow function');
+    if (member.kind === 'accessor') {
+      if (!member.get) fail(node, 'reading a property that only has a setter is unsupported');
+      const object = expression(node.expression, locals);
+      const fn = dispatch(member, 'get');
+      return { type: fn.result, ir: { kind: 'call', name: fn.name, args: [object.ir] } };
+    }
+    if (member.kind === 'static') {
+      staticReceiver(node.expression, member);
+      if (isCollection(member.type)) staleCheck(node, member);
+      return narrowRead({ type: member.type, ir: { kind: 'load', target: { kind: 'static', name: member.irName } } }, node);
+    }
+    const local = ctorFieldLocal(node.expression, member);
+    if (local) return narrowRead({ type: member.type, ir: { kind: 'variable', name: local } }, node);
+    const object = expression(node.expression, locals);
+    if (!classOf(object.type)) fail(node.expression, 'expected an object of a compiled class');
+    if (isCollection(member.type)) staleCheck(node, member);
+    return narrowRead({ type: member.type, ir: { kind: 'load', target: { kind: 'field', object: object.ir, field: member.ir } } }, node);
+  }
+
+  // Calls of methods (with dynamic dispatch), static methods and `super.method()`.
+  function classCall(node, locals) {
+    const callee = stripParens(node.expression);
+    if (callee.kind === K.SuperKeyword) {
+      fail(node, 'super(...) is only supported as a top-level statement of a derived class constructor');
+    }
+    if (!ts.isPropertyAccessExpression(callee) || q(callee) || q(node)) return undefined;
+    const isSuper = callee.expression.kind === K.SuperKeyword;
+    const member = memberAt(callee);
+    if (!member) return undefined;
+    if (member.kind !== 'method') fail(node, 'calling a field or accessor value is unsupported; declare a method');
+    if (node.typeArguments) fail(node, 'explicit type arguments are unsupported');
+    const args = node.arguments.map(arg => expression(arg, locals));
+    if (member.static) {
+      staticReceiver(callee.expression, member);
+      return { type: member.binding.result, ir: { kind: 'call', name: member.binding.name,
+        args: callArguments(member.binding, node, args, locals) } };
+    }
+    let fn;
+    let receiver;
+    if (isSuper) {
+      if (!member.decl.body) fail(node, 'super.method() of an abstract method');
+      fn = member.binding;
+      receiver = thisValue(callee.expression).ir;
+    } else {
+      fn = dispatch(member, 'method');
+      receiver = expression(callee.expression, locals).ir;
+    }
+    return { type: fn.result, ir: { kind: 'call', name: fn.name, args: [receiver, ...callArguments(fn, node, args, locals)] } };
+  }
+
+  // Members that override `member` in subclasses, deepest class first.
+  function overridersOf(member, which) {
+    const found = [];
+    for (const info of classList) {
+      if (info === member.class || !extendsClass(info, member.class)) continue;
+      const own = info.members.get(member.key);
+      if (!own || own.class !== info) continue;
+      let link = own;
+      while (link && link !== member) link = link.base;
+      if (!link) continue;
+      if (which === 'method' ? own.decl?.body : own[which]?.body) found.push(own);
+    }
+    return found.sort((a, b) => b.class.depth - a.class.depth);
+  }
+
+  function implementationOf(member, which) {
+    if (which === 'method') return member.decl.body ? member.binding : undefined;
+    return member[which]?.body ? member[which + 'Binding'] : undefined;
+  }
+
+  // The function a call of `member` goes to: its implementation when nothing overrides it,
+  // else a dispatcher testing the object's class, deepest override first.
+  function dispatch(member, which) {
+    const own = which === 'method' ? member.binding : member[which + 'Binding'];
+    const overriders = overridersOf(member, which);
+    const implementation = implementationOf(member, which);
+    if (!overriders.length && implementation) return implementation;
+    member.dispatchers ??= {};
+    if (!member.dispatchers[which]) {
+      const binding = { ...own, name: memberFnName(own.name + '_dyn'), defaults: own.params.map(() => false),
+        exported: false };
+      member.dispatchers[which] = binding;
+      pendingDispatch.push({ binding, implementation,
+        overriders: overriders.map(other => ({ class: other.class, fn: implementationOf(other, which) })) });
+    }
+    return member.dispatchers[which];
+  }
+
+  function emitDispatcher({ binding, implementation, overriders }) {
+    const args = binding.params.map((type, index) => ({ name: '__tsr_a' + index, type }));
+    const self = { kind: 'variable', name: 'this' };
+    const call = fn => ({ kind: 'call', name: fn.name, args: [self, ...args.map(arg => ({ kind: 'variable', name: arg.name }))] });
+    const leave = fn => binding.result === 'void'
+      ? [{ kind: 'expr', value: call(fn) }, { kind: 'return', value: { kind: 'void' } }]
+      : [{ kind: 'return', value: call(fn) }];
+    const body = overriders.map(({ class: info, fn }) => ({ kind: 'if',
+      test: { kind: 'instanceof', value: self, class: info.name }, yes: leave(fn) }));
+    if (implementation) body.push(...leave(implementation));
+    else body.push({ kind: 'unreachable' });
+    if (body.at(-1)?.kind === 'return' && binding.result === 'void') body.pop();
+    emitted.push({ kind: 'function', name: binding.name, params: [{ name: 'this', type: binding.thisType }, ...args],
+      result: binding.result, body, exported: false });
+  }
+
+  // `new C(args)` of a compiled class.
+  function newObject(node, locals) {
+    const target = node.expression;
+    if (ts.isClassExpression(stripParens(target))) fail(node, 'class expressions are unsupported');
+    const info = (ts.isIdentifier(target) || ts.isPropertyAccessExpression(target)) && classBySymbol.get(targetSymbol(target));
+    if (!info) return undefined;
+    if (info.abstract) fail(node, 'cannot create an instance of an abstract class');
+    if (node.typeArguments) fail(node, 'explicit type arguments are unsupported');
+    const args = (node.arguments ?? []).map(arg => expression(arg, locals));
+    return { type: classType(info), ir: { kind: 'call', name: info.ctorBinding.name,
+      args: callArguments(info.ctorBinding, node, args, locals) } };
+  }
+
+  function instanceOfIr(node, locals) {
+    const right = stripParens(node.right);
+    let info = (ts.isIdentifier(right) || ts.isPropertyAccessExpression(right)) && classBySymbol.get(targetSymbol(right));
+    if (!info && ts.isIdentifier(right) && right.text === 'Error' && builtin(right) && errorRoot) info = errorRoot;
+    if (!info) fail(node.right, 'instanceof requires a class declared in the compiled modules');
+    const value = expression(node.left, locals);
+    if (!objectOf(value.type)) fail(node.left, 'instanceof requires an object of a compiled class');
+    return { type: 'bool', ir: { kind: 'instanceof', value: value.ir, class: info.name } };
+  }
+
+  // Statements that change objects: field assignment, `++`/`--` on fields, setters, and
+  // in-place changes of collections held in fields.
+  function classUpdate(update, locals) {
+    if ((ts.isPrefixUnaryExpression(update) || ts.isPostfixUnaryExpression(update))
+        && (update.operator === K.PlusPlusToken || update.operator === K.MinusMinusToken)) {
+      const operand = stripParens(update.operand);
+      if (!ts.isPropertyAccessExpression(operand) || q(operand)) return undefined;
+      const member = memberAt(operand);
+      if (!member) return undefined;
+      return assignMember(operand, member, update.operator === K.PlusPlusToken ? '+=' : '-=',
+        { type: 'f64', ir: { kind: 'literal', type: 'f64', value: '1' } }, update, locals);
+    }
+    if (ts.isCallExpression(update) && ts.isPropertyAccessExpression(update.expression) && !q(update.expression) && !q(update)) {
+      const receiver = stripParens(update.expression.expression);
+      if (!ts.isPropertyAccessExpression(receiver) || q(receiver) || !FIELD_MUTATORS.has(update.expression.name.text)) return undefined;
+      const member = memberAt(receiver, true);
+      if (!member || (member.kind !== 'field' && member.kind !== 'static')) return undefined;
+      return fieldMutation(update, receiver, member, locals);
+    }
+    if (!ts.isBinaryExpression(update) || !assignment.has(update.operatorToken.kind)) return undefined;
+    const left = stripParens(update.left);
+    if ((ts.isElementAccessExpression(left) || ts.isPropertyAccessExpression(left)) && !q(left)) {
+      const inner = stripParens(left.expression);
+      const member = ts.isPropertyAccessExpression(inner) && !q(inner) && memberAt(inner, true);
+      if (member && (member.kind === 'field' || member.kind === 'static') && isCollection(member.type)) {
+        if (!dictOf(member.type) || update.operatorToken.kind !== K.EqualsToken) {
+          fail(left, 'changing an element of an array, Map or Set field this way is unsupported');
+        }
+        const key = ts.isPropertyAccessExpression(left)
+          ? { type: 'text', ir: { kind: 'textliteral', units: Array.from({ length: left.name.text.length }, (_, i) => left.name.text.charCodeAt(i)) } }
+          : expression(left.argumentExpression, locals);
+        if (key.type !== 'text') fail(left, 'dictionary keys must be strings');
+        const value = coerce(owned(expression(update.right, locals), update.right), dictOf(member.type), update.right);
+        const local = ctorFieldLocal(inner.expression, member);
+        if (local) return [{ kind: 'dictset', name: local, key: key.ir, value }];
+        return [{ kind: 'expr', value: { kind: 'mutate', target: fieldTarget(inner, member, locals), op: 'dictset', args: [key.ir, value] } }];
+      }
+    }
+    if (ts.isPropertyAccessExpression(left) && !q(left)) {
+      if (left.expression.kind === K.SuperKeyword) fail(left, 'assigning super.property is unsupported');
+      const member = memberAt(left);
+      if (!member) return undefined;
+      const op = assignment.get(update.operatorToken.kind);
+      return assignMember(left, member, op, owned(expression(update.right, locals), update.right), update.right, locals);
+    }
+    if (ts.isElementAccessExpression(left) && !q(left) && objectOf(valueType(typeAt(left.expression)))) {
+      fail(left, 'computed member access on objects is unsupported');
+    }
+    return undefined;
+  }
+
+  // A static member is named through a class: `this` in a static method is whichever class
+  // the call went through, which is unsupported.
+  function staticReceiver(receiver, member, assigning = false) {
+    const named = stripParens(receiver);
+    const info = (ts.isIdentifier(named) || ts.isPropertyAccessExpression(named)) && classBySymbol.get(targetSymbol(named));
+    if (!info) fail(receiver, 'static members must be named through their class (`this` in static methods is unsupported)');
+    if (assigning && info !== member.class) fail(receiver, 'assigning a static field through a subclass is unsupported');
+  }
+
+  function fieldTarget(access, member, locals, assigning = false) {
+    if (member.kind === 'static') {
+      staticReceiver(access.expression, member, assigning);
+      return { kind: 'static', name: member.irName };
+    }
+    const object = expression(access.expression, locals);
+    if (!classOf(object.type)) fail(access.expression, 'expected an object of a compiled class');
+    return { kind: 'field', object: object.ir, field: member.ir };
+  }
+
+  function assignMember(left, member, op, value, valueNode, locals) {
+    if (member.kind === 'method') fail(left, 'assigning to a method is unsupported');
+    if (member.kind === 'accessor') {
+      if (op !== '=') fail(left, 'compound assignment through an accessor is unsupported');
+      if (!member.set) fail(left, 'assigning a property that only has a getter is unsupported');
+      const object = expression(left.expression, locals);
+      const fn = dispatch(member, 'set');
+      return [{ kind: 'expr', value: { kind: 'call', name: fn.name, args: [object.ir, coerce(value, fn.params[0], valueNode)] } }];
+    }
+    const type = member.type;
+    const combine = read => {
+      if (op === '+=' && type === 'text') return { kind: 'textconcat', left: read, right: toText(value, valueNode) };
+      if (type !== 'f64' || value.type !== 'f64') fail(valueNode, 'arithmetic assignment requires numbers (or += on a string)');
+      return { kind: 'binary', op: op.slice(0, -1), left: read, right: value.ir };
+    };
+    const local = ctorFieldLocal(left.expression, member);
+    if (local) {
+      if (op === '=') return [{ kind: 'assign', name: local, op, value: coerce(value, type, valueNode) }];
+      return [{ kind: 'assign', name: local, op: '=', value: combine({ kind: 'variable', name: local }) }];
+    }
+    if (op !== '=' && member.kind === 'field') {
+      const receiver = stripParens(left.expression);
+      if (receiver.kind !== K.ThisKeyword && !ts.isIdentifier(receiver)) {
+        fail(left, 'compound assignment to a field of a computed object is unsupported; store the object in a local first');
+      }
+    }
+    const target = fieldTarget(left, member, locals, true);
+    if (op === '=') return [{ kind: 'store', target, value: coerce(value, type, valueNode) }];
+    return [{ kind: 'store', target, value: combine({ kind: 'load', target }) }];
+  }
+
+  // `this.items.push(x)`, `this.map.set(k, v)`, `this.set.add(v)`, `.delete(k)`, `.clear()`.
+  function fieldMutation(update, receiver, member, locals) {
+    const op = update.expression.name.text;
+    const type = member.type;
+    const key = keyOf(type);
+    const value = mapOf(type)?.[1];
+    const args = update.arguments;
+    if (args.some(ts.isSpreadElement)) fail(update, 'spread arguments are unsupported');
+    const local = ctorFieldLocal(receiver.expression, member);
+    if (op === 'push') {
+      if (!elementOf(type)) fail(update, 'push requires an array field');
+      if (!args.length) return [];
+      const target = local ? undefined : fieldTarget(receiver, member, locals);
+      const items = args.map(arg => coerce(owned(expression(arg, locals), arg), elementOf(type), arg));
+      if (local) {
+        if (args.length > 1 && !args.every(arg => isPure(arg))) fail(update, 'push one computed value at a time in a constructor');
+        return items.map(item => ({ kind: 'push', name: local, value: item }));
+      }
+      return [{ kind: 'expr', value: { kind: 'mutate', target, op: 'push', args: items } }];
+    }
+    if (!['set', 'add', 'delete', 'clear'].includes(op) || !key) fail(update, `${op} on a field is unsupported`);
+    const arity = { set: 2, add: 1, delete: 1, clear: 0 }[op];
+    if (args.length !== arity || op === 'set' && !value || op === 'add' && value) fail(update, `unsupported ${value ? 'Map' : 'Set'}.${op} call`);
+    const lowered = op === 'set'
+      ? [coerce(expression(args[0], locals), key, args[0]), coerce(owned(expression(args[1], locals), args[1]), value, args[1])]
+      : args.map(arg => coerce(expression(arg, locals), key, arg));
+    if (local) return [{ kind: 'expr', value: { kind: 'mapchange', op, name: local, args: lowered } }];
+    return [{ kind: 'expr', value: { kind: 'mutate', target: fieldTarget(receiver, member, locals), op, args: lowered } }];
+  }
+
+  // `this.map.delete(k)` used as a value.
+  function fieldDelete(node, locals) {
+    const receiver = stripParens(node.expression.expression);
+    if (!ts.isPropertyAccessExpression(receiver) || q(receiver)) return undefined;
+    const member = memberAt(receiver, true);
+    if (!member || (member.kind !== 'field' && member.kind !== 'static')) return undefined;
+    const key = keyOf(member.type);
+    if (node.arguments.length !== 1) fail(node, 'delete takes one key');
+    const k = coerce(expression(node.arguments[0], locals), key, node.arguments[0]);
+    if (ctorFieldLocal(receiver.expression, member)) fail(node, 'use delete on a field as a statement in a constructor');
+    return { type: 'bool', ir: { kind: 'mutate', target: fieldTarget(receiver, member, locals), op: 'delete', args: [k] } };
+  }
+
+  // A read of a collection held in a field is a copy. JavaScript shares it instead, so the copy
+  // is only exact while nothing changes that field in place: the surrounding statement (a whole
+  // for...of, or a condition) must not change it, directly or through any call it makes.
+  function staleCheck(node, member) {
+    let read = node;
+    while (ts.isParenthesizedExpression(read.parent) || ts.isNonNullExpression(read.parent)) read = read.parent;
+    const parent = read.parent;
+    if (ts.isPropertyAccessExpression(parent) && parent.expression === read && !q(parent)
+        && ['length', 'size'].includes(parent.name.text)) return;
+    const context = readContext(node);
+    const into = { direct: new Set(), callees: new Set() };
+    const top = ts.isExpressionStatement(context) ? stripParens(context.expression) : undefined;
+    if (top && ownMutation(top, member)) {
+      // The statement's own change happens after its operands are read.
+      if (ts.isCallExpression(top)) {
+        scanEffects(stripParens(top.expression.expression).expression, into);
+        top.arguments.forEach(arg => scanEffects(arg, into));
+      } else {
+        scanEffects(stripParens(top.left.expression).expression, into);
+        if (ts.isElementAccessExpression(top.left)) scanEffects(top.left.argumentExpression, into);
+        scanEffects(top.right, into);
+      }
+    } else {
+      scanEffects(context, into);
+    }
+    const effects = effectsOf(into);
+    if (effects.has(member) || effects.has(ALL_FIELDS)) {
+      fail(node, `reading field ${member.key} copies its ${elementOf(member.type) ? 'array' : 'collection'}, but the surrounding `
+        + 'statement may change that field in place while the copy is in use (JavaScript would share it); '
+        + 'read it in a separate statement, or copy it explicitly');
+    }
+  }
+
+  function ownMutation(top, member) {
+    if (ts.isCallExpression(top) && ts.isPropertyAccessExpression(top.expression)
+        && FIELD_MUTATORS.has(top.expression.name.text)) {
+      const receiver = stripParens(top.expression.expression);
+      return ts.isPropertyAccessExpression(receiver) && memberAt(receiver, true) === member;
+    }
+    if (ts.isBinaryExpression(top) && top.operatorToken.kind === K.EqualsToken
+        && (ts.isElementAccessExpression(top.left) || ts.isPropertyAccessExpression(top.left))) {
+      const receiver = stripParens(top.left.expression);
+      return ts.isPropertyAccessExpression(receiver) && memberAt(receiver, true) === member;
+    }
+    return false;
+  }
+
+  // The part of the program evaluated while a value read at `node` is in use.
+  function readContext(node) {
+    let current = node;
+    for (let parent = node.parent; parent; current = parent, parent = parent.parent) {
+      if ((ts.isForOfStatement(parent) || ts.isForInStatement(parent)) && parent.expression === current) return parent;
+      if ((ts.isIfStatement(parent) || ts.isWhileStatement(parent) || ts.isDoStatement(parent) || ts.isSwitchStatement(parent))
+          && parent.expression === current) return current;
+      if (ts.isForStatement(parent) && current !== parent.statement) return current;
+      if (ts.isExpressionStatement(parent) || ts.isVariableStatement(parent) || ts.isReturnStatement(parent)
+          || ts.isThrowStatement(parent)) return parent;
+      if ((ts.isArrowFunction(parent) && parent.body === current) || ts.isPropertyDeclaration(parent)
+          || ts.isParameter(parent) || ts.isBlock(parent) || ts.isSourceFile(parent)) return current;
+    }
+    return current;
+  }
+
+  function isLibrary(symbol) {
+    return Boolean(symbol?.declarations?.length)
+      && symbol.declarations.every(decl => program.isSourceFileDefaultLibrary(decl.getSourceFile()));
+  }
+
+  // What a piece of code may change in place: fields it changes directly (`ALL_FIELDS` for a
+  // call of an unknown function value) and the functions, methods, accessors and class
+  // constructions it calls.
+  function scanEffects(root, into) {
+    (function scan(node) {
+      if (ts.isCallExpression(node)) {
+        const callee = stripParens(node.expression);
+        let known = false;
+        if (callee.kind === K.SuperKeyword) {
+          const owner = ts.findAncestor(node, ts.isClassDeclaration);
+          const info = owner?.name && classBySymbol.get(checker.getSymbolAtLocation(owner.name));
+          if (info?.base) into.callees.add(info.base);
+          known = true;
+        } else if (ts.isPropertyAccessExpression(callee)) {
+          const receiver = stripParens(callee.expression);
+          if (FIELD_MUTATORS.has(callee.name.text) && ts.isPropertyAccessExpression(receiver)) {
+            const member = memberAt(receiver, true);
+            if (member && (member.kind === 'field' || member.kind === 'static')) into.direct.add(member);
+          }
+          const member = memberAt(callee, true);
+          if (member?.kind === 'method') {
+            familyUnits(member, 'method').forEach(unit => into.callees.add(unit));
+            known = true;
+          }
+        }
+        const fn = funcs.get(targetSymbol(callee));
+        if (fn) {
+          into.callees.add(fn.declaration);
+          known = true;
+        }
+        if (!known) {
+          const symbol = ts.isIdentifier(callee) ? checker.getSymbolAtLocation(callee)
+            : ts.isPropertyAccessExpression(callee) ? checker.getSymbolAtLocation(callee.name) : undefined;
+          const type = valueType(typeAt(callee));
+          if (!isLibrary(symbol) && fnOf(definedOf(type) ?? type ?? '')) into.direct.add(ALL_FIELDS);
+        }
+      }
+      if (ts.isNewExpression(node)) {
+        const info = (ts.isIdentifier(node.expression) || ts.isPropertyAccessExpression(node.expression))
+          && classBySymbol.get(targetSymbol(node.expression));
+        if (info) into.callees.add(info);
+      }
+      if (ts.isBinaryExpression(node) && assignment.has(node.operatorToken.kind)
+          && (ts.isElementAccessExpression(node.left) || ts.isPropertyAccessExpression(node.left))) {
+        const inner = stripParens(node.left.expression);
+        const member = ts.isPropertyAccessExpression(inner) && memberAt(inner, true);
+        if (member && (member.kind === 'field' || member.kind === 'static')) into.direct.add(member);
+      }
+      if (ts.isPropertyAccessExpression(node)) {
+        const member = memberAt(node, true);
+        if (member?.kind === 'accessor') {
+          for (const which of ['get', 'set']) familyUnits(member, which).forEach(unit => into.callees.add(unit));
+        }
+      }
+      ts.forEachChild(node, scan);
+    })(root);
+    return into;
+  }
+
+  function familyUnits(member, which) {
+    const units = [];
+    const add = candidate => {
+      const decl = which === 'method' ? candidate.decl : candidate[which];
+      if (decl) units.push(decl);
+    };
+    add(member);
+    for (const info of classList) {
+      const own = info.members.get(member.key);
+      if (own && own !== member && own.class === info && extendsClass(info, member.class)) add(own);
+    }
+    return units;
+  }
+
+  function unitScan(unit) {
+    if (unitScans.has(unit)) return unitScans.get(unit);
+    const into = { direct: new Set(), callees: new Set() };
+    unitScans.set(unit, into);
+    if (classList.includes(unit)) {
+      if (unit.base) into.callees.add(unit.base);
+      if (unit.ctor) scanEffects(unit.ctor, into);
+      for (const field of unit.fields) if (field.initializer) scanEffects(field.initializer, into);
+    } else if (unit && !unit.synthetic && typeof unit.kind === 'number') {
+      scanEffects(unit, into);
+    }
+    return into;
+  }
+
+  function effectsOf(into) {
+    const result = new Set(into.direct);
+    const seen = new Set();
+    const stack = [...into.callees];
+    while (stack.length) {
+      const unit = stack.pop();
+      if (seen.has(unit)) continue;
+      seen.add(unit);
+      const scanned = unitScan(unit);
+      scanned.direct.forEach(effect => result.add(effect));
+      stack.push(...scanned.callees);
+    }
+    return result;
+  }
+
+  // A collection read from a field, about to be kept by another value or returned.
+  function sharedRead(value) {
+    let ir = value.ir;
+    while (ir && (ir.kind === 'unwrap' || ir.kind === 'some' || ir.kind === 'group')) ir = ir.value;
+    return ir?.kind === 'load' && isCollection(definedOf(value.type) ?? value.type);
+  }
+
+  // Constructors: `C_new(params)` builds every field of C's chain as a local, running each
+  // class's constructor body inline (bases first, as `super(...)` does), and creates the
+  // object at the end, or before the first statement of C's own constructor that uses `this`
+  // other than to read and assign fields.
+  function emitConstructor(info) {
+    const binding = info.ctorBinding;
+    const owner = ctorOwnerOf(info);
+    const chain = [];
+    for (let current = info; current; current = current.base) chain.unshift(current);
+    const locals = new Map();
+    const savedThis = currentThis;
+    currentThis = undefined;
+    currentFunction = owner?.ctor ?? info.node;
+    pushedArrays = new Set();
+    closureRegions = [];
+    for (const link of chain) if (link.node) scanPushed(link.node);
+    const body = [];
+    const fieldLocals = new Map();
+    const fields = chain.flatMap(link => link.fields);
+    for (const field of fields) {
+      const name = '__tsr_field_' + field.ir;
+      fieldLocals.set(field, name);
+      locals.set(Symbol(name), { name, type: field.type, mutable: true });
+      body.push(definedOf(field.type)
+        ? { kind: 'let', name, type: field.type, mutable: true, value: { kind: 'undefined', type: field.type } }
+        : { kind: 'declare', name, type: field.type });
+    }
+    ctorState = { info, fieldLocals, fields, allocated: false, assigned: new Set() };
+    let params = [];
+    try {
+      let args;
+      if (owner?.synthetic) {
+        const name = '__tsr_message';
+        locals.set(Symbol(name), { name, type: 'optionaltext', parameter: true });
+        params = [{ name, type: 'optionaltext' }];
+        args = [{ type: 'optionaltext', ir: { kind: 'variable', name } }];
+      } else if (owner) {
+        currentFunction = owner.ctor;
+        params = owner.ctor.parameters.map((param, index) => {
+          if (owner.ctorSignature.defaults[index]) {
+            const type = definedOf(owner.ctorSignature.params[index]);
+            const value = coerce(expression(param.initializer, locals), type, param.initializer);
+            const local = bindLocal(param.name, { type, parameter: true }, locals);
+            bindParameterProperty(param, local, locals);
+            return { name: local.name, type, default: value };
+          }
+          const local = bindLocal(param.name, { type: owner.ctorSignature.params[index], parameter: true }, locals);
+          bindParameterProperty(param, local, locals);
+          return { name: local.name, type: local.type };
+        });
+      }
+      constructLevel(info, args, [], info.node, body, locals);
+      if (!ctorState.allocated) allocate(body, info.ctor ?? info.node, true);
+      body.push({ kind: 'return', value: { kind: 'variable', name: 'this' } });
+    } finally {
+      ctorState = undefined;
+      currentThis = savedThis;
+    }
+    emitFunction(binding.name, params, binding.result, body, Boolean(info.exported));
+  }
+
+  // One class's part of a construction. `args` are the lowered `super(...)` arguments, or
+  // undefined when this class's constructor parameters are the function's own.
+  function constructLevel(cls, args, argNodes, callNode, body, locals) {
+    if (cls.synthetic) {
+      initializeFields(cls, body, locals);
+      if (args && args.length > 1) fail(callNode, 'Error options such as `cause` are unsupported');
+      const message = args?.[0];
+      if (message && message.type !== 'undefined') {
+        const name = ctorState.fieldLocals.get(errorRoot.members.get('message'));
+        if (message.type === 'text') body.push({ kind: 'assign', name, op: '=', value: message.ir });
+        else if (message.type === 'optionaltext') {
+          body.push({ kind: 'assign', name, op: '=', value: { kind: 'bytefallback', left: message.ir,
+            right: { kind: 'textliteral', units: [] } } });
+        } else fail(argNodes[0] ?? callNode, 'an error message must be a string');
+      }
+      return;
+    }
+    if (!cls.ctor) {
+      // The implicit constructor passes its arguments on to the base.
+      if (cls.base) constructLevel(cls.base, args, argNodes, callNode, body, locals);
+      initializeFields(cls, body, locals);
+      return;
+    }
+    const ctor = cls.ctor;
+    const scope = args ? new Map(locals) : locals;
+    const savedFunction = currentFunction;
+    const savedSuffix = inlineSuffix;
+    try {
+      if (args) {
+        const signature = cls.ctorSignature;
+        if (args.length > signature.params.length || signature.params.some((_, index) => index >= args.length && !signature.optional[index])) {
+          fail(callNode, 'super(...) arguments do not match the base constructor');
+        }
+        const values = signature.params.map((type, index) => index < args.length
+          ? coerce(owned(args[index], argNodes[index]), type, argNodes[index]) : { kind: 'undefined', type });
+        currentFunction = ctor;
+        inlineSuffix = '_' + (++inlineCount);
+        ctor.parameters.forEach((param, index) => {
+          let type = signature.params[index];
+          let value = values[index];
+          if (signature.defaults[index]) {
+            type = definedOf(type);
+            value = { kind: 'bytefallback', left: value, right: coerce(expression(param.initializer, scope), type, param.initializer) };
+          }
+          const symbol = checker.getSymbolAtLocation(param.name);
+          inlinedParams.add(symbol);
+          const local = bindLocal(param.name, { type, mutable: false }, scope);
+          bindParameterProperty(param, local, scope);
+          body.push({ kind: 'let', name: local.name, type, mutable: pushedArrays.has(symbol), value });
+        });
+      }
+      currentFunction = ctor;
+      const statements = [...ctor.body.statements];
+      const isSuper = statement => ts.isExpressionStatement(statement) && ts.isCallExpression(stripParens(statement.expression))
+        && stripParens(statement.expression).expression.kind === K.SuperKeyword;
+      const superIndex = statements.findIndex(isSuper);
+      (function scan(node) {
+        if (ts.isFunctionLike(node)) return;
+        if (ts.isReturnStatement(node)) fail(node, 'return in a constructor is unsupported');
+        if (ts.isCallExpression(node) && node.expression.kind === K.SuperKeyword && node.parent !== statements[superIndex]) {
+          fail(node, 'super(...) is only supported as a top-level statement of a derived class constructor');
+        }
+        ts.forEachChild(node, scan);
+      })(ctor.body);
+      // (nested functions are skipped: their returns are their own)
+      if (cls.base && superIndex < 0) fail(ctor, 'a derived class constructor must call super(...) as a top-level statement');
+      const leaf = cls === ctorState.info;
+      if (!cls.base) {
+        initializeFields(cls, body, scope);
+        constructorStatements(statements, scope, body, leaf);
+        return;
+      }
+      constructorStatements(statements.slice(0, superIndex), scope, body, false);
+      const call = stripParens(statements[superIndex].expression);
+      if (call.arguments.some(ts.isSpreadElement)) fail(call, 'spread arguments are unsupported');
+      const superArgs = call.arguments.map(arg => expression(arg, scope));
+      // The base's part runs inline (its locals carry a suffix, so they cannot clash).
+      constructLevel(cls.base, superArgs, call.arguments, call, body, scope);
+      currentFunction = ctor;
+      initializeFields(cls, body, scope);
+      constructorStatements(statements.slice(superIndex + 1), scope, body, leaf);
+    } finally {
+      currentFunction = savedFunction;
+      inlineSuffix = savedSuffix;
+    }
+  }
+
+  // A parameter property's name resolves to the property; uses in the body to the parameter.
+  function bindParameterProperty(param, local, locals) {
+    if (!ts.getModifiers(param)?.length || !ts.isIdentifier(param.name)) return;
+    for (const symbol of checker.getSymbolsOfParameterPropertyDeclaration(param, param.name.text)) {
+      locals.set(symbol, local);
+      if (inlinedParams.has(checker.getSymbolAtLocation(param.name))) inlinedParams.add(symbol);
+    }
+  }
+
+  function initializeFields(cls, body, locals) {
+    const assign = (field, value) => {
+      body.push({ kind: 'assign', name: ctorState.fieldLocals.get(field), op: '=', value });
+      ctorState.assigned.add(field);
+    };
+    const savedFunction = currentFunction;
+    currentFunction = cls.ctor ?? cls.node ?? currentFunction;
+    try {
+      for (const field of cls.fields) {
+        if (field.initial) assign(field, field.initial);
+        else if (field.initializer) {
+          assign(field, coerce(owned(expression(field.initializer, locals), field.initializer), field.type, field.initializer));
+        }
+      }
+      for (const { field, decl } of cls.redeclared) {
+        if (decl.initializer) assign(field, coerce(expression(decl.initializer, locals), field.type, decl.initializer));
+      }
+      for (const field of cls.fields) {
+        if (!field.paramProperty) continue;
+        const symbol = checker.getSymbolAtLocation(field.paramProperty.name);
+        const local = locals.get(symbol);
+        if (!local) fail(field.paramProperty, 'unresolved parameter property');
+        const value = owned({ type: local.type, ir: { kind: 'variable', name: local.name } }, field.paramProperty.name, symbol);
+        assign(field, coerce(value, field.type, field.paramProperty));
+      }
+    } finally {
+      currentFunction = savedFunction;
+    }
+  }
+
+  // Whether a statement uses `this` (or `super`) other than to read or assign a plain field.
+  function escapesThis(statement) {
+    let escapes = false;
+    (function scan(node) {
+      if (escapes) return;
+      if (node.kind === K.SuperKeyword) {
+        if (!(ts.isCallExpression(node.parent) && node.parent.expression === node)) escapes = true;
+        return;
+      }
+      if (node.kind === K.ThisKeyword) {
+        let use = node;
+        while (ts.isParenthesizedExpression(use.parent)) use = use.parent;
+        const access = use.parent;
+        const member = ts.isPropertyAccessExpression(access) && access.expression === use && !q(access) && memberAt(access, true);
+        if (!member || member.kind !== 'field') escapes = true;
+        return;
+      }
+      ts.forEachChild(node, scan);
+    })(statement);
+    return escapes;
+  }
+
+  function constructorStatements(statements, scope, body, leaf) {
+    for (const statement of statements) {
+      if (!ctorState.allocated && escapesThis(statement)) {
+        if (!leaf) {
+          fail(statement, 'here `this` can only read and assign fields: a base class constructor runs before the object exists');
+        }
+        allocate(body, statement);
+      }
+      body.push(...statementsIr(statement, scope, 'void'));
+      if (!ctorState.allocated && ts.isExpressionStatement(statement)) {
+        const expr = stripParens(statement.expression);
+        if (ts.isBinaryExpression(expr) && expr.operatorToken.kind === K.EqualsToken && ts.isPropertyAccessExpression(expr.left)
+            && stripParens(expr.left.expression).kind === K.ThisKeyword) {
+          const member = memberAt(expr.left, true);
+          if (member) ctorState.assigned.add(member);
+        }
+      }
+    }
+  }
+
+  function allocate(body, node, atEnd = false) {
+    for (const field of ctorState.fields) {
+      if (definedOf(field.type) || ctorState.assigned.has(field)) continue;
+      if (field.definite) fail(field.decl, `field ${field.key} (declared with !) must be assigned by a top-level constructor statement`);
+      if (!atEnd) fail(node, `this statement uses \`this\` before field ${field.key} is assigned; assign every field first`);
+    }
+    const info = ctorState.info;
+    body.push({ kind: 'let', name: 'this', type: classType(info), mutable: false, value: { kind: 'objnew', class: info.name,
+      fields: ctorState.fields.map(field => ({ kind: 'move', name: ctorState.fieldLocals.get(field) })) } });
+    ctorState.allocated = true;
+    currentThis = { type: classType(info), ir: { kind: 'variable', name: 'this' } };
+  }
+
+  function scanPushed(root) {
+    (function scan(node) {
+      if (ts.isCallExpression(node) && ts.isPropertyAccessExpression(node.expression)
+          && node.expression.name.text === 'push' && ts.isIdentifier(node.expression.expression)) {
+        const symbol = checker.getSymbolAtLocation(node.expression.expression);
+        if (symbol) pushedArrays.add(symbol);
+      }
+      if (ts.isBinaryExpression(node) && node.operatorToken.kind === K.EqualsToken
+          && (ts.isElementAccessExpression(node.left) || ts.isPropertyAccessExpression(node.left))
+          && ts.isIdentifier(node.left.expression)) {
+        const symbol = checker.getSymbolAtLocation(node.left.expression);
+        if (symbol) pushedArrays.add(symbol);
+      }
+      if (changesMap(node)) {
+        const symbol = checker.getSymbolAtLocation(changedMap(node));
+        if (symbol) pushedArrays.add(symbol);
+      }
+      if (ts.isCallExpression(node)) {
+        const callee = funcs.get(targetSymbol(node.expression));
+        const calleeMutated = callee && mutatedParams.get(callee.declaration);
+        node.arguments.forEach((arg, index) => {
+          if (calleeMutated?.has(index) && ts.isIdentifier(arg)) {
+            const symbol = checker.getSymbolAtLocation(arg);
+            if (symbol) pushedArrays.add(symbol);
+          }
+        });
+      }
+      ts.forEachChild(node, scan);
+    })(root);
+  }
+
+  function emitStatic(field) {
+    const initializer = field.decl.initializer;
+    let value;
+    if (!initializer) {
+      if (!definedOf(field.type)) fail(field.decl, 'a static field needs an initializer');
+      value = { kind: 'undefined', type: field.type };
+    } else {
+      currentFunction = field.decl;
+      validateData(initializer);
+      value = coerce(expression(initializer, new Map()), field.type, initializer);
+    }
+    emitted.push({ kind: 'static', name: field.irName, type: field.type, exported: Boolean(field.class.exported), value });
+  }
+
+  function emitClass(info) {
+    if (!info.abstract) emitConstructor(info);
+    for (const member of info.methods) {
+      const bindings = member.kind === 'method' ? [member.decl.body && member.binding]
+        : [member.get?.body && member.getBinding, member.set?.body && member.setBinding];
+      for (const binding of bindings) {
+        if (!binding) continue;
+        binding.exported = Boolean(info.exported);
+        emitCallable({ binding, implementation: binding.declaration });
+      }
+    }
+    for (const field of info.statics.values()) if (field.kind === 'static') emitStatic(field);
+  }
+
+  // A value about to be returned: a collection read from a field would be shared in JavaScript.
+  function returned(value, node) {
+    if (sharedRead(value)) {
+      fail(node, 'returning an array, dictionary, Map or Set read from a field would share it in JavaScript; return a copy (for example [...x])');
+    }
+    return value;
   }
 
   const emitted = [];
@@ -2950,6 +4187,15 @@ export function analyzeSource(source, program, project, { allowPackages = [] } =
     }
   }
   function emitCallableBody(fn, implementation) {
+    const savedThis = currentThis;
+    currentThis = fn.thisType ? { type: fn.thisType, ir: { kind: 'variable', name: 'this' } } : undefined;
+    try {
+      lowerCallableBody(fn, implementation);
+    } finally {
+      currentThis = savedThis;
+    }
+  }
+  function lowerCallableBody(fn, implementation) {
     const locals = new Map();
     currentFunction = implementation;
     pushedArrays = new Set();
@@ -2994,6 +4240,7 @@ export function analyzeSource(source, program, project, { allowPackages = [] } =
       if (changes) changingParams.add(checker.getSymbolAtLocation(param.name));
       return changes ? { name: binding.name, type: binding.type, mutable: true } : { name: binding.name, type: binding.type };
     });
+    if (fn.thisType) params.unshift({ name: 'this', type: fn.thisType });
     const body = implementation.body;
     if (ts.isBlock(body)) {
       const lowered = lowerList(body.statements, locals, fn.result);
@@ -3003,13 +4250,22 @@ export function analyzeSource(source, program, project, { allowPackages = [] } =
     } else if (fn.result === 'void') {
       emitFunction(fn.name, params, fn.result, updateIr(body, locals), fn.exported);
     } else {
-      const value = coerce(expression(body, locals), fn.result, body);
+      const value = coerce(returned(expression(body, locals), body), fn.result, body);
       emitFunction(fn.name, params, fn.result, [{ kind: 'return', value }], fn.exported);
+    }
+  }
+  {
+    const entry = checker.getSymbolAtLocation(source);
+    for (const element of entry ? checker.getExportsOfModule(entry) : []) {
+      const info = classBySymbol.get(canonical(element));
+      if (info) info.exported = true;
     }
   }
   for (const module of modules.keys()) {
     for (const statement of module.statements) {
-      if (ts.isVariableStatement(statement)) {
+      if (ts.isClassDeclaration(statement)) {
+        emitClass(classBySymbol.get(checker.getSymbolAtLocation(statement.name)));
+      } else if (ts.isVariableStatement(statement)) {
         for (const declaration of statement.declarationList.declarations) {
           const callable = callables.get(declaration);
           if (callable) {
@@ -3028,7 +4284,10 @@ export function analyzeSource(source, program, project, { allowPackages = [] } =
     }
   }
   // Instances of generic functions, including those other instances call.
-  while (pendingInstances.length) emitCallable(pendingInstances.shift());
+  while (pendingInstances.length || pendingDispatch.length) {
+    while (pendingInstances.length) emitCallable(pendingInstances.shift());
+    while (pendingDispatch.length) emitDispatcher(pendingDispatch.shift());
+  }
   const moduleSymbol = checker.getSymbolAtLocation(source);
   const valueNames = availableValueNames(source);
   if (moduleSymbol) {
@@ -3037,6 +4296,7 @@ export function analyzeSource(source, program, project, { allowPackages = [] } =
       if (exposed.has(name) || !valueNames.has(name)) continue;
       const actual = canonical(element);
       if (!actual || !(actual.flags & ts.SymbolFlags.Value)) continue;
+      if (classBySymbol.has(actual)) continue;
       if (!NAME.test(name) || RESERVED.has(name) || name.startsWith('__tsr_m')) {
         fail(source, 'export identifier cannot be emitted as Rust: ' + name);
       }
@@ -3094,12 +4354,15 @@ export function analyzeSource(source, program, project, { allowPackages = [] } =
 
   // Only records the emitted code names, directly or through other records' fields.
   const named = text => [...text.matchAll(/record<([A-Za-z0-9]+)>/gu)].map(match => match[1]);
-  const reachable = new Set(named(JSON.stringify(emitted)));
+  const classIr = [...(errorRoot ? [errorRoot] : []), ...classList].map(info => ({ name: info.name,
+    ...(info.base ? { base: info.base.name } : {}), abstract: Boolean(info.abstract), error: Boolean(info.synthetic),
+    fields: info.fields.map(field => ({ name: field.ir, type: field.type })) }));
+  const reachable = new Set(named(JSON.stringify(emitted) + JSON.stringify(classIr)));
   for (const name of reachable) {
     for (const field of recordList.find(record => record.name === name).fields) {
       for (const inner of named(field.type)) reachable.add(inner);
     }
   }
   const records = recordList.filter(record => reachable.has(record.name)).map(({ name, fields }) => ({ name, fields }));
-  return { version: 1, records, regexes: regexPrograms, items: emitted };
+  return { version: 1, records, regexes: regexPrograms, classes: classIr, items: emitted };
 }
