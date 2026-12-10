@@ -71,7 +71,7 @@ It then
 3. infers a type for every binding, parameter, property and function result (`src/infer.mjs`):
    a whole-program fixpoint over sets of facts (`number`, `string`, `boolean`, `null`,
    `undefined`, regular expressions, instances of the package's classes, arrays of a unified
-   element slot, records of field slots, and function values). Plain object literals are
+   element slot, records of field slots, and function values). A slot holding both `null` and `undefined` is typed `T | null | undefined` (JavaScript tells them apart, so neither is folded into the other); the Rust lane has no representation for that union yet and fails closed on it. Plain object literals are
    records: records flowing into one slot merge, and a field some of them lack is optional
    (`{ name: string; prefix?: string }`); a record read or written with computed string keys is
    a dictionary, `Record<string, T | undefined>` (a missing key reads `undefined`). A function

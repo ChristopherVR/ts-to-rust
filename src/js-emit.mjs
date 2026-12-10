@@ -222,7 +222,7 @@ export function emitPackage(model, types, rootNames, { errors } = {}) {
       if (!ts.isIdentifier(parameter.name) || parameter.dotDotDotToken) jsFail(parameter, 'only plain named parameters are supported');
       const inferred = types.parameter(parameter, classRef);
       const type = typed(inferred, parameter, 'parameter ' + parameter.name.text);
-      const optional = trailingOptional && inferred.nullable === 'undefined' && !parameter.initializer;
+      const optional = trailingOptional && (inferred.nullable === 'undefined' || inferred.nullable === 'both') && !parameter.initializer;
       trailingOptional &&= optional;
       return { parameter, type, optional };
     }).reverse();

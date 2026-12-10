@@ -1092,7 +1092,8 @@ export function inferTypes(model, { seeds } = {}) {
     const empty = list.filter(fact => fact === 'null' || fact === 'undefined');
     const rest = list.filter(fact => fact !== 'null' && fact !== 'undefined');
     if (!list.length) return { error: 'no evidence' };
-    if (has('null') && has('undefined')) return { error: 'both null and undefined' };
+    // Both empty values: JavaScript tells them apart (`=== null`, String()), so the type keeps both.
+    const both = has('null') && has('undefined');
     const kinds = new Set(rest.map(fact => fact.replace(/:.*/u, '')));
     if (kinds.has('method')) return { error: 'method value' };
     if (kinds.has('ctor')) return { error: 'constructor function value' };
@@ -1155,8 +1156,9 @@ export function inferTypes(model, { seeds } = {}) {
       if (element.error) return { error: 'array element: ' + element.error };
       text = /[|]/u.test(element.text) ? `(${element.text})[]` : element.text + '[]';
     } else text = rest[0] === 'regexp' ? 'RegExp' : rest[0];
-    if (rest.length && empty.length) text += ' | ' + empty[0];
-    return { text, nullable: empty[0] };
+    if (both) text = rest.length ? text + ' | null | undefined' : 'null | undefined';
+    else if (rest.length && empty.length) text += ' | ' + empty[0];
+    return { text, nullable: both ? 'both' : empty[0] };
   }
 
   function resultFor(id, classRef) {
