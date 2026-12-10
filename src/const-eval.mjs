@@ -1,0 +1,117 @@
+// Compile-time evaluation of TypeScript module data.
+//
+// Some module constants are built by code the native lane cannot lower exactly, such as a
+// table of `Math.floor(Math.abs(Math.sin(i + 1)) * 2 ** 32)` values (the platform `sin` may
+// differ from V8's in the last bit). When such a constant is plain data, its value is what
+// Node computes when the modules load: this evaluator loads the compiled modules (transpiled to
+// CommonJS) in a fresh V8 context and reads the constant's final value, which the compiler then
+// emits as a literal.
+//
+// The context is deterministic: it has only the ECMAScript built-ins of a new realm, without
+// `Math.random`, `Date`, `Intl`, `Promise`, `console`, `WebAssembly`, locale-dependent methods
+// or garbage-collection observers, and
+// no host objects (no `require` of anything but the compiled modules, no I/O, no timers). The
+// whole import closure of the entry loads, in Node's order, so effects of later modules on
+// earlier data are included. A module that fails to load, or loading that takes longer than a
+// fixed time budget, makes every evaluation fail, and the compiler reports its own error.
+import vm from 'node:vm';
+import ts from 'typescript';
+
+const TIME_BUDGET_MS = 5_000;
+
+const HARDEN = `
+'use strict';
+delete globalThis.console;
+delete globalThis.WebAssembly;
+delete globalThis.Promise;
+delete globalThis.Date;
+delete globalThis.Intl;
+delete globalThis.WeakRef;
+delete globalThis.FinalizationRegistry;
+delete globalThis.SharedArrayBuffer;
+delete globalThis.Atomics;
+delete Math.random;
+for (const owner of [String.prototype, Number.prototype, Array.prototype, Object.prototype, BigInt.prototype]) {
+  for (const key of ['localeCompare', 'toLocaleString', 'toLocaleUpperCase', 'toLocaleLowerCase']) delete owner[key];
+}
+for (const typed of [Int8Array, Uint8Array, Uint8ClampedArray, Int16Array, Uint16Array, Int32Array, Uint32Array,
+  Float32Array, Float64Array, BigInt64Array, BigUint64Array]) {
+  delete Object.getPrototypeOf(typed.prototype).toLocaleString;
+}
+`;
+
+const LOADER = `
+(function (sources, links, entry) {
+  'use strict';
+  const cache = new Map();
+  function load(file) {
+    if (cache.has(file)) return cache.get(file).exports;
+    const module = { exports: {} };
+    cache.set(file, module);
+    const factory = (0, eval)('(function (exports, require, module) {' + sources[file]
+      + '\\n;module.__tsr_read = function (__tsr_name) { return eval(__tsr_name); };\\n})');
+    const require = specifier => {
+      const target = links[file][specifier];
+      if (target === undefined) throw new Error('cannot load ' + specifier + ' at compile time');
+      return load(target);
+    };
+    factory.call(undefined, module.exports, require, module);
+    return module.exports;
+  }
+  load(entry);
+  return cache;
+})
+`;
+
+// Evaluates the modules reachable from `source` (all in `modules`) once, on first use.
+export function createModuleEvaluator(program, checker, source, modules) {
+  let loaded;
+  function loadAll() {
+    if (loaded) return loaded;
+    loaded = { error: 'not loaded' };
+    const sources = Object.create(null);
+    const links = Object.create(null);
+    for (const module of modules) {
+      const file = module.fileName;
+      sources[file] = ts.transpileModule(module.text, {
+        fileName: file,
+        compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022, esModuleInterop: false,
+          importsNotUsedAsValues: undefined, verbatimModuleSyntax: false, isolatedModules: false, sourceMap: false },
+        reportDiagnostics: false,
+      }).outputText;
+      links[file] = Object.create(null);
+      for (const statement of module.statements) {
+        const specifier = (ts.isImportDeclaration(statement) || ts.isExportDeclaration(statement))
+          && statement.moduleSpecifier && ts.isStringLiteral(statement.moduleSpecifier) ? statement.moduleSpecifier : undefined;
+        if (!specifier) continue;
+        const target = checker.getSymbolAtLocation(specifier)?.valueDeclaration;
+        if (target && ts.isSourceFile(target) && modules.has(target)) links[file][specifier.text] = target.fileName;
+      }
+    }
+    try {
+      const context = vm.createContext(Object.create(null), { codeGeneration: { strings: true, wasm: false } });
+      vm.runInContext(HARDEN, context, { timeout: TIME_BUDGET_MS });
+      context.__tsr_args = [sources, links, source.fileName];
+      const cache = vm.runInContext(`${LOADER}(...globalThis.__tsr_args)`, context, { timeout: TIME_BUDGET_MS });
+      loaded = { cache };
+    } catch (error) {
+      loaded = { error: String(error?.message ?? error) };
+    }
+    return loaded;
+  }
+
+  // The final value of module constant `name` declared in `module`, or `{ error }`.
+  return function valueOf(module, name, exported) {
+    const state = loadAll();
+    if (state.error) return { error: state.error };
+    const record = state.cache.get(module.fileName);
+    if (!record) return { error: 'module not loaded' };
+    if (name === undefined) return { error: 'no name' };
+    try {
+      const value = exported && Object.hasOwn(record.exports, name) ? record.exports[name] : record.__tsr_read(name);
+      return { value };
+    } catch (error) {
+      return { error: String(error?.message ?? error) };
+    }
+  };
+}

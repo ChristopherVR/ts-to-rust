@@ -575,7 +575,7 @@ impl<'m> Emitter<'m> {
                     self.export_alias(name, *exported);
                     return Ok(());
                 }
-                if !matches!(*ty, Scalar::F64 | Scalar::Bool) {
+                if !matches!(*ty, Scalar::F64 | Scalar::Bool) && *ty != Scalar::bigint() {
                     return invalid("constant must be a number, boolean, or UTF-16 text literal");
                 }
                 if !matches!(value, Expr::Literal { .. } | Expr::NonFinite { .. }) {

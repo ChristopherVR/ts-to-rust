@@ -3,6 +3,7 @@ import ts from 'typescript';
 import { lowerPackages, originOf, packageHost } from './js-lane.mjs';
 import { JsError } from './js-model.mjs';
 import { discoverModules, typeOnlyStatement } from './modules.mjs';
+import { createModuleEvaluator } from './const-eval.mjs';
 import { alwaysCaptured, compileRegex, RegexError } from './regex.mjs';
 
 const K = ts.SyntaxKind;
@@ -191,6 +192,8 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
   const NO_CHANGES = new Set();
   const changingParams = new Set();
   const decoders = new Map();
+  // Top-level statements other than declarations (run at compile time).
+  const topLevelCode = [];
   // `TextEncoder` bindings (module constants and locals): they have no Rust value.
   const encoders = new Set();
   // Classes (see the Classes section below).
@@ -645,6 +648,56 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
     const type = valueType(checker.getTypeAtLocation(declaration.name));
     return Boolean(type && (recordOf(definedOf(type) ?? type) || isCollection(definedOf(type) ?? type)));
   }
+  // Whether a top-level statement only computes with its own locals, module constants and
+  // functions of the compiled modules and pure built-ins, and only changes its own locals and
+  // module constants: then running it at compile time leaves nothing else to observe.
+  function fillsModuleData(statement) {
+    const pure = new Set(['Math', 'Number', 'String', 'Boolean', 'BigInt', 'Array', 'NaN', 'Infinity', 'undefined',
+      'isNaN', 'isFinite', 'parseInt', 'parseFloat', 'Map', 'Set', ...TYPED_ARRAYS.keys()]);
+    const project = new Set(modules.keys());
+    const moduleLevel = declaration => declaration && project.has(declaration.getSourceFile())
+      && (ts.isFunctionDeclaration(declaration) && ts.isSourceFile(declaration.parent)
+        || ts.isVariableDeclaration(declaration) && ts.isSourceFile(declaration.parent.parent?.parent)
+          && (declaration.parent.flags & ts.NodeFlags.BlockScoped) === ts.NodeFlags.Const);
+    const kind = identifier => {
+      let symbol = checker.getSymbolAtLocation(identifier);
+      if (symbol && symbol.flags & ts.SymbolFlags.Alias) symbol = checker.getAliasedSymbol(symbol);
+      const declaration = symbol?.valueDeclaration ?? symbol?.declarations?.[0];
+      if (declaration && declaration.pos >= statement.pos && declaration.end <= statement.end
+          && declaration.getSourceFile() === statement.getSourceFile()) return 'own';
+      if (moduleLevel(declaration)) return ts.isFunctionDeclaration(declaration) ? 'function' : 'constant';
+      return builtin(identifier) && pure.has(identifier.text) ? 'builtin' : 'other';
+    };
+    let ok = true;
+    (function scan(node) {
+      if (!ok) return;
+      if (ts.isIdentifier(node) && !(ts.isPropertyAccessExpression(node.parent) && node.parent.name === node)
+          && !(ts.isPropertyAssignment(node.parent) && node.parent.name === node)) {
+        if (kind(node) === 'other') ok = false;
+      }
+      const target = ts.isBinaryExpression(node) && ts.isAssignmentOperator(node.operatorToken.kind) ? node.left
+        : (ts.isPrefixUnaryExpression(node) || ts.isPostfixUnaryExpression(node))
+          && (node.operator === K.PlusPlusToken || node.operator === K.MinusMinusToken) ? node.operand
+          : ts.isDeleteExpression(node) ? node.expression : undefined;
+      if (target) {
+        let root = target;
+        while (ts.isPropertyAccessExpression(root) || ts.isElementAccessExpression(root) || ts.isParenthesizedExpression(root)
+            || ts.isNonNullExpression(root)) root = root.expression;
+        if (!ts.isIdentifier(root) || !['own', 'constant'].includes(kind(root))) ok = false;
+        if (ts.isIdentifier(root) && kind(root) === 'constant' && root === stripParens(target)) ok = false;
+      }
+      ts.forEachChild(node, scan);
+    })(statement);
+    return ok;
+  }
+
+  // `const LOCAL = table.TABLE` or `const LOCAL = OTHER` of a composite type: another name for data.
+  function isDataReference(declaration) {
+    const node = declaration.initializer && stripAssertions(declaration.initializer);
+    if (!node || !(ts.isIdentifier(node) || ts.isPropertyAccessExpression(node) && !node.questionDotToken)) return false;
+    const type = ownedType(checker.getTypeAtLocation(declaration.name));
+    return Boolean(type && (recordOf(definedOf(type) ?? type) || isCollection(definedOf(type) ?? type)));
+  }
   function isDataInitializer(node) {
     node = node && stripAssertions(node);
     return Boolean(node) && (ts.isObjectLiteralExpression(node) || ts.isArrayLiteralExpression(node)
@@ -974,7 +1027,7 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
           if (declaration.initializer && ts.isRegularExpressionLiteral(stripAssertions(declaration.initializer))) {
             // A regex constant has no Rust value; its uses compile to calls on a static program.
             binding.regex = true;
-          } else if (isDataInitializer(declaration.initializer) || isComposite(declaration)) {
+          } else if (isDataInitializer(declaration.initializer) || isComposite(declaration) || isDataReference(declaration)) {
             const type = ownedType(checker.getTypeAtLocation(declaration.name));
             if (!type || ['f64', 'bool', 'text', 'bytes', 'dataview'].includes(type)) {
               fail(declaration, 'unsupported module constant type: ' + typeName(checker.getTypeAtLocation(declaration.name)));
@@ -990,6 +1043,12 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
         const exported = ensureModifiers(statement, [K.ExportKeyword]) && root;
         declareCallable(statement, statement.name, statement, index,
           exported || root && exportedBinding === checker.getSymbolAtLocation(statement.name));
+      } else if ((ts.isForStatement(statement) || ts.isForOfStatement(statement) || ts.isWhileStatement(statement)
+          || ts.isIfStatement(statement) || ts.isBlock(statement) || ts.isExpressionStatement(statement))
+          && fillsModuleData(statement)) {
+        // Code that fills module data as the module loads: it runs at compile time (see
+        // src/const-eval.mjs), and every data constant then takes its value from that run.
+        topLevelCode.push(statement);
       } else {
         fail(statement, 'unsupported top-level syntax or module side effect: ' + K[statement.kind]);
       }
@@ -1073,12 +1132,40 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
       return { type: 'f64', value: Object.is(value, -0) ? '-0' : value.toString() };
     }
     if (!owner.initializer) fail(owner, 'const must have an initializer');
-    const literal = read(owner.initializer);
+    let literal;
+    try {
+      literal = read(owner.initializer);
+    } catch (error) {
+      // A scalar Node computes when the modules load (see src/const-eval.mjs).
+      evaluateModules ??= createModuleEvaluator(program, checker, source, new Set(modules.keys()));
+      const result = ts.isIdentifier(owner.name) ? evaluateModules(binding.module, owner.name.text) : { error: 'pattern' };
+      const value = result.value;
+      if (typeof value === 'number' && Number.isFinite(value)) {
+        literal = { type: 'f64', value: Object.is(value, -0) ? '-0' : String(value) };
+      } else if (typeof value === 'string' && !result.error) {
+        literal = textUnits(value);
+      } else if (typeof value === 'boolean') {
+        literal = { type: 'bool', value: String(value) };
+      } else if (typeof value === 'bigint' && value >= -(2n ** 127n) && value < 2n ** 127n) {
+        literal = { type: 'bigint', value: String(value) };
+      } else {
+        throw error;
+      }
+    }
     if (owner.type && valueType(checker.getTypeFromTypeNode(owner.type)) !== literal.type) {
       fail(owner, 'constant annotation does not match the scalar initializer');
     }
     Object.assign(binding, literal);
     return binding;
+  }
+  let evaluateModules;
+  if (topLevelCode.length) {
+    // Top-level statements must run (at compile time) even when no data they fill is used.
+    evaluateModules = createModuleEvaluator(program, checker, source, new Set(modules.keys()));
+    const loaded = evaluateModules(source, undefined);
+    if (loaded.error && loaded.error !== 'no name') {
+      fail(topLevelCode[0], 'unsupported top-level syntax or module side effect: the modules cannot load at compile time: ' + loaded.error);
+    }
   }
   for (const binding of constants.values()) if (!binding.data && !binding.regex) checkedConstant(binding);
 
@@ -5390,6 +5477,93 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
       }
     }
   }
+  // A data constant's value: lowered from its initializer, or else, when it is plain data, the
+  // value Node computes for it when the modules load (see src/const-eval.mjs).
+  function dataValue(binding) {
+    const initializer = binding.declaration.initializer;
+    if (topLevelCode.length) {
+      // Top-level code may have changed any module data after its initializer ran.
+      evaluateModules ??= createModuleEvaluator(program, checker, source, new Set(modules.keys()));
+      const result = evaluateModules(binding.module, binding.declaration.name.text);
+      const literal = !result.error && materialize(result.value, binding.type, initializer);
+      if (!literal) {
+        fail(topLevelCode[0], 'top-level statements run when the modules load at compile time, and the data constant '
+          + binding.declaration.name.text + ' could not be computed from them' + (result.error ? ': ' + result.error : ''));
+      }
+      return literal;
+    }
+    const before = new Set(usedData);
+    try {
+      validateData(initializer);
+      return coerce(expression(initializer, new Map()), binding.type, initializer);
+    } catch (error) {
+      for (const item of [...usedData]) if (!before.has(item)) usedData.delete(item);
+      evaluateModules ??= createModuleEvaluator(program, checker, source, new Set(modules.keys()));
+      const result = evaluateModules(binding.module, binding.declaration.name.text);
+      const literal = !result.error && materialize(result.value, binding.type, initializer);
+      if (!literal) throw error;
+      return literal;
+    }
+  }
+
+  // The IR literal of a value computed at compile time, or undefined when it is not plain data
+  // of `type` (functions, class instances, shared typed array views and other objects are not).
+  function materialize(value, type, node, depth = 0) {
+    if (depth > 64) return undefined;
+    const inner = definedOf(type);
+    if (inner) {
+      if (value === undefined) return { kind: 'undefined', type };
+      const item = materialize(value, inner, node, depth + 1);
+      return item && coerce({ type: inner, ir: item }, type, node);
+    }
+    const tag = Object.prototype.toString.call(value);
+    if (type === 'f64') {
+      if (typeof value !== 'number' || !Number.isFinite(value)) return undefined;
+      return Object.is(value, -0) ? { kind: 'literal', type: 'f64', value: '-0' }
+        : { kind: 'literal', type: 'f64', value: String(value).replace('e+', 'e') };
+    }
+    if (type === 'bool') return typeof value === 'boolean' ? { kind: 'literal', type: 'bool', value: String(value) } : undefined;
+    if (type === 'text') {
+      return typeof value === 'string'
+        ? { kind: 'textliteral', units: Array.from({ length: value.length }, (_, i) => value.charCodeAt(i)) } : undefined;
+    }
+    const fields = recordFields(type);
+    if (fields) {
+      if (tupleOf(type)) {
+        if (tag !== '[object Array]' || value.length !== fields.length) return undefined;
+      } else if (tag !== '[object Object]' || ![null, undefined].includes(Object.getPrototypeOf(Object.getPrototypeOf(value)))) {
+        return undefined;
+      }
+      const values = [];
+      for (const [index, field] of fields.entries()) {
+        const item = materialize(tupleOf(type) ? value[index] : value[field.name], field.type, node, depth + 1);
+        if (!item) return undefined;
+        values.push(item);
+      }
+      return { kind: 'recordliteral', type, fields: values };
+    }
+    const element = elementOf(type);
+    if (element) {
+      if (tag !== '[object Array]') return undefined;
+      const items = [];
+      for (let index = 0; index < value.length; index++) {
+        if (!Object.hasOwn(value, index)) return undefined;
+        const item = materialize(value[index], element, node, depth + 1);
+        if (!item) return undefined;
+        items.push(item);
+      }
+      return { kind: 'arrayliteral', type, items };
+    }
+    const kind = numericTyped(type) && typedOf(type);
+    if (kind) {
+      const expected = { u8: '[object Uint8Array]', u32: '[object Uint32Array]', i32: '[object Int32Array]' }[kind];
+      if (tag !== expected || value.byteOffset !== 0 || value.byteLength !== value.buffer.byteLength) return undefined;
+      const numbers = materialize(Array.from(value), arrayOf('f64'), node, depth + 1);
+      return numbers && { kind: 'typednew', type, source: numbers };
+    }
+    return undefined;
+  }
+
   // Data constants: those exported from the entry or read by emitted code, transitively.
   const emittedData = new Set();
   for (let changed = true; changed;) {
@@ -5399,8 +5573,7 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
       emittedData.add(binding);
       changed = true;
       currentFunction = binding.declaration;
-      validateData(binding.declaration.initializer);
-      const value = coerce(expression(binding.declaration.initializer, new Map()), binding.type, binding.declaration.initializer);
+      const value = dataValue(binding);
       if (binding.exported) exposed.add(binding.irName);
       emitted.push({ kind: 'constant', name: binding.irName, type: binding.type, exported: Boolean(binding.exported), value });
     }
