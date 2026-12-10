@@ -78,7 +78,7 @@ test('native Rust round-tripping matches JavaScript on signal quantization bound
 test('reports unsupported syntax and keeps the previous output untouched', t => {
   const dir = scratch(t);
   writeFileSync(join(dir, 'output.rs'), 'previous output\n');
-  writeFileSync(join(dir, 'unsupported.ts'), 'export function text(x: number): number { return [x].length; }\n');
+  writeFileSync(join(dir, 'unsupported.ts'), 'export function text(x: number): number { return (typeof x).length; }\n');
   const result = compile(dir, 'unsupported.ts');
   assert.equal(result.status, 1);
   assert.match(result.stderr, /unsupported\.ts:1:\d+: unsupported expression/);
@@ -143,10 +143,10 @@ test('native finance calculations and decision rules agree with the JavaScript r
   successful(run(exe, [], dir));
 });
 
-test('rejects numeric truthiness, function-parameter writes, and module mutations', t => {
+test('rejects byte-view truthiness, function-parameter writes, and module mutations', t => {
   const dir = scratch(t);
   for (const [typeScript, diagnostic] of [
-    ['export function f(n: number): number { while (n) { break; } return n; }', /while requires a boolean/],
+    ['export function f(b: Uint8Array): number { while (b) { break; } return 0; }', /condition requires a boolean, number or string/],
     ['export function f(n: number): number { n += 1; return n; }', /assignment requires a mutable scalar let/],
     ['export let global = 1;', /only const declarations/],
   ]) {

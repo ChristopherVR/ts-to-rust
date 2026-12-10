@@ -8,7 +8,14 @@ const RESERVED = new Set(('_ as break const continue crate else enum extern fals
 const arithmetic = new Map([[K.PlusToken, '+'], [K.MinusToken, '-'], [K.AsteriskToken, '*'], [K.SlashToken, '/'], [K.PercentToken, '%']]);
 const comparison = new Map([[K.LessThanToken, '<'], [K.LessThanEqualsToken, '<='], [K.GreaterThanToken, '>'], [K.GreaterThanEqualsToken, '>=']]);
 const assignment = new Map([[K.EqualsToken, '='], [K.PlusEqualsToken, '+='], [K.MinusEqualsToken, '-='],
-  [K.AsteriskEqualsToken, '*='], [K.SlashEqualsToken, '/='], [K.PercentEqualsToken, '%=']]);
+  [K.AsteriskEqualsToken, '*='], [K.SlashEqualsToken, '/='], [K.PercentEqualsToken, '%='],
+  [K.AmpersandEqualsToken, '&='], [K.BarEqualsToken, '|='], [K.CaretEqualsToken, '^='],
+  [K.LessThanLessThanEqualsToken, '<<='], [K.GreaterThanGreaterThanEqualsToken, '>>='],
+  [K.GreaterThanGreaterThanGreaterThanEqualsToken, '>>>=']]);
+// JavaScript integer operators: ToInt32/ToUint32 operands, number result.
+const bitwise = new Map([[K.AmpersandToken, '&'], [K.BarToken, '|'], [K.CaretToken, '^'],
+  [K.LessThanLessThanToken, '<<'], [K.GreaterThanGreaterThanToken, '>>'],
+  [K.GreaterThanGreaterThanGreaterThanToken, '>>>']]);
 const strictEquality = new Map([[K.EqualsEqualsEqualsToken, '==='], [K.ExclamationEqualsEqualsToken, '!==']]);
 const logical = new Map([[K.AmpersandAmpersandToken, '&&'], [K.BarBarToken, '||']]);
 const mathMethods = new Set(['floor', 'ceil', 'abs', 'sqrt', 'trunc', 'round']);
@@ -175,6 +182,48 @@ export function analyzeSource(source, program, project, { allowPackages = [] } =
     return name;
   }
 
+  // `T[]`, `readonly T[]`, `Array<T>` and `ReadonlyArray<T>` of numbers, booleans or strings.
+  function arrayAnnotation(annotation) {
+    if (!annotation) return undefined;
+    const syntactic = ts.isArrayTypeNode(annotation)
+      || ts.isTypeOperatorNode(annotation) && annotation.operator === K.ReadonlyKeyword && ts.isArrayTypeNode(annotation.type)
+      || ts.isTypeReferenceNode(annotation) && ts.isIdentifier(annotation.typeName)
+        && ['Array', 'ReadonlyArray'].includes(annotation.typeName.text);
+    if (!syntactic) return undefined;
+    const type = valueType(checker.getTypeFromTypeNode(annotation));
+    if (!type?.startsWith('array:')) fail(annotation, 'arrays must hold numbers, booleans or strings');
+    return type;
+  }
+
+  // The compiler type of a checked TypeScript type, or undefined when it has none.
+  function valueType(type) {
+    const F = ts.TypeFlags;
+    if (type.flags & (F.Number | F.NumberLiteral) && !(type.flags & F.EnumLiteral)) return 'f64';
+    if (type.flags & (F.Boolean | F.BooleanLiteral)) return 'bool';
+    if (type.flags & (F.String | F.StringLiteral)) return 'text';
+    if (checker.isArrayType(type)) {
+      const element = valueType(checker.getTypeArguments(type)[0]);
+      return ['f64', 'bool', 'text'].includes(element) ? 'array:' + element : undefined;
+    }
+    if (type.isUnion()) {
+      const defined = type.types.filter(part => !(part.flags & F.Undefined));
+      const types = new Set(defined.map(valueType));
+      if (types.size !== 1) return undefined;
+      const [only] = types;
+      if (defined.length === type.types.length) return only;
+      return only === 'f64' ? 'optionalnumber' : only === 'text' ? 'optionaltext' : undefined;
+    }
+    return undefined;
+  }
+
+  function isUndefined(node) {
+    while (ts.isParenthesizedExpression(node)) node = node.expression;
+    if (!ts.isIdentifier(node) || node.text !== 'undefined') return false;
+    // The checker's global `undefined` has no declarations; a user binding of that name does.
+    const symbol = checker.getSymbolAtLocation(node);
+    return Boolean(symbol) && !symbol.declarations?.length;
+  }
+
   function declareCallable(owner, nameNode, implementation, moduleIndex, exported) {
     if (!nameNode || !implementation.body || implementation.typeParameters
         || implementation.asteriskToken || implementation.modifiers?.some(modifier => modifier.kind !== K.ExportKeyword)) {
@@ -191,6 +240,8 @@ export function analyzeSource(source, program, project, { allowPackages = [] } =
           && checker.getSymbolAtLocation(annotation.typeName)?.declarations?.every(
             decl => program.isSourceFileDefaultLibrary(decl.getSourceFile())
           )) return annotation.typeName.text === 'DataView' ? 'dataview' : 'bytes';
+      const array = arrayAnnotation(annotation);
+      if (array) return array;
       return annotation?.kind === K.StringKeyword ? 'text' : scalarAnnotation(annotation, parameter);
     });
     const module = owner.getSourceFile();
@@ -198,7 +249,7 @@ export function analyzeSource(source, program, project, { allowPackages = [] } =
     const binding = {
       name: module === source ? name : '__tsr_m' + moduleIndex + '_' + name,
       module, params, exported, result: implementation.type?.kind === K.StringKeyword
-        ? 'text' : scalarAnnotation(implementation.type, implementation),
+        ? 'text' : arrayAnnotation(implementation.type) ?? scalarAnnotation(implementation.type, implementation),
     };
     declare(nameNode, binding, funcs);
     callables.set(owner, { binding, implementation });
@@ -349,8 +400,31 @@ export function analyzeSource(source, program, project, { allowPackages = [] } =
     if (ts.isElementAccessExpression(node) && !node.questionDotToken) {
       const input = expression(node.expression, locals);
       const index = expression(node.argumentExpression, locals);
+      if (index.type === 'f64' && (input.type === 'array:f64' || input.type === 'array:text')) {
+        return { type: input.type === 'array:f64' ? 'optionalnumber' : 'optionaltext',
+          ir: { kind: 'arrayat', input: input.ir, index: index.ir } };
+      }
       if (input.type !== 'bytes' || index.type !== 'f64') fail(node, 'expected a Uint8Array and a numeric index');
       return { type: 'optionalnumber', ir: { kind: 'byteat', input: input.ir, index: index.ir } };
+    }
+    if (ts.isArrayLiteralExpression(node)) {
+      const type = valueType(checker.getContextualType(node) ?? checker.getTypeAtLocation(node));
+      if (!type?.startsWith('array:')) fail(node, 'array literal needs a number, boolean or string element type; annotate it');
+      const element = type.slice('array:'.length);
+      const items = node.elements.map(item => {
+        if (ts.isSpreadElement(item) || ts.isOmittedExpression(item)) fail(item, 'array spreads and holes are unsupported');
+        const value = expression(item, locals);
+        if (value.type !== element) fail(item, 'array element must be ' + element);
+        return value.ir;
+      });
+      return { type, ir: { kind: 'arrayliteral', type, items } };
+    }
+    if (ts.isNonNullExpression(node)) {
+      const value = expression(node.expression, locals);
+      if (value.type === 'optionalnumber' || value.type === 'optionaltext') {
+        return { type: value.type === 'optionalnumber' ? 'f64' : 'text', ir: { kind: 'unwrap', value: value.ir } };
+      }
+      return value;
     }
     if (ts.isPropertyAccessExpression(node) && node.name.text === 'length' && !node.questionDotToken
         && !symbols.has(targetSymbol(node))) {
@@ -358,11 +432,22 @@ export function analyzeSource(source, program, project, { allowPackages = [] } =
       if (input.type === 'bytes' || input.type === 'text') {
         return { type: 'f64', ir: { kind: input.type === 'bytes' ? 'bytelength' : 'textlength', input: input.ir } };
       }
+      if (input.type.startsWith('array:')) return { type: 'f64', ir: { kind: 'arraylength', input: input.ir } };
     }
     if (ts.isIdentifier(node) || ts.isPropertyAccessExpression(node)) {
       const symbol = targetSymbol(node);
       const local = locals.get(symbol);
-      if (local) return { type: local.type, ir: { kind: 'variable', name: local.name } };
+      if (local) {
+        const read = { type: local.type, ir: { kind: 'variable', name: local.name } };
+        // TypeScript proved this read of an optional local is defined (for example after an
+        // `=== undefined` early return). Trust only narrowing of a declared `T | undefined`.
+        if ((local.type === 'optionalnumber' || local.type === 'optionaltext') && ts.isIdentifier(node)
+            && valueType(checker.getTypeOfSymbol(symbol)) === local.type) {
+          const narrowed = valueType(checker.getTypeAtLocation(node));
+          if (narrowed === 'f64' || narrowed === 'text') return { type: narrowed, ir: { kind: 'unwrap', value: read.ir } };
+        }
+        return read;
+      }
       const binding = symbols.get(symbol);
       if (!binding) fail(node, 'unsupported expression; expected an initialized scalar binding or namespace constant');
       const useLocalConstant = binding.module === source && node.getSourceFile() === source
@@ -392,8 +477,18 @@ export function analyzeSource(source, program, project, { allowPackages = [] } =
     if (ts.isPrefixUnaryExpression(node)) {
       const arg = expression(node.operand, locals);
       if (node.operator === K.MinusToken && arg.type === 'f64') return { type: arg.type, ir: { kind: 'unary', op: '-', value: arg.ir } };
-      if (node.operator === K.ExclamationToken && arg.type === 'bool') return { type: arg.type, ir: { kind: 'unary', op: '!', value: arg.ir } };
+      if (node.operator === K.ExclamationToken) return condition(node, locals);
+      if (node.operator === K.TildeToken && arg.type === 'f64') return { type: arg.type, ir: { kind: 'unary', op: '~', value: arg.ir } };
       fail(node, 'unsupported unary operator or coercion');
+    }
+    if (ts.isBinaryExpression(node) && strictEquality.has(node.operatorToken.kind)
+        && (isUndefined(node.left) || isUndefined(node.right))) {
+      const value = expression(isUndefined(node.left) ? node.right : node.left, locals);
+      if (value.type !== 'optionalnumber' && value.type !== 'optionaltext') {
+        fail(node, 'only an optional value can be compared with undefined');
+      }
+      return { type: 'bool', ir: { kind: 'isundefined', value: value.ir,
+        negate: node.operatorToken.kind === K.ExclamationEqualsEqualsToken } };
     }
     if (ts.isBinaryExpression(node)) {
       const left = expression(node.left, locals);
@@ -403,9 +498,11 @@ export function analyzeSource(source, program, project, { allowPackages = [] } =
         return { type: 'text', ir: { kind: 'textconcat', left: left.ir, right: right.ir } };
       }
       if (arithmetic.has(operator)) return pair(left, right, 'f64', arithmetic.get(operator));
+      if (bitwise.has(operator)) return pair(left, right, 'f64', bitwise.get(operator));
       if (comparison.has(operator)) return pair(left, right, 'f64', comparison.get(operator), 'bool');
-      if (operator === K.QuestionQuestionToken && left.type === 'optionalnumber' && right.type === 'f64') {
-        return { type: 'f64', ir: { kind: 'bytefallback', left: left.ir, right: right.ir } };
+      if (operator === K.QuestionQuestionToken && (left.type === 'optionalnumber' && right.type === 'f64'
+          || left.type === 'optionaltext' && right.type === 'text')) {
+        return { type: right.type, ir: { kind: 'bytefallback', left: left.ir, right: right.ir } };
       }
       if (strictEquality.has(operator)) {
         if ([left.type, right.type].includes('dataview')) fail(node, 'DataView identity is not supported');
@@ -419,7 +516,7 @@ export function analyzeSource(source, program, project, { allowPackages = [] } =
       fail(node, 'unsupported binary operator: ' + node.operatorToken.getText());
     }
     if (ts.isConditionalExpression(node)) {
-      const test = expression(node.condition, locals);
+      const test = condition(node.condition, locals);
       const yes = expression(node.whenTrue, locals);
       const no = expression(node.whenFalse, locals);
       if (test.type !== 'bool' || yes.type !== no.type) fail(node, 'conditional requires a boolean and matching scalar branches');
@@ -497,6 +594,26 @@ export function analyzeSource(source, program, project, { allowPackages = [] } =
     fail(node, 'unsupported expression: ' + K[node.kind]);
   }
 
+  // A value tested only for truthiness: ECMAScript ToBoolean of numbers, strings and optional
+  // bytes. `&&`, `||` and `!` keep their short-circuit order; the operands' values never escape.
+  function condition(node, locals) {
+    while (ts.isParenthesizedExpression(node)) node = node.expression;
+    if (ts.isBinaryExpression(node) && logical.has(node.operatorToken.kind)) {
+      const left = condition(node.left, locals);
+      const right = condition(node.right, locals);
+      return { type: 'bool', ir: { kind: 'binary', op: logical.get(node.operatorToken.kind), left: left.ir, right: right.ir } };
+    }
+    if (ts.isPrefixUnaryExpression(node) && node.operator === K.ExclamationToken) {
+      return { type: 'bool', ir: { kind: 'unary', op: '!', value: condition(node.operand, locals).ir } };
+    }
+    const value = expression(node, locals);
+    if (value.type === 'bool') return value;
+    if (['f64', 'text', 'optionalnumber', 'optionaltext'].includes(value.type)) {
+      return { type: 'bool', ir: { kind: 'truthy', value: value.ir } };
+    }
+    fail(node, 'condition requires a boolean, number or string');
+  }
+
   function builtin(identifier) {
     const declarations = checker.getSymbolAtLocation(identifier)?.declarations;
     return declarations?.length && declarations.every(decl => program.isSourceFileDefaultLibrary(decl.getSourceFile()));
@@ -539,6 +656,88 @@ export function analyzeSource(source, program, project, { allowPackages = [] } =
     return { encoding, keep_bom: keepBom, fatal };
   }
 
+  function declarationsIr(list, locals) {
+    const scope = list.flags & ts.NodeFlags.BlockScoped;
+    if (scope !== ts.NodeFlags.Const && scope !== ts.NodeFlags.Let) fail(list, 'only const or let local declarations are supported');
+    const mutable = scope === ts.NodeFlags.Let;
+    return list.declarations.flatMap(decl => {
+      if (!decl.initializer) fail(decl, 'local must have an initializer');
+      const expr = expression(decl.initializer, locals);
+      if (ts.isArrayBindingPattern(decl.name)) {
+        if (mutable || decl.type || expr.type !== 'bytes' || !ts.isIdentifier(decl.initializer))
+          fail(decl, 'only const destructuring of a Uint8Array binding is supported');
+        return decl.name.elements.flatMap((item, index) => {
+          if (ts.isOmittedExpression(item)) return [];
+          if (item.dotDotDotToken || item.initializer || !ts.isIdentifier(item.name))
+            fail(item, 'unsupported Uint8Array binding element');
+          const local = bindLocal(item.name, { type: 'optionalnumber', mutable: false }, locals);
+          return [{ kind: 'let', name: local.name, type: local.type, mutable: false,
+            value: { kind: 'byteat', input: expr.ir, index: { kind: 'literal', type: 'f64', value: String(index) } } }];
+        });
+      }
+      if (expr.type === 'bytes' && mutable) fail(decl, 'mutable Uint8Array bindings are not supported');
+      if (expr.type === 'dataview' && mutable) fail(decl, 'mutable DataView bindings are not supported');
+      if (expr.type.startsWith('array:')) {
+        if (!ts.isArrayLiteralExpression(decl.initializer) && !ts.isCallExpression(decl.initializer)) {
+          fail(decl, 'an array local must own a fresh array literal or call result; aliasing is unsupported');
+        }
+        const local = bindLocal(decl.name, { type: expr.type, mutable: false }, locals);
+        const pushed = pushedArrays.has(checker.getSymbolAtLocation(decl.name));
+        return { kind: 'let', name: local.name, type: local.type, mutable: pushed, value: expr.ir };
+      }
+      const explicit = decl.type?.kind === K.StringKeyword ? 'text'
+        : decl.type && (valueType(checker.getTypeFromTypeNode(decl.type)) ?? scalarAnnotation(decl.type, decl));
+      if (explicit && explicit !== expr.type) fail(decl, 'local has the wrong scalar type');
+      const local = bindLocal(decl.name, { type: expr.type, mutable }, locals);
+      return { kind: 'let', name: local.name, type: local.type, mutable, value: expr.ir };
+    });
+  }
+
+  // Standalone updates: `x++`, `--x`, `x = v`, `x op= v`, and comma lists of them (as in a
+  // `for` incrementor). None of them may supply a value to an enclosing expression.
+  function updateIr(update, locals, statement = update) {
+    while (ts.isParenthesizedExpression(update)) update = update.expression;
+    if (ts.isBinaryExpression(update) && update.operatorToken.kind === K.CommaToken) {
+      return [...updateIr(update.left, locals, statement), ...updateIr(update.right, locals, statement)];
+    }
+    if ((ts.isPrefixUnaryExpression(update) || ts.isPostfixUnaryExpression(update))
+        && (update.operator === K.PlusPlusToken || update.operator === K.MinusMinusToken)) {
+      let operand = update.operand;
+      while (ts.isParenthesizedExpression(operand)) operand = operand.expression;
+      const local = ts.isIdentifier(operand) && locals.get(checker.getSymbolAtLocation(operand));
+      if (!local?.mutable || local.type !== 'f64') fail(operand, 'update requires a mutable numeric let binding');
+      return [{ kind: 'assign', name: local.name, op: update.operator === K.PlusPlusToken ? '+=' : '-=',
+        value: { kind: 'literal', type: 'f64', value: '1' } }];
+    }
+    if (ts.isCallExpression(update) && ts.isPropertyAccessExpression(update.expression)
+        && !update.expression.questionDotToken && !update.questionDotToken && update.expression.name.text === 'push') {
+      const receiver = update.expression.expression;
+      const symbol = ts.isIdentifier(receiver) && checker.getSymbolAtLocation(receiver);
+      const local = symbol && locals.get(symbol);
+      if (local?.type.startsWith('array:')) {
+        if (local.parameter) fail(receiver, 'array parameters are borrowed read-only; copy into a local array first');
+        if (iterating.has(symbol)) fail(update, 'an array cannot change while for...of iterates it');
+        const element = local.type.slice('array:'.length);
+        return update.arguments.map(arg => {
+          if (ts.isSpreadElement(arg)) fail(arg, 'push spreads are unsupported');
+          const value = expression(arg, locals);
+          if (value.type !== element) fail(arg, 'pushed value must be ' + element);
+          return { kind: 'push', name: local.name, value: value.ir };
+        });
+      }
+    }
+    if (!ts.isBinaryExpression(update)) fail(statement, 'unsupported statement: ' + K[statement.kind]);
+    const { left, right, operatorToken } = update;
+    const op = assignment.get(operatorToken.kind);
+    const local = ts.isIdentifier(left) && locals.get(checker.getSymbolAtLocation(left));
+    if (!op || !local?.mutable) fail(left, 'assignment requires a mutable scalar let binding in this function');
+    const expr = expression(right, locals);
+    if (expr.type !== local.type || op !== '=' && local.type !== 'f64' && !(op === '+=' && local.type === 'text')) {
+      fail(right, 'assignment requires a matching scalar type; arithmetic assignment requires numbers');
+    }
+    return [{ kind: 'assign', name: local.name, op, value: expr.ir }];
+  }
+
   function statementsIr(node, locals, result, inLoop = false) {
     const block = (child, nestedInLoop = inLoop) => {
       const nested = new Map(locals);
@@ -547,55 +746,49 @@ export function analyzeSource(source, program, project, { allowPackages = [] } =
     };
     if (ts.isVariableStatement(node)) {
       ensureModifiers(node, []);
-      const scope = node.declarationList.flags & ts.NodeFlags.BlockScoped;
-      if (scope !== ts.NodeFlags.Const && scope !== ts.NodeFlags.Let) fail(node, 'only const or let local declarations are supported');
+      return declarationsIr(node.declarationList, locals);
+    }
+    if (ts.isExpressionStatement(node)) return updateIr(node.expression, locals, node);
+    if (ts.isForStatement(node)) {
+      const scope = new Map(locals);
+      const init = !node.initializer ? []
+        : ts.isVariableDeclarationList(node.initializer) ? declarationsIr(node.initializer, scope)
+        : updateIr(node.initializer, scope);
+      let test;
+      if (node.condition) {
+        test = condition(node.condition, scope);
+        if (test.type !== 'bool') fail(node.condition, 'for requires a boolean condition');
+      }
+      const update = node.incrementor ? updateIr(node.incrementor, scope) : [];
+      const bodyScope = new Map(scope);
+      const body = (ts.isBlock(node.statement) ? node.statement.statements : [node.statement])
+        .flatMap(stmt => statementsIr(stmt, bodyScope, result, true));
+      return [{ kind: 'for', init, test: test?.ir ?? null, update, body }];
+    }
+    if (ts.isForOfStatement(node)) {
+      if (node.awaitModifier) fail(node, 'for await is unsupported');
+      const list = node.initializer;
+      if (!ts.isVariableDeclarationList(list) || list.declarations.length !== 1
+          || !ts.isIdentifier(list.declarations[0].name) || list.declarations[0].type) {
+        fail(list, 'for...of requires one const or let binding');
+      }
+      const scope = list.flags & ts.NodeFlags.BlockScoped;
+      if (scope !== ts.NodeFlags.Const && scope !== ts.NodeFlags.Let) fail(list, 'for...of requires const or let');
+      const input = expression(node.expression, locals);
+      const element = input.type === 'bytes' ? 'f64' : input.type.startsWith('array:') ? input.type.slice('array:'.length) : undefined;
+      if (!element) fail(node.expression, 'for...of requires an array or a Uint8Array');
+      const iterated = ts.isIdentifier(node.expression) && checker.getSymbolAtLocation(node.expression);
+      const bodyScope = new Map(locals);
       const mutable = scope === ts.NodeFlags.Let;
-      return node.declarationList.declarations.flatMap(decl => {
-        if (!decl.initializer) fail(decl, 'local must have an initializer');
-        const expr = expression(decl.initializer, locals);
-        if (ts.isArrayBindingPattern(decl.name)) {
-          if (mutable || decl.type || expr.type !== 'bytes' || !ts.isIdentifier(decl.initializer))
-            fail(decl, 'only const destructuring of a Uint8Array binding is supported');
-          return decl.name.elements.flatMap((item, index) => {
-            if (ts.isOmittedExpression(item)) return [];
-            if (item.dotDotDotToken || item.initializer || !ts.isIdentifier(item.name))
-              fail(item, 'unsupported Uint8Array binding element');
-            const local = bindLocal(item.name, { type: 'optionalnumber', mutable: false }, locals);
-            return [{ kind: 'let', name: local.name, type: local.type, mutable: false,
-              value: { kind: 'byteat', input: expr.ir, index: { kind: 'literal', type: 'f64', value: String(index) } } }];
-          });
-        }
-        if (expr.type === 'bytes' && mutable) fail(decl, 'mutable Uint8Array bindings are not supported');
-        if (expr.type === 'dataview' && mutable) fail(decl, 'mutable DataView bindings are not supported');
-        const explicit = decl.type?.kind === K.StringKeyword ? 'text' : decl.type && scalarAnnotation(decl.type, decl);
-        if (explicit && explicit !== expr.type) fail(decl, 'local has the wrong scalar type');
-        const local = bindLocal(decl.name, { type: expr.type, mutable }, locals);
-        return { kind: 'let', name: local.name, type: local.type, mutable, value: expr.ir };
-      });
-    }
-    if (ts.isExpressionStatement(node)) {
-      let update = node.expression;
-      while (ts.isParenthesizedExpression(update)) update = update.expression;
-      if ((ts.isPrefixUnaryExpression(update) || ts.isPostfixUnaryExpression(update))
-          && (update.operator === K.PlusPlusToken || update.operator === K.MinusMinusToken)) {
-        let operand = update.operand;
-        while (ts.isParenthesizedExpression(operand)) operand = operand.expression;
-        const local = ts.isIdentifier(operand) && locals.get(checker.getSymbolAtLocation(operand));
-        if (!local?.mutable || local.type !== 'f64') fail(operand, 'update requires a mutable numeric let binding');
-        return [{ kind: 'assign', name: local.name, op: update.operator === K.PlusPlusToken ? '+=' : '-=',
-          value: { kind: 'literal', type: 'f64', value: '1' } }];
+      const local = bindLocal(list.declarations[0].name, { type: element, mutable }, bodyScope);
+      if (iterated) iterating.add(iterated);
+      try {
+        const body = (ts.isBlock(node.statement) ? node.statement.statements : [node.statement])
+          .flatMap(stmt => statementsIr(stmt, bodyScope, result, true));
+        return [{ kind: 'forof', name: local.name, mutable, input: input.ir, body }];
+      } finally {
+        if (iterated) iterating.delete(iterated);
       }
-    }
-    if (ts.isExpressionStatement(node) && ts.isBinaryExpression(node.expression)) {
-      const { left, right, operatorToken } = node.expression;
-      const op = assignment.get(operatorToken.kind);
-      const local = ts.isIdentifier(left) && locals.get(checker.getSymbolAtLocation(left));
-      if (!op || !local?.mutable) fail(left, 'assignment requires a mutable scalar let binding in this function');
-      const expr = expression(right, locals);
-      if (expr.type !== local.type || op !== '=' && local.type !== 'f64' && !(op === '+=' && local.type === 'text')) {
-        fail(right, 'assignment requires a matching scalar type; arithmetic assignment requires numbers');
-      }
-      return [{ kind: 'assign', name: local.name, op, value: expr.ir }];
     }
     if (ts.isReturnStatement(node)) {
       if (!node.expression) fail(node, 'expected a scalar return value');
@@ -604,14 +797,14 @@ export function analyzeSource(source, program, project, { allowPackages = [] } =
       return [{ kind: 'return', value: expr.ir }];
     }
     if (ts.isIfStatement(node)) {
-      const test = expression(node.expression, locals);
+      const test = condition(node.expression, locals);
       if (test.type !== 'bool') fail(node.expression, 'if requires a boolean condition');
       const ir = { kind: 'if', test: test.ir, yes: block(node.thenStatement) };
       if (node.elseStatement) ir.no = block(node.elseStatement);
       return [ir];
     }
     if (ts.isWhileStatement(node)) {
-      const test = expression(node.expression, locals);
+      const test = condition(node.expression, locals);
       if (test.type !== 'bool') fail(node.expression, 'while requires a boolean condition');
       return [{ kind: 'while', test: test.ir, body: block(node.statement, true) }];
     }
@@ -624,6 +817,9 @@ export function analyzeSource(source, program, project, { allowPackages = [] } =
 
   const emitted = [];
   const exposed = new Set();
+  // Per function: arrays that `push` mutates (and so need `mut`), and arrays being iterated.
+  let pushedArrays = new Set();
+  const iterating = new Set();
   function emitConstant(name, binding, exported) {
     if (exported) exposed.add(name);
     emitted.push({ kind: 'constant', name, type: binding.type, exported: Boolean(exported),
@@ -635,8 +831,17 @@ export function analyzeSource(source, program, project, { allowPackages = [] } =
   }
   function emitCallable({ binding: fn, implementation }) {
     const locals = new Map();
+    pushedArrays = new Set();
+    (function scan(node) {
+      if (ts.isCallExpression(node) && ts.isPropertyAccessExpression(node.expression)
+          && node.expression.name.text === 'push' && ts.isIdentifier(node.expression.expression)) {
+        const symbol = checker.getSymbolAtLocation(node.expression.expression);
+        if (symbol) pushedArrays.add(symbol);
+      }
+      ts.forEachChild(node, scan);
+    })(implementation);
     const params = implementation.parameters.map((param, index) => {
-      const binding = bindLocal(param.name, { type: fn.params[index] }, locals);
+      const binding = bindLocal(param.name, { type: fn.params[index], parameter: true }, locals);
       return { name: binding.name, type: binding.type };
     });
     const body = implementation.body;

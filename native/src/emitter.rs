@@ -13,6 +13,8 @@ type Result<T> = std::result::Result<T, CompileError>;
 struct Local {
     ty: Scalar,
     mutable: bool,
+    /// Array parameters are borrowed slices; array locals own a `Vec`.
+    borrowed: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -94,7 +96,20 @@ pub(crate) struct Emitter<'m> {
     data_view_helper: std::cell::OnceCell<String>,
     decode_helper: std::cell::OnceCell<String>,
     text_helpers: std::cell::OnceCell<String>,
+    int_helpers: std::cell::OnceCell<String>,
+    array_helpers: std::cell::OnceCell<String>,
     helper_fragments: RefCell<HashSet<&'static str>>,
+    loop_labels: std::cell::Cell<usize>,
+}
+
+/// Where loop control statements jump. A C-style `for` body with a `continue` is wrapped in a
+/// labeled block so `continue` still reaches the update; inside that block every loop exit
+/// must name its target, because Rust rejects unlabeled `break` there.
+#[derive(Clone, Copy)]
+enum Loop {
+    Outside,
+    Plain,
+    Labeled(usize),
 }
 
 impl<'m> Emitter<'m> {
@@ -156,7 +171,10 @@ impl<'m> Emitter<'m> {
             current_fallible: false,
             decode_helper: std::cell::OnceCell::new(),
             text_helpers: std::cell::OnceCell::new(),
+            int_helpers: std::cell::OnceCell::new(),
+            array_helpers: std::cell::OnceCell::new(),
             helper_fragments: RefCell::default(),
+            loop_labels: std::cell::Cell::new(0),
         };
         for item in &module.items {
             emitter.item(item)?;
@@ -177,6 +195,16 @@ impl<'m> Emitter<'m> {
                 emitter.data_view_helper.get(),
                 "__tsr_data_view",
                 include_str!("data_view.rs"),
+            ),
+            (
+                emitter.int_helpers.get(),
+                "__tsr_int_ops",
+                include_str!("int_ops.rs"),
+            ),
+            (
+                emitter.array_helpers.get(),
+                "__tsr_array_ops",
+                include_str!("array_ops.rs"),
             ),
         ] {
             if let Some(name) = module {
@@ -232,13 +260,14 @@ impl<'m> Emitter<'m> {
                 body,
                 exported,
             } => {
-                if !matches!(result, Scalar::F64 | Scalar::Bool | Scalar::Text)
-                    || params
-                        .iter()
-                        .any(|param| param.ty == Scalar::OptionalNumber)
+                if !(matches!(result, Scalar::F64 | Scalar::Bool | Scalar::Text)
+                    || result.element().is_some())
+                    || params.iter().any(|param| {
+                        matches!(param.ty, Scalar::OptionalNumber | Scalar::OptionalText)
+                    })
                 {
                     return invalid(
-                        "function ABI requires scalar or text results and scalar, text or byte-view inputs",
+                        "function ABI requires scalar, text or array results and scalar, text, array or byte-view inputs",
                     );
                 }
                 if !guarantees_return(body) {
@@ -252,10 +281,15 @@ impl<'m> Emitter<'m> {
                         Local {
                             ty: parameter.ty,
                             mutable: false,
+                            borrowed: true,
                         },
                     )?;
                     let emitted = scope.emitted(&parameter.name).expect("bound parameter");
-                    signature.push(format!("{emitted}: {}", parameter.ty));
+                    let ty = parameter
+                        .ty
+                        .slice()
+                        .unwrap_or_else(|| parameter.ty.to_string());
+                    signature.push(format!("{emitted}: {ty}"));
                 }
                 self.current_fallible = self.fallible.contains(name.as_str());
                 let result_type = if self.current_fallible && self.data_view {
@@ -280,11 +314,11 @@ impl<'m> Emitter<'m> {
                 )
                 .expect("writing to a String cannot fail");
                 if let Some((Stmt::Return { value }, prefix)) = body.split_last() {
-                    self.statements(prefix, &mut scope, *result, 1, false)?;
+                    self.statements(prefix, &mut scope, *result, 1, Loop::Outside)?;
                     let tail = self.return_expression(value, &scope, *result)?;
                     self.line(1, &tail);
                 } else {
-                    self.statements(body, &mut scope, *result, 1, false)?;
+                    self.statements(body, &mut scope, *result, 1, Loop::Outside)?;
                 }
                 self.output.push_str("}\n");
                 self.export_alias(name, *exported);
@@ -355,7 +389,7 @@ impl<'m> Emitter<'m> {
         scope: &mut Scopes<'m>,
         result: Scalar,
         depth: usize,
-        in_loop: bool,
+        in_loop: Loop,
     ) -> Result<()> {
         for statement in items {
             self.statement(statement, scope, result, depth, in_loop)?;
@@ -369,7 +403,7 @@ impl<'m> Emitter<'m> {
         scope: &mut Scopes<'m>,
         result: Scalar,
         depth: usize,
-        in_loop: bool,
+        in_loop: Loop,
     ) -> Result<()> {
         scope.enter();
         let outcome = self.statements(body, scope, result, depth + 1, in_loop);
@@ -389,7 +423,7 @@ impl<'m> Emitter<'m> {
         scope: &mut Scopes<'m>,
         result: Scalar,
         depth: usize,
-        in_loop: bool,
+        in_loop: Loop,
     ) -> Result<()> {
         match node {
             Stmt::Let {
@@ -401,6 +435,13 @@ impl<'m> Emitter<'m> {
                 if matches!(ty, Scalar::Bytes | Scalar::DataView) && *mutable {
                     return invalid("mutable byte slice bindings are not supported");
                 }
+                if ty.element().is_some()
+                    && !matches!(value, Expr::ArrayLiteral { .. } | Expr::Call { .. })
+                {
+                    return invalid(
+                        "an array local must own a fresh array; aliasing is unsupported",
+                    );
+                }
                 let expr = self
                     .expression(value, scope)?
                     .expect(*ty, "local initializer")?;
@@ -410,6 +451,7 @@ impl<'m> Emitter<'m> {
                     Local {
                         ty: *ty,
                         mutable: *mutable,
+                        borrowed: false,
                     },
                 )?;
                 let qualifier = if *mutable { "mut " } else { "" };
@@ -420,6 +462,9 @@ impl<'m> Emitter<'m> {
                 let Some(binding) = scope.get(name).filter(|binding| binding.mutable) else {
                     return invalid(format!("cannot assign to non-mutable local {name:?}"));
                 };
+                if binding.ty.element().is_some() {
+                    return invalid("array locals cannot be reassigned");
+                }
                 let name = self.emitted_name(name, scope);
                 if *op == Assign::Add && binding.ty == Scalar::Text {
                     let expr = self
@@ -434,7 +479,12 @@ impl<'m> Emitter<'m> {
                 let expr = self
                     .expression(value, scope)?
                     .expect(binding.ty, "assignment")?;
-                self.line(depth, &format!("{name} {op} {expr};"));
+                if let Some(binary) = op.binary().filter(|binary| binary.is_bitwise()) {
+                    let call = self.integer_call(binary, name, &expr);
+                    self.line(depth, &format!("{name} = {call};"));
+                } else {
+                    self.line(depth, &format!("{name} {op} {expr};"));
+                }
             }
             Stmt::Return { value } => {
                 let expr = self.return_expression(value, scope, result)?;
@@ -457,24 +507,194 @@ impl<'m> Emitter<'m> {
                     .expression(test, scope)?
                     .expect(Scalar::Bool, "while condition")?;
                 self.line(depth, &format!("while {condition} {{"));
-                self.block(body, scope, result, depth, true)?;
+                self.block(body, scope, result, depth, Loop::Plain)?;
                 self.line(depth, "}");
             }
-            Stmt::Break | Stmt::Continue => {
-                if !in_loop {
-                    return invalid("loop control outside a loop");
+            Stmt::For {
+                init,
+                test,
+                update,
+                body,
+            } => self.for_loop(init, test.as_ref(), update, body, scope, result, depth)?,
+            Stmt::Push { name, value } => {
+                let Some(binding) = scope.get(name) else {
+                    return invalid(format!("unknown array local {name:?}"));
+                };
+                let Some(element) = binding.ty.element() else {
+                    return invalid("push requires an array");
+                };
+                if binding.borrowed || !binding.mutable {
+                    return invalid("push requires a mutable owned array local");
                 }
-                self.line(
-                    depth,
-                    if matches!(node, Stmt::Break) {
-                        "break;"
-                    } else {
-                        "continue;"
-                    },
-                );
+                let value = self
+                    .expression(value, scope)?
+                    .expect(element, "pushed element")?;
+                let name = self.emitted_name(name, scope);
+                self.line(depth, &format!("{name}.push({value});"));
+            }
+            Stmt::ForOf {
+                name,
+                mutable,
+                input,
+                body,
+            } => {
+                let (element, items) = match self.expression_type(input, scope)? {
+                    Scalar::Bytes => (
+                        Scalar::F64,
+                        format!(
+                            "{}.iter().copied().map(::core::primitive::f64::from)",
+                            self.render_expression(input, scope, true)?
+                                .expect(Scalar::Bytes, "iterated bytes")?
+                        ),
+                    ),
+                    ty => {
+                        let Some(element) = ty.element() else {
+                            return invalid("for...of requires an array or a Uint8Array");
+                        };
+                        // An immutable string element is borrowed from the array; uses clone it.
+                        let adapter = if !element.is_owned() {
+                            ".copied()"
+                        } else if *mutable {
+                            ".cloned()"
+                        } else {
+                            ""
+                        };
+                        (
+                            element,
+                            format!("{}.iter(){adapter}", self.array_view(input, scope)?),
+                        )
+                    }
+                };
+                scope.enter();
+                let outcome = (|| {
+                    self.bind_local(
+                        scope,
+                        name,
+                        Local {
+                            ty: element,
+                            mutable: *mutable,
+                            borrowed: element.is_owned() && !*mutable,
+                        },
+                    )?;
+                    let qualifier = if *mutable { "mut " } else { "" };
+                    let name = self.emitted_name(name, scope).to_owned();
+                    self.line(depth, &format!("for {qualifier}{name} in {items} {{"));
+                    self.block(body, scope, result, depth, Loop::Plain)?;
+                    self.line(depth, "}");
+                    Ok(())
+                })();
+                scope.exit();
+                outcome?;
+            }
+            Stmt::Break | Stmt::Continue => {
+                let statement = match (in_loop, node) {
+                    (Loop::Outside, _) => return invalid("loop control outside a loop"),
+                    (Loop::Plain, Stmt::Break) => "break;".to_owned(),
+                    (Loop::Plain, _) => "continue;".to_owned(),
+                    (Loop::Labeled(label), Stmt::Break) => format!("break '__tsr_for_{label};"),
+                    (Loop::Labeled(label), _) => format!("break '__tsr_next_{label};"),
+                };
+                self.line(depth, &statement);
             }
         }
         Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn for_loop(
+        &mut self,
+        init: &'m [Stmt],
+        test: Option<&'m Expr>,
+        update: &'m [Stmt],
+        body: &'m [Stmt],
+        scope: &mut Scopes<'m>,
+        result: Scalar,
+        depth: usize,
+    ) -> Result<()> {
+        if init
+            .iter()
+            .any(|statement| !matches!(statement, Stmt::Let { .. } | Stmt::Assign { .. }))
+            || update
+                .iter()
+                .any(|statement| !matches!(statement, Stmt::Assign { .. }))
+        {
+            return invalid("for loop init and update must be declarations or assignments");
+        }
+        self.line(depth, "{");
+        scope.enter();
+        let outcome = (|| {
+            self.statements(init, scope, result, depth + 1, Loop::Outside)?;
+            let condition = match test {
+                Some(test) => self
+                    .expression(test, scope)?
+                    .expect(Scalar::Bool, "for condition")?,
+                None => "true".to_owned(),
+            };
+            let header = if test.is_some() {
+                format!("while {condition} {{")
+            } else {
+                "loop {".to_owned()
+            };
+            if update.is_empty() || !continues(body) {
+                self.line(depth + 1, &header);
+                self.block(body, scope, result, depth + 1, Loop::Plain)?;
+            } else {
+                let label = self.loop_labels.get();
+                self.loop_labels.set(label + 1);
+                let outer = if breaks(body) {
+                    format!("'__tsr_for_{label}: ")
+                } else {
+                    String::new()
+                };
+                self.line(depth + 1, &format!("{outer}{header}"));
+                self.line(depth + 2, &format!("'__tsr_next_{label}: {{"));
+                self.block(body, scope, result, depth + 2, Loop::Labeled(label))?;
+                self.line(depth + 2, "}");
+            }
+            self.statements(update, scope, result, depth + 2, Loop::Outside)?;
+            self.line(depth + 1, "}");
+            Ok(())
+        })();
+        scope.exit();
+        self.line(depth, "}");
+        outcome
+    }
+
+    fn int_module(&self) -> &str {
+        self.int_helpers.get_or_init(|| {
+            let mut name = String::from("__tsr_int_ops");
+            while self.uses_global_name(&name) {
+                name.push('_');
+            }
+            name
+        })
+    }
+
+    fn integer_call(&self, op: Binary, left: &str, right: &str) -> String {
+        let method = match op {
+            Binary::BitAnd => "and",
+            Binary::BitOr => "or",
+            Binary::BitXor => "xor",
+            Binary::Shl => "shl",
+            Binary::Shr => "shr",
+            Binary::UShr => "ushr",
+            _ => unreachable!("integer_call requires a bitwise operator"),
+        };
+        let fragment = match op {
+            Binary::BitAnd => "int_and",
+            Binary::BitOr => "int_or",
+            Binary::BitXor => "int_xor",
+            Binary::Shl => "int_shl",
+            Binary::Shr => "int_shr",
+            _ => "int_ushr",
+        };
+        if op == Binary::UShr {
+            self.require_helpers(&[fragment, "uint32"]);
+        } else {
+            self.require_helpers(&[fragment, "int32", "uint32"]);
+        }
+        let module = self.int_module();
+        format!("self::{module}::{method}({left}, {right})")
     }
 
     fn return_expression(
@@ -498,11 +718,29 @@ impl<'m> Emitter<'m> {
                 .render_with_effect(bare, scope, false, false)?
                 .expect(result, "fallible return");
         }
-        let value = if let Expr::Variable { name } = bare
+        let value = if result.element().is_some() {
+            match bare {
+                Expr::Variable { name }
+                    if scope
+                        .get(name)
+                        .is_some_and(|local| local.ty == result && !local.borrowed) =>
+                {
+                    self.emitted_name(name, scope).to_owned()
+                }
+                Expr::ArrayLiteral { .. } | Expr::Call { .. } => self
+                    .expression(bare, scope)?
+                    .expect(result, "returned array")?,
+                _ => {
+                    return invalid(
+                        "an array result must be a fresh array or an owned local; returning a borrow is unsupported",
+                    );
+                }
+            }
+        } else if let Expr::Variable { name } = bare
             && result == Scalar::Text
             && scope
                 .get(name)
-                .is_some_and(|local| local.ty == Scalar::Text)
+                .is_some_and(|local| local.ty == Scalar::Text && !local.borrowed)
         {
             self.emitted_name(name, scope).to_owned()
         } else {
@@ -514,6 +752,46 @@ impl<'m> Emitter<'m> {
         } else {
             Ok(value)
         }
+    }
+
+    /// Borrow an array expression as a slice: a parameter is already one, an owned local is
+    /// borrowed in place, and a fresh array lives until the end of the enclosing statement.
+    fn array_view(&self, expression: &Expr, scope: &Scopes<'_>) -> Result<String> {
+        if let Expr::Variable { name } = expression
+            && let Some(local) = scope.get(name)
+            && local.ty.element().is_some()
+        {
+            let name = self.emitted_name(name, scope);
+            return Ok(if local.borrowed {
+                name.to_owned()
+            } else {
+                format!("{name}.as_slice()")
+            });
+        }
+        let value = self.expression(expression, scope)?;
+        if value.ty.element().is_none() {
+            return invalid(format!("expected an array, got {}", value.ty));
+        }
+        Ok(format!("{}.as_slice()", value.rust))
+    }
+
+    fn expression_type(&self, expression: &Expr, scope: &Scopes<'_>) -> Result<Scalar> {
+        if let Expr::Variable { name } = expression
+            && let Some(local) = scope.get(name)
+        {
+            return Ok(local.ty);
+        }
+        Ok(self.expression(expression, scope)?.ty)
+    }
+
+    fn array_module(&self) -> &str {
+        self.array_helpers.get_or_init(|| {
+            let mut name = String::from("__tsr_array_ops");
+            while self.uses_global_name(&name) {
+                name.push('_');
+            }
+            name
+        })
     }
 
     fn decode_module(&self) -> &str {
@@ -623,11 +901,16 @@ impl<'m> Emitter<'m> {
                     .ok_or_else(|| {
                         CompileError::InvalidIr(format!("unknown scalar binding: {name:?}"))
                     })?;
+                if ty.element().is_some() {
+                    return invalid(format!(
+                        "array {name} can only be measured, indexed, iterated, passed or returned"
+                    ));
+                }
                 let global_text = ty == Scalar::Text && scope.get(name).is_none();
                 let name = self.emitted_name(name, scope);
                 let value = if global_text {
                     format!("{name}.to_vec()")
-                } else if ty == Scalar::Text {
+                } else if ty.is_owned() {
                     format!("{name}.clone()")
                 } else {
                     name.to_owned()
@@ -637,6 +920,102 @@ impl<'m> Emitter<'m> {
             Expr::Group { value } => {
                 let value = self.render_expression(value, scope, parenthesize)?;
                 (value.ty, value.rust)
+            }
+            Expr::ArrayLiteral { ty, items } => {
+                let Some(element) = ty.element() else {
+                    return invalid("array literal requires an array type");
+                };
+                let items = items
+                    .iter()
+                    .map(|item| {
+                        self.expression(item, scope)?
+                            .expect(element, "array element")
+                    })
+                    .collect::<Result<Vec<_>>>()?;
+                let rust = if items.is_empty() {
+                    format!("::std::vec::Vec::<{element}>::new()")
+                } else {
+                    format!("::std::vec![{}]", items.join(", "))
+                };
+                (*ty, rust)
+            }
+            Expr::ArrayLength { input } => {
+                let input = self.array_view(input, scope)?;
+                (Scalar::F64, wrap(format!("{input}.len() as f64")))
+            }
+            Expr::ArrayAt { input, index } => {
+                let ty = self.expression_type(input, scope)?;
+                let Some(optional) = ty.optional_element() else {
+                    return invalid(format!("index reads are unsupported for {ty}"));
+                };
+                let input = self.array_view(input, scope)?;
+                let index = self
+                    .expression(index, scope)?
+                    .expect(Scalar::F64, "array index")?;
+                let module = self.array_module();
+                (optional, format!("self::{module}::at({input}, {index})"))
+            }
+            Expr::IsUndefined { value, negate } => {
+                let value = self.render_expression(value, scope, true)?;
+                if value.ty.defined().is_none() {
+                    return invalid("only optional values can be compared with undefined");
+                }
+                let method = if *negate { "is_some" } else { "is_none" };
+                (Scalar::Bool, format!("{}.{method}()", value.rust))
+            }
+            Expr::Unwrap { value } => {
+                let value = self.render_expression(value, scope, true)?;
+                let Some(defined) = value.ty.defined() else {
+                    return invalid("only optional values can be unwrapped");
+                };
+                (
+                    defined,
+                    format!("{}.expect(\"value is not undefined\")", value.rust),
+                )
+            }
+            Expr::Truthy { value } if self.expression_type(value, scope)? == Scalar::Text => {
+                let text = self.text_view(value, scope)?;
+                (Scalar::Bool, wrap(format!("!{text}.is_empty()")))
+            }
+            Expr::Truthy { value } => {
+                let value = self.expression(value, scope)?;
+                let rust = match value.ty {
+                    Scalar::Bool => value.rust,
+                    Scalar::F64 => {
+                        self.require_helpers(&["truthy"]);
+                        format!("self::{}::truthy({})", self.int_module(), value.rust)
+                    }
+                    Scalar::OptionalNumber => {
+                        self.require_helpers(&["truthy"]);
+                        format!(
+                            "({}).is_some_and(self::{}::truthy)",
+                            value.rust,
+                            self.int_module()
+                        )
+                    }
+                    Scalar::Text => wrap(format!("!({}).is_empty()", value.rust)),
+                    Scalar::OptionalText => {
+                        format!("({}).is_some_and(|text| !text.is_empty())", value.rust)
+                    }
+                    Scalar::NumberArray | Scalar::BoolArray | Scalar::TextArray => {
+                        return invalid("arrays are always truthy; test their length instead");
+                    }
+                    Scalar::Bytes | Scalar::DataView => {
+                        return invalid("byte views are always truthy; test their length instead");
+                    }
+                };
+                (Scalar::Bool, rust)
+            }
+            Expr::Unary {
+                op: Unary::BitNot,
+                value,
+            } => {
+                let value = self
+                    .expression(value, scope)?
+                    .expect(Scalar::F64, "bitwise not operand")?;
+                self.require_helpers(&["int_not", "int32", "uint32"]);
+                let module = self.int_module();
+                (Scalar::F64, format!("self::{module}::not({value})"))
             }
             Expr::Unary { op, value } => {
                 let ty = if *op == Unary::Not {
@@ -656,6 +1035,15 @@ impl<'m> Emitter<'m> {
                 };
                 (ty, wrap(format!("{operator}{value}")))
             }
+            Expr::Binary { op, left, right } if op.is_bitwise() => {
+                let left = self
+                    .expression(left, scope)?
+                    .expect(Scalar::F64, "bitwise left operand")?;
+                let right = self
+                    .expression(right, scope)?
+                    .expect(Scalar::F64, "bitwise right operand")?;
+                (Scalar::F64, self.integer_call(*op, &left, &right))
+            }
             Expr::Binary { op, left, right } => {
                 let left = self.render_expression(left, scope, true)?;
                 if matches!(left.ty, Scalar::Bytes | Scalar::DataView) {
@@ -665,6 +1053,12 @@ impl<'m> Emitter<'m> {
                     Binary::Add | Binary::Sub | Binary::Mul | Binary::Div | Binary::Rem => {
                         (Scalar::F64, Scalar::F64)
                     }
+                    Binary::BitAnd
+                    | Binary::BitOr
+                    | Binary::BitXor
+                    | Binary::Shl
+                    | Binary::Shr
+                    | Binary::UShr => unreachable!("bitwise operators are rendered separately"),
                     Binary::Lt | Binary::Le | Binary::Gt | Binary::Ge => {
                         (Scalar::F64, Scalar::Bool)
                     }
@@ -711,6 +1105,12 @@ impl<'m> Emitter<'m> {
                     .iter()
                     .zip(*params)
                     .map(|(arg, param)| {
+                        if param.ty.element().is_some() {
+                            if self.expression_type(arg, scope)? != param.ty {
+                                return invalid(format!("call argument requires {}", param.ty));
+                            }
+                            return self.array_view(arg, scope);
+                        }
                         self.expression(arg, scope)?
                             .expect(param.ty, "call argument")
                     })
@@ -969,19 +1369,34 @@ impl<'m> Emitter<'m> {
                 )
             }
             Expr::ByteFallback { left, right } => {
-                let value = self
-                    .expression(left, scope)?
-                    .expect(Scalar::OptionalNumber, "optional byte")?;
+                let value = self.expression(left, scope)?;
+                let Some(defined) = value.ty.defined() else {
+                    return invalid("?? requires an optional value");
+                };
+                let value = value.rust;
                 let default = self
                     .expression(right, scope)?
-                    .expect(Scalar::F64, "byte fallback")?;
-                let binding = self.fresh_local_name("__tsr_byte_value", scope);
-                (
-                    Scalar::F64,
-                    wrap(format!(
-                        "match {value} {{ ::core::option::Option::Some({binding}) => {binding}, ::core::option::Option::None => {default} }}"
-                    )),
-                )
+                    .expect(defined, "?? fallback")?;
+                // `??` evaluates its right side only when needed. A literal or local read has no
+                // observable effect, so it may be evaluated eagerly.
+                let mut cheap = &**right;
+                while let Expr::Group { value } | Expr::Unary { value, .. } = cheap {
+                    cheap = value;
+                }
+                if matches!(cheap, Expr::Literal { .. })
+                    || matches!(cheap, Expr::Variable { name } if scope.get(name).is_some())
+                {
+                    (defined, format!("({value}).unwrap_or({default})"))
+                } else {
+                    let optional = self.fresh_local_name("__tsr_byte_optional", scope);
+                    let binding = self.fresh_local_name("__tsr_byte_value", scope);
+                    (
+                        defined,
+                        format!(
+                            "{{ let {optional} = {value}; match {optional} {{ ::core::option::Option::Some({binding}) => {binding}, ::core::option::Option::None => {default} }} }}"
+                        ),
+                    )
+                }
             }
             Expr::ByteCompare { op, left, right } => {
                 if !matches!(op, Binary::Eq | Binary::Ne) {
@@ -1083,6 +1498,24 @@ fn guarantees_return(body: &[Stmt]) -> bool {
         } => guarantees_return(yes) && guarantees_return(no),
         _ => false,
     })
+}
+
+/// Whether `body` has a `continue` (or `break`) that targets this loop rather than a nested one.
+fn loop_control(body: &[Stmt], target: fn(&Stmt) -> bool) -> bool {
+    body.iter().any(|statement| match statement {
+        Stmt::If { yes, no, .. } => {
+            loop_control(yes, target) || no.as_deref().is_some_and(|no| loop_control(no, target))
+        }
+        other => target(other),
+    })
+}
+
+fn continues(body: &[Stmt]) -> bool {
+    loop_control(body, |statement| matches!(statement, Stmt::Continue))
+}
+
+fn breaks(body: &[Stmt]) -> bool {
+    loop_control(body, |statement| matches!(statement, Stmt::Break))
 }
 
 fn visibility(exported: bool) -> &'static str {

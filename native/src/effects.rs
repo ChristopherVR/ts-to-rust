@@ -26,6 +26,24 @@ impl<'a> Effects<'a> {
                     self.expression(test);
                     self.statements(body);
                 }
+                Stmt::For {
+                    init,
+                    test,
+                    update,
+                    body,
+                } => {
+                    self.statements(init);
+                    if let Some(test) = test {
+                        self.expression(test);
+                    }
+                    self.statements(update);
+                    self.statements(body);
+                }
+                Stmt::Push { value, .. } => self.expression(value),
+                Stmt::ForOf { input, body, .. } => {
+                    self.expression(input);
+                    self.statements(body);
+                }
                 Stmt::Break | Stmt::Continue => {}
             }
         }
@@ -66,6 +84,10 @@ impl<'a> Effects<'a> {
             | Expr::ByteAt {
                 input: left,
                 index: right,
+            }
+            | Expr::ArrayAt {
+                input: left,
+                index: right,
             } => {
                 self.expression(left);
                 self.expression(right);
@@ -100,10 +122,16 @@ impl<'a> Effects<'a> {
                     self.expression(replacement);
                 }
             }
-            Expr::TextFromCodes { args } | Expr::Extremum { args, .. } => self.expressions(args),
+            Expr::TextFromCodes { args }
+            | Expr::Extremum { args, .. }
+            | Expr::ArrayLiteral { items: args, .. } => self.expressions(args),
             Expr::Group { value }
             | Expr::Unary { value, .. }
             | Expr::Math { value, .. }
+            | Expr::Truthy { value }
+            | Expr::ArrayLength { input: value }
+            | Expr::IsUndefined { value, .. }
+            | Expr::Unwrap { value }
             | Expr::ByteLength { input: value }
             | Expr::TextLength { input: value } => self.expression(value),
             Expr::Literal { .. } | Expr::TextLiteral { .. } | Expr::Variable { .. } => {}
