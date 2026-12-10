@@ -5808,8 +5808,109 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
     return local.viewOf.type === 'typed<view>' ? moved : { type: 'typed<view>', ir: { kind: 'bufferview', input: moved.ir } };
   }
 
+  // `return this.items` (an array) in a method whose every caller is the last use of an object no one else
+  // can reach: the copy and the shared array cannot be told apart, because neither the field nor
+  // anything holding the object is used once the call returns. Proved per class (its instances
+  // are never stored, returned or aliased, only used as receivers and call arguments)
+  // and per call site (`const g = new C(); ...; use(g.m())` as g's last use, outside a loop
+  // that does not also create g).
+  const confinedClasses = new Map();
+  function unsharedFieldReturn(node) {
+    node = stripParens(node);
+    if (!ts.isPropertyAccessExpression(node) || node.expression.kind !== K.ThisKeyword) return false;
+    let method = node.parent;
+    while (method && !ts.isFunctionLike(method)) method = method.parent;
+    if (!method || !(ts.isMethodDeclaration(method) || ts.isGetAccessorDeclaration(method)) || !ts.isClassDeclaration(method.parent)
+        || method.modifiers?.some(modifier => modifier.kind === K.StaticKeyword)) return false;
+    const info = classBySymbol.get(checker.getSymbolAtLocation(method.parent.name));
+    if (!info || info.base || info.exported || classList.some(other => other.base === info) || !confinedClass(info)) return false;
+    const references = [];
+    for (const module of modules.keys()) {
+      (function scan(child) {
+        if (ts.isPropertyAccessExpression(child) && checker.getSymbolAtLocation(child.name)?.declarations?.includes(method)) {
+          references.push(child);
+        }
+        ts.forEachChild(child, scan);
+      })(module);
+    }
+    return references.every(access => lastUseCall(access, info));
+  }
+
+  // Values of the class are only receivers, call arguments of compiled functions (parameters
+  // are checked the same way), and `const` locals of functions holding a `new` object.
+  function confinedClass(info) {
+    if (confinedClasses.has(info)) return confinedClasses.get(info);
+    const ofClass = node => {
+      const type = checker.getNonNullableType(checker.getTypeAtLocation(node));
+      return [type, ...(type.isUnion() ? type.types : [])].some(part => part.symbol === info.symbol);
+    };
+    let confined = true;
+    for (const module of modules.keys()) {
+      (function scan(node) {
+        if (!confined) return;
+        const value = Boolean(node.parent) && (ts.isIdentifier(node) || node.kind === K.ThisKeyword || ts.isNewExpression(node));
+        const declarationName = value && ts.isIdentifier(node) && (ts.isParameter(node.parent) || ts.isVariableDeclaration(node.parent)
+          || ts.isPropertyAccessExpression(node.parent) || ts.isPropertyDeclaration(node.parent) || ts.isClassLike(node.parent)
+          || ts.isMethodDeclaration(node.parent) || ts.isImportSpecifier(node.parent) || ts.isNewExpression(node.parent))
+          && node.parent.name === node || value && ts.isNewExpression(node.parent) && node.parent.expression === node;
+        // The class name itself (a type reference, or the callee of `new`) is not a value.
+        const className = ts.isIdentifier(node) && checker.getSymbolAtLocation(node) === info.symbol;
+        if (value && !declarationName && !className && ofClass(node)) {
+          let use = node;
+          while (ts.isParenthesizedExpression(use.parent) || ts.isNonNullExpression(use.parent)) use = use.parent;
+          const parent = use.parent;
+          let ok = ts.isPropertyAccessExpression(parent) && parent.expression === use;
+          if (ts.isCallExpression(parent) && parent.arguments.includes(use)) {
+            const declaration = checker.getResolvedSignature(parent)?.declaration;
+            ok = Boolean(declaration) && modules.has(declaration.getSourceFile());
+          }
+          if (ts.isNewExpression(use)) {
+            ok = ts.isVariableDeclaration(parent) && parent.initializer === use
+              && (parent.parent.flags & ts.NodeFlags.BlockScoped) === ts.NodeFlags.Const && !ts.isSourceFile(parent.parent.parent.parent);
+          }
+          if (!ok) confined = false;
+        }
+        ts.forEachChild(node, scan);
+      })(module);
+    }
+    confinedClasses.set(info, confined);
+    return confined;
+  }
+
+  // `receiver.m()` where the receiver is a `const` local holding a new object and this is its
+  // last use, not repeated by a loop that does not also create it.
+  function lastUseCall(access, info) {
+    const call = access.parent;
+    if (!ts.isCallExpression(call) || call.expression !== access) return false;
+    const receiver = stripParens(access.expression);
+    const symbol = ts.isIdentifier(receiver) && checker.getSymbolAtLocation(receiver);
+    const declaration = symbol?.valueDeclaration;
+    if (!declaration || !ts.isVariableDeclaration(declaration) || !declaration.initializer
+        || !ts.isNewExpression(stripParens(declaration.initializer))
+        || classBySymbol.get(checker.getSymbolAtLocation(stripParens(declaration.initializer).expression)) !== info) return false;
+    let statement = call;
+    while (statement && !ts.isStatement(statement)) statement = statement.parent;
+    let owner = declaration.parent;
+    while (owner && !ts.isFunctionLike(owner)) owner = owner.parent;
+    if (!owner || !statement) return false;
+    for (let node = statement; node && node !== owner; node = node.parent) {
+      if (ts.isIterationStatement(node, false) && !(declaration.pos >= node.pos && declaration.end <= node.end)) return false;
+    }
+    // A closure using the object could run after the call.
+    let last = true;
+    (function scan(node, nested) {
+      if (ts.isIdentifier(node) && node !== receiver && node !== declaration.name && checker.getSymbolAtLocation(node) === symbol
+          && (nested || node.end > statement.pos)) last = false;
+      ts.forEachChild(node, child => scan(child, nested || (node !== owner && ts.isFunctionLike(node))));
+    })(owner, false);
+    return last;
+  }
+
   // A value about to be returned: a collection read from a field would be shared in JavaScript.
   function returned(value, node) {
+    if (sharedRead(value) && elementOf(value.type) && unsharedFieldReturn(node)) {
+      return { type: value.type, ir: { kind: 'arrayslice', input: value.ir, start: { kind: 'literal', type: 'f64', value: '0' } } };
+    }
     if (sharedRead(value)) {
       fail(node, 'returning an array, dictionary, Map or Set read from a field would share it in JavaScript; return a copy (for example [...x])');
     }
