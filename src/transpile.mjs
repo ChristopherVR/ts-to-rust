@@ -389,6 +389,12 @@ export function analyzeSource(source, program, project, { allowPackages = [] } =
         || ts.isTypeAssertionExpression(node)) node = node.expression;
     return node;
   }
+  // A constant of a record, array or dictionary type, whatever builds it (for example a call).
+  function isComposite(declaration) {
+    if (!declaration.initializer || !ts.isCallExpression(stripAssertions(declaration.initializer))) return false;
+    const type = valueType(checker.getTypeAtLocation(declaration.name));
+    return Boolean(type && (recordOf(definedOf(type) ?? type) || isCollection(definedOf(type) ?? type)));
+  }
   function isDataInitializer(node) {
     node = node && stripAssertions(node);
     return Boolean(node) && (ts.isObjectLiteralExpression(node) || ts.isArrayLiteralExpression(node));
@@ -517,7 +523,7 @@ export function analyzeSource(source, program, project, { allowPackages = [] } =
           }
           const name = moduleBindingName(declaration.name);
           const binding = { declaration, name, module, exported: publicBinding };
-          if (isDataInitializer(declaration.initializer)) {
+          if (isDataInitializer(declaration.initializer) || isComposite(declaration)) {
             const type = valueType(checker.getTypeAtLocation(declaration.name));
             if (!type || ['f64', 'bool', 'text', 'bytes', 'dataview'].includes(type)) {
               fail(declaration, 'unsupported module constant type: ' + typeName(checker.getTypeAtLocation(declaration.name)));
@@ -557,6 +563,19 @@ export function analyzeSource(source, program, project, { allowPackages = [] } =
       if (ts.isPrefixUnaryExpression(node) && node.operator === K.MinusToken) {
         return foldNumber(node, -numberValue(node.operand));
       }
+      // String concatenation and templates fold with JavaScript's own ToString.
+      if (ts.isTemplateExpression(node)) {
+        let text = node.head.text;
+        for (const span of node.templateSpans) text += textValue(read(span.expression), span.expression) + span.literal.text;
+        return textUnits(text);
+      }
+      if (ts.isBinaryExpression(node) && node.operatorToken.kind === K.PlusToken) {
+        const lhs = read(node.left);
+        const rhs = read(node.right);
+        if (lhs.type === 'text' || rhs.type === 'text') {
+          return textUnits(textValue(lhs, node.left) + textValue(rhs, node.right));
+        }
+      }
       if (ts.isBinaryExpression(node) && arithmetic.has(node.operatorToken.kind)) {
         const lhs = numberValue(node.left);
         const rhs = numberValue(node.right);
@@ -573,6 +592,15 @@ export function analyzeSource(source, program, project, { allowPackages = [] } =
         return { type: 'text', units: Array.from({ length: node.text.length }, (_, i) => node.text.charCodeAt(i)) };
       }
       return leafLiteral(node);
+    }
+    function textUnits(text) {
+      return { type: 'text', units: Array.from({ length: text.length }, (_, i) => text.charCodeAt(i)) };
+    }
+    function textValue(value, node) {
+      if (value.type === 'text') return String.fromCharCode(...value.units);
+      if (value.type === 'f64') return String(Number(value.value));
+      if (value.type === 'bool') return String(value.value);
+      fail(node, 'unsupported value in a string template');
     }
     function numberValue(node) {
       const value = read(node);
@@ -774,6 +802,19 @@ export function analyzeSource(source, program, project, { allowPackages = [] } =
       return { type: 'dataview', ir: { kind: 'dataview', input: input.ir } };
     }
     if (ts.isParenthesizedExpression(node)) return expression(node.expression, locals);
+    if (ts.isTemplateExpression(node)) {
+      const units = text => ({ kind: 'textliteral', units: Array.from({ length: text.length }, (_, i) => text.charCodeAt(i)) });
+      let ir = units(node.head.text);
+      for (const span of node.templateSpans) {
+        ir = { kind: 'textconcat', left: ir, right: toText(expression(span.expression, locals), span.expression) };
+        if (span.literal.text) ir = { kind: 'textconcat', left: ir, right: units(span.literal.text) };
+      }
+      return { type: 'text', ir };
+    }
+    if (ts.isCallExpression(node) && ts.isIdentifier(node.expression) && node.expression.text === 'String'
+        && builtin(node.expression) && node.arguments.length === 1) {
+      return { type: 'text', ir: toText(expression(node.arguments[0], locals), node.arguments[0]) };
+    }
     if (ts.isAsExpression(node) || ts.isSatisfiesExpression(node) || ts.isTypeAssertionExpression(node)) {
       // Type assertions are erased at runtime; the value must already have a compatible type.
       const value = expression(node.expression, locals);
@@ -802,8 +843,8 @@ export function analyzeSource(source, program, project, { allowPackages = [] } =
       const left = expression(node.left, locals);
       const right = expression(node.right, locals);
       const operator = node.operatorToken.kind;
-      if (operator === K.PlusToken && left.type === 'text' && right.type === 'text') {
-        return { type: 'text', ir: { kind: 'textconcat', left: left.ir, right: right.ir } };
+      if (operator === K.PlusToken && (left.type === 'text' || right.type === 'text')) {
+        return { type: 'text', ir: { kind: 'textconcat', left: toText(left, node.left), right: toText(right, node.right) } };
       }
       if (arithmetic.has(operator)) return pair(left, right, 'f64', arithmetic.get(operator));
       if (bitwise.has(operator)) return pair(left, right, 'f64', bitwise.get(operator));
@@ -916,6 +957,17 @@ export function analyzeSource(source, program, project, { allowPackages = [] } =
       fail(node, 'unsupported call; only supported scalar functions and selected built-in Math operations are allowed');
     }
     fail(node, 'unsupported expression: ' + K[node.kind]);
+  }
+
+  // ECMAScript ToString for the values string concatenation and templates accept.
+  function toText(value, node) {
+    if (value.type === 'text') return value.ir;
+    if (value.type === 'f64') return { kind: 'numbertext', value: value.ir };
+    if (value.type === 'bool') {
+      const text = word => ({ kind: 'textliteral', units: Array.from(word, char => char.charCodeAt(0)) });
+      return { kind: 'conditional', test: value.ir, yes: text('true'), no: text('false') };
+    }
+    fail(node, 'only strings, numbers and booleans convert to strings here');
   }
 
   // A value tested only for truthiness: ECMAScript ToBoolean of numbers, strings and optional

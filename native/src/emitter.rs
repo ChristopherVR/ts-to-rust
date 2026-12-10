@@ -1656,6 +1656,16 @@ impl<'m> Emitter<'m> {
                 (*result, format!("{name}({}){propagation}", args.join(", ")))
             }
             Expr::TextLiteral { units } => (Scalar::Text, format!("::std::vec!{units:?}")),
+            Expr::NumberText { value } => {
+                let value = self
+                    .expression(value, scope)?
+                    .expect(Scalar::F64, "number to convert to text")?;
+                self.require_helpers(&["number_text"]);
+                (
+                    Scalar::Text,
+                    format!("self::{}::number_text({value})", self.int_module()),
+                )
+            }
             Expr::TextLength { input } => {
                 let input = self.text_view(input, scope)?;
                 (Scalar::F64, wrap(format!("{input}.len() as f64")))

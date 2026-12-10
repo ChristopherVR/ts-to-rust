@@ -135,6 +135,10 @@ pub(crate) enum Expr {
     TextFromCodes {
         args: Vec<Expr>,
     },
+    /// ECMAScript ToString of a number (`String(n)`, template substitutions, `'' + n`).
+    NumberText {
+        value: Box<Expr>,
+    },
     TextConcat {
         left: Box<Expr>,
         right: Box<Expr>,

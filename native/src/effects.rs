@@ -149,6 +149,7 @@ impl<'a> Effects<'a> {
             | Expr::Some { value }
             | Expr::Field { input: value, .. }
             | Expr::DictKeys { input: value }
+            | Expr::NumberText { value }
             | Expr::DictValues { input: value }
             | Expr::ByteLength { input: value }
             | Expr::TextLength { input: value } => self.expression(value),
