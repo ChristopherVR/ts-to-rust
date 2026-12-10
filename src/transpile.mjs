@@ -3031,6 +3031,75 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
   // Whether this reference to `local` changes it, or borrows it exclusively in Rust: an
   // assignment or update, a push or keyed write, passing it to a parameter the callee changes,
   // passing a function value on (`&mut f`) or calling one that needs `FnMut`.
+  // `const list = m.get(k) ?? []; list.push(x); m.set(k, list);`: in JavaScript `list` is the
+  // map's own array when the key is present. A copy is exact when, between the declaration and
+  // a `m.set(k, list)` statement in the same block, nothing else can see the map or the key
+  // change: the statements between use `list` only through its members (`list.push(...)`,
+  // `list.length`, `list[i]`) and `for...of`, call nothing else, write no property, do not
+  // mention the map, cannot leave early, and `list` is not used after the set.
+  function writtenBack(decl, init, locals) {
+    if (!currentFunction || !ts.isIdentifier(decl.name) || !ts.isBinaryExpression(init)
+        || init.operatorToken.kind !== K.QuestionQuestionToken) return false;
+    const fallback = stripAssertions(init.right);
+    if (!(ts.isArrayLiteralExpression(fallback) && !fallback.elements.length || isCollectionConstructor(fallback)
+        && !(fallback.arguments ?? []).length)) return false;
+    const read = stripParens(init.left);
+    if (!ts.isCallExpression(read) || q(read) || read.arguments.length !== 1 || !ts.isPropertyAccessExpression(read.expression)
+        || q(read.expression) || read.expression.name.text !== 'get' || !ts.isIdentifier(read.expression.expression)) return false;
+    const mapSymbol = checker.getSymbolAtLocation(read.expression.expression);
+    const map = mapSymbol && locals.get(mapSymbol);
+    if (!map || !keyOf(map.type) || map.parameter) return false;
+    // The key: a `const` name, or a property chain on one, evaluated again by the set.
+    const key = read.arguments[0];
+    let root = key;
+    while (ts.isPropertyAccessExpression(root) && !q(root)) root = root.expression;
+    const rootDecl = ts.isIdentifier(root) && checker.getSymbolAtLocation(root)?.valueDeclaration;
+    if (!rootDecl || !ts.isVariableDeclaration(rootDecl) || !(rootDecl.parent.flags & ts.NodeFlags.Const)) return false;
+    const statement = decl.parent.parent;
+    if (!ts.isVariableStatement(statement) || decl.parent.declarations.length !== 1 || !ts.isBlock(statement.parent)) return false;
+    const block = statement.parent.statements;
+    const start = block.indexOf(statement);
+    const listSymbol = checker.getSymbolAtLocation(decl.name);
+    const isList = node => ts.isIdentifier(node) && checker.getSymbolAtLocation(node) === listSymbol;
+    const end = block.findIndex((candidate, index) => {
+      if (index <= start || !ts.isExpressionStatement(candidate)) return false;
+      const call = stripParens(candidate.expression);
+      return ts.isCallExpression(call) && !q(call) && ts.isPropertyAccessExpression(call.expression) && !q(call.expression)
+        && call.expression.name.text === 'set' && ts.isIdentifier(call.expression.expression)
+        && checker.getSymbolAtLocation(call.expression.expression) === mapSymbol && call.arguments.length === 2
+        && call.arguments[1] && isList(stripParens(call.arguments[1])) && call.arguments[0].getText() === key.getText();
+    });
+    if (end < 0) return false;
+    let safe = true;
+    const check = node => {
+      if (!safe) return;
+      if (ts.isIdentifier(node) && checker.getSymbolAtLocation(node) === mapSymbol) safe = false;
+      else if (isList(node)) {
+        const parent = node.parent;
+        if (!(ts.isPropertyAccessExpression(parent) && parent.expression === node
+          || ts.isElementAccessExpression(parent) && parent.expression === node
+          || ts.isForOfStatement(parent) && parent.expression === node)) safe = false;
+      } else if (ts.isCallExpression(node)) {
+        const callee = node.expression;
+        if (!ts.isPropertyAccessExpression(callee) || !isList(stripParens(callee.expression))) safe = false;
+      } else if (ts.isNewExpression(node) && !isCollectionConstructor(node) || ts.isFunctionLike(node) || ts.isDeleteExpression(node)
+          || ts.isReturnStatement(node) || ts.isThrowStatement(node) || ts.isBreakOrContinueStatement(node)
+          || ts.isYieldExpression(node) || ts.isAwaitExpression(node) || ts.isTaggedTemplateExpression(node)) safe = false;
+      else if (ts.isBinaryExpression(node) && ts.isAssignmentOperator(node.operatorToken.kind)
+          && !ts.isIdentifier(stripParens(node.left))) safe = false;
+      ts.forEachChild(node, check);
+    };
+    block.slice(start + 1, end).forEach(check);
+    if (!safe) return false;
+    // The set's own key and `list` are the last uses of `list`.
+    let later = false;
+    (function scan(node) {
+      if (isList(node) && node.pos >= block[end].end) later = true;
+      ts.forEachChild(node, scan);
+    })(currentFunction);
+    return !later;
+  }
+
   function isWriteSite(id, local) {
     let node = id;
     while (ts.isParenthesizedExpression(node.parent) || ts.isNonNullExpression(node.parent)) node = node.parent;
@@ -3996,7 +4065,7 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
             value: { kind: 'arrayconcat', type: expr.type, parts: [expr.ir] } };
         }
         if (!ts.isArrayLiteralExpression(init) && !ts.isObjectLiteralExpression(init) && !ts.isCallExpression(init)
-            && !ts.isNewExpression(init)) {
+            && !ts.isNewExpression(init) && !writtenBack(decl, init, locals)) {
           fail(decl, 'an array, dictionary, Map or Set local must own a fresh literal, new collection or call result; aliasing is unsupported');
         }
         const local = bindLocal(decl.name, { type: expr.type, mutable: false }, locals);

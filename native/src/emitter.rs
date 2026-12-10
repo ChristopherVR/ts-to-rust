@@ -5214,7 +5214,11 @@ impl<'m> Emitter<'m> {
                 }
                 let value = value.rust;
                 let default = fallback.expect(defined, "?? fallback")?;
-                if matches!(&**right, Expr::TextLiteral { units } if units.is_empty()) {
+                if matches!(&**right, Expr::TextLiteral { units } if units.is_empty())
+                    || matches!(&**right, Expr::ArrayLiteral { items, .. } if items.is_empty())
+                    || matches!(&**right, Expr::SetFrom { input: None, .. })
+                    || matches!(&**right, Expr::MapLiteral { entries, .. } if entries.is_empty())
+                {
                     return Ok(Rendered {
                         ty: defined,
                         rust: format!("{value}.unwrap_or_default()"),
@@ -5665,6 +5669,9 @@ fn is_fresh(value: &Expr) -> bool {
             | Expr::MapLiteral { .. }
             | Expr::SetFrom { .. }
             | Expr::MapCopy { .. }
+            // A Map read clones the stored value; the frontend allows it only where it is
+            // set back before anything could observe the difference.
+            | Expr::MapGet { .. }
             | Expr::MapKeys { .. }
             | Expr::MapValues { .. }
             | Expr::ArrayConcat { .. }
