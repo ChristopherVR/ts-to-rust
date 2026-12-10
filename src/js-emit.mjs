@@ -175,8 +175,11 @@ export function emitPackage(model, types, rootNames, { errors, memberNames, extr
   }
   const constantName = (info, key) => `${info.name}_${key}`;
   const moduleOf = decl => [...model.modules.values()].find(module => module.source === decl.getSourceFile());
+  // Handle classes of shared collections that the lowered code names.
+  const usedWrappers = new Set();
   const classRefIn = module => info => {
-    if (!reachable.has(declarationOf.get(info.symbol))) missingClasses.add(info);
+    if (info.wrapper) usedWrappers.add(info);
+    else if (!reachable.has(declarationOf.get(info.symbol))) missingClasses.add(info);
     return info.module === module ? info.name : `import('${specifierFrom(module.file, info.module.file)}').${info.name}`;
   };
   const typed = (result, node, what) => {
@@ -308,6 +311,31 @@ export function emitPackage(model, types, rootNames, { errors, memberNames, extr
 
   const files = new Map();
   for (const module of model.modules.values()) files.set(module.file, emitModule(module));
+  // A shared collection kind is a handle: a class holding the array or dictionary, declared by
+  // the module that creates its values.
+  const declaredWrappers = new Set();
+  for (let added = true; added;) {
+    added = false;
+    for (const wrapper of [...usedWrappers]) {
+      if (declaredWrappers.has(wrapper)) continue;
+      declaredWrappers.add(wrapper);
+      added = true;
+      if (wrapper.modules.size > 1) {
+        const other = [...wrapper.modules].find(module => module !== wrapper.module);
+        jsFail(other.source.statements[0] ?? other.source, `a shared ${wrapper.array ? 'array' : 'dictionary'} is created in two modules`);
+      }
+      const file = files.get(wrapper.module.file);
+      const classRef = classRefIn(wrapper.module);
+      const items = types.wrapperItems(wrapper, classRef);
+      if (items.error) jsFail(wrapper.module.source, `cannot infer the type of a shared ${wrapper.array ? 'array' : 'dictionary'}: ${items.error}`);
+      file.map.push({ at: file.text.length, origin: wrapper.module.source.getStart?.() ?? 0, mapped: false });
+      file.text += `export class ${wrapper.name} {
+  items: ${items.text};
+  constructor(items: ${items.text}) { this.items = items; }
+}
+`;
+    }
+  }
   if (missingClasses.size) {
     if (errors) errors.length = 0;
     return emitPackage(model, types, rootNames, { errors, memberNames, extraClasses: [...extraClasses, ...missingClasses] });
@@ -706,6 +734,7 @@ export function emitPackage(model, types, rootNames, { errors, memberNames, extr
   // ---- Edits inside function bodies ----
   function collectEdits(root, edits, classRef, typed) {
     const source = root.getSourceFile();
+    const chained = [];
     (function visit(node) {
       if (isFunctionNode(node) && node !== root) {
         // Nested functions and callbacks: annotate their parameters; results are inferred
@@ -783,9 +812,10 @@ export function emitPackage(model, types, rootNames, { errors, memberNames, extr
         edits.push({ pos: key.getStart(source), end: key.getStart(source), text: 'String(' });
         edits.push({ pos: key.end, end: key.end, text: ')', after: true });
       }
-      // A regular expression's `test`/`exec` argument that may be `null` or `undefined`.
-      if (ts.isCallExpression(node) && node.arguments[0] && types.convertsKey(node.arguments[0], env.s)) {
-        const argument = node.arguments[0];
+      // A regular expression's `test`/`exec` argument, or a `hasOwnProperty.call` key, that may be
+      // `null` or `undefined`.
+      for (const argument of ts.isCallExpression(node) ? node.arguments : []) {
+        if (!types.convertsKey(argument, env.s)) continue;
         edits.push({ pos: argument.getStart(source), end: argument.getStart(source), text: 'String(' });
         edits.push({ pos: argument.end, end: argument.end, text: ')', after: true });
       }
@@ -829,8 +859,44 @@ export function emitPackage(model, types, rootNames, { errors, memberNames, extr
       if (ts.isIdentifier(node) && node.text === 'arguments' && !checker.getSymbolAtLocation(node)?.valueDeclaration) {
         jsFail(node, '`arguments` is unsupported');
       }
+      // A shared array or dictionary is a handle: a literal creating one is wrapped, and a use of
+      // the collection itself goes through the handle's `items`.
+      if (ts.isArrayLiteralExpression(node) || ts.isObjectLiteralExpression(node) || ts.isCallExpression(node)) {
+        const wrapper = types.sharedAllocation(node, env.s);
+        if (wrapper) {
+          edits.push({ pos: node.getStart(source), end: node.getStart(source), text: `new ${classRef(wrapper)}(` });
+          edits.push({ pos: node.end, end: node.end, text: ')', after: true });
+        }
+      }
+      if (ts.isExpression(node) && !(ts.isParenthesizedExpression(node.parent) || ts.isAsExpression(node.parent)
+          || ts.isNonNullExpression(node.parent)) && types.sharedUse(node, env.s)) {
+        edits.push({ pos: node.end, end: node.end, text: '.items', after: true });
+      }
+      // `a = d[k] = v;` storing into a dictionary: `d[k] = v; a = d[k];`. Reading the entry back
+      // gives the value just written (a dictionary has no accessors), and the receiver and key
+      // are names, so evaluating them again has no effect.
+      if (ts.isExpressionStatement(node) && ts.isBinaryExpression(node.expression) && node.expression.operatorToken.kind === K.EqualsToken
+          && ts.isIdentifier(node.expression.left)) {
+        const inner = strip(node.expression.right);
+        const name = expression => ts.isIdentifier(expression) || ts.isPropertyAccessExpression(expression) && name(expression.expression)
+          || expression.kind === K.ThisKeyword;
+        if (ts.isBinaryExpression(inner) && inner.operatorToken.kind === K.EqualsToken && ts.isElementAccessExpression(inner.left)
+            && types.writesDictionary(inner.left, env.s) && name(inner.left.expression)
+            && (ts.isIdentifier(inner.left.argumentExpression) || ts.isStringLiteral(inner.left.argumentExpression))) {
+          chained.push({ statement: node, outer: node.expression, inner });
+        }
+      }
       ts.forEachChild(node, visit);
     })(root);
+    for (const { statement, outer, inner } of chained) {
+      const target = inner.left;
+      const inside = edits.filter(edit => edit.pos >= target.getStart(source) && edit.end <= target.end);
+      const text = new Output(source);
+      text.slice(target.getStart(source), target.end, inside);
+      edits.push({ pos: outer.getStart(source), end: inner.getStart(source), text: '{ ' });
+      edits.push({ pos: inner.end, end: outer.end, text: `; ${outer.left.text} = ${text.text}${statement.getText(source).endsWith(';') ? '' : ';'}`, after: true });
+      edits.push({ pos: statement.end, end: statement.end, text: ' }', after: true });
+    }
     // Two insertions at one position keep their order: the parameter type before `)`.
     edits.sort((a, b) => a.pos - b.pos || (a.after ? 1 : 0) - (b.after ? 1 : 0));
   }

@@ -5358,6 +5358,22 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
     const parent = read.parent;
     if (ts.isPropertyAccessExpression(parent) && parent.expression === read && !q(parent)
         && ['length', 'size'].includes(parent.name.text)) return;
+    // A copy consumed at once by a reading method or an element read: only that method's
+    // arguments (or the index) run while it is in use.
+    const consumer = ts.isPropertyAccessExpression(parent) && parent.expression === read && !q(parent)
+      && ['join', 'slice', 'indexOf', 'lastIndexOf', 'includes', 'at'].includes(parent.name.text)
+      && ts.isCallExpression(parent.parent) && parent.parent.expression === parent ? parent.parent.arguments
+      : ts.isElementAccessExpression(parent) && parent.expression === read && !(ts.isBinaryExpression(parent.parent)
+        && ts.isAssignmentOperator(parent.parent.operatorToken.kind) && parent.parent.left === parent)
+        && !ts.isDeleteExpression(parent.parent) && !ts.isPrefixUnaryExpression(parent.parent) && !ts.isPostfixUnaryExpression(parent.parent)
+        ? [parent.argumentExpression]
+        : undefined;
+    if (consumer) {
+      const used = { direct: new Set(), callees: new Set() };
+      consumer.forEach(arg => scanEffects(arg, used));
+      const effects = effectsOf(used);
+      if (!effects.has(member) && !effects.has(ALL_FIELDS)) return;
+    }
     const context = readContext(node);
     const into = { direct: new Set(), callees: new Set() };
     const top = ts.isExpressionStatement(context) ? stripParens(context.expression) : undefined;

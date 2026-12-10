@@ -870,3 +870,67 @@ test('symbols and parameters that are always undefined match JavaScript', async 
     ].join('\n'),
   } }], "import { run } from 'guarded';\nexport function main(): string { return run(); }\n", ['--compile-package', 'guarded']);
 });
+
+// Arrays and dictionaries whose sharing JavaScript can observe (an array captured by two
+// callbacks that push to it, dictionaries returned from a helper and written through the
+// result, an array returned from a field) are handles; an array whose sharing cannot be
+// observed (built in a local and returned) stays a value.
+test('shared arrays and dictionaries are handles and match JavaScript', async t => {
+  const rust = await matchesNode(t, [{ shared: {
+    'package.json': JSON.stringify({ name: 'shared', version: '1.0.0', main: 'index.js', types: 'index.d.ts' }),
+    'index.d.ts': 'export declare function run(): string;\n',
+    'index.js': [
+      "'use strict';",
+      "function emit(buf, text) { buf.push('<' + text + '>'); }",
+      'function walk(list, enter, exit) {',
+      '\tfor (var i = 0; i < list.length; i++) {',
+      '\t\tenter(list[i]);',
+      '\t\texit(list[i]);',
+      '\t}',
+      '}',
+      'function render(list) {',
+      '\tvar buf = [];',
+      "\twalk(list, function (item) { emit(buf, item); }, function (item) { buf.push('/' + item); });",
+      "\treturn buf.join('');",
+      '}',
+      'function Index() {',
+      '\tthis.byNs = Object.create(null);',
+      '\tthis.plain = Object.create(null);',
+      '}',
+      'function bucket(index, ns, create) {',
+      '\tif (!ns) return index.plain;',
+      '\tvar b = index.byNs[ns];',
+      '\tif (!b && create) b = index.byNs[ns] = Object.create(null);',
+      '\treturn b;',
+      '}',
+      'function put(index, ns, key, value) { bucket(index, ns, true)[key] = value; }',
+      'function get(index, ns, key) {',
+      '\tvar b = bucket(index, ns, false);',
+      '\treturn b ? b[key] : undefined;',
+      '}',
+      'function Stack() { this.items = []; }',
+      'Stack.prototype.view = function () { return this.items; };',
+      'function squares(n) {',
+      '\tvar out = [];',
+      '\tfor (var i = 0; i < n; i++) out.push(i * i);',
+      '\treturn out;',
+      '}',
+      'function run() {',
+      '\tvar index = new Index();',
+      "\tput(index, 'a', 'x', 1);",
+      "\tput(index, '', 'y', 2);",
+      "\tput(index, 'a', 'z', 3);",
+      '\tvar s = new Stack();',
+      "\ts.view().push('p');",
+      "\ts.view().push('q');",
+      "\treturn render(['a', 'b']) + ' ' + get(index, 'a', 'x') + get(index, 'a', 'z') + get(index, '', 'y') + ' '",
+      "\t\t+ get(index, 'b', 'x') + ' ' + s.items.join(',') + ' ' + squares(4).join(',');",
+      '}',
+      'exports.run = run;',
+    ].join('\n'),
+  } }], "import { run } from 'shared';\nexport function main(): string { return run(); }\n", ['--compile-package', 'shared']);
+  // The pushed buffer, the buckets and the field's array are handles; `squares`' array is not.
+  assert.match(rust, /SharedArray1TsrObject/u);
+  assert.match(rust, /SharedDict1TsrObject/u);
+  assert.match(rust, /fn __tsr_m\d+_squares\(n: f64\) -> ::std::vec::Vec<f64>/u);
+});

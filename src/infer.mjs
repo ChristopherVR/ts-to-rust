@@ -758,9 +758,14 @@ export function inferTypes(model, { seeds } = {}) {
   function arrayMethod(receiver, name, node, context) {
     const element = arrayElement(receiver);
     const args = node.arguments;
+    if (['push', 'unshift', 'pop', 'shift', 'splice', 'sort', 'reverse', 'fill', 'copyWithin'].includes(name)) mutates(receiver);
     switch (name) {
       case 'push': case 'unshift':
-        for (const argument of args) if (element !== undefined) add(element, typeOf(argument, context));
+        for (const argument of args) {
+          const value = typeOf(argument, context);
+          flowsFrom(argument, value, node);
+          if (element !== undefined) add(element, value);
+        }
         return ['number'];
       case 'pop': case 'shift':
         return element === undefined ? [] : [...read(element), 'undefined'];
@@ -1002,6 +1007,117 @@ export function inferTypes(model, { seeds } = {}) {
     return list;
   }
 
+  // ---- Sharing: arrays and dictionaries whose identity is observable ----
+  // Arrays, records and dictionaries are values in the compiled code unless JavaScript's
+  // sharing of them can be observed. A collection kind (the canonical element slot of an array
+  // kind, the root of a dictionary) is shared when one of its values is changed in place
+  // somewhere (`push`, an element or key write, `delete`) and one of its values can be held by
+  // two live references: a value read through a reference (a property or element read, a
+  // parameter, `this`, an assignment's value, or a local used again later) that is stored,
+  // returned or bound again; a local captured by two closures, or by a closure that is not
+  // passed straight to a call; a module variable read by a function. A shared kind lowers to a
+  // handle (a generated class holding the collection), so every reference sees every change.
+  // The analysis is flow-insensitive and per kind, so it may make a kind shared whose sharing
+  // a finer analysis would prove invisible: that keeps exact semantics, only with a handle.
+  const sharing = { mutated: [], aliased: [], uses: new Map(), allocations: new Map() };
+  const collectionFacts = list => list.filter(fact => fact.startsWith('array:') || fact.startsWith('record:'));
+  const mutates = list => { if (collectionFacts(list).length) sharing.mutated.push(collectionFacts(list)); };
+  // A use of a collection through its reference: lowered through the handle of a shared kind.
+  function collectionUse(node, list, context) {
+    const kinds = collectionFacts(list);
+    if (!kinds.length) return;
+    const key = nodeId(strip(node)) + sfx(node, context);
+    sharing.uses.set(key, [...new Set([...(sharing.uses.get(key) ?? []), ...kinds])]);
+  }
+  const enclosingFunction = node => ts.findAncestor(node.parent, isFunctionNode);
+  const referencesOf = new Map();
+  function references(symbol) {
+    if (referencesOf.has(symbol)) return referencesOf.get(symbol);
+    const decl = symbol.valueDeclaration;
+    const scope = enclosingFunction(decl) ?? decl.getSourceFile();
+    const found = [];
+    (function visit(node) {
+      const named = ts.isIdentifier(node) && node !== decl.name && (ts.isShorthandPropertyAssignment(node.parent) && node.parent.name === node
+        ? checker.getShorthandAssignmentValueSymbol(node.parent) : checker.getSymbolAtLocation(node));
+      if (named && model.resolve(named) === symbol) found.push(node);
+      ts.forEachChild(node, visit);
+    })(scope);
+    referencesOf.set(symbol, found);
+    return found;
+  }
+  // The closures (other than the declaring function) that reference a local.
+  const closuresOf = symbol => {
+    const own = enclosingFunction(symbol.valueDeclaration);
+    return [...new Set(references(symbol).map(enclosingFunction).filter(fn => fn && fn !== own))];
+  };
+  // A closure passed straight to a call (`list.forEach(function (x) { ... })`) lives only for it.
+  const passedToCall = fn => {
+    let node = fn;
+    while (ts.isParenthesizedExpression(node.parent)) node = node.parent;
+    return ts.isCallExpression(node.parent) && node.parent.arguments.includes(node);
+  };
+  // Whether reading this local makes a second live reference to its value.
+  function capturedShared(symbol) {
+    const closures = closuresOf(symbol);
+    return closures.length > 1 || closures.some(fn => !passedToCall(fn));
+  }
+  // Whether `expression`, flowing into a new holder at `sink`, leaves its old holder live.
+  function keepsReference(expression, sink, named = undefined) {
+    expression = strip(expression);
+    if (ts.isIdentifier(expression)) {
+      if (expression.text === 'undefined' && !named) return false;
+      const symbol = named ?? model.resolve(checker.getSymbolAtLocation(expression));
+      const decl = symbol?.valueDeclaration;
+      if (!decl) return false;
+      if (ts.isParameter(decl)) return true;
+      if (!ts.isVariableDeclaration(decl)) return false;
+      const own = enclosingFunction(decl);
+      if (!own || enclosingFunction(expression) !== own || closuresOf(symbol).length) return true;
+      // A local not used again after it is stored moves its value.
+      const loops = [];
+      for (let node = sink.parent; node && node !== own; node = node.parent) if (ts.isIterationStatement(node, false)) loops.push(node);
+      return references(symbol).some(use => use !== expression
+        && (use.pos >= sink.end || loops.some(loop => use.pos >= loop.pos && use.end <= loop.end)));
+    }
+    if (ts.isPropertyAccessExpression(expression) || ts.isElementAccessExpression(expression) || expression.kind === K.ThisKeyword) return true;
+    if (ts.isBinaryExpression(expression)) {
+      const operator = expression.operatorToken.kind;
+      if (ts.isAssignmentOperator(operator)) return true;
+      if (operator === K.BarBarToken || operator === K.AmpersandAmpersandToken || operator === K.QuestionQuestionToken) {
+        return keepsReference(expression.left, sink) || keepsReference(expression.right, sink);
+      }
+      if (operator === K.CommaToken) return keepsReference(expression.right, sink);
+      return false;
+    }
+    if (ts.isConditionalExpression(expression)) return keepsReference(expression.whenTrue, sink) || keepsReference(expression.whenFalse, sink);
+    return false;
+  }
+  // A value stored, returned or bound at `sink`.
+  function flowsFrom(expression, list, sink = expression, named = undefined) {
+    if (collectionFacts(list).length && keepsReference(expression, sink, named)) sharing.aliased.push(collectionFacts(list));
+  }
+  // A local captured by closures, or module state read by a function: a second reference.
+  function capturedRead(node, symbol, facts) {
+    const decl = symbol?.valueDeclaration;
+    if (!decl || !(ts.isParameter(decl) || ts.isVariableDeclaration(decl)) || !collectionFacts(facts).length) return;
+    const own = enclosingFunction(decl);
+    if (own ? enclosingFunction(node) !== own && capturedShared(symbol) : enclosingFunction(node)) {
+      sharing.aliased.push(collectionFacts(facts));
+    }
+  }
+  const sharedKindsCache = { value: undefined };
+  function sharedKinds() {
+    if (sharedKindsCache.value) return sharedKindsCache.value;
+    const kinds = lists => new Set(lists.flat().map(canonicalFact));
+    const mutated = kinds(sharing.mutated);
+    const shared = new Set([...kinds(sharing.aliased)].filter(kind => mutated.has(kind)
+      && (kind.startsWith('array:') || recordInfo(Number(kind.slice(7))).dict !== undefined)));
+    sharedKindsCache.value = shared;
+    return shared;
+  }
+  // The shared kind of a list of facts, if any.
+  const sharedKindOf = list => list && list.map(canonicalFact).find(fact => sharedKinds().has(fact));
+
   // ---- Expressions ----
   function typeOf(node, context) {
     if (!TRACE) return typeOfNode(node, context);
@@ -1032,16 +1148,29 @@ export function inferTypes(model, { seeds } = {}) {
         return context.thisClasses.map(info => 'class:' + info.order);
       case K.Identifier: {
         if (node.text === 'undefined') return ['undefined'];
-        return narrow(node, bindingFacts(checker.getSymbolAtLocation(node), node, context));
+        const facts = narrow(node, bindingFacts(checker.getSymbolAtLocation(node), node, context));
+        capturedRead(node, model.resolve(checker.getSymbolAtLocation(node)), facts);
+        return facts;
       }
       case K.ArrayLiteralExpression: {
         const element = elementSlot(node, sfx(node, context));
         for (const item of node.elements) {
           if (ts.isSpreadElement(item)) {
-            const spread = arrayElement(typeOf(item.expression, context));
-            if (spread !== undefined) unify(element, spread);
-          } else add(element, typeOf(item, context));
+            const spreadFacts = typeOf(item.expression, context);
+            collectionUse(item.expression, spreadFacts, context);
+            const spread = arrayElement(spreadFacts);
+            if (spread !== undefined) {
+              unify(element, spread);
+              // The spread copies references to the elements.
+              if (collectionFacts(read(spread)).length) sharing.aliased.push(collectionFacts(read(spread)));
+            }
+          } else {
+            const value = typeOf(item, context);
+            flowsFrom(item, value);
+            add(element, value);
+          }
         }
+        sharing.allocations.set(nodeId(node) + sfx(node, context), { node, facts: ['array:' + element] });
         return ['array:' + element];
       }
       case K.ObjectLiteralExpression: {
@@ -1052,9 +1181,13 @@ export function inferTypes(model, { seeds } = {}) {
           const name = property.name;
           const key = name && (ts.isIdentifier(name) || ts.isStringLiteral(name) || ts.isNumericLiteral(name)) ? name.text : undefined;
           let value;
-          if (ts.isPropertyAssignment(property) && key !== undefined) value = typeOf(property.initializer, context);
-          else if (ts.isShorthandPropertyAssignment(property)) {
+          if (ts.isPropertyAssignment(property) && key !== undefined) {
+            value = typeOf(property.initializer, context);
+            flowsFrom(property.initializer, value);
+          } else if (ts.isShorthandPropertyAssignment(property)) {
             value = bindingFacts(checker.getShorthandAssignmentValueSymbol(property), property.name, context);
+            capturedRead(property.name, model.resolve(checker.getShorthandAssignmentValueSymbol(property)), value);
+            flowsFrom(property.name, value, property, model.resolve(checker.getShorthandAssignmentValueSymbol(property)));
           } else if (ts.isMethodDeclaration(property) && key !== undefined) {
             walkFunction(property, [], context.spec);
             value = [fnFact(property, s)];
@@ -1070,6 +1203,7 @@ export function inferTypes(model, { seeds } = {}) {
           }
           add(info.dict ?? info.fields.get(key), value);
         }
+        sharing.allocations.set(nodeId(node) + s, { node, facts: ['record:' + find(root)] });
         return ['record:' + find(root)];
       }
       case K.FunctionExpression: case K.ArrowFunction:
@@ -1087,7 +1221,12 @@ export function inferTypes(model, { seeds } = {}) {
         return ['number'];
       case K.TypeOfExpression: typeOf(node.expression, context); return ['string'];
       case K.VoidExpression: typeOf(node.expression, context); return ['undefined'];
-      case K.DeleteExpression: typeOf(node.expression, context); return ['boolean'];
+      case K.DeleteExpression: {
+        typeOf(node.expression, context);
+        const target = strip(node.expression);
+        if (ts.isElementAccessExpression(target) || ts.isPropertyAccessExpression(target)) mutates(typeOf(target.expression, context));
+        return ['boolean'];
+      }
       case K.ConditionalExpression: {
         typeOf(node.condition, context);
         // An arm a pure condition proves unreachable: the expression is the other arm.
@@ -1118,6 +1257,7 @@ export function inferTypes(model, { seeds } = {}) {
       case K.ElementAccessExpression: {
         const object = typeOf(node.expression, context);
         noteReceiver(node, object);
+        collectionUse(node.expression, object, context);
         const index = typeOf(node.argumentExpression, context);
         const element = arrayElement(object);
         // Outside the array a read gives `undefined`, unless the loop proves it in bounds.
@@ -1160,6 +1300,7 @@ export function inferTypes(model, { seeds } = {}) {
     const operator = node.operatorToken.kind;
     if (operator === K.EqualsToken) {
       const value = typeOf(node.right, context);
+      flowsFrom(node.right, value, node);
       assignTo(node.left, value, context);
       return value;
     }
@@ -1170,12 +1311,14 @@ export function inferTypes(model, { seeds } = {}) {
       if (operator === K.PlusEqualsToken && (left.includes('string') || right.includes('string'))) value = ['string'];
       if (operator === K.BarBarEqualsToken || operator === K.QuestionQuestionEqualsToken || operator === K.AmpersandAmpersandEqualsToken) {
         value = [...left, ...right];
+        flowsFrom(node.right, right, node);
       }
       assignTo(node.left, value, context);
       return value;
     }
     const left = typeOf(node.left, context);
     const right = typeOf(node.right, context);
+    if (operator === K.InKeyword) collectionUse(node.right, right, context);
     switch (operator) {
       case K.PlusToken:
         if (left.includes('string') || right.includes('string')) return ['string'];
@@ -1219,6 +1362,8 @@ export function inferTypes(model, { seeds } = {}) {
     return true;
   }
 
+  // Element writes whose receiver is always a dictionary.
+  const dictionaryWrites = new Set();
   // Element writes to an array-like whose index may be `undefined`: the lowering asserts it.
   const assertedIndexes = new Set();
 
@@ -1292,6 +1437,8 @@ export function inferTypes(model, { seeds } = {}) {
         matched = true;
         add(recordField(root, key), value);
       }
+      if (recordsOf(receiver).length || key === 'length') mutates(receiver);
+      collectionUse(target.expression, receiver, context);
       if (!matched) note(target, `assignment to property ${key} of an untyped value`);
       return;
     }
@@ -1300,7 +1447,10 @@ export function inferTypes(model, { seeds } = {}) {
       const index = typeOf(target.argumentExpression, context);
       const element = arrayElement(object);
       noteReceiver(target, object);
+      mutates(object);
+      collectionUse(target.expression, object, context);
       if (element === undefined && recordsOf(object).length && dictionaryKey(target, index, context)) {
+        if (object.every(fact => fact.startsWith('record:'))) dictionaryWrites.add(nodeId(target) + sfx(target, context));
         for (const root of recordsOf(object)) add(makeDictionary(root), value);
       } else if (element === undefined && classesOf(object).length && index.length && index.every(fact => fact === 'number' || fact === 'undefined')) {
         // An element write may run with an index that inference cannot prove defined; the
@@ -1365,6 +1515,7 @@ export function inferTypes(model, { seeds } = {}) {
       result.push(...read(recordField(root, key)));
       if (recordInfo(root).dict !== undefined) result.push('undefined');
     }
+    collectionUse(node.expression, receiver, context);
     if (key === 'length' && (receiver.includes('string') || arrayElement(receiver) !== undefined)) return ['number'];
     if (receiver.includes('string') && !matched) return builtinResult(stringType(), key);
     if (!matched) {
@@ -1390,6 +1541,7 @@ export function inferTypes(model, { seeds } = {}) {
     if (isObjectCreateNull(node)) {
       const root = slot('rec:' + nodeId(node) + sfx(node, context), 'record');
       recordInfo(root).origins.add(nodeId(node));
+      sharing.allocations.set(nodeId(node) + sfx(node, context), { node, facts: ['record:' + find(root)] });
       return ['record:' + find(root)];
     }
     const direct = ts.isIdentifier(callee) || ts.isPropertyAccessExpression(callee) ? functionAt(callee) : undefined;
@@ -1411,6 +1563,7 @@ export function inferTypes(model, { seeds } = {}) {
     if (arrayCall) {
       const list = typeOf(node.arguments[0], context);
       noteReceiver(callee, list);
+      collectionUse(node.arguments[0], list, context);
       const storage = classesOf(list).map(info => 'array:' + indexSlot(info));
       const receiver = storage.length ? [storage[0]] : list.filter(fact => fact.startsWith('array:'));
       for (const extra of storage.slice(1)) unify(Number(storage[0].slice(6)), Number(extra.slice(6)));
@@ -1445,7 +1598,13 @@ export function inferTypes(model, { seeds } = {}) {
           return read(returnSlot(member.fn));
         }
       }
-      if (arrayElement(receiver) !== undefined) return arrayMethod(receiver, key, node, context);
+      if (arrayElement(receiver) !== undefined) {
+        collectionUse(callee.expression, receiver, context);
+        const result = arrayMethod(receiver, key, node, context);
+        // A fresh array: created here (wrapped when its kind is shared).
+        if (['slice', 'concat', 'filter', 'map', 'splice'].includes(key)) sharing.allocations.set(nodeId(node) + sfx(node, context), { node, facts: result });
+        return result;
+      }
       // `re.test(x)` and `re.exec(x)` convert their argument with ToString: `undefined` and
       // `null` are tested as the strings "undefined" and "null" (the lowering writes String(x)).
       if (receiver.length && receiver.every(fact => fact === 'regexp') && (key === 'test' || key === 'exec') && node.arguments[0]) {
@@ -1467,7 +1626,14 @@ export function inferTypes(model, { seeds } = {}) {
       const held = functionsOf(typeOf(callee, context));
       if (held.length) return callFunctions(held, node.arguments, context);
     }
-    for (const argument of node.arguments) typeOf(argument, context);
+    // A built-in function sees the collection itself.
+    const argumentFacts = node.arguments.map(argument => typeOf(argument, context));
+    node.arguments.forEach((argument, index) => collectionUse(argument, argumentFacts[index], context));
+    // `hasOwnProperty.call(object, key)` converts a `null` or `undefined` key to a string.
+    if (ts.isPropertyAccessExpression(callee) && callee.name.text === 'call' && ts.isPropertyAccessExpression(strip(callee.expression))
+        && strip(callee.expression).name.text === 'hasOwnProperty' && argumentFacts[1]?.some(isEmpty)) {
+      convertedKeys.add(nodeId(node.arguments[1]) + sfx(node, context));
+    }
     const facts = checkerFacts(node);
     if (!facts.length) note(node, 'call of an unresolved function');
     return facts;
@@ -1500,7 +1666,11 @@ export function inferTypes(model, { seeds } = {}) {
     if (ts.isBlock(fn.body)) {
       walkStatements(fn.body.statements, context);
       if (!endsAbruptly(fn.body)) add(returnSlot(fn, s), ['undefined']);
-    } else add(returnSlot(fn, s), typeOf(fn.body, context));
+    } else {
+      const value = typeOf(fn.body, context);
+      flowsFrom(fn.body, value, fn.body);
+      add(returnSlot(fn, s), value);
+    }
     for (const parameter of fn.parameters) {
       if (parameter.initializer) add(paramSlot(parameter, s), typeOf(parameter.initializer, context));
     }
@@ -1531,8 +1701,11 @@ export function inferTypes(model, { seeds } = {}) {
       }
       const symbol = checker.getSymbolAtLocation(declaration.name);
       const target = symbolSlot(symbol, declaration, sfx(declaration, context));
-      if (declaration.initializer) add(target, typeOf(declaration.initializer, context));
-      else add(target, ['undefined']);
+      if (declaration.initializer) {
+        const value = typeOf(declaration.initializer, context);
+        flowsFrom(declaration.initializer, value, declaration);
+        add(target, value);
+      } else add(target, ['undefined']);
       if (usedOutsideItsBlock(symbol)) add(target, ['undefined']);
     }
   }
@@ -1580,9 +1753,12 @@ export function inferTypes(model, { seeds } = {}) {
     switch (statement.kind) {
       case K.VariableStatement: declareList(statement.declarationList, context); return;
       case K.ExpressionStatement: typeOf(statement.expression, context); return;
-      case K.ReturnStatement:
-        add(returnSlot(context.fn, sfx(context.fn, context)), statement.expression ? typeOf(statement.expression, context) : ['undefined']);
+      case K.ReturnStatement: {
+        const value = statement.expression ? typeOf(statement.expression, context) : ['undefined'];
+        if (statement.expression) flowsFrom(statement.expression, value, statement);
+        add(returnSlot(context.fn, sfx(context.fn, context)), value);
         return;
+      }
       case K.IfStatement: {
         typeOf(statement.expression, context);
         // A branch the condition's guards prove unreachable is not walked (its facts never
@@ -1612,6 +1788,7 @@ export function inferTypes(model, { seeds } = {}) {
         return;
       case K.ForInStatement: case K.ForOfStatement: {
         const collection = typeOf(statement.expression, context);
+        collectionUse(statement.expression, collection, context);
         const facts = statement.kind === K.ForInStatement ? ['string'] : (() => {
           const element = arrayElement(collection);
           return element === undefined ? [] : read(element);
@@ -1678,8 +1855,13 @@ export function inferTypes(model, { seeds } = {}) {
     receivers.clear();
     definiteReads.clear();
     deadCode.clear();
+    dictionaryWrites.clear();
     foldedComparisons.clear();
     walkedVariants.clear();
+    sharing.mutated.length = 0;
+    sharing.aliased.length = 0;
+    sharing.uses.clear();
+    sharing.allocations.clear();
     for (const [root, kind] of roots) {
       if (kind === 'data') {
         add(propertySlot(declaringClass(root.info, root.member.key), root.member.key), initialFacts(root.member));
@@ -1714,8 +1896,29 @@ export function inferTypes(model, { seeds } = {}) {
     for (let depth = 0; chains.every(c => c[depth] && c[depth] === chains[0][depth]); depth++) common = chains[0][depth];
     return common;
   }
+  // The handle class of each shared kind, declared by the module that creates its values.
+  const moduleOfFile = new Map([...model.modules.values()].map(module => [module.source, module]));
+  const wrappers = new Map();
+  for (const { node, facts: list } of [...sharing.allocations.values()].sort(({ node: na }, { node: nb }) => {
+    return na.getSourceFile().fileName < nb.getSourceFile().fileName ? -1 : na.getSourceFile().fileName > nb.getSourceFile().fileName ? 1
+      : na.pos - nb.pos;
+  })) {
+    const kind = sharedKindOf(list);
+    if (!kind) continue;
+    const module = moduleOfFile.get(node.getSourceFile());
+    if (!wrappers.has(kind)) {
+      const array = kind.startsWith('array:');
+      const count = [...wrappers.values()].filter(wrapper => wrapper.array === array).length + 1;
+      const taken = new Set(module.source.statements.flatMap(statement => statement.name ? [statement.name.text]
+        : ts.isVariableStatement(statement) ? statement.declarationList.declarations.map(item => item.name.getText()) : []));
+      let name = `${array ? 'SharedArray' : 'SharedDict'}${count}`;
+      while (taken.has(name) || [...classes.values()].some(info => info.name === name)) name += '_';
+      wrappers.set(kind, { name, kind, array, module, wrapper: true, modules: new Set() });
+    }
+    wrappers.get(kind).modules.add(module);
+  }
   const typeCache = new Map();
-  function typeOfSlot(id, classRef, stack = new Set(), extra = []) {
+  function typeOfSlot(id, classRef, stack = new Set(), extra = [], items = false) {
     id = find(id);
     if (stack.has(id)) return { error: 'recursive array type' };
     const list = [...new Set([...read(id), ...extra])];
@@ -1732,6 +1935,16 @@ export function inferTypes(model, { seeds } = {}) {
       return { error: 'conflicting types: ' + [...kinds].sort().join(' | ') };
     }
     let text;
+    // A shared kind is its handle class (`items`: the collection it holds).
+    const sharedFact = !items && rest.map(canonicalFact).find(fact => sharedKinds().has(fact));
+    if (sharedFact) {
+      const wrapper = wrappers.get(sharedFact);
+      if (!wrapper) return { error: 'shared collection without an allocation in the package' };
+      text = classRef(wrapper);
+      if (both) text += ' | null | undefined';
+      else if (empty.length) text += ' | ' + empty[0];
+      return { text, nullable: both ? 'both' : empty[0] };
+    }
     const part = (slotId, what) => {
       const result = typeOfSlot(slotId, classRef, stack);
       if (result.error) throw new SlotError(`${what}: ${result.error}`);
@@ -1847,8 +2060,25 @@ export function inferTypes(model, { seeds } = {}) {
     isDead: (node, s = '') => deadCode.has(nodeId(node) + s),
     assertsIndex: (node, s = '') => assertedIndexes.has(nodeId(node) + s),
     convertsKey: (node, s = '') => convertedKeys.has(nodeId(node) + s),
+    writesDictionary: (node, s = '') => dictionaryWrites.has(nodeId(node) + s),
     indexType: (info, classRef) => indexed.has(info) ? resultFor(slot(`index:${info.order}`), classRef) : undefined,
     staticProperty: (info, key, classRef) => resultFor(staticSlot(info, key), classRef),
+    // Handle classes of shared collection kinds, and the collection type each holds.
+    wrappers: () => [...wrappers.values()],
+    wrapperItems: (wrapper, classRef) => {
+      const id = Number(wrapper.kind.slice(wrapper.array ? 6 : 7));
+      if (wrapper.array) {
+        const element = typeOfSlot(id, classRef);
+        if (element.error) return { error: 'array element: ' + element.error };
+        return { text: /[|]/u.test(element.text) ? `(${element.text})[]` : element.text + '[]' };
+      }
+      const value = typeOfSlot(recordInfo(id).dict, classRef);
+      if (value.error) return { error: 'dictionary value: ' + value.error };
+      return { text: `Record<string, ${value.text.replace(/(?: \| undefined)?$/u, ' | undefined')}>` };
+    },
+    // The handle class a collection literal creates, or a collection use goes through.
+    sharedAllocation: (node, s = '') => wrappers.get(sharedKindOf(sharing.allocations.get(nodeId(node) + s)?.facts)),
+    sharedUse: (node, s = '') => wrappers.get(sharedKindOf(sharing.uses.get(nodeId(strip(node)) + s))),
     ownProperties: info => [...own.get(info)].filter(key => declaringClass(info, key) === info
       && info.members.get(key)?.kind !== 'accessor' && info.members.get(key)?.kind !== 'method'),
     definitelyAssigned,
