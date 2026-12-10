@@ -1215,7 +1215,17 @@ impl<'m> Emitter<'m> {
                 }
                 let qualifier = if *mutable { "mut " } else { "" };
                 let name = self.emitted_name(name, scope);
-                self.line(depth, &format!("let {qualifier}{name}: {ty} = {expr};"));
+                // A JavaScript binding starts as `undefined`, which an assignment may replace
+                // before anything reads it (a hoisted `var`).
+                let allow = if *mutable && matches!(value, Expr::Undefined { .. }) {
+                    "#[allow(unused_assignments)] "
+                } else {
+                    ""
+                };
+                self.line(
+                    depth,
+                    &format!("{allow}let {qualifier}{name}: {ty} = {expr};"),
+                );
             }
             Stmt::Assign { name, op, value } => {
                 let Some(binding) = scope.get(name).filter(|binding| binding.mutable) else {
@@ -1353,9 +1363,26 @@ impl<'m> Emitter<'m> {
                 self.line(depth, &each);
             }
             Stmt::If { test, yes, no } => {
-                let condition = self
+                let mut condition = self
                     .expression(test, scope)?
                     .expect(Scalar::Bool, "if condition")?;
+                // `if (a) { if (b) { ... } }` is one `if a && b` (Clippy's collapsible_if).
+                let mut yes = yes;
+                while no.is_none()
+                    && let [
+                        Stmt::If {
+                            test: inner,
+                            yes: inner_yes,
+                            no: None,
+                        },
+                    ] = yes.as_slice()
+                {
+                    let inner = self
+                        .expression(inner, scope)?
+                        .expect(Scalar::Bool, "if condition")?;
+                    condition = format!("({condition}) && ({inner})");
+                    yes = inner_yes;
+                }
                 self.line(depth, &format!("if {condition} {{"));
                 self.block(yes, scope, result, depth, in_loop)?;
                 if let Some(no) = no {
@@ -1399,6 +1426,18 @@ impl<'m> Emitter<'m> {
                     .expect(element, "dictionary value")?;
                 let name = self.emitted_name(name, scope);
                 self.line(depth, &format!("{name}.set({key}, {value});"));
+            }
+            Stmt::DictDelete { name, key } => {
+                let Some(binding) = scope.get(name) else {
+                    return invalid(format!("unknown dictionary local {name:?}"));
+                };
+                if binding.ty.dict_value().is_none() || !binding.mutable {
+                    return invalid("delete requires a mutable owned dictionary local");
+                }
+                let key = self.text_view(key, scope)?;
+                self.require_helpers(&["dict_remove"]);
+                let name = self.emitted_name(name, scope);
+                self.line(depth, &format!("{name}.remove({key});"));
             }
             Stmt::Push { name, value } => {
                 let Some(binding) = scope.get(name) else {
@@ -1796,9 +1835,7 @@ impl<'m> Emitter<'m> {
         if init
             .iter()
             .any(|statement| !matches!(statement, Stmt::Let { .. } | Stmt::Assign { .. }))
-            || update
-                .iter()
-                .any(|statement| !matches!(statement, Stmt::Assign { .. }))
+            || !update.iter().all(plain_update)
         {
             return invalid("for loop init and update must be declarations or assignments");
         }
@@ -2047,15 +2084,20 @@ impl<'m> Emitter<'m> {
             CallbackOp::Find => {
                 needs(Scalar::Bool)?;
                 let Some(optional) = ty.optional_element() else {
-                    return invalid("find requires an array of defined values");
+                    return invalid("find requires an array");
                 };
+                // An optional element is the result itself (a found `undefined` is `undefined`).
+                let wrap = !ty.flattens_element();
                 (
                     format!("let mut {out}: {optional} = ::core::option::Option::None;"),
                     optional,
                     Box::new(move |value: &str, item: &str| {
-                        format!(
-                            "if {value} {{\n    {out} = ::core::option::Option::Some({item});\n    break;\n}}"
-                        )
+                        let item = if wrap {
+                            format!("::core::option::Option::Some({item})")
+                        } else {
+                            item.to_owned()
+                        };
+                        format!("if {value} {{\n    {out} = {item};\n    break;\n}}")
                     }),
                 )
             }
@@ -2114,6 +2156,11 @@ impl<'m> Emitter<'m> {
         let Some(element) = ty.element() else {
             return invalid("sort requires an array");
         };
+        if ty.flattens_element() && !reverse {
+            // JavaScript sorts `undefined` elements after all others without calling the
+            // comparator on them.
+            return invalid("sorting optional elements is unsupported");
+        }
         let label = self.loop_labels.get();
         self.loop_labels.set(label + 1);
         // An owned local sorted in place is taken out of its binding and written back.
@@ -3614,7 +3661,7 @@ impl<'m> Emitter<'m> {
                 };
                 let arity = match op {
                     T::Trim | T::TrimStart | T::TrimEnd | T::Upper | T::Lower | T::ParseFloat => 0,
-                    T::Repeat => 1,
+                    T::Repeat | T::Index => 1,
                     _ => 2,
                 };
                 if args.len() > arity {
@@ -3631,6 +3678,7 @@ impl<'m> Emitter<'m> {
                     T::Split => &["split_text", "text_vec"],
                     T::ParseInt => &["parse_int", "text_space", "text_vec"],
                     T::ParseFloat => &["parse_float", "text_space"],
+                    T::Index => &["text_index", "text_vec"],
                 };
                 if matches!(op, T::Repeat | T::PadStart | T::PadEnd)
                     && self.catches
@@ -3723,6 +3771,10 @@ impl<'m> Emitter<'m> {
                         format!("parse_int({view}, {})", number(0, "0.0_f64")?),
                     ),
                     T::ParseFloat => (Scalar::F64, format!("parse_float({view})")),
+                    T::Index => (
+                        Scalar::OptionalText,
+                        format!("index_at({view}, {})", number(0, "0.0_f64")?),
+                    ),
                 };
                 (ty, format!("self::{module}::{call}"))
             }
@@ -3761,8 +3813,22 @@ impl<'m> Emitter<'m> {
                 let items = self.array_view(input, scope)?;
                 let ty = self.expression_type(input, scope)?;
                 let separator = self.text_view(separator, scope)?;
+                let optional_text = ty.element().and_then(Scalar::defined);
                 match ty.element() {
                     Some(Scalar::Text) => (Scalar::Text, format!("{items}.join({separator})")),
+                    // `null` and `undefined` elements join as empty strings.
+                    Some(_) if optional_text == Some(Scalar::Text) => (
+                        Scalar::Text,
+                        format!(
+                            "{items}.iter().map(|value| value.as_deref().unwrap_or(&[])).collect::<::std::vec::Vec<&[u16]>>().join({separator})"
+                        ),
+                    ),
+                    Some(_) if optional_text.and_then(Scalar::defined) == Some(Scalar::Text) => (
+                        Scalar::Text,
+                        format!(
+                            "{items}.iter().map(|value| value.as_ref().and_then(|value| value.as_deref()).unwrap_or(&[])).collect::<::std::vec::Vec<&[u16]>>().join({separator})"
+                        ),
+                    ),
                     Some(Scalar::F64) => {
                         self.require_helpers(&["number_text"]);
                         let module = self.int_module();
@@ -4114,9 +4180,14 @@ impl<'m> Emitter<'m> {
                 let Some(optional) = local.ty.optional_element() else {
                     return invalid("pop requires an array of defined values");
                 };
+                let flatten = if local.ty.flattens_element() {
+                    ".flatten()"
+                } else {
+                    ""
+                };
                 (
                     optional,
-                    format!("{}.pop()", self.emitted_name(name, scope)),
+                    format!("{}.pop(){flatten}", self.emitted_name(name, scope)),
                 )
             }
             Expr::DictHas {
@@ -4528,7 +4599,15 @@ impl<'m> Emitter<'m> {
                 };
                 self.require_helpers(&["array_at"]);
                 let module = self.array_module().to_owned();
-                (optional, self.load_at(target, index, &module, "", scope)?)
+                let flatten = if ty.flattens_element() {
+                    ".flatten()"
+                } else {
+                    ""
+                };
+                (
+                    optional,
+                    self.load_at(target, index, &module, flatten, scope)?,
+                )
             }
             Expr::ArrayAt { input, index } => {
                 let ty = self.expression_type(input, scope)?;
@@ -4541,7 +4620,15 @@ impl<'m> Emitter<'m> {
                     .expect(Scalar::F64, "array index")?;
                 self.require_helpers(&["array_at"]);
                 let module = self.array_module();
-                (optional, format!("self::{module}::at({input}, {index})"))
+                let flatten = if ty.flattens_element() {
+                    ".flatten()"
+                } else {
+                    ""
+                };
+                (
+                    optional,
+                    format!("self::{module}::at({input}, {index}){flatten}"),
+                )
             }
             Expr::Increment {
                 name,
@@ -5801,6 +5888,18 @@ fn loop_control(body: &[Stmt], target: fn(&Stmt) -> bool) -> bool {
         }
         other => target(other),
     })
+}
+
+/// A statement a `for` update can hold: assignments, calls and conditional assignments, with no
+/// loop control or return (a do...while condition that assigns lowers to such an update).
+fn plain_update(statement: &Stmt) -> bool {
+    match statement {
+        Stmt::Assign { .. } | Stmt::Let { .. } | Stmt::Expr { .. } | Stmt::Store { .. } => true,
+        Stmt::If { yes, no, .. } => {
+            yes.iter().all(plain_update) && no.iter().flatten().all(plain_update)
+        }
+        _ => false,
+    }
 }
 
 fn continues(body: &[Stmt]) -> bool {

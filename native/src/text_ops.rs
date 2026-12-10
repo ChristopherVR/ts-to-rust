@@ -19,6 +19,18 @@ mod __tsr_text_ops {
     }
 
     // @end-helper
+    // @helper text_index
+    /// `text[index]`: the code unit at an integral index inside the string, as a string
+    /// (`undefined` otherwise, as the index names no property).
+    pub(super) fn index_at(text: &[u16], index: f64) -> Option<Vec<u16>> {
+        if index >= 0.0 && index.fract() == 0.0 && index < text.len() as f64 {
+            Some(::std::vec![text[index as usize]])
+        } else {
+            None
+        }
+    }
+
+    // @end-helper
     // @helper text_clamped
     fn clamped(text: &[u16], position: f64) -> usize {
         (integer(position) as usize).min(text.len())

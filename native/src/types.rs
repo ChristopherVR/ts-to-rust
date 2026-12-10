@@ -132,9 +132,11 @@ impl Scalar {
         }
     }
 
+    /// An array; its elements may be optional (`(T | undefined)[]`), as JavaScript arrays can
+    /// hold `undefined` and `null`.
     pub(crate) fn array(element: Self) -> Option<Self> {
         match element.def() {
-            Def::Optional(_) | Def::Bytes | Def::DataView | Def::Void => None,
+            Def::Bytes | Def::DataView | Def::Void => None,
             _ => Some(Self::intern(Def::Array(element))),
         }
     }
@@ -326,8 +328,21 @@ impl Scalar {
     }
 
     /// What a JavaScript index read of this array produces under `noUncheckedIndexedAccess`.
+    /// A missing element and a stored `undefined` are both `undefined`, so an array of optional
+    /// elements reads the element type itself (the emitted read flattens one `Option`).
     pub(crate) fn optional_element(self) -> Option<Self> {
-        self.element().and_then(Self::optional)
+        let element = self.element()?;
+        if element.defined().is_some() {
+            Some(element)
+        } else {
+            Self::optional(element)
+        }
+    }
+
+    /// Whether an index read of this array flattens a stored optional (see `optional_element`).
+    pub(crate) fn flattens_element(self) -> bool {
+        self.element()
+            .is_some_and(|element| element.defined().is_some())
     }
 
     /// The defined value of an optional.

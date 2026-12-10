@@ -89,6 +89,21 @@ pub mod __tsr_dict {
             }
         }
 
+        // @helper dict_remove
+        /// `delete dict[key]`: the key leaves the property order, so setting it again adds it
+        /// at the end.
+        pub fn remove(&mut self, key: &[u16]) {
+            if let Some(position) = self.index.remove(key) {
+                self.entries.remove(position);
+                for slot in self.index.values_mut() {
+                    if *slot > position {
+                        *slot -= 1;
+                    }
+                }
+            }
+        }
+
+        // @end-helper
         // @helper dict_has
         /// `Object.hasOwn(dict, key)`, or `key in dict` when `inherited` names also count.
         pub fn has(&self, key: &[u16], inherited_names: bool) -> bool {

@@ -255,6 +255,11 @@ impl<'a> Effects<'a> {
                     self.expression(key);
                     self.expression(value);
                 }
+                Stmt::DictDelete { name, key } => {
+                    self.names.insert(name);
+                    self.assigned.insert(name);
+                    self.expression(key);
+                }
                 Stmt::ForOf { input, body, .. } | Stmt::ForOfMap { input, body, .. } => {
                     self.expression(input);
                     self.statements(body);

@@ -133,7 +133,7 @@ test('regular expressions fail closed on state, Annex B and unsupported shapes',
   for (const [source, message] of [
     ['const RE = /a/g;\nexport function f(s: string): boolean { return RE.test(s); }', /lastIndex/u],
     ['export function f(s: string): string { return s.replaceAll(/a/, "b"); }', /global regex/u],
-    ['const twice = (m: string): string => m + m;\nexport function f(s: string): string { return s.replace(/a/g, twice); }', /string replacements/u],
+    ['export function f(s: string, twice: (m: string) => string): string { return s.replace(/a/g, twice); }', /string replacements/u],
     ['export function f(s: string): boolean { return /\\q/.test(s); }', /escape/u],
     ['export function f(s: string): boolean { return /(a)\\1/i.test(s); }', /case-insensitive back references/u],
     ['export function f(s: string): number { return s.split(/(a)?b/).length; }', /may not take part/u],

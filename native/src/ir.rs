@@ -58,6 +58,8 @@ pub(crate) enum Mutation {
     Clear,
     /// `dict[key] = value`.
     DictSet,
+    /// `delete dict[key]`, as a statement.
+    DictDelete,
     /// `object.n++` (or `--`, prefix or postfix) of a number field as a value: the
     /// arguments are the literal change and whether the new value is the result.
     Increment,
@@ -135,6 +137,8 @@ pub(crate) enum TextOp {
     Split,
     ParseInt,
     ParseFloat,
+    /// `text[index]`: the code unit as a string, or `undefined`.
+    Index,
 }
 
 /// Operations on a `T | null | undefined` value (`Option<Option<T>>`: `None` is
@@ -867,6 +871,11 @@ pub(crate) enum Stmt {
         name: String,
         key: Expr,
         value: Expr,
+    },
+    /// `delete dict[key]` on an owned local dictionary, as a statement.
+    DictDelete {
+        name: String,
+        key: Expr,
     },
     /// `items.push(value)` on an owned local array, as a statement.
     Push {

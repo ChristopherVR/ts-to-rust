@@ -555,6 +555,17 @@ impl<'m> Emitter<'m> {
                 let value = temp(value, &mut place);
                 (Scalar::Void, format!("set({key}, {value})"))
             }
+            (Mutation::DictDelete, [key]) => {
+                if ty.dict_value().is_none() {
+                    return invalid("delete requires a dictionary field");
+                }
+                let key = self
+                    .expression(key, scope)?
+                    .expect(Scalar::Text, "dictionary key")?;
+                let key = temp(key, &mut place);
+                self.require_helpers(&["dict_remove"]);
+                (Scalar::Void, format!("remove({key}.as_slice())"))
+            }
             (
                 Mutation::Increment,
                 [
