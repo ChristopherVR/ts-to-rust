@@ -1,3 +1,4 @@
+mod dom_tests;
 mod effects;
 mod emitter;
 mod ir;

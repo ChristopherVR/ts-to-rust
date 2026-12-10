@@ -1,0 +1,457 @@
+<p:sld xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships" xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main">
+  <p:cSld>
+    <p:bg>
+      <p:bgPr>
+        <a:solidFill>
+          <a:srgbClr val="FFFFFF"></a:srgbClr>
+        </a:solidFill>
+        <a:effectLst></a:effectLst>
+      </p:bgPr>
+    </p:bg>
+    <p:spTree>
+      <p:nvGrpSpPr>
+        <p:cNvPr id="1" name=""></p:cNvPr>
+        <p:cNvGrpSpPr></p:cNvGrpSpPr>
+        <p:nvPr></p:nvPr>
+      </p:nvGrpSpPr>
+      <p:grpSpPr>
+        <a:xfrm>
+          <a:off x="0" y="0"></a:off>
+          <a:ext cx="0" cy="0"></a:ext>
+          <a:chOff x="0" y="0"></a:chOff>
+          <a:chExt cx="0" cy="0"></a:chExt>
+        </a:xfrm>
+      </p:grpSpPr>
+      <p:sp>
+        <p:nvSpPr>
+          <p:cNvPr id="48" name="Rectangle 48"></p:cNvPr>
+          <p:cNvSpPr txBox="0"></p:cNvSpPr>
+          <p:nvPr></p:nvPr>
+        </p:nvSpPr>
+        <p:spPr>
+          <a:xfrm>
+            <a:off x="533400" y="666750"></a:off>
+            <a:ext cx="609600" cy="76200"></a:ext>
+          </a:xfrm>
+          <a:prstGeom prst="rect">
+            <a:avLst></a:avLst>
+          </a:prstGeom>
+          <a:solidFill>
+            <a:srgbClr val="4f46e5"></a:srgbClr>
+          </a:solidFill>
+        </p:spPr>
+        <p:txBody>
+          <a:bodyPr wrap="square"></a:bodyPr>
+          <a:lstStyle></a:lstStyle>
+          <a:p>
+            <a:r>
+              <a:rPr lang="en-US"></a:rPr>
+              <a:t></a:t>
+            </a:r>
+          </a:p>
+        </p:txBody>
+      </p:sp>
+      <p:sp>
+        <p:nvSpPr>
+          <p:cNvPr id="49" name="TextBox 49"></p:cNvPr>
+          <p:cNvSpPr txBox="1"></p:cNvSpPr>
+          <p:nvPr></p:nvPr>
+        </p:nvSpPr>
+        <p:spPr>
+          <a:xfrm>
+            <a:off x="533400" y="876300"></a:off>
+            <a:ext cx="6667500" cy="571500"></a:ext>
+          </a:xfrm>
+          <a:prstGeom prst="rect">
+            <a:avLst></a:avLst>
+          </a:prstGeom>
+        </p:spPr>
+        <p:txBody>
+          <a:bodyPr wrap="square"></a:bodyPr>
+          <a:lstStyle></a:lstStyle>
+          <a:p>
+            <a:pPr></a:pPr>
+            <a:r>
+              <a:rPr lang="en-US" dirty="0" sz="3000" b="1">
+                <a:solidFill>
+                  <a:srgbClr val="0f172a"></a:srgbClr>
+                </a:solidFill>
+              </a:rPr>
+              <a:t>Roadmap</a:t>
+            </a:r>
+            <a:endParaRPr lang="en-US"></a:endParaRPr>
+          </a:p>
+        </p:txBody>
+      </p:sp>
+      <p:sp>
+        <p:nvSpPr>
+          <p:cNvPr id="50" name="Rectangle 50"></p:cNvPr>
+          <p:cNvSpPr txBox="0"></p:cNvSpPr>
+          <p:nvPr></p:nvPr>
+        </p:nvSpPr>
+        <p:spPr>
+          <a:xfrm>
+            <a:off x="809625" y="2381250"></a:off>
+            <a:ext cx="3143250" cy="2286000"></a:ext>
+          </a:xfrm>
+          <a:prstGeom prst="roundRect">
+            <a:avLst></a:avLst>
+          </a:prstGeom>
+          <a:solidFill>
+            <a:srgbClr val="f1f5f9"></a:srgbClr>
+          </a:solidFill>
+        </p:spPr>
+        <p:txBody>
+          <a:bodyPr wrap="square"></a:bodyPr>
+          <a:lstStyle></a:lstStyle>
+          <a:p>
+            <a:r>
+              <a:rPr lang="en-US"></a:rPr>
+              <a:t></a:t>
+            </a:r>
+          </a:p>
+        </p:txBody>
+      </p:sp>
+      <p:sp>
+        <p:nvSpPr>
+          <p:cNvPr id="51" name="Rectangle 51"></p:cNvPr>
+          <p:cNvSpPr txBox="0"></p:cNvSpPr>
+          <p:nvPr></p:nvPr>
+        </p:nvSpPr>
+        <p:spPr>
+          <a:xfrm>
+            <a:off x="1038225" y="2667000"></a:off>
+            <a:ext cx="533400" cy="533400"></a:ext>
+          </a:xfrm>
+          <a:prstGeom prst="ellipse">
+            <a:avLst></a:avLst>
+          </a:prstGeom>
+          <a:solidFill>
+            <a:srgbClr val="4f46e5"></a:srgbClr>
+          </a:solidFill>
+        </p:spPr>
+        <p:txBody>
+          <a:bodyPr wrap="square"></a:bodyPr>
+          <a:lstStyle></a:lstStyle>
+          <a:p>
+            <a:r>
+              <a:rPr lang="en-US"></a:rPr>
+              <a:t></a:t>
+            </a:r>
+          </a:p>
+        </p:txBody>
+      </p:sp>
+      <p:sp>
+        <p:nvSpPr>
+          <p:cNvPr id="52" name="TextBox 52"></p:cNvPr>
+          <p:cNvSpPr txBox="1"></p:cNvSpPr>
+          <p:nvPr></p:nvPr>
+        </p:nvSpPr>
+        <p:spPr>
+          <a:xfrm>
+            <a:off x="1038225" y="3429000"></a:off>
+            <a:ext cx="2686050" cy="323850"></a:ext>
+          </a:xfrm>
+          <a:prstGeom prst="rect">
+            <a:avLst></a:avLst>
+          </a:prstGeom>
+        </p:spPr>
+        <p:txBody>
+          <a:bodyPr wrap="square"></a:bodyPr>
+          <a:lstStyle></a:lstStyle>
+          <a:p>
+            <a:pPr></a:pPr>
+            <a:r>
+              <a:rPr lang="en-US" dirty="0" sz="1200" b="1">
+                <a:solidFill>
+                  <a:srgbClr val="4f46e5"></a:srgbClr>
+                </a:solidFill>
+              </a:rPr>
+              <a:t>Now</a:t>
+            </a:r>
+            <a:endParaRPr lang="en-US"></a:endParaRPr>
+          </a:p>
+        </p:txBody>
+      </p:sp>
+      <p:sp>
+        <p:nvSpPr>
+          <p:cNvPr id="53" name="TextBox 53"></p:cNvPr>
+          <p:cNvSpPr txBox="1"></p:cNvSpPr>
+          <p:nvPr></p:nvPr>
+        </p:nvSpPr>
+        <p:spPr>
+          <a:xfrm>
+            <a:off x="1038225" y="3771900"></a:off>
+            <a:ext cx="2686050" cy="571500"></a:ext>
+          </a:xfrm>
+          <a:prstGeom prst="rect">
+            <a:avLst></a:avLst>
+          </a:prstGeom>
+        </p:spPr>
+        <p:txBody>
+          <a:bodyPr wrap="square"></a:bodyPr>
+          <a:lstStyle></a:lstStyle>
+          <a:p>
+            <a:pPr></a:pPr>
+            <a:r>
+              <a:rPr lang="en-US" dirty="0" sz="1800" b="1">
+                <a:solidFill>
+                  <a:srgbClr val="0f172a"></a:srgbClr>
+                </a:solidFill>
+              </a:rPr>
+              <a:t>Realtime editing</a:t>
+            </a:r>
+            <a:endParaRPr lang="en-US"></a:endParaRPr>
+          </a:p>
+        </p:txBody>
+      </p:sp>
+      <p:sp>
+        <p:nvSpPr>
+          <p:cNvPr id="54" name="Rectangle 54"></p:cNvPr>
+          <p:cNvSpPr txBox="0"></p:cNvSpPr>
+          <p:nvPr></p:nvPr>
+        </p:nvSpPr>
+        <p:spPr>
+          <a:xfrm>
+            <a:off x="4524375" y="2381250"></a:off>
+            <a:ext cx="3143250" cy="2286000"></a:ext>
+          </a:xfrm>
+          <a:prstGeom prst="roundRect">
+            <a:avLst></a:avLst>
+          </a:prstGeom>
+          <a:solidFill>
+            <a:srgbClr val="f1f5f9"></a:srgbClr>
+          </a:solidFill>
+        </p:spPr>
+        <p:txBody>
+          <a:bodyPr wrap="square"></a:bodyPr>
+          <a:lstStyle></a:lstStyle>
+          <a:p>
+            <a:r>
+              <a:rPr lang="en-US"></a:rPr>
+              <a:t></a:t>
+            </a:r>
+          </a:p>
+        </p:txBody>
+      </p:sp>
+      <p:sp>
+        <p:nvSpPr>
+          <p:cNvPr id="55" name="Rectangle 55"></p:cNvPr>
+          <p:cNvSpPr txBox="0"></p:cNvSpPr>
+          <p:nvPr></p:nvPr>
+        </p:nvSpPr>
+        <p:spPr>
+          <a:xfrm>
+            <a:off x="4752975" y="2667000"></a:off>
+            <a:ext cx="533400" cy="533400"></a:ext>
+          </a:xfrm>
+          <a:prstGeom prst="ellipse">
+            <a:avLst></a:avLst>
+          </a:prstGeom>
+          <a:solidFill>
+            <a:srgbClr val="6366f1"></a:srgbClr>
+          </a:solidFill>
+        </p:spPr>
+        <p:txBody>
+          <a:bodyPr wrap="square"></a:bodyPr>
+          <a:lstStyle></a:lstStyle>
+          <a:p>
+            <a:r>
+              <a:rPr lang="en-US"></a:rPr>
+              <a:t></a:t>
+            </a:r>
+          </a:p>
+        </p:txBody>
+      </p:sp>
+      <p:sp>
+        <p:nvSpPr>
+          <p:cNvPr id="56" name="TextBox 56"></p:cNvPr>
+          <p:cNvSpPr txBox="1"></p:cNvSpPr>
+          <p:nvPr></p:nvPr>
+        </p:nvSpPr>
+        <p:spPr>
+          <a:xfrm>
+            <a:off x="4752975" y="3429000"></a:off>
+            <a:ext cx="2686050" cy="323850"></a:ext>
+          </a:xfrm>
+          <a:prstGeom prst="rect">
+            <a:avLst></a:avLst>
+          </a:prstGeom>
+        </p:spPr>
+        <p:txBody>
+          <a:bodyPr wrap="square"></a:bodyPr>
+          <a:lstStyle></a:lstStyle>
+          <a:p>
+            <a:pPr></a:pPr>
+            <a:r>
+              <a:rPr lang="en-US" dirty="0" sz="1200" b="1">
+                <a:solidFill>
+                  <a:srgbClr val="6366f1"></a:srgbClr>
+                </a:solidFill>
+              </a:rPr>
+              <a:t>Next</a:t>
+            </a:r>
+            <a:endParaRPr lang="en-US"></a:endParaRPr>
+          </a:p>
+        </p:txBody>
+      </p:sp>
+      <p:sp>
+        <p:nvSpPr>
+          <p:cNvPr id="57" name="TextBox 57"></p:cNvPr>
+          <p:cNvSpPr txBox="1"></p:cNvSpPr>
+          <p:nvPr></p:nvPr>
+        </p:nvSpPr>
+        <p:spPr>
+          <a:xfrm>
+            <a:off x="4752975" y="3771900"></a:off>
+            <a:ext cx="2686050" cy="571500"></a:ext>
+          </a:xfrm>
+          <a:prstGeom prst="rect">
+            <a:avLst></a:avLst>
+          </a:prstGeom>
+        </p:spPr>
+        <p:txBody>
+          <a:bodyPr wrap="square"></a:bodyPr>
+          <a:lstStyle></a:lstStyle>
+          <a:p>
+            <a:pPr></a:pPr>
+            <a:r>
+              <a:rPr lang="en-US" dirty="0" sz="1800" b="1">
+                <a:solidFill>
+                  <a:srgbClr val="0f172a"></a:srgbClr>
+                </a:solidFill>
+              </a:rPr>
+              <a:t>Offline mode</a:t>
+            </a:r>
+            <a:endParaRPr lang="en-US"></a:endParaRPr>
+          </a:p>
+        </p:txBody>
+      </p:sp>
+      <p:sp>
+        <p:nvSpPr>
+          <p:cNvPr id="58" name="Rectangle 58"></p:cNvPr>
+          <p:cNvSpPr txBox="0"></p:cNvSpPr>
+          <p:nvPr></p:nvPr>
+        </p:nvSpPr>
+        <p:spPr>
+          <a:xfrm>
+            <a:off x="8239125" y="2381250"></a:off>
+            <a:ext cx="3143250" cy="2286000"></a:ext>
+          </a:xfrm>
+          <a:prstGeom prst="roundRect">
+            <a:avLst></a:avLst>
+          </a:prstGeom>
+          <a:solidFill>
+            <a:srgbClr val="f1f5f9"></a:srgbClr>
+          </a:solidFill>
+        </p:spPr>
+        <p:txBody>
+          <a:bodyPr wrap="square"></a:bodyPr>
+          <a:lstStyle></a:lstStyle>
+          <a:p>
+            <a:r>
+              <a:rPr lang="en-US"></a:rPr>
+              <a:t></a:t>
+            </a:r>
+          </a:p>
+        </p:txBody>
+      </p:sp>
+      <p:sp>
+        <p:nvSpPr>
+          <p:cNvPr id="59" name="Rectangle 59"></p:cNvPr>
+          <p:cNvSpPr txBox="0"></p:cNvSpPr>
+          <p:nvPr></p:nvPr>
+        </p:nvSpPr>
+        <p:spPr>
+          <a:xfrm>
+            <a:off x="8467725" y="2667000"></a:off>
+            <a:ext cx="533400" cy="533400"></a:ext>
+          </a:xfrm>
+          <a:prstGeom prst="ellipse">
+            <a:avLst></a:avLst>
+          </a:prstGeom>
+          <a:solidFill>
+            <a:srgbClr val="818cf8"></a:srgbClr>
+          </a:solidFill>
+        </p:spPr>
+        <p:txBody>
+          <a:bodyPr wrap="square"></a:bodyPr>
+          <a:lstStyle></a:lstStyle>
+          <a:p>
+            <a:r>
+              <a:rPr lang="en-US"></a:rPr>
+              <a:t></a:t>
+            </a:r>
+          </a:p>
+        </p:txBody>
+      </p:sp>
+      <p:sp>
+        <p:nvSpPr>
+          <p:cNvPr id="60" name="TextBox 60"></p:cNvPr>
+          <p:cNvSpPr txBox="1"></p:cNvSpPr>
+          <p:nvPr></p:nvPr>
+        </p:nvSpPr>
+        <p:spPr>
+          <a:xfrm>
+            <a:off x="8467725" y="3429000"></a:off>
+            <a:ext cx="2686050" cy="323850"></a:ext>
+          </a:xfrm>
+          <a:prstGeom prst="rect">
+            <a:avLst></a:avLst>
+          </a:prstGeom>
+        </p:spPr>
+        <p:txBody>
+          <a:bodyPr wrap="square"></a:bodyPr>
+          <a:lstStyle></a:lstStyle>
+          <a:p>
+            <a:pPr></a:pPr>
+            <a:r>
+              <a:rPr lang="en-US" dirty="0" sz="1200" b="1">
+                <a:solidFill>
+                  <a:srgbClr val="818cf8"></a:srgbClr>
+                </a:solidFill>
+              </a:rPr>
+              <a:t>Later</a:t>
+            </a:r>
+            <a:endParaRPr lang="en-US"></a:endParaRPr>
+          </a:p>
+        </p:txBody>
+      </p:sp>
+      <p:sp>
+        <p:nvSpPr>
+          <p:cNvPr id="61" name="TextBox 61"></p:cNvPr>
+          <p:cNvSpPr txBox="1"></p:cNvSpPr>
+          <p:nvPr></p:nvPr>
+        </p:nvSpPr>
+        <p:spPr>
+          <a:xfrm>
+            <a:off x="8467725" y="3771900"></a:off>
+            <a:ext cx="2686050" cy="571500"></a:ext>
+          </a:xfrm>
+          <a:prstGeom prst="rect">
+            <a:avLst></a:avLst>
+          </a:prstGeom>
+        </p:spPr>
+        <p:txBody>
+          <a:bodyPr wrap="square"></a:bodyPr>
+          <a:lstStyle></a:lstStyle>
+          <a:p>
+            <a:pPr></a:pPr>
+            <a:r>
+              <a:rPr lang="en-US" dirty="0" sz="1800" b="1">
+                <a:solidFill>
+                  <a:srgbClr val="0f172a"></a:srgbClr>
+                </a:solidFill>
+              </a:rPr>
+              <a:t>AI summaries</a:t>
+            </a:r>
+            <a:endParaRPr lang="en-US"></a:endParaRPr>
+          </a:p>
+        </p:txBody>
+      </p:sp>
+    </p:spTree>
+  </p:cSld>
+  <p:clrMapOvr>
+    <a:masterClrMapping></a:masterClrMapping>
+  </p:clrMapOvr>
+</p:sld>
