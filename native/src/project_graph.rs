@@ -3,6 +3,9 @@ mod resolve;
 pub mod scalar;
 mod syntax;
 
+#[cfg(test)]
+mod limits_tests;
+
 use config::Config;
 use resolve::Resolver;
 use serde::Serialize;
@@ -14,12 +17,30 @@ use syntax::Kind;
 
 type Result<T> = std::result::Result<T, String>;
 
+struct Limits {
+    projects: usize,
+    sources: usize,
+    dependencies: usize,
+}
+
+const DEFAULT_LIMITS: Limits = Limits {
+    projects: 500,
+    sources: 200_000,
+    dependencies: 500_000,
+};
+
+fn is_false(value: &bool) -> bool {
+    !value
+}
+
 #[derive(Serialize, Default)]
 #[serde(rename_all = "camelCase")]
 pub struct Report {
     schema_version: u8,
     mode: &'static str,
     status: &'static str,
+    #[serde(skip_serializing_if = "is_false")]
+    truncated: bool,
     projects: Vec<Project>,
     sources: Vec<Source>,
     dependencies: Vec<Edge>,
@@ -29,6 +50,19 @@ pub struct Report {
 impl Report {
     pub fn is_complete(&self) -> bool {
         self.status == "discovered"
+    }
+
+    fn record_limit(&mut self, project: String, path: String, kind: &str, limit: usize) {
+        self.truncated = true;
+        self.diagnostics.push(Diagnostic {
+            project,
+            path,
+            message: format!(
+                "native graph {kind} limit ({limit}) reached; coverage is partial ({} sources, {} dependency edges retained)",
+                self.sources.len(),
+                self.dependencies.len()
+            ),
+        });
     }
 }
 
@@ -66,6 +100,10 @@ struct Edge {
 }
 
 pub fn discover(root: &Path, projects: Vec<PathBuf>) -> Result<Report> {
+    discover_with_limits(root, projects, DEFAULT_LIMITS)
+}
+
+fn discover_with_limits(root: &Path, projects: Vec<PathBuf>, limits: Limits) -> Result<Report> {
     if projects.is_empty() {
         return Err("at least one --project is required".into());
     }
@@ -83,15 +121,17 @@ pub fn discover(root: &Path, projects: Vec<PathBuf>) -> Result<Report> {
     };
     let mut parser = tree_sitter::Parser::new();
     let mut resolver = Resolver::new(&root);
-    while let Some(project) = queue.pop_first() {
-        if visited.len() >= 500 {
-            return Err("project graph config limit exceeded".into());
-        }
+    'projects: while let Some(project) = queue.pop_first() {
         let project = config::checked(&project, &root)?;
-        if !visited.insert(project.clone()) {
+        if visited.contains(&project) {
             continue;
         }
         let name = relative(&root, &project)?;
+        if visited.len() == limits.projects {
+            report.record_limit(name.clone(), name, "project count", limits.projects);
+            break;
+        }
+        visited.insert(project.clone());
         let config = match Config::load(&project, &root) {
             Ok(config) => config,
             Err(message) => {
@@ -161,15 +201,21 @@ pub fn discover(root: &Path, projects: Vec<PathBuf>) -> Result<Report> {
         roots_report.dedup();
         references_report.sort();
         references_report.dedup();
+        report.projects.push(Project {
+            path: name.clone(),
+            roots: roots_report,
+            references: references_report,
+        });
         let mut parsed = BTreeSet::new();
         while let Some(path) = pending.pop_front() {
-            if report.sources.len() >= 200_000 || report.dependencies.len() >= 500_000 {
-                return Err("native module graph record limit exceeded".into());
-            }
             if !parsed.insert(path.clone()) {
                 continue;
             }
             let source_name = relative(&root, &path)?;
+            if report.sources.len() == limits.sources {
+                report.record_limit(name, source_name, "source count", limits.sources);
+                break 'projects;
+            }
             let text = if config::is_source(&path, config.allow_js) {
                 read(&path, 8 * 1024 * 1024)
             } else {
@@ -187,6 +233,16 @@ pub fn discover(root: &Path, projects: Vec<PathBuf>) -> Result<Report> {
             };
             match text.and_then(|source| syntax::discover(&mut parser, &source, source_syntax)) {
                 Ok((requests, syntax_errors)) => {
+                    // Do not report a source as scanned while silently dropping some of its edges.
+                    if requests.len() > limits.dependencies - report.dependencies.len() {
+                        report.record_limit(
+                            name,
+                            source_name,
+                            "dependency count",
+                            limits.dependencies,
+                        );
+                        break 'projects;
+                    }
                     let status = if syntax_errors.is_some() {
                         "syntax-error"
                     } else if matches!(source_syntax, syntax::SourceSyntax::Declaration) {
@@ -255,11 +311,6 @@ pub fn discover(root: &Path, projects: Vec<PathBuf>) -> Result<Report> {
                 }
             }
         }
-        report.projects.push(Project {
-            path: name,
-            roots: roots_report,
-            references: references_report,
-        });
     }
     if !report.diagnostics.is_empty()
         || report

@@ -16,8 +16,11 @@ are followed. Without `--report`, the binary writes JSON to stdout. A report pat
 must not already exist. The versioned `native-discovery` report lists projects,
 sources, and dependency edges in stable order, with explicit diagnostics.
 Exit 0 means the requested graph was discovered within the supported rules.
-Exit 1 means some sources or edges were blocked. Exit 2 means a CLI, file,
-or processing-limit error prevented a report.
+Exit 1 means discovery was blocked. At the project, source or dependency-count
+limit, a blocked report sets `truncated: true` and identifies the first project
+or source not scanned. Retained sources include all their discovered edges.
+Do not use a truncated report as a complete inventory. Exit 2 means a CLI,
+file or other processing error prevented a report.
 
 Supported resolution includes ordinary JSONC configurations, local single-file
 extends and references, files/include/exclude, TypeScript extension substitution,
