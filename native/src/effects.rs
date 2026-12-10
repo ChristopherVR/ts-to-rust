@@ -197,7 +197,7 @@ impl<'a> Effects<'a> {
             | Expr::DictValues { input: value }
             | Expr::ByteLength { input: value }
             | Expr::TextLength { input: value } => self.expression(value),
-            Expr::Variable { name } | Expr::Move { name } => {
+            Expr::Variable { name } | Expr::Move { name } | Expr::Increment { name, .. } => {
                 self.names.insert(name);
             }
             Expr::Literal { .. } | Expr::TextLiteral { .. } | Expr::Undefined { .. } => {}

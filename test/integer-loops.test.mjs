@@ -198,7 +198,7 @@ test('integer operators reject non-numeric operands and loop updates must be sta
   for (const [source, message] of [
     ['export function f(a: boolean): number { return a ? 1 : 0 | 1; }\nexport function g(a: boolean, b: number): number { return (a as unknown as number) & b; }',
       /unsupported/u],
-    ['export function f(a: number): number { let x = 0; for (let i = 0; i < a; x = i++) {} return x; }',
+    ['export function f(a: number): number { let x = 0; for (let i = 0; i < a; x = (i += 1)) {} return x; }',
       /update requires|assignment requires|unsupported/u],
     ['export function f(a: number): number { for (const i = 0; i < a;) { return i; } return 0; }\nexport function g(a: number): number { for (const i = 0; i < a; i++) {} return 0; }',
       /TS2588|update requires a mutable numeric let binding/u],

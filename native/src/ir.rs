@@ -346,6 +346,12 @@ pub(crate) enum Expr {
         op: NumberTest,
         value: Box<Expr>,
     },
+    /// `i++`, `i--`, `++i`, `--i` used as a value, on a mutable number local.
+    Increment {
+        name: String,
+        delta: f64,
+        prefix: bool,
+    },
     /// `items.slice(start, end)`: a fresh array.
     ArraySlice {
         input: Box<Expr>,

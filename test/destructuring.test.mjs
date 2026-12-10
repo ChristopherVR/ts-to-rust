@@ -45,13 +45,28 @@ export function words(items: readonly string[]): string {
   const [a, b] = items;
   return (a ?? '-') + (b ?? '-') + items.slice(1).join('') + items.slice(-1).join('') + items.slice(5, 1).length;
 }
+interface Def { name: string }
+const alpha: Def = { name: 'alpha' };
+const beta: Def = { name: 'beta' };
+export const TABLE: Record<string, Def> = { alpha, beta, gamma: { name: 'g' } };
+export function tokens(text: string): string {
+  const parts = text.split(' ');
+  let i = 0;
+  let out = '';
+  while (i < parts.length) {
+    const op = parts[i++]!;
+    const def = TABLE[op];
+    out += op + (def === undefined ? '-' : def.name) + (--i) + (++i) + (i--) + (i++) + '|';
+  }
+  return out;
+}
 export function numbers(values: readonly number[]): string {
   const [head = -1, ...tail] = values.slice(1, -1);
   return head + '/' + tail.join(';');
 }
 `;
 
-test('array destructuring and slice match JavaScript', async t => {
+test('array destructuring, slice, increments and shorthand tables match JavaScript', async t => {
   const { root, run, write, compile } = workspace(t);
   write('entry.ts', SOURCE);
   await build({ absWorkingDir: root, entryPoints: ['entry.ts'], outfile: 'bundle.cjs',
@@ -71,6 +86,10 @@ test('array destructuring and slice match JavaScript', async t => {
   for (const values of [[], [1], [1, 2], [1, 2.5, 3, 4]]) {
     lines.push(js.numbers(values));
     rust.push(`println!("{}", String::from_utf16(&g::numbers(&[${values.map(v => v + '_f64').join(', ')}])).unwrap());`);
+  }
+  for (const text of ['alpha beta x gamma', '', 'beta']) {
+    lines.push(js.tokens(text));
+    rust.push(`println!("{}", String::from_utf16(&g::tokens(${t16(text)})).unwrap());`);
   }
   success(compile());
   write('main.rs', ['#[allow(dead_code)]', 'mod generated;', 'use generated as g;', 'fn main() {',

@@ -146,4 +146,13 @@ mod __tsr_int_ops {
     }
 
     // @end-helper
+    // @helper increment
+    /// `i++` / `i--` (the old value) and `++i` / `--i` (the new value) as expressions.
+    pub(super) fn increment(place: &mut f64, delta: f64, prefix: bool) -> f64 {
+        let old = *place;
+        *place = old + delta;
+        if prefix { *place } else { old }
+    }
+
+    // @end-helper
 }

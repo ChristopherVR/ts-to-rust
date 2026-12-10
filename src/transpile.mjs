@@ -718,6 +718,20 @@ export function analyzeSource(source, program, project, { allowPackages = [] } =
       if (definedOf(type)) type = definedOf(type);
       if (dictOf(type)) {
         const entries = node.properties.map(property => {
+          if (ts.isShorthandPropertyAssignment(property)) {
+            const key = property.name.text;
+            const symbol = checker.getShorthandAssignmentValueSymbol(property);
+            const local = symbol && locals.get(symbol);
+            const binding = symbol && symbols.get(canonical(symbol));
+            let read;
+            if (local) read = owned({ type: local.type, ir: { kind: 'variable', name: local.name } }, property.name, symbol);
+            else if (binding?.data) {
+              usedData.add(binding);
+              read = { type: binding.type, ir: { kind: 'variable', name: binding.irName } };
+            } else fail(property, 'shorthand property must name a local or module data');
+            const value = coerce(read, dictOf(type), property);
+            return { key: Array.from({ length: key.length }, (_, i) => key.charCodeAt(i)), value };
+          }
           if (!ts.isPropertyAssignment(property)
               || !(ts.isIdentifier(property.name) || ts.isStringLiteral(property.name) || ts.isNumericLiteral(property.name))) {
             fail(property, 'dictionary literals support plain properties with literal keys only');
@@ -833,6 +847,15 @@ export function analyzeSource(source, program, project, { allowPackages = [] } =
       return { type: 'dataview', ir: { kind: 'dataview', input: input.ir } };
     }
     if (ts.isParenthesizedExpression(node)) return expression(node.expression, locals);
+    if ((ts.isPostfixUnaryExpression(node) || ts.isPrefixUnaryExpression(node))
+        && (node.operator === K.PlusPlusToken || node.operator === K.MinusMinusToken)) {
+      const local = ts.isIdentifier(node.operand) && locals.get(checker.getSymbolAtLocation(node.operand));
+      if (!local || local.type !== 'f64' || !local.mutable || local.parameter) {
+        fail(node, 'increment and decrement need a mutable number local');
+      }
+      return { type: 'f64', ir: { kind: 'increment', name: local.name,
+        delta: node.operator === K.PlusPlusToken ? 1 : -1, prefix: ts.isPrefixUnaryExpression(node) } };
+    }
     if (ts.isTemplateExpression(node)) {
       const units = text => ({ kind: 'textliteral', units: Array.from({ length: text.length }, (_, i) => text.charCodeAt(i)) });
       let ir = units(node.head.text);

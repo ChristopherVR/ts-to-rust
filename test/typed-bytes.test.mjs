@@ -178,7 +178,7 @@ test('standalone prefix and postfix numeric updates preserve JS arithmetic in na
 
 test('numeric updates do not erase used results or allow typed-array writes', async t => {
   for (const [body, expected] of [
-    ['let value = 0; return value++;', /unsupported/u],
+    ['let value = 0; return (value += 1);', /unsupported/u],
     ['bytes[0]++; return 0;', /mutable numeric let/u],
   ]) await t.test(body, child => {
     const { root, write, compile } = workspace(child);

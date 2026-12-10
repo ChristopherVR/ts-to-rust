@@ -1710,6 +1710,30 @@ impl<'m> Emitter<'m> {
                 let module = self.array_module();
                 (optional, format!("self::{module}::at({input}, {index})"))
             }
+            Expr::Increment {
+                name,
+                delta,
+                prefix,
+            } => {
+                let Some(local) = scope.get(name) else {
+                    return invalid(format!("unknown local {name:?}"));
+                };
+                if local.ty != Scalar::F64 || !local.mutable || local.borrowed {
+                    return invalid("increment requires a mutable number local");
+                }
+                if delta.abs() != 1.0 {
+                    return invalid("increment step must be 1 or -1");
+                }
+                self.require_helpers(&["increment"]);
+                let name = self.emitted_name(name, scope);
+                (
+                    Scalar::F64,
+                    format!(
+                        "self::{}::increment(&mut {name}, {delta:?}_f64, {prefix})",
+                        self.int_module()
+                    ),
+                )
+            }
             Expr::ArraySlice { input, start, end } => {
                 let ty = self.expression_type(input, scope)?;
                 if ty.element().is_none() {
