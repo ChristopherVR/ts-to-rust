@@ -2493,6 +2493,62 @@ impl<'m> Emitter<'m> {
         Ok(format!("|{}|{arrow} {{\n{text}}}", signature.join(", ")))
     }
 
+    /// `text.replace(re, fn)`, as RegExp.prototype[@@replace] runs it: every match is found
+    /// first, then the function is called for each one in order (with the match, the captures,
+    /// the offset and the whole string, as many as it declares) and its result replaces it.
+    fn replace_with(
+        &self,
+        re: &str,
+        input: String,
+        closure: &Expr,
+        scope: &Scopes,
+    ) -> Result<String> {
+        let Expr::Closure { ty, params, .. } = closure else {
+            return invalid("a replacement function must be a closure");
+        };
+        if self
+            .fallible_closures
+            .contains(&(std::ptr::from_ref(closure) as usize))
+        {
+            return invalid("a replacement function that can throw is unsupported");
+        }
+        let Some((types, Scalar::Text)) = ty.signature() else {
+            return invalid("a replacement function returns a string");
+        };
+        let text = self.fresh_local_name("__tsr_text", scope);
+        let caps = self.fresh_local_name("__tsr_caps", scope);
+        let range = self.fresh_local_name("__tsr_range", scope);
+        let replace = self.fresh_local_name("__tsr_replace", scope);
+        let output = self.fresh_local_name("__tsr_output", scope);
+        let copied = self.fresh_local_name("__tsr_copied", scope);
+        let piece = self.fresh_local_name("__tsr_piece", scope);
+        // The match, then its captures, then the offset (the only number), then the string.
+        let mut offset_seen = false;
+        let mut args = Vec::with_capacity(params.len());
+        for (index, ty) in types.iter().enumerate() {
+            args.push(match (index, *ty, offset_seen) {
+                (0, Scalar::Text, _) => format!("{text}[{range}.0..{range}.1].to_vec()"),
+                (_, Scalar::F64, false) => {
+                    offset_seen = true;
+                    format!("{range}.0 as f64")
+                }
+                (_, Scalar::Text, true) => format!("{text}.to_vec()"),
+                (_, Scalar::OptionalText, false) => {
+                    format!("self::__tsr_regex::capture(&{text}, &{caps}, {index})")
+                }
+                (_, Scalar::Text, false) => format!(
+                    "self::__tsr_regex::capture(&{text}, &{caps}, {index}).expect(\"the capture takes part\")"
+                ),
+                _ => return invalid("unsupported replacement function parameter"),
+            });
+        }
+        let function = self.closure(closure, *ty, false, scope)?;
+        Ok(format!(
+            "{{ let {text}: ::std::vec::Vec<u16> = {input}.to_vec(); let mut {replace} = {function}; let mut {output}: ::std::vec::Vec<u16> = ::std::vec::Vec::with_capacity({text}.len()); let mut {copied} = 0usize; for {caps} in self::__tsr_regex::found({re}, &{text}) {{ let {range} = {caps}[0].expect(\"a match has a range\"); let {piece} = {replace}({}); if {range}.0 >= {copied} {{ {output}.extend_from_slice(&{text}[{copied}..{range}.0]); {output}.extend({piece}); {copied} = {range}.1; }} }} {output}.extend_from_slice(&{text}[{copied}.min({text}.len())..]); {output} }}",
+            args.join(", ")
+        ))
+    }
+
     /// `|a: A| Ok(callee(a))`: a function value that cannot fail, where one that can is expected.
     fn failing_wrapper(&self, callee: &str, ty: Scalar, scope: &Scopes) -> Result<String> {
         let Some((params, result)) = ty.signature() else {
@@ -3421,6 +3477,9 @@ impl<'m> Emitter<'m> {
                     (RegexOp::Replace, [replacement]) => {
                         let replacement = self.text_view(replacement, scope)?;
                         (Scalar::Text, call("replace", &format!(", {replacement}")))
+                    }
+                    (RegexOp::ReplaceWith, [closure]) => {
+                        (Scalar::Text, self.replace_with(&re, input, closure, scope)?)
                     }
                     (RegexOp::Split, []) => (Scalar::TextArray, call("split", ", None")),
                     (RegexOp::Split, [limit]) => {

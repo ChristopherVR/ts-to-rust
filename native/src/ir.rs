@@ -213,6 +213,8 @@ pub(crate) enum RegexOp {
     Test,
     Search,
     Replace,
+    /// `replace` with a replacement function: the argument is its closure.
+    ReplaceWith,
     Split,
     MatchGlobal,
     Exec,

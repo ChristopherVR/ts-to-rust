@@ -2692,6 +2692,40 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
   // (the only operations that leave lastIndex non-zero) are refused on shared g/y regexes.
   const regexPrograms = [];
   const regexIds = new Map();
+  const isFunctionNode = node => ts.isArrowFunction(stripParens(node)) || ts.isFunctionExpression(stripParens(node));
+  const textPatterns = new Map();
+  function patternOfText(text, global) {
+    const key = (global ? 'g' : '') + ':' + text;
+    if (!textPatterns.has(key)) {
+      textPatterns.set(key, regexPrograms.length);
+      regexPrograms.push(compileRegex(text.replace(/[\\^$.*+?()[\]{}|/]/gu, '\\$&'), global ? 'g' : ''));
+    }
+    const id = textPatterns.get(key);
+    return { id, program: regexPrograms[id], fresh: true };
+  }
+
+  // The replacement function of `replace`: JavaScript calls it with the match, each capture
+  // (`undefined` when its group did not take part), the match's offset and the whole string. It
+  // declares the leading ones it uses; a capture typed `string` must always take part.
+  function replacementFunction(fnNode, program, locals) {
+    fnNode = stripParens(fnNode);
+    const always = alwaysCaptured(program);
+    const roles = ['text'];
+    for (let group = 1; group <= program.groups; group++) roles.push(group);
+    roles.push('f64', 'text');
+    if (fnNode.parameters.length > roles.length) {
+      fail(fnNode.parameters[roles.length], 'a replacement function receives the match, the captures, the offset and the string (named groups are unsupported)');
+    }
+    const params = fnNode.parameters.map((param, index) => {
+      if (typeof roles[index] === 'string') return roles[index];
+      const declared = valueType(checker.getTypeAtLocation(param.name));
+      if (declared === 'optionaltext') return declared;
+      if (declared === 'text' && always.has(roles[index])) return declared;
+      fail(param, 'a capture that may not take part is undefined: type it string | undefined');
+    });
+    return closureExpression(fnNode, locals, `fn<text${params.map(param => ';' + param).join('')}>`).ir;
+  }
+
   function regexOf(node) {
     node = stripAssertions(node);
     let literal = node;
@@ -3332,8 +3366,19 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
       }
       return { type: optionalOf('match'), ir: call('exec', receiverRegex, input) };
     }
-    const regex = node.arguments.length ? regexOf(node.arguments[0]) : undefined;
-    if (!regex) return undefined;
+    // `text.replace('literal', fn)`: the literal string is matched as an escaped pattern (global
+    // for replaceAll), which finds the same occurrences, including an empty pattern's.
+    const replacer = node.arguments.length === 2 && isFunctionNode(node.arguments[1]);
+    const literalPattern = replacer && ['replace', 'replaceAll'].includes(name)
+      && (ts.isStringLiteral(stripParens(node.arguments[0])) || ts.isNoSubstitutionTemplateLiteral(stripParens(node.arguments[0])));
+    const regex = literalPattern ? patternOfText(stripParens(node.arguments[0]).text, name === 'replaceAll')
+      : node.arguments.length ? regexOf(node.arguments[0]) : undefined;
+    if (!regex) {
+      if (replacer && ['replace', 'replaceAll'].includes(name) && valueType(typeAt(target.expression)) === 'text') {
+        fail(node.arguments[0], 'a replacement function needs a regular expression or string literal pattern');
+      }
+      return undefined;
+    }
     const input = text(target.expression);
     const { program } = regex;
     switch (name) {
@@ -3345,8 +3390,8 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
         if (node.arguments.length !== 2) break;
         if (name === 'replaceAll' && !program.global) fail(node, 'replaceAll requires a global regex (a TypeError in JavaScript)');
         if (program.sticky && !program.global) stateful(regex, 'sticky replace');
-        if (ts.isArrowFunction(node.arguments[1]) || ts.isFunctionExpression(node.arguments[1])) {
-          fail(node.arguments[1], 'only string replacements are supported, not functions');
+        if (isFunctionNode(node.arguments[1])) {
+          return { type: 'text', ir: call('replacewith', regex, input, [replacementFunction(node.arguments[1], program, locals)]) };
         }
         const replacement = expression(node.arguments[1], locals);
         if (replacement.type !== 'text') fail(node.arguments[1], 'only string replacements are supported, not functions');

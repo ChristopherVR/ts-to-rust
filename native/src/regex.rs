@@ -516,6 +516,15 @@ pub mod __tsr_regex {
         found
     }
 
+    /// The matches `replace` substitutes: every match of a global regex, else the first.
+    pub fn found(re: &'static Regex, input: &[u16]) -> Vec<Captures> {
+        if re.global {
+            all(re, input)
+        } else {
+            exec(re, input).into_iter().collect()
+        }
+    }
+
     /// `input.match(re)` for a global regex: every matched string, or None when none match.
     pub fn match_global(re: &'static Regex, input: &[u16]) -> Option<Vec<Vec<u16>>> {
         let found: Vec<Vec<u16>> = all(re, input)
