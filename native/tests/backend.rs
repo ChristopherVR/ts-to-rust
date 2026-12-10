@@ -5,6 +5,8 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::{fs, path::PathBuf};
 use ts_to_rust_emit::compile;
 
+#[path = "backend/async_runtime.rs"]
+mod async_runtime;
 #[path = "backend/boundary.rs"]
 mod boundary;
 #[path = "backend/runtime.rs"]
