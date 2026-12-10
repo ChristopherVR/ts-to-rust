@@ -567,7 +567,31 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
         && !checker.getPropertiesOfType(type).length && !indexes.length) {
       return functionType(type);
     }
-    return recordType(type);
+    return recordType(type) ?? literalKeyedRecord(type);
+  }
+
+  // `Record<K, V>` (also `Readonly<...>`) keyed by a union of string literals whose names or
+  // values a struct cannot hold (`'SHA-1'`, function values): a dictionary in which every key of
+  // the union is present.
+  function literalKeyedRecord(type) {
+    if (!(type.flags & ts.TypeFlags.Object) || !(ts.getObjectFlags(type) & ts.ObjectFlags.Mapped)
+        || type.getCallSignatures().length || checker.getIndexInfosOfType(type).length) return undefined;
+    const properties = checker.getPropertiesOfType(type);
+    if (!properties.length || properties.some(property => property.flags
+        & (ts.SymbolFlags.Optional | ts.SymbolFlags.Method | ts.SymbolFlags.Accessor))) return undefined;
+    const values = new Set(properties.map(property => ownedType(checker.getTypeOfSymbol(property))));
+    const [value] = values;
+    if (values.size !== 1 || !value || value === 'bytes' || value === 'dataview') return undefined;
+    return `dict<${value}>`;
+  }
+
+  // A dictionary read of a key TypeScript proves present (a key of a literal-keyed record).
+  function presentRead(node, receiver, read) {
+    const type = checker.getNonNullableType(typeAt(receiver));
+    const defined = definedOf(read.type);
+    if (!defined || read.type === dictOf(valueType(type) ?? '') || checker.getIndexInfosOfType(type).length
+        || mayBeEmpty(checker.getTypeAtLocation(node))) return read;
+    return { type: defined, ir: { kind: 'unwrap', value: read.ir } };
   }
 
   // The compiled class whose instances have this type.
@@ -909,6 +933,7 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
     if (ts.isObjectLiteralExpression(node)) {
       return node.properties.forEach(property => {
         if (ts.isPropertyAssignment(property)) validateData(property.initializer);
+        else if (ts.isSpreadAssignment(property)) validateData(property.expression);
         else if (!ts.isShorthandPropertyAssignment(property)) fail(property, 'module data supports plain properties only');
       });
     }
@@ -1557,7 +1582,7 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
         return { type: field.type, ir: { kind: 'field', input: input.ir, name: field.name } };
       }
       if (index.type === 'text' && dictOf(input.type)) {
-        return { type: dictRead(input.type), ir: { kind: 'dictget', input: input.ir, key: index.ir } };
+        return presentRead(node, node.expression, { type: dictRead(input.type), ir: { kind: 'dictget', input: input.ir, key: index.ir } });
       }
       if (index.type === 'f64' && elementOf(input.type)) {
         const read = { kind: 'arrayat', input: input.ir, index: index.ir };
@@ -1777,8 +1802,8 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
         && dictOf(valueType(typeAt(node.expression)) ?? '')) {
       const input = expression(node.expression, locals);
       const key = node.name.text;
-      return { type: dictRead(input.type), ir: { kind: 'dictget', input: input.ir,
-        key: { kind: 'textliteral', units: Array.from({ length: key.length }, (_, i) => key.charCodeAt(i)) } } };
+      return presentRead(node, node.expression, { type: dictRead(input.type), ir: { kind: 'dictget', input: input.ir,
+        key: { kind: 'textliteral', units: Array.from({ length: key.length }, (_, i) => key.charCodeAt(i)) } } });
     }
     if (ts.isPropertyAccessExpression(node) && !q(node)
         && !(ts.isIdentifier(node.expression) && namespaceImports.has(checker.getSymbolAtLocation(node.expression)))
@@ -5959,6 +5984,21 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
         items.push(item);
       }
       return { kind: 'arrayliteral', type, items };
+    }
+    const entry = dictOf(type);
+    if (entry) {
+      if (tag !== '[object Object]' || ![null, Object.prototype].includes(Object.getPrototypeOf(value))
+          && Object.getPrototypeOf(Object.getPrototypeOf(value)) !== null || Object.getOwnPropertySymbols(value).length) {
+        return undefined;
+      }
+      const entries = [];
+      for (const key of Object.keys(value)) {
+        if (!Object.hasOwn(Object.getOwnPropertyDescriptor(value, key), 'value')) return undefined;
+        const item = materialize(value[key], entry, node, depth + 1);
+        if (!item) return undefined;
+        entries.push({ key: Array.from({ length: key.length }, (_, i) => key.charCodeAt(i)), value: item });
+      }
+      return { kind: 'dictliteral', type, entries };
     }
     const kind = numericTyped(type) && typedOf(type);
     if (kind) {
