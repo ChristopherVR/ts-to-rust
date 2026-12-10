@@ -2152,7 +2152,8 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
           : ts.isIdentifier(receiver) ? decoders.get(checker.getSymbolAtLocation(receiver)) : undefined;
         if (decoder) {
           if (node.arguments.length !== 1) fail(node, 'only one-shot TextDecoder.decode with one byte input is supported');
-          const input = expression(node.arguments[0], locals);
+          let input = expression(node.arguments[0], locals);
+          if (input.type === 'typed<u8>') input = { type: 'bytes', ir: coerce(input, 'bytes', node.arguments[0]) };
           if (input.type !== 'bytes') fail(node, 'TextDecoder input must be a Uint8Array');
           return { type: 'text', ir: { kind: 'decodetext', ...decoder, input: input.ir } };
         }

@@ -19,7 +19,9 @@ export function mapped(): string {
   const indexed = Uint8Array.from([10, 20, 30], (value, index) => value * index + 250);
   const unsigned = Uint32Array.from([1, -1, 2 ** 32 + 5], (value) => value * 3);
   const signed = Int32Array.from([2 ** 31, -(2 ** 31) - 1]);
-  return show(bytes) + ' ' + show(indexed) + ' ' + words(unsigned) + ' ' + ints(signed);
+  const local = new Uint8Array([104, 105]);
+  return show(bytes) + ' ' + show(indexed) + ' ' + words(unsigned) + ' ' + ints(signed) + ' '
+    + new TextDecoder().decode(bytes) + new TextDecoder().decode(Uint8Array.from(octets, (octet) => Number.parseInt(octet, 16))) + new TextDecoder().decode(local);
 }
 `;
 
