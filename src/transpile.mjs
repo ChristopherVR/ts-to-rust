@@ -662,7 +662,7 @@ export function analyzeSource(source, program, project, { allowPackages = [] } =
 
   function expression(node, locals) {
     if (ts.isCallExpression(node)) {
-      const lowered = regexCall(node, locals);
+      const lowered = regexCall(node, locals) ?? builtinCall(node, locals);
       if (lowered) return lowered;
     }
     if (ts.isElementAccessExpression(node) || ts.isPropertyAccessExpression(node)) {
@@ -1038,6 +1038,80 @@ export function analyzeSource(source, program, project, { allowPackages = [] } =
     }
     const id = regexIds.get(literal);
     return { id, program: regexPrograms[id], fresh };
+  }
+
+  // String and number built-ins: methods on string and number receivers, and the global
+  // parsing and testing functions.
+  function builtinCall(node, locals) {
+    const target = node.expression;
+    const args = () => node.arguments.map(arg => expression(arg, locals));
+    const expectTypes = (values, types) => {
+      if (values.length > types.length) fail(node, 'too many arguments');
+      values.forEach((value, index) => {
+        if (value.type !== types[index]) fail(node.arguments[index], `expected ${types[index]} argument`);
+      });
+      return values.map(value => value.ir);
+    };
+    const global = ts.isIdentifier(target) && builtin(target) ? target.text
+      : ts.isPropertyAccessExpression(target) && ts.isIdentifier(target.expression) && target.expression.text === 'Number'
+        && builtin(target.expression) ? 'Number.' + target.name.text : undefined;
+    switch (global) {
+      case 'parseInt': case 'Number.parseInt': {
+        const [input, ...rest] = args();
+        if (input?.type !== 'text') fail(node, 'parseInt requires a string');
+        return { type: 'f64', ir: { kind: 'textop', op: 'parseint', input: input.ir, args: expectTypes(rest, ['f64']) } };
+      }
+      case 'parseFloat': case 'Number.parseFloat': {
+        const [input, ...rest] = args();
+        if (input?.type !== 'text' || rest.length) fail(node, 'parseFloat requires one string');
+        return { type: 'f64', ir: { kind: 'textop', op: 'parsefloat', input: input.ir, args: [] } };
+      }
+      case 'isFinite': case 'isNaN': case 'Number.isFinite': case 'Number.isNaN':
+      case 'Number.isInteger': case 'Number.isSafeInteger': {
+        const values = args();
+        if (values.length !== 1 || values[0].type !== 'f64') fail(node, global + ' requires one number');
+        const op = global.replace(/^(Number\.)?is/u, '').toLowerCase();
+        return { type: 'bool', ir: { kind: 'numbertest', op, value: values[0].ir } };
+      }
+      default:
+    }
+    if (!ts.isPropertyAccessExpression(target) || target.questionDotToken) return undefined;
+    const name = target.name.text;
+    const receiverType = valueType(checker.getTypeAtLocation(target.expression));
+    if (receiverType === 'f64' && name === 'toString') {
+      const value = expression(target.expression, locals);
+      const radix = node.arguments[0];
+      if (!radix || (ts.isNumericLiteral(radix) && radix.text === '10')) {
+        if (node.arguments.length > 1) fail(node, 'too many arguments');
+        return { type: 'text', ir: { kind: 'numbertext', value: value.ir } };
+      }
+      if (!ts.isNumericLiteral(radix) || node.arguments.length > 1) fail(radix, 'toString radix must be a numeric literal');
+      return { type: 'text', ir: { kind: 'numberradix', value: value.ir, radix: Number(radix.text) } };
+    }
+    if (receiverType !== 'text') return undefined;
+    const search = { includes: 'includes', startsWith: 'startswith', endsWith: 'endswith', indexOf: 'indexof' };
+    const ops = { trim: ['trim', []], trimStart: ['trimstart', []], trimEnd: ['trimend', []],
+      toUpperCase: ['upper', []], toLowerCase: ['lower', []], substring: ['substring', ['f64', 'f64']],
+      padStart: ['padstart', ['f64', 'text']], padEnd: ['padend', ['f64', 'text']], repeat: ['repeat', ['f64']],
+      lastIndexOf: ['lastindexof', ['text', 'f64']], split: ['split', ['text', 'f64']] };
+    if (search[name]) {
+      const input = expression(target.expression, locals);
+      const [needle, position] = expectTypes(args(), ['text', 'f64']);
+      if (!needle) fail(node, name + ' requires a search string');
+      const ir = { kind: 'textsearch', op: search[name], input: input.ir, needle };
+      if (position) ir.position = position;
+      return { type: name === 'indexOf' ? 'f64' : 'bool', ir };
+    }
+    if (ops[name]) {
+      if (name === 'split' && (!node.arguments.length || regexOf(node.arguments[0]))) return undefined;
+      const [op, types] = ops[name];
+      const input = expression(target.expression, locals);
+      const values = expectTypes(args(), types);
+      if ((name === 'lastIndexOf' || name === 'repeat') && !values.length) fail(node, name + ' requires an argument');
+      const type = name === 'lastIndexOf' ? 'f64' : name === 'split' ? arrayOf('text') : 'text';
+      return { type, ir: { kind: 'textop', op, input: input.ir, args: values } };
+    }
+    return undefined;
   }
 
   function regexCall(node, locals) {

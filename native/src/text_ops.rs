@@ -173,4 +173,417 @@ mod __tsr_text_ops {
         left
     }
     // @end-helper
+    // @helper text_space
+    /// ECMAScript WhiteSpace and LineTerminator, as `trim` and `parseInt` skip them.
+    fn is_space(unit: u16) -> bool {
+        matches!(
+            unit,
+            0x09..=0x0D
+                | 0x20
+                | 0xA0
+                | 0x1680
+                | 0x2000..=0x200A
+                | 0x2028
+                | 0x2029
+                | 0x202F
+                | 0x205F
+                | 0x3000
+                | 0xFEFF
+        )
+    }
+
+    // @end-helper
+    // @helper trim
+    pub(super) fn trim(text: &[u16], start: bool, end: bool) -> Vec<u16> {
+        let mut from = 0;
+        let mut to = text.len();
+        if start {
+            while from < to && is_space(text[from]) {
+                from += 1;
+            }
+        }
+        if end {
+            while to > from && is_space(text[to - 1]) {
+                to -= 1;
+            }
+        }
+        text[from..to].to_vec()
+    }
+
+    // @end-helper
+    // @helper change_case
+    /// `toUpperCase` / `toLowerCase`: full Unicode mappings (including final sigma, which
+    /// Rust's `to_lowercase` applies), with lone surrogates left as they are.
+    pub(super) fn change_case(text: &[u16], upper: bool) -> Vec<u16> {
+        if text.iter().all(|unit| *unit < 0x80) {
+            return text
+                .iter()
+                .map(|&unit| {
+                    let byte = unit as u8;
+                    u16::from(if upper {
+                        byte.to_ascii_uppercase()
+                    } else {
+                        byte.to_ascii_lowercase()
+                    })
+                })
+                .collect();
+        }
+        let mut output = Vec::with_capacity(text.len());
+        let mut run = ::std::string::String::new();
+        let flush = |run: &mut ::std::string::String, output: &mut Vec<u16>| {
+            let mapped = if upper {
+                run.to_uppercase()
+            } else {
+                run.to_lowercase()
+            };
+            output.extend(mapped.encode_utf16());
+            run.clear();
+        };
+        for decoded in ::core::char::decode_utf16(text.iter().copied()) {
+            match decoded {
+                Ok(c) => run.push(c),
+                Err(error) => {
+                    flush(&mut run, &mut output);
+                    output.push(error.unpaired_surrogate());
+                }
+            }
+        }
+        flush(&mut run, &mut output);
+        output
+    }
+
+    // @end-helper
+    // @helper substring
+    pub(super) fn substring(text: &[u16], start: f64, end: f64) -> Vec<u16> {
+        let a = clamped(text, start.max(0.0));
+        let b = clamped(text, end.max(0.0));
+        text[a.min(b)..a.max(b)].to_vec()
+    }
+
+    // @end-helper
+    // @helper pad
+    /// `padStart` / `padEnd`: the fill repeats and is cut to the missing length.
+    pub(super) fn pad(text: &[u16], length: f64, fill: &[u16], start: bool) -> Vec<u16> {
+        let length = integer(length);
+        if length <= text.len() as f64 || fill.is_empty() {
+            return text.to_vec();
+        }
+        // V8's maximum string length; JavaScript throws beyond it.
+        assert!(length <= 536_870_888.0, "RangeError: Invalid string length");
+        let missing = length as usize - text.len();
+        let padding: Vec<u16> = fill.iter().copied().cycle().take(missing).collect();
+        if start {
+            [padding.as_slice(), text].concat()
+        } else {
+            [text, padding.as_slice()].concat()
+        }
+    }
+
+    // @end-helper
+    // @helper repeat
+    pub(super) fn repeat(text: &[u16], count: f64) -> Vec<u16> {
+        let count = integer(count);
+        assert!(
+            (0.0..=f64::from(u32::MAX)).contains(&count),
+            "RangeError: Invalid count value"
+        );
+        text.repeat(count as usize)
+    }
+
+    // @end-helper
+    // @helper last_index_of
+    pub(super) fn last_index_of(text: &[u16], needle: &[u16], position: f64) -> f64 {
+        let position = if position.is_nan() {
+            text.len()
+        } else {
+            clamped(text, position.max(0.0))
+        };
+        let last = position.min(text.len().saturating_sub(needle.len()));
+        if needle.len() > text.len() {
+            return -1.0;
+        }
+        (0..=last)
+            .rev()
+            .find(|&index| text[index..].starts_with(needle))
+            .map_or(-1.0, |index| index as f64)
+    }
+
+    // @end-helper
+    // @helper split_text
+    /// `text.split(separator, limit)` with a string separator.
+    pub(super) fn split(text: &[u16], separator: &[u16], limit: Option<f64>) -> Vec<Vec<u16>> {
+        let limit = match limit {
+            Some(limit) if limit.is_finite() => limit.trunc().rem_euclid(4_294_967_296.0) as usize,
+            Some(_) => 0,
+            None => u32::MAX as usize,
+        };
+        let mut parts = Vec::new();
+        if limit == 0 {
+            return parts;
+        }
+        if separator.is_empty() {
+            return text.iter().take(limit).map(|unit| vec![*unit]).collect();
+        }
+        let mut start = 0;
+        let mut index = 0;
+        while index + separator.len() <= text.len() {
+            if text[index..].starts_with(separator) {
+                parts.push(text[start..index].to_vec());
+                if parts.len() == limit {
+                    return parts;
+                }
+                index += separator.len();
+                start = index;
+            } else {
+                index += 1;
+            }
+        }
+        parts.push(text[start..].to_vec());
+        parts
+    }
+
+    // @end-helper
+    // @helper parse_int
+    /// `parseInt(text, radix)`.
+    pub(super) fn parse_int(text: &[u16], radix: f64) -> f64 {
+        let mut i = 0;
+        while i < text.len() && is_space(text[i]) {
+            i += 1;
+        }
+        let mut sign = 1.0;
+        if i < text.len() && (text[i] == u16::from(b'-') || text[i] == u16::from(b'+')) {
+            if text[i] == u16::from(b'-') {
+                sign = -1.0;
+            }
+            i += 1;
+        }
+        let radix = if radix.is_finite() {
+            radix.trunc().rem_euclid(4_294_967_296.0) as u32 as i32
+        } else {
+            0
+        };
+        let mut radix = radix as u32;
+        let mut strip_prefix = true;
+        if radix != 0 {
+            if !(2..=36).contains(&radix) {
+                return f64::NAN;
+            }
+            if radix != 16 {
+                strip_prefix = false;
+            }
+        } else {
+            radix = 10;
+        }
+        if strip_prefix
+            && i + 1 < text.len()
+            && text[i] == u16::from(b'0')
+            && (text[i + 1] == u16::from(b'x') || text[i + 1] == u16::from(b'X'))
+        {
+            i += 2;
+            radix = 16;
+        }
+        let digits: Vec<u32> = text[i..]
+            .iter()
+            .map_while(|&unit| ::core::char::from_u32(u32::from(unit))?.to_digit(radix))
+            .collect();
+        if digits.is_empty() {
+            return f64::NAN;
+        }
+        let value = if radix == 10 {
+            // Decimal digits convert with correct rounding, as engines do.
+            let text: ::std::string::String = digits
+                .iter()
+                .map(|digit| char::from(b'0' + *digit as u8))
+                .collect();
+            text.parse::<f64>().expect("decimal digits parse")
+        } else if !radix.is_power_of_two() {
+            // The specification allows an approximation here; V8 multiplies and adds in parts
+            // that keep the multiplier within 32 bits, then folds each part into a double.
+            let mut result = 0.0_f64;
+            let mut index = 0;
+            while index < digits.len() {
+                let (mut part, mut multiplier) = (0_u32, 1_u32);
+                while index < digits.len() {
+                    let next = multiplier * radix;
+                    if next > u32::MAX / 36 {
+                        break;
+                    }
+                    part = part * radix + digits[index];
+                    multiplier = next;
+                    index += 1;
+                }
+                result = result * f64::from(multiplier) + f64::from(part);
+            }
+            result
+        } else {
+            // Exact accumulation, rounded once at the end.
+            let mut exact: u128 = 0;
+            let mut overflow = false;
+            for &digit in &digits {
+                match exact
+                    .checked_mul(u128::from(radix))
+                    .and_then(|value| value.checked_add(u128::from(digit)))
+                {
+                    Some(value) => exact = value,
+                    None => {
+                        overflow = true;
+                        break;
+                    }
+                }
+            }
+            if overflow {
+                digits
+                    .iter()
+                    .fold(0.0, |value, digit| value * f64::from(radix) + f64::from(*digit))
+            } else {
+                exact as f64
+            }
+        };
+        sign * value
+    }
+
+    // @end-helper
+    // @helper parse_float
+    /// `parseFloat(text)`: the longest prefix that is a decimal literal.
+    pub(super) fn parse_float(text: &[u16]) -> f64 {
+        let mut i = 0;
+        while i < text.len() && is_space(text[i]) {
+            i += 1;
+        }
+        let rest: ::std::string::String = text[i..]
+            .iter()
+            .map_while(|&unit| {
+                let c = ::core::char::from_u32(u32::from(unit))?;
+                c.is_ascii().then_some(c)
+            })
+            .collect();
+        let bytes = rest.as_bytes();
+        let mut end = 0;
+        if end < bytes.len() && (bytes[end] == b'+' || bytes[end] == b'-') {
+            end += 1;
+        }
+        if rest[end..].starts_with("Infinity") {
+            return if bytes.first() == Some(&b'-') {
+                f64::NEG_INFINITY
+            } else {
+                f64::INFINITY
+            };
+        }
+        let digits_from = end;
+        while end < bytes.len() && bytes[end].is_ascii_digit() {
+            end += 1;
+        }
+        let mut mantissa_digits = end - digits_from;
+        if end < bytes.len() && bytes[end] == b'.' {
+            let dot = end;
+            end += 1;
+            while end < bytes.len() && bytes[end].is_ascii_digit() {
+                end += 1;
+            }
+            mantissa_digits += end - dot - 1;
+            if end - dot == 1 && mantissa_digits == 0 {
+                end = dot;
+            }
+        }
+        if mantissa_digits == 0 {
+            return f64::NAN;
+        }
+        if end < bytes.len() && (bytes[end] == b'e' || bytes[end] == b'E') {
+            let mut exponent_end = end + 1;
+            if exponent_end < bytes.len() && (bytes[exponent_end] == b'+' || bytes[exponent_end] == b'-') {
+                exponent_end += 1;
+            }
+            let digits = exponent_end;
+            while exponent_end < bytes.len() && bytes[exponent_end].is_ascii_digit() {
+                exponent_end += 1;
+            }
+            if exponent_end > digits {
+                end = exponent_end;
+            }
+        }
+        let literal = rest[..end].trim_end_matches('.');
+        literal.parse::<f64>().unwrap_or(f64::NAN)
+    }
+
+    // @end-helper
+    // @helper radix_text
+    /// `Number.prototype.toString(radix)` for radix 2..=36 other than 10, following V8's
+    /// DoubleToRadixCString: fractional digits only up to the double's own precision, rounded
+    /// to even.
+    pub(super) fn radix_text(value: f64, radix: f64) -> Vec<u16> {
+        let radix = integer(radix);
+        assert!((2.0..=36.0).contains(&radix), "RangeError: toString() radix must be between 2 and 36");
+        let radix = radix as u32;
+        if value.is_nan() {
+            return "NaN".encode_utf16().collect();
+        }
+        if value.is_infinite() {
+            return if value > 0.0 { "Infinity" } else { "-Infinity" }.encode_utf16().collect();
+        }
+        let digit = |d: u32| ::core::char::from_digit(d, radix).expect("digit below radix") as u8;
+        let negative = value < 0.0;
+        let value = value.abs();
+        let mut integer_part = value.floor();
+        let mut fraction = value - integer_part;
+        let next_up = f64::from_bits(value.to_bits() + 1);
+        let mut delta = (0.5 * (next_up - value)).max(f64::from_bits(1));
+        let mut fraction_digits: Vec<u8> = Vec::new();
+        if fraction >= delta {
+            loop {
+                fraction *= f64::from(radix);
+                delta *= f64::from(radix);
+                let d = fraction as u32;
+                fraction_digits.push(digit(d));
+                fraction -= f64::from(d);
+                if (fraction > 0.5 || (fraction == 0.5 && (d & 1) == 1)) && fraction + delta > 1.0 {
+                    // Round up, carrying through written digits.
+                    loop {
+                        match fraction_digits.pop() {
+                            None => {
+                                integer_part += 1.0;
+                                break;
+                            }
+                            Some(c) => {
+                                let d = (c as char).to_digit(radix).expect("written digit");
+                                if d + 1 < radix {
+                                    fraction_digits.push(digit(d + 1));
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    break;
+                }
+                if fraction < delta {
+                    break;
+                }
+            }
+        }
+        let mut integer_digits: Vec<u8> = Vec::new();
+        // Digits below the double's precision are zeros.
+        while (integer_part / f64::from(radix)) >= 9_007_199_254_740_992.0 {
+            integer_part /= f64::from(radix);
+            integer_digits.push(b'0');
+        }
+        loop {
+            let remainder = integer_part % f64::from(radix);
+            integer_digits.push(digit(remainder as u32));
+            integer_part = (integer_part - remainder) / f64::from(radix);
+            if integer_part <= 0.0 {
+                break;
+            }
+        }
+        let mut text = Vec::new();
+        if negative {
+            text.push(u16::from(b'-'));
+        }
+        text.extend(integer_digits.iter().rev().map(|&b| u16::from(b)));
+        if !fraction_digits.is_empty() {
+            text.push(u16::from(b'.'));
+            text.extend(fraction_digits.iter().map(|&b| u16::from(b)));
+        }
+        text
+    }
+
+    // @end-helper
 }

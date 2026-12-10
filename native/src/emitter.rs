@@ -434,6 +434,7 @@ impl<'m> Emitter<'m> {
                 }
                 let mut signature = Vec::with_capacity(params.len());
                 let mut defaults = Vec::new();
+                let used = crate::effects::used_names(body);
                 for parameter in params {
                     let borrowed = parameter.ty.is_composite() && parameter.default.is_none();
                     self.bind_local(
@@ -466,7 +467,11 @@ impl<'m> Emitter<'m> {
                         }
                         None => parameter.ty.parameter(),
                     };
-                    signature.push(format!("{emitted}: {ty}"));
+                    // JavaScript ignores unused parameters; Rust wants them marked.
+                    let unused =
+                        !used.contains(parameter.name.as_str()) && parameter.default.is_none();
+                    let underscore = if unused { "_" } else { "" };
+                    signature.push(format!("{underscore}{emitted}: {ty}"));
                 }
                 self.current_fallible = self.fallible.contains(name.as_str());
                 let result_type = if self.current_fallible && self.data_view {
@@ -1411,6 +1416,132 @@ impl<'m> Emitter<'m> {
                     }
                     _ => return invalid("unsupported regular expression call shape"),
                 }
+            }
+            Expr::TextOp { op, input, args } => {
+                use crate::ir::TextOp as T;
+                let module = self.text_module().to_owned();
+                let number = |index: usize, default: &str| -> Result<String> {
+                    match args.get(index) {
+                        Some(arg) => self
+                            .expression(arg, scope)?
+                            .expect(Scalar::F64, "numeric argument"),
+                        None => Ok(default.to_owned()),
+                    }
+                };
+                let text = |index: usize, default: &str| -> Result<String> {
+                    match args.get(index) {
+                        Some(arg) => self.text_view(arg, scope),
+                        None => Ok(default.to_owned()),
+                    }
+                };
+                let arity = match op {
+                    T::Trim | T::TrimStart | T::TrimEnd | T::Upper | T::Lower | T::ParseFloat => 0,
+                    T::Repeat => 1,
+                    _ => 2,
+                };
+                if args.len() > arity {
+                    return invalid("too many arguments for string operation");
+                }
+                let view = self.text_view(input, scope)?;
+                let helpers: &[&'static str] = match op {
+                    T::Trim | T::TrimStart | T::TrimEnd => &["trim", "text_space", "text_vec"],
+                    T::Upper | T::Lower => &["change_case", "text_vec"],
+                    T::Substring => &["substring", "text_clamped", "text_integer", "text_vec"],
+                    T::PadStart | T::PadEnd => &["pad", "text_integer", "text_vec"],
+                    T::Repeat => &["repeat", "text_integer", "text_vec"],
+                    T::LastIndexOf => &["last_index_of", "text_clamped", "text_integer"],
+                    T::Split => &["split_text", "text_vec"],
+                    T::ParseInt => &["parse_int", "text_space", "text_vec"],
+                    T::ParseFloat => &["parse_float", "text_space"],
+                };
+                self.require_helpers(helpers);
+                let (ty, call) = match op {
+                    T::Trim => (Scalar::Text, format!("trim({view}, true, true)")),
+                    T::TrimStart => (Scalar::Text, format!("trim({view}, true, false)")),
+                    T::TrimEnd => (Scalar::Text, format!("trim({view}, false, true)")),
+                    T::Upper => (Scalar::Text, format!("change_case({view}, true)")),
+                    T::Lower => (Scalar::Text, format!("change_case({view}, false)")),
+                    T::Substring => (
+                        Scalar::Text,
+                        format!(
+                            "substring({view}, {}, {})",
+                            number(0, "0.0_f64")?,
+                            number(1, "::core::primitive::f64::INFINITY")?
+                        ),
+                    ),
+                    T::PadStart | T::PadEnd => (
+                        Scalar::Text,
+                        format!(
+                            "pad({view}, {}, {}, {})",
+                            number(0, "0.0_f64")?,
+                            text(1, "&[32]")?,
+                            matches!(op, T::PadStart)
+                        ),
+                    ),
+                    T::Repeat => (
+                        Scalar::Text,
+                        format!("repeat({view}, {})", number(0, "0.0_f64")?),
+                    ),
+                    T::LastIndexOf => (
+                        Scalar::F64,
+                        format!(
+                            "last_index_of({view}, {}, {})",
+                            text(0, "&[117, 110, 100, 101, 102, 105, 110, 101, 100]")?,
+                            number(1, "::core::primitive::f64::NAN")?
+                        ),
+                    ),
+                    T::Split => {
+                        let limit = match args.get(1) {
+                            Some(_) => format!("::core::option::Option::Some({})", number(1, "")?),
+                            None => "::core::option::Option::None".to_owned(),
+                        };
+                        let Some(separator) = args.first() else {
+                            return invalid("split without a separator is unsupported");
+                        };
+                        let separator = self.text_view(separator, scope)?;
+                        (
+                            Scalar::TextArray,
+                            format!("split({view}, {separator}, {limit})"),
+                        )
+                    }
+                    T::ParseInt => (
+                        Scalar::F64,
+                        format!("parse_int({view}, {})", number(0, "0.0_f64")?),
+                    ),
+                    T::ParseFloat => (Scalar::F64, format!("parse_float({view})")),
+                };
+                (ty, format!("self::{module}::{call}"))
+            }
+            Expr::NumberRadix { value, radix } => {
+                if !(2..=36).contains(radix) || *radix == 10 {
+                    return invalid("toString radix must be a literal from 2 to 36 other than 10");
+                }
+                let value = self
+                    .expression(value, scope)?
+                    .expect(Scalar::F64, "number")?;
+                self.require_helpers(&["radix_text", "text_integer", "text_vec"]);
+                let module = self.text_module();
+                (
+                    Scalar::Text,
+                    format!("self::{module}::radix_text({value}, {radix}_f64)"),
+                )
+            }
+            Expr::NumberTest { op, value } => {
+                use crate::ir::NumberTest as N;
+                let value = self
+                    .render_expression(value, scope, true)?
+                    .expect(Scalar::F64, "number")?;
+                // `fract` is NaN for NaN and infinities, so the comparison also rejects them.
+                let rust = match op {
+                    N::Finite => format!("{value}.is_finite()"),
+                    N::Nan => format!("{value}.is_nan()"),
+                    N::Integer => wrap(format!("{value}.fract() == 0.0")),
+                    N::SafeInteger => {
+                        self.require_helpers(&["safe_integer"]);
+                        format!("self::{}::safe_integer({value})", self.int_module())
+                    }
+                };
+                (Scalar::Bool, rust)
             }
             Expr::ArrayJoin { input, separator } => {
                 let items = self.array_view(input, scope)?;

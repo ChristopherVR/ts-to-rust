@@ -67,6 +67,33 @@ pub(crate) enum RegexNode {
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq)]
 #[serde(rename_all = "lowercase")]
+pub(crate) enum TextOp {
+    Trim,
+    TrimStart,
+    TrimEnd,
+    Upper,
+    Lower,
+    Substring,
+    PadStart,
+    PadEnd,
+    Repeat,
+    LastIndexOf,
+    Split,
+    ParseInt,
+    ParseFloat,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq)]
+#[serde(rename_all = "lowercase")]
+pub(crate) enum NumberTest {
+    Finite,
+    Integer,
+    Nan,
+    SafeInteger,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq)]
+#[serde(rename_all = "lowercase")]
 pub(crate) enum RegexOp {
     Test,
     Search,
@@ -301,6 +328,23 @@ pub(crate) enum Expr {
         input: Box<Expr>,
         #[serde(default)]
         args: Vec<Expr>,
+    },
+    /// A string method or global string function; arguments as the method takes them.
+    TextOp {
+        op: TextOp,
+        input: Box<Expr>,
+        #[serde(default)]
+        args: Vec<Expr>,
+    },
+    /// `value.toString(radix)` for a literal radix other than 10.
+    NumberRadix {
+        value: Box<Expr>,
+        radix: u32,
+    },
+    /// `Number.isFinite`, `Number.isInteger`, `Number.isNaN`, `Number.isSafeInteger`.
+    NumberTest {
+        op: NumberTest,
+        value: Box<Expr>,
     },
     /// `items.join(separator)` on a string or number array.
     ArrayJoin {

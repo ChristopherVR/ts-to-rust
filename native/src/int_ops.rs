@@ -140,4 +140,10 @@ mod __tsr_int_ops {
     }
 
     // @end-helper
+    // @helper safe_integer
+    pub(super) fn safe_integer(value: f64) -> bool {
+        value.fract() == 0.0 && value.abs() <= 9_007_199_254_740_991.0
+    }
+
+    // @end-helper
 }

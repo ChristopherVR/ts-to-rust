@@ -6,15 +6,25 @@ struct Effects<'a> {
     fatal: bool,
     data_view: bool,
     calls: Vec<&'a str>,
+    names: HashSet<&'a str>,
+}
+
+/// Every local name a body reads or writes.
+pub(crate) fn used_names(body: &[Stmt]) -> HashSet<&str> {
+    let mut effects = Effects::default();
+    effects.statements(body);
+    effects.names
 }
 
 impl<'a> Effects<'a> {
     fn statements(&mut self, statements: &'a [Stmt]) {
         for statement in statements {
             match statement {
-                Stmt::Let { value, .. } | Stmt::Assign { value, .. } | Stmt::Return { value } => {
-                    self.expression(value)
+                Stmt::Assign { name, value, .. } => {
+                    self.names.insert(name);
+                    self.expression(value);
                 }
+                Stmt::Let { value, .. } | Stmt::Return { value } => self.expression(value),
                 Stmt::If { test, yes, no } => {
                     self.expression(test);
                     self.statements(yes);
@@ -39,8 +49,12 @@ impl<'a> Effects<'a> {
                     self.statements(update);
                     self.statements(body);
                 }
-                Stmt::Push { value, .. } => self.expression(value),
-                Stmt::DictSet { key, value, .. } => {
+                Stmt::Push { name, value } => {
+                    self.names.insert(name);
+                    self.expression(value);
+                }
+                Stmt::DictSet { name, key, value } => {
+                    self.names.insert(name);
                     self.expression(key);
                     self.expression(value);
                 }
@@ -134,7 +148,7 @@ impl<'a> Effects<'a> {
                     self.expression(replacement);
                 }
             }
-            Expr::RegexCall { input, args, .. } => {
+            Expr::RegexCall { input, args, .. } | Expr::TextOp { input, args, .. } => {
                 self.expression(input);
                 for arg in args {
                     self.expression(arg);
@@ -160,6 +174,8 @@ impl<'a> Effects<'a> {
             | Expr::Field { input: value, .. }
             | Expr::DictKeys { input: value }
             | Expr::NumberText { value }
+            | Expr::NumberRadix { value, .. }
+            | Expr::NumberTest { value, .. }
             | Expr::MatchGet { input: value, .. }
             | Expr::MatchIndex { input: value }
             | Expr::MatchLength { input: value }
@@ -167,11 +183,10 @@ impl<'a> Effects<'a> {
             | Expr::DictValues { input: value }
             | Expr::ByteLength { input: value }
             | Expr::TextLength { input: value } => self.expression(value),
-            Expr::Literal { .. }
-            | Expr::TextLiteral { .. }
-            | Expr::Variable { .. }
-            | Expr::Undefined { .. }
-            | Expr::Move { .. } => {}
+            Expr::Variable { name } | Expr::Move { name } => {
+                self.names.insert(name);
+            }
+            Expr::Literal { .. } | Expr::TextLiteral { .. } | Expr::Undefined { .. } => {}
         }
     }
 
