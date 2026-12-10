@@ -17,6 +17,20 @@ const K = ts.SyntaxKind;
 const F = ts.TypeFlags;
 const PRIMITIVES = ['number', 'string', 'boolean'];
 
+class SlotError extends Error {}
+
+// Whether a non-arrow function reads its own `this`.
+function usesThis(fn) {
+  if (ts.isArrowFunction(fn)) return false;
+  let found = false;
+  (function visit(node) {
+    if (found) return;
+    if (node.kind === ts.SyntaxKind.ThisKeyword) found = true;
+    else if (node === fn || ts.isArrowFunction(node) || !ts.isFunctionLike(node)) ts.forEachChild(node, visit);
+  })(fn);
+  return found;
+}
+
 const isFunctionNode = node => ts.isFunctionExpression(node) || ts.isFunctionDeclaration(node) || ts.isArrowFunction(node)
   || ts.isMethodDeclaration(node) || ts.isGetAccessorDeclaration(node) || ts.isSetAccessorDeclaration(node);
 
@@ -55,11 +69,15 @@ export function inferTypes(model, { seeds } = {}) {
     b = find(b);
     if (a === b) return;
     parent[b] = a;
-    for (const fact of facts[b]) facts[a].add(fact);
     changed = true;
+    mergeRecords(a, b);
+    add(a, [...facts[b]]);
   }
+  // Fact kinds whose payload is a slot: an array's elements, a record's root.
+  const SLOTTED = ['array:', 'record:'];
   function canonicalFact(fact) {
-    return fact.startsWith('array:') ? 'array:' + find(Number(fact.slice(6))) : fact;
+    const prefix = SLOTTED.find(kind => fact.startsWith(kind));
+    return prefix ? prefix + find(Number(fact.slice(prefix.length))) : fact;
   }
   function add(id, list) {
     const target = find(id);
@@ -67,18 +85,117 @@ export function inferTypes(model, { seeds } = {}) {
     for (let fact of list) {
       fact = canonicalFact(fact);
       if (set.has(fact)) continue;
-      // An array slot holds one array type: two flowing arrays share their elements.
-      if (fact.startsWith('array:')) {
-        const other = [...set].find(existing => existing.startsWith('array:'));
+      // A slot holds one array type and one record type: two flowing arrays share their
+      // elements, two flowing records share their fields.
+      // A slot holds one function type: two flowing functions share parameters and result. The
+      // one with more parameters stands for both (a function may ignore trailing arguments).
+      if (fact.startsWith('fn:')) {
+        const other = [...facts[find(id)]].find(existing => existing.startsWith('fn:'));
         if (other) {
-          unify(Number(other.slice(6)), Number(fact.slice(6)));
+          const [a, b] = [fnNodes.get(Number(other.slice(3))), fnNodes.get(Number(fact.slice(3)))];
+          unifyFunctions(a, b);
+          if (b.parameters.length > a.parameters.length) {
+            facts[find(id)].delete(other);
+            facts[find(id)].add(fact);
+            changed = true;
+          }
           continue;
         }
       }
-      set.add(fact);
+      const prefix = SLOTTED.find(kind => fact.startsWith(kind));
+      if (prefix) {
+        const other = [...facts[find(id)]].map(canonicalFact).find(existing => existing.startsWith(prefix));
+        if (other && other !== fact) {
+          unify(Number(other.slice(prefix.length)), Number(fact.slice(prefix.length)));
+          continue;
+        }
+      }
+      facts[find(id)].add(fact);
       changed = true;
     }
   }
+
+  // ---- Function values ----
+  const fnNodes = new Map();
+  function fnFact(node) {
+    const id = nodeId(node);
+    fnNodes.set(id, node);
+    return 'fn:' + id;
+  }
+  const unifiedFunctions = new Set();
+  function unifyFunctions(a, b) {
+    if (a === b) return;
+    const key = nodeId(a) < nodeId(b) ? `${nodeId(a)}:${nodeId(b)}` : `${nodeId(b)}:${nodeId(a)}`;
+    if (unifiedFunctions.has(key)) return;
+    unifiedFunctions.add(key);
+    unify(returnSlot(a), returnSlot(b));
+    a.parameters.forEach((parameter, index) => {
+      if (b.parameters[index]) unify(paramSlot(parameter), paramSlot(b.parameters[index]));
+    });
+  }
+  const functionsOf = list => list.filter(fact => fact.startsWith('fn:')).map(fact => fnNodes.get(Number(fact.slice(3))));
+
+  // ---- Records: plain objects ----
+  // A record root slot has a table of field slots. Records flowing into one slot merge: a field
+  // missing from one of them is optional and may read `undefined`. A record read or written
+  // with computed string keys is a dictionary: one value slot for every key.
+  const records = new Map();
+  function recordInfo(root) {
+    root = find(root);
+    if (!records.has(root)) records.set(root, { fields: new Map(), optional: new Set(), dict: undefined });
+    return records.get(root);
+  }
+  function mergeRecords(a, b) {
+    const from = records.get(b);
+    if (!from) return;
+    records.delete(b);
+    const into = records.get(a);
+    if (!into) {
+      records.set(a, from);
+      return;
+    }
+    for (const [key, field] of from.fields) {
+      if (into.fields.has(key)) unify(into.fields.get(key), field);
+      else {
+        into.fields.set(key, field);
+        into.optional.add(key);
+        add(field, ['undefined']);
+      }
+    }
+    for (const [key, field] of into.fields) {
+      if (!from.fields.has(key)) {
+        into.optional.add(key);
+        add(field, ['undefined']);
+      }
+    }
+    for (const key of from.optional) into.optional.add(key);
+    if (from.dict !== undefined) makeDictionary(a, from.dict);
+    if (into.dict !== undefined) makeDictionary(a);
+  }
+  function makeDictionary(root, other) {
+    const info = recordInfo(root);
+    if (info.dict === undefined) {
+      info.dict = slot('dict:' + find(root), 'value');
+      changed = true;
+    }
+    if (other !== undefined) unify(info.dict, other);
+    for (const field of info.fields.values()) unify(info.dict, field);
+    return info.dict;
+  }
+  // A field of a record; one the record's literals lack is optional (absent until written).
+  function recordField(root, key) {
+    const info = recordInfo(root);
+    if (info.dict !== undefined) return info.dict;
+    if (!info.fields.has(key)) {
+      const field = slot(`field:${find(root)}:${key}`, key);
+      info.fields.set(key, field);
+      info.optional.add(key);
+      add(field, ['undefined']);
+      changed = true;
+    }
+    return info.fields.get(key);
+  }
+  const recordsOf = list => list.filter(fact => fact.startsWith('record:')).map(fact => Number(fact.slice(7)));
   function read(id) {
     return [...new Set([...facts[find(id)]].map(canonicalFact))];
   }
@@ -122,12 +239,49 @@ export function inferTypes(model, { seeds } = {}) {
     for (let current = info; current; current = current.base) list.unshift(current);
     return list;
   }
+  // Fields declared only by subclasses but read or written through a base-typed handle are
+  // hoisted onto the lowest base class that needs them, with an `undefined` default: reading a
+  // property an object lacks gives `undefined` in JavaScript, so instances of classes that never
+  // assign it read the same value. Key: `${root order}:${key}` -> the class that declares it.
+  const hoisted = new Map();
+  const hoistKey = (info, key) => `${chain(info)[0].order}:${key}`;
   function declaringClass(info, key) {
-    return chain(info).find(current => own.get(current).has(key) || current.members.get(key)?.kind === 'method');
+    const found = chain(info).find(current => own.get(current).has(key) || current.members.get(key)?.kind === 'method');
+    const target = hoisted.get(hoistKey(info, key));
+    if (target && chain(info).includes(target) && (!found || chain(found).includes(target))) return target;
+    return found;
   }
+  const isHoisted = (info, key) => hoisted.get(hoistKey(info, key)) === info;
   const propertySlot = (info, key) => slot(`prop:${info.order}:${key}`, `${info.name}.${key}`);
   const staticSlot = (info, key) => slot(`static:${info.order}:${key}`, `${info.name}.${key}`);
   const subclassesOf = info => [...classes.values()].filter(other => other !== info && chain(other).includes(info));
+  // Hoist `key` so that `info` declares it (or an ancestor already chosen). Only data fields
+  // move: subclasses with a method or accessor of that name keep the read unresolved.
+  // A write through a handle to a property no class declares (an expando, `node._owner = x`
+  // outside the class's own code) declares it the same way.
+  function hoist(info, key, write = false) {
+    const declarers = subclassesOf(info).filter(sub => own.get(sub).has(key) && !chain(sub.base).some(up => own.get(up).has(key)));
+    if (!declarers.length && !(write || hoisted.has(hoistKey(info, key)))) return false;
+    if (subclassesOf(info).some(sub => ['method', 'accessor'].includes(sub.members.get(key)?.kind))) return false;
+    let target = info;
+    const previous = hoisted.get(hoistKey(info, key));
+    if (previous) {
+      const common = chain(previous).filter(up => chain(info).includes(up)).at(-1);
+      if (!common) return false;
+      target = common;
+    }
+    if (previous === target) return false;
+    hoisted.set(hoistKey(info, key), target);
+    own.get(target).add(key);
+    for (const declarer of [...declarers, ...(previous ? [previous] : [])]) unify(propertySlot(target, key), propertySlot(declarer, key));
+    changed = true;
+    return true;
+  }
+  // Whether every instance a receiver of these classes can be has assigned `key` by the end of
+  // its constructor chain.
+  const alwaysAssigned = (list, key) => list.length > 0
+    && list.every(info => [info, ...subclassesOf(info)].every(sub => definitelyAssigned(sub).has(key)));
+  const definiteReads = new Set();
 
   // Properties assigned by every run of the constructor chain before it returns: unconditional
   // top-level statements of each constructor. Others may be read before they are written, as
@@ -443,6 +597,16 @@ export function inferTypes(model, { seeds } = {}) {
     }
   }
 
+  // The facts of a name: a parameter, local, module variable, function or constructor.
+  function bindingFacts(symbol, node) {
+    const resolved = model.resolve(symbol);
+    const decl = resolved?.valueDeclaration;
+    if (resolved && classes.has(resolved)) return ['ctor:' + classes.get(resolved).order];
+    if (decl && (ts.isParameter(decl) || ts.isVariableDeclaration(decl))) return read(symbolSlot(resolved, decl));
+    if (decl && isFunctionNode(decl)) return [fnFact(decl)];
+    return checkerFacts(node);
+  }
+
   // ---- Expressions ----
   function typeOf(node, context) {
     node = strip(node);
@@ -463,18 +627,7 @@ export function inferTypes(model, { seeds } = {}) {
         return context.thisClasses.map(info => 'class:' + info.order);
       case K.Identifier: {
         if (node.text === 'undefined') return ['undefined'];
-        const symbol = checker.getSymbolAtLocation(node);
-        const resolved = model.resolve(symbol);
-        const decl = resolved?.valueDeclaration;
-        if (resolved && classes.has(resolved)) return ['ctor:' + classes.get(resolved).order];
-        if (decl && (ts.isParameter(decl) || ts.isVariableDeclaration(decl) && !model.variables.has(resolved))) {
-          return read(symbolSlot(resolved, decl));
-        }
-        if (decl && ts.isVariableDeclaration(decl) && model.variables.has(resolved)) {
-          return read(symbolSlot(resolved, decl));
-        }
-        if (decl && isFunctionNode(decl)) return ['fn:' + nodeId(decl)];
-        return checkerFacts(node);
+        return bindingFacts(checker.getSymbolAtLocation(node), node);
       }
       case K.ArrayLiteralExpression: {
         const element = elementSlot(node);
@@ -487,16 +640,34 @@ export function inferTypes(model, { seeds } = {}) {
         return ['array:' + element];
       }
       case K.ObjectLiteralExpression: {
+        const root = slot('rec:' + nodeId(node), 'record');
         for (const property of node.properties) {
-          if (ts.isPropertyAssignment(property)) typeOf(property.initializer, context);
+          const name = property.name;
+          const key = name && (ts.isIdentifier(name) || ts.isStringLiteral(name) || ts.isNumericLiteral(name)) ? name.text : undefined;
+          let value;
+          if (ts.isPropertyAssignment(property) && key !== undefined) value = typeOf(property.initializer, context);
+          else if (ts.isShorthandPropertyAssignment(property)) {
+            value = bindingFacts(checker.getShorthandAssignmentValueSymbol(property), property.name);
+          } else if (ts.isMethodDeclaration(property) && key !== undefined) {
+            walkFunction(property, []);
+            value = [fnFact(property)];
+          } else {
+            if (ts.isPropertyAssignment(property)) typeOf(property.initializer, context);
+            note(property, 'object literal member with a computed name, spread or accessor');
+            return [];
+          }
+          const info = recordInfo(root);
+          if (info.dict === undefined && !info.fields.has(key)) {
+            info.fields.set(key, slot(`field:${nodeId(property)}`, key));
+            changed = true;
+          }
+          add(info.dict ?? info.fields.get(key), value);
         }
-        const facts = checkerFacts(node);
-        if (!facts.length) note(node, 'object literal value');
-        return facts;
+        return ['record:' + find(root)];
       }
       case K.FunctionExpression: case K.ArrowFunction:
         walkFunction(node, ts.isArrowFunction(node) ? context.thisClasses : []);
-        return ['fn:' + nodeId(node)];
+        return [fnFact(node)];
       case K.PrefixUnaryExpression: {
         const operand = typeOf(node.operand, context);
         if (node.operator === K.ExclamationToken) return ['boolean'];
@@ -539,6 +710,10 @@ export function inferTypes(model, { seeds } = {}) {
           return model.inBounds(node) ? read(element) : [...read(element), 'undefined'];
         }
         if (object.includes('string')) return ['string', 'undefined'];
+        // A record read with a computed key is a dictionary; a missing key reads `undefined`.
+        if (recordsOf(object).length && index.every(fact => fact === 'string')) {
+          return recordsOf(object).flatMap(root => [...read(makeDictionary(root)), 'undefined']);
+        }
         note(node, 'element access on a value that is not an array');
         return [];
       }
@@ -607,7 +782,7 @@ export function inferTypes(model, { seeds } = {}) {
         }
         const owner = declaringClass(info, key);
         if (!owner) {
-          note(target, `property ${key} is not declared by class ${info.name}`);
+          if (!hoist(info, key, true)) note(target, `property ${key} is not declared by class ${info.name}`);
           continue;
         }
         add(propertySlot(owner, key), value);
@@ -617,14 +792,20 @@ export function inferTypes(model, { seeds } = {}) {
         const info = classByOrder.get(Number(fact.slice(5)));
         add(staticSlot(info, key), value);
       }
+      for (const root of recordsOf(receiver)) {
+        matched = true;
+        add(recordField(root, key), value);
+      }
       if (!matched) note(target, `assignment to property ${key} of an untyped value`);
       return;
     }
     if (ts.isElementAccessExpression(target)) {
       const object = typeOf(target.expression, context);
-      typeOf(target.argumentExpression, context);
+      const index = typeOf(target.argumentExpression, context);
       const element = arrayElement(object);
-      if (element !== undefined) add(element, value);
+      if (element === undefined && recordsOf(object).length && index.every(fact => fact === 'string')) {
+        for (const root of recordsOf(object)) add(makeDictionary(root), value);
+      } else if (element !== undefined) add(element, value);
       else note(target, 'element assignment to a value that is not an array');
       return;
     }
@@ -637,7 +818,7 @@ export function inferTypes(model, { seeds } = {}) {
     const symbol = model.valueAt(node);
     const decl = symbol?.valueDeclaration;
     if (symbol && classes.has(symbol)) return ['ctor:' + classes.get(symbol).order];
-    if (decl && isFunctionNode(decl)) return ['fn:' + nodeId(decl)];
+    if (decl && isFunctionNode(decl)) return [fnFact(decl)];
     if (decl && model.variables.has(symbol)) return read(symbolSlot(symbol, decl));
     const receiver = typeOf(node.expression, context);
     const result = [];
@@ -654,13 +835,25 @@ export function inferTypes(model, { seeds } = {}) {
         continue;
       }
       const owner = declaringClass(info, key);
-      if (owner) result.push(...read(propertySlot(owner, key)));
-      else note(node, `property ${key} is not declared by class ${info.name}`);
+      if (owner && hoisted.get(hoistKey(owner, key)) === owner) {
+        // A hoisted field: `undefined` unless every instance the receiver can be assigns it.
+        const facts = read(propertySlot(owner, key));
+        result.push(...facts);
+        if (!alwaysAssigned(classesOf(receiver), key)) result.push('undefined');
+        else if (!facts.includes('undefined')) definiteReads.add(node);
+        else definiteReads.delete(node);
+      } else if (owner) result.push(...read(propertySlot(owner, key)));
+      else if (!hoist(info, key)) note(node, `property ${key} is not declared by class ${info.name}`);
     }
     for (const fact of receiver.filter(f => f.startsWith('ctor:'))) {
       matched = true;
       const info = classByOrder.get(Number(fact.slice(5)));
       if (info.statics.has(key)) result.push(...read(staticSlot(info, key)));
+    }
+    for (const root of recordsOf(receiver)) {
+      matched = true;
+      result.push(...read(recordField(root, key)));
+      if (recordInfo(root).dict !== undefined) result.push('undefined');
     }
     if (key === 'length' && (receiver.includes('string') || arrayElement(receiver) !== undefined)) return ['number'];
     if (receiver.includes('string') && !matched) return builtinResult(stringType(), key);
@@ -716,11 +909,28 @@ export function inferTypes(model, { seeds } = {}) {
         for (const argument of node.arguments) typeOf(argument, context);
         return builtinResult(stringType(), key);
       }
+      // A function held by a record field, and `f.call(thisArg, ...args)` of a function value.
+      const held = recordsOf(receiver).flatMap(root => functionsOf(read(recordField(root, key))));
+      if (held.length) return callFunctions(held, node.arguments, context);
+      if (key === 'call' && functionsOf(receiver).length) return callFunctions(functionsOf(receiver), node.arguments.slice(1), context);
+    } else if (ts.isIdentifier(callee)) {
+      // A parameter or local holding a function value.
+      const held = functionsOf(typeOf(callee, context));
+      if (held.length) return callFunctions(held, node.arguments, context);
     }
     for (const argument of node.arguments) typeOf(argument, context);
     const facts = checkerFacts(node);
     if (!facts.length) note(node, 'call of an unresolved function');
     return facts;
+  }
+
+  function callFunctions(list, args, context) {
+    const result = [];
+    for (const fn of list) {
+      flowArguments(fn, args, context);
+      result.push(...read(returnSlot(fn)));
+    }
+    return result;
   }
 
   // ---- Statements ----
@@ -850,6 +1060,7 @@ export function inferTypes(model, { seeds } = {}) {
   for (changed = true; changed && rounds < 200; rounds++) {
     changed = false;
     failures.clear();
+    definiteReads.clear();
     for (const [root, kind] of roots) {
       if (kind === 'data') {
         add(propertySlot(declaringClass(root.info, root.member.key), root.member.key), initialFacts(root.member));
@@ -873,24 +1084,66 @@ export function inferTypes(model, { seeds } = {}) {
     return common;
   }
   const typeCache = new Map();
-  function typeOfSlot(id, classRef, stack = new Set()) {
+  function typeOfSlot(id, classRef, stack = new Set(), extra = []) {
     id = find(id);
     if (stack.has(id)) return { error: 'recursive array type' };
-    const list = read(id);
+    const list = [...new Set([...read(id), ...extra])];
     const has = fact => list.includes(fact);
     const empty = list.filter(fact => fact === 'null' || fact === 'undefined');
     const rest = list.filter(fact => fact !== 'null' && fact !== 'undefined');
     if (!list.length) return { error: 'no evidence' };
     if (has('null') && has('undefined')) return { error: 'both null and undefined' };
     const kinds = new Set(rest.map(fact => fact.replace(/:.*/u, '')));
-    if (kinds.has('fn') || kinds.has('method')) return { error: 'function value' };
+    if (kinds.has('method')) return { error: 'method value' };
     if (kinds.has('ctor')) return { error: 'constructor function value' };
     if (kinds.size > 1 || rest.filter(fact => PRIMITIVES.includes(fact)).length > 1) {
       return { error: 'conflicting types: ' + [...kinds].sort().join(' | ') };
     }
     let text;
-    if (!rest.length) {
-      text = empty[0];
+    const part = (slotId, what) => {
+      const result = typeOfSlot(slotId, classRef, stack);
+      if (result.error) throw new SlotError(`${what}: ${result.error}`);
+      return result.text;
+    };
+    stack.add(id);
+    try {
+      if (!rest.length) {
+        text = empty[0];
+      } else if (kinds.has('fn')) {
+        // A function value: its (unified) parameters and result.
+        const fn = functionsOf(rest)[0];
+        if (ts.isMethodDeclaration(fn) || usesThis(fn)) return { error: 'function value using `this`' };
+        const params = fn.parameters.map(parameter => {
+          if (!ts.isIdentifier(parameter.name) || parameter.dotDotDotToken) throw new SlotError('function value with a pattern or rest parameter');
+          const type = part(paramSlot(parameter), 'function parameter');
+          return `${parameter.name.text}: ${type}`;
+        });
+        const result = find(returnSlot(fn)) === id ? { error: 'recursive' } : typeOfSlot(returnSlot(fn), classRef, stack);
+        if (result.error && result.error !== 'no evidence') throw new SlotError('function result: ' + result.error);
+        const returns = result.error || result.text === 'undefined' ? 'void' : result.text;
+        text = `((${params.join(', ')}) => ${returns})`;
+      } else if (kinds.has('record')) {
+        const info = recordInfo(Number(rest[0].slice(7)));
+        // A missing key reads `undefined`, so the value type includes it.
+        if (info.dict !== undefined) text = `Record<string, ${part(info.dict, 'dictionary value').replace(/(?: \| undefined)?$/u, ' | undefined')}>`;
+        else {
+          if (!info.fields.size) return { error: 'empty object' };
+          const fields = [...info.fields].map(([key, field]) => {
+            const name = /^[A-Za-z_$][\w$]*$/u.test(key) ? key : JSON.stringify(key);
+            const type = part(field, `field ${key}`);
+            return info.optional.has(key) ? `${name}?: ${type.replace(/ \| undefined$/u, '')}` : `${name}: ${type}`;
+          });
+          text = `{ ${fields.join('; ')} }`;
+        }
+      }
+    } catch (error) {
+      if (error instanceof SlotError) return { error: error.message };
+      throw error;
+    } finally {
+      stack.delete(id);
+    }
+    if (text !== undefined) {
+      // already typed
     } else if (kinds.has('class')) {
       const common = lowestCommonClass(classesOf(rest));
       if (!common) return { error: 'unrelated classes' };
@@ -921,7 +1174,12 @@ export function inferTypes(model, { seeds } = {}) {
     variable: (declaration, classRef) => resultFor(symbolSlot(checker.getSymbolAtLocation(declaration.name), declaration), classRef),
     binding: (info, classRef) => resultFor(symbolSlot(info.symbol, info.declaration), classRef),
     result: (fn, classRef) => resultFor(returnSlot(fn), classRef),
-    property: (info, key, classRef) => resultFor(propertySlot(info, key), classRef),
+    // A hoisted field holds `undefined` until a subclass assigns it.
+    property: (info, key, classRef) => isHoisted(info, key) ? typeOfSlot(propertySlot(info, key), classRef, new Set(), ['undefined'])
+      : resultFor(propertySlot(info, key), classRef),
+    declaringClass,
+    isHoisted,
+    definiteReads,
     staticProperty: (info, key, classRef) => resultFor(staticSlot(info, key), classRef),
     ownProperties: info => [...own.get(info)].filter(key => declaringClass(info, key) === info
       && info.members.get(key)?.kind !== 'accessor' && info.members.get(key)?.kind !== 'method'),

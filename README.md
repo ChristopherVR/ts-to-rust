@@ -70,7 +70,14 @@ It then
    lowered.
 3. infers a type for every binding, parameter, property and function result (`src/infer.mjs`):
    a whole-program fixpoint over sets of facts (`number`, `string`, `boolean`, `null`,
-   `undefined`, instances of the package's classes, arrays of a unified element slot). Facts
+   `undefined`, regular expressions, instances of the package's classes, arrays of a unified
+   element slot, records of field slots, and function values). Plain object literals are
+   records: records flowing into one slot merge, and a field some of them lack is optional
+   (`{ name: string; prefix?: string }`); a record read or written with computed string keys is
+   a dictionary, `Record<string, T | undefined>` (a missing key reads `undefined`). A function
+   value has the function type of its parameter and result slots; functions flowing into one slot
+   share them, and calls through parameters, locals, record fields and `f.call(thisArg, ...)`
+   reach them (a non-arrow function using `this` is not a value). Facts
    come from literals, operators, `new`, the checker's own non-`any` types (including JSDoc) and
    the package's declaration file, matched to the JavaScript by export name (a declared class,
    or an interface with a same-named constructor variable). They flow through assignments,
@@ -78,7 +85,14 @@ It then
    through the receiver's classes (overrides share one signature). A property not assigned by
    every run of the constructor chain, and an element read not proved to be in bounds by its
    `for (i = 0; i < a.length; i++)` loop (with no change to `i` or `a` in the body), include
-   `undefined`, as in JavaScript. A slot whose facts have no single supported type (for example
+   `undefined`, as in JavaScript. A field declared only by subclasses (prototype data or a
+   constructor assignment), or written from outside its class (an expando such as
+   `map._owner = el`), and used through a base-typed handle is declared on the lowest base class
+   that needs it, as `T | undefined` with an `undefined` default: reading a property an object
+   lacks gives `undefined`. A read through a handle whose every possible class assigns the field
+   in its constructor chain is proved defined (`!`). Prototype data of a moved field is assigned
+   by the subclass constructor right after its base constructor, which must not read it.
+   Regular expression values are `RegExp`. A slot whose facts have no single supported type (for example
    both `null` and `undefined`, `number | string`, a function value, or no evidence) fails with
    that reason.
 4. lowers each reachable declaration (tree-shaken from the names the program imports) to a typed

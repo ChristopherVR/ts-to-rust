@@ -295,6 +295,108 @@ export function statics(): string {
   assert.doesNotMatch(generated, /detect|fn reg\b/u);
 });
 
+// Fields declared only by subclasses (prototype data or constructor assignments) and expandos
+// written from outside the class, read through base-typed handles.
+const tree = name => ({ [name]: {
+  'package.json': JSON.stringify({ name, version: '1.0.0', main: 'index.js', types: 'index.d.ts' }),
+  'index.d.ts': [
+    'export declare class Node { describe(): string; }',
+    'export declare class Element extends Node { constructor(name: string); }',
+    'export declare class Text extends Node { constructor(value: string); }',
+    'export declare function mark(node: Node, label: string): void;',
+    'export declare function label(node: Node): string;',
+    'export declare function name(element: Element): string;',
+  ].join('\n'),
+  'index.js': [
+    "'use strict';",
+    'function Node() {}',
+    'Node.prototype.describe = function () {',
+    "\treturn this.nodeName + ':' + this.nodeType + ':' + String(this.value);",
+    '};',
+    'function Element(name) {',
+    '\tthis.nodeName = name;',
+    '}',
+    'Element.prototype = Object.create(Node.prototype);',
+    'Element.prototype.nodeType = 1;',
+    'function Text(value) {',
+    '\tthis.value = value;',
+    '}',
+    'Text.prototype = Object.create(Node.prototype);',
+    'Text.prototype.nodeType = 3;',
+    "Text.prototype.nodeName = '#text';",
+    'function mark(node, label) {',
+    '\tnode.label = label;',
+    '}',
+    'function label(node) {',
+    "\treturn String(node.label);",
+    '}',
+    'function name(element) {',
+    '\treturn element.nodeName.toUpperCase();',
+    '}',
+    'module.exports = { Node: Node, Element: Element, Text: Text, mark: mark, label: label, name: name };',
+  ].join('\n'),
+} });
+
+test('subclass fields and expandos read through base handles match JavaScript', async t => {
+  await matchesNode(t, [tree('tree')], `
+import { Element, Text, mark, label, name } from 'tree';
+
+export function main(): string {
+  const e = new Element('a');
+  const x = new Text('hi');
+  mark(e, 'first');
+  return e.describe() + ' ' + x.describe() + ' ' + label(e) + ' ' + label(x) + ' ' + name(e);
+}
+`, ['--compile-package', 'tree']);
+});
+
+// Plain objects as records (an options object with an optional field) and dictionaries
+// (computed string keys), and function values passed as callbacks.
+const objects = name => ({ [name]: {
+  'package.json': JSON.stringify({ name, version: '1.0.0', main: 'index.js', types: 'index.d.ts' }),
+  'index.d.ts': 'export declare function run(): string;\n',
+  'index.js': [
+    "'use strict';",
+    'function describe(options) {',
+    "\tvar prefix = options.prefix ? options.prefix + ':' : '';",
+    '\treturn prefix + options.name;',
+    '}',
+    'function count(items, predicate) {',
+    '\tvar n = 0;',
+    '\tfor (var i = 0; i < items.length; i++) {',
+    '\t\tif (predicate(items[i])) n++;',
+    '\t}',
+    '\treturn n;',
+    '}',
+    'function index(words) {',
+    '\tvar map = {};',
+    '\tfor (var i = 0; i < words.length; i++) {',
+    '\t\tmap[words[i]] = i;',
+    '\t}',
+    '\treturn map;',
+    '}',
+    'function lookup(words, word) {',
+    '\tvar at = index(words)[word];',
+    '\treturn at === undefined ? -1 : at;',
+    '}',
+    'function run() {',
+    "\treturn describe({ name: 'a' }) + ' ' + describe({ name: 'b', prefix: 'x' }) + ' '",
+    '\t\t+ count([1, 5, 10], function (n) { return n > 2; }) + \' \' + lookup([\'p\', \'q\'], \'q\') + \' \' + lookup([\'p\'], \'z\');',
+    '}',
+    'exports.run = run;',
+  ].join('\n'),
+} });
+
+test('records, dictionaries and callbacks of untyped JavaScript match JavaScript', async t => {
+  await matchesNode(t, [objects('objects')], `
+import { run } from 'objects';
+
+export function main(): string {
+  return run();
+}
+`, ['--compile-package', 'objects']);
+});
+
 test('load-time code outside the evaluated subset fails closed', t => {
   const cases = [
     [{ 'index.js': 'var x = 1;\nif (Math.random() > 2) x = 2;\nexports.x = x;\n' }, 'x', /index\.js:2:5: unsupported top-level statement in a JavaScript module: the built-in member random/u],

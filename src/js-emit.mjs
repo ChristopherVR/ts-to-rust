@@ -270,8 +270,35 @@ export function emitPackage(model, types, rootNames, { errors } = {}) {
       const type = typed(inferred, info.decl, `property ${info.name}.${key}`);
       out.add(assigned.has(key) ? `  ${key}: ${type};\n` : `  ${key}: ${type} = undefined;\n`, info.decl.getStart(source));
     }
+    // Prototype data of a field hoisted onto a base class is assigned by the constructor instead
+    // (TypeScript classes cannot redeclare the field). That is the same value as long as no base
+    // constructor can read it first.
+    const prologue = [];
+    const movedUp = key => types.declaringClass(info, key) !== info && types.isHoisted(types.declaringClass(info, key), key);
     for (const [key, member] of info.members) {
-      if (member.kind !== 'data') continue;
+      if (member.kind !== 'data' || !movedUp(key)) continue;
+      for (let up = info.base; up; up = up.base) {
+        let reads = false;
+        (function visit(node) {
+          if (ts.isPropertyAccessExpression(node) && node.name.text === key || node.kind === K.ThisKeyword
+              && !(ts.isPropertyAccessExpression(node.parent) && ts.isBinaryExpression(node.parent.parent)
+                && node.parent.parent.left === node.parent && node.parent.parent.operatorToken.kind === K.EqualsToken)) reads = true;
+          ts.forEachChild(node, visit);
+        })(up.decl.body);
+        if (reads) jsFail(member.node, `${key} moves to a constructor field, but the base constructor ${up.name} may read it first`);
+      }
+      let value = member.constant?.text;
+      if (value === undefined) {
+        const edits = [];
+        collectEdits(member.init, edits, classRef, typed);
+        const text = new Output(source);
+        text.slice(member.init.getStart(source), member.init.end, edits);
+        value = text.text;
+      }
+      prologue.push(` this.${key} = ${value};`);
+    }
+    for (const [key, member] of info.members) {
+      if (member.kind !== 'data' || movedUp(key)) continue;
       const type = typed(types.property(info, key, classRef), member.node, `property ${info.name}.${key}`);
       emitInitializer(`  ${member.readonly ? 'readonly ' : ''}${key}: ${type} = `, member);
     }
@@ -310,6 +337,10 @@ export function emitPackage(model, types, rootNames, { errors } = {}) {
       const call = info.superCall.call;
       const end = call.arguments.length > 1 ? call.arguments[1].getStart(source) : call.arguments[0].end;
       edits.push({ pos: call.getStart(source), end, text: 'super(' });
+    }
+    if (prologue.length) {
+      const at = info.superCall ? info.superCall.statement.end : ctor.body.getStart(source) + 1;
+      edits.push({ pos: at, end: at, text: prologue.join(''), after: true });
     }
     out.add(`  constructor(${params.join(', ')}) `, ctor.getStart(source));
     bodyText(ctor, out, classRef, typed, edits);
@@ -363,6 +394,10 @@ export function emitPackage(model, types, rootNames, { errors } = {}) {
       if (ts.isVariableDeclarationList(node)) varList(node, edits, classRef, typed);
       // A read proved to be inside its array (see inBounds) is never `undefined`.
       if (ts.isElementAccessExpression(node) && !isWriteTarget(node) && model.inBounds(node)) {
+        edits.push({ pos: node.end, end: node.end, text: '!', after: true });
+      }
+      // A hoisted field read through a handle whose every instance has assigned it.
+      if (ts.isPropertyAccessExpression(node) && !isWriteTarget(node) && types.definiteReads.has(node)) {
         edits.push({ pos: node.end, end: node.end, text: '!', after: true });
       }
       if (ts.isIdentifier(node) && node.text === 'arguments' && !checker.getSymbolAtLocation(node)?.valueDeclaration) {
