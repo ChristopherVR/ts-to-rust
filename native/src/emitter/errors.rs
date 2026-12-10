@@ -250,7 +250,10 @@ impl Emitter<'_> {
             | Stmt::Rethrow { .. }
             | Stmt::Break
             | Stmt::Continue
-            | Stmt::Unreachable => true,
+            | Stmt::Unreachable
+            | Stmt::Expr {
+                value: Expr::Diverge { .. },
+            } => true,
             Stmt::If {
                 yes, no: Some(no), ..
             } => self.leaves(yes) && self.leaves(no),

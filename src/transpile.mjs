@@ -708,6 +708,8 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
   // optional, or `undefined` into an optional.
   function coerce(value, target, node) {
     if (value.type === target) return value.ir;
+    // A call that never returns has every type (Rust's `!`).
+    if (value.type === 'never') return { kind: 'diverge', value: value.ir, type: target };
     if (target === 'unit' && value.type === 'undefined' && !value.null) return UNIT;
     if (target === 'nullunit' && value.type === 'undefined' && value.null) return UNIT;
     if (value.type === 'unit') value = { type: 'undefined', ir: null };
@@ -1166,8 +1168,11 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
     });
     const signature = checker.getSignatureFromDeclaration(implementation);
     const returned = signature && checker.getReturnTypeOfSignature(signature);
-    const result = returned && (returned.flags & ts.TypeFlags.Void ? 'void' : ownedType(returned));
-    if (hasFn(result)) fail(implementation.type ?? implementation, 'returning a function value (closure) is unsupported');
+    // A function that never returns (`never`: it always throws or loops forever) has an
+    // uninhabited result, `Infallible`.
+    const result = returned && (returned.flags & ts.TypeFlags.Void ? 'void' : returned.flags & ts.TypeFlags.Never ? 'never'
+      : ownedType(returned));
+    if (hasFn(result) && !fnOf(definedOf(result) ?? result)) fail(implementation.type ?? implementation, 'returning a function value (closure) is unsupported');
     if (!result || result === 'bytes' || result === 'dataview') {
       fail(implementation.type ?? implementation, 'unsupported result type: ' + (returned ? unsupportedType(returned) : 'unknown'));
     }
@@ -4761,6 +4766,8 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
       if (call.ir.kind !== 'call' && call.ir.kind !== 'invoke' && call.ir.kind !== 'mutate' && call.ir.kind !== 'arraypop') {
         fail(update, 'only calls to module functions can be statements');
       }
+      // A call that never returns (it always throws): control does not continue.
+      if (call.type === 'never') return [{ kind: 'expr', value: { kind: 'diverge', value: call.ir, type: 'void' } }];
       return [{ kind: 'expr', value: call.ir }];
     }
     if (!ts.isBinaryExpression(update)) fail(statement, 'unsupported statement: ' + K[statement.kind]);

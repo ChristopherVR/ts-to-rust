@@ -625,6 +625,13 @@ pub(crate) enum Expr {
     MapValues {
         input: Box<Expr>,
     },
+    /// A call of a function that never returns, used where a value of type `type` (or, as a
+    /// statement, nothing) is expected: Rust's `match call {}` of the `Infallible` result.
+    Diverge {
+        value: Box<Expr>,
+        #[serde(rename = "type")]
+        ty: Scalar,
+    },
     /// `[...bytes]` or `Array.from(bytes)` of a typed array: a fresh number array.
     TypedToArray {
         input: Box<Expr>,

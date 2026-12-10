@@ -805,6 +805,9 @@ impl<'m> Emitter<'m> {
                         "::core::result::Result<{result}, self::{}::TextDecodeError>",
                         self.decode_module()
                     )
+                } else if *result == Scalar::never() {
+                    // A function that never returns and cannot throw loops forever.
+                    "!".to_owned()
                 } else {
                     result.to_string()
                 };
@@ -1335,6 +1338,7 @@ impl<'m> Emitter<'m> {
                         | Expr::Invoke { .. }
                         | Expr::Mutate { .. }
                         | Expr::ArrayPop { .. }
+                        | Expr::Diverge { .. }
                 ) {
                     return invalid("only calls can be statements");
                 }
@@ -4167,6 +4171,26 @@ impl<'m> Emitter<'m> {
                     return invalid(format!("an array of {element} is unsupported"));
                 };
                 (array, format!("{map}.{method}()"))
+            }
+            Expr::Diverge { value, ty } => {
+                let fallible = match &**value {
+                    Expr::Call { name, .. } => self.fallible.contains(name.as_str()),
+                    _ => return invalid("only a call that never returns diverges"),
+                };
+                let value = self.expression(value, scope)?;
+                if value.ty != Scalar::never() {
+                    return invalid(format!(
+                        "only a call that never returns diverges, got {}",
+                        value.ty
+                    ));
+                }
+                // A fallible call gives `Infallible` once `?` propagates its error; an
+                // infallible one returns `!` itself.
+                if fallible {
+                    (*ty, format!("match {} {{}}", value.rust))
+                } else {
+                    (*ty, value.rust)
+                }
             }
             Expr::TypedToArray { input } => {
                 let ty = self.expression_type(input, scope)?;

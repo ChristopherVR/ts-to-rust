@@ -49,6 +49,8 @@ enum Def {
     /// A function type's parameter that functions of the type change in place: the caller
     /// lends a collection it owns mutably.
     Mut(Scalar),
+    /// The result of a function that never returns (TypeScript's `never`): `Infallible`.
+    Never,
 }
 
 /// The element kind of an owned typed array.
@@ -127,7 +129,7 @@ impl Scalar {
             Def::Optional(inner) if !matches!(inner.def(), Def::Optional(_)) => {
                 Some(Self::intern(Def::Optional(value)))
             }
-            Def::Optional(_) | Def::Bytes | Def::DataView | Def::Void => None,
+            Def::Optional(_) | Def::Bytes | Def::DataView | Def::Void | Def::Never => None,
             _ => Some(Self::intern(Def::Optional(value))),
         }
     }
@@ -159,6 +161,11 @@ impl Scalar {
 
     pub(crate) fn unit() -> Self {
         Self::intern(Def::Unit)
+    }
+
+    /// The uninhabited result of a function that never returns.
+    pub(crate) fn never() -> Self {
+        Self::intern(Def::Never)
     }
 
     pub(crate) fn bigint() -> Self {
@@ -392,6 +399,7 @@ impl Scalar {
                 | Def::Unit
                 | Def::Symbol
                 | Def::Mut(_)
+                | Def::Never
         ) && self != Self::OptionalNumber
             && self.defined() != Some(Self::Bool)
             && !matches!(
@@ -439,6 +447,7 @@ impl Scalar {
             "typed<i32>" => Self::typed_of(Typed::I32),
             "typed<view>" => Self::typed_of(Typed::View),
             "void" => Self::Void,
+            "never" => Self::intern(Def::Never),
             "unit" | "nullunit" => Self::unit(),
             "symbol" => Self::symbol(),
             _ => {
@@ -521,6 +530,7 @@ impl fmt::Display for Scalar {
             Def::BigInt => f.write_str("i128"),
             Def::Symbol => f.write_str("self::__tsr_symbol::Symbol"),
             Def::Mut(inner) => write!(f, "&mut {inner}"),
+            Def::Never => f.write_str("::core::convert::Infallible"),
         }
     }
 }

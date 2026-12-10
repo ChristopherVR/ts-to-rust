@@ -590,6 +590,7 @@ impl<'a> Effects<'a> {
             | Expr::MapKeys { input: value }
             | Expr::MapValues { input: value }
             | Expr::TypedToArray { input: value }
+            | Expr::Diverge { value, .. }
             | Expr::NumberText { value }
             | Expr::NumberRadix { value, .. }
             | Expr::NumberTest { value, .. }
