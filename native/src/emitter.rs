@@ -5432,6 +5432,10 @@ pub mod __tsr_error {
 
 /// An expression that builds a new array or dictionary, which a local may own outright.
 fn is_fresh(value: &Expr) -> bool {
+    // `a ?? b` of two fresh values is one of them.
+    if let Expr::ByteFallback { left, right } = value {
+        return is_fresh(left) && is_fresh(right);
+    }
     matches!(
         value,
         Expr::Copy { .. }
