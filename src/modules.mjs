@@ -49,9 +49,9 @@ export function discoverModules(source, program, project, allowPackages, fail, c
       if (!require && target.fileName.endsWith('.cts')) {
         reject('ESM loading of CommonJS is unsupported; use a static TypeScript import = require');
       }
-      if (pending.has(target)) fail(specifier, 'cyclic value imports/re-exports are unsupported: ' + name);
       dependencies.set(specifier, target);
-      visit(target);
+      if (pending.has(target)) cycle(target);
+      else visit(target);
       return;
     }
     if (target && isCompiledPackageFile(target)) {
@@ -80,15 +80,94 @@ export function discoverModules(source, program, project, allowPackages, fail, c
     if (!require && target.fileName.endsWith('.cts')) {
       reject('ESM loading of CommonJS is unsupported; use a static TypeScript import = require');
     }
-    if (pending.has(target)) fail(specifier, 'cyclic value imports/re-exports are unsupported: ' + name);
     dependencies.set(specifier, target);
-    visit(target);
+    if (pending.has(target) && (require || target.fileName.endsWith('.cts'))) {
+      // `require` of a module still loading returns its partial exports object.
+      fail(specifier, 'cyclic value imports through CommonJS require are unsupported: ' + name);
+    }
+    if (pending.has(target)) cycle(target);
+    else visit(target);
+  }
+
+  // Import cycles. ES modules allow them: a module's bindings exist before it runs, and a
+  // reference to a binding of a module that has not run yet throws (TDZ). Compiled modules
+  // have no load-time order (functions are items, module data is built on first use), so a
+  // cycle compiles exactly when no module of it reads a binding of another module of the
+  // cycle while it loads: functions may call each other freely.
+  const stack = [];
+  const component = new Map();
+  function cycle(target) {
+    const members = stack.slice(stack.indexOf(target));
+    const merged = new Set(members.flatMap(member => [...(component.get(member) ?? [member])]));
+    for (const member of merged) component.set(member, merged);
+  }
+
+  // Fails at the first load-time reference from `module` to a binding of another module of its
+  // cycle: in top-level code, variable initializers (a function or arrow initializer is not
+  // run), class heritage and static members, reached through the module's own functions and
+  // classes that load-time code mentions.
+  function checkCycle(module, members) {
+    const seen = new Set();
+    const importedFrom = symbol => {
+      const declaration = symbol?.declarations?.[0];
+      let statement = declaration;
+      while (statement && !ts.isImportDeclaration(statement) && !ts.isImportEqualsDeclaration(statement)) statement = statement.parent;
+      if (!statement) return undefined;
+      const specifier = ts.isImportDeclaration(statement) ? statement.moduleSpecifier : statement.moduleReference.expression;
+      const target = dependencies.get(specifier);
+      return target && members.has(target) && target !== module ? specifier.text : undefined;
+    };
+    function scan(node) {
+      if (ts.isTypeNode(node) || ts.isInterfaceDeclaration(node) || ts.isTypeAliasDeclaration(node)) return;
+      if (ts.isIdentifier(node)) {
+        const symbol = checker.getSymbolAtLocation(node);
+        const from = symbol && symbol.flags & ts.SymbolFlags.Alias && importedFrom(symbol);
+        if (from) {
+          fail(node, `module initialization reads ${node.text} from ${from}, which is part of an import cycle and may not be initialized yet (a TDZ error in JavaScript); cyclic imports are supported when only functions use them`);
+        }
+        // The module's own functions and classes run (or are defined) with this code.
+        for (const declaration of symbol?.declarations ?? []) {
+          if (declaration.getSourceFile() !== module || seen.has(declaration)) continue;
+          if (ts.isFunctionDeclaration(declaration) || ts.isClassDeclaration(declaration)
+              || ts.isVariableDeclaration(declaration) && declaration.initializer && ts.isFunctionLike(declaration.initializer)) {
+            seen.add(declaration);
+            scan(declaration);
+          }
+        }
+        return;
+      }
+      ts.forEachChild(node, scan);
+    }
+    for (const statement of module.statements) {
+      if (ts.isImportDeclaration(statement) || ts.isImportEqualsDeclaration(statement) || ts.isExportDeclaration(statement)
+          || ts.isFunctionDeclaration(statement) || typeOnlyStatement(statement)) continue;
+      if (ts.isVariableStatement(statement)) {
+        for (const declaration of statement.declarationList.declarations) {
+          const init = declaration.initializer;
+          if (init && !(ts.isArrowFunction(init) || ts.isFunctionExpression(init))) scan(init);
+        }
+        continue;
+      }
+      if (ts.isClassDeclaration(statement)) {
+        for (const clause of statement.heritageClauses ?? []) {
+          if (clause.token === K.ExtendsKeyword) clause.types.forEach(type => scan(type.expression));
+        }
+        for (const member of statement.members) {
+          const isStatic = ts.isClassStaticBlockDeclaration(member) || member.modifiers?.some(m => m.kind === K.StaticKeyword);
+          if (member.name && ts.isComputedPropertyName(member.name)) scan(member.name);
+          if (isStatic && (ts.isPropertyDeclaration(member) || ts.isClassStaticBlockDeclaration(member))) scan(member);
+        }
+        continue;
+      }
+      scan(statement);
+    }
   }
 
   function visit(module) {
     if (numbers.has(module)) return;
     numbers.set(module, numbers.size);
     pending.add(module);
+    stack.push(module);
     for (const statement of module.statements) {
       if (ts.isImportEqualsDeclaration(statement)) {
         if (statement.isTypeOnly) continue;
@@ -121,9 +200,11 @@ export function discoverModules(source, program, project, allowPackages, fail, c
       }
     }
     pending.delete(module);
+    stack.pop();
   }
 
   visit(source);
+  for (const [module, members] of component) checkCycle(module, members);
   return { numbers, namespaceImports, dependencies };
 }
 

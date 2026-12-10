@@ -182,11 +182,12 @@ test('rejects side effects on requested barrels, effects-only imports and value 
   result = compile(dir, 'entry.ts');
   assert.equal(result.status, 1);
   assert.match(result.stderr, /side-effect-only imports are unsupported/);
-  writeFileSync(join(dir, 'entry.ts'), "import { next } from './cycle';\nexport function origin(): number { return next(); }\n");
-  writeFileSync(join(dir, 'cycle.ts'), "import { origin } from './entry';\nexport function next(): number { return origin(); }\n");
+  // A cycle whose module reads another's binding while loading (a TDZ error in JavaScript).
+  writeFileSync(join(dir, 'entry.ts'), "import { next } from './cycle';\nexport const BASE = 1;\nexport function origin(): number { return next(); }\n");
+  writeFileSync(join(dir, 'cycle.ts'), "import { BASE } from './entry';\nconst START = BASE + 1;\nexport function next(): number { return START; }\n");
   result = compile(dir, 'entry.ts');
   assert.equal(result.status, 1);
-  assert.match(result.stderr, /cyclic value imports\/re-exports are unsupported/);
+  assert.match(result.stderr, /part of an import cycle/);
 });
 
 test('analyzer directly validates the resolved graph and omits explicit type-only exports from IR', t => {

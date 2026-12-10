@@ -113,7 +113,7 @@ test('unsupported CommonJS initialization and ESM interop fail without overwriti
     { root: 'entry.cts', files: {
       'entry.cts': "import nested = require('./nested.cjs'); export const ok = 1;",
       'nested.cts': "import entry = require('./entry.cjs'); export const value = 7;",
-    }, error: /cyclic value imports/u },
+    }, error: /cyclic value imports through CommonJS/u },
   ];
   for (const [index, { root: entry, files, error }] of cases.entries()) {
     await t.test(String(index + 1), child => {
