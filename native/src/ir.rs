@@ -7,7 +7,74 @@ pub(crate) struct Module {
     pub version: u32,
     #[serde(default)]
     pub records: Vec<Record>,
+    #[serde(default)]
+    pub regexes: Vec<RegexProgram>,
     pub items: Vec<Item>,
+}
+
+/// A compiled regular expression literal (see src/regex.mjs and native/src/regex.rs).
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+pub(crate) struct RegexProgram {
+    pub global: bool,
+    pub sticky: bool,
+    pub unicode: bool,
+    pub multiline: bool,
+    pub extra_word: bool,
+    pub groups: usize,
+    pub names: Vec<(String, usize)>,
+    pub node: RegexNode,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(tag = "t", rename_all = "lowercase", deny_unknown_fields)]
+pub(crate) enum RegexNode {
+    Set {
+        ranges: Vec<(u32, u32)>,
+    },
+    Seq {
+        items: Vec<RegexNode>,
+    },
+    Alt {
+        items: Vec<RegexNode>,
+    },
+    Group {
+        index: usize,
+        body: Box<RegexNode>,
+    },
+    Repeat {
+        min: u32,
+        max: Option<u32>,
+        greedy: bool,
+        first: usize,
+        count: usize,
+        body: Box<RegexNode>,
+    },
+    Start,
+    End,
+    Wordb {
+        negate: bool,
+    },
+    Look {
+        ahead: bool,
+        negate: bool,
+        body: Box<RegexNode>,
+    },
+    Backref {
+        index: usize,
+    },
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq)]
+#[serde(rename_all = "lowercase")]
+pub(crate) enum RegexOp {
+    Test,
+    Search,
+    Replace,
+    Split,
+    MatchGlobal,
+    Exec,
+    MatchAll,
 }
 
 pub(crate) use crate::types::Scalar;
@@ -226,6 +293,37 @@ pub(crate) enum Expr {
         #[serde(rename = "type")]
         ty: Scalar,
         fields: Vec<Expr>,
+    },
+    /// A regular expression operation on a string: `regex` indexes the module's programs.
+    RegexCall {
+        op: RegexOp,
+        regex: usize,
+        input: Box<Expr>,
+        #[serde(default)]
+        args: Vec<Expr>,
+    },
+    /// `items.join(separator)` on a string or number array.
+    ArrayJoin {
+        input: Box<Expr>,
+        separator: Box<Expr>,
+    },
+    /// `match[index]`: a capture, `undefined` when it did not take part.
+    MatchGet {
+        input: Box<Expr>,
+        index: usize,
+    },
+    /// `match.index`.
+    MatchIndex {
+        input: Box<Expr>,
+    },
+    /// `match.length`.
+    MatchLength {
+        input: Box<Expr>,
+    },
+    /// `match.groups.name`.
+    MatchGroup {
+        input: Box<Expr>,
+        name: String,
     },
     /// An object literal used as a string-keyed dictionary.
     DictLiteral {

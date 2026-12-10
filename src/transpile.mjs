@@ -1,6 +1,7 @@
 import { dirname } from 'node:path';
 import ts from 'typescript';
 import { discoverModules, typeOnlyStatement } from './modules.mjs';
+import { alwaysCaptured, compileRegex, RegexError } from './regex.mjs';
 
 const K = ts.SyntaxKind;
 const NAME = /^[A-Za-z_][A-Za-z0-9_]*$/u;
@@ -316,7 +317,11 @@ export function analyzeSource(source, program, project, { allowPackages = [] } =
       return element && !definedOf(element) && element !== 'bytes' && element !== 'dataview' ? arrayOf(element) : undefined;
     }
     if (type.isUnion()) {
-      const defined = type.types.filter(part => !(part.flags & F.Undefined));
+      // `T | null` and `T | undefined` are both optional; a type with both empty values is not.
+      if (type.types.some(part => part.flags & F.Null) && type.types.some(part => part.flags & F.Undefined)) {
+        return undefined;
+      }
+      const defined = type.types.filter(part => !(part.flags & (F.Undefined | F.Null)));
       if (defined.length > 1 && defined.every(part => part.flags & F.Object && !checker.isArrayType(part)
           && !checker.isTupleType(part))) {
         const record = unionRecordType(type, defined);
@@ -336,6 +341,10 @@ export function analyzeSource(source, program, project, { allowPackages = [] } =
       // `Record<string, T>` and `{ [key: string]: T }`: a string-keyed dictionary.
       const value = valueType(indexes[0].type);
       return value && value !== 'bytes' && value !== 'dataview' ? `dict<${value}>` : undefined;
+    }
+    if (['RegExpExecArray', 'RegExpMatchArray'].includes(type.symbol?.name ?? type.aliasSymbol?.name)
+        && (type.symbol ?? type.aliasSymbol).declarations?.every(decl => program.isSourceFileDefaultLibrary(decl.getSourceFile()))) {
+      return 'match';
     }
     const bytes = type.symbol?.name;
     if ((bytes === 'Uint8Array' || bytes === 'DataView') && type.symbol.declarations?.every(
@@ -428,8 +437,20 @@ export function analyzeSource(source, program, project, { allowPackages = [] } =
     return checker.typeToString(type).slice(0, 80);
   }
 
+  // Whether a checked type admits `undefined` or `null`.
+  function mayBeEmpty(type) {
+    const empty = ts.TypeFlags.Undefined | ts.TypeFlags.Null;
+    return Boolean(type.flags & empty) || (type.isUnion() && type.types.some(part => part.flags & empty));
+  }
+
+  function stripParens(node) {
+    while (ts.isParenthesizedExpression(node)) node = node.expression;
+    return node;
+  }
+
   function isUndefined(node) {
     while (ts.isParenthesizedExpression(node)) node = node.expression;
+    if (node.kind === K.NullKeyword) return true;
     if (!ts.isIdentifier(node) || node.text !== 'undefined') return false;
     // The checker's global `undefined` has no declarations; a user binding of that name does.
     const symbol = checker.getSymbolAtLocation(node);
@@ -523,7 +544,10 @@ export function analyzeSource(source, program, project, { allowPackages = [] } =
           }
           const name = moduleBindingName(declaration.name);
           const binding = { declaration, name, module, exported: publicBinding };
-          if (isDataInitializer(declaration.initializer) || isComposite(declaration)) {
+          if (declaration.initializer && ts.isRegularExpressionLiteral(stripAssertions(declaration.initializer))) {
+            // A regex constant has no Rust value; its uses compile to calls on a static program.
+            binding.regex = true;
+          } else if (isDataInitializer(declaration.initializer) || isComposite(declaration)) {
             const type = valueType(checker.getTypeAtLocation(declaration.name));
             if (!type || ['f64', 'bool', 'text', 'bytes', 'dataview'].includes(type)) {
               fail(declaration, 'unsupported module constant type: ' + typeName(checker.getTypeAtLocation(declaration.name)));
@@ -619,7 +643,7 @@ export function analyzeSource(source, program, project, { allowPackages = [] } =
     Object.assign(binding, literal);
     return binding;
   }
-  for (const binding of constants.values()) if (!binding.data) checkedConstant(binding);
+  for (const binding of constants.values()) if (!binding.data && !binding.regex) checkedConstant(binding);
 
   function targetSymbol(node) {
     if (ts.isIdentifier(node)) {
@@ -637,6 +661,14 @@ export function analyzeSource(source, program, project, { allowPackages = [] } =
   }
 
   function expression(node, locals) {
+    if (ts.isCallExpression(node)) {
+      const lowered = regexCall(node, locals);
+      if (lowered) return lowered;
+    }
+    if (ts.isElementAccessExpression(node) || ts.isPropertyAccessExpression(node)) {
+      const lowered = matchRead(node, locals);
+      if (lowered) return lowered;
+    }
     function pair(left, right, type, operator, result = type) {
       if (left.type !== type || right.type !== type) fail(node, 'unsupported operand types for ' + operator);
       return { type: result, ir: { kind: 'binary', op: operator, left: left.ir, right: right.ir } };
@@ -764,10 +796,9 @@ export function analyzeSource(source, program, project, { allowPackages = [] } =
         const read = { type: local.type, ir: { kind: 'variable', name: local.name } };
         // TypeScript proved this read of an optional local is defined (for example after an
         // `=== undefined` early return). Trust only narrowing of a declared `T | undefined`.
-        if (definedOf(local.type) && ts.isIdentifier(node)
-            && valueType(checker.getTypeOfSymbol(symbol)) === local.type) {
-          const narrowed = valueType(checker.getTypeAtLocation(node));
-          if (narrowed === definedOf(local.type)) return { type: narrowed, ir: { kind: 'unwrap', value: read.ir } };
+        if (definedOf(local.type) && ts.isIdentifier(node) && mayBeEmpty(checker.getTypeOfSymbol(symbol))
+            && !mayBeEmpty(checker.getTypeAtLocation(node))) {
+          return { type: definedOf(local.type), ir: { kind: 'unwrap', value: read.ir } };
         }
         return read;
       }
@@ -830,14 +861,28 @@ export function analyzeSource(source, program, project, { allowPackages = [] } =
       if (node.operator === K.TildeToken && arg.type === 'f64') return { type: arg.type, ir: { kind: 'unary', op: '~', value: arg.ir } };
       fail(node, 'unsupported unary operator or coercion');
     }
-    if (ts.isBinaryExpression(node) && strictEquality.has(node.operatorToken.kind)
+    const loose = node => ts.isBinaryExpression(node)
+      && (node.operatorToken.kind === K.EqualsEqualsToken || node.operatorToken.kind === K.ExclamationEqualsToken);
+    if (ts.isBinaryExpression(node) && (strictEquality.has(node.operatorToken.kind) || loose(node))
         && (isUndefined(node.left) || isUndefined(node.right))) {
-      const value = expression(isUndefined(node.left) ? node.right : node.left, locals);
+      const empty = isUndefined(node.left) ? node.left : node.right;
+      const operand = empty === node.left ? node.right : node.left;
+      const value = expression(operand, locals);
       if (!definedOf(value.type)) {
-        fail(node, 'only an optional value can be compared with undefined');
+        fail(node, 'only an optional value can be compared with undefined or null');
       }
-      return { type: 'bool', ir: { kind: 'isundefined', value: value.ir,
-        negate: node.operatorToken.kind === K.ExclamationEqualsEqualsToken } };
+      // `=== null` never holds for a `T | undefined` value (nor `=== undefined` for `T | null`).
+      if (!loose(node)) {
+        const flag = stripParens(empty).kind === K.NullKeyword ? ts.TypeFlags.Null : ts.TypeFlags.Undefined;
+        const declared = checker.getTypeAtLocation(operand);
+        const parts = declared.isUnion() ? declared.types : [declared];
+        if (!parts.some(part => part.flags & flag)) {
+          fail(node, 'comparison with the other empty value (null versus undefined) is unsupported');
+        }
+      }
+      const negate = node.operatorToken.kind === K.ExclamationEqualsEqualsToken
+        || node.operatorToken.kind === K.ExclamationEqualsToken;
+      return { type: 'bool', ir: { kind: 'isundefined', value: value.ir, negate } };
     }
     if (ts.isBinaryExpression(node)) {
       const left = expression(node.left, locals);
@@ -849,6 +894,8 @@ export function analyzeSource(source, program, project, { allowPackages = [] } =
       if (arithmetic.has(operator)) return pair(left, right, 'f64', arithmetic.get(operator));
       if (bitwise.has(operator)) return pair(left, right, 'f64', bitwise.get(operator));
       if (comparison.has(operator)) return pair(left, right, 'f64', comparison.get(operator), 'bool');
+      // A left side that can never be undefined or null is the result; the right never runs.
+      if (operator === K.QuestionQuestionToken && !definedOf(left.type) && left.type !== 'undefined') return left;
       if (operator === K.QuestionQuestionToken && definedOf(left.type) && right.type === left.type) {
         return { type: left.type, ir: { kind: 'bytefallback', left: left.ir, right: right.ir } };
       }
@@ -959,6 +1006,149 @@ export function analyzeSource(source, program, project, { allowPackages = [] } =
     fail(node, 'unsupported expression: ' + K[node.kind]);
   }
 
+  // Regular expressions: a literal, or a `const` bound to one. `fresh` means a new object (with
+  // lastIndex 0) on every evaluation. Shared regexes stay stateless because `test`/`exec`
+  // (the only operations that leave lastIndex non-zero) are refused on shared g/y regexes.
+  const regexPrograms = [];
+  const regexIds = new Map();
+  function regexOf(node) {
+    node = stripAssertions(node);
+    let literal = node;
+    let fresh = true;
+    if (ts.isIdentifier(node)) {
+      const declaration = canonical(checker.getSymbolAtLocation(node))?.valueDeclaration;
+      if (!declaration || !ts.isVariableDeclaration(declaration) || !declaration.initializer
+          || !(ts.getCombinedNodeFlags(declaration) & ts.NodeFlags.Const)) return undefined;
+      literal = stripAssertions(declaration.initializer);
+      fresh = false;
+    }
+    if (!ts.isRegularExpressionLiteral(literal)) return undefined;
+    if (!regexIds.has(literal)) {
+      const text = literal.text;
+      const end = text.lastIndexOf('/');
+      let program;
+      try {
+        program = compileRegex(text.slice(1, end), text.slice(end + 1));
+      } catch (error) {
+        if (error instanceof RegexError) fail(literal, error.message);
+        throw error;
+      }
+      regexIds.set(literal, regexPrograms.length);
+      regexPrograms.push(program);
+    }
+    const id = regexIds.get(literal);
+    return { id, program: regexPrograms[id], fresh };
+  }
+
+  function regexCall(node, locals) {
+    const target = node.expression;
+    if (!ts.isPropertyAccessExpression(target) || target.questionDotToken) return undefined;
+    const name = target.name.text;
+    if (name === 'join' && node.arguments.length <= 1) {
+      const items = expression(target.expression, locals);
+      if (items.type === arrayOf('text') || items.type === arrayOf('f64')) {
+        const separator = node.arguments.length ? expression(node.arguments[0], locals)
+          : { type: 'text', ir: { kind: 'textliteral', units: [44] } };
+        if (separator.type !== 'text') fail(node, 'join separator must be a string');
+        return { type: 'text', ir: { kind: 'arrayjoin', input: items.ir, separator: separator.ir } };
+      }
+    }
+    const text = (argument) => {
+      const value = expression(argument, locals);
+      if (value.type !== 'text') fail(argument, 'expected a string');
+      return value.ir;
+    };
+    const stateful = (regex, what) => {
+      if ((regex.program.global || regex.program.sticky) && !regex.fresh) {
+        fail(node, `${what} on a shared global or sticky regex depends on its lastIndex state; unsupported`);
+      }
+    };
+    const call = (op, regex, input, args = []) => ({ kind: 'regexcall', op, regex: regex.id, input, args });
+    const receiverRegex = regexOf(target.expression);
+    if (receiverRegex && (name === 'test' || name === 'exec') && node.arguments.length === 1) {
+      stateful(receiverRegex, name);
+      const input = text(node.arguments[0]);
+      if (name === 'test') return { type: 'bool', ir: call('test', receiverRegex, input) };
+      if (receiverRegex.program.global || receiverRegex.program.sticky) {
+        fail(node, 'exec on a global or sticky regex literal is unsupported');
+      }
+      return { type: optionalOf('match'), ir: call('exec', receiverRegex, input) };
+    }
+    const regex = node.arguments.length ? regexOf(node.arguments[0]) : undefined;
+    if (!regex) return undefined;
+    const input = text(target.expression);
+    const { program } = regex;
+    switch (name) {
+      case 'search':
+        if (node.arguments.length !== 1) break;
+        return { type: 'f64', ir: call('search', regex, input) };
+      case 'replace':
+      case 'replaceAll': {
+        if (node.arguments.length !== 2) break;
+        if (name === 'replaceAll' && !program.global) fail(node, 'replaceAll requires a global regex (a TypeError in JavaScript)');
+        if (program.sticky && !program.global) stateful(regex, 'sticky replace');
+        if (ts.isArrowFunction(node.arguments[1]) || ts.isFunctionExpression(node.arguments[1])) {
+          fail(node.arguments[1], 'only string replacements are supported, not functions');
+        }
+        const replacement = expression(node.arguments[1], locals);
+        if (replacement.type !== 'text') fail(node.arguments[1], 'only string replacements are supported, not functions');
+        return { type: 'text', ir: call('replace', regex, input, [replacement.ir]) };
+      }
+      case 'split': {
+        if (node.arguments.length > 2) break;
+        const always = alwaysCaptured(program);
+        for (let group = 1; group <= program.groups; group++) {
+          if (!always.has(group)) fail(node, 'split with a capture group that may not take part (undefined elements) is unsupported');
+        }
+        const args = node.arguments.length === 2 ? [expression(node.arguments[1], locals)] : [];
+        if (args.some(arg => arg.type !== 'f64')) fail(node, 'split limit must be a number');
+        return { type: arrayOf('text'), ir: call('split', regex, input, args.map(arg => arg.ir)) };
+      }
+      case 'match':
+        if (node.arguments.length !== 1) break;
+        if (program.global) return { type: optionalOf(arrayOf('text')), ir: call('matchglobal', regex, input) };
+        if (program.sticky) stateful(regex, 'sticky match');
+        return { type: optionalOf('match'), ir: call('exec', regex, input) };
+      case 'matchAll':
+        if (node.arguments.length !== 1) break;
+        if (!program.global) fail(node, 'matchAll requires a global regex (a TypeError in JavaScript)');
+        return { type: arrayOf('match'), ir: call('matchall', regex, input) };
+      default:
+    }
+    fail(node, 'unsupported regular expression call: ' + name);
+  }
+
+  // Reads of a regex match: m[n], m.index, m.length, m.groups.name (with ?. or !).
+  function matchRead(node, locals) {
+    const typed = (type, ir) => {
+      const wanted = valueType(checker.getTypeAtLocation(node));
+      if (wanted === definedOf(type)) return { type: wanted, ir: { kind: 'unwrap', value: ir } };
+      if (wanted && wanted !== type) return { type: wanted, ir: coerce({ type, ir }, wanted, node) };
+      return { type, ir };
+    };
+    const isMatch = inner => valueType(checker.getTypeAtLocation(inner)) === 'match';
+    if (ts.isElementAccessExpression(node) && !node.questionDotToken && isMatch(node.expression)
+        && ts.isNumericLiteral(node.argumentExpression)) {
+      const input = expression(node.expression, locals);
+      return typed('optionaltext', { kind: 'matchget', input: input.ir, index: Number(node.argumentExpression.text) });
+    }
+    if (ts.isPropertyAccessExpression(node) && !node.questionDotToken && isMatch(node.expression)
+        && (node.name.text === 'index' || node.name.text === 'length')) {
+      const input = expression(node.expression, locals);
+      return typed('f64', { kind: node.name.text === 'index' ? 'matchindex' : 'matchlength', input: input.ir });
+    }
+    if (ts.isPropertyAccessExpression(node)) {
+      let groups = node.expression;
+      if (ts.isNonNullExpression(groups)) groups = groups.expression;
+      if (ts.isPropertyAccessExpression(groups) && groups.name.text === 'groups' && !groups.questionDotToken
+          && isMatch(groups.expression)) {
+        const input = expression(groups.expression, locals);
+        return typed('optionaltext', { kind: 'matchgroup', input: input.ir, name: node.name.text });
+      }
+    }
+    return undefined;
+  }
+
   // ECMAScript ToString for the values string concatenation and templates accept.
   function toText(value, node) {
     if (value.type === 'text') return value.ir;
@@ -1038,6 +1228,9 @@ export function analyzeSource(source, program, project, { allowPackages = [] } =
     const mutable = scope === ts.NodeFlags.Let;
     return list.declarations.flatMap(decl => {
       if (!decl.initializer) fail(decl, 'local must have an initializer');
+      if (!mutable && ts.isIdentifier(decl.name) && ts.isRegularExpressionLiteral(stripAssertions(decl.initializer))) {
+        return [];
+      }
       const expr = expression(decl.initializer, locals);
       if (ts.isArrayBindingPattern(decl.name)) {
         if (mutable || decl.type || expr.type !== 'bytes' || !ts.isIdentifier(decl.initializer))
@@ -1339,7 +1532,8 @@ export function analyzeSource(source, program, project, { allowPackages = [] } =
           const callable = callables.get(declaration);
           if (callable) {
             emitCallable(callable);
-          } else if (module === source && constants.has(declaration) && !constants.get(declaration).data) {
+          } else if (module === source && constants.has(declaration) && !constants.get(declaration).data
+              && !constants.get(declaration).regex) {
             const binding = constants.get(declaration);
             emitConstant(binding.name, binding, binding.exported);
           } else if (constants.get(declaration)?.data && module === source && constants.get(declaration).exported) {
@@ -1364,7 +1558,9 @@ export function analyzeSource(source, program, project, { allowPackages = [] } =
       }
       const variable = symbols.get(actual);
       const fn = funcs.get(actual);
-      if (variable?.data) {
+      if (variable?.regex) {
+        // Re-exported regex constants have no Rust value to export.
+      } else if (variable?.data) {
         usedData.add(variable);
         if (variable.irName !== name) {
           exposed.add(name);
@@ -1408,5 +1604,5 @@ export function analyzeSource(source, program, project, { allowPackages = [] } =
     }
   }
   const records = recordList.filter(record => reachable.has(record.name)).map(({ name, fields }) => ({ name, fields }));
-  return { version: 1, records, items: emitted };
+  return { version: 1, records, regexes: regexPrograms, items: emitted };
 }

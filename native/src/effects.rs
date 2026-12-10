@@ -96,6 +96,10 @@ impl<'a> Effects<'a> {
             | Expr::DictGet {
                 input: left,
                 key: right,
+            }
+            | Expr::ArrayJoin {
+                input: left,
+                separator: right,
             } => {
                 self.expression(left);
                 self.expression(right);
@@ -130,6 +134,12 @@ impl<'a> Effects<'a> {
                     self.expression(replacement);
                 }
             }
+            Expr::RegexCall { input, args, .. } => {
+                self.expression(input);
+                for arg in args {
+                    self.expression(arg);
+                }
+            }
             Expr::DictLiteral { entries, .. } => {
                 for entry in entries {
                     self.expression(&entry.value);
@@ -150,6 +160,10 @@ impl<'a> Effects<'a> {
             | Expr::Field { input: value, .. }
             | Expr::DictKeys { input: value }
             | Expr::NumberText { value }
+            | Expr::MatchGet { input: value, .. }
+            | Expr::MatchIndex { input: value }
+            | Expr::MatchLength { input: value }
+            | Expr::MatchGroup { input: value, .. }
             | Expr::DictValues { input: value }
             | Expr::ByteLength { input: value }
             | Expr::TextLength { input: value } => self.expression(value),

@@ -20,6 +20,8 @@ enum Def {
     Array(Scalar),
     Record(String),
     Dict(Scalar),
+    /// A regular expression match (`RegExpExecArray`).
+    Match,
 }
 
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
@@ -82,6 +84,10 @@ impl Scalar {
         }
     }
 
+    pub(crate) fn is_match(self) -> bool {
+        matches!(self.def(), Def::Match)
+    }
+
     pub(crate) fn dict(value: Self) -> Option<Self> {
         match value.def() {
             Def::Bytes | Def::DataView => None,
@@ -99,7 +105,10 @@ impl Scalar {
 
     /// Arrays, dictionaries and records: composite values with JavaScript reference identity.
     pub(crate) fn is_composite(self) -> bool {
-        matches!(self.def(), Def::Array(_) | Def::Dict(_) | Def::Record(_))
+        matches!(
+            self.def(),
+            Def::Array(_) | Def::Dict(_) | Def::Record(_) | Def::Match
+        )
     }
 
     /// Arrays and dictionaries: values that locals own exclusively and may mutate.
@@ -155,6 +164,7 @@ impl Scalar {
             Def::Array(element) => format!("&[{element}]"),
             Def::Record(name) => format!("&{name}"),
             Def::Dict(value) => format!("&self::__tsr_dict::Dict<{value}>"),
+            Def::Match => "&self::__tsr_regex::Match".to_owned(),
             _ => self.to_string(),
         }
     }
@@ -171,6 +181,7 @@ impl Scalar {
             "array:f64" => Self::NumberArray,
             "array:bool" => Self::BoolArray,
             "array:text" => Self::TextArray,
+            "match" => Self::intern(Def::Match),
             _ => {
                 let inner = |prefix: &str| {
                     text.strip_prefix(prefix)
@@ -216,6 +227,7 @@ impl fmt::Display for Scalar {
             Def::Array(element) => write!(f, "::std::vec::Vec<{element}>"),
             Def::Record(name) => f.write_str(&name),
             Def::Dict(value) => write!(f, "self::__tsr_dict::Dict<{value}>"),
+            Def::Match => f.write_str("self::__tsr_regex::Match"),
         }
     }
 }

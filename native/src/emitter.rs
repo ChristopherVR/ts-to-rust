@@ -1,5 +1,6 @@
 use crate::CompileError;
 use crate::effects::fallible_functions;
+use crate::ir::RegexOp;
 use crate::ir::{
     Assign, Binary, Encoding, Expr, Extremum, Field, Item, Math, Module, Parameter, Scalar, Stmt,
     Unary,
@@ -102,6 +103,8 @@ pub(crate) struct Emitter<'m> {
     int_helpers: std::cell::OnceCell<String>,
     array_helpers: std::cell::OnceCell<String>,
     dict_helper: bool,
+    regexes: &'m [crate::ir::RegexProgram],
+    used_regexes: RefCell<std::collections::BTreeSet<usize>>,
     helper_fragments: RefCell<HashSet<&'static str>>,
     loop_labels: std::cell::Cell<usize>,
 }
@@ -208,6 +211,8 @@ impl<'m> Emitter<'m> {
             int_helpers: std::cell::OnceCell::new(),
             array_helpers: std::cell::OnceCell::new(),
             dict_helper: false,
+            regexes: &module.regexes,
+            used_regexes: RefCell::default(),
             helper_fragments: RefCell::default(),
             loop_labels: std::cell::Cell::new(0),
         };
@@ -216,6 +221,38 @@ impl<'m> Emitter<'m> {
         }
         for item in &module.items {
             emitter.item(item)?;
+        }
+        let used_regexes = emitter.used_regexes.take();
+        for index in used_regexes {
+            let program = &module.regexes[index];
+            let node = regex_node(&program.node, program.groups)?;
+            let mut names = Vec::new();
+            for (name, group) in &program.names {
+                identifier(name)?;
+                if *group == 0 || *group > program.groups {
+                    return invalid("regex group name refers to a missing group");
+                }
+                names.push(format!("({name:?}, {group})"));
+            }
+            writeln!(
+                emitter.output,
+                "\nstatic __TSR_REGEX_{index}: self::__tsr_regex::Regex = self::__tsr_regex::Regex {{ global: {}, sticky: {}, unicode: {}, multiline: {}, extra_word: {}, groups: {}, names: &[{}], node: {node} }};",
+                program.global,
+                program.sticky,
+                program.unicode,
+                program.multiline,
+                program.extra_word,
+                program.groups,
+                names.join(", ")
+            )
+            .expect("writing to a String cannot fail");
+        }
+        if emitter.output.contains("self::__tsr_regex::") {
+            if emitter.uses_global_name("__tsr_regex") {
+                return invalid("module binding conflicts with the regex helper");
+            }
+            emitter.output.push('\n');
+            emitter.output.push_str(include_str!("regex.rs"));
         }
         if emitter.output.contains("self::__tsr_dict::") {
             if emitter.uses_global_name("__tsr_dict") {
@@ -1082,6 +1119,19 @@ impl<'m> Emitter<'m> {
                 let (field, emitted) = self.field(ty, name)?;
                 Ok(Some((format!("{place}.{emitted}"), field)))
             }
+            // A narrowed optional read in place: borrow the value instead of copying it out.
+            Expr::Unwrap { value } => {
+                let Some((place, ty)) = self.place(value, scope)? else {
+                    return Ok(None);
+                };
+                match ty.defined() {
+                    Some(defined) if defined.is_owned() => Ok(Some((
+                        format!("{place}.as_ref().expect({UNWRAP_MESSAGE})"),
+                        defined,
+                    ))),
+                    _ => Ok(None),
+                }
+            }
             _ => Ok(None),
         }
     }
@@ -1309,6 +1359,104 @@ impl<'m> Emitter<'m> {
                 };
                 (*ty, rust)
             }
+            Expr::RegexCall {
+                op,
+                regex,
+                input,
+                args,
+            } => {
+                if *regex >= self.regexes.len() {
+                    return invalid("unknown regular expression");
+                }
+                self.used_regexes.borrow_mut().insert(*regex);
+                let re = format!("&__TSR_REGEX_{regex}");
+                let input = self.text_view(input, scope)?;
+                let call = |name: &str, rest: &str| {
+                    format!("self::__tsr_regex::{name}({re}, {input}{rest})")
+                };
+                match (op, args.as_slice()) {
+                    (RegexOp::Test, []) => (Scalar::Bool, call("test", "")),
+                    (RegexOp::Search, []) => (Scalar::F64, call("search", "")),
+                    (RegexOp::Replace, [replacement]) => {
+                        let replacement = self.text_view(replacement, scope)?;
+                        (Scalar::Text, call("replace", &format!(", {replacement}")))
+                    }
+                    (RegexOp::Split, []) => (Scalar::TextArray, call("split", ", None")),
+                    (RegexOp::Split, [limit]) => {
+                        let limit = self
+                            .expression(limit, scope)?
+                            .expect(Scalar::F64, "split limit")?;
+                        (
+                            Scalar::TextArray,
+                            call(
+                                "split",
+                                &format!(", Some(self::__tsr_regex::limit({limit}))"),
+                            ),
+                        )
+                    }
+                    (RegexOp::MatchGlobal, []) => {
+                        let ty =
+                            Scalar::optional(Scalar::TextArray).expect("arrays can be optional");
+                        (ty, call("match_global", ""))
+                    }
+                    (RegexOp::Exec, []) => {
+                        let ty = Scalar::optional(Scalar::parse("match").expect("match type"))
+                            .expect("matches can be optional");
+                        (ty, call("exec_match", ""))
+                    }
+                    (RegexOp::MatchAll, []) => {
+                        let ty = Scalar::array(Scalar::parse("match").expect("match type"))
+                            .expect("matches form arrays");
+                        (ty, call("match_all", ""))
+                    }
+                    _ => return invalid("unsupported regular expression call shape"),
+                }
+            }
+            Expr::ArrayJoin { input, separator } => {
+                let items = self.array_view(input, scope)?;
+                let ty = self.expression_type(input, scope)?;
+                let separator = self.text_view(separator, scope)?;
+                match ty.element() {
+                    Some(Scalar::Text) => (Scalar::Text, format!("{items}.join({separator})")),
+                    Some(Scalar::F64) => {
+                        self.require_helpers(&["number_text"]);
+                        let module = self.int_module();
+                        (
+                            Scalar::Text,
+                            format!(
+                                "{items}.iter().map(|value| self::{module}::number_text(*value)).collect::<::std::vec::Vec<_>>().join({separator})"
+                            ),
+                        )
+                    }
+                    _ => return invalid("join supports string and number arrays"),
+                }
+            }
+            Expr::MatchGet { input, index } => {
+                let (value, ty) = self.receiver(input, scope)?;
+                if !ty.is_match() {
+                    return invalid("capture read requires a regex match");
+                }
+                (Scalar::OptionalText, format!("{value}.get({index})"))
+            }
+            Expr::MatchIndex { input } | Expr::MatchLength { input } => {
+                let (value, ty) = self.receiver(input, scope)?;
+                if !ty.is_match() {
+                    return invalid("match property read requires a regex match");
+                }
+                if matches!(expr, Expr::MatchIndex { .. }) {
+                    (Scalar::F64, format!("{value}.index"))
+                } else {
+                    (Scalar::F64, wrap(format!("{value}.captures.len() as f64")))
+                }
+            }
+            Expr::MatchGroup { input, name } => {
+                let (value, ty) = self.receiver(input, scope)?;
+                if !ty.is_match() {
+                    return invalid("group read requires a regex match");
+                }
+                identifier(name)?;
+                (Scalar::OptionalText, format!("{value}.group({name:?})"))
+            }
             Expr::DictLiteral { ty, entries } => {
                 let Some(element) = ty.dict_value() else {
                     return invalid("dictionary literal requires a dictionary type");
@@ -1445,6 +1593,15 @@ impl<'m> Emitter<'m> {
                 (optional, format!("self::{module}::at({input}, {index})"))
             }
             Expr::IsUndefined { value, negate } => {
+                let method = if *negate { "is_some" } else { "is_none" };
+                if let Some((place, ty)) = self.place(value, scope)?
+                    && ty.defined().is_some()
+                {
+                    return Ok(Rendered {
+                        ty: Scalar::Bool,
+                        rust: format!("{place}.{method}()"),
+                    });
+                }
                 let value = self.render_expression(value, scope, true)?;
                 if value.ty.defined().is_none() {
                     return invalid("only optional values can be compared with undefined");
@@ -1464,6 +1621,15 @@ impl<'m> Emitter<'m> {
                 (Scalar::Bool, wrap(format!("!{text}.is_empty()")))
             }
             Expr::Truthy { value } => {
+                if let Some((place, ty)) = self.place(value, scope)?
+                    && ty.is_owned()
+                    && ty.defined().is_some_and(|inner| inner.is_composite())
+                {
+                    return Ok(Rendered {
+                        ty: Scalar::Bool,
+                        rust: format!("{place}.is_some()"),
+                    });
+                }
                 let value = self.expression(value, scope)?;
                 let rust = match value.ty {
                     Scalar::Bool => value.rust,
@@ -1929,6 +2095,12 @@ impl<'m> Emitter<'m> {
                 }
                 let value = value.rust;
                 let default = fallback.expect(defined, "?? fallback")?;
+                if matches!(&**right, Expr::TextLiteral { units } if units.is_empty()) {
+                    return Ok(Rendered {
+                        ty: defined,
+                        rust: format!("{value}.unwrap_or_default()"),
+                    });
+                }
                 // `??` evaluates its right side only when needed. A literal or local read has no
                 // observable effect, so it may be evaluated eagerly.
                 let mut cheap = &**right;
@@ -2057,6 +2229,76 @@ fn pushes(body: &[Stmt], name: &str) -> bool {
             init, update, body, ..
         } => pushes(init, name) || pushes(update, name) || pushes(body, name),
         _ => false,
+    })
+}
+
+/// A regex program node as a constant Rust expression, validated against the group count.
+fn regex_node(node: &crate::ir::RegexNode, groups: usize) -> Result<String> {
+    use crate::ir::RegexNode as N;
+    let list = |items: &[N]| -> Result<String> {
+        Ok(items
+            .iter()
+            .map(|item| regex_node(item, groups))
+            .collect::<Result<Vec<_>>>()?
+            .join(", "))
+    };
+    Ok(match node {
+        N::Set { ranges } => {
+            let mut previous: Option<u32> = None;
+            for &(low, high) in ranges {
+                if low > high || high > 0x10_FFFF || previous.is_some_and(|end| low <= end) {
+                    return invalid("regex character set must be sorted and disjoint");
+                }
+                previous = Some(high);
+            }
+            let ranges: Vec<String> = ranges.iter().map(|(l, h)| format!("({l}, {h})")).collect();
+            format!("self::__tsr_regex::Node::Set(&[{}])", ranges.join(", "))
+        }
+        N::Seq { items } => format!("self::__tsr_regex::Node::Seq(&[{}])", list(items)?),
+        N::Alt { items } => format!("self::__tsr_regex::Node::Alt(&[{}])", list(items)?),
+        N::Group { index, body } => {
+            if *index == 0 || *index > groups {
+                return invalid("regex group index out of range");
+            }
+            format!(
+                "self::__tsr_regex::Node::Group({index}, &{})",
+                regex_node(body, groups)?
+            )
+        }
+        N::Repeat {
+            min,
+            max,
+            greedy,
+            first,
+            count,
+            body,
+        } => {
+            let max = max.unwrap_or(u32::MAX);
+            if *min > max || *first == 0 || first + count > groups + 1 {
+                return invalid("invalid regex repeat");
+            }
+            format!(
+                "self::__tsr_regex::Node::Repeat {{ min: {min}, max: {max}, greedy: {greedy}, first: {first}, count: {count}, body: &{} }}",
+                regex_node(body, groups)?
+            )
+        }
+        N::Start => "self::__tsr_regex::Node::LineStart".to_owned(),
+        N::End => "self::__tsr_regex::Node::LineEnd".to_owned(),
+        N::Wordb { negate } => format!("self::__tsr_regex::Node::WordBoundary({negate})"),
+        N::Look {
+            ahead,
+            negate,
+            body,
+        } => format!(
+            "self::__tsr_regex::Node::Look {{ ahead: {ahead}, negate: {negate}, body: &{} }}",
+            regex_node(body, groups)?
+        ),
+        N::Backref { index } => {
+            if *index == 0 || *index > groups {
+                return invalid("regex back reference out of range");
+            }
+            format!("self::__tsr_regex::Node::BackReference({index})")
+        }
     })
 }
 
