@@ -684,8 +684,16 @@ export function emitPackage(model, types, rootNames, { errors, memberNames } = {
       if (ts.isElementAccessExpression(node) && !isWriteTarget(node) && model.inBounds(node)) {
         edits.push({ pos: node.end, end: node.end, text: '!', after: true });
       }
+      // A member access on a value that may be `null` or `undefined` throws a TypeError in
+      // JavaScript; the access asserts its receiver (the native code panics, and a catch clause
+      // around it fails closed).
+      if ((ts.isPropertyAccessExpression(node) || ts.isElementAccessExpression(node)) && !node.questionDotToken
+          && types.mayBeEmpty(node)) {
+        edits.push({ pos: node.expression.end, end: node.expression.end, text: '!', after: true });
+      }
       // A hoisted field read through a handle whose every instance has assigned it.
-      if (ts.isPropertyAccessExpression(node) && !isWriteTarget(node) && types.isDefiniteRead(node, env.s)) {
+      // An update (`x.n++`, `x.n += 1`) reads it first.
+      if (ts.isPropertyAccessExpression(node) && !isAssignmentTarget(node) && types.isDefiniteRead(node, env.s)) {
         edits.push({ pos: node.end, end: node.end, text: '!', after: true });
       }
       // `this` of a top-level function is its `__this` parameter.
@@ -857,6 +865,14 @@ function isWriteTarget(node) {
   return ts.isBinaryExpression(parent) && ts.isAssignmentOperator(parent.operatorToken.kind) && parent.left === current
     || (ts.isPrefixUnaryExpression(parent) || ts.isPostfixUnaryExpression(parent))
       && (parent.operator === K.PlusPlusToken || parent.operator === K.MinusMinusToken);
+}
+
+// The target of a plain `=` assignment (not read first).
+function isAssignmentTarget(node) {
+  let current = node;
+  while (ts.isParenthesizedExpression(current.parent)) current = current.parent;
+  const parent = current.parent;
+  return ts.isBinaryExpression(parent) && parent.operatorToken.kind === K.EqualsToken && parent.left === current;
 }
 
 export function mapPosition(file, position) {

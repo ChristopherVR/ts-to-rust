@@ -113,8 +113,14 @@ export function inferTypes(model, { seeds } = {}) {
       }
       facts[find(id)].add(fact);
       changed = true;
+      if (TRACE && TRACE.test(labels[find(id)] ?? '')) {
+        console.error(`trace ${labels[find(id)]}#${find(id)} += ${fact} at ${tracing ? where(tracing) : '?'}`);
+      }
     }
   }
+  // Debugging: TSR_TRACE=<regexp of slot labels> prints where facts enter matching slots.
+  const TRACE = process.env.TSR_TRACE ? new RegExp(process.env.TSR_TRACE, 'u') : undefined;
+  let tracing;
 
   // ---- Function values ----
   // A function value is `fn:<node>` plus the variant suffix of the copy it was created in.
@@ -650,6 +656,7 @@ export function inferTypes(model, { seeds } = {}) {
     args.forEach((argument, index) => {
       const value = typeOf(argument, context);
       const parameter = fn.parameters[index];
+      if (TRACE) tracing = argument;
       if (parameter && !parameter.dotDotDotToken) for (const s of suffixes) add(paramSlot(parameter, s), value);
     });
     // A parameter without an argument is `undefined`.
@@ -773,8 +780,18 @@ export function inferTypes(model, { seeds } = {}) {
     return undefined;
   }
   const sameRef = (a, b) => a && b && (a.symbol ? a.symbol === b.symbol : a.key === b.key && a.base === b.base);
-  // Whether `region` may change the reference.
-  function assigns(region, ref) {
+  // Whether `region` may change the reference before `use` reads it: an assignment that ends
+  // before the read, or one in a loop inside `region` that also contains the read (a later
+  // iteration reaches the read again). Without `use`, any assignment in `region`.
+  function assigns(region, ref, use) {
+    const loops = [];
+    if (use) {
+      for (let node = use.parent; node; node = node.parent) {
+        if (ts.isIterationStatement(node, false)) loops.push(node);
+        if (node === region) break;
+      }
+    }
+    const reaches = node => !use || node.end <= use.pos || loops.some(loop => node.pos >= loop.pos && node.end <= loop.end);
     let found = false;
     const hits = target => {
       target = strip(target);
@@ -784,14 +801,14 @@ export function inferTypes(model, { seeds } = {}) {
     };
     (function visit(node) {
       if (found) return;
-      if (ts.isBinaryExpression(node) && ts.isAssignmentOperator(node.operatorToken.kind) && hits(node.left)) found = true;
+      if (ts.isBinaryExpression(node) && ts.isAssignmentOperator(node.operatorToken.kind) && hits(node.left)) found = reaches(node);
       if ((ts.isPrefixUnaryExpression(node) || ts.isPostfixUnaryExpression(node))
-          && (node.operator === K.PlusPlusToken || node.operator === K.MinusMinusToken) && hits(node.operand)) found = true;
+          && (node.operator === K.PlusPlusToken || node.operator === K.MinusMinusToken) && hits(node.operand)) found = reaches(node);
       if ((ts.isForInStatement(node) || ts.isForOfStatement(node)) && !ts.isVariableDeclarationList(node.initializer)
           && hits(node.initializer)) found = true;
       // A property can also change through an element write with a computed key.
       if (!ref.symbol && ts.isBinaryExpression(node) && ts.isAssignmentOperator(node.operatorToken.kind)
-          && ts.isElementAccessExpression(strip(node.left))) found = true;
+          && ts.isElementAccessExpression(strip(node.left))) found = reaches(node);
       ts.forEachChild(node, visit);
     })(region);
     return found;
@@ -893,7 +910,7 @@ export function inferTypes(model, { seeds } = {}) {
     if (ref.symbol && changedByClosure(ref.symbol)) return list;
     for (let child = node, parent = node.parent; parent && !isFunctionNode(child); child = parent, parent = parent.parent) {
       const guard = (condition, truth, region) => {
-        if (!assigns(region, ref)) list = narrowBy(condition, truth, ref, list);
+        if (!assigns(region, ref, node)) list = narrowBy(condition, truth, ref, list);
       };
       if (ts.isIfStatement(parent) && child !== parent.expression) {
         guard(parent.expression, child === parent.thenStatement, child);
@@ -905,7 +922,9 @@ export function inferTypes(model, { seeds } = {}) {
       } else if ((ts.isWhileStatement(parent) || ts.isForStatement(parent)) && child === parent.statement) {
         // The loop runs its body again after the body and the incrementor.
         const condition = ts.isWhileStatement(parent) ? parent.expression : parent.condition;
-        if (condition && !assigns(parent, ref)) list = narrowBy(condition, true, ref, list);
+        // A read in the body sees the condition's narrowing unless the body may change the
+        // reference before the read (the incrementor runs before the condition again).
+        if (condition && !assigns(condition, ref) && !assigns(parent.statement, ref, node)) list = narrowBy(condition, true, ref, list);
       } else if (ts.isBlock(parent) || ts.isSourceFile(parent) || ts.isCaseClause(parent) || ts.isDefaultClause(parent)) {
         const statements = parent.statements;
         const index = statements.indexOf(child);
@@ -913,7 +932,7 @@ export function inferTypes(model, { seeds } = {}) {
           const statement = statements[i];
           if (!ts.isIfStatement(statement)) continue;
           // Everything after the guard up to the read must leave the reference alone.
-          const changed = statements.slice(i + 1, index + 1).some(later => assigns(later, ref));
+          const changed = statements.slice(i + 1, index).some(later => assigns(later, ref)) || assigns(statements[index], ref, node);
           if (changed) break;
           if (exits(statement.thenStatement) && !statement.elseStatement) list = narrowBy(statement.expression, false, ref, list);
           else if (statement.elseStatement && exits(statement.elseStatement) && !exits(statement.thenStatement)
@@ -926,6 +945,16 @@ export function inferTypes(model, { seeds } = {}) {
 
   // ---- Expressions ----
   function typeOf(node, context) {
+    if (!TRACE) return typeOfNode(node, context);
+    const outer = tracing;
+    tracing = node;
+    try {
+      return typeOfNode(node, context);
+    } finally {
+      tracing = outer;
+    }
+  }
+  function typeOfNode(node, context) {
     node = strip(node);
     switch (node.kind) {
       case K.NumericLiteral: return ['number'];
@@ -1021,6 +1050,7 @@ export function inferTypes(model, { seeds } = {}) {
       case K.PropertyAccessExpression: return narrow(node, property(node, context));
       case K.ElementAccessExpression: {
         const object = typeOf(node.expression, context);
+        noteReceiver(node, object);
         const index = typeOf(node.argumentExpression, context);
         const element = arrayElement(object);
         // Outside the array a read gives `undefined`, unless the loop proves it in bounds.
@@ -1611,6 +1641,9 @@ export function inferTypes(model, { seeds } = {}) {
       const facts = receivers.get(node);
       return !facts || !facts.length || facts.some(fact => /^(class|ctor):/u.test(fact));
     },
+    // Whether the receiver of a property or element access may be `null` or `undefined` (in
+    // some copy): JavaScript throws a TypeError there.
+    mayBeEmpty: node => (receivers.get(node) ?? []).some(isEmpty),
     staticProperty: (info, key, classRef) => resultFor(staticSlot(info, key), classRef),
     ownProperties: info => [...own.get(info)].filter(key => declaringClass(info, key) === info
       && info.members.get(key)?.kind !== 'accessor' && info.members.get(key)?.kind !== 'method'),

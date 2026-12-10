@@ -540,6 +540,56 @@ export function main(): string {
 `, ['--compile-package', 'flow']);
 });
 
+// A loop condition narrows reads in the body that run before the body changes the reference,
+// and a member access on a value inference cannot prove present asserts it (JavaScript would
+// throw a TypeError there).
+const chain = name => ({ [name]: {
+  'package.json': JSON.stringify({ name, version: '1.0.0', main: 'index.js', types: 'index.d.ts' }),
+  'index.d.ts': 'export declare function total(n: number): number;\n',
+  'index.js': [
+    "'use strict';",
+    'function Item(value) {',
+    '\tthis.value = value;',
+    '\tthis.next = null;',
+    '\tthis.count = 0;',
+    '}',
+    'function List() {',
+    '\tthis.head = null;',
+    '}',
+    'function build(n) {',
+    '\tvar list = new List();',
+    '\tfor (var i = n; i > 0; i--) {',
+    '\t\tvar item = new Item(i);',
+    '\t\titem.next = list.head;',
+    '\t\tlist.head = item;',
+    '\t}',
+    '\treturn list;',
+    '}',
+    'function total(n) {',
+    '\tvar list = build(n);',
+    '\tvar sum = 0;',
+    '\tvar current = list.head;',
+    '\twhile (current) {',
+    '\t\tsum += current.value;',
+    '\t\tcurrent.count++;',
+    '\t\tcurrent = current.next;',
+    '\t}',
+    '\treturn sum * 100 + list.head.value * 10 + list.head.count;',
+    '}',
+    'module.exports = { total: total };',
+  ].join('\n'),
+} });
+
+test('loop narrowing and asserted receivers match JavaScript', async t => {
+  await matchesNode(t, [chain('chain')], `
+import { total } from 'chain';
+
+export function main(): number {
+  return total(4);
+}
+`, ['--compile-package', 'chain']);
+});
+
 test('load-time code outside the evaluated subset fails closed', t => {
   const cases = [
     [{ 'index.js': 'var x = 1;\nif (Math.random() > 2) x = 2;\nexports.x = x;\n' }, 'x', /index\.js:2:5: unsupported top-level statement in a JavaScript module: the built-in member random/u],

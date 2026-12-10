@@ -109,8 +109,10 @@ It then
    property path (`x`, `this.x`, `o.x`) sees only the facts its guards allow (`typeof`,
    `==`/`===` against `null` and `undefined`, truthiness, `instanceof`, `!`, `&&`, `||`,
    conditionals, loop conditions and an earlier `if (guard) return;`, `throw`, `break` or
-   `continue` in the same block), as long as nothing in the guarded region assigns it and no
-   closure changes the local. `a && b` is `b` or a falsy `a`; `a || b` is a truthy `a` (a truthy
+   `continue` in the same block), as long as nothing in the guarded region can assign it before
+   the read (an assignment earlier in the region, or one in a loop inside the region that also
+   contains the read; `while (x) { use(x); x = x.next; }` narrows `use(x)`) and no closure
+   changes the local. `a && b` is `b` or a falsy `a`; `a || b` is a truthy `a` (a truthy
    `x && y` is a truthy `y`) or `b`, and only `a` when `a` is always truthy (an object or
    function). A `var` read outside its block before an initialized
    declaration has run includes `undefined`. A slot whose facts have no single supported type
@@ -127,7 +129,11 @@ It then
    function is declared with `let` at the top of its body (with an `undefined` initial value when
    its type includes it, else relying on the checker's definite assignment analysis) and each
    declaration becomes an assignment, which is exactly JavaScript's hoisting. Proved in-bounds
-   reads gain `!`. Every copy of a top-level function that reachable code calls is lowered;
+   reads gain `!`, as do proved field reads that an update (`doc._inc++`) makes. A property or
+   element access whose receiver inference cannot prove present (`null` or `undefined` reach
+   it after narrowing) asserts the receiver (`list.head!.value`): JavaScript throws a
+   `TypeError` there, and the native code panics (inside a `try` with a `catch` it fails
+   closed, as every non-null assertion does). Every copy of a top-level function that reachable code calls is lowered;
    copies with the same typed text are one function, and each further distinct copy becomes
    `name_2`, `name_3`, ... with its call sites (and imports) renamed. A top-level function
    using `this` that prototypes hold (`Node.prototype.toString = nodeSerializeToString`) takes
