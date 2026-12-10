@@ -6,6 +6,8 @@ use std::collections::BTreeMap;
 use std::path::{Component, Path, PathBuf};
 
 const NO_SOURCE_TARGET: &str = "module has no supported source target";
+const DECLARATION_ONLY: &str =
+    "runtime dependency resolves only to a declaration, not implementation";
 type Package = (PathBuf, Value);
 
 pub struct Resolver<'a> {
@@ -239,7 +241,33 @@ impl<'a> Resolver<'a> {
         {
             return Err("invalid package export/import target".into());
         }
-        let path = self.probe(&scope.join(relative), allow_js, selection.type_only, false)?;
+        let candidate = scope.join(relative);
+        let resolved = self.probe(&candidate, allow_js, selection.type_only, false);
+        // A declaration sidecar describes the selected artifact but is not its implementation.
+        // Prefer an existing source substitution; otherwise use the exact export, not another branch.
+        let path = if !selection.type_only
+            && resolved
+                .as_ref()
+                .is_err_and(|error| matches!(error.as_str(), DECLARATION_ONLY | NO_SOURCE_TARGET))
+            && candidate
+                .extension()
+                .and_then(|ext| ext.to_str())
+                .is_some_and(|ext| matches!(ext, "js" | "jsx" | "mjs" | "cjs"))
+            && candidate.is_file()
+        {
+            let actual = config::checked(&candidate, self.root)?;
+            if !actual.starts_with(scope) {
+                return Err("package target escapes package scope".into());
+            }
+            if !allow_js {
+                return Err(
+                    "package JavaScript implementation exists but allowJs is disabled".into(),
+                );
+            }
+            actual
+        } else {
+            resolved?
+        };
         if !path.starts_with(scope) {
             return Err("package target escapes package scope".into());
         }
@@ -289,9 +317,7 @@ impl<'a> Resolver<'a> {
             }
             let path = config::checked(&candidate, self.root)?;
             if !type_only && super::is_declaration(&path) {
-                return Err(
-                    "runtime dependency resolves only to a declaration, not implementation".into(),
-                );
+                return Err(DECLARATION_ONLY.into());
             }
             return Ok(path);
         }

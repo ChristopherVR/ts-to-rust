@@ -3241,3 +3241,70 @@ export const wrong = `\u-nope`;
             .contains("at 3:")
     );
 }
+
+#[test]
+fn declared_package_exports_do_not_hide_the_selected_runtime_artifact() {
+    let fixture = Fixture::create(&[
+        (
+            "with-js.json",
+            r#"{"files":["entry.mts","old.cts"],"compilerOptions":{"moduleResolution":"Bundler","allowJs":true}}"#,
+        ),
+        (
+            "no-js.json",
+            r#"{"files":["entry.mts","old.cts"],"compilerOptions":{"moduleResolution":"Bundler"}}"#,
+        ),
+        (
+            "entry.mts",
+            "import type { Shape } from 'dual/api'; export { answer } from 'dual/api';",
+        ),
+        (
+            "old.cts",
+            "import value = require('dual/api'); export = value;",
+        ),
+        (
+            "node_modules/dual/package.json",
+            r#"{"exports":{"./api":{"import":{"types":"./out.d.mts","default":"./out.mjs"},"require":{"types":"./out.d.cts","default":"./out.cjs"}}}}"#,
+        ),
+        ("node_modules/dual/out.mjs", "export const answer = 12;"),
+        ("node_modules/dual/out.cjs", "module.exports = 21;"),
+        (
+            "node_modules/dual/out.d.mts",
+            "export interface Shape { answer: number }; export declare const answer: number;",
+        ),
+        (
+            "node_modules/dual/out.d.cts",
+            "declare const answer: number; export = answer;",
+        ),
+    ]);
+    let (report, output) = fixture.graph("with-js.json", 0);
+    let edges = report["dependencies"].as_array().unwrap();
+    assert!(
+        edges
+            .iter()
+            .any(|edge| edge["kind"] == "type" && edge["to"] == "node_modules/dual/out.d.mts")
+    );
+    for target in ["node_modules/dual/out.mjs", "node_modules/dual/out.cjs"] {
+        assert!(
+            edges
+                .iter()
+                .any(|edge| edge["status"] == "resolved" && edge["to"] == target)
+        );
+    }
+    assert_eq!(fixture.graph("with-js.json", 0).1.stdout, output.stdout);
+
+    let (excluded, _) = fixture.graph("no-js.json", 1);
+    let excluded_edges = excluded["dependencies"].as_array().unwrap();
+    assert_eq!(
+        excluded_edges
+            .iter()
+            .filter(|edge| edge["diagnostic"]
+                == "package JavaScript implementation exists but allowJs is disabled")
+            .count(),
+        2
+    );
+    assert!(
+        excluded_edges
+            .iter()
+            .any(|edge| edge["kind"] == "type" && edge["to"] == "node_modules/dual/out.d.mts")
+    );
+}
