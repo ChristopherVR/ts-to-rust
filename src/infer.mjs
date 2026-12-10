@@ -1388,6 +1388,8 @@ export function inferTypes(model, { seeds } = {}) {
   // Unreachable branches: when a condition's guards leave a reference it tests no facts for
   // one outcome, that outcome never happens. The result is the dead outcome (true or false).
   const deadCode = new Set();
+  // Reads of properties built-in globals lack (see absentBuiltin).
+  const absentReads = new Set();
   // Strict comparisons whose operands never share a type (always unequal).
   const foldedComparisons = new Set();
   function pureCondition(node) {
@@ -1401,6 +1403,11 @@ export function inferTypes(model, { seeds } = {}) {
     return false;
   }
   function deadBranch(condition, context) {
+    // A pure condition that is always `undefined` or `null` is always false.
+    if (pureCondition(condition)) {
+      const facts = typeOf(condition, context);
+      if (facts.length && facts.every(fact => fact === 'undefined' || fact === 'null')) return true;
+    }
     const refs = [];
     (function visit(node) {
       node = strip(node);
@@ -1482,8 +1489,26 @@ export function inferTypes(model, { seeds } = {}) {
     note(target, 'unsupported assignment target');
   }
 
+  // A property that a built-in global lacks in ECMAScript (`Error.captureStackTrace`, a V8
+  // extension): compiled code runs without a JavaScript host, so reading it gives `undefined`.
+  // ECMAScript is what TypeScript's lib.es*.d.ts files declare; host typings (@types/node)
+  // and undeclared names are not.
+  const ecmascript = decl => /(^|[\\/])lib\.es[\w.]*\.d\.ts$/u.test(decl.getSourceFile().fileName);
+  function absentBuiltin(node) {
+    const global = node.expression;
+    if (!ts.isIdentifier(global) || node.questionDotToken) return false;
+    const declarations = checker.getSymbolAtLocation(global)?.declarations;
+    if (!declarations?.length || !declarations.every(ecmascript)) return false;
+    const member = checker.getTypeAtLocation(global).getProperty(node.name.text);
+    return !member?.declarations?.some(ecmascript);
+  }
+
   function property(node, context) {
     const key = node.name.text;
+    if (absentBuiltin(node)) {
+      absentReads.add(nodeId(node));
+      return ['undefined'];
+    }
     // A constant property of a function (`walkDOM.STOP`): a module constant.
     const constant = functionConstant(node);
     if (constant) return fromValue(constant.value);
@@ -2081,6 +2106,7 @@ export function inferTypes(model, { seeds } = {}) {
     },
     isFoldedComparison: (node, s = '') => foldedComparisons.has(nodeId(node) + s),
     isDead: (node, s = '') => deadCode.has(nodeId(node) + s),
+    isAbsentBuiltin: node => absentReads.has(nodeId(node)),
     assertsIndex: (node, s = '') => assertedIndexes.has(nodeId(node) + s),
     convertsKey: (node, s = '') => convertedKeys.has(nodeId(node) + s),
     arrayLikeCall: (node, s = '') => arrayLikeCalls.get(nodeId(node) + s),

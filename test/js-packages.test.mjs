@@ -989,3 +989,24 @@ test('Array.prototype.filter and indexOf called on array-like objects match Java
     ].join('\n'),
   } }], "import { run } from 'listing';\nexport function main(): string { return run(); }\n", ['--compile-package', 'listing']);
 });
+
+// `Error.captureStackTrace` is a V8 extension, not ECMAScript: compiled code runs without a
+// JavaScript host, so the property reads `undefined` and the guarded call never runs.
+test('properties built-in globals lack in ECMAScript read undefined', async t => {
+  const generated = await matchesNode(t, [{ failing: {
+    'package.json': JSON.stringify({ name: 'failing', version: '1.0.0', main: 'index.js', types: 'index.d.ts' }),
+    'index.d.ts': 'export declare function run(): string;\n',
+    'index.js': [
+      "'use strict';",
+      'function Problem(message) {',
+      '\tthis.message = message;',
+      '\tif (Error.captureStackTrace) Error.captureStackTrace(this, Problem);',
+      '}',
+      'function run() {',
+      "\treturn new Problem('bad').message;",
+      '}',
+      'exports.run = run;',
+    ].join('\n'),
+  } }], "import { run } from 'failing';\nexport function main(): string { return run(); }\n", ['--compile-package', 'failing']);
+  assert.doesNotMatch(generated, /stack/iu);
+});

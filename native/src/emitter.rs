@@ -915,6 +915,23 @@ impl<'m> Emitter<'m> {
         name
     }
 
+    /// A text operand of a read made under a lock: a local or literal is read in place;
+    /// anything else (which may run code) is evaluated before the lock is taken and passed in
+    /// as `base`. Returns those operands and the `&[u16]` to use under the lock.
+    fn locked_text(
+        &self,
+        value: &Expr,
+        base: &str,
+        scope: &Scopes,
+    ) -> Result<(Vec<(String, String)>, String)> {
+        let view = self.text_view(value, scope)?;
+        if matches!(value, Expr::Variable { .. } | Expr::TextLiteral { .. }) {
+            return Ok((Vec::new(), view));
+        }
+        let temp = self.fresh_local_name(base, scope);
+        Ok((vec![(temp.clone(), view)], temp))
+    }
+
     fn fresh_local_name(&self, base: &str, scope: &Scopes) -> String {
         let mut name = base.to_owned();
         while scope.uses_emitted(&name) || self.uses_global_name(&name) {
@@ -3810,42 +3827,56 @@ impl<'m> Emitter<'m> {
                 (Scalar::Bool, rust)
             }
             Expr::ArrayJoin { input, separator } => {
-                let items = self.array_view(input, scope)?;
                 let ty = self.expression_type(input, scope)?;
-                let separator = self.text_view(separator, scope)?;
                 let optional_text = ty.element().and_then(Scalar::defined);
-                match ty.element() {
-                    Some(Scalar::Text) => (Scalar::Text, format!("{items}.join({separator})")),
+                let module = self.int_module();
+                // The join of `items` by `separator`, both Rust expressions.
+                type Join<'a> = Box<dyn Fn(&str, &str) -> String + 'a>;
+                let join: Join = match ty.element() {
+                    Some(Scalar::Text) => Box::new(|items: &str, separator: &str| {
+                        format!("{items}.join({separator})")
+                    }),
                     // `null` and `undefined` elements join as empty strings.
-                    Some(_) if optional_text == Some(Scalar::Text) => (
-                        Scalar::Text,
-                        format!(
-                            "{items}.iter().map(|value| value.as_deref().unwrap_or(&[])).collect::<::std::vec::Vec<&[u16]>>().join({separator})"
-                        ),
-                    ),
-                    Some(_) if optional_text.and_then(Scalar::defined) == Some(Scalar::Text) => (
-                        Scalar::Text,
-                        format!(
-                            "{items}.iter().map(|value| value.as_ref().and_then(|value| value.as_deref()).unwrap_or(&[])).collect::<::std::vec::Vec<&[u16]>>().join({separator})"
-                        ),
-                    ),
+                    Some(_) if optional_text == Some(Scalar::Text) => {
+                        Box::new(|items: &str, separator: &str| {
+                            format!(
+                                "{items}.iter().map(|value| value.as_deref().unwrap_or(&[])).collect::<::std::vec::Vec<&[u16]>>().join({separator})"
+                            )
+                        })
+                    }
+                    Some(_) if optional_text.and_then(Scalar::defined) == Some(Scalar::Text) => {
+                        Box::new(|items: &str, separator: &str| {
+                            format!(
+                                "{items}.iter().map(|value| value.as_ref().and_then(|value| value.as_deref()).unwrap_or(&[])).collect::<::std::vec::Vec<&[u16]>>().join({separator})"
+                            )
+                        })
+                    }
                     Some(Scalar::F64) => {
                         self.require_helpers(&["number_text"]);
-                        let module = self.int_module();
-                        (
-                            Scalar::Text,
+                        Box::new(move |items: &str, separator: &str| {
                             format!(
                                 "{items}.iter().map(|value| self::{module}::number_text(*value)).collect::<::std::vec::Vec<_>>().join({separator})"
-                            ),
-                        )
+                            )
+                        })
                     }
-                    Some(Scalar::Bool) => (
-                        Scalar::Text,
+                    Some(Scalar::Bool) => Box::new(|items: &str, separator: &str| {
                         format!(
                             "{items}.iter().map(|value| if *value {{ \"true\" }} else {{ \"false\" }}.encode_utf16().collect::<::std::vec::Vec<u16>>()).collect::<::std::vec::Vec<_>>().join({separator})"
-                        ),
-                    ),
+                        )
+                    }),
                     _ => return invalid("join supports string, number and boolean arrays"),
+                };
+                if let Expr::Load { target } = &**input {
+                    // An array in a field is joined under its lock, without copying it out.
+                    let (operands, separator) =
+                        self.locked_text(separator, "__tsr_separator", scope)?;
+                    let (_, rust) =
+                        self.load_view(target, operands, |items| join(items, &separator), scope)?;
+                    (Scalar::Text, rust)
+                } else {
+                    let items = self.array_view(input, scope)?;
+                    let separator = self.text_view(separator, scope)?;
+                    (Scalar::Text, join(&items, &separator))
                 }
             }
             Expr::MatchGet { input, index } => {
@@ -3897,6 +3928,28 @@ impl<'m> Emitter<'m> {
                     format!("self::__tsr_dict::Dict::<{element}>::from_entries({entries})"),
                 )
             }
+            Expr::DictGet { input, key } if matches!(&**input, Expr::Load { .. }) => {
+                let Expr::Load { target } = &**input else {
+                    unreachable!("matched a field read")
+                };
+                let (operands, key) = self.locked_text(key, "__tsr_key", scope)?;
+                let flatten = std::cell::Cell::new(false);
+                let (ty, rust) =
+                    self.load_view(target, operands, |dict| format!("{dict}.get({key})"), scope)?;
+                let Some(value) = ty.dict_value() else {
+                    return invalid("keyed read requires a dictionary");
+                };
+                flatten.set(value.defined().is_some());
+                // A missing key and a stored `undefined` read the same in JavaScript.
+                if flatten.get() {
+                    (value, format!("{rust}.flatten()"))
+                } else {
+                    let Some(optional) = Scalar::optional(value) else {
+                        return invalid(format!("{value} cannot be optional"));
+                    };
+                    (optional, rust)
+                }
+            }
             Expr::DictGet { input, key } => {
                 let (dict, ty) = self.receiver(input, scope)?;
                 let Some(value) = ty.dict_value() else {
@@ -3911,6 +3964,37 @@ impl<'m> Emitter<'m> {
                         return invalid(format!("{value} cannot be optional"));
                     };
                     (optional, format!("{dict}.get({key})"))
+                }
+            }
+            Expr::DictKeys { input } | Expr::DictValues { input }
+                if matches!(&**input, Expr::Load { .. }) =>
+            {
+                let Expr::Load { target } = &**input else {
+                    unreachable!("matched a field read")
+                };
+                let method = if matches!(expr, Expr::DictKeys { .. }) {
+                    self.require_helpers(&["dict_order", "dict_keys"]);
+                    "keys"
+                } else {
+                    self.require_helpers(&["dict_order", "dict_values"]);
+                    "values"
+                };
+                let (ty, rust) = self.load_view(
+                    target,
+                    Vec::new(),
+                    |dict| format!("{dict}.{method}()"),
+                    scope,
+                )?;
+                let Some(value) = ty.dict_value() else {
+                    return invalid("Object.keys and Object.values require a dictionary");
+                };
+                if method == "keys" {
+                    (Scalar::TextArray, rust)
+                } else {
+                    let Some(array) = Scalar::array(value) else {
+                        return invalid(format!("{value} cannot be an array element"));
+                    };
+                    (array, rust)
                 }
             }
             Expr::DictKeys { input } | Expr::DictValues { input } => {
@@ -4189,6 +4273,27 @@ impl<'m> Emitter<'m> {
                     optional,
                     format!("{}.pop(){flatten}", self.emitted_name(name, scope)),
                 )
+            }
+            Expr::DictHas {
+                input,
+                key,
+                inherited,
+            } if matches!(&**input, Expr::Load { .. }) => {
+                let Expr::Load { target } = &**input else {
+                    unreachable!("matched a field read")
+                };
+                let (operands, key) = self.locked_text(key, "__tsr_key", scope)?;
+                self.require_helpers(&["dict_has"]);
+                let (ty, rust) = self.load_view(
+                    target,
+                    operands,
+                    |dict| format!("{dict}.has({key}, {inherited})"),
+                    scope,
+                )?;
+                if ty.dict_value().is_none() {
+                    return invalid("key presence requires a dictionary");
+                }
+                (Scalar::Bool, rust)
             }
             Expr::DictHas {
                 input,
@@ -4653,6 +4758,40 @@ impl<'m> Emitter<'m> {
                         self.int_module()
                     ),
                 )
+            }
+            Expr::ArraySlice { input, start, end } if matches!(&**input, Expr::Load { .. }) => {
+                // A copy of part of an array in a field, made under its lock (the bounds are
+                // evaluated first).
+                let Expr::Load { target } = &**input else {
+                    unreachable!("matched a field read")
+                };
+                let start = self
+                    .expression(start, scope)?
+                    .expect(Scalar::F64, "slice start")?;
+                let end = match end {
+                    Some(end) => self
+                        .expression(end, scope)?
+                        .expect(Scalar::F64, "slice end")?,
+                    None => "::core::primitive::f64::INFINITY".to_owned(),
+                };
+                let start_name = self.fresh_local_name("__tsr_start", scope);
+                let end_name = self.fresh_local_name("__tsr_end", scope);
+                self.require_helpers(&["array_slice"]);
+                let module = self.array_module().to_owned();
+                let (ty, rust) = self.load_view(
+                    target,
+                    vec![(start_name.clone(), start), (end_name.clone(), end)],
+                    |items| {
+                        format!(
+                            "self::{module}::slice({items}.as_slice(), {start_name}, {end_name})"
+                        )
+                    },
+                    scope,
+                )?;
+                if !ty.is_sequence() {
+                    return invalid(format!("slice is unsupported for {ty}"));
+                }
+                (ty, rust)
             }
             Expr::ArraySlice { input, start, end } => {
                 let ty = self.expression_type(input, scope)?;

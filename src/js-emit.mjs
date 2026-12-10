@@ -897,6 +897,15 @@ export function emitPackage(model, types, rootNames, { errors, memberNames, extr
         const at = node.getStart(source) + 1;
         edits.push({ pos: at, end: at, text: ` let ${declared.join(', ')};`, after: true });
       }
+      // A property a built-in global lacks in ECMAScript reads `undefined`.
+      if (ts.isPropertyAccessExpression(node) && types.isAbsentBuiltin(node)) {
+        // Tested for truthiness by an `if`, it is `false`.
+        let outer = node;
+        while (ts.isParenthesizedExpression(outer.parent)) outer = outer.parent;
+        const tested = ts.isIfStatement(outer.parent) && outer.parent.expression === outer;
+        edits.push({ pos: node.getStart(source), end: node.end, text: tested ? 'false' : 'undefined' });
+        return;
+      }
       // A branch inference proves unreachable is an empty block.
       if (ts.isStatement(node) && ts.isIfStatement(node.parent) && node !== node.parent.expression && types.isDead(node, env.s)) {
         edits.push({ pos: node.getStart(source), end: node.end, text: '{}' });

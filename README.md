@@ -139,7 +139,11 @@ for the names every importing module imports. It then
    `list.length`, `map[k]`, `for...of`/`for...in`, spreads, `Array.prototype.m.call(list)` and
    arguments of built-in functions such as `hasOwnProperty.call`) goes through `items`, and the
    handle is what is stored, passed, returned and compared, so every reference sees every
-   change, as in JavaScript. The analysis is flow-insensitive and per kind: it may make a kind
+   change, as in JavaScript. In Rust, reads of a collection field (`length`, element and key
+   reads, `has`, `Object.keys`/`values`, `join`, `slice`) run under the object's lock on the
+   stored collection instead of copying it out; their other operands are evaluated before the
+   lock is taken, so no code of the program runs while it is held. The analysis is
+   flow-insensitive and per kind: it may make a kind
    shared whose sharing a finer analysis would prove invisible, which keeps exact semantics at
    the cost of a handle. `a = d[k] = v;` with a dictionary `d` and a name or literal key becomes
    `d[k] = v; a = d[k];` (reading the entry back gives the value just written).
@@ -235,6 +239,9 @@ The constructs the Rust lane gained for it (each covered by `test/package-loweri
 - `delete dict[k]` on a dictionary local or field, and `delete list[i]` on an array-like class's
   index storage, removing the key so a later write re-adds it last, as JavaScript orders it;
   `Object.prototype.hasOwnProperty.call(x, k)` on dictionaries, array-like indexes and records.
+- A property of an ECMAScript built-in global that TypeScript's `lib.es*` files do not
+  declare (`Error.captureStackTrace`, a V8 extension) reads `undefined`: compiled code runs
+  without a JavaScript host. An `if` testing it is `if (false)`.
 - `do...while` (also with an assignment in the condition), chained assignments `a = b = v`
   (`v` evaluated once), `const x = (o.f = v)`, `(f || g)(args)` as a statement or value,
   `(test && a) || b`, `a && b` of possibly empty objects, `list[list.length++] = v` through a

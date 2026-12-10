@@ -396,6 +396,42 @@ impl<'m> Emitter<'m> {
         Ok((place.ty, wrap_prelude(&place.prelude, read)))
     }
 
+    /// A read of a collection held in a field or static cell, done under its lock instead of
+    /// copying the collection out. `operands` (name, value) are the read's other operands:
+    /// they are evaluated after the receiver and before the lock is taken, and passed in by
+    /// `__tsr_object::operand`, so temporaries they borrow live through the read and `read`
+    /// runs no code of the program while it holds the lock.
+    pub(super) fn load_view(
+        &self,
+        target: &Target,
+        operands: Vec<(String, String)>,
+        read: impl FnOnce(&str) -> String,
+        scope: &Scopes,
+    ) -> Result<(Scalar, String)> {
+        let place = self.place_of(target, scope)?;
+        let mut body = match &place.accessor {
+            Some(field) => format!(
+                "{}.with(|o| {})",
+                place.receiver,
+                read(&format!("o.ref_{field}()"))
+            ),
+            None => format!("{}.with(|v| {})", place.receiver, read("v")),
+        };
+        if !operands.is_empty() {
+            let (names, values): (Vec<_>, Vec<_>) = operands.into_iter().unzip();
+            let (names, values) = if names.len() == 1 {
+                (names[0].clone(), values[0].clone())
+            } else {
+                (
+                    format!("({},)", names.join(", ")),
+                    format!("({},)", values.join(", ")),
+                )
+            };
+            body = format!("self::__tsr_object::operand({values}, |{names}| {body})");
+        }
+        Ok((place.ty, wrap_prelude(&place.prelude, body)))
+    }
+
     /// `object.with(|o| o.ref_x().len() as f64)`: the length of a field's array, string or
     /// collection read under the lock instead of copying the value out.
     pub(super) fn load_len(&self, target: &Target, method: &str, scope: &Scopes) -> Result<String> {
@@ -812,6 +848,11 @@ pub mod __tsr_object {
     #![allow(dead_code)]
 
     pub struct Handle<T>(::std::sync::Arc<::std::sync::RwLock<T>>);
+
+    /// Passes an operand evaluated before a lock is taken into the read made under it.
+    pub fn operand<A, R>(value: A, read: impl FnOnce(A) -> R) -> R {
+        read(value)
+    }
 
     impl<T> Handle<T> {
         pub fn new(value: T) -> Self {
