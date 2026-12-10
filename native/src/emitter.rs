@@ -4168,6 +4168,29 @@ impl<'m> Emitter<'m> {
                 };
                 (array, format!("{map}.{method}()"))
             }
+            Expr::TypedToArray { input } => {
+                let ty = self.expression_type(input, scope)?;
+                let slice = if ty == Scalar::Bytes {
+                    self.expression(input, scope)?
+                        .expect(Scalar::Bytes, "typed array")?
+                } else if ty
+                    .typed()
+                    .is_some_and(|typed| typed != crate::types::Typed::View)
+                {
+                    self.array_view(input, scope)?
+                } else {
+                    return invalid(format!("expected a typed array, got {ty}"));
+                };
+                let Some(array) = Scalar::array(Scalar::F64) else {
+                    return invalid("an array of numbers is unsupported");
+                };
+                (
+                    array,
+                    format!(
+                        "({slice}).iter().map(|&value| ::core::primitive::f64::from(value)).collect::<::std::vec::Vec<f64>>()"
+                    ),
+                )
+            }
             Expr::MapChange { op, name, args } => {
                 let Some(local) = scope.get(name) else {
                     return invalid(format!("unknown Map or Set local {name:?}"));
@@ -4577,6 +4600,14 @@ impl<'m> Emitter<'m> {
                 let Some(local) = scope.get(name) else {
                     return invalid(format!("unknown parameter {name:?}"));
                 };
+                if local.ty == Scalar::Bytes {
+                    // A borrowed Uint8Array kept by a value: callers pass fresh bytes.
+                    let emitted = self.emitted_name(name, scope);
+                    return Ok(Rendered {
+                        ty: Scalar::typed_of(crate::types::Typed::U8),
+                        rust: format!("{emitted}.to_vec()"),
+                    });
+                }
                 if !local.borrowed || !local.ty.is_collection() {
                     return invalid("copy requires a borrowed array or dictionary parameter");
                 }
@@ -5958,6 +5989,7 @@ fn is_fresh(value: &Expr) -> bool {
             | Expr::MapGet { .. }
             | Expr::MapKeys { .. }
             | Expr::MapValues { .. }
+            | Expr::TypedToArray { .. }
             | Expr::ArrayConcat { .. }
             | Expr::Call { .. }
             | Expr::RegexCall { .. }

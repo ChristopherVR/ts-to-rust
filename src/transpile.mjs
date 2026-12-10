@@ -448,7 +448,7 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
     if (hasRestElement || elementFlags.some(flag => !(flag & ts.ElementFlags.Required))) return undefined;
     const fields = [];
     for (const [index, element] of checker.getTypeArguments(type).entries()) {
-      const field = valueType(element);
+      const field = ownedType(element);
       if (!field || field === 'bytes' || field === 'dataview' || hasFn(field)) return undefined;
       fields.push({ name: '_' + index, type: field });
     }
@@ -578,7 +578,7 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
     if (type.flags & (F.String | F.StringLiteral)) return 'text';
     if (checker.isTupleType(type)) {
       // `as const` arrays are readonly tuples; a homogeneous one is an array.
-      const elements = new Set(checker.getTypeArguments(type).map(valueType));
+      const elements = new Set(checker.getTypeArguments(type).map(ownedType));
       const [element] = elements;
       if (elements.size === 1 && element && element !== 'bytes' && element !== 'dataview') {
         return arrayOf(element);
@@ -587,7 +587,7 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
     }
     if (checker.isArrayType(type) || type.symbol?.name === 'ArrayLike' && type.symbol.declarations?.every(
       decl => isDefaultLibrary(decl.getSourceFile()))) {
-      const element = valueType(checker.getTypeArguments(type)[0]);
+      const element = ownedType(checker.getTypeArguments(type)[0]);
       return element && element !== 'bytes' && element !== 'dataview' ? arrayOf(element) : undefined;
     }
     if (COLLECTIONS.has(type.symbol?.name) && type.symbol.declarations?.every(
@@ -597,7 +597,7 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
       const key = keyType && valueType(keyType);
       if (!['f64', 'bool', 'text'].includes(key)) return undefined;
       if (type.symbol.name.endsWith('Set')) return `set<${key}>`;
-      const value = valueTypeArgument && valueType(valueTypeArgument);
+      const value = valueTypeArgument && ownedType(valueTypeArgument);
       return value && value !== 'bytes' && value !== 'dataview' && !hasFn(value) ? `map<${key},${value}>` : undefined;
     }
     if (type.isUnion()) {
@@ -608,26 +608,36 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
         const inner = !(defined.flags & F.Never) && valueType(defined);
         return inner && !definedOf(inner) && !['bytes', 'dataview'].includes(inner) && !hasFn(inner) ? `nullish<${inner}>` : undefined;
       }
-      const defined = type.types.filter(part => !(part.flags & (F.Undefined | F.Null)));
+      let defined = type.types.filter(part => !(part.flags & (F.Undefined | F.Null)));
+      const empty = defined.length !== type.types.length;
+      // `ArrayBuffer | Uint8Array`: compiled code only makes Uint8Arrays (an ArrayBuffer value has
+      // no lowering), so the value is the Uint8Array and `instanceof` tests fold.
+      const libraryType = (part, name) => part.symbol?.name === name
+        && part.symbol.declarations?.every(decl => isDefaultLibrary(decl.getSourceFile()));
+      if (defined.some(part => libraryType(part, 'Uint8Array')) && defined.some(part => libraryType(part, 'ArrayBuffer'))) {
+        defined = defined.filter(part => !libraryType(part, 'ArrayBuffer'));
+      }
       const instances = defined.map(classInstance);
       if (defined.length > 1 && instances.every(Boolean)) {
         // Classes of one hierarchy share its handle type.
         if (new Set(instances.map(info => info.root)).size !== 1) return undefined;
         const handle = classType(instances[0]);
-        return defined.length === type.types.length ? handle : optionalOf(handle);
+        return !empty ? handle : optionalOf(handle);
       }
       if (defined.length > 1 && defined.every(part => part.flags & F.Object && !checker.isArrayType(part)
           && !checker.isTupleType(part))) {
         const record = unionRecordType(type, defined);
         if (!record) return undefined;
-        return defined.length === type.types.length ? record : optionalOf(record);
+        return !empty ? record : optionalOf(record);
       }
       // `boolean` is the union `true | false`.
       const types = new Set(defined.map(part => part.flags & F.BooleanLiteral ? 'bool' : valueType(part)));
       if (types.size !== 1) return undefined;
       const [only] = types;
-      if (!only || defined.length === type.types.length) return only;
-      return definedOf(only) || only === 'bytes' || only === 'dataview' ? undefined : optionalOf(only);
+      if (!only || !empty) return only;
+      // An optional Uint8Array is owned (an optional collection parameter is passed by value).
+      if (only === 'bytes') return optionalOf('typed<u8>');
+      return definedOf(only) || only === 'dataview' ? undefined : optionalOf(only);
     }
     const indexes = checker.getIndexInfosOfType(type);
     if (type.flags & F.Object && indexes.length === 1 && indexes[0].keyType.flags & F.String
@@ -776,10 +786,21 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
     if (sharedRead(value)) {
       fail(node, 'storing an array, dictionary, Map or Set read from a field into another value would share it in JavaScript; copy it explicitly (for example [...x])');
     }
-    if (value.ir?.kind !== 'variable' || !isCollection(value.type)) return value;
+    if (value.ir?.kind !== 'variable' || !isCollection(value.type) && value.type !== 'bytes') return value;
     while (ts.isParenthesizedExpression(node)) node = node.expression;
     symbol ??= checker.getSymbolAtLocation(node);
     const inlined = inlinedParams.has(symbol);
+    if (value.type === 'bytes') {
+      // A borrowed Uint8Array parameter kept by a value owns a copy of its bytes: unobservable
+      // only when every caller passes fresh bytes, which the call sites check (as for arrays).
+      const declaration = symbol?.valueDeclaration;
+      if (inlined || !declaration || !ts.isParameter(declaration) || declaration.parent !== currentFunction) return value;
+      if (changingParams.has(symbol)) fail(node, 'a parameter the function changes cannot be stored in a value (JavaScript would share it)');
+      const index = currentFunction.parameters.indexOf(declaration);
+      if (!escaping.has(currentFunction)) escaping.set(currentFunction, new Set());
+      escaping.get(currentFunction).add(index);
+      return { type: 'typed<u8>', ir: { kind: 'copy', name: value.ir.name } };
+    }
     if (aliases.has(symbol)) fail(node, 'an alias of an array cannot be stored or returned (JavaScript would share it); use the original');
     // Shared module data never changes, so the emitter copies it instead.
     if (symbols.get(canonical(symbol))?.data) return value;
@@ -1053,6 +1074,28 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
     return checker.typeToString(type).slice(0, 80);
   }
 
+  // A type without a compiler type, with the part that has none: the first unsupported field
+  // of a record or element of an array (`StoryContext (field styles: Map<number, Style>)`).
+  function unsupportedType(type, depth = 0) {
+    const name = typeName(type);
+    if (depth > 3) return name;
+    const defined = checker.getNonNullableType(type);
+    if (checker.isArrayType(defined)) {
+      const element = checker.getTypeArguments(defined)[0];
+      return element && !ownedType(element) ? `${name} (element ${unsupportedType(element, depth + 1)})` : name;
+    }
+    if (!(defined.flags & ts.TypeFlags.Object) || defined.getCallSignatures().length) return name;
+    for (const property of checker.getPropertiesOfType(defined)) {
+      if (property.flags & (ts.SymbolFlags.Method | ts.SymbolFlags.Accessor)) return `${name} (method ${property.name})`;
+      const field = checker.getTypeOfSymbol(property);
+      const lowered = ownedType(field);
+      if (!lowered || lowered === 'bytes' || lowered === 'dataview' || hasFn(lowered)) {
+        return `${name} (field ${property.name}: ${unsupportedType(field, depth + 1)})`;
+      }
+    }
+    return name;
+  }
+
   // Whether a checked type admits `undefined` or `null`.
   function mayBeEmpty(type) {
     const empty = ts.TypeFlags.Undefined | ts.TypeFlags.Null;
@@ -1110,7 +1153,7 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
       }
       const declared = checker.getTypeAtLocation(parameter);
       const type = declared.flags & ts.TypeFlags.Unknown ? unknownTypes[index] : valueType(declared);
-      if (!type) fail(parameter, 'unsupported parameter type: ' + typeName(declared));
+      if (!type) fail(parameter, 'unsupported parameter type: ' + unsupportedType(declared));
       if (parameter.dotDotDotToken && (!elementOf(type) || tupleOf(type))) fail(parameter, 'a rest parameter must be an array');
       if (hasFn(type) && !fnOf(definedOf(type) ?? type)) fail(parameter, 'function values inside parameter types are unsupported');
       defaults.push(Boolean(parameter.initializer));
@@ -1126,7 +1169,7 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
     const result = returned && (returned.flags & ts.TypeFlags.Void ? 'void' : ownedType(returned));
     if (hasFn(result)) fail(implementation.type ?? implementation, 'returning a function value (closure) is unsupported');
     if (!result || result === 'bytes' || result === 'dataview') {
-      fail(implementation.type ?? implementation, 'unsupported result type: ' + (returned ? typeName(returned) : 'unknown'));
+      fail(implementation.type ?? implementation, 'unsupported result type: ' + (returned ? unsupportedType(returned) : 'unknown'));
     }
     // A rest parameter receives a fresh array of the remaining arguments.
     const rest = Boolean(implementation.parameters.at(-1)?.dotDotDotToken);
@@ -1360,7 +1403,7 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
           } else if (isDataInitializer(declaration.initializer) || isComposite(declaration) || isDataReference(declaration)) {
             const type = ownedType(checker.getTypeAtLocation(declaration.name));
             if (!type || ['f64', 'bool', 'text', 'bytes', 'dataview'].includes(type)) {
-              fail(declaration, 'unsupported module constant type: ' + typeName(checker.getTypeAtLocation(declaration.name)));
+              fail(declaration, 'unsupported module constant type: ' + unsupportedType(checker.getTypeAtLocation(declaration.name)));
             }
             Object.assign(binding, { data: true, type, irName: root ? name : joinName('__tsr_m' + index, name) });
           }
@@ -1953,7 +1996,7 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
       if (!field) fail(node, 'unknown record field ' + node.name.text);
       const read = { kind: 'field', input: input.ir, name: field.name };
       // A narrowed optional field (records never change, so the narrowing holds).
-      const narrowed = definedOf(field.type) && valueType(checker.getTypeAtLocation(node));
+      const narrowed = definedOf(field.type) && ownedType(checker.getTypeAtLocation(node));
       if (narrowed && narrowed === definedOf(field.type)) return { type: narrowed, ir: { kind: 'unwrap', value: read } };
       return { type: field.type, ir: read };
     }
@@ -2589,6 +2632,61 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
     return { kind: 'variable', name: local.name };
   }
 
+  // Whether `argument` is the last use of a collection local the current function owns, so a
+  // callee keeping a copy of it is unobservable: no later reference to the local or to a local
+  // initialized from it (a view such as `new DataView(bytes.buffer)`), no closure using it, and
+  // the call is not repeated by a loop the local outlives.
+  function lastUse(argument) {
+    argument = stripParens(argument);
+    if (!ts.isIdentifier(argument) || !currentFunction) return false;
+    const symbol = checker.getSymbolAtLocation(argument);
+    const declaration = symbol?.valueDeclaration;
+    // A `for...of` binding names an element of the array iterated, which stays shared.
+    if (!declaration || !ts.isVariableDeclaration(declaration) || !ts.isVariableStatement(declaration.parent.parent)
+        || aliases.has(symbol) || loopBorrowed.has(symbol)
+        || symbols.get(canonical(symbol))?.data) return false;
+    if (!(declaration.pos >= currentFunction.pos && declaration.end <= currentFunction.end)) return false;
+    const watched = new Set([symbol]);
+    let closure = false;
+    (function derive(child, inFunction) {
+      if (ts.isIdentifier(child) && checker.getSymbolAtLocation(child) === symbol && inFunction) closure = true;
+      if (ts.isVariableDeclaration(child) && child.initializer && ts.isIdentifier(child.name)) {
+        let mentions = false;
+        (function scan(inner) {
+          if (ts.isIdentifier(inner) && checker.getSymbolAtLocation(inner) === symbol) mentions = true;
+          else ts.forEachChild(inner, scan);
+        })(child.initializer);
+        if (mentions) watched.add(checker.getSymbolAtLocation(child.name));
+      }
+      ts.forEachChild(child, inner => derive(inner, inFunction || ts.isFunctionLike(inner)));
+    })(currentFunction.body ?? currentFunction, false);
+    if (closure) return false;
+    let later = false;
+    (function scan(child) {
+      if (later) return;
+      if (ts.isIdentifier(child) && child.pos > argument.end && watched.has(checker.getSymbolAtLocation(child))) later = true;
+      else ts.forEachChild(child, scan);
+    })(currentFunction);
+    if (later) return false;
+    for (let parent = argument.parent; parent && parent !== currentFunction; parent = parent.parent) {
+      if (ts.isIterationStatement(parent, false) && !(declaration.pos >= parent.pos && declaration.end <= parent.end)) return false;
+    }
+    return true;
+  }
+
+  // A parameter of the current function passed on as it is: if the callee keeps it, the
+  // current function keeps it too, and its own callers must pass fresh values.
+  function forwarded(argument) {
+    argument = stripParens(argument);
+    const declaration = ts.isIdentifier(argument) && checker.getSymbolAtLocation(argument)?.valueDeclaration;
+    if (!declaration || !ts.isParameter(declaration) || declaration.parent !== currentFunction
+        || inlinedParams.has(checker.getSymbolAtLocation(argument))) return undefined;
+    // Only a borrowed Uint8Array parameter, which the call copies (a borrowed array is not
+    // owned by this function, so keeping it would need the caller's array).
+    if (valueType(checker.getTypeAtLocation(declaration)) !== 'bytes') return undefined;
+    return { declaration: currentFunction, index: currentFunction.parameters.indexOf(declaration) };
+  }
+
   // The arguments of a call of a compiled function (or method or constructor) with
   // parameters `fn.params`: changed collections pass a local, kept ones are checked later.
   function callArguments(fn, node, args, locals) {
@@ -2628,7 +2726,10 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
           // An optional collection parameter is passed by value: the callee owns it.
           return coerce(owned(args[index], argument), type, argument);
         }
-        escapingChecks.push({ declaration: fn.declaration, index, node: argument });
+        escapingChecks.push({ declaration: fn.declaration, index, node: argument, last: lastUse(argument), forward: forwarded(argument) });
+      }
+      if (type === 'bytes') {
+        escapingChecks.push({ declaration: fn.declaration, index, node: argument, last: lastUse(argument), forward: forwarded(argument) });
       }
       return coerce(args[index], type, argument);
     });
@@ -2771,6 +2872,10 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
     if (setOf(type)) return { type: arrayOf(setOf(type)), ir: { kind: 'mapkeys', input: expression(node, locals).ir } };
     if (mapOf(type)) fail(node, 'spreading a Map makes [key, value] entries, which are unsupported; use keys() or values()');
     if (elementOf(type)) return expression(node, locals);
+    if (type === 'bytes' || numericTyped(type)) {
+      // A typed array iterates its elements as numbers.
+      return { type: arrayOf('f64'), ir: { kind: 'typedtoarray', input: expression(node, locals).ir } };
+    }
     if (type === 'text') fail(node, 'spreading a string into characters is unsupported');
     fail(node, 'only arrays, Sets and Map keys or values can be spread');
   }
@@ -2779,6 +2884,18 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
   function mapCall(node, locals) {
     const target = node.expression;
     if (!ts.isPropertyAccessExpression(target) || q(target) || q(node)) return undefined;
+    if (ts.isIdentifier(target.expression) && TYPED_ARRAYS.has(target.expression.text) && builtin(target.expression)
+        && target.name.text === 'of') {
+      // `Uint8Array.of(a, b, ...)`: as `new Uint8Array([a, b, ...])`.
+      const type = `typed<${TYPED_ARRAYS.get(target.expression.text)}>`;
+      if (node.arguments.some(ts.isSpreadElement)) fail(node, `${target.expression.text}.of with spread arguments is unsupported`);
+      const items = node.arguments.map(arg => {
+        const value = expression(arg, locals);
+        if (value.type !== 'f64') fail(arg, `${target.expression.text}.of takes numbers`);
+        return value.ir;
+      });
+      return { type, ir: { kind: 'typednew', type, source: { kind: 'arrayliteral', type: arrayOf('f64'), items } } };
+    }
     if (ts.isIdentifier(target.expression) && TYPED_ARRAYS.has(target.expression.text) && builtin(target.expression)
         && target.name.text === 'from') {
       // `Uint8Array.from(source, mapFn?)`: the source's elements (an array or a typed array,
@@ -5446,9 +5563,9 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
         if (member.questionToken && member.exclamationToken) fail(member, 'unsupported field declaration');
         const symbol = checker.getSymbolAtLocation(name);
         const declared = checker.getTypeOfSymbol(symbol);
-        let type = valueType(declared);
+        let type = ownedType(declared);
         if (type && member.questionToken && !definedOf(type)) type = optionalOf(type);
-        if (!type) fail(member, 'unsupported field type: ' + typeName(declared));
+        if (!type) fail(member, 'unsupported field type: ' + unsupportedType(declared));
         if (hasFn(type)) fail(member, 'fields holding functions are unsupported; declare a method instead');
         if (type === 'bytes' || type === 'dataview') fail(member, 'fields holding a Uint8Array or DataView are unsupported');
         if (isStatic) {
@@ -5524,9 +5641,9 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
       if (info.members.has(key) || inheritedMember(info, key)) fail(param, 'redeclaring or overriding an inherited field is unsupported: ' + key);
       const symbols = checker.getSymbolsOfParameterPropertyDeclaration(param, key);
       const property = symbols.find(symbol => symbol.flags & ts.SymbolFlags.Property) ?? symbols[1];
-      let type = property && valueType(checker.getTypeOfSymbol(property));
+      let type = property && ownedType(checker.getTypeOfSymbol(property));
       if (type && param.questionToken && !definedOf(type)) type = optionalOf(type);
-      if (!type) fail(param, 'unsupported field type: ' + typeName(checker.getTypeAtLocation(param)));
+      if (!type) fail(param, 'unsupported field type: ' + unsupportedType(checker.getTypeAtLocation(param)));
       if (hasFn(type)) fail(param, 'fields holding functions are unsupported; declare a method instead');
       if (type === 'bytes' || type === 'dataview') fail(param, 'fields holding a Uint8Array or DataView are unsupported');
       const field = { kind: 'field', key, ir: fieldIrName(info, key), type, class: info, decl: param, paramProperty: param };
@@ -5671,7 +5788,7 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
 
   function narrowRead(value, node) {
     if (nullishOf(value.type)) return narrowNullish(value, node);
-    if (definedOf(value.type) && valueType(checker.getTypeAtLocation(node)) === definedOf(value.type)) {
+    if (definedOf(value.type) && ownedType(checker.getTypeAtLocation(node)) === definedOf(value.type)) {
       return { type: definedOf(value.type), ir: { kind: 'unwrap', value: value.ir } };
     }
     return value;
@@ -5817,6 +5934,13 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
       const info = (ts.isIdentifier(right) || ts.isPropertyAccessExpression(right)) && classBySymbol.get(targetSymbol(right));
       if (!info) fail(node.right, 'instanceof on a caught error requires an error class');
       return { type: 'bool', ir: { kind: 'caughtis', name: caught.name, class: info.name } };
+    }
+    if (ts.isIdentifier(right) && ['Uint8Array', 'ArrayBuffer'].includes(right.text) && builtin(right)) {
+      // Compiled bytes are always a Uint8Array, never an ArrayBuffer (see valueType).
+      const value = expression(node.left, locals);
+      if (!['bytes', 'typed<u8>'].includes(value.type)) fail(node.left, 'instanceof ' + right.text + ' requires bytes');
+      if (!isPure(node.left)) fail(node.left, 'instanceof of bytes needs a pure operand');
+      return { type: 'bool', ir: right.text === 'Uint8Array' ? TRUE : FALSE };
     }
     let info = (ts.isIdentifier(right) || ts.isPropertyAccessExpression(right)) && classBySymbol.get(targetSymbol(right));
     if (!info && ts.isIdentifier(right) && right.text === 'Error' && builtin(right) && errorRoot) info = errorRoot;
@@ -7062,13 +7186,26 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
     }
   }
   if (!exposed.size) fail(source, 'input must contain at least one supported export; refusing empty output');
+  for (let changed = true; changed;) {
+    changed = false;
+    for (const { declaration, index, forward } of escapingChecks) {
+      if (!forward || !escaping.get(declaration)?.has(index) || escaping.get(forward.declaration)?.has(forward.index)) continue;
+      if (!escaping.has(forward.declaration)) escaping.set(forward.declaration, new Set());
+      escaping.get(forward.declaration).add(forward.index);
+      changed = true;
+    }
+  }
   for (const check of escapingChecks) {
-    if (!escaping.get(check.declaration)?.has(check.index)) continue;
+    if (!escaping.get(check.declaration)?.has(check.index) || check.forward) continue;
     let argument = stripAssertions(check.node);
     const data = ts.isIdentifier(argument) && symbols.get(canonical(checker.getSymbolAtLocation(argument)))?.data;
+    // A typed array method that returns a view of its receiver or the receiver itself is not fresh.
+    const view = ts.isCallExpression(argument) && ts.isPropertyAccessExpression(argument.expression)
+      && ['subarray', 'fill', 'set', 'sort', 'reverse', 'copyWithin'].includes(argument.expression.name.text)
+      && /^(bytes|dataview|typed<)/u.test(valueType(checker.getTypeAtLocation(argument.expression.expression)) ?? '');
     const fresh = ts.isArrayLiteralExpression(argument) || ts.isObjectLiteralExpression(argument)
-      || ts.isCallExpression(argument) || ts.isNewExpression(argument);
-    if (!fresh && !data) {
+      || ts.isCallExpression(argument) && !view || ts.isNewExpression(argument);
+    if (!fresh && !data && !check.last) {
       fail(check.node, 'the callee keeps a copy of this array or dictionary, which JavaScript would share; pass a fresh value');
     }
   }

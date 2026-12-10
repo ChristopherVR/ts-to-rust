@@ -625,6 +625,10 @@ pub(crate) enum Expr {
     MapValues {
         input: Box<Expr>,
     },
+    /// `[...bytes]` or `Array.from(bytes)` of a typed array: a fresh number array.
+    TypedToArray {
+        input: Box<Expr>,
+    },
     /// A change to the local (or changing parameter) `name`.
     MapChange {
         op: MapChange,
