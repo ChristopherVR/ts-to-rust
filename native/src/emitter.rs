@@ -465,10 +465,8 @@ impl<'m> Emitter<'m> {
                         "::core::option::Option::None"
                     };
                     self.line(1, none);
-                } else if let Some((Stmt::Return { value }, prefix)) = body.split_last() {
-                    self.statements(prefix, &mut scope, *result, 1, Loop::Outside)?;
-                    let tail = self.return_expression(value, &scope, *result)?;
-                    self.line(1, &tail);
+                } else if returns_in_tail(body) {
+                    self.tail(body, &mut scope, *result, 1)?;
                 } else {
                     self.statements(body, &mut scope, *result, 1, Loop::Outside)?;
                 }
@@ -603,6 +601,49 @@ impl<'m> Emitter<'m> {
             }
             self.statement(&items[index], scope, result, depth, in_loop)?;
             index += 1;
+        }
+        Ok(())
+    }
+
+    /// A body whose every path ends in `return`, written with tail expressions so that the
+    /// final value needs no `return` keyword.
+    fn tail(
+        &mut self,
+        body: &'m [Stmt],
+        scope: &mut Scopes<'m>,
+        result: Scalar,
+        depth: usize,
+    ) -> Result<()> {
+        let Some((last, prefix)) = body.split_last() else {
+            return invalid("empty tail block");
+        };
+        self.statements(prefix, scope, result, depth, Loop::Outside)?;
+        match last {
+            Stmt::Return { value } => {
+                let tail = self.return_expression(value, scope, result)?;
+                self.line(depth, &tail);
+            }
+            Stmt::If {
+                test,
+                yes,
+                no: Some(no),
+            } => {
+                let condition = self
+                    .expression(test, scope)?
+                    .expect(Scalar::Bool, "if condition")?;
+                self.line(depth, &format!("if {condition} {{"));
+                for (index, branch) in [yes, no].into_iter().enumerate() {
+                    if index == 1 {
+                        self.line(depth, "} else {");
+                    }
+                    scope.enter();
+                    let outcome = self.tail(branch, scope, result, depth + 1);
+                    scope.exit();
+                    outcome?;
+                }
+                self.line(depth, "}");
+            }
+            _ => return invalid("tail block must end in return"),
         }
         Ok(())
     }
@@ -1164,13 +1205,17 @@ impl<'m> Emitter<'m> {
     }
 
     fn text_view(&self, expression: &Expr, scope: &Scopes<'_>) -> Result<String> {
-        if let Expr::Variable { name } = expression
-            && scope
-                .get(name)
-                .is_some_and(|local| local.ty == Scalar::Text)
+        if let Expr::TextLiteral { units } = expression {
+            return Ok(format!("{units:?}.as_slice()"));
+        }
+        if let Some((place, Scalar::Text)) = self.place(expression, scope)? {
+            return Ok(format!("{place}.as_slice()"));
+        }
+        // A narrowed optional string read in place, without copying it.
+        if let Expr::Unwrap { value } = expression
+            && let Some((place, Scalar::OptionalText)) = self.place(value, scope)?
         {
-            let name = self.emitted_name(name, scope);
-            return Ok(format!("{name}.as_slice()"));
+            return Ok(format!("{place}.as_deref().expect({UNWRAP_MESSAGE})"));
         }
         let value = self
             .expression(expression, scope)?
@@ -1490,6 +1535,25 @@ impl<'m> Emitter<'m> {
                     .expression(right, scope)?
                     .expect(Scalar::F64, "bitwise right operand")?;
                 (Scalar::F64, self.integer_call(*op, &left, &right))
+            }
+            Expr::Binary { op, left, right }
+                if matches!(
+                    op,
+                    Binary::Eq | Binary::Ne | Binary::RustEq | Binary::RustNe
+                ) && self.expression_type(left, scope)? == Scalar::Text =>
+            {
+                // Strings compare by contents: borrow both sides instead of copying them.
+                let left = self.text_view(left, scope)?;
+                if self.expression_type(right, scope)? != Scalar::Text {
+                    return invalid("expected text right operand");
+                }
+                let right = self.text_view(right, scope)?;
+                let op = if matches!(op, Binary::Eq | Binary::RustEq) {
+                    "=="
+                } else {
+                    "!="
+                };
+                (Scalar::Bool, wrap(format!("{left} {op} {right}")))
             }
             Expr::Binary { op, left, right } => {
                 let left = self.render_expression(left, scope, true)?;
@@ -1984,6 +2048,17 @@ fn pushes(body: &[Stmt], name: &str) -> bool {
         } => pushes(init, name) || pushes(update, name) || pushes(body, name),
         _ => false,
     })
+}
+
+/// Whether every path through the body's last statement returns, through if/else only.
+fn returns_in_tail(body: &[Stmt]) -> bool {
+    match body.last() {
+        Some(Stmt::Return { .. }) => true,
+        Some(Stmt::If {
+            yes, no: Some(no), ..
+        }) => returns_in_tail(yes) && returns_in_tail(no),
+        _ => false,
+    }
 }
 
 fn standardized_name(name: &str, is_const: bool) -> String {

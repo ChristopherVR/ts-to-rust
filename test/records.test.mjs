@@ -46,10 +46,20 @@ export const ORIGIN_LABEL = 'origin';
 export const NS = { w: 'http://schemas.openxmlformats.org/wordprocessingml/2006/main', r: 'r' } as const;
 export const CORNERS: readonly Point[] = [{ x: 0, y: 0 }, { x: 2, y: 0 }, { x: 2, y: 3 }];
 export const PATH_DATA = { points: [{ x: 1, y: 1 }], closed: false };
+export function pt(x: number, y: number): Point { return { x: x * 2, y }; }
+export const BUILT: Record<string, Point[]> = { a: [pt(1, 2), pt(3, 4)], b: [] };
 `;
 
 const SOURCE = `
-import { type Box, type Point, type Vec2, CORNERS, NS, ORIGIN_LABEL, PATH_DATA } from './shapes';
+import { type Box, type Point, type Vec2, BUILT, CORNERS, NS, ORIGIN_LABEL, PATH_DATA } from './shapes';
+
+export function builtSum(key: string): number {
+  const points = BUILT[key];
+  if (points === undefined) return -1;
+  let sum = points.length * 100;
+  for (const point of points) sum += point.x * 10 + point.y;
+  return sum;
+}
 
 export interface Run { text: string; size?: number }
 export interface Path { points: readonly Point[]; closed: boolean }
@@ -190,6 +200,10 @@ test('records, optional fields and parameters, inferred results and moves match 
       lines.push(found ? `${found.x},${found.y}` : 'none');
       rust.push(`println!("{}", g::find(${arr}, ${x}_f64).map_or("none".to_owned(), |f| format!("{},{}", f.x, f.y)));`);
     }
+  }
+  for (const key of ['a', 'b', 'c']) {
+    lines.push(String(js.builtSum(key)));
+    rust.push(`println!("{}", g::built_sum(${JSON.stringify(key)}.encode_utf16().collect::<Vec<u16>>()));`);
   }
   lines.push(String(js.nsLength()), String(js.cornerSum()), String(js.dataPathCount()), String(js.DEFAULT_RUN.text.length));
   rust.push('println!("{}", g::ns_length());', 'println!("{}", g::corner_sum());', 'println!("{}", g::data_path_count());',

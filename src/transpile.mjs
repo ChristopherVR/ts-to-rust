@@ -188,7 +188,9 @@ export function analyzeSource(source, program, project, { allowPackages = [] } =
   const commonJsExports = new Map();
   const commonJsReservedExports = new Set(['__esModule', '__proto__']);
   function moduleBindingName(node) {
-    const name = nameOf(node);
+    // Rust keywords (`move`, `type`, `match`, ...) get a trailing underscore, as locals do.
+    const name = ts.isIdentifier(node) && RESERVED.has(node.text) && node.text !== '_' && NAME.test(node.text)
+      ? node.text + '_' : nameOf(node);
     if (node.getSourceFile().fileName.endsWith('.cts') && commonJsWrapperBindings.has(name)) {
       fail(node, 'binding conflicts with the CommonJS module wrapper: ' + name);
     }
@@ -249,6 +251,48 @@ export function analyzeSource(source, program, project, { allowPackages = [] } =
     return result;
   }
 
+  // A discriminated union of object types flattened into one record: fields every variant
+  // has keep their type; variant-only fields are optional. Records never change, so the
+  // checker's narrowing of the union proves when a variant field is present.
+  function unionRecordType(union, members) {
+    const key = union.aliasSymbol ?? union;
+    if (recordsByType.has(key)) return recordsByType.get(key);
+    recordsByType.set(key, undefined);
+    const discriminant = checker.getPropertiesOfType(members[0]).find(property => members.every(member => {
+      const own = checker.getPropertyOfType(member, property.name);
+      return own && checker.getTypeOfSymbol(own).flags & ts.TypeFlags.StringLiteral;
+    }));
+    if (!discriminant) return undefined;
+    const fields = new Map();
+    for (const member of members) {
+      if (member.getCallSignatures().length || checker.getIndexInfosOfType(member).length) return undefined;
+      for (const property of checker.getPropertiesOfType(member)) {
+        if (property.flags & (ts.SymbolFlags.Method | ts.SymbolFlags.Accessor)
+            || !/^[A-Za-z_][A-Za-z0-9_]*$/u.test(property.name) || RESERVED.has(property.name)) return undefined;
+        const type = valueType(checker.getTypeOfSymbol(property));
+        if (!type || type === 'bytes' || type === 'dataview') return undefined;
+        const defined = definedOf(type) ?? type;
+        const known = fields.get(property.name);
+        if (known && known.defined !== defined) return undefined;
+        fields.set(property.name, { defined, optional: Boolean(known?.optional) || type !== defined
+          || Boolean(property.flags & ts.SymbolFlags.Optional), count: (known?.count ?? 0) + 1 });
+      }
+    }
+    const list = [...fields].map(([name, field]) => ({ name,
+      type: field.optional || field.count < members.length ? optionalOf(field.defined) : field.defined }));
+    if (list.some(field => !field.type)) return undefined;
+    const source = union.aliasSymbol?.name ?? 'Union';
+    let base = source.replace(/[^A-Za-z0-9]/gu, '');
+    base = /^[A-Za-z]/u.test(base) ? base[0].toUpperCase() + base.slice(1) : 'Union' + base;
+    let name = base;
+    for (let n = 2; recordNames.has(name); n++) name = base + n;
+    recordNames.add(name);
+    recordList.push({ name, fields: list });
+    const result = 'record<' + name + '>';
+    recordsByType.set(key, result);
+    return result;
+  }
+
   function recordFields(type) {
     const name = recordOf(type);
     return name && recordList.find(record => record.name === name).fields;
@@ -273,6 +317,12 @@ export function analyzeSource(source, program, project, { allowPackages = [] } =
     }
     if (type.isUnion()) {
       const defined = type.types.filter(part => !(part.flags & F.Undefined));
+      if (defined.length > 1 && defined.every(part => part.flags & F.Object && !checker.isArrayType(part)
+          && !checker.isTupleType(part))) {
+        const record = unionRecordType(type, defined);
+        if (!record) return undefined;
+        return defined.length === type.types.length ? record : optionalOf(record);
+      }
       // `boolean` is the union `true | false`.
       const types = new Set(defined.map(part => part.flags & F.BooleanLiteral ? 'bool' : valueType(part)));
       if (types.size !== 1) return undefined;
@@ -354,6 +404,11 @@ export function analyzeSource(source, program, project, { allowPackages = [] } =
     }
     if (ts.isPropertyAccessExpression(node) && !node.questionDotToken) return validateData(node.expression);
     if (ts.isArrayLiteralExpression(node)) return node.elements.forEach(validateData);
+    // Compiled functions cannot reach mutable module state or I/O, so calling one while
+    // building data is unobservable apart from when a panic would surface.
+    if (ts.isCallExpression(node) && !node.questionDotToken && ts.isIdentifier(node.expression)) {
+      return node.arguments.forEach(validateData);
+    }
     if (ts.isObjectLiteralExpression(node)) {
       return node.properties.forEach(property => {
         if (ts.isPropertyAssignment(property)) validateData(property.initializer);
@@ -1022,6 +1077,74 @@ export function analyzeSource(source, program, project, { allowPackages = [] } =
     return [{ kind: 'assign', name: local.name, op, value: expr.ir }];
   }
 
+  // `switch` over a side-effect-free discriminant, lowered to an if/else chain. Empty cases
+  // share the next body; any other fall-through, and `break` other than a case's last
+  // statement, fails closed. Cases covering every literal of the discriminant's type make
+  // the last one the final `else`, as the checker proves no other value reaches it.
+  function switchIr(node, locals, result, inLoop) {
+    let subject = node.expression;
+    while (ts.isParenthesizedExpression(subject)) subject = subject.expression;
+    const pure = value => ts.isIdentifier(value)
+      || ts.isPropertyAccessExpression(value) && !value.questionDotToken && pure(value.expression);
+    if (!pure(subject)) fail(node.expression, 'switch requires a local or field read as its discriminant');
+    const nested = inLoop === true || inLoop === 'switch-in-loop' ? 'switch-in-loop' : 'switch';
+    const groups = [];
+    let tests = [];
+    let fallback;
+    const clauses = node.caseBlock.clauses;
+    clauses.forEach((clause, index) => {
+      if (ts.isDefaultClause(clause)) {
+        if (tests.length) fail(clause, 'a default clause cannot share a body with cases');
+        fallback = clause;
+      } else {
+        tests.push(clause.expression);
+      }
+      if (!clause.statements.length) {
+        if (ts.isDefaultClause(clause) && index !== clauses.length - 1) fail(clause, 'empty default clause must be last');
+        return;
+      }
+      let body = [...clause.statements];
+      if (body.length === 1 && ts.isBlock(body[0])) body = [...body[0].statements];
+      const last = body.at(-1);
+      if (last && ts.isBreakStatement(last) && !last.label) body = body.slice(0, -1);
+      else if (index !== clauses.length - 1 && !(last && (ts.isReturnStatement(last) || ts.isThrowStatement(last)
+          || ts.isContinueStatement(last)))) {
+        fail(clause, 'switch fall-through into another case is unsupported');
+      }
+      if (!ts.isDefaultClause(clause)) groups.push({ tests, body });
+      else fallback = body;
+      tests = [];
+    });
+    if (fallback && !Array.isArray(fallback)) fallback = [];
+    const scoped = body => {
+      const scope = new Map(locals);
+      return body.flatMap(stmt => statementsIr(stmt, scope, result, nested));
+    };
+    const testIr = expressions => expressions.map(test => {
+      const left = expression(subject, locals);
+      const right = expression(test, locals);
+      if (!['f64', 'text', 'bool'].includes(left.type)) fail(test, 'switch cases compare numbers, strings or booleans');
+      if (right.type !== left.type) fail(test, 'switch case type differs from the discriminant');
+      return { kind: 'binary', op: '===', left: left.ir, right: right.ir };
+    }).reduce((left, right) => ({ kind: 'binary', op: '||', left, right }));
+    if (!fallback && groups.length) {
+      const type = checker.getTypeAtLocation(subject);
+      const values = (type.isUnion() ? type.types : [type]).map(part => part.isLiteral() ? part.value : undefined);
+      const covered = new Set(groups.flatMap(group => group.tests).map(test => {
+        const value = checker.getTypeAtLocation(test);
+        return value.isLiteral() ? value.value : Symbol('unknown');
+      }));
+      if (values.every(value => value !== undefined && covered.has(value))) fallback = groups.pop().body;
+    }
+    let chain = fallback ? scoped(fallback) : undefined;
+    for (const group of groups.reverse()) {
+      const ir = { kind: 'if', test: testIr(group.tests), yes: scoped(group.body) };
+      if (chain) ir.no = chain;
+      chain = [ir];
+    }
+    return chain ?? [];
+  }
+
   function statementsIr(node, locals, result, inLoop = false) {
     const block = (child, nestedInLoop = inLoop) => {
       const nested = new Map(locals);
@@ -1093,8 +1216,11 @@ export function analyzeSource(source, program, project, { allowPackages = [] } =
       if (test.type !== 'bool') fail(node.expression, 'while requires a boolean condition');
       return [{ kind: 'while', test: test.ir, body: block(node.statement, true) }];
     }
+    if (ts.isSwitchStatement(node)) return switchIr(node, locals, result, inLoop);
     if (ts.isBreakStatement(node) || ts.isContinueStatement(node)) {
-      if (!inLoop || node.label) fail(node, 'only unlabelled break/continue inside a supported loop are allowed');
+      // Inside a switch, `break` targets the switch: only a case's final `break` is lowered.
+      const target = ts.isBreakStatement(node) ? inLoop === true : inLoop === true || inLoop === 'switch-in-loop';
+      if (!target || node.label) fail(node, 'only unlabelled break/continue inside a supported loop are allowed');
       return [{ kind: ts.isBreakStatement(node) ? 'break' : 'continue' }];
     }
     fail(node, 'unsupported statement: ' + K[node.kind]);
@@ -1221,5 +1347,14 @@ export function analyzeSource(source, program, project, { allowPackages = [] } =
     }
   }
   if (!exposed.size) fail(source, 'input must contain at least one supported export; refusing empty output');
-  return { version: 1, records: recordList.map(({ name, fields }) => ({ name, fields })), items: emitted };
+  // Only records the emitted code names, directly or through other records' fields.
+  const named = text => [...text.matchAll(/record<([A-Za-z0-9]+)>/gu)].map(match => match[1]);
+  const reachable = new Set(named(JSON.stringify(emitted)));
+  for (const name of reachable) {
+    for (const field of recordList.find(record => record.name === name).fields) {
+      for (const inner of named(field.type)) reachable.add(inner);
+    }
+  }
+  const records = recordList.filter(record => reachable.has(record.name)).map(({ name, fields }) => ({ name, fields }));
+  return { version: 1, records, items: emitted };
 }
