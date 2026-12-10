@@ -2,8 +2,8 @@
 //!
 //! The IR spells a type as a string: the scalar names (`f64`, `bool`, `text`, `bytes`,
 //! `dataview`), the historical shorthands (`optionalnumber`, `optionaltext`, `array:f64`,
-//! `array:bool`, `array:text`), and the generic forms `array<T>`, `optional<T>` and
-//! `record<Name>`. Equal spellings and shorthands intern to the same id.
+//! `array:bool`, `array:text`), and the generic forms `array<T>`, `optional<T>`,
+//! `record<Name>`, `dict<T>`, `map<K,V>` and `set<K>` (keys are `f64`, `bool` or `text`). Equal spellings and shorthands intern to the same id.
 
 use serde::{Deserialize, Deserializer};
 use std::fmt;
@@ -20,6 +20,10 @@ enum Def {
     Array(Scalar),
     Record(String),
     Dict(Scalar),
+    /// A JavaScript `Map` with a primitive key type.
+    Map(Scalar, Scalar),
+    /// A JavaScript `Set` of primitive values.
+    Set(Scalar),
     /// A regular expression match (`RegExpExecArray`).
     Match,
     /// A function that returns nothing; only a result type.
@@ -99,6 +103,42 @@ impl Scalar {
         }
     }
 
+    /// A `Map`: the key must be a number, string or boolean (compared with SameValueZero).
+    pub(crate) fn map(key: Self, value: Self) -> Option<Self> {
+        if !matches!(key, Self::F64 | Self::Bool | Self::Text) {
+            return None;
+        }
+        match value.def() {
+            Def::Bytes | Def::DataView | Def::Void => None,
+            _ => Some(Self::intern(Def::Map(key, value))),
+        }
+    }
+
+    /// A `Set` of numbers, strings or booleans.
+    pub(crate) fn set(key: Self) -> Option<Self> {
+        matches!(key, Self::F64 | Self::Bool | Self::Text).then(|| Self::intern(Def::Set(key)))
+    }
+
+    /// The key type of a `Map`, or the value type of a `Set`.
+    pub(crate) fn map_key(self) -> Option<Self> {
+        match self.def() {
+            Def::Map(key, _) | Def::Set(key) => Some(key),
+            _ => None,
+        }
+    }
+
+    /// The value type of a `Map` (`None` for a `Set`).
+    pub(crate) fn map_value(self) -> Option<Self> {
+        match self.def() {
+            Def::Map(_, value) => Some(value),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn is_set(self) -> bool {
+        matches!(self.def(), Def::Set(_))
+    }
+
     /// The value type of a string-keyed dictionary.
     pub(crate) fn dict_value(self) -> Option<Self> {
         match self.def() {
@@ -111,13 +151,16 @@ impl Scalar {
     pub(crate) fn is_composite(self) -> bool {
         matches!(
             self.def(),
-            Def::Array(_) | Def::Dict(_) | Def::Record(_) | Def::Match
+            Def::Array(_) | Def::Dict(_) | Def::Map(..) | Def::Set(_) | Def::Record(_) | Def::Match
         )
     }
 
-    /// Arrays and dictionaries: values that locals own exclusively and may mutate.
+    /// Arrays, dictionaries, maps and sets: values that locals own exclusively and may mutate.
     pub(crate) fn is_collection(self) -> bool {
-        matches!(self.def(), Def::Array(_) | Def::Dict(_))
+        matches!(
+            self.def(),
+            Def::Array(_) | Def::Dict(_) | Def::Map(..) | Def::Set(_)
+        )
     }
 
     pub(crate) fn record(name: &str) -> Self {
@@ -169,6 +212,7 @@ impl Scalar {
             Def::Record(name) => format!("&{name}"),
             Def::Dict(value) => format!("&self::__tsr_dict::Dict<{value}>"),
             Def::Match => "&self::__tsr_regex::Match".to_owned(),
+            Def::Map(..) | Def::Set(_) => format!("&{self}"),
             _ => self.to_string(),
         }
     }
@@ -196,6 +240,11 @@ impl Scalar {
                     Self::array(Self::parse(inner)?)?
                 } else if let Some(inner) = inner("dict<") {
                     Self::dict(Self::parse(inner)?)?
+                } else if let Some(inner) = inner("set<") {
+                    Self::set(Self::parse(inner)?)?
+                } else if let Some(inner) = inner("map<") {
+                    let (key, value) = inner.split_once(',')?;
+                    Self::map(Self::parse(key)?, Self::parse(value)?)?
                 } else if let Some(inner) = inner("optional<") {
                     Self::optional(Self::parse(inner)?)?
                 } else {
@@ -232,6 +281,8 @@ impl fmt::Display for Scalar {
             Def::Array(element) => write!(f, "::std::vec::Vec<{element}>"),
             Def::Record(name) => f.write_str(&name),
             Def::Dict(value) => write!(f, "self::__tsr_dict::Dict<{value}>"),
+            Def::Map(key, value) => write!(f, "self::__tsr_map::Map<{key}, {value}>"),
+            Def::Set(key) => write!(f, "self::__tsr_map::Set<{key}>"),
             Def::Match => f.write_str("self::__tsr_regex::Match"),
             Def::Void => f.write_str("()"),
         }

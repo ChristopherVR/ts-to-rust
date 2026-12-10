@@ -32,7 +32,12 @@ const definedOf = type => type === 'optionalnumber' ? 'f64' : type === 'optional
   : /^optional<(.*)>$/u.exec(type ?? '')?.[1];
 const recordOf = type => /^record<(.*)>$/u.exec(type ?? '')?.[1];
 const dictOf = type => /^dict<(.*)>$/u.exec(type ?? '')?.[1];
-const isCollection = type => Boolean(elementOf(type) || dictOf(type));
+// `map<K,V>` and `set<K>`: JavaScript Map and Set with number, string or boolean keys.
+const mapOf = type => /^map<(f64|bool|text),(.*)>$/u.exec(type ?? '')?.slice(1);
+const setOf = type => /^set<(f64|bool|text)>$/u.exec(type ?? '')?.[1];
+const keyOf = type => mapOf(type)?.[0] ?? setOf(type);
+const COLLECTIONS = new Set(['Map', 'ReadonlyMap', 'Set', 'ReadonlySet']);
+const isCollection = type => Boolean(elementOf(type) || dictOf(type) || keyOf(type));
 // A dictionary read: a missing key and a stored `undefined` are both `undefined`.
 const dictRead = type => definedOf(dictOf(type)) ? dictOf(type) : optionalOf(dictOf(type));
 
@@ -332,6 +337,16 @@ export function analyzeSource(source, program, project, { allowPackages = [] } =
       const element = valueType(checker.getTypeArguments(type)[0]);
       return element && !definedOf(element) && element !== 'bytes' && element !== 'dataview' ? arrayOf(element) : undefined;
     }
+    if (COLLECTIONS.has(type.symbol?.name) && type.symbol.declarations?.every(
+      decl => program.isSourceFileDefaultLibrary(decl.getSourceFile()))) {
+      // Keys compare with SameValueZero; object keys (reference identity) are unsupported.
+      const [keyType, valueTypeArgument] = checker.getTypeArguments(type);
+      const key = keyType && valueType(keyType);
+      if (!['f64', 'bool', 'text'].includes(key)) return undefined;
+      if (type.symbol.name.endsWith('Set')) return `set<${key}>`;
+      const value = valueTypeArgument && valueType(valueTypeArgument);
+      return value && value !== 'bytes' && value !== 'dataview' ? `map<${key},${value}>` : undefined;
+    }
     if (type.isUnion()) {
       // `T | null` and `T | undefined` are both optional; a type with both empty values is not.
       if (type.types.some(part => part.flags & F.Null) && type.types.some(part => part.flags & F.Undefined)) {
@@ -386,6 +401,9 @@ export function analyzeSource(source, program, project, { allowPackages = [] } =
     symbol ??= checker.getSymbolAtLocation(node);
     // Shared module data never changes, so the emitter copies it instead.
     if (symbols.get(canonical(symbol))?.data) return value;
+    // A value borrowed from a Map or Set being iterated: collections inside collections never
+    // change in place, so a copy is indistinguishable from the shared value.
+    if (loopBorrowed.has(symbol)) return { type: value.type, ir: { kind: 'copy', name: value.ir.name } };
     const declaration = symbol?.valueDeclaration;
     if (declaration && ts.isParameter(declaration) && changingParams.has(symbol)) {
       fail(node, 'a parameter the function changes cannot be stored in a value (JavaScript would share it)');
@@ -433,7 +451,13 @@ export function analyzeSource(source, program, project, { allowPackages = [] } =
   }
   function isDataInitializer(node) {
     node = node && stripAssertions(node);
-    return Boolean(node) && (ts.isObjectLiteralExpression(node) || ts.isArrayLiteralExpression(node));
+    return Boolean(node) && (ts.isObjectLiteralExpression(node) || ts.isArrayLiteralExpression(node)
+      || isCollectionConstructor(node));
+  }
+  // `new Map(...)` / `new Set(...)` of the built-in constructors.
+  function isCollectionConstructor(node) {
+    return ts.isNewExpression(node) && ts.isIdentifier(node.expression)
+      && (node.expression.text === 'Map' || node.expression.text === 'Set') && builtin(node.expression);
   }
   function validateData(node) {
     node = stripAssertions(node);
@@ -446,6 +470,8 @@ export function analyzeSource(source, program, project, { allowPackages = [] } =
     }
     if (ts.isPropertyAccessExpression(node) && !q(node)) return validateData(node.expression);
     if (ts.isArrayLiteralExpression(node)) return node.elements.forEach(validateData);
+    if (ts.isSpreadElement(node)) return validateData(node.expression);
+    if (isCollectionConstructor(node)) return (node.arguments ?? []).forEach(validateData);
     // Compiled functions cannot reach mutable module state or I/O, so calling one while
     // building data is unobservable apart from when a panic would surface.
     if (ts.isCallExpression(node) && !q(node) && ts.isIdentifier(node.expression)) {
@@ -576,6 +602,11 @@ export function analyzeSource(source, program, project, { allowPackages = [] } =
       ? checker.getTypeArguments(type)[0] : undefined;
     if (elementOfType(declared) && elementOfType(actual)) {
       bindTypes(elementOfType(declared), elementOfType(actual), subst);
+      return;
+    }
+    if (COLLECTIONS.has(declared.symbol?.name) && COLLECTIONS.has(actual.symbol?.name)) {
+      const [d, a] = [checker.getTypeArguments(declared), checker.getTypeArguments(actual)];
+      d.forEach((part, index) => bindTypes(part, a[index], subst));
       return;
     }
     const index = type => {
@@ -861,7 +892,8 @@ export function analyzeSource(source, program, project, { allowPackages = [] } =
       if (chained) return chained;
     }
     if (ts.isCallExpression(node)) {
-      const lowered = regexCall(node, locals) ?? callbackCall(node, locals) ?? builtinCall(node, locals);
+      const lowered = mapCall(node, locals) ?? regexCall(node, locals) ?? callbackCall(node, locals)
+        ?? builtinCall(node, locals);
       if (lowered) return lowered;
     }
     if (ts.isElementAccessExpression(node) || ts.isPropertyAccessExpression(node)) {
@@ -899,8 +931,30 @@ export function analyzeSource(source, program, project, { allowPackages = [] } =
       if (!elementOf(type)) type = valueType(checker.getTypeAtLocation(node));
       if (!elementOf(type)) fail(node, 'array literal needs a supported element type; annotate it');
       const element = elementOf(type);
+      if (node.elements.some(ts.isSpreadElement)) {
+        // `[a, ...b, c]`: consecutive plain items form literal parts between the spread arrays.
+        const parts = [];
+        let pending = [];
+        const flush = () => {
+          if (pending.length) parts.push({ kind: 'arrayliteral', type, items: pending });
+          pending = [];
+        };
+        for (const item of node.elements) {
+          if (ts.isOmittedExpression(item)) fail(item, 'array holes are unsupported');
+          if (ts.isSpreadElement(item)) {
+            flush();
+            const part = iterableArray(item.expression, locals);
+            if (part.type !== type) fail(item, `spread of ${part.type} into ${type} is unsupported`);
+            parts.push(part.ir);
+          } else {
+            pending.push(coerce(owned(expression(item, locals), item), element, item));
+          }
+        }
+        flush();
+        return { type, ir: { kind: 'arrayconcat', type, parts } };
+      }
       const items = node.elements.map(item => {
-        if (ts.isSpreadElement(item) || ts.isOmittedExpression(item)) fail(item, 'array spreads and holes are unsupported');
+        if (ts.isOmittedExpression(item)) fail(item, 'array holes are unsupported');
         return coerce(owned(expression(item, locals), item), element, item);
       });
       return { type, ir: { kind: 'arrayliteral', type, items } };
@@ -1057,6 +1111,11 @@ export function analyzeSource(source, program, project, { allowPackages = [] } =
       if (narrowed && narrowed === definedOf(field.type)) return { type: narrowed, ir: { kind: 'unwrap', value: read } };
       return { type: field.type, ir: read };
     }
+    if (ts.isPropertyAccessExpression(node) && node.name.text === 'size' && !q(node)
+        && keyOf(valueType(typeAt(node.expression)) ?? '')) {
+      const input = expression(node.expression, locals);
+      return { type: 'f64', ir: { kind: 'mapsize', input: input.ir } };
+    }
     if (ts.isPropertyAccessExpression(node) && node.name.text === 'length' && !q(node)
         && !symbols.has(targetSymbol(node))) {
       const input = expression(node.expression, locals);
@@ -1092,6 +1151,10 @@ export function analyzeSource(source, program, project, { allowPackages = [] } =
         : { kind: 'literal', type: binding.type, value: binding.value };
       return { type: binding.type, ir: useLocalConstant ? { kind: 'variable', name: binding.name }
         : { kind: 'group', value: literal } };
+    }
+    if (ts.isNewExpression(node) && ts.isIdentifier(node.expression) && builtin(node.expression)
+        && ['Map', 'Set', 'WeakMap', 'WeakSet'].includes(node.expression.text)) {
+      return newCollection(node, locals);
     }
     if (ts.isNewExpression(node) && ts.isIdentifier(node.expression)
         && node.expression.text === 'DataView' && builtin(node.expression)) {
@@ -1251,10 +1314,11 @@ export function analyzeSource(source, program, project, { allowPackages = [] } =
             // The callee changes this array or dictionary in place: pass a mutable local.
             const symbol = ts.isIdentifier(argument) && checker.getSymbolAtLocation(argument);
             const local = symbol && locals.get(symbol);
-            if (!local || local.type !== type || (local.parameter && !local.changes)) {
+            if (!local || local.type !== type || (local.parameter && !local.changes) || local.loopBorrow) {
               fail(argument, 'a function that changes this array or dictionary needs a local (or a parameter it may change)');
             }
-            if (iterating.has(symbol)) fail(argument, 'an array cannot change while for...of iterates it');
+            if (iterating.has(symbol)) fail(argument, keyOf(type) ? 'a Map or Set cannot change while it is iterated'
+              : 'an array cannot change while for...of iterates it');
             node.arguments.forEach((other, position) => {
               if (position === index) return;
               (function scan(child) {
@@ -1336,6 +1400,295 @@ export function analyzeSource(source, program, project, { allowPackages = [] } =
     fail(node, 'unsupported expression: ' + K[node.kind]);
   }
 
+  // The compiler type of a Map or Set expression, or undefined.
+  function collectionType(node) {
+    const type = valueType(typeAt(node));
+    return keyOf(type) ? type : undefined;
+  }
+
+  // Why a checked Map or Set type has no compiler type.
+  function collectionProblem(node, type) {
+    const name = type.symbol?.name ?? type.aliasSymbol?.name;
+    if (name === 'WeakMap' || name === 'WeakSet') fail(node, `${name} is not supported yet`);
+    fail(node, 'Map and Set keys must be numbers, strings or booleans (object keys compare by identity), '
+      + 'with supported values: ' + typeName(type));
+  }
+
+  // `new Map()`, `new Map([[k, v], ...])`, `new Map(map)`, `new Set()`, `new Set(iterable)`.
+  function newCollection(node, locals) {
+    const constructor = node.expression.text;
+    if (constructor === 'WeakMap' || constructor === 'WeakSet') fail(node, `${constructor} is not supported yet`);
+    const contextual = checker.getContextualType(node);
+    let type = contextual && valueType(contextual);
+    if (definedOf(type)) type = definedOf(type);
+    const wanted = constructor === 'Map' ? mapOf : setOf;
+    if (!wanted(type)) type = valueType(checker.getTypeAtLocation(node));
+    if (!wanted(type)) collectionProblem(node, checker.getTypeAtLocation(node));
+    const args = node.arguments ?? [];
+    if (args.length > 1) fail(node, `new ${constructor} takes at most one argument`);
+    const source = args[0] && stripAssertions(args[0]);
+    if (!source) {
+      return { type, ir: constructor === 'Map' ? { kind: 'mapliteral', type, entries: [] } : { kind: 'setfrom', type } };
+    }
+    if (collectionType(source) === type) {
+      return { type, ir: { kind: 'mapcopy', input: expression(source, locals).ir } };
+    }
+    if (constructor === 'Set') {
+      const values = iterableArray(source, locals);
+      if (elementOf(values.type) !== setOf(type)) fail(source, `new Set of ${values.type} does not match ${type}`);
+      return { type, ir: { kind: 'setfrom', type, input: values.ir } };
+    }
+    const [key, value] = mapOf(type);
+    if (!ts.isArrayLiteralExpression(source)) {
+      fail(source, 'new Map takes an array literal of [key, value] pairs or another Map of the same type');
+    }
+    const entries = source.elements.map(pair => {
+      pair = stripAssertions(pair);
+      if (!ts.isArrayLiteralExpression(pair) || pair.elements.length !== 2 || pair.elements.some(ts.isSpreadElement)) {
+        fail(pair, 'new Map entries must be [key, value] array literals');
+      }
+      const [k, v] = pair.elements;
+      return { key: coerce(expression(k, locals), key, k), value: coerce(owned(expression(v, locals), v), value, v) };
+    });
+    return { type, ir: { kind: 'mapliteral', type, entries } };
+  }
+
+  // What `[...node]`, `Array.from(node)` and `new Set(node)` iterate, as an array: an array, a
+  // Set's values, or a Map's keys or values. [key, value] entries (tuples) are unsupported.
+  function iterableArray(node, locals) {
+    node = stripParens(node);
+    if (ts.isCallExpression(node) && ts.isPropertyAccessExpression(node.expression) && !q(node.expression) && !q(node)
+        && !node.arguments.length && ['keys', 'values', 'entries'].includes(node.expression.name.text)
+        && collectionType(node.expression.expression)) {
+      const type = collectionType(node.expression.expression);
+      const method = node.expression.name.text;
+      if (method === 'entries') fail(node, '[key, value] entries are unsupported; iterate with for...of instead');
+      const input = expression(node.expression.expression, locals).ir;
+      if (setOf(type) || method === 'keys') return { type: arrayOf(keyOf(type)), ir: { kind: 'mapkeys', input } };
+      const value = mapOf(type)[1];
+      if (definedOf(value)) fail(node, 'arrays of optional values are unsupported');
+      return { type: arrayOf(value), ir: { kind: 'mapvalues', input } };
+    }
+    const type = valueType(typeAt(node));
+    if (setOf(type)) return { type: arrayOf(setOf(type)), ir: { kind: 'mapkeys', input: expression(node, locals).ir } };
+    if (mapOf(type)) fail(node, 'spreading a Map makes [key, value] entries, which are unsupported; use keys() or values()');
+    if (elementOf(type)) return expression(node, locals);
+    if (type === 'text') fail(node, 'spreading a string into characters is unsupported');
+    fail(node, 'only arrays, Sets and Map keys or values can be spread');
+  }
+
+  // Map and Set methods, and `Array.from(iterable)`.
+  function mapCall(node, locals) {
+    const target = node.expression;
+    if (!ts.isPropertyAccessExpression(target) || q(target) || q(node)) return undefined;
+    if (ts.isIdentifier(target.expression) && target.expression.text === 'Array' && builtin(target.expression)
+        && target.name.text === 'from') {
+      if (node.arguments.length !== 1) fail(node, 'Array.from with a mapping function is unsupported');
+      const part = iterableArray(node.arguments[0], locals);
+      return { type: part.type, ir: { kind: 'arrayconcat', type: part.type, parts: [part.ir] } };
+    }
+    const type = collectionType(target.expression);
+    if (!type) return undefined;
+    const name = target.name.text;
+    const key = keyOf(type);
+    const value = mapOf(type)?.[1];
+    const kind = value ? 'Map' : 'Set';
+    switch (name) {
+      case 'get': case 'has': {
+        if (node.arguments.length !== 1 || name === 'get' && !value) fail(node, `${kind}.${name} takes one key`);
+        const input = expression(target.expression, locals);
+        const k = coerce(expression(node.arguments[0], locals), key, node.arguments[0]);
+        if (name === 'has') return { type: 'bool', ir: { kind: 'maphas', input: input.ir, key: k } };
+        return { type: definedOf(value) ? value : optionalOf(value), ir: { kind: 'mapget', input: input.ir, key: k } };
+      }
+      case 'delete': {
+        // The result is used: only where nothing else can observe the collection meanwhile.
+        let context = node;
+        while (ts.isParenthesizedExpression(context.parent)
+            || ts.isPrefixUnaryExpression(context.parent) && context.parent.operator === K.ExclamationToken
+            || ts.isBinaryExpression(context.parent) && logical.has(context.parent.operatorToken.kind)) {
+          context = context.parent;
+        }
+        const parent = context.parent;
+        if (!((ts.isIfStatement(parent) || ts.isWhileStatement(parent)) && parent.expression === context
+            || ts.isConditionalExpression(parent) && parent.condition === context
+            || ts.isReturnStatement(parent) || ts.isExpressionStatement(parent)
+            || ts.isVariableDeclaration(parent) && parent.initializer === context)) {
+          fail(node, `use ${kind}.delete as a statement, a condition, a return value or an initializer`);
+        }
+        const { prefix, ir } = mapChange(node, locals);
+        if (prefix.length) fail(node, `chain ${kind}.delete only as a statement`);
+        return { type: 'bool', ir };
+      }
+      case 'set': case 'add': case 'clear':
+        fail(node, `${kind}.${name} must be a statement (JavaScript would share the ${kind} it returns)`);
+        break;
+      case 'keys': case 'values': case 'entries':
+        fail(node, `${kind} iterators are only supported in for...of, spread, Array.from and new Set`);
+        break;
+      case 'forEach':
+        fail(node, `${kind}.forEach must be a statement`);
+        break;
+      default:
+        fail(node, `unsupported ${kind} method: ${name}`);
+    }
+  }
+
+  // Whether `node` may change the collection `symbol`: a change method on it, or passing it to a
+  // function that changes that parameter.
+  function changesCollection(node, symbol) {
+    let found = false;
+    (function scan(child) {
+      if (found) return;
+      if (ts.isCallExpression(child)) {
+        const target = child.expression;
+        if (ts.isPropertyAccessExpression(target) && ['set', 'add', 'delete', 'clear', 'push'].includes(target.name.text)
+            && ts.isIdentifier(stripParens(target.expression))
+            && checker.getSymbolAtLocation(stripParens(target.expression)) === symbol) found = true;
+        const callee = funcs.get(targetSymbol(target));
+        const mutated = callee && mutatedParams.get(callee.declaration);
+        child.arguments.forEach((argument, index) => {
+          if (mutated?.has(index) && ts.isIdentifier(argument) && checker.getSymbolAtLocation(argument) === symbol) found = true;
+        });
+      }
+      ts.forEachChild(child, scan);
+    })(node);
+    return found;
+  }
+
+  // `map.set(k, v)`, `set.add(v)`, `x.delete(k)`, `x.clear()`, and chains such as
+  // `map.set(a, 1).set(b, 2)`: `prefix` holds the earlier links of a chain, in order.
+  function mapChange(node, locals) {
+    const target = node.expression;
+    const op = target.name.text;
+    const receiver = stripParens(target.expression);
+    let prefix = [];
+    let local;
+    let symbol;
+    if (ts.isCallExpression(receiver) && ts.isPropertyAccessExpression(receiver.expression) && !q(receiver.expression)
+        && !q(receiver) && ['set', 'add'].includes(receiver.expression.name.text) && collectionType(receiver.expression.expression)) {
+      const inner = mapChange(receiver, locals);
+      prefix = [...inner.prefix, inner.ir];
+      ({ local, symbol } = inner);
+    } else {
+      symbol = ts.isIdentifier(receiver) && checker.getSymbolAtLocation(receiver);
+      local = symbol && locals.get(symbol);
+      const kind = setOf(collectionType(receiver)) ? 'Set' : 'Map';
+      if (!local || !keyOf(local.type)) {
+        if (symbol && symbols.get(canonical(symbol))?.data) {
+          fail(receiver, `a module-level ${kind} is shared module data and cannot change`);
+        }
+        if (local && definedOf(local.type)) {
+          fail(receiver, `a ${kind} read from another value is a copy here, so changing it would not change the original (JavaScript shares it)`);
+        }
+        fail(receiver, `only a local ${kind} or a parameter can change; JavaScript would share this one`);
+      }
+      if (local.loopBorrow) {
+        fail(receiver, `a ${kind} read from another collection cannot change (JavaScript would share it)`);
+      }
+      if (local.parameter && !local.changes) fail(receiver, `a borrowed ${kind} cannot change; copy it into a local first`);
+      if (iterating.has(symbol)) {
+        fail(receiver, `a ${kind} cannot change while it is iterated; iterate a copy such as [...${kind === 'Map' ? 'map.keys()' : 'set'}]`);
+      }
+    }
+    const key = keyOf(local.type);
+    const value = mapOf(local.type)?.[1];
+    const args = node.arguments;
+    for (const argument of args) {
+      if (changesCollection(argument, symbol)) fail(argument, 'an argument cannot change the collection it is passed to');
+    }
+    const arity = { set: 2, add: 1, delete: 1, clear: 0 }[op];
+    if (args.length !== arity || op === 'set' && !value || op === 'add' && value || args.some(ts.isSpreadElement)) {
+      fail(node, `unsupported ${value ? 'Map' : 'Set'}.${op} call`);
+    }
+    const lowered = op === 'set'
+      ? [coerce(expression(args[0], locals), key, args[0]), coerce(owned(expression(args[1], locals), args[1]), value, args[1])]
+      : args.map(argument => coerce(expression(argument, locals), key, argument));
+    return { prefix, ir: { kind: 'mapchange', op, name: local.name, args: lowered }, local, symbol };
+  }
+
+  // `for...of` over a Map (with `[key, value]` destructuring), its keys() or values(), or a Set.
+  function mapLoop(node, locals, result) {
+    let source = stripParens(node.expression);
+    let part = 'entries';
+    if (ts.isCallExpression(source) && ts.isPropertyAccessExpression(source.expression) && !q(source.expression)
+        && !q(source) && !source.arguments.length && ['keys', 'values', 'entries'].includes(source.expression.name.text)
+        && collectionType(source.expression.expression)) {
+      part = source.expression.name.text;
+      source = stripParens(source.expression.expression);
+    }
+    const type = collectionType(source);
+    if (!type) return undefined;
+    if (setOf(type)) {
+      if (part === 'entries' && source !== stripParens(node.expression)) fail(node.expression, 'Set entries are unsupported; iterate the Set');
+      part = 'keys';
+    }
+    const list = node.initializer;
+    if (!ts.isVariableDeclarationList(list) || list.declarations.length !== 1 || list.declarations[0].type
+        || (list.flags & ts.NodeFlags.BlockScoped) !== ts.NodeFlags.Const) {
+      fail(list, 'for...of over a Map or Set requires one const binding');
+    }
+    const binding = list.declarations[0].name;
+    const names = [];
+    if (part === 'entries') {
+      if (!ts.isArrayBindingPattern(binding) || binding.elements.length > 2) {
+        fail(binding, 'for...of over a Map needs [key, value] destructuring');
+      }
+      binding.elements.forEach(element => {
+        if (ts.isOmittedExpression(element)) return names.push(undefined);
+        if (element.dotDotDotToken || element.initializer || element.propertyName || !ts.isIdentifier(element.name)) {
+          fail(element, 'Map entry bindings must be plain names');
+        }
+        names.push(element.name);
+      });
+    } else {
+      if (!ts.isIdentifier(binding)) fail(binding, 'for...of over Map keys or values, or a Set, needs one name');
+      names.push(part === 'keys' ? binding : undefined, part === 'values' ? binding : undefined);
+    }
+    const input = expression(source, locals);
+    const bodyScope = new Map(locals);
+    const types = [keyOf(type), mapOf(type)?.[1]];
+    const [key, value] = [0, 1].map(index => {
+      if (!names[index]) return undefined;
+      loopBorrowed.add(checker.getSymbolAtLocation(names[index]));
+      return bindLocal(names[index], { type: types[index], mutable: false, loopBorrow: true }, bodyScope).name;
+    });
+    const iterated = ts.isIdentifier(source) && checker.getSymbolAtLocation(source);
+    if (iterated) iterating.add(iterated);
+    try {
+      const statements = ts.isBlock(node.statement) ? node.statement.statements : [node.statement];
+      const body = lowerList(statements, bodyScope, result, true);
+      const ir = { kind: 'forofmap', input: input.ir, body };
+      if (key) ir.key = key;
+      if (value) ir.value = value;
+      return [ir];
+    } finally {
+      if (iterated) iterating.delete(iterated);
+    }
+  }
+
+  // `map.forEach((value, key) => ...)` and `set.forEach(value => ...)`.
+  function mapForEach(call, locals) {
+    const receiver = call.expression.expression;
+    const type = collectionType(receiver);
+    if (call.arguments.length !== 1) fail(call, 'forEach takes one callback (no thisArg)');
+    const fnNode = stripParens(call.arguments[0]);
+    if (setOf(type) && (ts.isArrowFunction(fnNode) || ts.isFunctionExpression(fnNode)) && fnNode.parameters.length > 1) {
+      fail(fnNode.parameters[1], 'Set.forEach passes each value twice; use one parameter');
+    }
+    const input = expression(receiver, locals);
+    const iterated = ts.isIdentifier(stripParens(receiver)) && checker.getSymbolAtLocation(stripParens(receiver));
+    if (iterated) iterating.add(iterated);
+    try {
+      const callback = lowerCallback(call.arguments[0], locals, { element: mapOf(type)?.[1] ?? keyOf(type),
+        result: 'optionalnumber', void: true, index: setOf(type) ? undefined : keyOf(type),
+        owner: setOf(type) ? 'Set' : 'Map' });
+      return [{ kind: 'foreach', input: input.ir, callback }];
+    } finally {
+      if (iterated) iterating.delete(iterated);
+    }
+  }
+
   // Regular expressions: a literal, or a `const` bound to one. `fresh` means a new object (with
   // lastIndex 0) on every evaluation. Shared regexes stay stateless because `test`/`exec`
   // (the only operations that leave lastIndex non-zero) are refused on shared g/y regexes.
@@ -1403,9 +1756,10 @@ export function analyzeSource(source, program, project, { allowPackages = [] } =
     if (reduce) ir.initial = coerce(owned(expression(node.arguments[1], locals), node.arguments[1]), result, node.arguments[1]);
     return { type: callType, ir };
   }
-  function lowerCallback(fnNode, locals, { element, result, reduce, truthy, void: isVoid }) {
+  function lowerCallback(fnNode, locals, { element, result, reduce, truthy, void: isVoid, index: indexType = 'f64',
+    owner = 'array' }) {
     fnNode = stripParens(fnNode);
-    const roles = reduce ? ['accumulator', 'element', 'index'] : ['element', 'index'];
+    const roles = reduce ? ['accumulator', 'element', 'index'] : owner === 'Set' ? ['element'] : ['element', 'index'];
     const scope = new Map(locals);
     const callback = { type: result, body: [] };
     if (ts.isIdentifier(fnNode)) {
@@ -1436,17 +1790,20 @@ export function analyzeSource(source, program, project, { allowPackages = [] } =
     if (fnNode.asteriskToken || fnNode.modifiers?.length || fnNode.typeParameters) {
       fail(fnNode, 'async, generator and generic callbacks are unsupported');
     }
-    if (fnNode.parameters.length > roles.length) fail(fnNode.parameters[roles.length], 'the array argument of a callback is unsupported');
+    if (fnNode.parameters.length > roles.length) {
+      fail(fnNode.parameters[roles.length], `the ${owner} argument of a callback is unsupported`);
+    }
     fnNode.parameters.forEach((param, index) => {
       if (!ts.isIdentifier(param.name) || param.initializer || param.dotDotDotToken || param.questionToken) {
         fail(param, 'callback parameters must be plain names');
       }
       const role = roles[index];
-      const type = role === 'accumulator' ? result : role === 'index' ? 'f64' : element;
+      const type = role === 'accumulator' ? result : role === 'index' ? indexType : element;
       const declared = valueType(checker.getTypeAtLocation(param.name));
       if (declared !== type) fail(param, `callback parameter has type ${declared ?? 'unsupported'}, expected ${type}`);
       const binding = bindLocal(param.name, role === 'accumulator' ? { type, mutable: true }
         : { type, mutable: false, parameter: true }, scope);
+      if (owner !== 'array' && role !== 'accumulator') loopBorrowed.add(checker.getSymbolAtLocation(param.name));
       callback[role] = binding.name;
     });
     const savedTruthy = truthyReturn;
@@ -1865,8 +2222,9 @@ export function analyzeSource(source, program, project, { allowPackages = [] } =
       if (expr.type === 'dataview' && mutable) fail(decl, 'mutable DataView bindings are not supported');
       if (isCollection(expr.type)) {
         const init = stripAssertions(decl.initializer);
-        if (!ts.isArrayLiteralExpression(init) && !ts.isObjectLiteralExpression(init) && !ts.isCallExpression(init)) {
-          fail(decl, 'an array or dictionary local must own a fresh literal or call result; aliasing is unsupported');
+        if (!ts.isArrayLiteralExpression(init) && !ts.isObjectLiteralExpression(init) && !ts.isCallExpression(init)
+            && !ts.isNewExpression(init)) {
+          fail(decl, 'an array, dictionary, Map or Set local must own a fresh literal, new collection or call result; aliasing is unsupported');
         }
         const local = bindLocal(decl.name, { type: expr.type, mutable: false }, locals);
         const pushed = pushedArrays.has(checker.getSymbolAtLocation(decl.name));
@@ -1911,6 +2269,12 @@ export function analyzeSource(source, program, project, { allowPackages = [] } =
           return { kind: 'push', name: local.name, value: coerce(owned(expression(arg, locals), arg), element, arg) };
         });
       }
+    }
+    if (ts.isCallExpression(update) && ts.isPropertyAccessExpression(update.expression) && !q(update.expression)
+        && !q(update) && ['set', 'add', 'delete', 'clear'].includes(update.expression.name.text)
+        && collectionType(update.expression.expression)) {
+      const { prefix, ir } = mapChange(update, locals);
+      return [...prefix, ir].map(value => ({ kind: 'expr', value }));
     }
     if (ts.isCallExpression(update)) {
       // A call for its effect: a function returning nothing, or a result left unused.
@@ -2038,6 +2402,11 @@ export function analyzeSource(source, program, project, { allowPackages = [] } =
     if (ts.isExpressionStatement(node)) {
       const call = stripParens(node.expression);
       if (ts.isCallExpression(call) && ts.isPropertyAccessExpression(call.expression)
+          && call.expression.name.text === 'forEach' && !q(call.expression) && !q(call)
+          && collectionType(call.expression.expression)) {
+        return mapForEach(call, locals);
+      }
+      if (ts.isCallExpression(call) && ts.isPropertyAccessExpression(call.expression)
           && call.expression.name.text === 'forEach') {
         const lowered = callbackCall(call, locals);
         if (lowered) return [lowered.ir];
@@ -2061,6 +2430,8 @@ export function analyzeSource(source, program, project, { allowPackages = [] } =
     }
     if (ts.isForOfStatement(node)) {
       if (node.awaitModifier) fail(node, 'for await is unsupported');
+      const overMap = mapLoop(node, locals, result);
+      if (overMap) return overMap;
       const list = node.initializer;
       if (!ts.isVariableDeclarationList(list) || list.declarations.length !== 1
           || !ts.isIdentifier(list.declarations[0].name) || list.declarations[0].type) {
@@ -2163,6 +2534,7 @@ export function analyzeSource(source, program, project, { allowPackages = [] } =
               && node.expression.name.text === 'push') {
             mark(paramIndex(implementation, node.expression.expression));
           }
+          if (changesMap(node)) mark(paramIndex(implementation, changedMap(node)));
           if (ts.isBinaryExpression(node) && ts.isAssignmentOperator(node.operatorToken.kind)
               && (ts.isElementAccessExpression(node.left) || ts.isPropertyAccessExpression(node.left))) {
             mark(paramIndex(implementation, node.left.expression));
@@ -2182,6 +2554,21 @@ export function analyzeSource(source, program, project, { allowPackages = [] } =
     }
   }
 
+  // `x.set(...)`, `x.add(...)`, `x.delete(...)` or `x.clear()` on a Map or Set `x`, possibly
+  // chained (`x.set(a, 1).set(b, 2)`); `changedMap` finds `x`.
+  function changedMap(node) {
+    let receiver = stripParens(node.expression.expression);
+    while (ts.isCallExpression(receiver) && ts.isPropertyAccessExpression(receiver.expression)
+        && ['set', 'add'].includes(receiver.expression.name.text)) receiver = stripParens(receiver.expression.expression);
+    return receiver;
+  }
+  function changesMap(node) {
+    if (!ts.isCallExpression(node) || !ts.isPropertyAccessExpression(node.expression)
+        || !['set', 'add', 'delete', 'clear'].includes(node.expression.name.text)) return false;
+    const receiver = changedMap(node);
+    return ts.isIdentifier(receiver) && COLLECTIONS.has(checker.getTypeAtLocation(receiver).symbol?.name);
+  }
+
   const emitted = [];
   const exposed = new Set();
   // Per function: arrays that `push` mutates (and so need `mut`), and arrays being iterated.
@@ -2192,6 +2579,8 @@ export function analyzeSource(source, program, project, { allowPackages = [] } =
   const escapingChecks = [];
   const usedData = new Set();
   const iterating = new Set();
+  // Bindings of a Map's or Set's keys and values while it is iterated (borrowed in Rust).
+  const loopBorrowed = new Set();
   function emitConstant(name, binding, exported) {
     if (exported) exposed.add(name);
     emitted.push({ kind: 'constant', name, type: binding.type, exported: Boolean(exported),
@@ -2226,6 +2615,10 @@ export function analyzeSource(source, program, project, { allowPackages = [] } =
           && (ts.isElementAccessExpression(node.left) || ts.isPropertyAccessExpression(node.left))
           && ts.isIdentifier(node.left.expression)) {
         const symbol = checker.getSymbolAtLocation(node.left.expression);
+        if (symbol) pushedArrays.add(symbol);
+      }
+      if (changesMap(node)) {
+        const symbol = checker.getSymbolAtLocation(changedMap(node));
         if (symbol) pushedArrays.add(symbol);
       }
       if (ts.isCallExpression(node)) {

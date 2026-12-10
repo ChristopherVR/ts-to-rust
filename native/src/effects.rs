@@ -72,7 +72,7 @@ impl<'a> Effects<'a> {
                     self.expression(key);
                     self.expression(value);
                 }
-                Stmt::ForOf { input, body, .. } => {
+                Stmt::ForOf { input, body, .. } | Stmt::ForOfMap { input, body, .. } => {
                     self.expression(input);
                     self.statements(body);
                 }
@@ -161,6 +161,14 @@ impl<'a> Effects<'a> {
                 input: left,
                 key: right,
             }
+            | Expr::MapGet {
+                input: left,
+                key: right,
+            }
+            | Expr::MapHas {
+                input: left,
+                key: right,
+            }
             | Expr::ArrayJoin {
                 input: left,
                 separator: right,
@@ -223,9 +231,26 @@ impl<'a> Effects<'a> {
                     self.expression(&entry.value);
                 }
             }
+            Expr::MapLiteral { entries, .. } => {
+                for entry in entries {
+                    self.expression(&entry.key);
+                    self.expression(&entry.value);
+                }
+            }
+            Expr::SetFrom { input, .. } => {
+                if let Some(input) = input {
+                    self.expression(input);
+                }
+            }
+            Expr::MapChange { name, args, .. } => {
+                self.names.insert(name);
+                self.assigned.insert(name);
+                self.expressions(args);
+            }
             Expr::TextFromCodes { args }
             | Expr::Extremum { args, .. }
             | Expr::ArrayLiteral { items: args, .. }
+            | Expr::ArrayConcat { parts: args, .. }
             | Expr::RecordLiteral { fields: args, .. } => self.expressions(args),
             Expr::Group { value }
             | Expr::Unary { value, .. }
@@ -237,6 +262,10 @@ impl<'a> Effects<'a> {
             | Expr::Some { value }
             | Expr::Field { input: value, .. }
             | Expr::DictKeys { input: value }
+            | Expr::MapCopy { input: value }
+            | Expr::MapSize { input: value }
+            | Expr::MapKeys { input: value }
+            | Expr::MapValues { input: value }
             | Expr::NumberText { value }
             | Expr::NumberRadix { value, .. }
             | Expr::NumberTest { value, .. }

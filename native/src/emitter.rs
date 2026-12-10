@@ -2,8 +2,8 @@ use crate::CompileError;
 use crate::effects::fallible_functions;
 use crate::ir::RegexOp;
 use crate::ir::{
-    Assign, Binary, Callback, CallbackOp, Encoding, Expr, Extremum, Field, Item, Math, Module,
-    Parameter, Scalar, Stmt, Unary,
+    Assign, Binary, Callback, CallbackOp, Encoding, Expr, Extremum, Field, Item, MapChange, Math,
+    Module, Parameter, Scalar, Stmt, Unary,
 };
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
@@ -299,6 +299,13 @@ impl<'m> Emitter<'m> {
             }
             emitter.dict_helper = true;
         }
+        if emitter.output.borrow().contains("self::__tsr_map::") {
+            if emitter.uses_global_name("__tsr_map") {
+                return invalid("module binding conflicts with the Map and Set helper");
+            }
+            emitter.output.borrow_mut().push('\n');
+            emitter.output.borrow_mut().push_str(include_str!("map.rs"));
+        }
         let dict_helper = emitter.dict_helper;
         let enabled = emitter.helper_fragments.into_inner();
         if dict_helper {
@@ -356,7 +363,11 @@ impl<'m> Emitter<'m> {
         if let Some(inner) = ty.defined() {
             return self.check_type(inner, containing);
         }
-        if let Some(element) = ty.element().or_else(|| ty.dict_value()) {
+        if let Some(element) = ty
+            .element()
+            .or_else(|| ty.dict_value())
+            .or_else(|| ty.map_value())
+        {
             return self.check_type(element, &mut Vec::new());
         }
         if let Some(name) = ty.record_name() {
@@ -909,11 +920,40 @@ impl<'m> Emitter<'m> {
                 self.line(depth, &format!("return {expr};"));
             }
             Stmt::Expr { value } => {
-                if !matches!(value, Expr::Call { .. }) {
+                if !matches!(value, Expr::Call { .. } | Expr::MapChange { .. }) {
                     return invalid("only calls can be statements");
                 }
                 let rust = self.expression(value, scope)?.rust;
                 self.line(depth, &format!("{rust};"));
+            }
+            Stmt::ForEach { input, callback }
+                if self.expression_type(input, scope)?.map_key().is_some() =>
+            {
+                let ty = self.expression_type(input, scope)?;
+                if callback.accumulator.is_some() {
+                    return invalid("forEach takes no accumulator");
+                }
+                // `map.forEach((value, key) => ...)`; `set.forEach(value => ...)`.
+                let (key, value) = if ty.is_set() {
+                    if callback.index.is_some() {
+                        return invalid("Set.forEach callbacks take the value only");
+                    }
+                    (callback.element.as_ref(), None)
+                } else {
+                    (callback.index.as_ref(), callback.element.as_ref())
+                };
+                let label = self.loop_labels.get();
+                self.loop_labels.set(label + 1);
+                self.map_loop(
+                    input,
+                    key,
+                    value,
+                    &callback.body,
+                    scope,
+                    callback.result,
+                    depth,
+                    Some(label),
+                )?;
             }
             Stmt::ForEach { input, callback } => {
                 let label = self.loop_labels.get();
@@ -1039,6 +1079,21 @@ impl<'m> Emitter<'m> {
                 scope.exit();
                 outcome?;
             }
+            Stmt::ForOfMap {
+                key,
+                value,
+                input,
+                body,
+            } => self.map_loop(
+                input,
+                key.as_ref(),
+                value.as_ref(),
+                body,
+                scope,
+                result,
+                depth,
+                None,
+            )?,
             Stmt::Throw { name, message } => {
                 let error = self.thrown(name, message, scope)?;
                 self.line(depth, &format!("return {error};"));
@@ -1115,6 +1170,121 @@ impl<'m> Emitter<'m> {
         scope.exit();
         self.line(depth, "}");
         outcome
+    }
+
+    /// A loop over a `Map` (key and value) or a `Set` (key only), as `for...of` or, with a
+    /// callback label, `forEach` (where `return` ends the current call). Unnamed or unused
+    /// parts are not bound. The body cannot change the collection it iterates.
+    #[allow(clippy::too_many_arguments)]
+    fn map_loop(
+        &self,
+        input: &Expr,
+        key: Option<&String>,
+        value: Option<&String>,
+        body: &[Stmt],
+        scope: &mut Scopes,
+        result: Scalar,
+        depth: usize,
+        callback: Option<usize>,
+    ) -> Result<()> {
+        let ty = self.expression_type(input, scope)?;
+        let Some(key_ty) = ty.map_key() else {
+            return invalid("expected a Map or a Set to iterate");
+        };
+        let value_ty = ty.map_value();
+        if value.is_some() && value_ty.is_none() {
+            return invalid("a Set has no separate values");
+        }
+        if let Expr::Variable { name } = input
+            && crate::effects::assigned_names(body).contains(name.as_str())
+        {
+            return invalid("a Map or Set cannot change while it is iterated");
+        }
+        let (source, _) = self.receiver(input, scope)?;
+        let used = crate::effects::used_names(body);
+        let key = key.filter(|name| used.contains(name.as_str()));
+        let value = value.filter(|name| used.contains(name.as_str()));
+        scope.enter();
+        let outcome = (|| {
+            // Numbers and booleans are copied out; strings and composites stay borrowed.
+            let mut pattern = |name: Option<&String>, ty: Scalar| -> Result<String> {
+                let Some(name) = name else {
+                    return Ok("_".to_owned());
+                };
+                self.bind_local(
+                    scope,
+                    name,
+                    Local {
+                        ty,
+                        mutable: false,
+                        borrowed: ty.is_owned(),
+                    },
+                )?;
+                let emitted = self.emitted_name(name, scope);
+                Ok(if ty.is_owned() {
+                    emitted.to_owned()
+                } else {
+                    format!("&{emitted}")
+                })
+            };
+            let header = match value_ty {
+                None => format!("for {} in {source}.iter() {{", pattern(key, key_ty)?),
+                Some(value_ty) => match (key, value) {
+                    (_, None) => format!("for {} in {source}.keys() {{", pattern(key, key_ty)?),
+                    (None, Some(_)) => {
+                        format!("for {} in {source}.values() {{", pattern(value, value_ty)?)
+                    }
+                    (Some(_), Some(_)) => {
+                        let key = pattern(key, key_ty)?;
+                        let value = pattern(value, value_ty)?;
+                        format!("for ({key}, {value}) in {source}.iter() {{")
+                    }
+                },
+            };
+            self.line(depth, &header);
+            match callback {
+                None => self.statements(body, scope, result, depth + 1, Loop::Plain)?,
+                Some(label) => {
+                    let saved = self.output.replace(String::new());
+                    self.callbacks
+                        .borrow_mut()
+                        .push(CallbackFrame { label, void: true });
+                    let outcome = self.statements(body, scope, result, depth + 2, Loop::Outside);
+                    self.callbacks.borrow_mut().pop();
+                    let text = self.output.replace(saved);
+                    outcome?;
+                    if text.contains(&format!("'__tsr_cb_{label}")) {
+                        self.line(depth + 1, &format!("'__tsr_cb_{label}: {{"));
+                        self.output.borrow_mut().push_str(&text);
+                        self.line(depth + 1, "}");
+                    } else {
+                        for line in text.lines() {
+                            self.line(0, line.strip_prefix("    ").unwrap_or(line));
+                        }
+                    }
+                }
+            }
+            self.line(depth, "}");
+            Ok(())
+        })();
+        scope.exit();
+        outcome
+    }
+
+    /// A key for a lookup: a borrowed slice of a string's code units, or a reference to a
+    /// number or boolean.
+    fn map_query(&self, key_ty: Scalar, key: &Expr, scope: &Scopes) -> Result<String> {
+        let ty = self.expression_type(key, scope)?;
+        if ty != key_ty {
+            return invalid(format!("Map key requires {key_ty}, got {ty}"));
+        }
+        if key_ty == Scalar::Text {
+            return self.text_view(key, scope);
+        }
+        Ok(format!(
+            "&{}",
+            self.render_expression(key, scope, true)?.rust
+        ))
     }
 
     /// `items.map(callback)` and the other callback methods, as a block expression.
@@ -1293,6 +1463,10 @@ impl<'m> Emitter<'m> {
             (result, "map")
         };
         let body = &value.rust;
+        // `input?.` read as a whole from a value: the value itself (`.map(|x| x.clone())`).
+        if !borrowed && method == "map" && *body == format!("{emitted}.clone()") {
+            return Ok((result, scrutinee));
+        }
         if body.contains('?') {
             // `?` cannot leave a closure: test the value with a match instead.
             let arm = if method == "map" {
@@ -2167,6 +2341,185 @@ impl<'m> Emitter<'m> {
                     (array, format!("{dict}.values()"))
                 }
             }
+            Expr::MapLiteral { ty, entries } => {
+                let (Some(key), Some(value)) = (ty.map_key(), ty.map_value()) else {
+                    return invalid("Map literal requires a Map type");
+                };
+                let entries = entries
+                    .iter()
+                    .map(|entry| {
+                        let k = self.expression(&entry.key, scope)?.expect(key, "Map key")?;
+                        let v = self
+                            .owned_value(&entry.value, scope)?
+                            .expect(value, "Map value")?;
+                        Ok(format!("({k}, {v})"))
+                    })
+                    .collect::<Result<Vec<_>>>()?;
+                let rust = if entries.is_empty() {
+                    format!("self::__tsr_map::Map::<{key}, {value}>::new()")
+                } else {
+                    format!(
+                        "self::__tsr_map::Map::<{key}, {value}>::from_entries(::std::vec![{}])",
+                        entries.join(", ")
+                    )
+                };
+                (*ty, rust)
+            }
+            Expr::SetFrom { ty, input } => {
+                let Some(key) = ty.map_key().filter(|_| ty.is_set()) else {
+                    return invalid("new Set requires a Set type");
+                };
+                let rust = match input {
+                    None => format!("self::__tsr_map::Set::<{key}>::new()"),
+                    Some(input) => {
+                        let array = Scalar::array(key).expect("keys form arrays");
+                        let values = if is_fresh(input) {
+                            self.expression(input, scope)?.expect(array, "Set values")?
+                        } else {
+                            if self.expression_type(input, scope)? != array {
+                                return invalid(format!("new Set requires {array}"));
+                            }
+                            format!("{}.to_vec()", self.array_view(input, scope)?)
+                        };
+                        format!("self::__tsr_map::Set::<{key}>::from_values({values})")
+                    }
+                };
+                (*ty, rust)
+            }
+            Expr::MapCopy { input } => {
+                let ty = self.expression_type(input, scope)?;
+                if ty.map_key().is_none() {
+                    return invalid("only a Map or a Set can be copied");
+                }
+                match self.place(input, scope)? {
+                    Some((place, _)) => (ty, format!("{place}.clone()")),
+                    None => (ty, self.expression(input, scope)?.rust),
+                }
+            }
+            Expr::MapGet { input, key } => {
+                let (map, ty) = self.receiver(input, scope)?;
+                let (Some(key_ty), Some(value)) = (ty.map_key(), ty.map_value()) else {
+                    return invalid("get requires a Map");
+                };
+                let key = self.map_query(key_ty, key, scope)?;
+                // A missing key and a stored `undefined` read the same in JavaScript.
+                if value.defined().is_some() {
+                    (value, format!("{map}.get({key}).flatten()"))
+                } else {
+                    let Some(optional) = Scalar::optional(value) else {
+                        return invalid(format!("{value} cannot be optional"));
+                    };
+                    (optional, format!("{map}.get({key})"))
+                }
+            }
+            Expr::MapHas { input, key } => {
+                let (map, ty) = self.receiver(input, scope)?;
+                let Some(key_ty) = ty.map_key() else {
+                    return invalid("has requires a Map or a Set");
+                };
+                let key = self.map_query(key_ty, key, scope)?;
+                (Scalar::Bool, format!("{map}.has({key})"))
+            }
+            Expr::MapSize { input } => {
+                let (map, ty) = self.receiver(input, scope)?;
+                if ty.map_key().is_none() {
+                    return invalid("size requires a Map or a Set");
+                }
+                (Scalar::F64, format!("{map}.size()"))
+            }
+            Expr::MapKeys { input } | Expr::MapValues { input } => {
+                let (map, ty) = self.receiver(input, scope)?;
+                let Some(key) = ty.map_key() else {
+                    return invalid("keys and values require a Map or a Set");
+                };
+                let (element, method) = match (expr, ty.map_value()) {
+                    (Expr::MapValues { .. }, Some(value)) => (value, "value_list"),
+                    (_, Some(_)) => (key, "key_list"),
+                    (_, None) => (key, "value_list"),
+                };
+                let Some(array) = Scalar::array(element) else {
+                    return invalid(format!("an array of {element} is unsupported"));
+                };
+                (array, format!("{map}.{method}()"))
+            }
+            Expr::MapChange { op, name, args } => {
+                let Some(local) = scope.get(name) else {
+                    return invalid(format!("unknown Map or Set local {name:?}"));
+                };
+                let Some(key) = local.ty.map_key() else {
+                    return invalid("expected a Map or a Set to change");
+                };
+                if !local.mutable {
+                    return invalid(
+                        "only an owned Map or Set local (or a changing parameter) can change",
+                    );
+                }
+                let target = self.emitted_name(name, scope).to_owned();
+                match (op, args.as_slice(), local.ty.map_value()) {
+                    (MapChange::Set, [k, v], Some(value)) => {
+                        let k = self.expression(k, scope)?.expect(key, "Map key")?;
+                        let v = self.owned_value(v, scope)?.expect(value, "Map value")?;
+                        (Scalar::Void, format!("{target}.set({k}, {v})"))
+                    }
+                    (MapChange::Add, [k], None) => {
+                        let k = self.expression(k, scope)?.expect(key, "Set value")?;
+                        (Scalar::Void, format!("{target}.add({k})"))
+                    }
+                    (MapChange::Delete, [k], _) => {
+                        let k = self.map_query(key, k, scope)?;
+                        (Scalar::Bool, format!("{target}.delete({k})"))
+                    }
+                    (MapChange::Clear, [], _) => (Scalar::Void, format!("{target}.clear()")),
+                    _ => return invalid("unsupported Map or Set change"),
+                }
+            }
+            Expr::ArrayConcat { ty, parts } => {
+                let Some(element) = ty.element() else {
+                    return invalid("spread requires an array type");
+                };
+                let several = parts.len() > 1;
+                let mut slices = Vec::with_capacity(parts.len());
+                for part in parts {
+                    if let Expr::ArrayLiteral { items, ty: part_ty } = part
+                        && several
+                    {
+                        if part_ty != ty || items.is_empty() {
+                            return invalid("spread part requires the array's type");
+                        }
+                        let items = items
+                            .iter()
+                            .map(|item| {
+                                self.owned_value(item, scope)?
+                                    .expect(element, "array element")
+                            })
+                            .collect::<Result<Vec<_>>>()?;
+                        slices.push(format!("[{}].as_slice()", items.join(", ")));
+                    } else if is_fresh(part) {
+                        let rust = self.expression(part, scope)?.expect(*ty, "spread part")?;
+                        slices.push(if several {
+                            format!("({rust}).as_slice()")
+                        } else {
+                            rust
+                        });
+                    } else {
+                        if self.expression_type(part, scope)? != *ty {
+                            return invalid(format!("spread part requires {ty}"));
+                        }
+                        let view = self.array_view(part, scope)?;
+                        slices.push(if several {
+                            view
+                        } else {
+                            format!("{view}.to_vec()")
+                        });
+                    }
+                }
+                let rust = match slices.len() {
+                    0 => format!("::std::vec::Vec::<{element}>::new()"),
+                    1 => slices.pop().expect("one part"),
+                    _ => format!("[{}].concat()", slices.join(", ")),
+                };
+                (*ty, rust)
+            }
             Expr::ArrayCallback {
                 op,
                 input,
@@ -2541,7 +2894,10 @@ impl<'m> Emitter<'m> {
                                 .expression(arg, scope)?
                                 .expect(optional, "defaulted argument");
                         }
-                        if param.ty.record_name().is_some() || param.ty.dict_value().is_some() {
+                        if param.ty.record_name().is_some()
+                            || param.ty.dict_value().is_some()
+                            || param.ty.map_key().is_some()
+                        {
                             if self.expression_type(arg, scope)? != param.ty {
                                 return invalid(format!("call argument requires {}", param.ty));
                             }
@@ -2972,7 +3328,9 @@ fn pushes(body: &[Stmt], name: &str) -> bool {
         Stmt::If { yes, no, .. } => {
             pushes(yes, name) || no.as_deref().is_some_and(|no| pushes(no, name))
         }
-        Stmt::While { body, .. } | Stmt::ForOf { body, .. } => pushes(body, name),
+        Stmt::While { body, .. } | Stmt::ForOf { body, .. } | Stmt::ForOfMap { body, .. } => {
+            pushes(body, name)
+        }
         Stmt::For {
             init, update, body, ..
         } => pushes(init, name) || pushes(update, name) || pushes(body, name),
@@ -3089,6 +3447,12 @@ fn is_fresh(value: &Expr) -> bool {
             | Expr::DictLiteral { .. }
             | Expr::DictKeys { .. }
             | Expr::DictValues { .. }
+            | Expr::MapLiteral { .. }
+            | Expr::SetFrom { .. }
+            | Expr::MapCopy { .. }
+            | Expr::MapKeys { .. }
+            | Expr::MapValues { .. }
+            | Expr::ArrayConcat { .. }
             | Expr::Call { .. }
             | Expr::RegexCall { .. }
             | Expr::TextOp { .. }

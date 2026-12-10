@@ -184,6 +184,27 @@ pub(crate) struct DictEntry {
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
+pub(crate) struct MapEntry {
+    pub key: Expr,
+    pub value: Expr,
+}
+
+/// A change to an owned (or `&mut` parameter) `Map` or `Set`.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq)]
+#[serde(rename_all = "lowercase")]
+pub(crate) enum MapChange {
+    /// `map.set(key, value)`, as a statement.
+    Set,
+    /// `set.add(value)`, as a statement.
+    Add,
+    /// `collection.delete(key)`: whether the key was present.
+    Delete,
+    /// `collection.clear()`, as a statement.
+    Clear,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub(crate) struct Parameter {
     pub name: String,
     #[serde(rename = "type")]
@@ -436,6 +457,58 @@ pub(crate) enum Expr {
     DictValues {
         input: Box<Expr>,
     },
+    /// `new Map()` or `new Map([[key, value], ...])`: later duplicates replace in place.
+    MapLiteral {
+        #[serde(rename = "type")]
+        ty: Scalar,
+        entries: Vec<MapEntry>,
+    },
+    /// `new Set()` or `new Set(values)`, where `values` is an array.
+    SetFrom {
+        #[serde(rename = "type")]
+        ty: Scalar,
+        #[serde(default)]
+        input: Option<Box<Expr>>,
+    },
+    /// `new Map(map)` / `new Set(set)`: a copy.
+    MapCopy {
+        input: Box<Expr>,
+    },
+    /// `map.get(key)`: the value, or `undefined` (None) for a missing key.
+    MapGet {
+        input: Box<Expr>,
+        key: Box<Expr>,
+    },
+    /// `map.has(key)` / `set.has(value)`.
+    MapHas {
+        input: Box<Expr>,
+        key: Box<Expr>,
+    },
+    /// `map.size` / `set.size`.
+    MapSize {
+        input: Box<Expr>,
+    },
+    /// `[...map.keys()]` or `[...set]`: a fresh array.
+    MapKeys {
+        input: Box<Expr>,
+    },
+    /// `[...map.values()]`: a fresh array.
+    MapValues {
+        input: Box<Expr>,
+    },
+    /// A change to the local (or changing parameter) `name`.
+    MapChange {
+        op: MapChange,
+        name: String,
+        #[serde(default)]
+        args: Vec<Expr>,
+    },
+    /// `[a, ...b, c]`: the parts (each an array) concatenated into a fresh array.
+    ArrayConcat {
+        #[serde(rename = "type")]
+        ty: Scalar,
+        parts: Vec<Expr>,
+    },
     /// `input?.rest`: when `input` is defined, `then` with `name` bound to its value.
     OptionalChain {
         input: Box<Expr>,
@@ -521,6 +594,17 @@ pub(crate) enum Stmt {
     Push {
         name: String,
         value: Expr,
+    },
+    /// `for (const [key, value] of map)`, `for (const key of map.keys())`,
+    /// `for (const value of map.values())` and `for (const value of set)`. Unnamed parts are
+    /// not bound. The body cannot change `input`.
+    ForOfMap {
+        #[serde(default)]
+        key: Option<String>,
+        #[serde(default)]
+        value: Option<String>,
+        input: Expr,
+        body: Vec<Stmt>,
     },
     /// `for (const name of input)` over an array or byte view. The body cannot change `input`.
     ForOf {
