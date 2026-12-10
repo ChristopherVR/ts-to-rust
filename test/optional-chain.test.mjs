@@ -51,6 +51,7 @@ export function demo(key: string, words: string[] | undefined): string {
     outer?.inner?.label ?? '-', String(outer?.inner?.size ?? -1), outer?.inner?.tags[0] ?? '!',
     outer?.name.toUpperCase() ?? '?', String(words?.length ?? 0), words?.[1] ?? 'none',
     TABLE[key]?.label?.trim() ?? '', String(outer?.inner?.tags.length),
+    String(key === 'a' ? null : (words?.length ?? null)), \`\${words?.[0] ?? null}\`,
   ].join('|');
 }
 `;

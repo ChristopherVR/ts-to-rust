@@ -1190,6 +1190,9 @@ export function analyzeSource(source, program, project, { allowPackages = [] } =
       if (comparison.has(operator)) return pair(left, right, 'f64', comparison.get(operator), 'bool');
       // A left side that can never be undefined or null is the result; the right never runs.
       if (operator === K.QuestionQuestionToken && !definedOf(left.type) && left.type !== 'undefined') return left;
+      // `x ?? null` / `x ?? undefined` keeps the optional value as it is.
+      if (operator === K.QuestionQuestionToken && definedOf(left.type) && right.type === 'undefined'
+          && valueType(checker.getTypeAtLocation(node)) === left.type) return left;
       if (operator === K.QuestionQuestionToken && definedOf(left.type) && right.type === left.type) {
         return { type: left.type, ir: { kind: 'bytefallback', left: left.ir, right: right.ir } };
       }
@@ -1669,11 +1672,16 @@ export function analyzeSource(source, program, project, { allowPackages = [] } =
     }
     const defined = definedOf(value.type);
     if (defined === 'text' || defined === 'f64' || defined === 'bool') {
-      // An optional value: its defined value's text, else "undefined".
+      // An optional value: its defined value's text, else "undefined" or "null" (its type has
+      // only one of them; see valueType).
+      const declared = checker.getTypeAtLocation(node);
+      const empty = (declared.isUnion() ? declared.types : [declared]).some(part => part.flags & ts.TypeFlags.Null)
+        ? 'null' : 'undefined';
+      const right = { kind: 'textliteral', units: Array.from(empty, char => char.charCodeAt(0)) };
+      if (defined === 'text') return { kind: 'bytefallback', left: value.ir, right };
       const name = '__tsr_chain' + chainCount++;
       const then = toText({ type: defined, ir: { kind: 'variable', name } }, node);
-      return { kind: 'bytefallback', left: { kind: 'optionalchain', input: value.ir, name, then },
-        right: { kind: 'textliteral', units: Array.from('undefined', char => char.charCodeAt(0)) } };
+      return { kind: 'bytefallback', left: { kind: 'optionalchain', input: value.ir, name, then }, right };
     }
     fail(node, 'only strings, numbers and booleans convert to strings here');
   }
