@@ -53,13 +53,23 @@ class Output {
   }
 }
 
-export function emitPackage(model, types, rootNames, { errors } = {}) {
+// `rootNames`: the exports the program imports (undefined: every export). `memberNames`: the
+// identifiers the program uses; class members are then tree-shaken by name (undefined: keep
+// every member of a reachable class).
+export function emitPackage(model, types, rootNames, { errors, memberNames } = {}) {
   const { checker } = model;
   const entry = model.modules.get(model.pkg.entry);
 
   // ---- Reachability from the names the program imports ----
+  // A class member is kept when its name occurs in the program or in reachable package code
+  // (a conservative, name-based closure: a call through any handle may dispatch to it).
+  // Compiled code never converts objects to primitives implicitly, so `toString` is no exception.
   const reachable = new Set();
   const queue = [];
+  const names = memberNames === undefined ? undefined : new Set(memberNames);
+  const liveMember = key => names === undefined || names.has(key);
+  const scannedMembers = new Set();
+  const hoistedCache = new Map();
   const declarationOf = new SymbolMap();
   for (const module of model.modules.values()) {
     for (const declaration of module.declarations) declarationOf.set(declaration.info.symbol, declaration);
@@ -83,24 +93,44 @@ export function emitPackage(model, types, rootNames, { errors } = {}) {
     if (!entry.exports.has(name)) throw new Error(`${model.pkg.name} does not export ${name}`);
     mark(exportedSymbol(entry, name));
   }
+  // A member name is used by a property access whose receiver may be a package object, or by
+  // a string literal (a computed key).
+  function use(name) {
+    if (!names || names.has(name)) return;
+    names.add(name);
+    // A newly used name makes the members of that name in reachable classes live.
+    for (const declaration of reachable) if (declaration.kind === 'class') queue.push(declaration);
+  }
   function scan(node) {
     (function visit(child) {
       if (ts.isIdentifier(child)) {
         const symbol = checker.getSymbolAtLocation(child);
         if (symbol) mark(model.resolve(symbol));
+        if (ts.isPropertyAccessExpression(child.parent) && child.parent.name === child && types.mayReachMember(child.parent)) {
+          use(child.text);
+        }
       }
+      if (ts.isStringLiteral(child)) use(child.text);
       ts.forEachChild(child, visit);
     })(node);
+  }
+  function scanMembers(info) {
+    for (const [key, member] of [...info.members, ...info.statics]) {
+      if (!liveMember(key) || scannedMembers.has(member)) continue;
+      scannedMembers.add(member);
+      for (const part of [member.fn, member.init, member.get, member.set]) if (part) scan(part);
+    }
   }
   while (queue.length) {
     const declaration = queue.pop();
     if (declaration.kind === 'class') {
       const info = declaration.info;
-      if (info.base) mark(info.base.symbol);
-      scan(info.decl);
-      for (const member of [...info.members.values(), ...info.statics.values()]) {
-        for (const part of [member.fn, member.init, member.get, member.set]) if (part) scan(part);
+      if (!scannedMembers.has(info)) {
+        scannedMembers.add(info);
+        if (info.base) mark(info.base.symbol);
+        scan(info.decl);
       }
+      scanMembers(info);
     } else if (declaration.kind === 'function') scan(declaration.info.decl);
     else if (declaration.info.init && !declaration.info.constant) scan(declaration.info.init);
   }
@@ -126,7 +156,8 @@ export function emitPackage(model, types, rootNames, { errors } = {}) {
       const node = declaration.kind === 'variable' ? declaration.info.init : declaration.info.decl;
       const nodes = node && !declaration.info.constant ? [node] : [];
       if (declaration.kind === 'class') {
-        for (const member of [...declaration.info.members.values(), ...declaration.info.statics.values()]) {
+        for (const [key, member] of [...declaration.info.members, ...declaration.info.statics]) {
+          if (!liveMember(key)) continue;
           nodes.push(...[member.fn, member.init, member.get, member.set].filter(Boolean));
         }
       }
@@ -276,7 +307,7 @@ export function emitPackage(model, types, rootNames, { errors } = {}) {
     const prologue = [];
     const movedUp = key => types.declaringClass(info, key) !== info && types.isHoisted(types.declaringClass(info, key), key);
     for (const [key, member] of info.members) {
-      if (member.kind !== 'data' || !movedUp(key)) continue;
+      if (member.kind !== 'data' || !movedUp(key) || !liveMember(key)) continue;
       for (let up = info.base; up; up = up.base) {
         let reads = false;
         (function visit(node) {
@@ -298,12 +329,12 @@ export function emitPackage(model, types, rootNames, { errors } = {}) {
       prologue.push(` this.${key} = ${value};`);
     }
     for (const [key, member] of info.members) {
-      if (member.kind !== 'data' || movedUp(key)) continue;
+      if (member.kind !== 'data' || movedUp(key) || !liveMember(key)) continue;
       const type = typed(types.property(info, key, classRef), member.node, `property ${info.name}.${key}`);
       emitInitializer(`  ${member.readonly ? 'readonly ' : ''}${key}: ${type} = `, member);
     }
     for (const [key, member] of info.statics) {
-      if (member.kind === 'method') continue;
+      if (member.kind === 'method' || !liveMember(key)) continue;
       const type = typed(types.staticProperty(info, key, classRef), member.node, `static ${info.name}.${key}`);
       emitInitializer(`  static ${member.readonly ? 'readonly ' : ''}${key}: ${type} = `, member);
     }
@@ -346,6 +377,7 @@ export function emitPackage(model, types, rootNames, { errors } = {}) {
     bodyText(ctor, out, classRef, typed, edits);
     out.add('\n');
     for (const [key, member] of info.members) {
+      if (!liveMember(key)) continue;
       if (member.kind === 'method') emitMethod(key, member.fn, out, classRef, typed, '');
       if (member.kind === 'accessor') {
         if (member.get) emitAccessor(key, member.get, 'get', out, classRef, typed);
@@ -353,7 +385,7 @@ export function emitPackage(model, types, rootNames, { errors } = {}) {
       }
     }
     for (const [key, member] of info.statics) {
-      if (member.kind === 'method') emitMethod(key, member.fn, out, classRef, typed, 'static ');
+      if (member.kind === 'method' && liveMember(key)) emitMethod(key, member.fn, out, classRef, typed, 'static ');
     }
     out.add('}\n');
   }
@@ -391,6 +423,18 @@ export function emitPackage(model, types, rootNames, { errors } = {}) {
           edits.push({ pos: parameter.name.end, end: parameter.name.end, text: ')', after: true });
         }
       }
+      if (ts.isBlock(node) && isFunctionNode(node.parent) && node.parent.body === node && hoistedVars(node.parent).length) {
+        const declared = hoistedVars(node.parent).map(declaration => {
+          const inferred = types.variable(declaration, classRef);
+          const type = typed(inferred, declaration, 'variable ' + declaration.name.text);
+          // Not yet assigned is `undefined`; a type without it relies on the checker's
+          // definite assignment analysis.
+          const empty = inferred.nullable === 'undefined' || inferred.nullable === 'both';
+          return `${declaration.name.text}: ${type}${empty ? ' = undefined' : ''}`;
+        });
+        const at = node.getStart(source) + 1;
+        edits.push({ pos: at, end: at, text: ` let ${declared.join(', ')};`, after: true });
+      }
       if (ts.isVariableDeclarationList(node)) varList(node, edits, classRef, typed);
       // A read proved to be inside its array (see inBounds) is never `undefined`.
       if (ts.isElementAccessExpression(node) && !isWriteTarget(node) && model.inBounds(node)) {
@@ -409,9 +453,11 @@ export function emitPackage(model, types, rootNames, { errors } = {}) {
     edits.sort((a, b) => a.pos - b.pos || (a.after ? 1 : 0) - (b.after ? 1 : 0));
   }
 
-  function varList(list, edits, classRef, typed) {
-    const source = list.getSourceFile();
-    const flags = list.flags & ts.NodeFlags.BlockScoped;
+  // Why a `var` cannot become a block-scoped `let`/`const` in place: a use outside the block
+  // that declares it, or a loop variable captured by a closure (each iteration would get its
+  // own binding).
+  function varProblem(symbol, fn) {
+    const source = fn.getSourceFile();
     const scopeOf = declarationList => {
       const parent = declarationList.parent;
       if (ts.isForStatement(parent) || ts.isForInStatement(parent) || ts.isForOfStatement(parent)) return parent;
@@ -419,36 +465,89 @@ export function emitPackage(model, types, rootNames, { errors } = {}) {
       if (ts.isCaseClause(statement.parent) || ts.isDefaultClause(statement.parent)) return statement.parent.parent;
       return statement.parent;
     };
+    const declarations = symbol.declarations.filter(ts.isVariableDeclaration);
+    let problem;
+    (function visit(node) {
+      if (problem) return;
+      if (ts.isIdentifier(node) && checker.getSymbolAtLocation(node) === symbol
+          && !declarations.some(decl => decl.name === node)) {
+        const ok = declarations.some(decl => {
+          const scope = scopeOf(decl.parent);
+          return node.pos >= decl.pos && node.end <= scope.end;
+        });
+        if (!ok) problem = { node, message: `var ${symbol.name} is used outside the block that declares it` };
+        const closure = ts.findAncestor(node, isFunctionNode);
+        const loop = declarations.map(decl => scopeOf(decl.parent)).find(scope => ts.isIterationStatement(scope, false)
+          && node.pos >= scope.pos && node.end <= scope.end);
+        if (!problem && closure && closure !== fn && loop && closure.pos > loop.pos) {
+          problem = { node, message: `loop variable ${symbol.name} is captured by a closure` };
+        }
+      }
+      ts.forEachChild(node, visit);
+    })(fn === source ? source : fn);
+    return problem;
+  }
+
+  // The `var`s of a function, when one of them cannot become block-scoped: then every `var`
+  // of the function is declared with `let` at the top of its body, as JavaScript hoists it,
+  // and each declaration becomes an assignment.
+  function hoistedVars(fn) {
+    if (hoistedCache.has(fn)) return hoistedCache.get(fn);
+    const found = new Map();
+    (function visit(node) {
+      if (node !== fn && isFunctionNode(node)) return;
+      if (ts.isVariableDeclarationList(node) && !(node.flags & ts.NodeFlags.BlockScoped)) {
+        for (const declaration of node.declarations) {
+          if (!ts.isIdentifier(declaration.name)) continue;
+          const symbol = checker.getSymbolAtLocation(declaration.name);
+          if (!found.has(symbol)) found.set(symbol, declaration);
+        }
+      }
+      ts.forEachChild(node, visit);
+    })(fn);
+    const hoist = [...found.keys()].some(symbol => varProblem(symbol, fn)) ? [...found.values()] : [];
+    hoistedCache.set(fn, hoist);
+    return hoist;
+  }
+
+  function varList(list, edits, classRef, typed) {
+    const source = list.getSourceFile();
+    const flags = list.flags & ts.NodeFlags.BlockScoped;
+    const fn = ts.findAncestor(list, isFunctionNode) ?? source;
+    if (flags === 0 && fn !== source && hoistedVars(fn).length) {
+      // Declared at the top of the function: the declaration list becomes assignments.
+      const keyword = list.getFirstToken(source);
+      const kept = list.declarations.filter(declaration => declaration.initializer
+        || ts.isForInStatement(list.parent) || ts.isForOfStatement(list.parent));
+      if (!kept.length) {
+        edits.push({ pos: keyword.getStart(source), end: list.end, text: '' });
+        if (ts.isVariableStatement(list.parent) && !list.parent.getText(source).endsWith(';')) {
+          edits.push({ pos: list.end, end: list.end, text: ';', after: true });
+        }
+        return;
+      }
+      edits.push({ pos: keyword.getStart(source), end: list.declarations[0].getStart(source), text: '' });
+      list.declarations.forEach((declaration, index) => {
+        if (kept.includes(declaration)) return;
+        const next = list.declarations[index + 1];
+        const end = next ? next.getStart(source) : declaration.end;
+        let pos = declaration.getStart(source);
+        // Dropping the last kept-adjacent declaration also drops the comma before it.
+        if (!next && index > 0) pos = list.declarations[index - 1].end;
+        edits.push({ pos, end, text: '' });
+      });
+      return;
+    }
     let constant = true;
     for (const declaration of list.declarations) {
       if (!ts.isIdentifier(declaration.name)) jsFail(declaration, 'destructuring declarations are unsupported');
       const symbol = checker.getSymbolAtLocation(declaration.name);
       if (flags === 0) {
-        // `var`: every use must be inside one declaration's block, after it; a loop variable
-        // must not be captured by a closure (each iteration would get its own binding).
-        const declarations = symbol.declarations.filter(ts.isVariableDeclaration);
-        const fn = ts.findAncestor(list, isFunctionNode) ?? source;
-        (function visit(node) {
-          if (ts.isIdentifier(node) && checker.getSymbolAtLocation(node) === symbol
-              && !declarations.some(decl => decl.name === node)) {
-            const ok = declarations.some(decl => {
-              const scope = scopeOf(decl.parent);
-              return node.pos >= decl.pos && node.end <= scope.end;
-            });
-            if (!ok) jsFail(node, `var ${symbol.name} is used outside the block that declares it`);
-            const closure = ts.findAncestor(node, isFunctionNode);
-            const loop = declarations.map(decl => scopeOf(decl.parent)).find(scope => ts.isIterationStatement(scope, false)
-              && node.pos >= scope.pos && node.end <= scope.end);
-            if (closure && closure !== fn && loop && closure.pos > loop.pos) {
-              jsFail(node, `loop variable ${symbol.name} is captured by a closure`);
-            }
-          }
-          ts.forEachChild(node, visit);
-        })(fn);
+        const problem = varProblem(symbol, fn);
+        if (problem) jsFail(problem.node, problem.message);
       }
       const writes = (() => {
         let found = false;
-        const fn = ts.findAncestor(list, isFunctionNode) ?? source;
         (function visit(node) {
           if (found) return;
           if (ts.isBinaryExpression(node) && ts.isAssignmentOperator(node.operatorToken.kind)

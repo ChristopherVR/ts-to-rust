@@ -336,6 +336,7 @@ export function inferTypes(model, { seeds } = {}) {
     if (type.flags & F.NumberLike) return ['number'];
     if (type.flags & F.StringLike) return ['string'];
     if (type.flags & F.BooleanLike) return ['boolean'];
+    if (type.flags & F.ESSymbolLike) return ['symbol'];
     if (type.flags & F.Null) return ['null'];
     if (type.flags & (F.Undefined | F.Void)) return ['undefined'];
     if (type.flags & F.TypeParameter && type.isThisType) return thisClass ? ['class:' + thisClass.order] : [];
@@ -370,7 +371,7 @@ export function inferTypes(model, { seeds } = {}) {
   function fromValue(value) {
     if (value === null) return ['null'];
     if (value === undefined) return ['undefined'];
-    if (typeof value === 'number' || typeof value === 'string' || typeof value === 'boolean') return [typeof value];
+    if (['number', 'string', 'boolean', 'symbol'].includes(typeof value)) return [typeof value];
     if (value instanceof RegExp) return ['regexp'];
     if (Array.isArray(value)) {
       if (!valueSlots.has(value)) {
@@ -480,6 +481,8 @@ export function inferTypes(model, { seeds } = {}) {
   }
   // ---- Resolution ----
   const failures = new Map();
+  // The facts of the receiver of each property access, from the last round.
+  const receivers = new Map();
   function note(node, kind) {
     const key = where(node) + ' ' + kind;
     if (!failures.has(key)) failures.set(key, { node, kind });
@@ -607,6 +610,182 @@ export function inferTypes(model, { seeds } = {}) {
     return checkerFacts(node);
   }
 
+  // ---- Flow narrowing ----
+  // A read of a local, parameter or one-level property path (`x`, `this.x`, `o.x`) sees only
+  // the facts its enclosing guards allow, as TypeScript's narrowing does: `typeof`, `==`/`===`
+  // against `null` and `undefined`, truthiness, `instanceof`, `!`, `&&`, `||`, conditionals,
+  // loop conditions and an earlier `if (guard) return/throw/break/continue;` in the same block.
+  // A guard counts only while nothing in its region assigns the reference. The emitted
+  // TypeScript is checked with the checker's own narrowing, so a guard missed here only loses
+  // precision.
+  function refOf(expression) {
+    expression = strip(expression);
+    if (ts.isIdentifier(expression)) {
+      if (expression.text === 'undefined') return undefined;
+      const symbol = model.resolve(checker.getSymbolAtLocation(expression));
+      const decl = symbol?.valueDeclaration;
+      return decl && (ts.isParameter(decl) || ts.isVariableDeclaration(decl)) ? { symbol } : undefined;
+    }
+    if (ts.isPropertyAccessExpression(expression)) {
+      const base = strip(expression.expression);
+      if (base.kind === K.ThisKeyword) return { base: 'this', key: expression.name.text };
+      const inner = ts.isIdentifier(base) && refOf(base);
+      return inner ? { base: inner.symbol, key: expression.name.text } : undefined;
+    }
+    return undefined;
+  }
+  const sameRef = (a, b) => a && b && (a.symbol ? a.symbol === b.symbol : a.key === b.key && a.base === b.base);
+  // Whether `region` may change the reference.
+  function assigns(region, ref) {
+    let found = false;
+    const hits = target => {
+      target = strip(target);
+      if (ref.symbol) return ts.isIdentifier(target) && model.resolve(checker.getSymbolAtLocation(target)) === ref.symbol;
+      if (ts.isPropertyAccessExpression(target) && target.name.text === ref.key) return true;
+      return ref.base !== 'this' && ts.isIdentifier(target) && model.resolve(checker.getSymbolAtLocation(target)) === ref.base;
+    };
+    (function visit(node) {
+      if (found) return;
+      if (ts.isBinaryExpression(node) && ts.isAssignmentOperator(node.operatorToken.kind) && hits(node.left)) found = true;
+      if ((ts.isPrefixUnaryExpression(node) || ts.isPostfixUnaryExpression(node))
+          && (node.operator === K.PlusPlusToken || node.operator === K.MinusMinusToken) && hits(node.operand)) found = true;
+      if ((ts.isForInStatement(node) || ts.isForOfStatement(node)) && !ts.isVariableDeclarationList(node.initializer)
+          && hits(node.initializer)) found = true;
+      // A property can also change through an element write with a computed key.
+      if (!ref.symbol && ts.isBinaryExpression(node) && ts.isAssignmentOperator(node.operatorToken.kind)
+          && ts.isElementAccessExpression(strip(node.left))) found = true;
+      ts.forEachChild(node, visit);
+    })(region);
+    return found;
+  }
+  // A local changed by a closure cannot be narrowed.
+  const closureAssigned = new Map();
+  function changedByClosure(symbol) {
+    if (closureAssigned.has(symbol)) return closureAssigned.get(symbol);
+    const decl = symbol.valueDeclaration;
+    const scope = ts.findAncestor(decl.parent, isFunctionNode) ?? decl.getSourceFile();
+    let found = false;
+    (function visit(node, inner) {
+      if (found) return;
+      if (inner && ts.isBinaryExpression(node) && ts.isAssignmentOperator(node.operatorToken.kind)) {
+        const left = strip(node.left);
+        if (ts.isIdentifier(left) && model.resolve(checker.getSymbolAtLocation(left)) === symbol) found = true;
+      }
+      if (inner && (ts.isPrefixUnaryExpression(node) || ts.isPostfixUnaryExpression(node)) && ts.isIdentifier(strip(node.operand))
+          && model.resolve(checker.getSymbolAtLocation(strip(node.operand))) === symbol) found = true;
+      ts.forEachChild(node, child => visit(child, inner || (child !== scope && isFunctionNode(child))));
+    })(scope, false);
+    closureAssigned.set(symbol, found);
+    return found;
+  }
+  const TYPEOF = {
+    number: fact => fact === 'number', string: fact => fact === 'string', boolean: fact => fact === 'boolean',
+    undefined: fact => fact === 'undefined', bigint: () => false, symbol: fact => fact === 'symbol',
+    function: fact => /^(fn|ctor|method):/u.test(fact),
+    object: fact => fact === 'null' || fact === 'regexp' || /^(class|array|record):/u.test(fact),
+  };
+  const isEmpty = fact => fact === 'null' || fact === 'undefined';
+  // Facts that are always truthy.
+  const truthyOnly = fact => fact === 'regexp' || fact === 'symbol' || /^(class|array|record|fn|ctor|method):/u.test(fact);
+  // The facts left when `condition` evaluates to `truth`.
+  function narrowBy(condition, truth, ref, list) {
+    condition = strip(condition);
+    if (ts.isPrefixUnaryExpression(condition) && condition.operator === K.ExclamationToken) {
+      return narrowBy(condition.operand, !truth, ref, list);
+    }
+    if (sameRef(refOf(condition), ref)) {
+      return truth ? list.filter(fact => !isEmpty(fact)) : list.filter(fact => !truthyOnly(fact));
+    }
+    if (!ts.isBinaryExpression(condition)) return list;
+    const operator = condition.operatorToken.kind;
+    if (operator === K.AmpersandAmpersandToken) {
+      return truth ? narrowBy(condition.right, true, ref, narrowBy(condition.left, true, ref, list)) : list;
+    }
+    if (operator === K.BarBarToken) {
+      return truth ? list : narrowBy(condition.right, false, ref, narrowBy(condition.left, false, ref, list));
+    }
+    if (operator === K.InstanceOfKeyword && sameRef(refOf(condition.left), ref)) {
+      const info = model.classOfIdentifier(strip(condition.right));
+      if (!info) return list;
+      if (!truth) return list.filter(fact => !(fact.startsWith('class:') && chain(classByOrder.get(Number(fact.slice(6)))).includes(info)));
+      const kept = [];
+      for (const fact of list) {
+        if (!fact.startsWith('class:')) continue;
+        const of = classByOrder.get(Number(fact.slice(6)));
+        if (chain(of).includes(info)) kept.push(fact);
+        else if (chain(info).includes(of)) kept.push('class:' + info.order);
+      }
+      return kept;
+    }
+    const equal = operator === K.EqualsEqualsEqualsToken || operator === K.EqualsEqualsToken;
+    const strict = operator === K.EqualsEqualsEqualsToken || operator === K.ExclamationEqualsEqualsToken;
+    if (!equal && operator !== K.ExclamationEqualsEqualsToken && operator !== K.ExclamationEqualsToken) return list;
+    const positive = equal === truth;
+    for (const [a, b] of [[condition.left, condition.right], [condition.right, condition.left]]) {
+      const side = strip(a);
+      const other = strip(b);
+      // typeof ref === 'kind'
+      if (ts.isTypeOfExpression(side) && sameRef(refOf(side.expression), ref) && ts.isStringLiteralLike(other)) {
+        const test = TYPEOF[other.text];
+        if (!test) return list;
+        return list.filter(fact => test(fact) === positive);
+      }
+      if (!sameRef(refOf(side), ref)) continue;
+      const empty = other.kind === K.NullKeyword ? 'null' : ts.isIdentifier(other) && other.text === 'undefined' ? 'undefined' : undefined;
+      if (!empty) return list;
+      // `== null` and `== undefined` test both empty values.
+      const matches = strict ? fact => fact === empty : isEmpty;
+      return list.filter(fact => matches(fact) === positive);
+    }
+    return list;
+  }
+  // Whether a statement always leaves the statements after it.
+  function exits(statement) {
+    if (!statement) return false;
+    if (ts.isReturnStatement(statement) || ts.isThrowStatement(statement) || ts.isBreakStatement(statement)
+        || ts.isContinueStatement(statement)) return true;
+    if (ts.isBlock(statement)) return statement.statements.some(exits);
+    if (ts.isIfStatement(statement)) return exits(statement.thenStatement) && exits(statement.elseStatement);
+    return false;
+  }
+  function narrow(node, list) {
+    if (!list.length) return list;
+    const ref = refOf(node);
+    if (!ref) return list;
+    if (ref.symbol && changedByClosure(ref.symbol)) return list;
+    for (let child = node, parent = node.parent; parent && !isFunctionNode(child); child = parent, parent = parent.parent) {
+      const guard = (condition, truth, region) => {
+        if (!assigns(region, ref)) list = narrowBy(condition, truth, ref, list);
+      };
+      if (ts.isIfStatement(parent) && child !== parent.expression) {
+        guard(parent.expression, child === parent.thenStatement, child);
+      } else if (ts.isConditionalExpression(parent) && child !== parent.condition) {
+        guard(parent.condition, child === parent.whenTrue, child);
+      } else if (ts.isBinaryExpression(parent) && child === parent.right
+          && (parent.operatorToken.kind === K.AmpersandAmpersandToken || parent.operatorToken.kind === K.BarBarToken)) {
+        guard(parent.left, parent.operatorToken.kind === K.AmpersandAmpersandToken, child);
+      } else if ((ts.isWhileStatement(parent) || ts.isForStatement(parent)) && child === parent.statement) {
+        // The loop runs its body again after the body and the incrementor.
+        const condition = ts.isWhileStatement(parent) ? parent.expression : parent.condition;
+        if (condition && !assigns(parent, ref)) list = narrowBy(condition, true, ref, list);
+      } else if (ts.isBlock(parent) || ts.isSourceFile(parent) || ts.isCaseClause(parent) || ts.isDefaultClause(parent)) {
+        const statements = parent.statements;
+        const index = statements.indexOf(child);
+        for (let i = index - 1; i >= 0; i--) {
+          const statement = statements[i];
+          if (!ts.isIfStatement(statement)) continue;
+          // Everything after the guard up to the read must leave the reference alone.
+          const changed = statements.slice(i + 1, index + 1).some(later => assigns(later, ref));
+          if (changed) break;
+          if (exits(statement.thenStatement) && !statement.elseStatement) list = narrowBy(statement.expression, false, ref, list);
+          else if (statement.elseStatement && exits(statement.elseStatement) && !exits(statement.thenStatement)
+            && !assigns(statement.thenStatement, ref)) list = narrowBy(statement.expression, true, ref, list);
+        }
+      }
+    }
+    return list;
+  }
+
   // ---- Expressions ----
   function typeOf(node, context) {
     node = strip(node);
@@ -627,7 +806,7 @@ export function inferTypes(model, { seeds } = {}) {
         return context.thisClasses.map(info => 'class:' + info.order);
       case K.Identifier: {
         if (node.text === 'undefined') return ['undefined'];
-        return bindingFacts(checker.getSymbolAtLocation(node), node);
+        return narrow(node, bindingFacts(checker.getSymbolAtLocation(node), node));
       }
       case K.ArrayLiteralExpression: {
         const element = elementSlot(node);
@@ -700,7 +879,7 @@ export function inferTypes(model, { seeds } = {}) {
         }
         return ts.isIdentifier(node.expression) && node.expression.text === 'RegExp' ? ['regexp'] : facts;
       }
-      case K.PropertyAccessExpression: return property(node, context);
+      case K.PropertyAccessExpression: return narrow(node, property(node, context));
       case K.ElementAccessExpression: {
         const object = typeOf(node.expression, context);
         const index = typeOf(node.argumentExpression, context);
@@ -752,8 +931,16 @@ export function inferTypes(model, { seeds } = {}) {
       case K.AmpersandToken: case K.BarToken: case K.CaretToken: case K.LessThanLessThanToken:
       case K.GreaterThanGreaterThanToken: case K.GreaterThanGreaterThanGreaterThanToken:
         return ['number'];
-      case K.AmpersandAmpersandToken: return right.length ? [...right, ...left.filter(f => f === 'null' || f === 'undefined' || f === 'boolean')] : [];
-      case K.BarBarToken: return [...left.filter(f => f !== 'null' && f !== 'undefined'), ...right];
+      // `a && b` is `b` or a falsy `a`: an empty value, `false`, `0`/`NaN` or `''`.
+      case K.AmpersandAmpersandToken:
+        return right.length ? [...right, ...left.filter(f => isEmpty(f) || PRIMITIVES.includes(f))] : [];
+      // `a || b` is a truthy `a` or `b`. A truthy `x && y` is a truthy `y`.
+      case K.BarBarToken: {
+        const and = strip(node.left);
+        const truthy = ts.isBinaryExpression(and) && and.operatorToken.kind === K.AmpersandAmpersandToken
+          ? typeOf(and.right, context) : left;
+        return [...truthy.filter(f => !isEmpty(f)), ...right];
+      }
       case K.QuestionQuestionToken: return [...left.filter(f => f !== 'null' && f !== 'undefined'), ...right];
       case K.CommaToken: return right;
       default: return ['boolean'];
@@ -771,6 +958,7 @@ export function inferTypes(model, { seeds } = {}) {
     }
     if (ts.isPropertyAccessExpression(target)) {
       const receiver = typeOf(target.expression, context);
+      receivers.set(target, receiver);
       const key = target.name.text;
       let matched = false;
       for (const info of classesOf(receiver)) {
@@ -821,6 +1009,7 @@ export function inferTypes(model, { seeds } = {}) {
     if (decl && isFunctionNode(decl)) return [fnFact(decl)];
     if (decl && model.variables.has(symbol)) return read(symbolSlot(symbol, decl));
     const receiver = typeOf(node.expression, context);
+    receivers.set(node, receiver);
     const result = [];
     let matched = false;
     for (const info of classesOf(receiver)) {
@@ -882,6 +1071,7 @@ export function inferTypes(model, { seeds } = {}) {
     }
     if (ts.isPropertyAccessExpression(callee)) {
       const receiver = typeOf(callee.expression, context);
+      receivers.set(callee, receiver);
       const key = callee.name.text;
       const instances = classesOf(receiver);
       if (instances.length) {
@@ -967,7 +1157,47 @@ export function inferTypes(model, { seeds } = {}) {
       const target = symbolSlot(symbol, declaration);
       if (declaration.initializer) add(target, typeOf(declaration.initializer, context));
       else add(target, ['undefined']);
+      if (usedOutsideItsBlock(symbol)) add(target, ['undefined']);
     }
+  }
+  // A `var` read outside the blocks that declare it may still be `undefined` there, unless an
+  // initialized declaration runs before the read in straight-line code (a statement earlier in
+  // a block enclosing the read, outside any closure).
+  const outsideBlock = new Map();
+  function usedOutsideItsBlock(symbol) {
+    if (outsideBlock.has(symbol)) return outsideBlock.get(symbol);
+    const declarations = symbol.declarations.filter(ts.isVariableDeclaration);
+    let found = false;
+    if (declarations.length && declarations.every(decl => !(decl.parent.flags & ts.NodeFlags.BlockScoped))) {
+      const scopeOf = list => {
+        const parent = list.parent;
+        if (ts.isForStatement(parent) || ts.isForInStatement(parent) || ts.isForOfStatement(parent)) return parent;
+        if (ts.isCaseClause(parent.parent) || ts.isDefaultClause(parent.parent)) return parent.parent.parent;
+        return parent.parent;
+      };
+      const dominates = (decl, use) => {
+        if (!decl.initializer) return false;
+        const statement = ts.isForStatement(decl.parent.parent) ? decl.parent.parent
+          : ts.isVariableStatement(decl.parent.parent) ? decl.parent.parent : undefined;
+        if (!statement || use.pos < statement.end) return false;
+        for (let node = use.parent; node; node = node.parent) {
+          if (node === statement.parent) return true;
+          if (isFunctionNode(node)) return false;
+        }
+        return false;
+      };
+      const fn = ts.findAncestor(declarations[0].parent, isFunctionNode) ?? declarations[0].getSourceFile();
+      (function visit(node) {
+        if (found) return;
+        if (ts.isIdentifier(node) && !declarations.some(decl => decl.name === node)
+            && checker.getSymbolAtLocation(node) === symbol
+            && !declarations.some(decl => node.pos >= decl.pos && node.end <= scopeOf(decl.parent).end)
+            && !declarations.some(decl => dominates(decl, node))) found = true;
+        ts.forEachChild(node, visit);
+      })(fn);
+    }
+    outsideBlock.set(symbol, found);
+    return found;
   }
   function walkStatement(statement, context) {
     if (!statement) return;
@@ -1060,6 +1290,7 @@ export function inferTypes(model, { seeds } = {}) {
   for (changed = true; changed && rounds < 200; rounds++) {
     changed = false;
     failures.clear();
+    receivers.clear();
     definiteReads.clear();
     for (const [root, kind] of roots) {
       if (kind === 'data') {
@@ -1182,6 +1413,12 @@ export function inferTypes(model, { seeds } = {}) {
     declaringClass,
     isHoisted,
     definiteReads,
+    // Whether a property access may reach a member of a package class (or its static): false
+    // only when its receiver is known to be something else.
+    mayReachMember: node => {
+      const facts = receivers.get(node);
+      return !facts || !facts.length || facts.some(fact => /^(class|ctor):/u.test(fact));
+    },
     staticProperty: (info, key, classRef) => resultFor(staticSlot(info, key), classRef),
     ownProperties: info => [...own.get(info)].filter(key => declaringClass(info, key) === info
       && info.members.get(key)?.kind !== 'accessor' && info.members.get(key)?.kind !== 'method'),

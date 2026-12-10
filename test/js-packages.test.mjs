@@ -175,8 +175,6 @@ test('JavaScript packages fail closed at their JavaScript source position', t =>
     [{ 'index.js': "function f(x) { return x; }\nfunction g() { return f(1) + f('a'); }\nexports.g = g;\n" }, 'g',
       /index\.js:1:12: cannot infer the type of parameter x: conflicting types: number \| string/u],
     [{ 'index.js': 'function f() { return arguments.length; }\nexports.f = f;\n' }, 'f', /index\.js:1:23: `arguments` is unsupported/u],
-    [{ 'index.js': 'function f(n) {\n  if (n > 1) { var k = n; }\n  return k;\n}\nfunction h() { return f(2); }\nexports.h = h;\n' }, 'h',
-      /index\.js:3:10: var k is used outside the block that declares it/u],
     [{ 'index.js': 'var x = 1;\nconsole.log(x);\nexports.x = x;\n' }, 'x',
       /index\.js:2:1: unsupported top-level statement in a JavaScript module/u],
     [{ 'index.js': "var other = require('other');\nexports.x = other.x;\n" }, 'x',
@@ -395,6 +393,58 @@ export function main(): string {
   return run();
 }
 `, ['--compile-package', 'objects']);
+});
+
+// Flow narrowing in inference (`typeof`, `!= null`, truthiness and early exits),
+// `var`s hoisted to the top of their function, and class members the program never names
+// left out (`Box.prototype.spread` uses `arguments`, which does not compile).
+const flow = name => ({ [name]: {
+  'package.json': JSON.stringify({ name, version: '1.0.0', main: 'index.js', types: 'index.d.ts' }),
+  'index.d.ts': 'export declare function run(): string;\nexport declare class Box { constructor(v: number); get(): number; }\n',
+  'index.js': [
+    "'use strict';",
+    'function join(a, b) {',
+    '\tvar out = [];',
+    '\tif (a != null) out.push(a);',
+    '\tif (typeof b !== \'string\') return out.join(\',\');',
+    '\tout.push(b);',
+    "\treturn out.join(',');",
+    '}',
+    'function pick(a, b) {',
+    '\tif (!a) return b;',
+    '\treturn a;',
+    '}',
+    'function twice(n) {',
+    '\tif (n > 1) {',
+    '\t\tvar k = n * 2;',
+    '\t}',
+    '\treturn k === undefined ? -1 : k;',
+    '}',
+    'function Box(v) {',
+    '\tthis.v = v;',
+    '}',
+    'Box.prototype.get = function () {',
+    '\treturn this.v;',
+    '};',
+    'Box.prototype.spread = function () {',
+    '\treturn arguments.length;',
+    '};',
+    'function run() {',
+    "\treturn join(null, 'x') + ' ' + join('y', 'z') + ' ' + join('w', null) + ' ' + pick(null, 'b') + ' ' + pick('a', 'b')",
+    "\t\t+ ' ' + twice(1) + ' ' + twice(3);",
+    '}',
+    'module.exports = { run: run, Box: Box };',
+  ].join('\n'),
+} });
+
+test('flow narrowing, hoisted vars and member tree shaking match JavaScript', async t => {
+  await matchesNode(t, [flow('flow')], `
+import { run, Box } from 'flow';
+
+export function main(): string {
+  return run() + ' ' + new Box(4).get();
+}
+`, ['--compile-package', 'flow']);
 });
 
 test('load-time code outside the evaluated subset fails closed', t => {

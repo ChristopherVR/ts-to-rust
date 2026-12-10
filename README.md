@@ -92,14 +92,27 @@ It then
    lacks gives `undefined`. A read through a handle whose every possible class assigns the field
    in its constructor chain is proved defined (`!`). Prototype data of a moved field is assigned
    by the subclass constructor right after its base constructor, which must not read it.
-   Regular expression values are `RegExp`. A slot whose facts have no single supported type (for example
-   both `null` and `undefined`, `number | string`, a function value, or no evidence) fails with
-   that reason.
-4. lowers each reachable declaration (tree-shaken from the names the program imports) to a typed
-   TypeScript module: constructor functions become `class` declarations with typed fields and
-   members, `var` becomes `let`/`const` only where every use is inside its block and no closure
-   captures a loop variable, and proved in-bounds reads gain `!`. The original function bodies
-   are kept verbatim otherwise.
+   Regular expression values are `RegExp`; `Symbol()` values are `symbol`. Inference is
+   flow-sensitive where TypeScript's narrowing is: a read of a local, parameter or one-level
+   property path (`x`, `this.x`, `o.x`) sees only the facts its guards allow (`typeof`,
+   `==`/`===` against `null` and `undefined`, truthiness, `instanceof`, `!`, `&&`, `||`,
+   conditionals, loop conditions and an earlier `if (guard) return;`, `throw`, `break` or
+   `continue` in the same block), as long as nothing in the guarded region assigns it and no
+   closure changes the local. `a && b` is `b` or a falsy `a`; `a || b` is a truthy `a` (a truthy
+   `x && y` is a truthy `y`) or `b`. A `var` read outside its block before an initialized
+   declaration has run includes `undefined`. A slot whose facts have no single supported type
+   (for example `number | string`, a function value, or no evidence) fails with that reason.
+4. lowers each reachable declaration to a typed TypeScript module. Declarations are tree-shaken
+   from the names the program imports, and class members by name: a member is kept when the
+   program names it, or reachable package code reads, writes or calls a property of that name on
+   a receiver that may be a package object (receivers inferred to be strings, arrays, records or
+   other values do not count), or uses the name as a string. Constructor functions become `class`
+   declarations with typed fields and members. `var` becomes `let`/`const` where every use is
+   inside its block and no closure captures a loop variable; otherwise every `var` of that
+   function is declared with `let` at the top of its body (with an `undefined` initial value when
+   its type includes it, else relying on the checker's definite assignment analysis) and each
+   declaration becomes an assignment, which is exactly JavaScript's hoisting. Proved in-bounds
+   reads gain `!`. The original function bodies are kept verbatim otherwise.
 
 The compiler host serves these modules in place of the JavaScript, so the TypeScript checker
 verifies every inferred type in strict mode and the normal lowering compiles the package like the
@@ -111,9 +124,12 @@ unresolved expression kinds, and how many declarations lower and type-check.
 
 `@xmldom/xmldom` 0.9.12 does not compile yet. Its whole module initialization evaluates at
 compile time (a test compares the evaluated exports, prototypes, statics and property attributes
-with what Node builds), but inference still leaves slots without a type (mostly no evidence and
-values that are both `null` and `undefined`), and its methods use `arguments`, function-valued
-options and `try/catch`.
+with what Node builds). For a program building a DOM and serializing it, what remains is mostly
+JavaScript polymorphism: `number | string` and `boolean | string` parameters, array-likes
+(`NodeList` instances indexed as `this[i]` and passed to `Array.prototype.find.call`),
+`Object.prototype.hasOwnProperty.call`, the `walkDOM` helper (a function given properties whose
+context argument differs per caller), derived constructors that skip their base constructor,
+and values that are both `null` and `undefined`.
 
 ## Native source frontend
 

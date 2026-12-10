@@ -51,6 +51,17 @@ function importedNames(input, name) {
   return all ? undefined : names;
 }
 
+// Every identifier and string literal of a TypeScript module: the member names it may use.
+function usedNames(input) {
+  const source = ts.createSourceFile(input, readFileSync(input, 'utf8'), ts.ScriptTarget.ES2022, true);
+  const names = new Set();
+  (function visit(node) {
+    if (ts.isIdentifier(node) || ts.isPrivateIdentifier(node) || ts.isStringLiteralLike(node)) names.add(node.text);
+    ts.forEachChild(node, visit);
+  })(source);
+  return names;
+}
+
 // Model and inferred types of one loaded package. With `errors`, unsupported top-level
 // statements are collected instead of failing (for coverage reports).
 function analyzePackage(pkg, errors) {
@@ -79,7 +90,7 @@ export function lowerPackages(input, projectRoot, names) {
   const virtual = new Map();
   for (const pkg of packages) {
     const { model, types } = analyzePackage(pkg);
-    const files = emitPackage(model, types, importedNames(input, pkg.name));
+    const files = emitPackage(model, types, importedNames(input, pkg.name), { memberNames: usedNames(input) });
     for (const file of files.values()) virtual.set(resolve(file.path), file);
     pkg.virtualEntry = resolve(virtualPath(pkg.entry));
   }
