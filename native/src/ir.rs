@@ -158,6 +158,24 @@ pub(crate) enum NullishOp {
     Flatten,
 }
 
+/// Operations on a primitive union (`number | string`, ...): a Rust enum with a variant per
+/// member type.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq)]
+#[serde(rename_all = "lowercase")]
+pub(crate) enum UnionOp {
+    /// A member value (`type` is its member type's union) as the union `type`.
+    Wrap,
+    /// The member value of type `type` that TypeScript narrowed the union to (or that a type
+    /// assertion names); any other member panics.
+    Get,
+    /// Whether the union holds a value of the member type `type` (`typeof u === 'number'`).
+    Is,
+    /// ECMAScript ToString of the held value (`String(u)`, templates, concatenation).
+    Text,
+    /// ECMAScript ToBoolean of the held value.
+    Truthy,
+}
+
 /// Array methods that take a callback, lowered inline as loops.
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq)]
 #[serde(rename_all = "lowercase")]
@@ -506,6 +524,14 @@ pub(crate) enum Expr {
     Nullish {
         op: NullishOp,
         value: Box<Expr>,
+    },
+    /// An operation on a primitive union; `type` is the union for `wrap`, the member for `get`
+    /// and `is`, and unused (`text` / `bool`) for `text` and `truthy`.
+    Union {
+        op: UnionOp,
+        value: Box<Expr>,
+        #[serde(rename = "type")]
+        ty: Scalar,
     },
     /// An object literal of a record type: every field, in declaration order.
     RecordLiteral {

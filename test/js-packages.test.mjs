@@ -25,6 +25,12 @@ function workspace(t, packages) {
       cpSync(join(fixtures, item), join(root, 'node_modules', item), { recursive: true });
       continue;
     }
+    // { installed: name }: the package as installed in this repository, unmodified.
+    if (item.installed) {
+      const installed = fileURLToPath(new URL(`../node_modules/${item.installed}`, import.meta.url));
+      cpSync(installed, join(root, 'node_modules', item.installed), { recursive: true });
+      continue;
+    }
     for (const [name, files] of Object.entries(item)) {
       for (const [path, text] of Object.entries(files)) {
         const target = join(root, 'node_modules', name, path);
@@ -173,8 +179,8 @@ export function stack(): string {
 
 test('JavaScript packages fail closed at their JavaScript source position', t => {
   const cases = [
-    [{ 'index.js': "function h() { var x = 1; x = 'a'; return x; }\nexports.h = h;\n" }, 'h',
-      /index\.js:1:1: cannot infer the type of the result: conflicting types: number \| string/u],
+    [{ 'index.js': 'function h() { var x = 1; x = [1]; return x; }\nexports.h = h;\n' }, 'h',
+      /index\.js:1:1: cannot infer the type of the result: conflicting types: /u],
     [{ 'index.js': 'function f() { return arguments.length; }\nexports.f = f;\n' }, 'f', /index\.js:1:23: `arguments` is unsupported/u],
     [{ 'index.js': 'var x = 1;\nconsole.log(x);\nexports.x = x;\n' }, 'x',
       /index\.js:2:1: unsupported top-level statement in a JavaScript module/u],
@@ -1009,4 +1015,155 @@ test('properties built-in globals lack in ECMAScript read undefined', async t =>
     ].join('\n'),
   } }], "import { run } from 'failing';\nexport function main(): string { return run(); }\n", ['--compile-package', 'failing']);
   assert.doesNotMatch(generated, /stack/iu);
+});
+
+// A constructor taking `number | string` (an error code or a message), as xmldom's
+// DOMException does: the parameter and the helper testing it take a primitive union (an
+// enum), and the guard `isCode(messageOrCode)` narrows it. Every call passes a constant code
+// or a string, and the guard evaluated on each constant at compile time is true, so the else
+// branch only sees strings and `message` stays a string, as a class extending Error needs.
+test('guard calls with constant-argument evidence narrow primitive unions and match JavaScript', async t => {
+  const generated = await matchesNode(t, [{ codes: {
+    'package.json': JSON.stringify({ name: 'codes', version: '1.0.0', main: 'index.js', types: 'index.d.ts' }),
+    'index.d.ts': 'export declare function run(): string;\n',
+    'index.js': [
+      "'use strict';",
+      "var NAMES = ['Error', 'IndexSizeError', 'NotFoundError'];",
+      'function extendError(constructor) {',
+      '\tconstructor.prototype = Object.create(Error.prototype, {',
+      '\t\tconstructor: { value: constructor },',
+      '\t\tname: { value: constructor.name, enumerable: true, writable: true },',
+      '\t});',
+      '}',
+      'function isCode(value) {',
+      "\treturn typeof value === 'number' && value >= 1 && value <= 2;",
+      '}',
+      'function endsWithError(value) {',
+      "\treturn typeof value === 'string' && value.substring(value.length - 5) === 'Error';",
+      '}',
+      'function Failure(messageOrCode, nameOrMessage) {',
+      '\tif (isCode(messageOrCode)) {',
+      '\t\tthis.name = NAMES[messageOrCode];',
+      "\t\tthis.message = nameOrMessage || '';",
+      '\t} else {',
+      '\t\tthis.message = messageOrCode;',
+      "\t\tthis.name = endsWithError(nameOrMessage) ? nameOrMessage : 'Error';",
+      '\t}',
+      '}',
+      'extendError(Failure);',
+      'Failure.NOT_FOUND = 2;',
+      'function lookup(found, key) {',
+      "\treturn found ? undefined : new Failure(Failure.NOT_FOUND, 'missing ' + key);",
+      '}',
+      'function check(text) {',
+      "\tif (!text) return new Failure('empty text', 'SyntaxError');",
+      "\treturn text === '?' ? new Failure('unclear') : undefined;",
+      '}',
+      'function show(value) {',
+      "\treturn typeof value === 'number' ? 'n' + (value + 1) : 's' + value;",
+      '}',
+      'function run() {',
+      '\tvar out = [];',
+      "\tvar mixed = [1, 'a'];",
+      '\tfor (var i = 0; i < mixed.length; i++) out.push(show(mixed[i]));',
+      "\tvar failures = [lookup(false, 'b'), lookup(true, 'c'), check(''), check('?'), check('ok')];",
+      '\tfor (var j = 0; j < failures.length; j++) {',
+      '\t\tvar failure = failures[j];',
+      "\t\tif (failure) out.push(failure.name + ':' + failure.message);",
+      '\t}',
+      "\treturn out.join(' ');",
+      '}',
+      'exports.run = run;',
+    ].join('\n'),
+  } }], "import { run } from 'codes';\nexport function main(): string { return run(); }\n", ['--compile-package', 'codes']);
+  assert.match(generated, /enum NumberOrString/u);
+});
+
+// A ponyfill taking an optional implementation no call passes (`ac`, defaulted to
+// `Array.prototype` at the top) folds to the built-in: `typeof ac.find === 'function'` is
+// true and the fallback loop after the always-taken `return` is left out. `node.kids || []`
+// whose left side is an array-like class (or null from the prototype) uses a fresh empty
+// instance for `[]`: every use (length, the class's forwarding methods, find) behaves alike.
+test('defaulted built-in parameters and empty array-like fallbacks match JavaScript', async t => {
+  await matchesNode(t, [{ tree: {
+    'package.json': JSON.stringify({ name: 'tree', version: '1.0.0', main: 'index.js', types: 'index.d.ts' }),
+    'index.d.ts': 'export declare function run(): string;\n',
+    'index.js': [
+      "'use strict';",
+      'function find(list, predicate, ac) {',
+      '\tif (ac === undefined) {',
+      '\t\tac = Array.prototype;',
+      '\t}',
+      "\tif (list && typeof ac.find === 'function') {",
+      '\t\treturn ac.find.call(list, predicate);',
+      '\t}',
+      '\tfor (var i = 0; i < list.length; i++) {',
+      '\t\tif (Object.prototype.hasOwnProperty.call(list, i)) {',
+      '\t\t\tvar item = list[i];',
+      '\t\t\tif (predicate.call(undefined, item, i, list)) return item;',
+      '\t\t}',
+      '\t}',
+      '}',
+      'function List() {}',
+      'List.prototype = {',
+      '\tlength: 0,',
+      '\tfilter: function (predicate) { return Array.prototype.filter.call(this, predicate); },',
+      '\tindexOf: function (item) { return Array.prototype.indexOf.call(this, item); },',
+      '};',
+      'function Node(name, leaf) {',
+      '\tthis.name = name;',
+      '\tif (!leaf) this.kids = new List();',
+      '}',
+      'Node.prototype.kids = null;',
+      'Node.prototype.add = function (kid) {',
+      '\tvar kids = this.kids;',
+      '\tkids[kids.length] = kid;',
+      '\tkids.length = kids.length + 1;',
+      '\treturn this;',
+      '};',
+      "function isLeaf(node) { return node.name.charAt(0) === 'l'; }",
+      'function describe(node) {',
+      '\tvar kids = node.kids || [];',
+      '\tvar leaf = find(kids, isLeaf);',
+      "\treturn node.name + ':' + kids.length + ':' + kids.filter(isLeaf).length + ':' + (leaf ? leaf.name + '@' + kids.indexOf(leaf) : '-');",
+      '}',
+      'function run() {',
+      "\tvar root = new Node('root', false).add(new Node('a', false)).add(new Node('leaf1', true)).add(new Node('leaf2', true));",
+      "\treturn [describe(root), describe(new Node('leaf3', true)), describe(new Node('b', false))].join(' ');",
+      '}',
+      'exports.run = run;',
+    ].join('\n'),
+  } }], "import { run } from 'tree';\nexport function main(): string { return run(); }\n", ['--compile-package', 'tree']);
+});
+
+// The goal: a program building a DOM with @xmldom/xmldom, compiled together with the
+// unmodified package source as installed, prints what Node prints with the real package.
+test('xmldom builds, navigates and serializes a DOM like Node', async t => {
+  await matchesNode(t, [{ installed: '@xmldom/xmldom' }], `
+import { DOMImplementation, XMLSerializer } from '@xmldom/xmldom';
+
+export function main(): string {
+  const doc = new DOMImplementation().createDocument('urn:a', 'p:root', null);
+  const root = doc.documentElement!;
+  const child = doc.createElementNS('urn:a', 'p:item');
+  child.setAttribute('name', 'a<b & "c"');
+  child.setAttributeNS('urn:c', 'c:flag', 'yes');
+  child.appendChild(doc.createTextNode('x < y & z'));
+  root.appendChild(child);
+  const other = doc.createElementNS('urn:b', 'q:other');
+  other.setAttribute('k', 'v');
+  root.appendChild(other);
+  root.appendChild(doc.createComment(' note '));
+  const facts: string[] = [];
+  facts.push(new XMLSerializer().serializeToString(doc));
+  facts.push(String(root.childNodes!.length));
+  facts.push(String(child.getAttribute('name')));
+  facts.push(String(child.getAttribute('missing')));
+  facts.push(String(root.firstChild === child));
+  facts.push(String(child.nextSibling === other));
+  facts.push(String(other.parentNode === root));
+  facts.push(String(root.lastChild!.nodeName));
+  return facts.join(' | ');
+}
+`, ['--compile-package', '@xmldom/xmldom']);
 });

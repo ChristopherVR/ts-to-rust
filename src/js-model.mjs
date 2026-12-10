@@ -710,6 +710,8 @@ export function buildModel(program, pkg, { errors } = {}) {
 
   const model = { program, checker, pkg, modules, classes, functions, variables, resolve, valueAt, classOfIdentifier, findMember };
   model.inBounds = boundsProver(model);
+  // A load-time call of a top-level function declaration (see heap.callFunction).
+  model.evaluateCall = (fn, args) => heap.callFunction(fileOf.get(fn.getSourceFile()), fn.name.text, args);
   return model;
 }
 

@@ -7,7 +7,8 @@
 //! function types `fn<R;P1;P2>` (result first, then the parameters), and `class<Root>`: a
 //! shared handle to an object of any class in the hierarchy rooted at `Root`; `typed<K>` (an
 //! owned `Uint8Array`, `Uint32Array` or `Int32Array` for `K` = `u8`, `u32`, `i32`, or the bytes
-//! of an owned `DataView` for `view`) and `bigint` (`i128`). Equal spellings and shorthands
+//! of an owned `DataView` for `view`), `bigint` (`i128`) and `union<A;B>` (a union of two or
+//! three of `f64`, `bool` and `text`, a Rust enum). Equal spellings and shorthands
 //! intern to the same id.
 
 use serde::{Deserialize, Deserializer};
@@ -57,6 +58,9 @@ enum Def {
     Resolver(Scalar),
     /// A thrown or rejected JavaScript error.
     Error,
+    /// A union of primitives (`number | string`, `string | boolean`, ...): a Rust enum with
+    /// one variant per member, in the order `f64`, `bool`, `text`.
+    Union(Vec<Scalar>),
 }
 
 /// The element kind of an owned typed array.
@@ -199,6 +203,27 @@ impl Scalar {
         }
     }
 
+    /// A union of two or three of `f64`, `bool` and `text`.
+    pub(crate) fn union(members: &[Self]) -> Option<Self> {
+        let ordered: Vec<Self> = [Self::F64, Self::Bool, Self::Text]
+            .into_iter()
+            .filter(|member| members.contains(member))
+            .collect();
+        (ordered.len() >= 2
+            && members
+                .iter()
+                .all(|member| matches!(*member, Self::F64 | Self::Bool | Self::Text)))
+        .then(|| Self::intern(Def::Union(ordered)))
+    }
+
+    /// The members of a primitive union.
+    pub(crate) fn union_members(self) -> Option<Vec<Self>> {
+        match self.def() {
+            Def::Union(members) => Some(members),
+            _ => None,
+        }
+    }
+
     /// The resolving functions of a promise of `value`.
     pub(crate) fn resolver(value: Self) -> Self {
         Self::intern(Def::Resolver(value))
@@ -208,6 +233,16 @@ impl Scalar {
     pub(crate) fn resolved_by(self) -> Option<Self> {
         match self.def() {
             Def::Resolver(value) => Some(value),
+            _ => None,
+        }
+    }
+
+    /// The enum variant holding a member of a primitive union.
+    pub(crate) fn union_variant(member: Self) -> Option<&'static str> {
+        match member {
+            Self::F64 => Some("Number"),
+            Self::Bool => Some("Boolean"),
+            Self::Text => Some("String"),
             _ => None,
         }
     }
@@ -525,6 +560,16 @@ impl Scalar {
                         return None;
                     }
                     Self::optional(Self::optional(inner)?)?
+                } else if let Some(inner) = inner("union<") {
+                    let members = split_top_level(inner)
+                        .into_iter()
+                        .map(Self::parse)
+                        .collect::<Option<Vec<_>>>()?;
+                    let union = Self::union(&members)?;
+                    if union.union_members()?.len() != members.len() {
+                        return None;
+                    }
+                    union
                 } else if let Some(inner) = inner("fn<") {
                     let mut parts = split_top_level(inner).into_iter();
                     let result = Self::parse(parts.next()?)?;
@@ -585,6 +630,13 @@ impl fmt::Display for Scalar {
             Def::Promise(value) => write!(f, "self::__tsr_async::Promise<{value}>"),
             Def::Resolver(value) => write!(f, "self::__tsr_async::Resolver<{value}>"),
             Def::Error => f.write_str("self::__tsr_error::Error"),
+            Def::Union(members) => {
+                let names: Vec<&str> = members
+                    .iter()
+                    .filter_map(|member| Self::union_variant(*member))
+                    .collect();
+                write!(f, "self::__tsr_union::{}", names.join("Or"))
+            }
         }
     }
 }

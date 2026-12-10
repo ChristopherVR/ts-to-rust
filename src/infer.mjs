@@ -47,13 +47,14 @@ export function isObjectCreateNull(node) {
 }
 
 // The method name of `Array.prototype.m.call(list, ...)` with the global `Array`.
-export function arrayPrototypeCall(node) {
+export function arrayPrototypeCall(node, alias) {
   if (!ts.isCallExpression(node) || !node.arguments.length) return undefined;
   const callee = strip(node.expression);
   if (!ts.isPropertyAccessExpression(callee) || callee.name.text !== 'call') return undefined;
   const method = strip(callee.expression);
   if (!ts.isPropertyAccessExpression(method)) return undefined;
-  const proto = strip(method.expression);
+  // `alias` maps a reference standing for a built-in path (a defaulted parameter) to the path.
+  const proto = (alias && alias(method.expression)) ?? strip(method.expression);
   if (!ts.isPropertyAccessExpression(proto) || proto.name.text !== 'prototype') return undefined;
   const base = strip(proto.expression);
   if (!ts.isIdentifier(base) || base.text !== 'Array') return undefined;
@@ -64,7 +65,7 @@ export function arrayPrototypeCall(node) {
 const isFunctionNode = node => ts.isFunctionExpression(node) || ts.isFunctionDeclaration(node) || ts.isArrowFunction(node)
   || ts.isMethodDeclaration(node) || ts.isGetAccessorDeclaration(node) || ts.isSetAccessorDeclaration(node);
 
-export function inferTypes(model, { seeds } = {}) {
+export function inferTypes(model, { seeds, imported } = {}) {
   const { checker, classes } = model;
   const owners = ownersOf(model);
   const classByOrder = new Map([...classes.values()].map(info => [info.order, info]));
@@ -449,16 +450,34 @@ export function inferTypes(model, { seeds } = {}) {
     // A derived constructor that never calls its base constructor does not run its assignments.
     const names = new Set(info.base && !skipsBase(info) ? definitelyAssigned(info.base) : []);
     for (const [key, member] of info.members) if (member.kind === 'data') names.add(key);
-    for (const statement of info.decl.body.statements) {
-      const expression = ts.isExpressionStatement(statement) && strip(statement.expression);
-      let target = expression;
-      while (target && ts.isBinaryExpression(target) && target.operatorToken.kind === K.EqualsToken) {
-        const left = strip(target.left);
-        if (ts.isPropertyAccessExpression(left) && left.expression.kind === K.ThisKeyword) names.add(left.name.text);
-        target = strip(target.right);
+    for (const statement of info.decl.body.statements) for (const name of assignedBy(statement)) names.add(name);
+    definite.set(info, names);
+    return names;
+  }
+  // The properties of `this` a statement always assigns: a chain `this.a = this.b = value`, and
+  // those both branches of an `if` assign.
+  function assignedBy(statement) {
+    const names = new Set();
+    if (ts.isIfStatement(statement) && statement.elseStatement) {
+      const other = assignedBy(statement.elseStatement);
+      for (const name of assignedBy(statement.thenStatement)) if (other.has(name)) names.add(name);
+    } else if (ts.isBlock(statement)) {
+      for (const inner of statement.statements) {
+        let returns = false;
+        (function visit(node) {
+          if (ts.isReturnStatement(node)) returns = true;
+          else if (!isFunctionNode(node)) ts.forEachChild(node, visit);
+        })(inner);
+        if (returns) break;
+        for (const name of assignedBy(inner)) names.add(name);
       }
     }
-    definite.set(info, names);
+    let target = ts.isExpressionStatement(statement) && strip(statement.expression);
+    while (target && ts.isBinaryExpression(target) && target.operatorToken.kind === K.EqualsToken) {
+      const left = strip(target.left);
+      if (ts.isPropertyAccessExpression(left) && left.expression.kind === K.ThisKeyword) names.add(left.name.text);
+      target = strip(target.right);
+    }
     return names;
   }
   for (const info of classes.values()) {
@@ -660,12 +679,27 @@ export function inferTypes(model, { seeds } = {}) {
     checkerSeeds.set(fn, { params, result });
     seedFunction(fn, '');
   }
+  // A property declared only by `this.key = value` assignments without a JSDoc type, which the
+  // checker types as the union of the assigned values: inference follows those values itself,
+  // flow-sensitively, so a union of primitives there (`this.message = messageOrCode` of a
+  // `{number | string}` parameter in a branch that only sees strings) is no evidence.
+  function expandoUnion(property, type) {
+    const kinds = new Set(fromType(type).filter(fact => PRIMITIVES.includes(fact)));
+    return kinds.size > 1 && property.declarations?.length > 0 && property.declarations.every(decl => {
+      const assignment = ts.isBinaryExpression(decl) ? decl : ts.isPropertyAccessExpression(decl) && ts.isBinaryExpression(decl.parent)
+        && decl.parent.left === decl ? decl.parent : undefined;
+      return assignment && assignment.operatorToken.kind === K.EqualsToken && strip(assignment.left).kind === K.PropertyAccessExpression
+        && strip(assignment.left).expression.kind === K.ThisKeyword && !ts.getJSDocTypeTag(assignment.parent);
+    });
+  }
   for (const info of classes.values()) {
     const instance = checker.getDeclaredTypeOfSymbol(info.symbol);
     for (const key of own.get(info)) {
       const property = checker.getPropertyOfType(instance, key);
       const type = property && checker.getTypeOfSymbol(property);
-      if (type && !hasAny(type) && declaringClass(info, key) === info) add(propertySlot(info, key), fromType(type, info));
+      if (type && !hasAny(type) && declaringClass(info, key) === info && !expandoUnion(property, type)) {
+        add(propertySlot(info, key), fromType(type, info));
+      }
     }
   }
   // ---- Resolution ----
@@ -921,6 +955,512 @@ export function inferTypes(model, { seeds } = {}) {
   const isEmpty = fact => fact === 'null' || fact === 'undefined';
   // Facts that are always truthy.
   const truthyOnly = fact => fact === 'regexp' || fact === 'symbol' || /^(class|array|record|fn|ctor|method):/u.test(fact);
+  // ---- Guard calls and constant-argument evidence ----
+  // `if (isCode(x))` where `isCode` is a top-level function whose body is `return <test>;` and
+  // the test never assigns its parameter: a fact of `x` survives when the test, narrowed as a
+  // condition of that parameter, still allows it (`typeof value === 'number' && ...` is false
+  // for every string). When `x` is a parameter that is never assigned and every argument of
+  // every call is a known constant or a value of a known primitive kind (see
+  // argumentEvidence), a kind no argument has is dropped, and a number survives only when the
+  // test, evaluated at compile time on one of the constant numbers, comes out `truth`. The test
+  // is evaluated only when it is free of calls, property reads and names other than its
+  // parameter, so evaluating it changes nothing.
+  const GUARD_GLOBALS = new Set(['undefined', 'NaN', 'Infinity']);
+  function guardOf(call, ref) {
+    const callee = strip(call.expression);
+    const fn = ts.isIdentifier(callee) ? functionAt(callee) : undefined;
+    if (!fn || !ts.isFunctionDeclaration(fn) || !fn.name || !fn.body || fn.body.statements.length !== 1) return undefined;
+    const [statement] = fn.body.statements;
+    if (!ts.isReturnStatement(statement) || !statement.expression) return undefined;
+    if (call.arguments.some(argument => ts.isSpreadElement(argument))) return undefined;
+    const indexes = call.arguments.map((argument, index) => sameRef(refOf(argument), ref) ? index : -1).filter(index => index >= 0);
+    if (indexes.length !== 1) return undefined;
+    const parameter = fn.parameters[indexes[0]];
+    if (!parameter || parameter.dotDotDotToken || parameter.initializer || !ts.isIdentifier(parameter.name)) return undefined;
+    const symbol = checker.getSymbolAtLocation(parameter.name);
+    let pure = true;
+    let assigned = false;
+    (function visit(node) {
+      if (ts.isBinaryExpression(node) && ts.isAssignmentOperator(node.operatorToken.kind)
+          || (ts.isPrefixUnaryExpression(node) || ts.isPostfixUnaryExpression(node))
+            && (node.operator === K.PlusPlusToken || node.operator === K.MinusMinusToken)) {
+        assigned = true;
+      }
+      if (ts.isIdentifier(node)) {
+        if (checker.getSymbolAtLocation(node) !== symbol && !GUARD_GLOBALS.has(node.text)) pure = false;
+        return;
+      }
+      if (!(ts.isBinaryExpression(node) || ts.isPrefixUnaryExpression(node) || ts.isParenthesizedExpression(node)
+          || ts.isTypeOfExpression(node) || ts.isConditionalExpression(node) || ts.isLiteralExpression(node)
+          || [K.TrueKeyword, K.FalseKeyword, K.NullKeyword].includes(node.kind)
+          || node.kind >= K.FirstPunctuation && node.kind <= K.LastPunctuation
+          || node.kind === K.InstanceOfKeyword || node.kind === K.InKeyword)) pure = false;
+      ts.forEachChild(node, visit);
+    })(statement.expression);
+    // A call in the test could change a property path passed to it.
+    if (assigned || !pure && !ref.symbol) return undefined;
+    return { fn, test: statement.expression, parameter: { symbol: model.resolve(symbol) }, pure };
+  }
+  let callNarrowings = 0;
+  function narrowByCall(call, truth, ref, list) {
+    const guard = guardOf(call, ref);
+    if (!guard) return list;
+    const evidence = parameterEvidence(ref);
+    const kept = list.filter(fact => {
+      if (!narrowBy(guard.test, truth, guard.parameter, [fact]).length) return false;
+      if (!evidence || !(PRIMITIVES.includes(fact) || isEmpty(fact))) return true;
+      if (!evidence.kinds.has(fact)) return false;
+      if (fact !== 'number' || !guard.pure) return true;
+      return [...evidence.numbers].some(value => {
+        const result = model.evaluateCall(guard.fn, [value]);
+        return 'error' in result || Boolean(result.value) === truth;
+      });
+    });
+    if (kept.length < list.length) callNarrowings++;
+    return kept;
+  }
+  // The evidence of the arguments a parameter `ref` names receives, or undefined.
+  function parameterEvidence(ref) {
+    const decl = ref.symbol?.valueDeclaration;
+    if (!decl || !ts.isParameter(decl) || decl.dotDotDotToken || decl.initializer || !ts.isIdentifier(decl.name)) return undefined;
+    const fn = decl.parent;
+    if (!fn.body || assigns(fn.body, ref) || changedByClosure(ref.symbol)) return undefined;
+    return argumentEvidence(fn, fn.parameters.indexOf(decl));
+  }
+  const evidenceCache = new Map();
+  function argumentEvidence(fn, index) {
+    const key = nodeId(fn) + ':' + index;
+    if (!evidenceCache.has(key)) evidenceCache.set(key, collectArgumentEvidence(fn, index));
+    return evidenceCache.get(key);
+  }
+  // Every place the function or constructor can be called from must be a direct call (`f(...)`,
+  // `new F(...)`, `F.call(self, ...)`) in the package; other references may only read its
+  // properties, test `instanceof`, export it (then the program must not import it), or pass it
+  // to a helper that only reads its properties.
+  // `{ kinds, numbers }`: the primitive kinds (and empty values) of every argument, and every
+  // number among them, which must all be constants.
+  function collectArgumentEvidence(fn, index) {
+    const info = [...classes.values()].find(candidate => candidate.decl === fn);
+    const symbol = info ? info.symbol : ts.isFunctionDeclaration(fn) && fn.name && model.resolve(checker.getSymbolAtLocation(fn.name));
+    if (!symbol || !info && !specializable(fn) || programCallable(symbol)) return undefined;
+    const kinds = new Set();
+    const numbers = new Set();
+    let known = true;
+    const take = argument => {
+      if (!known) return;
+      const value = argumentValue(argument);
+      if (value === undefined) known = false;
+      else {
+        kinds.add(value.kind);
+        if (value.kind === 'number') numbers.add(value.number);
+      }
+    };
+    for (const module of model.modules.values()) {
+      (function visit(node) {
+        if (!known) return;
+        if (ts.isIdentifier(node) && node !== fn.name && model.resolve(checker.getSymbolAtLocation(node)) === symbol) {
+          let use = ts.isPropertyAccessExpression(node.parent) && node.parent.name === node ? node.parent : node;
+          while (ts.isParenthesizedExpression(use.parent)) use = use.parent;
+          const parent = use.parent;
+          if ((ts.isCallExpression(parent) || ts.isNewExpression(parent)) && parent.expression === use) {
+            take(parent.arguments?.[index]);
+          } else if (ts.isElementAccessExpression(parent) && parent.expression === use) {
+            // A property read or write (`F[key] = value` at load time).
+            if (ts.isCallExpression(parent.parent) && parent.parent.expression === parent) known = false;
+          } else if (ts.isPropertyAccessExpression(parent) && parent.expression === use) {
+            const name = parent.name.text;
+            if (name === 'apply' || name === 'bind') known = false;
+            else if (name === 'call') {
+              const outer = parent.parent;
+              if (ts.isCallExpression(outer) && outer.expression === parent) take(outer.arguments[index + 1]);
+              else known = false;
+            }
+          } else if (ts.isVariableDeclaration(parent) && (parent.name === use
+              || parent.initializer === use && model.resolve(checker.getSymbolAtLocation(parent.name)) === symbol)) {
+            // An alias (`var DOMException = errors.DOMException`): its uses resolve here too.
+          } else if (ts.isBinaryExpression(parent) && parent.operatorToken.kind === K.EqualsToken
+              && (parent.left === use && isExportTarget(use) || parent.right === use && isExportTarget(strip(parent.left)))) {
+            // Exported: calls by the program were excluded above.
+          } else if (ts.isBinaryExpression(parent) && parent.operatorToken.kind === K.InstanceOfKeyword && parent.right === use) {
+            // `x instanceof F`
+          } else if (!(ts.isCallExpression(parent) && parent.arguments.includes(use)
+              && readsPropertiesOnly(parent, parent.arguments.indexOf(use)))) {
+            known = false;
+          }
+        }
+        ts.forEachChild(node, visit);
+      })(module.source);
+    }
+    return known ? { kinds, numbers } : undefined;
+  }
+  const isExportTarget = node => ts.isPropertyAccessExpression(node) && (ts.isIdentifier(node.expression) && node.expression.text === 'exports'
+    || ts.isPropertyAccessExpression(node.expression) && node.expression.name.text === 'exports'
+      && ts.isIdentifier(node.expression.expression) && node.expression.expression.text === 'module');
+  // `Error.captureStackTrace(this, F)` of the built-in `Error`, or a package function whose
+  // parameter at `index` is only a receiver of property reads and writes (`constructor.prototype
+  // = ...`, `constructor.name`).
+  function readsPropertiesOnly(call, index) {
+    const callee = strip(call.expression);
+    if (ts.isPropertyAccessExpression(callee) && callee.name.text === 'captureStackTrace' && ts.isIdentifier(callee.expression)
+        && callee.expression.text === 'Error' && checker.getSymbolAtLocation(callee.expression)?.declarations
+          ?.every(decl => model.program.isSourceFileDefaultLibrary(decl.getSourceFile()))) {
+      return true;
+    }
+    const target = ts.isIdentifier(callee) ? functionAt(callee) : undefined;
+    const parameter = target?.parameters[index];
+    if (!target?.body || !parameter || !ts.isIdentifier(parameter.name)) return false;
+    const symbol = checker.getSymbolAtLocation(parameter.name);
+    let only = true;
+    (function visit(node) {
+      if (!only) return;
+      if (ts.isIdentifier(node) && node !== parameter.name && checker.getSymbolAtLocation(node) === symbol) {
+        const parent = node.parent;
+        // The `constructor` of a property descriptor (`{ constructor: { value: F } }`): reached
+        // only by a `.constructor` read, which compiled code can neither call nor construct.
+        const descriptor = ts.isPropertyAssignment(parent) && parent.initializer === node && parent.name.getText() === 'value'
+          && ts.isObjectLiteralExpression(parent.parent) && ts.isPropertyAssignment(parent.parent.parent)
+          && parent.parent.parent.name.getText() === 'constructor';
+        if (descriptor) return;
+        if (!ts.isPropertyAccessExpression(parent) || parent.expression !== node
+            || ['call', 'apply', 'bind', 'constructor'].includes(parent.name.text)
+            || ts.isCallExpression(parent.parent) && parent.parent.expression === parent) only = false;
+      }
+      ts.forEachChild(node, visit);
+    })(target.body);
+    return only;
+  }
+  // Whether the program can call a package function or construct a class: the package entry
+  // exports it under a name the program imports (any name when the imports are unknown).
+  function programCallable(symbol) {
+    const entry = [...model.modules.values()].find(module => module.file === model.pkg.entry);
+    if (!entry) return true;
+    for (const exported of entry.exports.values()) {
+      if (imported && !imported.has(exported.name)) continue;
+      const value = strip(exported.value);
+      const target = model.resolve(ts.isPropertyAccessExpression(value) ? checker.getSymbolAtLocation(value.name)
+        : checker.getSymbolAtLocation(value));
+      if (target === symbol) return true;
+    }
+    return false;
+  }
+  // The kind of an argument, with its value when it is a number: `{ kind, number }`, or
+  // undefined when a number could be anything or the kind is unknown. A missing argument is
+  // `undefined`.
+  function argumentValue(argument) {
+    if (!argument) return { kind: 'undefined' };
+    const node = strip(argument);
+    if (ts.isNumericLiteral(node)) return { kind: 'number', number: Number(node.text) };
+    if (ts.isPrefixUnaryExpression(node) && node.operator === K.MinusToken && ts.isNumericLiteral(strip(node.operand))) {
+      return { kind: 'number', number: -Number(strip(node.operand).text) };
+    }
+    if (isText(node)) return { kind: 'string' };
+    if (node.kind === K.NullKeyword) return { kind: 'null' };
+    if (node.kind === K.TrueKeyword || node.kind === K.FalseKeyword) return { kind: 'boolean' };
+    if (ts.isIdentifier(node) && node.text === 'undefined') return { kind: 'undefined' };
+    if (ts.isPropertyAccessExpression(node) && ts.isIdentifier(strip(node.expression))) {
+      let constant = functionConstant(node);
+      if (!constant) {
+        const member = model.classOfIdentifier(strip(node.expression))?.statics.get(node.name.text);
+        if (member?.kind === 'data' && !writtenAtRunTime(node.name.text)) {
+          // A static assigned once at load time: its evaluated value, or a literal initializer.
+          if (member.constant) constant = member.constant;
+          else if (member.init && (ts.isNumericLiteral(strip(member.init)) || isText(member.init))) return argumentValue(member.init);
+        }
+      }
+      const value = constant?.value;
+      if (typeof value === 'number') return { kind: 'number', number: value };
+      if (typeof value === 'string' || typeof value === 'boolean') return { kind: typeof value };
+      if (constant && (value === null || value === undefined)) return { kind: String(value) };
+    }
+    return undefined;
+  }
+  // `names[code]` where `names` is a module constant array that nothing changes after load time
+  // and `code` a parameter whose every argument is a constant number inside it (see
+  // argumentEvidence): the read is never `undefined`.
+  const evidenceIndexes = new Set();
+  // In-bounds reads whose elements may themselves be `null` or `undefined`: no `!` for them.
+  const emptyElements = new Set();
+  function constantIndexInBounds(node) {
+    const ref = refOf(node.argumentExpression);
+    const evidence = ref && parameterEvidence(ref);
+    if (!evidence) return false;
+    const receiver = strip(node.expression);
+    const symbol = ts.isIdentifier(receiver) && model.resolve(checker.getSymbolAtLocation(receiver));
+    const array = symbol && unchangedArray(symbol);
+    return Boolean(array) && [...evidence.numbers].every(value => Number.isInteger(value) && value >= 0 && value < array.length);
+  }
+  const READ_ONLY_METHODS = new Set(['indexOf', 'lastIndexOf', 'includes', 'join', 'slice', 'concat', 'at', 'map', 'filter',
+    'forEach', 'some', 'every', 'find', 'findIndex', 'reduce']);
+  const unchangedArrays = new Map();
+  // The load-time value of a module variable holding an array that is only ever read (element
+  // reads, `length`, methods that do not change it), or undefined.
+  function unchangedArray(symbol) {
+    if (unchangedArrays.has(symbol)) return unchangedArrays.get(symbol);
+    const info = model.variables.get(symbol);
+    const init = info?.init && strip(info.init);
+    let value = !info || info.loadTime ? undefined : info.constant ? Array.isArray(info.constant.value) && info.constant.value
+      : init && ts.isArrayLiteralExpression(init) && init.elements.every(element => !ts.isSpreadElement(element) && !ts.isOmittedExpression(element))
+        && init.elements;
+    for (const module of model.modules.values()) {
+      if (!value) break;
+      (function visit(node) {
+        if (!value) return;
+        if (ts.isIdentifier(node) && node !== info.declaration.name && model.resolve(checker.getSymbolAtLocation(node)) === symbol) {
+          let use = node;
+          while (ts.isParenthesizedExpression(use.parent)) use = use.parent;
+          const parent = use.parent;
+          const read = (ts.isElementAccessExpression(parent) || ts.isPropertyAccessExpression(parent) && parent.name.text === 'length')
+            && parent.expression === use && !writes(parent);
+          const method = ts.isPropertyAccessExpression(parent) && parent.expression === use && READ_ONLY_METHODS.has(parent.name.text)
+            && ts.isCallExpression(parent.parent) && parent.parent.expression === parent;
+          if (!read && !method) value = undefined;
+        }
+        ts.forEachChild(node, visit);
+      })(module.source);
+    }
+    unchangedArrays.set(symbol, value);
+    return value;
+  }
+  function writes(node) {
+    let current = node;
+    while (ts.isParenthesizedExpression(current.parent)) current = current.parent;
+    const parent = current.parent;
+    return ts.isBinaryExpression(parent) && ts.isAssignmentOperator(parent.operatorToken.kind) && parent.left === current
+      || (ts.isPrefixUnaryExpression(parent) || ts.isPostfixUnaryExpression(parent))
+        && (parent.operator === K.PlusPlusToken || parent.operator === K.MinusMinusToken)
+      || ts.isDeleteExpression(parent);
+  }
+
+  // ---- Parameters no call passes, defaulted to a built-in object ----
+  // `function find(list, predicate, ac) { if (ac === undefined) { ac = Array.prototype; } ... }`
+  // where every call leaves `ac` out (see argumentEvidence) and nothing else assigns it: `ac`
+  // is always that ECMAScript built-in. The opening `if` is dropped and `ac` reads as the path.
+  const defaults = new Map();
+  function defaultedParameter(symbol) {
+    if (!symbol) return undefined;
+    if (defaults.has(symbol)) return defaults.get(symbol);
+    defaults.set(symbol, undefined);
+    const decl = symbol.valueDeclaration;
+    let result;
+    if (decl && ts.isParameter(decl) && ts.isIdentifier(decl.name) && !decl.initializer && !decl.dotDotDotToken
+        && ts.isFunctionDeclaration(decl.parent) && decl.parent.body) {
+      const fn = decl.parent;
+      const first = fn.body.statements[0];
+      let then = first && ts.isIfStatement(first) && !first.elseStatement && undefinedTest(first.expression, symbol) && first.thenStatement;
+      if (then && ts.isBlock(then)) then = then.statements.length === 1 && then.statements[0];
+      const set = then && ts.isExpressionStatement(then) && strip(then.expression);
+      if (set && ts.isBinaryExpression(set) && set.operatorToken.kind === K.EqualsToken && isSymbol(set.left, symbol)
+          && builtinPath(set.right) && onlyWrite(fn.body, symbol, strip(set.left))) {
+        const evidence = argumentEvidence(fn, fn.parameters.indexOf(decl));
+        if (evidence?.kinds.size === 1 && evidence.kinds.has('undefined')) result = { statement: first, path: strip(set.right) };
+      }
+    }
+    defaults.set(symbol, result);
+    return result;
+  }
+  const isSymbol = (node, symbol) => ts.isIdentifier(strip(node)) && checker.getSymbolAtLocation(strip(node)) === symbol;
+  function undefinedTest(condition, symbol) {
+    condition = strip(condition);
+    if (!ts.isBinaryExpression(condition) || condition.operatorToken.kind !== K.EqualsEqualsEqualsToken) return false;
+    const isUndefined = node => ts.isIdentifier(strip(node)) && strip(node).text === 'undefined'
+      && checker.getSymbolAtLocation(strip(node))?.declarations?.every(ecmascript) !== false;
+    return isSymbol(condition.left, symbol) && isUndefined(condition.right) || isSymbol(condition.right, symbol) && isUndefined(condition.left);
+  }
+  // `Array.prototype`: a property path from an ECMAScript global whose every step ECMAScript has.
+  function builtinPath(node) {
+    node = strip(node);
+    if (ts.isIdentifier(node)) {
+      const declarations = checker.getSymbolAtLocation(node)?.declarations;
+      return Boolean(declarations?.length && declarations.every(ecmascript));
+    }
+    if (!ts.isPropertyAccessExpression(node) || !builtinPath(node.expression)) return false;
+    return Boolean(checker.getTypeAtLocation(node.expression).getProperty(node.name.text)?.declarations?.some(ecmascript));
+  }
+  function onlyWrite(region, symbol, allowed) {
+    let other = false;
+    (function visit(node) {
+      if (other) return;
+      if (ts.isIdentifier(node) && node !== allowed && checker.getSymbolAtLocation(node) === symbol && writes(node)) other = true;
+      ts.forEachChild(node, visit);
+    })(region);
+    return !other;
+  }
+  // The built-in path a defaulted parameter's reference stands for, or undefined.
+  const builtinAlias = node => {
+    node = strip(node);
+    return ts.isIdentifier(node) ? defaultedParameter(checker.getSymbolAtLocation(node))?.path : undefined;
+  };
+  // `typeof ac.find === 'function'` where `ac` is a built-in path or stands for one: constant.
+  function builtinTypeof(condition) {
+    condition = strip(condition);
+    if (!ts.isBinaryExpression(condition)) return undefined;
+    const operator = condition.operatorToken.kind;
+    if (operator !== K.EqualsEqualsEqualsToken && operator !== K.ExclamationEqualsEqualsToken) return undefined;
+    for (const [a, b] of [[condition.left, condition.right], [condition.right, condition.left]]) {
+      const test = strip(a);
+      const word = strip(b);
+      if (!ts.isTypeOfExpression(test) || !ts.isStringLiteralLike(word)) continue;
+      const read = strip(test.expression);
+      if (!ts.isPropertyAccessExpression(read)) continue;
+      const path = builtinAlias(read.expression) ?? (builtinPath(read.expression) ? strip(read.expression) : undefined);
+      if (!path) continue;
+      const member = checker.getTypeAtLocation(path).getProperty(read.name.text);
+      let kind;
+      if (!member?.declarations?.some(ecmascript)) kind = 'undefined';
+      else if (checker.getTypeOfSymbolAtLocation(member, path).getCallSignatures().length) kind = 'function';
+      else return undefined;
+      return (kind === word.text) === (operator === K.EqualsEqualsEqualsToken);
+    }
+    return undefined;
+  }
+  // The opening `if` of a defaulted parameter.
+  function isBuiltinDefault(statement) {
+    const condition = ts.isIfStatement(statement) && strip(statement.expression);
+    if (!condition || !ts.isBinaryExpression(condition)) return false;
+    return [condition.left, condition.right].some(side => ts.isIdentifier(strip(side))
+      && defaultedParameter(checker.getSymbolAtLocation(strip(side)))?.statement === statement);
+  }
+
+  // ---- Empty array-likes for empty arrays ----
+  // `var list = node.childNodes || [];` where `childNodes` holds instances of one array-like
+  // class whose constructor does nothing (`function NodeList() {}`, `length: 0` on its
+  // prototype): `[]` becomes a fresh empty instance when every use of `list` behaves alike on an
+  // empty array and an empty instance: `length`, truthiness, a method of the class that is
+  // `Array.prototype.m.call(this, ...)` for a method that does not change its receiver, and
+  // passing it to a function whose parameter is only used that way, by
+  // `Array.prototype.m.call(p, ...)`, or inside `for (var i = 0; i < p.length; ...)`, whose body
+  // never runs for an empty list. Nothing compares, stores or changes the value.
+  const READING_ARRAY_METHODS = new Set(['find', 'findIndex', 'findLast', 'findLastIndex', 'filter', 'indexOf',
+    'lastIndexOf', 'includes', 'some', 'every', 'forEach', 'map', 'join', 'slice', 'at']);
+  const emptyFallbacks = new Map();
+  // Statements walked in some copy: a dead statement never walked is dead in every copy.
+  const walkedStatements = new Set();
+  const deadStatements = new Set();
+  function markDead(statement, suffix) {
+    deadCode.add(nodeId(statement) + suffix);
+    deadStatements.add(nodeId(statement));
+  }
+  function emptyInstanceClass(node, left) {
+    const right = strip(node.right);
+    if (!ts.isArrayLiteralExpression(right) || right.elements.length) return undefined;
+    const instances = left.filter(fact => !isEmpty(fact));
+    if (!instances.length || !instances.every(fact => fact === instances[0]) || !instances[0].startsWith('class:')) return undefined;
+    const info = classByOrder.get(Number(instances[0].slice(6)));
+    if (!info || info.base || !ts.isFunctionDeclaration(info.decl) || info.decl.parameters.length
+        || info.decl.body?.statements.length !== 0) return undefined;
+    if ([...info.members.keys()].some(key => /^\d+$/u.test(String(key)))) return undefined;
+    const length = model.findMember(info, 'length');
+    if (length?.kind !== 'data' || !(length.constant?.value === 0 || length.init && strip(length.init).getText() === '0')) return undefined;
+    let declaration = node;
+    while (ts.isParenthesizedExpression(declaration.parent)) declaration = declaration.parent;
+    declaration = declaration.parent;
+    if (!ts.isVariableDeclaration(declaration) || !ts.isIdentifier(declaration.name) || strip(declaration.initializer) !== node) return undefined;
+    const symbol = checker.getSymbolAtLocation(declaration.name);
+    const scope = ts.findAncestor(declaration, isFunctionNode);
+    if (!symbol || !scope || symbol.declarations.length !== 1) return undefined;
+    return symbolReferences(scope, symbol, declaration.name).every(reference => emptyUse(reference, info, new Set())) ? info : undefined;
+  }
+  function symbolReferences(region, symbol, except) {
+    const found = [];
+    (function visit(child) {
+      if (ts.isIdentifier(child) && child !== except && checker.getSymbolAtLocation(child) === symbol) found.push(child);
+      ts.forEachChild(child, visit);
+    })(region);
+    return found;
+  }
+  function emptyUse(reference, info, seen) {
+    let node = reference;
+    while (ts.isParenthesizedExpression(node.parent)) node = node.parent;
+    const parent = node.parent;
+    if (writes(node)) return false;
+    if (ts.isPropertyAccessExpression(parent) && parent.expression === node) {
+      if (parent.name.text === 'length') return !writes(parent);
+      const call = parent.parent;
+      if (info && ts.isCallExpression(call) && call.expression === parent) {
+        const member = model.findMember(info, parent.name.text);
+        const body = member?.kind === 'method' && member.fn.body;
+        const only = body && ts.isBlock(body) && body.statements.length === 1 && body.statements[0];
+        const forwarded = only && ts.isReturnStatement(only) && only.expression && strip(only.expression);
+        return Boolean(forwarded && arrayPrototypeCall(forwarded) === parent.name.text && READING_ARRAY_METHODS.has(parent.name.text)
+          && strip(forwarded.arguments[0]).kind === K.ThisKeyword);
+      }
+      return false;
+    }
+    // Truthiness: both are objects.
+    if (ts.isPrefixUnaryExpression(parent) && parent.operator === K.ExclamationToken) return true;
+    if (ts.isBinaryExpression(parent) && parent.left === node
+        && (parent.operatorToken.kind === K.AmpersandAmpersandToken || parent.operatorToken.kind === K.BarBarToken)
+        && (ts.isIfStatement(parent.parent) || ts.isBinaryExpression(parent.parent) && parent.parent.left === parent
+          && parent.parent.operatorToken.kind === K.AmpersandAmpersandToken && ts.isIfStatement(parent.parent.parent))) return true;
+    if (ts.isIfStatement(parent) && parent.expression === node) return true;
+    if (ts.isCallExpression(parent) && parent.expression !== node) {
+      const index = parent.arguments.indexOf(node);
+      const method = arrayPrototypeCall(parent, builtinAlias);
+      if (method) return index === 0 && READING_ARRAY_METHODS.has(method);
+      const callee = strip(parent.expression);
+      const symbol = ts.isIdentifier(callee) && model.resolve(checker.getSymbolAtLocation(callee));
+      const fn = symbol?.valueDeclaration;
+      if (!fn || !ts.isFunctionDeclaration(fn) || !fn.body || seen.has(fn)) return false;
+      const parameter = fn.parameters[index];
+      if (!parameter || parameter.dotDotDotToken || parameter.initializer || !ts.isIdentifier(parameter.name)) return false;
+      seen.add(fn);
+      const own = checker.getSymbolAtLocation(parameter.name);
+      return symbolReferences(fn.body, own).every(use => insideEmptyLoop(use, own) || emptyUse(use, undefined, seen));
+    }
+    return false;
+  }
+  // Inside the body of `for (var i = 0; i < p.length; ...)`: never runs when `p` is empty.
+  function insideEmptyLoop(node, symbol) {
+    for (let current = node; current.parent; current = current.parent) {
+      const loop = current.parent;
+      if (isFunctionNode(loop)) return false;
+      if (!ts.isForStatement(loop) || loop.statement !== current) continue;
+      const init = loop.initializer;
+      const declared = init && ts.isVariableDeclarationList(init) && init.declarations.length === 1 && init.declarations[0];
+      const index = declared && ts.isIdentifier(declared.name) && declared.initializer
+        && ts.isNumericLiteral(strip(declared.initializer)) && strip(declared.initializer).text === '0' && declared.name;
+      const test = loop.condition && strip(loop.condition);
+      if (index && test && ts.isBinaryExpression(test) && test.operatorToken.kind === K.LessThanToken
+          && ts.isIdentifier(strip(test.left)) && strip(test.left).text === index.text
+          && ts.isPropertyAccessExpression(strip(test.right)) && strip(test.right).name.text === 'length'
+          && isSymbol(strip(test.right).expression, symbol)) return true;
+    }
+    return false;
+  }
+  // A string literal, template or concatenation with a string: never a number.
+  function isText(node) {
+    node = strip(node);
+    if (ts.isStringLiteral(node) || ts.isNoSubstitutionTemplateLiteral(node) || ts.isTemplateExpression(node)) return true;
+    return ts.isBinaryExpression(node) && node.operatorToken.kind === K.PlusToken && (isText(node.left) || isText(node.right));
+  }
+  // A receiver that names a constructor: a reference to a class, or `this` in a static method.
+  function constructorReceiver(node) {
+    if (node.kind !== K.ThisKeyword) return Boolean(model.classOfIdentifier(node));
+    const fn = ts.findAncestor(node.parent, isFunctionNode);
+    return Boolean(fn && owners.get(fn)?.some(owner => owner.role === 'static'));
+  }
+  // Whether package code may change a property of this name after load time: an assignment,
+  // update or `delete` inside a function, or a computed-key write there.
+  const runtimeWrites = new Map();
+  function writtenAtRunTime(key) {
+    if (runtimeWrites.has(key)) return runtimeWrites.get(key);
+    let found = false;
+    for (const module of model.modules.values()) {
+      (function visit(node, inside) {
+        if (found) return;
+        let target;
+        if (ts.isBinaryExpression(node) && ts.isAssignmentOperator(node.operatorToken.kind)) target = strip(node.left);
+        if ((ts.isPrefixUnaryExpression(node) || ts.isPostfixUnaryExpression(node))
+            && (node.operator === K.PlusPlusToken || node.operator === K.MinusMinusToken)) target = strip(node.operand);
+        if (ts.isDeleteExpression(node)) target = strip(node.expression);
+        if (inside && target && (ts.isPropertyAccessExpression(target) && target.name.text === key
+          || ts.isElementAccessExpression(target) && constructorReceiver(strip(target.expression)))) found = true;
+        ts.forEachChild(node, child => visit(child, inside || isFunctionNode(child)));
+      })(module.source, false);
+    }
+    runtimeWrites.set(key, found);
+    return found;
+  }
   // The facts left when `condition` evaluates to `truth`.
   function narrowBy(condition, truth, ref, list) {
     condition = strip(condition);
@@ -930,10 +1470,17 @@ export function inferTypes(model, { seeds } = {}) {
     if (sameRef(refOf(condition), ref)) {
       return truth ? list.filter(fact => !isEmpty(fact)) : list.filter(fact => !truthyOnly(fact));
     }
+    if (ts.isCallExpression(condition)) return narrowByCall(condition, truth, ref, list);
     if (!ts.isBinaryExpression(condition)) return list;
+    const constant = builtinTypeof(condition);
+    if (constant !== undefined) return constant === truth ? list : [];
     const operator = condition.operatorToken.kind;
     if (operator === K.AmpersandAmpersandToken) {
-      return truth ? narrowBy(condition.right, true, ref, narrowBy(condition.left, true, ref, list)) : list;
+      if (truth) return narrowBy(condition.right, true, ref, narrowBy(condition.left, true, ref, list));
+      // False: the left side is false, or it is true and the right side false.
+      const failed = narrowBy(condition.left, false, ref, list);
+      const second = narrowBy(condition.right, false, ref, narrowBy(condition.left, true, ref, list));
+      return list.filter(fact => failed.includes(fact) || second.includes(fact));
     }
     if (operator === K.BarBarToken) {
       return truth ? list : narrowBy(condition.right, false, ref, narrowBy(condition.left, false, ref, list));
@@ -1020,6 +1567,26 @@ export function inferTypes(model, { seeds } = {}) {
       }
     }
     return list;
+  }
+
+  // A read narrowed to one primitive type (and perhaps empty values) where its binding holds a
+  // primitive union, or that a guard call narrowed: the lowered read asserts the narrower type,
+  // which TypeScript's own narrowing does not see (a guard call, constant-argument evidence).
+  const narrowedReads = new Map();
+  function narrowedRead(node, list, context) {
+    const before = callNarrowings;
+    const facts = narrow(node, list);
+    const key = nodeId(node) + sfx(node, context);
+    const primitives = list => [...new Set(list.filter(fact => PRIMITIVES.includes(fact)))];
+    const kept = primitives(facts);
+    if ((primitives(list).length > 1 || callNarrowings !== before) && kept.length === 1
+        && facts.every(fact => PRIMITIVES.includes(fact) || isEmpty(fact))) {
+      const empty = [...new Set(facts.filter(isEmpty))].sort();
+      const text = [kept[0], ...(empty.length === 2 ? ['null', 'undefined'] : empty)].join(' | ');
+      if (narrowedReads.has(key) && narrowedReads.get(key) !== text) narrowedReads.set(key, undefined);
+      else narrowedReads.set(key, text);
+    } else narrowedReads.set(key, undefined);
+    return facts;
   }
 
   // ---- Sharing: arrays and dictionaries whose identity is observable ----
@@ -1163,7 +1730,7 @@ export function inferTypes(model, { seeds } = {}) {
         return context.thisClasses.map(info => 'class:' + info.order);
       case K.Identifier: {
         if (node.text === 'undefined') return ['undefined'];
-        const facts = narrow(node, bindingFacts(checker.getSymbolAtLocation(node), node, context));
+        const facts = narrowedRead(node, bindingFacts(checker.getSymbolAtLocation(node), node, context), context);
         capturedRead(node, model.resolve(checker.getSymbolAtLocation(node)), facts);
         return facts;
       }
@@ -1234,7 +1801,12 @@ export function inferTypes(model, { seeds } = {}) {
         typeOf(node.operand, context);
         assignTo(node.operand, ['number'], context);
         return ['number'];
-      case K.TypeOfExpression: typeOf(node.expression, context); return ['string'];
+      case K.TypeOfExpression:
+        // `typeof ac.find` of a defaulted parameter standing for a built-in (see builtinTypeof).
+        if (!(ts.isPropertyAccessExpression(strip(node.expression)) && builtinAlias(strip(node.expression).expression))) {
+          typeOf(node.expression, context);
+        }
+        return ['string'];
       case K.VoidExpression: typeOf(node.expression, context); return ['undefined'];
       case K.DeleteExpression: {
         typeOf(node.expression, context);
@@ -1268,7 +1840,7 @@ export function inferTypes(model, { seeds } = {}) {
         }
         return ts.isIdentifier(node.expression) && node.expression.text === 'RegExp' ? ['regexp'] : facts;
       }
-      case K.PropertyAccessExpression: return narrow(node, property(node, context));
+      case K.PropertyAccessExpression: return narrowedRead(node, property(node, context), context);
       case K.ElementAccessExpression: {
         const object = typeOf(node.expression, context);
         noteReceiver(node, object);
@@ -1277,7 +1849,10 @@ export function inferTypes(model, { seeds } = {}) {
         const element = arrayElement(object);
         // Outside the array a read gives `undefined`, unless the loop proves it in bounds.
         if (element !== undefined && index.every(fact => fact === 'number')) {
-          return model.inBounds(node) ? read(element) : [...read(element), 'undefined'];
+          if (!model.inBounds(node) && constantIndexInBounds(node)) evidenceIndexes.add(nodeId(node) + sfx(node, context));
+          const facts = read(element);
+          if (facts.some(fact => fact === 'undefined' || fact === 'null')) emptyElements.add(nodeId(node) + sfx(node, context));
+          return model.inBounds(node) || constantIndexInBounds(node) ? facts : [...facts, 'undefined'];
         }
         // An instance of a class used as an array-like (`this[i]`): its index storage.
         if (classesOf(object).length && index.every(fact => fact === 'number')) {
@@ -1348,9 +1923,15 @@ export function inferTypes(model, { seeds } = {}) {
         return right.length ? [...right, ...left.filter(f => isEmpty(f) || PRIMITIVES.includes(f))] : [];
       // `a || b` is a truthy `a` or `b`.
       // `a || b` is a truthy `a` or `b`; `b` is never evaluated when `a` is always truthy.
-      case K.BarBarToken:
+      case K.BarBarToken: {
         if (left.length && left.every(truthyOnly)) return left;
+        const empty = emptyInstanceClass(node, left);
+        if (empty) {
+          emptyFallbacks.set(nodeId(node) + sfx(node, context), empty);
+          return [...truthyFacts(node.left, left, context), 'class:' + empty.order];
+        }
         return [...truthyFacts(node.left, left, context), ...right];
+      }
       case K.QuestionQuestionToken: return [...left.filter(f => f !== 'null' && f !== 'undefined'), ...right];
       case K.CommaToken: return right;
       case K.EqualsEqualsEqualsToken: case K.ExclamationEqualsEqualsToken: {
@@ -1602,7 +2183,7 @@ export function inferTypes(model, { seeds } = {}) {
       return read(returnSlot(direct, s));
     }
     // `Array.prototype.m.call(list, ...args)`: an array method on an array or array-like.
-    const arrayCall = arrayPrototypeCall(node);
+    const arrayCall = arrayPrototypeCall(node, builtinAlias);
     if (arrayCall) {
       const list = typeOf(node.arguments[0], context);
       noteReceiver(callee, list);
@@ -1739,7 +2320,35 @@ export function inferTypes(model, { seeds } = {}) {
     return false;
   }
   function walkStatements(statements, context) {
-    for (const statement of statements) walkStatement(statement, context);
+    for (const [index, statement] of statements.entries()) {
+      walkStatement(statement, context);
+      // After an `if` that is always taken and always leaves, the rest of the block never runs.
+      if (ts.isIfStatement(statement) && !statement.elseStatement && exits(statement.thenStatement)
+          && !foldedComparisons.has(nodeId(strip(statement.expression)) + sfx(statement, context))
+          && deadBranch(statement.expression, context) === false) {
+        const rest = statements.slice(index + 1);
+        if (rest.length && rest.every(dropped => droppable(dropped, rest))) {
+          for (const dropped of rest) markDead(dropped, sfx(statement, context));
+          return;
+        }
+      }
+    }
+  }
+  // A statement left out with the rest of its block: no function declaration, and no `var` it
+  // declares is used outside the rest.
+  function droppable(statement, rest) {
+    let ok = true;
+    (function visit(node) {
+      if (!ok) return;
+      if (ts.isFunctionDeclaration(node)) ok = false;
+      else if (ts.isVariableDeclaration(node) && ts.isIdentifier(node.name)) {
+        const symbol = checker.getSymbolAtLocation(node.name);
+        const scope = ts.findAncestor(node, isFunctionNode) ?? node.getSourceFile();
+        if (symbolReferences(scope, symbol).some(use => !rest.some(kept => kept.pos <= use.pos && use.end <= kept.end))) ok = false;
+      }
+      if (!isFunctionNode(node) || node === statement) ts.forEachChild(node, visit);
+    })(statement);
+    return ok;
   }
   function declareList(list, context) {
     for (const declaration of list.declarations) {
@@ -1798,6 +2407,7 @@ export function inferTypes(model, { seeds } = {}) {
   }
   function walkStatement(statement, context) {
     if (!statement) return;
+    walkedStatements.add(nodeId(statement) + '|' + sfx(statement, context));
     switch (statement.kind) {
       case K.VariableStatement: declareList(statement.declarationList, context); return;
       case K.ExpressionStatement: typeOf(statement.expression, context); return;
@@ -1808,6 +2418,7 @@ export function inferTypes(model, { seeds } = {}) {
         return;
       }
       case K.IfStatement: {
+        if (isBuiltinDefault(statement)) return;
         typeOf(statement.expression, context);
         // A branch the condition's guards prove unreachable is not walked (its facts never
         // happen) and lowers to an empty block.
@@ -1816,9 +2427,9 @@ export function inferTypes(model, { seeds } = {}) {
           ? condition.operatorToken.kind === K.EqualsEqualsEqualsToken : undefined;
         const dead = folded ?? deadBranch(statement.expression, context);
         if (dead !== true) walkStatement(statement.thenStatement, context);
-        else if (folded === undefined) deadCode.add(nodeId(statement.thenStatement) + sfx(statement, context));
+        else if (folded === undefined) markDead(statement.thenStatement, sfx(statement, context));
         if (dead !== false) walkStatement(statement.elseStatement, context);
-        else if (statement.elseStatement && folded === undefined) deadCode.add(nodeId(statement.elseStatement) + sfx(statement, context));
+        else if (statement.elseStatement && folded === undefined) markDead(statement.elseStatement, sfx(statement, context));
         return;
       }
       case K.WhileStatement: case K.DoStatement:
@@ -1905,6 +2516,12 @@ export function inferTypes(model, { seeds } = {}) {
     deadCode.clear();
     dictionaryWrites.clear();
     foldedComparisons.clear();
+    narrowedReads.clear();
+    evidenceIndexes.clear();
+    emptyFallbacks.clear();
+    emptyElements.clear();
+    walkedStatements.clear();
+    deadStatements.clear();
     walkedVariants.clear();
     sharing.mutated.length = 0;
     sharing.aliased.length = 0;
@@ -1979,6 +2596,12 @@ export function inferTypes(model, { seeds } = {}) {
     const kinds = new Set(rest.map(fact => fact.replace(/:.*/u, '')));
     if (kinds.has('method')) return { error: 'method value' };
     if (kinds.has('ctor')) return { error: 'constructor function value' };
+    // Numbers, strings and booleans together are a primitive union (`number | string`).
+    if (rest.length > 1 && rest.every(fact => PRIMITIVES.includes(fact))) {
+      const union = PRIMITIVES.filter(has).join(' | ');
+      if (both) return { text: union + ' | null | undefined', nullable: 'both' };
+      return { text: empty.length ? `${union} | ${empty[0]}` : union, nullable: empty[0] };
+    }
     if (kinds.size > 1 || rest.filter(fact => PRIMITIVES.includes(fact)).length > 1) {
       return { error: 'conflicting types: ' + [...kinds].sort().join(' | ') };
     }
@@ -2061,6 +2684,10 @@ export function inferTypes(model, { seeds } = {}) {
     return cache.get(key);
   }
 
+  function copiesOf(fn) {
+    const list = [...variants].filter(([suffix, owner]) => owner === fn && walkedVariants.has(suffix)).map(([suffix]) => suffix);
+    return valueUses.has(fn) || !list.length ? ['', ...list] : list;
+  }
   return {
     rounds,
     failures: [...failures.values()],
@@ -2072,10 +2699,7 @@ export function inferTypes(model, { seeds } = {}) {
     specializable,
     // The copies of a top-level function that matter: one per call string, and the shared copy
     // when the function is used as a value or has no direct calls.
-    copiesOf: fn => {
-      const list = [...variants].filter(([suffix, owner]) => owner === fn && walkedVariants.has(suffix)).map(([suffix]) => suffix);
-      return valueUses.has(fn) || !list.length ? ['', ...list] : list;
-    },
+    copiesOf,
     // The copy of a top-level function a call made by the copy `s` runs, or undefined when the
     // call does not name a top-level function.
     calleeVariant: (call, s = '') => {
@@ -2105,9 +2729,25 @@ export function inferTypes(model, { seeds } = {}) {
       return Boolean(facts?.length) && facts.every(fact => fact === 'string');
     },
     isFoldedComparison: (node, s = '') => foldedComparisons.has(nodeId(node) + s),
+    // The type a read of a primitive union is narrowed to (`string`), or undefined.
+    narrowedType: (node, s = '') => narrowedReads.get(nodeId(node) + s),
     isDead: (node, s = '') => deadCode.has(nodeId(node) + s),
     isAbsentBuiltin: node => absentReads.has(nodeId(node)),
     assertsIndex: (node, s = '') => assertedIndexes.has(nodeId(node) + s),
+    // An element read that constant-argument evidence proves inside a constant array.
+    isEvidenceInBounds: (node, s = '') => evidenceIndexes.has(nodeId(node) + s),
+    holdsEmptyElements: (node, s = '') => emptyElements.has(nodeId(node) + s),
+    emptyFallback: (node, s = '') => emptyFallbacks.get(nodeId(node) + s),
+    isDeadEverywhere: node => {
+      if (!deadStatements.has(nodeId(node))) return false;
+      // Walked in none of the copies that are lowered.
+      const fn = ts.findAncestor(node, ancestor => ts.isFunctionDeclaration(ancestor) && ts.isSourceFile(ancestor.parent));
+      const copies = fn && specializable(fn) ? copiesOf(fn) : [''];
+      return !copies.some(suffix => walkedStatements.has(nodeId(node) + '|' + suffix));
+    },
+    builtinAlias,
+    builtinTypeof,
+    isBuiltinDefault,
     convertsKey: (node, s = '') => convertedKeys.has(nodeId(node) + s),
     arrayLikeCall: (node, s = '') => arrayLikeCalls.get(nodeId(node) + s),
     writesDictionary: (node, s = '') => dictionaryWrites.has(nodeId(node) + s),

@@ -63,8 +63,9 @@ function usedNames(input) {
 }
 
 // Model and inferred types of one loaded package. With `errors`, unsupported top-level
-// statements are collected instead of failing (for coverage reports).
-function analyzePackage(pkg, errors) {
+// statements are collected instead of failing (for coverage reports). `imported`: the export
+// names the program imports (undefined: any).
+function analyzePackage(pkg, errors, imported) {
   const roots = [...pkg.modules.keys(), ...(pkg.types ? [pkg.types] : [])];
   const program = ts.createProgram(roots, inferenceOptions);
   const model = buildModel(program, pkg, { errors });
@@ -80,7 +81,7 @@ function analyzePackage(pkg, errors) {
     return undefined;
   };
   const declarations = pkg.types && program.getSourceFile(pkg.types);
-  const types = inferTypes(model, { seeds: { declarations, exports: runtimeExports, packageName: pkg.name } });
+  const types = inferTypes(model, { seeds: { declarations, exports: runtimeExports, packageName: pkg.name }, imported });
   return { model, types };
 }
 
@@ -92,9 +93,9 @@ export function lowerPackages(input, projectRoot, names, sources = [input]) {
   const virtual = new Map();
   const memberNames = new Set(sources.flatMap(file => [...usedNames(file)]));
   for (const pkg of packages) {
-    const { model, types } = analyzePackage(pkg);
     const imported = sources.map(file => importedNames(file, pkg.name));
     const names = imported.includes(undefined) ? undefined : new Set(imported.flatMap(set => [...set]));
+    const { model, types } = analyzePackage(pkg, undefined, names);
     const files = emitPackage(model, types, names, { memberNames });
     for (const file of files.values()) virtual.set(resolve(file.path), file);
     pkg.virtualEntry = resolve(virtualPath(pkg.entry));

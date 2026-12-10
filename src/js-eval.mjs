@@ -1409,6 +1409,18 @@ export function evaluatePackage(pkg, sourceOf) {
     isMutatedArray: array => mutatedArrays.has(array),
     arrayOrigin: array => arrayOrigins.get(array),
     builtinName: value => value instanceof JsBuiltin ? value.name : undefined,
+    // Call the top-level function `name` of a module with primitive arguments, as at load time:
+    // { value } or { error }. The caller passes only functions that cannot change the heap.
+    callFunction: (file, name, args) => {
+      const value = states.get(file)?.scope.vars.get(name)?.value;
+      if (!(value instanceof JsFunction)) return { error: `${name} is not a function of the module` };
+      try {
+        return { value: call(value, undefined, args, value.node) };
+      } catch (error) {
+        if (error instanceof Unsupported || error instanceof Thrown) return { error: 'the call cannot be evaluated' };
+        throw error;
+      }
+    },
   };
 }
 

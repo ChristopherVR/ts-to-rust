@@ -122,6 +122,9 @@ export function emitPackage(model, types, rootNames, { errors, memberNames, extr
   }
   function scan(node) {
     (function visit(child) {
+      // Statements dead in every copy (and the opening default of an unpassed parameter) lower
+      // to nothing: what only they name is not reachable.
+      if (ts.isStatement(child) && (types.isDeadEverywhere(child) || types.isBuiltinDefault(child))) return;
       if (ts.isIdentifier(child)) {
         const symbol = checker.getSymbolAtLocation(child);
         if (symbol) mark(model.resolve(symbol));
@@ -243,6 +246,8 @@ export function emitPackage(model, types, rootNames, { errors, memberNames, extr
   }
   function scanCalls(root, s) {
     (function visit(node) {
+      // Dead statements lower to nothing and run no copies.
+      if (ts.isStatement(node) && ts.isBlock(node.parent) && (types.isDead(node, s) || types.isBuiltinDefault(node))) return;
       if (ts.isIdentifier(node) && !constantRead(node.parent)) {
         const decl = specializedAt(node);
         if (decl) {
@@ -827,11 +832,14 @@ export function emitPackage(model, types, rootNames, { errors, memberNames, extr
   // declared in this module. The predicate or item is a parameter, whose type the helper takes;
   // a predicate declared with one parameter ignores the index and list JavaScript also passes.
   function arrayLikeHelper(node, classRef, typed) {
-    const method = arrayPrototypeCall(node);
-    if (method !== 'filter' && method !== 'indexOf' || node.arguments.length !== 2) return undefined;
+    const method = arrayPrototypeCall(node, types.builtinAlias);
+    if (method !== 'filter' && method !== 'indexOf' && method !== 'find' || node.arguments.length !== 2) return undefined;
     const roots = types.arrayLikeCall(node, env.s);
-    if (roots?.length !== 1 || classRef(roots[0]) !== roots[0].name) return undefined;
+    if (roots?.length !== 1) return undefined;
     const [root] = roots;
+    // The helper goes into the calling module, naming the class as that module does.
+    const module = [...model.modules.values()].find(candidate => candidate.source === node.getSourceFile());
+    const rootName = classRef(root);
     const argument = strip(node.arguments[1]);
     const parameter = ts.isIdentifier(argument) && model.valueAt(argument)?.valueDeclaration;
     if (!parameter || !ts.isParameter(parameter)) return undefined;
@@ -840,9 +848,19 @@ export function emitPackage(model, types, rootNames, { errors, memberNames, extr
     const element = typed(inferred, node, `index storage of ${root.name}`);
     const given = typed(types.parameter(parameter, classRef, env.s), parameter, 'parameter ' + parameter.name.getText());
     const name = `${method}${root.name}Builtin${arrayLikeHelpers.size}`;
+    const listType = rootName;
     const elements = element.includes('|') ? `(${element})[]` : `${element}[]`;
     const read = /\bundefined$/u.test(element) ? 'list[index]' : 'list[index]!';
-    const text = method === 'filter' ? `export function ${name}(list: ${root.name}, predicate: ${given}): ${elements} {
+    // `find` reads every index below `length` (a missing one is \`undefined\`, which the read asserts).
+    const text = method === 'find' ? `export function ${name}(list: ${listType}, predicate: ${given}): ${element} | undefined {
+  const length = list.length;
+  for (let index = 0; index < length; index++) {
+    const value: ${element} = ${read};
+    if (predicate(value)) return value;
+  }
+  return undefined;
+}
+` : method === 'filter' ? `export function ${name}(list: ${listType}, predicate: ${given}): ${elements} {
   const found: ${elements} = [];
   const length = list.length;
   for (let index = 0; index < length; index++) {
@@ -853,7 +871,7 @@ export function emitPackage(model, types, rootNames, { errors, memberNames, extr
   }
   return found;
 }
-` : `export function ${name}(list: ${root.name}, item: ${given}): number {
+` : `export function ${name}(list: ${listType}, item: ${given}): number {
   const length = list.length;
   for (let index = 0; index < length; index++) {
     if (index in list && list[index] === item) return index;
@@ -861,8 +879,8 @@ export function emitPackage(model, types, rootNames, { errors, memberNames, extr
   return -1;
 }
 `;
-    const key = `${root.name}|${method}|${given}`;
-    if (!arrayLikeHelpers.has(key)) arrayLikeHelpers.set(key, { name, module: root.module, text });
+    const key = `${module.file}|${root.name}|${method}|${given}`;
+    if (!arrayLikeHelpers.has(key)) arrayLikeHelpers.set(key, { name, module, text });
     return arrayLikeHelpers.get(key).name;
   }
 
@@ -897,6 +915,16 @@ export function emitPackage(model, types, rootNames, { errors, memberNames, extr
         const at = node.getStart(source) + 1;
         edits.push({ pos: at, end: at, text: ` let ${declared.join(', ')};`, after: true });
       }
+      // A read of a primitive union that inference narrowed further than TypeScript can (a
+      // guard call proved by constant arguments) asserts the narrower type.
+      if ((ts.isIdentifier(node) || ts.isPropertyAccessExpression(node)) && !isWriteTarget(node)
+          && !(ts.isPropertyAccessExpression(node.parent) && node.parent.name === node)) {
+        const narrowed = types.narrowedType(node, env.s);
+        if (narrowed) {
+          edits.push({ pos: node.getStart(source), end: node.getStart(source), text: '(' });
+          edits.push({ pos: node.end, end: node.end, text: ` as ${narrowed})`, after: true });
+        }
+      }
       // A property a built-in global lacks in ECMAScript reads `undefined`.
       if (ts.isPropertyAccessExpression(node) && types.isAbsentBuiltin(node)) {
         // Tested for truthiness by an `if`, it is `false`.
@@ -909,6 +937,23 @@ export function emitPackage(model, types, rootNames, { errors, memberNames, extr
       // A branch inference proves unreachable is an empty block.
       if (ts.isStatement(node) && ts.isIfStatement(node.parent) && node !== node.parent.expression && types.isDead(node, env.s)) {
         edits.push({ pos: node.getStart(source), end: node.end, text: '{}' });
+        return;
+      }
+      // The rest of a block after an `if` that always leaves it, and the opening
+      // `if (p === undefined) p = Array.prototype;` of a parameter no call passes, are left out.
+      if (ts.isStatement(node) && ts.isBlock(node.parent) && (types.isDead(node, env.s) || types.isBuiltinDefault(node))) {
+        edits.push({ pos: node.getStart(source), end: node.end, text: '' });
+        return;
+      }
+      // `typeof ac.find === 'function'` where `ac` stands for `Array.prototype`: constant.
+      if (ts.isBinaryExpression(node) && types.builtinTypeof(node) !== undefined) {
+        edits.push({ pos: node.getStart(source), end: node.end, text: String(types.builtinTypeof(node)) });
+        return;
+      }
+      // `list || []` whose `[]` is an empty instance of the array-like class `list` holds.
+      if (ts.isBinaryExpression(node) && node.operatorToken.kind === K.BarBarToken && types.emptyFallback(node, env.s)) {
+        edits.push({ pos: node.right.getStart(source), end: node.right.end, text: `new ${classRef(types.emptyFallback(node, env.s))}()` });
+        visit(node.left);
         return;
       }
       // A conditional with an unreachable arm (its condition is pure) is its other arm.
@@ -938,7 +983,8 @@ export function emitPackage(model, types, rootNames, { errors, memberNames, extr
       }
       if (ts.isVariableDeclarationList(node)) varList(node, edits, classRef, typed);
       // A read proved to be inside its array (see inBounds) is never `undefined`.
-      if (ts.isElementAccessExpression(node) && !isWriteTarget(node) && model.inBounds(node)) {
+      if (ts.isElementAccessExpression(node) && !isWriteTarget(node) && (model.inBounds(node) || types.isEvidenceInBounds(node, env.s))
+        && !types.holdsEmptyElements(node, env.s)) {
         edits.push({ pos: node.end, end: node.end, text: '!', after: true });
       }
       // A member access on a value that may be `null` or `undefined` throws a TypeError in

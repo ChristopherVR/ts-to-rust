@@ -586,6 +586,7 @@ impl<'a> Effects<'a> {
             | Expr::Unwrap { value }
             | Expr::Some { value }
             | Expr::Nullish { value, .. }
+            | Expr::Union { value, .. }
             | Expr::InstanceOf { value, .. }
             | Expr::Field { input: value, .. }
             | Expr::DictKeys { input: value }

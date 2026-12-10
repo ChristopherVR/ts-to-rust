@@ -7,7 +7,7 @@ use crate::effects::fallible_functions;
 use crate::ir::RegexOp;
 use crate::ir::{
     Assign, Binary, Callback, CallbackOp, ClosureParam, Encoding, Expr, Extremum, Field, Item,
-    MapChange, Math, MathCall, Module, NullishOp, Parameter, Scalar, Stmt, Unary,
+    MapChange, Math, MathCall, Module, NullishOp, Parameter, Scalar, Stmt, Unary, UnionOp,
 };
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
@@ -408,6 +408,12 @@ impl<'m> Emitter<'m> {
                 return invalid("module binding conflicts with the symbol helper");
             }
             emitter.output.borrow_mut().push_str(SYMBOL_MODULE);
+        }
+        if emitter.output.borrow().contains("self::__tsr_union::") {
+            if emitter.uses_global_name("__tsr_union") {
+                return invalid("module binding conflicts with the union helper");
+            }
+            emitter.output.borrow_mut().push_str(UNION_MODULE);
         }
         if emitter.output.borrow().contains("self::__tsr_object::") {
             if emitter.uses_global_name("__tsr_object") {
@@ -3406,6 +3412,114 @@ impl<'m> Emitter<'m> {
         ))
     }
 
+    /// An operation on a primitive union value (see `UnionOp`).
+    fn union_operation(
+        &self,
+        op: UnionOp,
+        value: &Expr,
+        ty: Scalar,
+        scope: &Scopes,
+    ) -> Result<(Scalar, String)> {
+        if op == UnionOp::Wrap {
+            let value = self.owned_value(value, scope)?;
+            let (Some(members), Some(variant)) =
+                (ty.union_members(), Scalar::union_variant(value.ty))
+            else {
+                return invalid(format!("{} is not a member of a primitive union", value.ty));
+            };
+            if !members.contains(&value.ty) {
+                return invalid(format!("{} is not a member of {ty}", value.ty));
+            }
+            return Ok((ty, format!("{ty}::{variant}({})", value.rust)));
+        }
+        // A place is matched by reference (its members copied out); a value is consumed.
+        let (subject, union, borrowed) = match self.place(value, scope)? {
+            Some((place, union)) => (format!("&{place}"), union, true),
+            None => {
+                let value = self.render_expression(value, scope, true)?;
+                (value.rust, value.ty, false)
+            }
+        };
+        let Some(members) = union.union_members() else {
+            return invalid(format!("expected a primitive union, got {union}"));
+        };
+        let take = |text: &str, member: Scalar| match (borrowed, member) {
+            (true, Scalar::Text) => format!("{text}.clone()"),
+            (true, _) => format!("*{text}"),
+            (false, _) => text.to_owned(),
+        };
+        let arms = |arm: &dyn Fn(Scalar, &str) -> String| {
+            members
+                .iter()
+                .map(|member| {
+                    let variant = Scalar::union_variant(*member).expect("a union member");
+                    format!("{union}::{variant}(value) => {}", arm(*member, "value"))
+                })
+                .collect::<Vec<_>>()
+                .join(", ")
+        };
+        Ok(match op {
+            UnionOp::Wrap => unreachable!("wrapping is rendered above"),
+            UnionOp::Is => {
+                let Some(variant) = Scalar::union_variant(ty).filter(|_| members.contains(&ty))
+                else {
+                    return invalid(format!("{ty} is not a member of {union}"));
+                };
+                (
+                    Scalar::Bool,
+                    format!("::core::matches!({subject}, {union}::{variant}(_))"),
+                )
+            }
+            UnionOp::Get => {
+                let Some(variant) = Scalar::union_variant(ty).filter(|_| members.contains(&ty))
+                else {
+                    return invalid(format!("{ty} is not a member of {union}"));
+                };
+                (
+                    ty,
+                    format!(
+                        "match {subject} {{ {union}::{variant}(value) => {}, _ => ::core::panic!(\"value is not a {}\") }}",
+                        take("value", ty),
+                        match ty {
+                            Scalar::F64 => "number",
+                            Scalar::Bool => "boolean",
+                            _ => "string",
+                        }
+                    ),
+                )
+            }
+            UnionOp::Text => {
+                if members.contains(&Scalar::F64) {
+                    self.require_helpers(&["number_text"]);
+                }
+                let module = self.int_module().to_owned();
+                let arms = arms(&|member, name| match member {
+                    Scalar::F64 => format!("self::{module}::number_text({})", take(name, member)),
+                    Scalar::Bool => format!(
+                        "if {} {{ {:?}.encode_utf16().collect() }} else {{ {:?}.encode_utf16().collect() }}",
+                        take(name, member),
+                        "true",
+                        "false"
+                    ),
+                    _ => take(name, member),
+                });
+                (Scalar::Text, format!("match {subject} {{ {arms} }}"))
+            }
+            UnionOp::Truthy => {
+                if members.contains(&Scalar::F64) {
+                    self.require_helpers(&["truthy"]);
+                }
+                let module = self.int_module().to_owned();
+                let arms = arms(&|member, name| match member {
+                    Scalar::F64 => format!("self::{module}::truthy({})", take(name, member)),
+                    Scalar::Bool => take(name, member),
+                    _ => format!("!{name}.is_empty()"),
+                });
+                (Scalar::Bool, format!("match {subject} {{ {arms} }}"))
+            }
+        })
+    }
+
     fn expression_type(&self, expression: &Expr, scope: &Scopes) -> Result<Scalar> {
         if let Some((_, ty)) = self.place(expression, scope)? {
             return Ok(ty);
@@ -4818,6 +4932,7 @@ impl<'m> Emitter<'m> {
                     ),
                 }
             }
+            Expr::Union { op, value, ty } => self.union_operation(*op, value, *ty, scope)?,
             Expr::RecordLiteral { ty, fields } => {
                 let Some(name) = ty.record_name() else {
                     return invalid("record literal requires a record type");
@@ -5877,6 +5992,38 @@ pub mod __tsr_symbol {
         pub fn fresh() -> Self {
             Self(NEXT.fetch_add(1, ::std::sync::atomic::Ordering::Relaxed))
         }
+    }
+}
+";
+
+/// Primitive unions: one enum per combination of `number`, `boolean` and `string`. Equality is
+/// JavaScript's `===` (a `NaN` number is unequal to itself).
+const UNION_MODULE: &str = "
+#[allow(dead_code)]
+pub mod __tsr_union {
+    #[derive(Clone, Debug, PartialEq)]
+    pub enum NumberOrBoolean {
+        Number(f64),
+        Boolean(bool),
+    }
+
+    #[derive(Clone, Debug, PartialEq)]
+    pub enum NumberOrString {
+        Number(f64),
+        String(::std::vec::Vec<u16>),
+    }
+
+    #[derive(Clone, Debug, Eq, PartialEq)]
+    pub enum BooleanOrString {
+        Boolean(bool),
+        String(::std::vec::Vec<u16>),
+    }
+
+    #[derive(Clone, Debug, PartialEq)]
+    pub enum NumberOrBooleanOrString {
+        Number(f64),
+        Boolean(bool),
+        String(::std::vec::Vec<u16>),
     }
 }
 ";

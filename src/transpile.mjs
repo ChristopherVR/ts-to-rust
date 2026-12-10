@@ -45,6 +45,10 @@ const definedOf = type => type === 'optionalnumber' ? 'f64' : type === 'optional
 // `T | null | undefined`: an optional of an optional in Rust (None is undefined, Some(None) null).
 const nullishOf = type => /^nullish<(.*)>$/u.exec(type ?? '')?.[1];
 const recordOf = type => /^record<(.*)>$/u.exec(type ?? '')?.[1];
+// `union<f64;text>`: a union of two or three of `f64`, `bool` and `text` (a Rust enum).
+const UNION_ORDER = ['f64', 'bool', 'text'];
+const unionOf = type => /^union<((?:f64|bool|text)(?:;(?:f64|bool|text))+)>$/u.exec(type ?? '')?.[1].split(';');
+const unionType = members => `union<${UNION_ORDER.filter(member => members.includes(member)).join(';')}>`;
 const dictOf = type => /^dict<(.*)>$/u.exec(type ?? '')?.[1];
 // `map<K,V>` and `set<K>`: JavaScript Map and Set with number, string or boolean keys.
 const mapOf = type => /^map<(f64|bool|text),(.*)>$/u.exec(type ?? '')?.slice(1);
@@ -664,6 +668,11 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
       }
       // `boolean` is the union `true | false`.
       const types = new Set(defined.map(part => part.flags & F.BooleanLiteral ? 'bool' : valueType(part)));
+      // A union of numbers, strings and booleans (`number | string`) is an enum.
+      if (types.size > 1 && [...types].every(member => UNION_ORDER.includes(member))) {
+        const union = unionType([...types]);
+        return defined.length === type.types.length ? union : optionalOf(union);
+      }
       if (types.size !== 1) return undefined;
       const [only] = types;
       if (!only || !empty) return only;
@@ -745,6 +754,19 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
     if (value.type === 'never') return { kind: 'diverge', value: value.ir, type: target };
     const adopted = promises.coerce(value, target, node);
     if (adopted) return adopted;
+    const union = unionAt(target);
+    if (union && union.members.includes(value.type)) {
+      // A member flowing into a union (or an optional or nullable union).
+      value = { type: union.type, ir: { kind: 'union', op: 'wrap', value: value.ir, type: union.type } };
+      if (value.type === target) return value.ir;
+    } else if (union && unionOf(definedOf(value.type)) === undefined && union.members.includes(definedOf(value.type))) {
+      // An optional member into an optional union: wrap the defined value.
+      const name = '__tsr_chain' + chainCount++;
+      value = { type: optionalOf(union.type), ir: { kind: 'optionalchain', input: value.ir, name,
+        then: { kind: 'union', op: 'wrap', value: { kind: 'variable', name }, type: union.type } } };
+      if (value.type === target) return value.ir;
+    }
+    if (unionAt(value.type) && !union) return unionNarrowed(value, target, node);
     if (target === 'unit' && value.type === 'undefined' && !value.null) return UNIT;
     if (target === 'nullunit' && value.type === 'undefined' && value.null) return UNIT;
     if (value.type === 'unit') value = { type: 'undefined', ir: null };
@@ -793,6 +815,34 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
       return { kind: 'nullish', op: 'fromundefined', value: value.ir };
     }
     fail(node, `expected ${target}, got ${value.type}`);
+  }
+  // The primitive union of a union, optional union or nullable union type.
+  function unionAt(type) {
+    const core = nullishOf(type) ?? definedOf(type) ?? type;
+    const members = unionOf(core);
+    return members ? { type: core, members } : undefined;
+  }
+  // A union (or optional union) value as the narrower `target` TypeScript proved it has: a member
+  // (`get`, which panics on another member), or an optional member.
+  function unionNarrowed(value, target, node) {
+    const union = unionAt(value.type);
+    if (!union || nullishOf(value.type)) fail(node, `expected ${target}, got ${value.type}`);
+    const get = ir => ({ kind: 'union', op: 'get', value: ir, type: definedOf(target) ?? target });
+    if (unionOf(value.type) && union.members.includes(target)) return get(value.ir);
+    if (definedOf(value.type) && union.members.includes(target)) return get({ kind: 'unwrap', value: value.ir });
+    if (definedOf(value.type) && target === union.type) return { kind: 'unwrap', value: value.ir };
+    if (definedOf(value.type) && union.members.includes(definedOf(target))) {
+      const name = '__tsr_chain' + chainCount++;
+      return { kind: 'optionalchain', input: value.ir, name, then: get({ kind: 'variable', name }) };
+    }
+    fail(node, `narrowing ${value.type} to ${target} is unsupported`);
+  }
+  // A primitive union read where TypeScript narrowed its type (`typeof u === 'number'`).
+  function narrowUnion(value, node) {
+    if (!unionAt(value.type) || nullishOf(value.type)) return value;
+    const narrowed = valueType(checker.getTypeAtLocation(node));
+    if (!narrowed || narrowed === value.type || unionAt(narrowed)) return value;
+    return { type: narrowed, ir: unionNarrowed(value, narrowed, node) };
   }
   // A `T | null | undefined` value read where TypeScript narrowed its type: the narrower value.
   function narrowNullish(value, node) {
@@ -1833,6 +1883,16 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
       const word = text => ({ kind: 'textliteral', units: Array.from(text, char => char.charCodeAt(0)) });
       const kindOf = type => type === 'f64' ? 'number' : type === 'bool' ? 'boolean' : type === 'text' ? 'string'
         : type === 'bigint' ? 'bigint' : type === 'symbol' ? 'symbol' : fnOf(type) ? 'function' : 'object';
+      const union = unionAt(value.type);
+      if (union && !nullishOf(value.type)) {
+        // The word of the member held (or "undefined" for an optional union that is empty).
+        if (!isPure(node.expression)) fail(node, 'typeof of an expression with side effects is unsupported');
+        const held = ir => union.members.slice(0, -1).reduceRight((rest, member) => ({ kind: 'conditional',
+          test: { kind: 'union', op: 'is', value: ir, type: member }, yes: word(kindOf(member)), no: rest }), word(kindOf(union.members.at(-1))));
+        if (unionOf(value.type)) return { type: 'text', ir: held(value.ir) };
+        return { type: 'text', ir: { kind: 'conditional', test: { kind: 'isundefined', value: value.ir, negate: false },
+          yes: word('undefined'), no: held({ kind: 'unwrap', value: value.ir }) } };
+      }
       if (nullishOf(value.type)) {
         const test = { kind: 'isundefined', value: value.ir, negate: false };
         const isNull = { kind: 'nullish', op: 'isnull', value: value.ir };
@@ -2088,6 +2148,7 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
         if (local.type === 'unit') return { type: 'undefined', ir: null };
         if (local.type === 'nullunit') return { type: 'undefined', ir: null, null: true };
         if (nullishOf(local.type) && ts.isIdentifier(node)) return narrowNullish(read, node);
+        if (unionAt(local.type) && ts.isIdentifier(node)) return narrowUnion(read, node);
         // TypeScript proved this read of an optional local is defined (for example after an
         // `=== undefined` early return). Trust only narrowing of a declared `T | undefined`.
         const declared = checker.getTypeOfSymbol(symbol);
@@ -2186,6 +2247,12 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
       if (ts.isAsExpression(node) && ts.isConstTypeReference(node.type) || ts.isSatisfiesExpression(node)) return value;
       const target = valueType(checker.getTypeAtLocation(node));
       if (!target) fail(node, 'unsupported type assertion');
+      // An assertion that removes `undefined` (`x as string` of a `string | undefined`) asserts
+      // it, as `x!` does.
+      if (definedOf(value.type) === target) {
+        if (insideCaughtBlock(node)) fail(node, 'a non-null assertion inside a try block with a catch clause is unsupported');
+        return { type: target, ir: { kind: 'unwrap', value: value.ir } };
+      }
       return { type: target, ir: coerce(value, target, node) };
     }
     if (ts.isPrefixUnaryExpression(node)) {
@@ -2324,6 +2391,19 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
       if (operator === K.QuestionQuestionToken && definedOf(left.type)) {
         const defined = definedOf(left.type);
         return { type: defined, ir: { kind: 'bytefallback', left: left.ir, right: coerce(right, defined, node.right) } };
+      }
+      if (strictEquality.has(operator) && (unionAt(left.type) || unionAt(right.type))) {
+        // Both sides as the union (optional when either side may be undefined): `===` compares
+        // the member held and its value.
+        const union = unionAt(left.type) ?? unionAt(right.type);
+        const optional = [left.type, right.type].some(type => definedOf(type) || type === 'undefined');
+        if ([left.type, right.type].some(type => nullishOf(type) || unionAt(type) && unionAt(type).type !== union.type
+            || !unionAt(type) && type !== 'undefined' && !union.members.includes(definedOf(type) ?? type))) {
+          fail(node, 'unsupported operand types for ' + strictEquality.get(operator));
+        }
+        const type = optional ? optionalOf(union.type) : union.type;
+        return { type: 'bool', ir: { kind: 'binary', op: strictEquality.get(operator),
+          left: coerce(left, type, node.left), right: coerce(right, type, node.right) } };
       }
       if (strictEquality.has(operator) && (nullishOf(left.type) || nullishOf(right.type))) {
         // Both sides as `T | null | undefined`, which compares the empty values apart.
@@ -4070,6 +4150,17 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
   // ECMAScript ToString for the values string concatenation and templates accept.
   function toText(value, node, empty = undefined) {
     if (value.type === 'text') return value.ir;
+    if (unionOf(value.type)) return { kind: 'union', op: 'text', value: value.ir, type: 'text' };
+    if (unionOf(definedOf(value.type))) {
+      // "undefined" (or "null") or the held value's text.
+      const declared = checker.getTypeAtLocation(node);
+      empty ??= (declared.isUnion() ? declared.types : [declared]).some(part => part.flags & ts.TypeFlags.Null)
+        ? 'null' : 'undefined';
+      const name = '__tsr_chain' + chainCount++;
+      const then = { kind: 'union', op: 'text', value: { kind: 'variable', name }, type: 'text' };
+      return { kind: 'bytefallback', left: { kind: 'optionalchain', input: value.ir, name, then },
+        right: { kind: 'textliteral', units: Array.from(empty, char => char.charCodeAt(0)) } };
+    }
     if (nullishOf(value.type) && ['text', 'f64', 'bool'].includes(nullishOf(value.type))) {
       // "undefined", "null" or the defined value's text.
       const name = '__tsr_chain' + chainCount++;
@@ -4154,6 +4245,22 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
     const symbol = ts.isIdentifier(subject) && checker.getSymbolAtLocation(subject);
     const local = symbol && locals.get(symbol);
     const value = local ? { type: local.type, ir: { kind: 'variable', name: local.name } } : expression(subject, locals);
+    const union = unionAt(value.type);
+    if (union && !nullishOf(value.type)) {
+      // A primitive union: which member it holds (and, optional, whether it is undefined).
+      const member = { number: 'f64', boolean: 'bool', string: 'text' }[literal.text];
+      const holds = ir => union.members.includes(member) ? { kind: 'union', op: 'is', value: ir, type: member } : FALSE;
+      let ir;
+      if (unionOf(value.type)) ir = holds(value.ir);
+      else if (literal.text === 'undefined') ir = { kind: 'isundefined', value: value.ir, negate: false };
+      else {
+        const name = '__tsr_chain' + chainCount++;
+        const test = holds({ kind: 'variable', name });
+        ir = test === FALSE ? FALSE : { kind: 'bytefallback', left: { kind: 'optionalchain', input: value.ir, name, then: test }, right: FALSE };
+      }
+      if (!equality.get(node.operatorToken.kind)) ir = ir === FALSE ? TRUE : { kind: 'unary', op: '!', value: ir };
+      return { type: 'bool', ir };
+    }
     if (nullishOf(value.type)) {
       const kindOf = type => type === 'f64' ? 'number' : type === 'bool' ? 'boolean' : type === 'text' ? 'string'
         : type === 'symbol' ? 'symbol' : 'object';
@@ -4224,6 +4331,12 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
     }
     const value = expression(node, locals);
     if (value.type === 'bool') return value;
+    if (unionOf(value.type)) return { type: 'bool', ir: { kind: 'union', op: 'truthy', value: value.ir, type: 'bool' } };
+    if (unionOf(definedOf(value.type))) {
+      const name = '__tsr_chain' + chainCount++;
+      return { type: 'bool', ir: { kind: 'bytefallback', left: { kind: 'optionalchain', input: value.ir, name,
+        then: { kind: 'union', op: 'truthy', value: { kind: 'variable', name }, type: 'bool' } }, right: FALSE } };
+    }
     if (nullishOf(value.type)) return { type: 'bool', ir: nullishTest(value, inner => ({ kind: 'truthy', value: inner.ir })) };
     if (value.type === 'f64' || value.type === 'text' || definedOf(value.type)) {
       return { type: 'bool', ir: { kind: 'truthy', value: value.ir } };
@@ -5886,6 +5999,7 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
 
   function narrowRead(value, node) {
     if (nullishOf(value.type)) return narrowNullish(value, node);
+    if (unionAt(value.type)) return narrowUnion(value, node);
     if (definedOf(value.type) && ownedType(checker.getTypeAtLocation(node)) === definedOf(value.type)) {
       return { type: definedOf(value.type), ir: { kind: 'unwrap', value: value.ir } };
     }

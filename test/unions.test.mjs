@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -142,4 +142,61 @@ test('switch fails closed on fall-through, inner break and impure discriminants'
     assert.notEqual(result.status, 0, source);
     assert.match(result.stderr, message, source);
   }
+});
+
+const PRIMITIVE_UNIONS = `
+export type Code = number | string;
+
+function describe(value: Code): string {
+  if (typeof value === 'number') return 'n' + (value + 1);
+  return 's' + value.length;
+}
+
+function same(a: Code, b: Code): boolean {
+  return a === b;
+}
+
+function maybe(value: Code | undefined): string {
+  if (value === undefined) return 'none';
+  return typeof value === 'string' ? value.toUpperCase() : String(value * 2);
+}
+
+function pick(flag: boolean): number | boolean {
+  return flag ? 7 : false;
+}
+
+export function main(): string {
+  const parts: string[] = [];
+  const values: Code[] = [3, 'ab', 0, '', NaN];
+  for (const value of values) {
+    parts.push(describe(value), String(value), \`<\${value}>\`, value ? 'truthy' : 'falsy', typeof value);
+  }
+  parts.push(String(same(1, 1)), String(same(1, '1')), String(same('x', 'x')), String(same(NaN, NaN)), String(same(0, -0)));
+  parts.push(maybe(undefined), maybe('q'), maybe(21), String(maybe(undefined) === 'none'));
+  let code: Code = 5;
+  parts.push(String(code === 5));
+  code = 'five';
+  parts.push(code === 'five' ? 'eq' : 'ne', String(code !== 'six'));
+  const either = pick(true);
+  parts.push(String(either), typeof either, String(pick(false)), String(either === 7));
+  const optional: Code | undefined = values.length > 100 ? 1 : undefined;
+  parts.push(String(optional), typeof optional);
+  return parts.join(',');
+}
+`;
+
+test('primitive unions are enums whose typeof, ===, String() and truthiness match JavaScript', async t => {
+  const { root, run, write, compile } = workspace(t);
+  write('entry.ts', PRIMITIVE_UNIONS);
+  await build({ absWorkingDir: root, entryPoints: ['entry.ts'], outfile: 'bundle.cjs',
+    bundle: true, platform: 'node', format: 'cjs', logLevel: 'silent' });
+  const js = require(join(root, 'bundle.cjs'));
+  success(compile());
+  const generated = readFileSync(join(root, 'generated.rs'), 'utf8');
+  assert.match(generated, /enum NumberOrString/u);
+  write('main.rs', ['#[allow(dead_code)]', 'mod generated;', 'use generated as g;', 'fn main() {',
+    '    println!("{}", String::from_utf16(&g::main()).unwrap());', '}'].join('\n'));
+  const executable = join(root, process.platform === 'win32' ? 'main.exe' : 'main');
+  success(run('clippy-driver', ['--edition=2024', '-Dwarnings', 'main.rs', '-o', executable]));
+  assert.equal(success(run(executable, [])), js.main());
 });
