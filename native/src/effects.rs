@@ -8,9 +8,17 @@ struct Effects<'a> {
     data_view: bool,
     calls: Vec<&'a str>,
     names: HashSet<&'a str>,
+    /// Locals the body changes: assignments, pushes, keyed sets and increments.
+    assigned: HashSet<&'a str>,
 }
 
 /// Every local name a body reads or writes.
+pub(crate) fn assigned_names(body: &[Stmt]) -> HashSet<&str> {
+    let mut effects = Effects::default();
+    effects.statements(body);
+    effects.assigned
+}
+
 pub(crate) fn used_names(body: &[Stmt]) -> HashSet<&str> {
     let mut effects = Effects::default();
     effects.statements(body);
@@ -23,6 +31,7 @@ impl<'a> Effects<'a> {
             match statement {
                 Stmt::Assign { name, value, .. } => {
                     self.names.insert(name);
+                    self.assigned.insert(name);
                     self.expression(value);
                 }
                 Stmt::Let { value, .. } | Stmt::Return { value } => self.expression(value),
@@ -52,16 +61,22 @@ impl<'a> Effects<'a> {
                 }
                 Stmt::Push { name, value } => {
                     self.names.insert(name);
+                    self.assigned.insert(name);
                     self.expression(value);
                 }
                 Stmt::DictSet { name, key, value } => {
                     self.names.insert(name);
+                    self.assigned.insert(name);
                     self.expression(key);
                     self.expression(value);
                 }
                 Stmt::ForOf { input, body, .. } => {
                     self.expression(input);
                     self.statements(body);
+                }
+                Stmt::ForEach { input, callback } => {
+                    self.expression(input);
+                    self.callback(callback);
                 }
                 Stmt::Break | Stmt::Continue => {}
                 Stmt::Throw { message, .. } => {
@@ -73,8 +88,30 @@ impl<'a> Effects<'a> {
         }
     }
 
+    fn callback(&mut self, callback: &'a crate::ir::Callback) {
+        for name in [&callback.accumulator, &callback.element, &callback.index]
+            .into_iter()
+            .flatten()
+        {
+            self.names.insert(name);
+        }
+        self.statements(&callback.body);
+    }
+
     fn expression(&mut self, expr: &'a Expr) {
         match expr {
+            Expr::ArrayCallback {
+                input,
+                callback,
+                initial,
+                ..
+            } => {
+                self.expression(input);
+                if let Some(initial) = initial {
+                    self.expression(initial);
+                }
+                self.callback(callback);
+            }
             Expr::DecodeText { fatal, input, .. } => {
                 self.fatal |= *fatal;
                 self.expression(input);
@@ -203,10 +240,11 @@ impl<'a> Effects<'a> {
             | Expr::DictValues { input: value }
             | Expr::ByteLength { input: value }
             | Expr::TextLength { input: value } => self.expression(value),
-            Expr::Variable { name }
-            | Expr::Move { name }
-            | Expr::Copy { name }
-            | Expr::Increment { name, .. } => {
+            Expr::Increment { name, .. } => {
+                self.names.insert(name);
+                self.assigned.insert(name);
+            }
+            Expr::Variable { name } | Expr::Move { name } | Expr::Copy { name } => {
                 self.names.insert(name);
             }
             Expr::Literal { .. } | Expr::TextLiteral { .. } | Expr::Undefined { .. } => {}

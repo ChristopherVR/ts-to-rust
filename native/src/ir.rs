@@ -83,6 +83,39 @@ pub(crate) enum TextOp {
     ParseFloat,
 }
 
+/// Array methods that take a callback, lowered inline as loops.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq)]
+#[serde(rename_all = "lowercase")]
+pub(crate) enum CallbackOp {
+    Map,
+    Filter,
+    Some,
+    Every,
+    Find,
+    FindIndex,
+    Reduce,
+    FlatMap,
+}
+
+/// An arrow function or function reference passed to an array method. `return` in its body
+/// yields the callback's value for the current element.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Callback {
+    /// The accumulator (reduce only), bound as a mutable owned local.
+    #[serde(default)]
+    pub accumulator: Option<String>,
+    /// The element, bound as `for...of` binds it.
+    #[serde(default)]
+    pub element: Option<String>,
+    /// The element's index, as a number.
+    #[serde(default)]
+    pub index: Option<String>,
+    #[serde(rename = "type")]
+    pub result: Scalar,
+    pub body: Vec<Stmt>,
+}
+
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq)]
 #[serde(rename_all = "lowercase")]
 pub(crate) enum NumberTest {
@@ -400,6 +433,14 @@ pub(crate) enum Expr {
     DictValues {
         input: Box<Expr>,
     },
+    /// `items.map(callback)` and the other callback methods; `initial` is reduce's start value.
+    ArrayCallback {
+        op: CallbackOp,
+        input: Box<Expr>,
+        callback: Box<Callback>,
+        #[serde(default)]
+        initial: Option<Box<Expr>>,
+    },
     /// A copy of a borrowed array or dictionary parameter (callers pass fresh values).
     Copy {
         name: String,
@@ -418,6 +459,11 @@ pub(crate) enum Expr {
 #[derive(Debug, Deserialize)]
 #[serde(tag = "kind", rename_all = "lowercase", deny_unknown_fields)]
 pub(crate) enum Stmt {
+    /// `items.forEach(callback)`.
+    ForEach {
+        input: Expr,
+        callback: Callback,
+    },
     Let {
         name: String,
         #[serde(rename = "type")]

@@ -14,7 +14,15 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
 }
 
 fn main() -> ExitCode {
-    if let Err(error) = run() {
+    // Expressions nest as deeply as the source does (long `+` chains, callbacks inside
+    // callbacks), and the emitter recurses over them: give it a generous stack.
+    let outcome = std::thread::Builder::new()
+        .stack_size(256 * 1024 * 1024)
+        .spawn(|| run().map_err(|error| error.to_string()))
+        .expect("spawning the emitter thread")
+        .join()
+        .unwrap_or_else(|panic| std::panic::resume_unwind(panic));
+    if let Err(error) = outcome {
         eprintln!("ts-to-rust-emit: {error}");
         return ExitCode::FAILURE;
     }

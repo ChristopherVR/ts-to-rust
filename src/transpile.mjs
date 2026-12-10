@@ -686,7 +686,7 @@ export function analyzeSource(source, program, project, { allowPackages = [] } =
 
   function expression(node, locals) {
     if (ts.isCallExpression(node)) {
-      const lowered = regexCall(node, locals) ?? builtinCall(node, locals);
+      const lowered = regexCall(node, locals) ?? callbackCall(node, locals) ?? builtinCall(node, locals);
       if (lowered) return lowered;
     }
     if (ts.isElementAccessExpression(node) || ts.isPropertyAccessExpression(node)) {
@@ -1162,6 +1162,108 @@ export function analyzeSource(source, program, project, { allowPackages = [] } =
 
   // String and number built-ins: methods on string and number receivers, and the global
   // parsing and testing functions.
+  // Array methods taking a callback: the callback is lowered inline, its parameters bound to
+  // the element (and index, or accumulator), and `return` yields its value for that element.
+  const CALLBACK_OPS = { map: 'map', filter: 'filter', some: 'some', every: 'every', find: 'find',
+    findIndex: 'findindex', reduce: 'reduce', flatMap: 'flatmap', forEach: 'foreach' };
+  let truthyReturn = false;
+  function callbackCall(node, locals) {
+    const target = node.expression;
+    if (!ts.isPropertyAccessExpression(target) || target.questionDotToken
+        || !Object.hasOwn(CALLBACK_OPS, target.name.text)) return undefined;
+    const receiverType = checker.getTypeAtLocation(target.expression);
+    if (!checker.isArrayType(receiverType) && !checker.isTupleType(receiverType)) return undefined;
+    const op = CALLBACK_OPS[target.name.text];
+    const input = expression(target.expression, locals);
+    const element = elementOf(input.type);
+    if (!element) fail(target.expression, 'array callback methods require an array of supported values');
+    const reduce = op === 'reduce';
+    if (node.arguments.length !== (reduce ? 2 : 1)) {
+      fail(node, reduce ? 'reduce requires a callback and an initial value' : 'callback methods take one callback (no thisArg)');
+    }
+    const callType = op === 'foreach' ? undefined : valueType(checker.getTypeAtLocation(node));
+    if (op !== 'foreach' && !callType) fail(node, 'unsupported result type: ' + typeName(checker.getTypeAtLocation(node)));
+    const result = op === 'map' ? elementOf(callType) : op === 'flatmap' ? callType : op === 'reduce' ? callType
+      : op === 'foreach' ? 'optionalnumber' : 'bool';
+    if (!result) fail(node, 'unsupported callback result');
+    const callback = lowerCallback(node.arguments[0], locals, { element, result, reduce,
+      truthy: result === 'bool' && op !== 'map' && op !== 'reduce' && op !== 'flatmap', void: op === 'foreach' });
+    if (op === 'foreach') return { type: 'void', ir: { kind: 'foreach', input: input.ir, callback } };
+    const ir = { kind: 'arraycallback', op, input: input.ir, callback };
+    if (reduce) ir.initial = coerce(owned(expression(node.arguments[1], locals), node.arguments[1]), result, node.arguments[1]);
+    return { type: callType, ir };
+  }
+  function lowerCallback(fnNode, locals, { element, result, reduce, truthy, void: isVoid }) {
+    fnNode = stripParens(fnNode);
+    const roles = reduce ? ['accumulator', 'element', 'index'] : ['element', 'index'];
+    const scope = new Map(locals);
+    const callback = { type: result, body: [] };
+    if (ts.isIdentifier(fnNode)) {
+      // A named function: JavaScript passes (element, index, array); only one-parameter
+      // functions (two for reduce) are safe to call with exactly the values they declare.
+      const fn = funcs.get(targetSymbol(fnNode));
+      const arity = reduce ? 2 : 1;
+      if (!fn || fn.params.length !== arity) {
+        fail(fnNode, `a function passed as a callback must be a known function with exactly ${arity} parameter(s)`);
+      }
+      const names = reduce ? ['__tsr_acc', '__tsr_element'] : ['__tsr_element'];
+      const types = reduce ? [result, element] : [element];
+      names.forEach((name, index) => {
+        if (fn.params[index] !== types[index]) fail(fnNode, 'callback parameter type does not match the array');
+        callback[roles[index]] = name;
+      });
+      if (!isVoid && fn.result !== result && !(truthy && fn.result === 'bool')) {
+        fail(fnNode, 'callback result type does not match');
+      }
+      if (isVoid) fail(fnNode, 'forEach with a function reference is unsupported; use an arrow function');
+      callback.body = [{ kind: 'return', value: { kind: 'call', name: fn.name,
+        args: names.map(name => ({ kind: 'variable', name })) } }];
+      return callback;
+    }
+    if (!ts.isArrowFunction(fnNode) && !(ts.isFunctionExpression(fnNode) && !fnNode.name)) {
+      fail(fnNode, 'a callback must be an arrow function, an anonymous function expression or a function name');
+    }
+    if (fnNode.asteriskToken || fnNode.modifiers?.length || fnNode.typeParameters) {
+      fail(fnNode, 'async, generator and generic callbacks are unsupported');
+    }
+    if (fnNode.parameters.length > roles.length) fail(fnNode.parameters[roles.length], 'the array argument of a callback is unsupported');
+    fnNode.parameters.forEach((param, index) => {
+      if (!ts.isIdentifier(param.name) || param.initializer || param.dotDotDotToken || param.questionToken) {
+        fail(param, 'callback parameters must be plain names');
+      }
+      const role = roles[index];
+      const type = role === 'accumulator' ? result : role === 'index' ? 'f64' : element;
+      const declared = valueType(checker.getTypeAtLocation(param.name));
+      if (declared !== type) fail(param, `callback parameter has type ${declared ?? 'unsupported'}, expected ${type}`);
+      const binding = bindLocal(param.name, role === 'accumulator' ? { type, mutable: true }
+        : { type, mutable: false, parameter: true }, scope);
+      callback[role] = binding.name;
+    });
+    const savedTruthy = truthyReturn;
+    truthyReturn = truthy;
+    try {
+      const body = fnNode.body;
+      if (ts.isBlock(body)) {
+        callback.body = body.statements.flatMap(statement => statementsIr(statement, scope, result));
+      } else if (isVoid) {
+        callback.body = updateIr(body, scope);
+      } else {
+        callback.body = [{ kind: 'return', value: callbackReturn(body, scope, result) }];
+      }
+    } finally {
+      truthyReturn = savedTruthy;
+    }
+    return callback;
+  }
+  function callbackReturn(node, locals, result) {
+    if (truthyReturn) {
+      const test = condition(node, locals);
+      if (test.type !== 'bool') fail(node, 'callback result must be usable as a condition');
+      return test.ir;
+    }
+    return coerce(owned(expression(node, locals), node), result, node);
+  }
+
   function builtinCall(node, locals) {
     const target = node.expression;
     const args = () => node.arguments.map(arg => expression(arg, locals));
@@ -1640,7 +1742,15 @@ export function analyzeSource(source, program, project, { allowPackages = [] } =
       ensureModifiers(node, []);
       return declarationsIr(node.declarationList, locals);
     }
-    if (ts.isExpressionStatement(node)) return updateIr(node.expression, locals, node);
+    if (ts.isExpressionStatement(node)) {
+      const call = stripParens(node.expression);
+      if (ts.isCallExpression(call) && ts.isPropertyAccessExpression(call.expression)
+          && call.expression.name.text === 'forEach') {
+        const lowered = callbackCall(call, locals);
+        if (lowered) return [lowered.ir];
+      }
+      return updateIr(node.expression, locals, node);
+    }
     if (ts.isForStatement(node)) {
       const scope = new Map(locals);
       const init = !node.initializer ? []
@@ -1687,6 +1797,7 @@ export function analyzeSource(source, program, project, { allowPackages = [] } =
         if (!definedOf(result)) fail(node, 'expected a return value');
         return [{ kind: 'return', value: { kind: 'undefined', type: result } }];
       }
+      if (truthyReturn) return [{ kind: 'return', value: callbackReturn(node.expression, locals, result) }];
       return [{ kind: 'return', value: coerce(expression(node.expression, locals), result, node.expression) }];
     }
     if (ts.isIfStatement(node)) {

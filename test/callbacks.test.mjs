@@ -1,0 +1,132 @@
+import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { createRequire } from 'node:module';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { test } from 'node:test';
+import { build } from 'esbuild';
+
+const cli = fileURLToPath(new URL('../bin/ts-to-rust.mjs', import.meta.url));
+const require = createRequire(import.meta.url);
+const TSCONFIG = JSON.stringify({ compilerOptions: { strict: true, noUncheckedIndexedAccess: true,
+  exactOptionalPropertyTypes: true, target: 'ES2022', module: 'ESNext', moduleResolution: 'Bundler' }, include: ['*.ts'] });
+
+function workspace(t) {
+  const root = mkdtempSync(join(tmpdir(), 'ts-rust-callbacks-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const run = (command, args) => {
+    const result = spawnSync(command, args, { cwd: root, encoding: 'utf8', timeout: 120_000, windowsHide: true });
+    assert.ifError(result.error);
+    return result;
+  };
+  const write = (path, text) => writeFileSync(join(root, path), text);
+  write('tsconfig.json', TSCONFIG);
+  const compile = () => {
+    const emitter = process.env.TS_TO_RUST_TEST_EMITTER;
+    return run(process.execPath, [cli, '--project', 'tsconfig.json', '--input', 'entry.ts', '--output', 'generated.rs',
+      ...(emitter ? ['--emitter', emitter] : [])]);
+  };
+  return { root, run, write, compile };
+}
+
+function success({ status, stdout, stderr }) {
+  assert.equal(status, 0, stderr || stdout);
+  return stdout.trim();
+}
+
+const SOURCE = `
+interface Gd { name: string; formula: string; args: string[] }
+function g(line: string): Gd {
+  const [name, ...rest] = line.trim().split(/\s+/);
+  return { name: name!, formula: rest.join(' '), args: rest.slice(1) };
+}
+function check(n: number): number {
+  if (n > 100) throw new RangeError('too big ' + n);
+  return n;
+}
+export function demo(lines: string[], limit: number): string {
+  const gds = lines.map(g);
+  const names = gds.map(d => d.name);
+  const lengths = gds.map((d, i) => d.args.length * 10 + i);
+  const long = gds.filter(d => d.args.length > 1);
+  const anyEmpty = gds.some(d => d.formula === '');
+  const allNamed = names.every(n => n.length > 0);
+  const found = gds.find(d => d.name === 'b');
+  const where = names.findIndex(n => n === 'c');
+  const total = lengths.reduce((sum, n) => sum + check(n * limit), 0);
+  const flat = gds.flatMap(d => d.args);
+  let count = 0;
+  gds.forEach((d, i) => {
+    if (d.args.length === 0) return;
+    count += i;
+  });
+  const truthy = names.filter(n => n.length);
+  const joined = gds.reduce((acc: string[], d) => { acc.push(d.name.toUpperCase()); return acc; }, []);
+  return names.join(',') + '|' + lengths.join(',') + '|' + long.length + '|' + anyEmpty + allNamed
+    + '|' + (found === undefined ? '-' : found.formula) + '|' + where + '|' + total + '|' + flat.join('/') + '|' + count
+    + '|' + truthy.length + '|' + joined.join('');
+}
+
+export function nested(rows: number[][]): number {
+  return rows.map(row => row.filter(n => n % 2 === 0).reduce((a, n) => a + n, 0))
+    .reduce((a, n, i) => a + n * (i + 1), 0);
+}
+export function early(values: number[]): string {
+  return values.map(v => {
+    if (v < 0) return 'neg';
+    for (const k of [1, 2, 3]) {
+      if (v === k) return 'small' + k;
+    }
+    return 'big';
+  }).join(',');
+}
+`;
+
+const CASES = [[['a x y', 'b f 1 2', '', 'c q'], 1], [['b 1', 'c'], 50], [['a 1 2', 'b 3'], 50], [[], 1]];
+
+test('array callback methods match JavaScript', async t => {
+  const { root, run, write, compile } = workspace(t);
+  write('entry.ts', SOURCE);
+  await build({ absWorkingDir: root, entryPoints: ['entry.ts'], outfile: 'bundle.cjs',
+    bundle: true, platform: 'node', format: 'cjs', logLevel: 'silent' });
+  const js = require(join(root, 'bundle.cjs'));
+  const outcome = f => { try { return f(); } catch (error) { return 'err ' + String(error); } };
+  const lines = CASES.map(([input, limit]) => outcome(() => js.demo(input, limit)));
+  const rows = [[[1, 2, 3, 4], [], [6, 7, 8]], [[2], [4], [6]]];
+  lines.push(...rows.map(r => String(js.nested(r))));
+  lines.push(js.early([-1, 2, 9, 3, 1]));
+  success(compile());
+  write('main.rs', [
+    '#[allow(dead_code, unused_imports)]',
+    'mod generated;',
+    'fn t(s: &str) -> Vec<u16> { s.encode_utf16().collect() }',
+    'fn main() {',
+    ...CASES.map(([input, limit]) => `    match generated::demo(&[${input.map(s => `t(${JSON.stringify(s)})`).join(', ')}], ${limit}.0) {
+        Ok(v) => println!("{}", String::from_utf16(&v).unwrap()),
+        Err(e) => println!("err {e}"),
+    }`),
+    ...rows.map(r => `    println!("{}", generated::nested(&[${r.map(row => `vec![${row.map(n => n + '.0').join(', ')}]`).join(', ')}]));`),
+    '    println!("{}", String::from_utf16(&generated::early(&[-1.0, 2.0, 9.0, 3.0, 1.0])).unwrap());',
+    '}',
+  ].join('\n'));
+  const executable = join(root, process.platform === 'win32' ? 'main.exe' : 'main');
+  success(run('clippy-driver', ['--edition=2024', '-Dwarnings', 'main.rs', '-o', executable]));
+  assert.deepEqual(success(run(executable, [])).split(/\r?\n/u), lines);
+});
+
+test('callbacks fail closed where JavaScript semantics would differ', t => {
+  const { write, compile } = workspace(t);
+  for (const [source, message] of [
+    ['function two(a: number, b: number): number { return a + b; }\nexport function f(xs: number[]): number { return xs.map(two).length; }', /exactly 1 parameter/u],
+    ['export function f(xs: number[]): number { return xs.map((x, i, all) => x + all.length).length; }', /array argument/u],
+    ['export function f(): number { const xs = [1]; xs.forEach(x => { xs.push(x); }); return xs.length; }', /cannot change the array/u],
+    ['export function f(xs: number[]): number { return xs.map(x => x, null).length; }', /thisArg/u],
+  ]) {
+    write('entry.ts', source);
+    const result = compile();
+    assert.notEqual(result.status, 0, source);
+    assert.match(result.stderr, message, source);
+  }
+});
