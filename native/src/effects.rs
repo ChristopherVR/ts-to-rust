@@ -273,6 +273,57 @@ impl<'a> Effects<'a> {
                     self.target(target);
                     self.expression(value);
                 }
+                Stmt::TypedSet {
+                    name, index, value, ..
+                }
+                | Stmt::ArraySet {
+                    name, index, value, ..
+                } => {
+                    self.names.insert(name);
+                    self.assigned.insert(name);
+                    self.expression(index);
+                    self.expression(value);
+                }
+                Stmt::TypedCopy {
+                    name,
+                    source,
+                    offset,
+                } => {
+                    self.names.insert(name);
+                    self.assigned.insert(name);
+                    self.expression(source);
+                    if let Some(offset) = offset {
+                        self.expression(offset);
+                    }
+                }
+                Stmt::TypedFill {
+                    name,
+                    value,
+                    start,
+                    end,
+                } => {
+                    self.names.insert(name);
+                    self.assigned.insert(name);
+                    self.expression(value);
+                    for bound in [start, end].into_iter().flatten() {
+                        self.expression(bound);
+                    }
+                }
+                Stmt::DataViewWrite {
+                    name,
+                    index,
+                    value,
+                    little,
+                    ..
+                } => {
+                    self.fatal = true;
+                    self.data_view = true;
+                    self.names.insert(name);
+                    self.assigned.insert(name);
+                    self.expression(index);
+                    self.expression(value);
+                    self.expression(little);
+                }
             }
         }
     }
@@ -540,7 +591,21 @@ impl<'a> Effects<'a> {
             | Expr::MatchGroup { input: value, .. }
             | Expr::DictValues { input: value }
             | Expr::ByteLength { input: value }
+            | Expr::ByteView { input: value }
+            | Expr::BufferView { input: value }
+            | Expr::TextEncode { input: value }
+            | Expr::BigIntFrom { value }
+            | Expr::BigIntNumber { value }
             | Expr::TextLength { input: value } => self.expression(value),
+            Expr::TypedAt { input, index } => {
+                self.expression(input);
+                self.expression(index);
+            }
+            Expr::TypedNew { length, source, .. } => {
+                for value in [length, source].into_iter().flatten() {
+                    self.expression(value);
+                }
+            }
             Expr::Increment { name, .. } => {
                 self.names.insert(name);
                 self.assigned.insert(name);

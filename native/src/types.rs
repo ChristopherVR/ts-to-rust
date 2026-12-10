@@ -5,8 +5,10 @@
 //! `array:bool`, `array:text`), and the generic forms `array<T>`, `optional<T>`,
 //! `record<Name>`, `dict<T>`, `map<K,V>` and `set<K>` (keys are `f64`, `bool` or `text`),
 //! function types `fn<R;P1;P2>` (result first, then the parameters), and `class<Root>`: a
-//! shared handle to an object of any class in the hierarchy rooted at `Root`. Equal spellings
-//! and shorthands intern to the same id.
+//! shared handle to an object of any class in the hierarchy rooted at `Root`; `typed<K>` (an
+//! owned `Uint8Array`, `Uint32Array` or `Int32Array` for `K` = `u8`, `u32`, `i32`, or the bytes
+//! of an owned `DataView` for `view`) and `bigint` (`i128`). Equal spellings and shorthands
+//! intern to the same id.
 
 use serde::{Deserialize, Deserializer};
 use std::fmt;
@@ -35,6 +37,32 @@ enum Def {
     Fn(Vec<Scalar>, Scalar),
     /// A shared handle to a class instance, named by the root of its hierarchy.
     Class(String),
+    /// An owned typed array (`Uint8Array`, `Uint32Array`, `Int32Array`), or the owned bytes
+    /// of a `DataView` over its own whole buffer.
+    Typed(Typed),
+    /// A JavaScript `bigint` within the range of `i128`.
+    BigInt,
+}
+
+/// The element kind of an owned typed array.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum Typed {
+    U8,
+    U32,
+    I32,
+    /// The bytes a `DataView` covers (all of its own buffer).
+    View,
+}
+
+impl Typed {
+    /// The Rust element type.
+    pub(crate) fn rust(self) -> &'static str {
+        match self {
+            Self::U8 | Self::View => "u8",
+            Self::U32 => "u32",
+            Self::I32 => "i32",
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
@@ -99,6 +127,27 @@ impl Scalar {
         }
     }
 
+    /// The element kind of an owned typed array.
+    pub(crate) fn typed(self) -> Option<Typed> {
+        match self.def() {
+            Def::Typed(kind) => Some(kind),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn typed_of(kind: Typed) -> Self {
+        Self::intern(Def::Typed(kind))
+    }
+
+    pub(crate) fn bigint() -> Self {
+        Self::intern(Def::BigInt)
+    }
+
+    /// Arrays and typed arrays: values borrowed as Rust slices.
+    pub(crate) fn is_sequence(self) -> bool {
+        matches!(self.def(), Def::Array(_) | Def::Typed(_))
+    }
+
     pub(crate) fn is_match(self) -> bool {
         matches!(self.def(), Def::Match)
     }
@@ -158,7 +207,13 @@ impl Scalar {
     pub(crate) fn is_composite(self) -> bool {
         matches!(
             self.def(),
-            Def::Array(_) | Def::Dict(_) | Def::Map(..) | Def::Set(_) | Def::Record(_) | Def::Match
+            Def::Array(_)
+                | Def::Dict(_)
+                | Def::Map(..)
+                | Def::Set(_)
+                | Def::Record(_)
+                | Def::Match
+                | Def::Typed(_)
         )
     }
 
@@ -166,7 +221,7 @@ impl Scalar {
     pub(crate) fn is_collection(self) -> bool {
         matches!(
             self.def(),
-            Def::Array(_) | Def::Dict(_) | Def::Map(..) | Def::Set(_)
+            Def::Array(_) | Def::Dict(_) | Def::Map(..) | Def::Set(_) | Def::Typed(_)
         )
     }
 
@@ -278,7 +333,13 @@ impl Scalar {
     pub(crate) fn is_owned(self) -> bool {
         !matches!(
             self.def(),
-            Def::F64 | Def::Bool | Def::Bytes | Def::DataView | Def::Void | Def::Fn(..)
+            Def::F64
+                | Def::Bool
+                | Def::Bytes
+                | Def::DataView
+                | Def::Void
+                | Def::Fn(..)
+                | Def::BigInt
         ) && self != Self::OptionalNumber
             && self.defined() != Some(Self::Bool)
     }
@@ -287,6 +348,7 @@ impl Scalar {
     pub(crate) fn parameter(self) -> String {
         match self.def() {
             Def::Array(element) => format!("&[{element}]"),
+            Def::Typed(kind) => format!("&[{}]", kind.rust()),
             Def::Record(name) | Def::Class(name) => format!("&{name}"),
             Def::Dict(value) => format!("&self::__tsr_dict::Dict<{value}>"),
             Def::Match => "&self::__tsr_regex::Match".to_owned(),
@@ -312,6 +374,11 @@ impl Scalar {
             "array:bool" => Self::BoolArray,
             "array:text" => Self::TextArray,
             "match" => Self::intern(Def::Match),
+            "bigint" => Self::intern(Def::BigInt),
+            "typed<u8>" => Self::typed_of(Typed::U8),
+            "typed<u32>" => Self::typed_of(Typed::U32),
+            "typed<i32>" => Self::typed_of(Typed::I32),
+            "typed<view>" => Self::typed_of(Typed::View),
             "void" => Self::Void,
             _ => {
                 let inner = |prefix: &str| {
@@ -381,6 +448,8 @@ impl fmt::Display for Scalar {
             Def::Match => f.write_str("self::__tsr_regex::Match"),
             Def::Void => f.write_str("()"),
             Def::Fn(..) => write!(f, "fn{}", self.callable(None).expect("function type")),
+            Def::Typed(kind) => write!(f, "::std::vec::Vec<{}>", kind.rust()),
+            Def::BigInt => f.write_str("i128"),
         }
     }
 }

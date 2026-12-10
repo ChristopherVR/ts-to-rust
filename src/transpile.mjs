@@ -39,7 +39,13 @@ const mapOf = type => /^map<(f64|bool|text),(.*)>$/u.exec(type ?? '')?.slice(1);
 const setOf = type => /^set<(f64|bool|text)>$/u.exec(type ?? '')?.[1];
 const keyOf = type => mapOf(type)?.[0] ?? setOf(type);
 const COLLECTIONS = new Set(['Map', 'ReadonlyMap', 'Set', 'ReadonlySet']);
-const isCollection = type => Boolean(elementOf(type) || dictOf(type) || keyOf(type));
+// `typed<u8>`, `typed<u32>`, `typed<i32>`: owned typed arrays (a Rust `Vec`); `typed<view>`: the
+// owned bytes of a DataView over its own whole buffer. A borrowed Uint8Array is `bytes`.
+const typedOf = type => /^typed<(u8|u32|i32|view)>$/u.exec(type ?? '')?.[1];
+const TYPED_ARRAYS = new Map([['Uint8Array', 'u8'], ['Uint32Array', 'u32'], ['Int32Array', 'i32']]);
+const isCollection = type => Boolean(elementOf(type) || dictOf(type) || keyOf(type) || typedOf(type));
+// An owned typed array with numeric elements (not a DataView's bytes).
+const numericTyped = type => ['u8', 'u32', 'i32'].includes(typedOf(type));
 // A dictionary read: a missing key and a stored `undefined` are both `undefined`.
 const dictRead = type => definedOf(dictOf(type)) ? dictOf(type) : optionalOf(dictOf(type));
 // `fn<R;P1;P2>`: a function value's result and parameter types.
@@ -180,6 +186,8 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
   const mutatedParams = new Map();
   const changingParams = new Set();
   const decoders = new Map();
+  // `TextEncoder` bindings (module constants and locals): they have no Rust value.
+  const encoders = new Set();
   // Classes (see the Classes section below).
   const classBySymbol = new Map();
   const classList = [];
@@ -297,7 +305,7 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
         recordsByType.delete(type);
         return undefined;
       }
-      let field = valueType(checker.getTypeOfSymbol(property));
+      let field = ownedType(checker.getTypeOfSymbol(property));
       if (field && property.flags & ts.SymbolFlags.Optional && !definedOf(field)) field = optionalOf(field);
       if (!field || field === 'bytes' || field === 'dataview' || hasFn(field)) {
         recordsByType.delete(type);
@@ -399,6 +407,19 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
     return name && recordList.find(record => record.name === name).fields;
   }
 
+  // Whether `valueType` gives owned bytes (`typed<u8>`, `typed<view>`) for a Uint8Array or
+  // DataView: results, record fields and other values that keep them.
+  let ownedBytes = false;
+  function ownedType(type) {
+    const saved = ownedBytes;
+    ownedBytes = true;
+    try {
+      return valueType(type);
+    } finally {
+      ownedBytes = saved;
+    }
+  }
+
   // The compiler type of a checked TypeScript type, or undefined when it has none.
   function valueType(type) {
     const F = ts.TypeFlags;
@@ -498,8 +519,15 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
       return 'match';
     }
     const bytes = type.symbol?.name;
-    if ((bytes === 'Uint8Array' || bytes === 'DataView') && type.symbol.declarations?.every(
-      decl => program.isSourceFileDefaultLibrary(decl.getSourceFile()))) return bytes === 'DataView' ? 'dataview' : 'bytes';
+    if ((bytes === 'Uint8Array' || bytes === 'DataView' || TYPED_ARRAYS.has(bytes)) && type.symbol.declarations?.every(
+      decl => program.isSourceFileDefaultLibrary(decl.getSourceFile()))) {
+      // A Uint8Array or DataView a value owns (a result, a record field) is owned bytes; a
+      // parameter borrows a read-only view.
+      if (bytes === 'DataView') return ownedBytes ? 'typed<view>' : 'dataview';
+      if (bytes === 'Uint8Array' && !ownedBytes) return 'bytes';
+      return `typed<${TYPED_ARRAYS.get(bytes)}>`;
+    }
+    if (type.flags & F.BigIntLike) return 'bigint';
     if (type.flags & F.Object && type.getCallSignatures().length && !type.getConstructSignatures().length
         && !checker.getPropertiesOfType(type).length && !indexes.length) {
       return functionType(type);
@@ -519,6 +547,11 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
   // optional, or `undefined` into an optional.
   function coerce(value, target, node) {
     if (value.type === target) return value.ir;
+    // Owned bytes lend a read-only view (a Uint8Array, or the DataView over its buffer).
+    if (target === 'bytes' && value.type === 'typed<u8>') return { kind: 'byteview', input: value.ir };
+    if (target === 'dataview' && (value.type === 'typed<u8>' || value.type === 'typed<view>')) {
+      return { kind: 'dataview', input: { kind: 'byteview', input: value.ir } };
+    }
     if (value.type === 'undefined' && definedOf(target)) return { kind: 'undefined', type: target };
     if (definedOf(target) === value.type) return { kind: 'some', value: value.ir };
     fail(node, `expected ${target}, got ${value.type === 'undefined' ? 'undefined' : value.type}`);
@@ -710,7 +743,7 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
     });
     const signature = checker.getSignatureFromDeclaration(implementation);
     const returned = signature && checker.getReturnTypeOfSignature(signature);
-    const result = returned && (returned.flags & ts.TypeFlags.Void ? 'void' : valueType(returned));
+    const result = returned && (returned.flags & ts.TypeFlags.Void ? 'void' : ownedType(returned));
     if (hasFn(result)) fail(implementation.type ?? implementation, 'returning a function value (closure) is unsupported');
     if (!result || result === 'bytes' || result === 'dataview') {
       fail(implementation.type ?? implementation, 'unsupported result type: ' + (returned ? typeName(returned) : 'unknown'));
@@ -812,6 +845,9 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
     } finally {
       typeSubst = saved;
     }
+    for (const index of mutatedParams.get(implementation) ?? []) {
+      if (signature.params[index] === 'bytes') signature.params[index] = 'typed<u8>';
+    }
     const key = JSON.stringify([signature.params, signature.result]);
     let instance = fn.instances.get(key);
     if (!instance) {
@@ -878,6 +914,13 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
           if (declaration.initializer && ts.isArrowFunction(declaration.initializer)) {
             if (declaration.type) fail(declaration, 'annotate the arrow parameters and return type directly');
             declareCallable(declaration, declaration.name, declaration.initializer, index, publicBinding);
+            continue;
+          }
+          if (isEncoder(declaration.initializer)) {
+            if (hasExport || exportedBinding === checker.getSymbolAtLocation(declaration.name)) {
+              fail(declaration, 'TextEncoder objects must remain private');
+            }
+            encoders.add(checker.getSymbolAtLocation(declaration.name));
             continue;
           }
           if (isDecoder(declaration.initializer)) {
@@ -1152,6 +1195,9 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
         if (tupleElement(node)) return { type: elementOf(input.type), ir: { kind: 'unwrap', value: read } };
         return { type: optionalOf(elementOf(input.type)), ir: read };
       }
+      if (index.type === 'f64' && numericTyped(input.type)) {
+        return { type: 'optionalnumber', ir: { kind: 'typedat', input: input.ir, index: index.ir } };
+      }
       if (input.type !== 'bytes' || index.type !== 'f64') fail(node, 'expected a Uint8Array and a numeric index');
       return { type: 'optionalnumber', ir: { kind: 'byteat', input: input.ir, index: index.ir } };
     }
@@ -1170,34 +1216,7 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
       }
       if (!elementOf(type)) type = valueType(checker.getTypeAtLocation(node));
       if (!elementOf(type)) fail(node, 'array literal needs a supported element type; annotate it');
-      const element = elementOf(type);
-      if (node.elements.some(ts.isSpreadElement)) {
-        // `[a, ...b, c]`: consecutive plain items form literal parts between the spread arrays.
-        const parts = [];
-        let pending = [];
-        const flush = () => {
-          if (pending.length) parts.push({ kind: 'arrayliteral', type, items: pending });
-          pending = [];
-        };
-        for (const item of node.elements) {
-          if (ts.isOmittedExpression(item)) fail(item, 'array holes are unsupported');
-          if (ts.isSpreadElement(item)) {
-            flush();
-            const part = iterableArray(item.expression, locals);
-            if (part.type !== type) fail(item, `spread of ${part.type} into ${type} is unsupported`);
-            parts.push(part.ir);
-          } else {
-            pending.push(coerce(owned(expression(item, locals), item), element, item));
-          }
-        }
-        flush();
-        return { type, ir: { kind: 'arrayconcat', type, parts } };
-      }
-      const items = node.elements.map(item => {
-        if (ts.isOmittedExpression(item)) fail(item, 'array holes are unsupported');
-        return coerce(owned(expression(item, locals), item), element, item);
-      });
-      return { type, ir: { kind: 'arrayliteral', type, items } };
+      return { type, ir: arrayElements(node.elements, type, locals) };
     }
     if (ts.isNonNullExpression(node)) {
       const value = expression(node.expression, locals);
@@ -1377,7 +1396,21 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
       if (input.type === 'bytes' || input.type === 'text') {
         return { type: 'f64', ir: { kind: input.type === 'bytes' ? 'bytelength' : 'textlength', input: input.ir } };
       }
-      if (elementOf(input.type)) return { type: 'f64', ir: { kind: 'arraylength', input: input.ir } };
+      if (elementOf(input.type) || numericTyped(input.type)) return { type: 'f64', ir: { kind: 'arraylength', input: input.ir } };
+    }
+    if (ts.isPropertyAccessExpression(node) && node.name.text === 'byteLength' && !q(node)
+        && !symbols.has(targetSymbol(node))) {
+      const input = expression(node.expression, locals);
+      if (input.type === 'bytes' || input.type === 'dataview') {
+        const bytes = input.type === 'dataview' && input.ir.kind === 'dataview' ? input.ir.input : input.ir;
+        if (input.type === 'dataview' && input.ir.kind !== 'dataview') fail(node, 'byteLength of a DataView parameter is unsupported');
+        return { type: 'f64', ir: { kind: 'bytelength', input: bytes } };
+      }
+      if (typedOf(input.type)) {
+        const length = { kind: 'arraylength', input: input.ir };
+        return { type: 'f64', ir: ['u8', 'view'].includes(typedOf(input.type)) ? length
+          : { kind: 'binary', op: '*', left: length, right: { kind: 'literal', type: 'f64', value: '4' } } };
+      }
     }
     if (ts.isIdentifier(node) && (node.text === 'NaN' || node.text === 'Infinity') && builtin(node)) {
       return { type: 'f64', ir: numberIr('f64', node.text) };
@@ -1385,6 +1418,7 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
     if (ts.isIdentifier(node) || ts.isPropertyAccessExpression(node)) {
       const symbol = targetSymbol(node);
       const local = locals.get(symbol);
+      if (local?.viewOf) return viewValue(local);
       if (local) {
         const read = { type: local.type, ir: { kind: 'variable', name: local.name } };
         // TypeScript proved this read of an optional local is defined (for example after an
@@ -1415,10 +1449,24 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
         && ['Map', 'Set', 'WeakMap', 'WeakSet'].includes(node.expression.text)) {
       return newCollection(node, locals);
     }
+    if (ts.isNewExpression(node) && ts.isIdentifier(node.expression) && builtin(node.expression)
+        && TYPED_ARRAYS.has(node.expression.text)) {
+      return newTyped(node, locals);
+    }
+    if (ts.isBigIntLiteral(node)) {
+      return { type: 'bigint', ir: { kind: 'literal', type: 'bigint', value: BigInt(node.text.slice(0, -1).replaceAll('_', '')).toString() } };
+    }
     if (ts.isNewExpression(node) && ts.isIdentifier(node.expression)
         && node.expression.text === 'DataView' && builtin(node.expression)) {
       const args = node.arguments ?? [];
       const properties = ['buffer', 'byteOffset', 'byteLength'];
+      if (args.length === 1 && ts.isPropertyAccessExpression(args[0]) && !q(args[0]) && args[0].name.text === 'buffer'
+          && ts.isIdentifier(args[0].expression)) {
+        // The whole buffer of an owned Uint8Array is exactly its bytes.
+        const input = expression(args[0].expression, locals);
+        if (input.type !== 'typed<u8>') fail(node, 'new DataView(x.buffer) requires an owned Uint8Array (a borrowed one may be a window of a larger buffer)');
+        return { type: 'dataview', ir: { kind: 'dataview', input: { kind: 'byteview', input: input.ir } } };
+      }
       if (node.typeArguments || args.length !== properties.length ||
           args.some((arg, index) => !ts.isPropertyAccessExpression(arg) || q(arg) ||
              arg.name.text !== properties[index] || !ts.isIdentifier(arg.expression))) {
@@ -1429,6 +1477,7 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
       if (!symbol || args.some(arg => checker.getSymbolAtLocation(arg.expression) !== symbol))
         fail(node, 'DataView requires properties from the same Uint8Array');
       const input = expression(inputNode, locals);
+      if (input.type === 'typed<u8>') return { type: 'dataview', ir: { kind: 'dataview', input: { kind: 'byteview', input: input.ir } } };
       if (input.type !== 'bytes') fail(inputNode, 'DataView requires a Uint8Array');
       return { type: 'dataview', ir: { kind: 'dataview', input: input.ir } };
     }
@@ -1507,6 +1556,8 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
       if (operator === K.PlusToken && (left.type === 'text' || right.type === 'text')) {
         return { type: 'text', ir: { kind: 'textconcat', left: toText(left, node.left), right: toText(right, node.right) } };
       }
+      if (arithmetic.has(operator) && left.type === 'bigint') return pair(left, right, 'bigint', arithmetic.get(operator));
+      if (comparison.has(operator) && left.type === 'bigint') return pair(left, right, 'bigint', comparison.get(operator), 'bool');
       if (arithmetic.has(operator)) return pair(left, right, 'f64', arithmetic.get(operator));
       if (operator === K.AsteriskAsteriskToken) {
         if (left.type !== 'f64' || right.type !== 'f64') fail(node, 'unsupported operand types for **');
@@ -1575,6 +1626,25 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
         fail(node, 'optional and generic calls are not supported');
       }
       const target = node.expression;
+      if (ts.isPropertyAccessExpression(target) && !q(target) && target.name.text === 'encode'
+          && (isEncoder(target.expression) || ts.isIdentifier(stripParens(target.expression))
+            && encoders.has(checker.getSymbolAtLocation(stripParens(target.expression))))) {
+        if (node.arguments.length !== 1) fail(node, 'TextEncoder.encode takes one string');
+        const input = expression(node.arguments[0], locals);
+        if (input.type !== 'text') fail(node.arguments[0], 'TextEncoder.encode takes a string');
+        return { type: 'typed<u8>', ir: { kind: 'textencode', input: input.ir } };
+      }
+      if (ts.isIdentifier(target) && (target.text === 'BigInt' || target.text === 'Number') && builtin(target)
+          && node.arguments.length === 1) {
+        const value = expression(node.arguments[0], locals);
+        if (target.text === 'BigInt' && value.type === 'f64') {
+          if (insideCaughtBlock(node)) fail(node, 'BigInt(number) inside a try block with a catch clause is unsupported');
+          return { type: 'bigint', ir: { kind: 'bigintfrom', value: value.ir } };
+        }
+        if (value.type === 'bigint') {
+          return target.text === 'BigInt' ? value : { type: 'f64', ir: { kind: 'bigintnumber', value: value.ir } };
+        }
+      }
       if (ts.isPropertyAccessExpression(target) && !q(target) && target.name.text === 'decode') {
         const receiver = target.expression;
         const decoder = isDecoder(receiver) ? decoderConfig(receiver)
@@ -1610,7 +1680,8 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
         const receiver = target.expression;
         const getter = /^get(Uint|Int)(8|16|32)$/u.exec(name);
         if (getter) {
-          const input = expression(receiver, locals);
+          let input = expression(receiver, locals);
+          if (input.type === 'typed<view>') input = { type: 'dataview', ir: coerce(input, 'dataview', receiver) };
           const width = Number(getter[2]) / 8;
           if (input.type !== 'dataview' || args.length > (width === 1 ? 1 : 2) ||
               (args[0] && args[0].type !== 'f64') || (args[1] && args[1].type !== 'bool'))
@@ -1625,7 +1696,8 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
           return { type: 'text', ir: { kind: 'textfromcodes', args: args.map(arg => arg.ir) } };
         }
         if (name === 'subarray') {
-          const input = expression(receiver, locals);
+          let input = expression(receiver, locals);
+          if (input.type === 'typed<u8>') input = { type: 'bytes', ir: coerce(input, 'bytes', receiver) };
           if (input.type !== 'bytes' || args.length > 2 || args.some(arg => arg.type !== 'f64'))
             fail(node, 'Uint8Array.subarray requires up to two numeric arguments');
           return { type: 'bytes', ir: { kind: 'bytesubarray', input: input.ir, args: args.map(arg => arg.ir) } };
@@ -1705,7 +1777,7 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
         argNodes.forEach((other, position) => {
           if (position === index) return;
           (function scan(child) {
-            if (ts.isIdentifier(child) && checker.getSymbolAtLocation(child) === symbol) {
+            if (ts.isIdentifier(child) && checker.getSymbolAtLocation(child) === symbol && !copyingRead(child)) {
               fail(other, 'an array passed to be changed cannot also be used in another argument');
             }
             ts.forEachChild(child, scan);
@@ -1724,6 +1796,38 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
     });
     checkClosureArguments(node, args, locals);
     return ir;
+  }
+
+  // The IR of an array of `type` from literal elements, which may include spreads.
+  function arrayElements(elements, type, locals) {
+    const element = elementOf(type);
+    if (elements.some(ts.isSpreadElement)) {
+      // `[a, ...b, c]`: consecutive plain items form literal parts between the spread arrays.
+      const parts = [];
+      let pending = [];
+      const flush = () => {
+        if (pending.length) parts.push({ kind: 'arrayliteral', type, items: pending });
+        pending = [];
+      };
+      for (const item of elements) {
+        if (ts.isOmittedExpression(item)) fail(item, 'array holes are unsupported');
+        if (ts.isSpreadElement(item)) {
+          flush();
+          const part = iterableArray(item.expression, locals);
+          if (part.type !== type) fail(item, `spread of ${part.type} into ${type} is unsupported`);
+          parts.push(part.ir);
+        } else {
+          pending.push(coerce(owned(expression(item, locals), item), element, item));
+        }
+      }
+      flush();
+      return { kind: 'arrayconcat', type, parts };
+    }
+    const items = elements.map(item => {
+      if (ts.isOmittedExpression(item)) fail(item, 'array holes are unsupported');
+      return coerce(owned(expression(item, locals), item), element, item);
+    });
+    return { kind: 'arrayliteral', type, items };
   }
 
   // The compiler type of a Map or Set expression, or undefined.
@@ -2248,7 +2352,7 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
       params.push(value);
     }
     const returned = checker.getReturnTypeOfSignature(signature);
-    const result = returned.flags & ts.TypeFlags.Void ? 'void' : valueType(returned);
+    const result = returned.flags & ts.TypeFlags.Void ? 'void' : ownedType(returned);
     if (!result || hasFn(result) || result === 'bytes' || result === 'dataview') return undefined;
     return `fn<${[result, ...params].join(';')}>`;
   }
@@ -2564,6 +2668,19 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
       if (definedOf(elementOf(local.type))) fail(node, 'pop of optional elements is unsupported');
       return { type: optionalOf(elementOf(local.type)), ir: { kind: 'arraypop', name: local.name } };
     }
+    if (name === 'slice' && node.arguments.length <= 2 && (receiverType === 'bytes' || numericTyped(receiverType))) {
+      // A copy: a borrowed Uint8Array's window copied out, or an owned typed array's slice.
+      const input = expression(target.expression, locals);
+      const bounds = expectTypes(args(), ['f64', 'f64']);
+      if (input.type === 'bytes') {
+        return { type: 'typed<u8>', ir: { kind: 'typednew', type: 'typed<u8>', source: { kind: 'bytesubarray', input: input.ir, args: bounds } } };
+      }
+      if (numericTyped(input.type)) {
+        const ir = { kind: 'arrayslice', input: input.ir, start: bounds[0] ?? { kind: 'literal', type: 'f64', value: '0' } };
+        if (bounds[1]) ir.end = bounds[1];
+        return { type: input.type, ir };
+      }
+    }
     if (elementOf(receiverType) && name === 'slice' && node.arguments.length <= 2) {
       const input = expression(target.expression, locals);
       const [start, end] = expectTypes(args(), ['f64', 'f64']);
@@ -2813,6 +2930,122 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
     return declarations?.length && declarations.every(decl => program.isSourceFileDefaultLibrary(decl.getSourceFile()));
   }
 
+  function isEncoder(node) {
+    node = node && stripParens(node);
+    return Boolean(node) && ts.isNewExpression(node) && ts.isIdentifier(node.expression)
+      && node.expression.text === 'TextEncoder' && builtin(node.expression) && !(node.arguments ?? []).length;
+  }
+
+  // `new Uint8Array(length | array | typedArray)`, and likewise Uint32Array and Int32Array.
+  function newTyped(node, locals) {
+    const type = `typed<${TYPED_ARRAYS.get(node.expression.text)}>`;
+    const args = node.arguments ?? [];
+    if (args.length > 1) fail(node, 'typed arrays over a shared buffer (offset and length arguments) are unsupported');
+    if (!args.length) return { type, ir: { kind: 'typednew', type, length: { kind: 'literal', type: 'f64', value: '0' } } };
+    if (ts.isSpreadElement(args[0])) fail(args[0], 'spread arguments are unsupported');
+    if (checker.getTypeAtLocation(args[0]).flags & ts.TypeFlags.NumberLike) {
+      const length = expression(args[0], locals);
+      if (length.type !== 'f64') fail(args[0], 'a typed array length must be a number');
+      const literal = stripParens(args[0]);
+      if (insideCaughtBlock(node) && !(ts.isNumericLiteral(literal) && Number.isSafeInteger(Number(literal.text)))) {
+        // An invalid length is a RangeError, which the native code raises as a panic.
+        fail(node, 'a computed typed array length inside a try block with a catch clause is unsupported');
+      }
+      return { type, ir: { kind: 'typednew', type, length: length.ir } };
+    }
+    const source = expression(args[0], locals);
+    if (source.type !== arrayOf('f64') && !numericTyped(source.type) && source.type !== 'bytes') {
+      fail(args[0], 'a typed array is built from a length, a number array or another typed array (a buffer would share memory)');
+    }
+    return { type, ir: { kind: 'typednew', type, source: source.ir } };
+  }
+
+  // A `const view = new DataView(bytes.buffer)` local over an owned Uint8Array: the view has no
+  // Rust value of its own; reads and writes go to the bytes it covers (the whole buffer).
+  function viewValue(local) {
+    return { type: 'dataview', ir: { kind: 'dataview', input: { kind: 'byteview', input: { kind: 'variable', name: local.viewOf.name } } } };
+  }
+
+  // The Uint8Array binding `node` is a `const` DataView over (`new DataView(x.buffer, ...)`).
+  // A `new DataView(x.buffer, ...)` expression itself names its bytes too.
+  function viewBacking(node) {
+    node = stripParens(node);
+    let init = node;
+    if (ts.isIdentifier(node)) {
+      const declaration = checker.getSymbolAtLocation(node)?.valueDeclaration;
+      if (!declaration || !ts.isVariableDeclaration(declaration) || !declaration.initializer
+          || !(ts.getCombinedNodeFlags(declaration) & ts.NodeFlags.Const)) return undefined;
+      init = stripParens(declaration.initializer);
+    }
+    if (!ts.isNewExpression(init) || !ts.isIdentifier(init.expression) || init.expression.text !== 'DataView') return undefined;
+    const first = init.arguments?.[0];
+    if (!first || !ts.isPropertyAccessExpression(first) || first.name.text !== 'buffer' || !ts.isIdentifier(first.expression)) {
+      return undefined;
+    }
+    // The bytes must stay the same object for as long as the view is used.
+    const bytes = checker.getSymbolAtLocation(first.expression)?.valueDeclaration;
+    return bytes && (ts.isParameter(bytes) || ts.isVariableDeclaration(bytes) && ts.getCombinedNodeFlags(bytes) & ts.NodeFlags.Const)
+      ? first.expression : undefined;
+  }
+
+  // A call that changes a typed array in place (`x.set(...)`, `x.fill(...)`): the receiver.
+  function typedMutation(node) {
+    if (!ts.isCallExpression(node) || !ts.isPropertyAccessExpression(node.expression)
+        || !['set', 'fill', 'copyWithin', 'reverse', 'sort'].includes(node.expression.name.text)) return undefined;
+    const receiver = stripParens(node.expression.expression);
+    const name = checker.getTypeAtLocation(receiver).symbol?.name;
+    return TYPED_ARRAYS.has(name) ? receiver : undefined;
+  }
+
+  // A DataView setter call (`view.setUint32(...)`): the view.
+  function viewWrite(node) {
+    return ts.isCallExpression(node) && ts.isPropertyAccessExpression(node.expression)
+      && /^set(Big)?(Uint|Int|Float)(8|16|32|64)$/u.test(node.expression.name.text)
+      && checker.getTypeAtLocation(node.expression.expression).symbol?.name === 'DataView'
+      ? stripParens(node.expression.expression) : undefined;
+  }
+
+  // The local a statement changes in place (so it is `mut`): push, keyed writes, typed array
+  // changes, writes through a DataView over it, and Map or Set changes.
+  function changedLocals(node) {
+    const found = [];
+    if (ts.isCallExpression(node) && ts.isPropertyAccessExpression(node.expression)
+        && ['push', 'sort', 'reverse', 'pop'].includes(node.expression.name.text) && ts.isIdentifier(node.expression.expression)) {
+      found.push(node.expression.expression);
+    }
+    if (ts.isBinaryExpression(node) && ts.isAssignmentOperator(node.operatorToken.kind)
+        && (ts.isElementAccessExpression(node.left) || ts.isPropertyAccessExpression(node.left))
+        && ts.isIdentifier(node.left.expression)) {
+      found.push(node.left.expression);
+    }
+    const typed = typedMutation(node);
+    if (typed && ts.isIdentifier(typed)) found.push(typed);
+    const view = viewWrite(node);
+    if (view) found.push(viewBacking(view) ?? view);
+    if (changesMap(node)) found.push(changedMap(node));
+    return found.map(item => checker.getSymbolAtLocation(item)).filter(Boolean);
+  }
+
+  // Whether `symbol` (an owned Uint8Array) may change after `position` in the current function.
+  function changedAfter(symbol, position) {
+    let found = false;
+    (function scan(node) {
+      if (found) return;
+      if (node.pos >= position) {
+        if (changedLocals(node).includes(symbol)) found = true;
+        if (ts.isCallExpression(node)) {
+          const callee = funcs.get(targetSymbol(node.expression));
+          const mutated = callee && mutatedParams.get(callee.declaration);
+          node.arguments.forEach((argument, index) => {
+            if (mutated?.has(index) && ts.isIdentifier(argument) && checker.getSymbolAtLocation(argument) === symbol) found = true;
+          });
+        }
+      }
+      ts.forEachChild(node, scan);
+    })(currentFunction);
+    return found;
+  }
+
   function isDecoder(node) {
     return node && ts.isNewExpression(node) && ts.isIdentifier(node.expression)
       && node.expression.text === 'TextDecoder';
@@ -2932,6 +3165,21 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
         if (mutable) fail(decl, 'a local holding a function must be const');
         return localClosure(decl.name, initializer, locals);
       }
+      if (!mutable && ts.isIdentifier(decl.name) && isEncoder(decl.initializer)) {
+        encoders.add(checker.getSymbolAtLocation(decl.name));
+        return [];
+      }
+      const backing = ts.isIdentifier(decl.name) && viewBacking(decl.name);
+      if (backing && !mutable) {
+        const backingLocal = locals.get(checker.getSymbolAtLocation(backing));
+        if (backingLocal && (backingLocal.type === 'typed<u8>' || backingLocal.type === 'typed<view>') && !backingLocal.viewOf) {
+          // Validate the constructor (it reads the whole buffer of the owned bytes).
+          const view = expression(decl.initializer, locals);
+          if (view.type !== 'dataview') fail(decl, 'unsupported DataView');
+          bindLocal(decl.name, { type: 'dataview', mutable: false, viewOf: backingLocal }, locals);
+          return [];
+        }
+      }
       const expr = expression(decl.initializer, locals);
       if (ts.isArrayBindingPattern(decl.name) && elementOf(expr.type)) return arrayPattern(decl, expr, mutable, locals);
       if (ts.isArrayBindingPattern(decl.name) && tupleOf(expr.type)) return tuplePattern(decl.name, expr, mutable, locals);
@@ -2948,6 +3196,20 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
         });
       }
       if (expr.type === 'bytes' && mutable) fail(decl, 'mutable Uint8Array bindings are not supported');
+      if (expr.type === 'bytes' || expr.type === 'dataview') {
+        // A view of owned bytes borrows them: JavaScript would show later changes through it.
+        const viewed = new Set();
+        (function scan(ir) {
+          if (!ir || typeof ir !== 'object') return;
+          if (ir.kind === 'byteview' && ir.input?.kind === 'variable') viewed.add(ir.input.name);
+          Object.values(ir).forEach(scan);
+        })(expr.ir);
+        for (const [symbol, local] of locals) {
+          if (typeof symbol !== 'symbol' && viewed.has(local.name) && changedAfter(symbol, decl.end)) {
+            fail(decl, 'a view of a typed array that changes later would show the change in JavaScript; copy it with slice()');
+          }
+        }
+      }
       if (expr.type === 'dataview' && mutable) fail(decl, 'mutable DataView bindings are not supported');
       if (isCollection(expr.type)) {
         const init = stripAssertions(decl.initializer);
@@ -3014,6 +3276,10 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
         });
       }
     }
+    if (ts.isCallExpression(update) && ts.isPropertyAccessExpression(update.expression) && !q(update.expression)
+        && !q(update) && (typedMutation(update) || viewWrite(update))) {
+      return typedChange(update, locals);
+    }
     if (ts.isCallExpression(update)) {
       const sorted = sortCall(update, locals, true);
       if (sorted) {
@@ -3062,6 +3328,10 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
           value: coerce(owned(expression(right, locals), right), dictOf(local.type), right) }];
       }
     }
+    if (ts.isElementAccessExpression(left) && !q(left) && assignment.has(operatorToken.kind)) {
+      const changed = elementWrite(left, assignment.get(operatorToken.kind), right, locals);
+      if (changed) return changed;
+    }
     const local = ts.isIdentifier(left) && locals.get(checker.getSymbolAtLocation(left));
     if (operatorToken.kind === K.AsteriskAsteriskEqualsToken && local?.mutable && local.type === 'f64') {
       const exponent = expression(right, locals);
@@ -3077,6 +3347,137 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
       fail(right, 'assignment requires a matching scalar type; arithmetic assignment requires numbers');
     }
     return [{ kind: 'assign', name: local.name, op, value: expr.ir }];
+  }
+
+  // The local (or changed parameter) an in-place change targets, checked for ownership.
+  function changeableLocal(receiver, what, locals) {
+    receiver = stripParens(receiver);
+    const symbol = ts.isIdentifier(receiver) && checker.getSymbolAtLocation(receiver);
+    const local = symbol && locals.get(symbol);
+    if (!local || local.viewOf) return undefined;
+    if (symbols.get(canonical(symbol))?.data) fail(receiver, `module data cannot change (${what})`);
+    if (local.loopBorrow) fail(receiver, `${what}: a value read from another collection cannot change (JavaScript would share it)`);
+    if (local.parameter && !local.changes) fail(receiver, `${what}: a borrowed parameter cannot change; copy it into a local first`);
+    if (iterating.has(symbol)) fail(receiver, `${what}: an array cannot change while for...of iterates it`);
+    return { local, symbol };
+  }
+
+  // `items[i] = value` and `items[i] op= value` on a local array or typed array.
+  function elementWrite(left, op, right, locals) {
+    const receiver = stripParens(left.expression);
+    const symbol = ts.isIdentifier(receiver) && checker.getSymbolAtLocation(receiver);
+    const local = symbol && locals.get(symbol);
+    if (!local || !(elementOf(local.type) || numericTyped(local.type))) return undefined;
+    changeableLocal(receiver, 'element write', locals);
+    if (tupleOf(local.type)) fail(left, 'tuples cannot change');
+    const index = expression(left.argumentExpression, locals);
+    if (index.type !== 'f64') fail(left.argumentExpression, 'element writes need a numeric index');
+    const typed = numericTyped(local.type);
+    const element = typed ? 'f64' : elementOf(local.type);
+    if (op !== '=' && element !== 'f64') fail(left, 'compound element assignment requires numbers');
+    if (!typed && insideCaughtBlock(left)) {
+      // An index that is neither inside the array nor at its end panics, which a catch clause
+      // could otherwise observe.
+      fail(left, 'an array element write inside a try block with a catch clause is unsupported');
+    }
+    if (checker.isTupleType(checker.getNonNullableType(typeAt(left.expression)))) fail(left, 'tuple elements cannot change');
+    for (const part of [left.argumentExpression, right]) {
+      (function scan(node) {
+        if (ts.isIdentifier(node) && checker.getSymbolAtLocation(node) === symbol && isWriteSite(node, local)) {
+          fail(node, 'the array an element write changes cannot also change in its index or value');
+        }
+        ts.forEachChild(node, scan);
+      })(part);
+    }
+    const value = coerce(owned(expression(right, locals), right), element, right);
+    return [{ kind: typed ? 'typedset' : 'arrayset', name: local.name, index: index.ir, op, value }];
+  }
+
+  // `bytes.set(source, offset?)`, `bytes.fill(value, start?, end?)` and DataView setters.
+  function typedChange(update, locals) {
+    const method = update.expression.name.text;
+    const receiver = stripParens(update.expression.expression);
+    const args = update.arguments;
+    if (args.some(ts.isSpreadElement)) fail(update, 'spread arguments are unsupported');
+    let target;
+    {
+      const view = viewWrite(update);
+      if (view) {
+        const symbol = ts.isIdentifier(view) && checker.getSymbolAtLocation(view);
+        const viewLocal = symbol && locals.get(symbol);
+        const inline = ts.isNewExpression(view) && viewBacking(view);
+        if (inline && expression(view, locals).type !== 'dataview') fail(view, 'unsupported DataView');
+        const backing = viewLocal?.viewOf || inline ? viewBacking(view) : view;
+        target = changeableLocal(backing, 'DataView write', locals);
+        if (!target || !['typed<u8>', 'typed<view>'].includes(target.local.type)) {
+          fail(view, 'DataView writes need a DataView over the whole buffer of a local Uint8Array');
+        }
+        const setter = /^set(Big)?(Uint|Int)(8|16|32|64)$/u.exec(method);
+        if (!setter) fail(update, 'floating-point DataView writes are unsupported');
+        const bigint = Boolean(setter[1]);
+        const width = Number(setter[3]) / 8;
+        if (args.length < 2 || args.length > (width === 1 ? 2 : 3)) fail(update, `${method} takes an offset, a value and an optional endianness`);
+        const index = expression(args[0], locals);
+        const value = expression(args[1], locals);
+        const little = args[2] ? expression(args[2], locals) : { type: 'bool', ir: FALSE };
+        if (index.type !== 'f64' || value.type !== (bigint ? 'bigint' : 'f64') || little.type !== 'bool') {
+          fail(update, `${method} takes a numeric offset, a ${bigint ? 'bigint' : 'number'} value and a boolean endianness`);
+        }
+        return [{ kind: 'dataviewwrite', name: target.local.name, index: index.ir, value: value.ir, little: little.ir, width, bigint }];
+      }
+      target = changeableLocal(receiver, method, locals);
+    }
+    if (!target || !numericTyped(target.local.type)) fail(receiver, `${method} changes a typed array in place: use a local typed array or a parameter the function changes`);
+    for (const argument of args) {
+      (function scan(node) {
+        if (ts.isIdentifier(node) && checker.getSymbolAtLocation(node) === target.symbol
+            && !copyingRead(node)) {
+          fail(node, `the typed array ${method} changes can only be read by copying in its arguments`);
+        }
+        ts.forEachChild(node, scan);
+      })(argument);
+    }
+    if (method === 'set') {
+      if (!args.length || args.length > 2) fail(update, 'set takes a source and an optional offset');
+      const source = expression(args[0], locals);
+      if (source.type !== arrayOf('f64') && !numericTyped(source.type) && source.type !== 'bytes') {
+        fail(args[0], 'set copies from a number array or a typed array');
+      }
+      const ir = { kind: 'typedcopy', name: target.local.name, source: source.ir };
+      if (args[1]) {
+        const offset = expression(args[1], locals);
+        if (offset.type !== 'f64') fail(args[1], 'set offset must be a number');
+        ir.offset = offset.ir;
+      }
+      if (insideCaughtBlock(update)) fail(update, 'typed array set (a RangeError when the source does not fit) inside a try block with a catch clause is unsupported');
+      return [ir];
+    }
+    if (method === 'fill') {
+      if (!args.length || args.length > 3) fail(update, 'fill takes a value and optional bounds');
+      const values = args.map(arg => expression(arg, locals));
+      if (values.some(value => value.type !== 'f64')) fail(update, 'fill takes numbers');
+      const ir = { kind: 'typedfill', name: target.local.name, value: values[0].ir };
+      if (values[1]) ir.start = values[1].ir;
+      if (values[2]) ir.end = values[2].ir;
+      return [ir];
+    }
+    fail(update, `typed array ${method} is unsupported`);
+  }
+
+  // A read of a typed array that copies what it reads: `x.slice()`, `x.length`, `x[i]`.
+  function copyingRead(node) {
+    let use = node;
+    while (ts.isParenthesizedExpression(use.parent) || ts.isNonNullExpression(use.parent)) use = use.parent;
+    const parent = use.parent;
+    if (ts.isPropertyAccessExpression(parent) && parent.expression === use) {
+      if (['length', 'byteLength'].includes(parent.name.text)) return true;
+      return parent.name.text === 'slice' && ts.isCallExpression(parent.parent) && parent.parent.expression === parent;
+    }
+    if (ts.isElementAccessExpression(parent) && parent.expression === use) {
+      const grand = parent.parent;
+      return !(ts.isBinaryExpression(grand) && ts.isAssignmentOperator(grand.operatorToken.kind) && grand.left === parent);
+    }
+    return false;
   }
 
   // `switch` over a side-effect-free discriminant, lowered to an if/else chain. Empty cases
@@ -3277,7 +3678,7 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
       const scope = list.flags & ts.NodeFlags.BlockScoped;
       if (scope !== ts.NodeFlags.Const && scope !== ts.NodeFlags.Let) fail(list, 'for...of requires const or let');
       const input = expression(node.expression, locals);
-      const element = input.type === 'bytes' ? 'f64' : elementOf(input.type);
+      const element = input.type === 'bytes' || numericTyped(input.type) ? 'f64' : elementOf(input.type);
       if (!element) fail(node.expression, 'for...of requires an array or a Uint8Array');
       const iterated = ts.isIdentifier(node.expression) && checker.getSymbolAtLocation(node.expression);
       const bodyScope = new Map(locals);
@@ -3313,6 +3714,8 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
         return [{ kind: 'return', value: { kind: 'undefined', type: result } }];
       }
       if (truthyReturn) return [{ kind: 'return', value: callbackReturn(node.expression, locals, result) }];
+      const view = viewReturn(node.expression, locals, result);
+      if (view) return [{ kind: 'return', value: coerce(view, result, node.expression) }];
       return [{ kind: 'return', value: coerce(returned(expression(node.expression, locals), node.expression), result, node.expression) }];
     }
     if (ts.isIfStatement(node)) {
@@ -3401,6 +3804,10 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
             mark(paramIndex(implementation, node.expression.expression));
           }
           if (changesMap(node)) mark(paramIndex(implementation, changedMap(node)));
+          const typed = typedMutation(node);
+          if (typed) mark(paramIndex(implementation, typed));
+          const view = viewWrite(node);
+          if (view) mark(paramIndex(implementation, viewBacking(view) ?? view));
           if (ts.isBinaryExpression(node) && ts.isAssignmentOperator(node.operatorToken.kind)
               && (ts.isElementAccessExpression(node.left) || ts.isPropertyAccessExpression(node.left))) {
             mark(paramIndex(implementation, node.left.expression));
@@ -3416,6 +3823,13 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
           }
           ts.forEachChild(node, scan);
         })(implementation.body);
+      }
+    }
+    // A Uint8Array parameter the function changes is owned bytes the caller lends mutably.
+    for (const { binding, implementation } of implementations) {
+      if (!binding || binding.generic) continue;
+      for (const index of mutatedParams.get(implementation)) {
+        if (binding.params[index] === 'bytes') binding.params[index] = 'typed<u8>';
       }
     }
     for (const implementation of classImplementations) {
@@ -4530,6 +4944,7 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
         const symbol = checker.getSymbolAtLocation(changedMap(node));
         if (symbol) pushedArrays.add(symbol);
       }
+      for (const symbol of changedLocals(node)) pushedArrays.add(symbol);
       if (ts.isCallExpression(node)) {
         const callee = funcs.get(targetSymbol(node.expression));
         const calleeMutated = callee && mutatedParams.get(callee.declaration);
@@ -4570,6 +4985,19 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
       }
     }
     for (const field of info.statics.values()) if (field.kind === 'static') emitStatic(field);
+  }
+
+  // `return view` of a DataView over a local Uint8Array's whole buffer: the result owns the bytes.
+  function viewReturn(node, locals, result) {
+    if (result !== 'typed<view>' && definedOf(result) !== 'typed<view>') return undefined;
+    const id = stripParens(node);
+    const local = ts.isIdentifier(id) && locals.get(checker.getSymbolAtLocation(id));
+    if (!local?.viewOf) return undefined;
+    const backing = viewBacking(id);
+    const moved = owned({ type: local.viewOf.type, ir: { kind: 'variable', name: local.viewOf.name } }, node,
+      checker.getSymbolAtLocation(backing));
+    if (moved.ir.kind !== 'move') fail(node, 'a returned DataView must view a local Uint8Array the function owns');
+    return local.viewOf.type === 'typed<view>' ? moved : { type: 'typed<view>', ir: { kind: 'bufferview', input: moved.ir } };
   }
 
   // A value about to be returned: a collection read from a field would be shared in JavaScript.
@@ -4643,6 +5071,7 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
         const symbol = checker.getSymbolAtLocation(changedMap(node));
         if (symbol) pushedArrays.add(symbol);
       }
+      for (const symbol of changedLocals(node)) pushedArrays.add(symbol);
       if (ts.isCallExpression(node)) {
         const callee = funcs.get(targetSymbol(node.expression));
         const calleeMutated = callee && mutatedParams.get(callee.declaration);

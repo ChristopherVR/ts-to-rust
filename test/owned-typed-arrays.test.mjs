@@ -1,0 +1,215 @@
+import assert from 'node:assert/strict';
+import { createRequire } from 'node:module';
+import { join } from 'node:path';
+import { test } from 'node:test';
+import { build } from 'esbuild';
+import { success, workspace } from './support/compare.mjs';
+
+const require = createRequire(import.meta.url);
+
+// A byte permutation for the MD2-style digest below (the shape of RFC 1319's PI_SUBST table).
+const TABLE = Array.from({ length: 256 }, (_, index) => (index * 167 + 13) & 255);
+
+const SOURCE = `
+const S: readonly number[] = [${TABLE.join(', ')}];
+
+function fill(out: Uint8Array, value: number): void {
+  for (let i = 0; i < out.length; i++) out[i] = value + i;
+}
+export function build(n: number, seed: number): Uint8Array {
+  const bytes = new Uint8Array(n);
+  fill(bytes, seed);
+  bytes[1] = (bytes[1] ?? 0) + 300;
+  bytes[n] = 9;
+  bytes[-1] = 9;
+  bytes[0.5] = 9;
+  return bytes;
+}
+export function words(values: number[]): Uint32Array {
+  const out = new Uint32Array(values);
+  out[0] = -1;
+  out[1] = (out[1] ?? 0) ^ 0xffff;
+  return out;
+}
+export function signed(values: number[]): number {
+  const out = new Int32Array(values);
+  let sum = 0;
+  for (const v of out) sum += v;
+  return sum + out.length + out.byteLength;
+}
+export function copy(input: Uint8Array, offset: number): Uint8Array {
+  const out = new Uint8Array(input.length + offset + 2);
+  out.set(input, offset);
+  out.fill(7, -2);
+  const part = out.slice(1, -1);
+  return part;
+}
+export function squares(n: number): string {
+  const xs: number[] = [];
+  for (let i = 0; i < n; i++) xs[i] = i * i;
+  xs[0] = (xs[0] ?? 0) + 1;
+  const names = ['a', 'b'];
+  names[1] = names[0] + 'c';
+  return xs.join(',') + names.join(',');
+}
+export function encode(text: string): Uint8Array {
+  return new TextEncoder().encode(text);
+}
+export function window(input: Uint8Array): number {
+  const tail = input.subarray(1);
+  return tail.length + (tail[0] ?? -1);
+}
+export function padded(input: Uint8Array): DataView {
+  const bytes = new Uint8Array(input.length + 8);
+  bytes.set(input);
+  const view = new DataView(bytes.buffer);
+  view.setUint32(input.length, 0xdeadbeef, true);
+  view.setUint16(input.length + 4, 0x1234);
+  bytes[input.length + 6] = view.getUint8(input.length) + 1;
+  view.setBigUint64(0, BigInt(input.length) * 8n, true);
+  return view;
+}
+export function readBack(input: Uint8Array): number {
+  const view = padded(input);
+  return view.getUint32(view.byteLength - 8, true) + view.getUint8(0);
+}
+
+function transform(state: Uint8Array, checksum: Uint8Array, block: Uint8Array): void {
+  const x = new Uint8Array(48);
+  x.set(state, 0);
+  x.set(block, 16);
+  for (let k = 0; k < 16; k++) x[32 + k] = state[k]! ^ block[k]!;
+  let t = 0;
+  for (let round = 0; round < 18; round++) {
+    for (let k = 0; k < 48; k++) {
+      x[k] = x[k]! ^ S[t]!;
+      t = x[k]!;
+    }
+    t = (t + round) & 0xff;
+  }
+  state.set(x.subarray(0, 16));
+  t = checksum[15]!;
+  for (let k = 0; k < 16; k++) {
+    checksum[k] = checksum[k]! ^ S[block[k]! ^ t]!;
+    t = checksum[k]!;
+  }
+}
+export function digest(message: Uint8Array): Uint8Array {
+  const padLength = 16 - (message.length % 16);
+  const blocks = new Uint8Array(message.length + padLength);
+  blocks.set(message);
+  blocks.fill(padLength, message.length);
+  const state = new Uint8Array(16);
+  const checksum = new Uint8Array(16);
+  for (let offset = 0; offset < blocks.length; offset += 16) {
+    transform(state, checksum, blocks.subarray(offset, offset + 16));
+  }
+  transform(state, checksum, checksum.slice());
+  return state;
+}
+`;
+
+test('owned typed arrays, TextEncoder, DataView writes and bigint match JavaScript', async t => {
+  const { root, run, write, compile } = workspace(t, 'ts-rust-typed-');
+  write('entry.ts', SOURCE);
+  await build({ absWorkingDir: root, entryPoints: ['entry.ts'], outfile: 'bundle.cjs',
+    bundle: true, platform: 'node', format: 'cjs', logLevel: 'silent' });
+  const js = require(join(root, 'bundle.cjs'));
+  const show = items => Array.from(items).join(',');
+  const text = 'hé😀\ud800x\udc00';
+  const expected = [
+    ...[[3, 250], [5, 1.7], [2, -3]].map(([n, seed]) => show(js.build(n, seed))),
+    show(js.words([1, 2, -3, 4294967297.5, NaN])),
+    String(js.signed([1, 2, -3, 4294967297.5, NaN, 2147483648, -2147483649])),
+    show(js.copy(Uint8Array.of(1, 2, 3), 2)),
+    js.squares(4),
+    show(js.encode(text)),
+    `${js.window(Uint8Array.of(5, 6, 7))} ${js.window(Uint8Array.of(5))}`,
+    show(new Uint8Array(js.padded(Uint8Array.of(1, 2, 3)).buffer)),
+    String(js.readBack(Uint8Array.of(9, 9))),
+    ...[0, 1, 15, 16, 17, 40].map(n => show(js.digest(Uint8Array.from({ length: n }, (_, i) => (i * 31 + n) & 255)))),
+  ];
+  success(compile());
+  const units = [...text].flatMap(c => [...Array(c.length).keys()].map(i => c.charCodeAt(i)));
+  write('main.rs', [
+    'mod generated;',
+    'fn show<T: std::fmt::Display>(items: &[T]) -> String {',
+    '    items.iter().map(|v| v.to_string()).collect::<Vec<_>>().join(",")',
+    '}',
+    'fn main() {',
+    '    for (n, seed) in [(3.0, 250.0), (5.0, 1.7), (2.0, -3.0)] {',
+    '        println!("{}", show(&generated::build(n, seed)));',
+    '    }',
+    '    println!("{}", show(&generated::words(&[1.0, 2.0, -3.0, 4294967297.5, f64::NAN])));',
+    '    println!("{}", generated::signed(&[1.0, 2.0, -3.0, 4294967297.5, f64::NAN, 2147483648.0, -2147483649.0]));',
+    '    println!("{}", show(&generated::copy(&[1, 2, 3], 2.0)));',
+    '    println!("{}", String::from_utf16_lossy(&generated::squares(4.0)));',
+    `    println!("{}", show(&generated::encode(vec![${units.join(', ')}])));`,
+    '    println!("{} {}", generated::window(&[5, 6, 7]), generated::window(&[5]));',
+    '    println!("{}", show(&generated::padded(&[1, 2, 3]).unwrap()));',
+    '    println!("{}", generated::readBack(&[9, 9]).unwrap());',
+    '    for n in [0usize, 1, 15, 16, 17, 40] {',
+    '        let input: Vec<u8> = (0..n).map(|i| ((i * 31 + n) & 255) as u8).collect();',
+    '        println!("{}", show(&generated::digest(&input)));',
+    '    }',
+    '}',
+  ].join('\n'));
+  const executable = join(root, process.platform === 'win32' ? 'native.exe' : 'native');
+  success(run('clippy-driver', ['--edition=2024', '-Dwarnings', 'main.rs', '-o', executable]));
+  assert.deepEqual(success(run(executable, [])).split(/\r?\n/u), expected);
+});
+
+test('typed array range errors panic like JavaScript throws', async t => {
+  const { root, run, write, compile } = workspace(t, 'ts-rust-typed-');
+  write('entry.ts', [
+    'export function length(n: number): number { return new Uint8Array(n).length; }',
+    'export function place(offset: number): number { const out = new Uint8Array(4); out.set([1, 2], offset); return out[3] ?? 0; }',
+    'export function big(n: number): number { const out = new Uint8Array(8); new DataView(out.buffer).setBigUint64(0, BigInt(n)); return out[7] ?? 0; }',
+  ].join('\n'));
+  success(compile());
+  write('main.rs', [
+    'mod generated;',
+    'fn fails(f: impl FnOnce() + std::panic::UnwindSafe) -> bool { std::panic::catch_unwind(f).is_err() }',
+    'fn main() {',
+    '    std::panic::set_hook(Box::new(|_| {}));',
+    '    assert_eq!(generated::length(3.0), 3.0);',
+    '    assert!(fails(|| { generated::length(-1.0); }));',
+    '    assert_eq!(generated::length(1.5), 1.0);',
+    '    assert_eq!(generated::place(2.0), 2.0);',
+    '    assert!(fails(|| { generated::place(3.0); }));',
+    '    assert!(fails(|| { generated::place(-1.0); }));',
+    '    assert_eq!(generated::big(258.0).unwrap(), 2.0);',
+    '    assert!(fails(|| { let _ = generated::big(0.5); }));',
+    '}',
+  ].join('\n'));
+  const executable = join(root, process.platform === 'win32' ? 'native.exe' : 'native');
+  success(run('clippy-driver', ['--edition=2024', '-Dwarnings', 'main.rs', '-o', executable]));
+  success(run(executable, []));
+});
+
+test('typed array changes that JavaScript would share fail closed', async t => {
+  for (const [body, expected] of [
+    ['const x = new Uint8Array(4); const v = x.subarray(0, 2); x[0] = 1; return v[0] ?? 0;', /view of a typed array that changes later/u],
+    ['const x = new Uint8Array(4); const t = x.subarray(1); change(x); return t.length;', /view of a typed array that changes later/u],
+    ['const x = new Uint8Array(4); for (const b of x) { x[0] = b; } return 0;', /cannot change while for...of/u],
+    ['const x = new Uint8Array(bytes.buffer); return x[0] ?? 0;', /unsupported/u],
+    ['const x = new Uint8Array(4); try { x.set(bytes, 2); } catch { return 1; } return 0;', /try block/u],
+    ['const x = [1, 2]; try { x[5] = 1; } catch { return 1; } return 0;', /try block/u],
+    ['const x = new Uint8Array(4); const y = x; y[0] = 1; return x[0] ?? 0;', /aliasing is unsupported/u],
+    ['const x = new Uint8Array(4); change2(x, x); return 0;', /cannot also be used in another argument/u],
+    ['const x = new Uint32Array(4); x.sort(); return 0;', /unsupported/u],
+    ['const x = new Uint8Array(4); x.set(x.subarray(1)); return 0;', /only be read by copying/u],
+    ['bytes[0] = 1; return 0;', /needs a local/u],
+  ]) await t.test(body, child => {
+    const { write, read, compile } = workspace(child, 'ts-rust-typed-');
+    write('entry.ts', 'function change(a: Uint8Array): void { a[0] = 1; }\n'
+      + 'function change2(a: Uint8Array, b: Uint8Array): void { a[0] = b[0] ?? 0; }\n'
+      + 'export function f(bytes: Uint8Array): number { ' + body + ' }\n'
+      + 'export function g(): number { return f(new Uint8Array(1)); }\n');
+    write('generated.rs', 'previous output');
+    const result = compile();
+    assert.notEqual(result.status, 0);
+    assert.match(result.stderr, expected);
+    assert.equal(read('generated.rs'), 'previous output');
+  });
+});

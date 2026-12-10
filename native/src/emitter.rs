@@ -119,6 +119,7 @@ pub(crate) struct Emitter<'m> {
     text_helpers: std::cell::OnceCell<String>,
     int_helpers: std::cell::OnceCell<String>,
     array_helpers: std::cell::OnceCell<String>,
+    typed_helpers: std::cell::OnceCell<String>,
     dict_helper: bool,
     regexes: &'m [crate::ir::RegexProgram],
     used_regexes: RefCell<std::collections::BTreeSet<usize>>,
@@ -296,6 +297,7 @@ impl<'m> Emitter<'m> {
             text_helpers: std::cell::OnceCell::new(),
             int_helpers: std::cell::OnceCell::new(),
             array_helpers: std::cell::OnceCell::new(),
+            typed_helpers: std::cell::OnceCell::new(),
             dict_helper: false,
             regexes: &module.regexes,
             used_regexes: RefCell::default(),
@@ -433,6 +435,11 @@ impl<'m> Emitter<'m> {
                 emitter.array_helpers.get(),
                 "__tsr_array_ops",
                 include_str!("array_ops.rs"),
+            ),
+            (
+                emitter.typed_helpers.get(),
+                "__tsr_typed_ops",
+                include_str!("typed_ops.rs"),
             ),
         ] {
             if let Some(name) = module {
@@ -1340,6 +1347,18 @@ impl<'m> Emitter<'m> {
                                 .expect(Scalar::Bytes, "iterated bytes")?
                         ),
                     ),
+                    ty if ty
+                        .typed()
+                        .is_some_and(|kind| kind != crate::types::Typed::View) =>
+                    {
+                        (
+                            Scalar::F64,
+                            format!(
+                                "{}.iter().copied().map(::core::primitive::f64::from)",
+                                self.array_view(input, scope)?
+                            ),
+                        )
+                    }
                     ty => {
                         let Some(element) = ty.element() else {
                             return invalid("for...of requires an array or a Uint8Array");
@@ -1432,6 +1451,237 @@ impl<'m> Emitter<'m> {
                 self.declared.borrow_mut().insert(emitted.clone());
                 self.declares.set(true);
                 self.line(depth, &format!("let mut {emitted}: {ty};"));
+            }
+            Stmt::TypedSet {
+                name,
+                index,
+                op,
+                value,
+            }
+            | Stmt::ArraySet {
+                name,
+                index,
+                op,
+                value,
+            } => {
+                let typed = matches!(node, Stmt::TypedSet { .. });
+                let what = if typed {
+                    "typed array element write"
+                } else {
+                    "array element write"
+                };
+                let (emitted, ty) = self.mutable_sequence(name, scope, what)?;
+                let kind = ty.typed();
+                if typed != kind.is_some() || kind == Some(crate::types::Typed::View) {
+                    return invalid(format!("{what} does not match {ty}"));
+                }
+                let element = ty.element().unwrap_or(Scalar::F64);
+                if op.binary().is_some() && element != Scalar::F64 {
+                    return invalid("compound element assignment requires numbers");
+                }
+                let index = self
+                    .expression(index, scope)?
+                    .expect(Scalar::F64, "element index")?;
+                let value = self
+                    .owned_value(value, scope)?
+                    .expect(element, "element value")?;
+                let index_name = self.fresh_local_name("__tsr_index", scope);
+                let value_name = self.fresh_local_name("__tsr_value", scope);
+                let mut lines = vec![format!("let {index_name} = {index};")];
+                if let Some(binary) = op.binary() {
+                    let old_name = self.fresh_local_name("__tsr_old", scope);
+                    self.require_helpers(&["array_at"]);
+                    let read = if typed {
+                        format!(
+                            "self::{}::at({emitted}.as_slice(), {index_name}).map(::core::primitive::f64::from)",
+                            self.array_module()
+                        )
+                    } else {
+                        format!(
+                            "self::{}::at({emitted}.as_slice(), {index_name})",
+                            self.array_module()
+                        )
+                    };
+                    lines.push(format!(
+                        "let {old_name} = {read}.unwrap_or(::core::primitive::f64::NAN);"
+                    ));
+                    lines.push(format!("let {value_name} = {value};"));
+                    let combined = self.numeric_operation(binary, &old_name, &value_name);
+                    lines.push(format!("let {value_name} = {combined};"));
+                } else {
+                    lines.push(format!("let {value_name} = {value};"));
+                }
+                let stored = match kind {
+                    Some(kind) => self.typed_conversion(kind, &value_name),
+                    None => value_name,
+                };
+                if typed {
+                    self.require_helpers(&["typed_set"]);
+                    lines.push(format!(
+                        "self::{}::set({emitted}.as_mut_slice(), {index_name}, {stored});",
+                        self.typed_module()
+                    ));
+                } else {
+                    self.require_helpers(&["array_set"]);
+                    let borrowed = scope.get(name).is_some_and(|local| local.borrowed);
+                    let target = if borrowed {
+                        format!("&mut *{emitted}")
+                    } else {
+                        format!("&mut {emitted}")
+                    };
+                    lines.push(format!(
+                        "self::{}::set({target}, {index_name}, {stored});",
+                        self.array_module()
+                    ));
+                }
+                self.line(depth, &format!("{{ {} }}", lines.join(" ")));
+            }
+            Stmt::TypedCopy {
+                name,
+                source,
+                offset,
+            } => {
+                let (emitted, ty) = self.mutable_sequence(name, scope, "typed array set")?;
+                let Some(kind) = ty.typed().filter(|kind| *kind != crate::types::Typed::View)
+                else {
+                    return invalid("set requires a typed array");
+                };
+                let source_ty = self.expression_type(source, scope)?;
+                let source_view = if source_ty == Scalar::Bytes {
+                    self.expression(source, scope)?
+                        .expect(Scalar::Bytes, "set source")?
+                } else {
+                    self.array_view(source, scope)?
+                };
+                let same = source_ty == ty
+                    || (source_ty == Scalar::Bytes && kind == crate::types::Typed::U8);
+                let source = if same {
+                    source_view
+                } else if source_ty == Scalar::NumberArray {
+                    let convert = self.typed_conversion(kind, "value");
+                    format!(
+                        "{source_view}.iter().map(|&value| {convert}).collect::<::std::vec::Vec<{}>>().as_slice()",
+                        kind.rust()
+                    )
+                } else if source_ty.typed().is_some() || source_ty == Scalar::Bytes {
+                    let convert =
+                        self.typed_conversion(kind, "::core::primitive::f64::from(value)");
+                    format!(
+                        "{source_view}.iter().map(|&value| {convert}).collect::<::std::vec::Vec<{}>>().as_slice()",
+                        kind.rust()
+                    )
+                } else {
+                    return invalid(format!("set cannot copy from {source_ty}"));
+                };
+                let offset = match offset {
+                    Some(offset) => self
+                        .expression(offset, scope)?
+                        .expect(Scalar::F64, "set offset")?,
+                    None => "0.0".to_owned(),
+                };
+                let source_name = self.fresh_local_name("__tsr_source", scope);
+                let offset_name = self.fresh_local_name("__tsr_offset", scope);
+                self.require_helpers(&["typed_copy"]);
+                self.line(
+                    depth,
+                    &format!(
+                        "{{ let {source_name} = {source}.to_vec(); let {offset_name} = {offset}; self::{}::copy({emitted}.as_mut_slice(), &{source_name}, {offset_name}); }}",
+                        self.typed_module()
+                    ),
+                );
+            }
+            Stmt::TypedFill {
+                name,
+                value,
+                start,
+                end,
+            } => {
+                let (emitted, ty) = self.mutable_sequence(name, scope, "typed array fill")?;
+                let Some(kind) = ty.typed().filter(|kind| *kind != crate::types::Typed::View)
+                else {
+                    return invalid("fill requires a typed array");
+                };
+                let value = self
+                    .expression(value, scope)?
+                    .expect(Scalar::F64, "fill value")?;
+                let bound = |bound: &Option<Expr>, default: &str| -> Result<String> {
+                    match bound {
+                        Some(bound) => self
+                            .expression(bound, scope)?
+                            .expect(Scalar::F64, "fill bound"),
+                        None => Ok(default.to_owned()),
+                    }
+                };
+                let start = bound(start, "0.0")?;
+                let end = bound(end, "::core::primitive::f64::INFINITY")?;
+                let value_name = self.fresh_local_name("__tsr_value", scope);
+                let start_name = self.fresh_local_name("__tsr_start", scope);
+                let end_name = self.fresh_local_name("__tsr_end", scope);
+                let converted = self.typed_conversion(kind, &value_name);
+                self.require_helpers(&["typed_fill"]);
+                self.line(
+                    depth,
+                    &format!(
+                        "{{ let {value_name} = {value}; let {start_name} = {start}; let {end_name} = {end}; self::{}::fill({emitted}.as_mut_slice(), {converted}, {start_name}, {end_name}); }}",
+                        self.typed_module()
+                    ),
+                );
+            }
+            Stmt::DataViewWrite {
+                name,
+                index,
+                value,
+                little,
+                width,
+                bigint,
+            } => {
+                if !matches!(width, 1 | 2 | 4 | 8) || (*width == 8) != *bigint {
+                    return invalid(
+                        "DataView writes are 8-, 16- or 32-bit numbers or 64-bit bigints",
+                    );
+                }
+                let (emitted, ty) = self.mutable_sequence(name, scope, "DataView write")?;
+                if !matches!(
+                    ty.typed(),
+                    Some(crate::types::Typed::U8 | crate::types::Typed::View)
+                ) {
+                    return invalid("DataView writes require owned bytes");
+                }
+                let index = self
+                    .expression(index, scope)?
+                    .expect(Scalar::F64, "DataView index")?;
+                let value_ty = if *bigint {
+                    Scalar::bigint()
+                } else {
+                    Scalar::F64
+                };
+                let value = self
+                    .render_expression(value, scope, true)?
+                    .expect(value_ty, "DataView value")?;
+                let little = self
+                    .expression(little, scope)?
+                    .expect(Scalar::Bool, "DataView endianness")?;
+                let helper = self.data_view_module().to_owned();
+                self.require_helpers(&["data_view_write"]);
+                let bits = if *bigint {
+                    format!("{value} as u64")
+                } else {
+                    self.require_helpers(&["data_view_bits"]);
+                    format!("self::{helper}::bits({value})")
+                };
+                let index_name = self.fresh_local_name("__tsr_index", scope);
+                let value_name = self.fresh_local_name("__tsr_value", scope);
+                let little_name = self.fresh_local_name("__tsr_little", scope);
+                let call = format!(
+                    "self::{helper}::write::<{width}>({emitted}.as_mut_slice(), {index_name}, {value_name}, {little_name})"
+                );
+                let call = self.must_propagate(&call)?;
+                self.line(
+                    depth,
+                    &format!(
+                        "{{ let {index_name} = {index}; let {value_name} = {bits}; let {little_name} = {little}; {call}; }}"
+                    ),
+                );
             }
             Stmt::Unreachable => self.line(depth, UNREACHABLE),
             Stmt::Break | Stmt::Continue => {
@@ -2747,22 +2997,22 @@ impl<'m> Emitter<'m> {
     fn array_view(&self, expression: &Expr, scope: &Scopes) -> Result<String> {
         if let Expr::Variable { name } = expression
             && let Some(local) = scope.get(name)
-            && local.ty.element().is_some()
+            && local.ty.is_sequence()
         {
             let name = self.emitted_name(name, scope);
-            return Ok(if local.borrowed {
+            return Ok(if local.borrowed && !local.mutable {
                 name.to_owned()
             } else {
                 format!("{name}.as_slice()")
             });
         }
         if let Some((place, ty)) = self.place(expression, scope)?
-            && ty.element().is_some()
+            && ty.is_sequence()
         {
             return Ok(format!("{place}.as_slice()"));
         }
         let value = self.expression(expression, scope)?;
-        if value.ty.element().is_none() {
+        if !value.ty.is_sequence() {
             return invalid(format!("expected an array, got {}", value.ty));
         }
         Ok(format!("{}.as_slice()", value.rust))
@@ -2880,6 +3130,49 @@ impl<'m> Emitter<'m> {
             }
             name
         })
+    }
+
+    fn typed_module(&self) -> &str {
+        self.typed_helpers.get_or_init(|| {
+            let mut name = String::from("__tsr_typed_ops");
+            while self.uses_global_name(&name) {
+                name.push('_');
+            }
+            name
+        })
+    }
+
+    /// The conversion of a number to a typed array's element type (ToUint8, ToUint32, ToInt32).
+    fn typed_conversion(&self, kind: crate::types::Typed, value: &str) -> String {
+        let (fragment, method) = match kind {
+            crate::types::Typed::U8 | crate::types::Typed::View => ("typed_u8", "to_u8"),
+            crate::types::Typed::U32 => ("typed_u32", "to_u32"),
+            crate::types::Typed::I32 => ("typed_i32", "to_i32"),
+        };
+        self.require_helpers(&[fragment]);
+        format!("self::{}::{method}({value})", self.typed_module())
+    }
+
+    /// A changeable array or typed array local (or changed parameter), with its type.
+    fn mutable_sequence(&self, name: &str, scope: &Scopes, what: &str) -> Result<(String, Scalar)> {
+        let Some(local) = scope.get(name).filter(|local| local.mutable) else {
+            return invalid(format!(
+                "{what} requires a mutable local or changed parameter: {name}"
+            ));
+        };
+        if !local.ty.is_sequence() {
+            return invalid(format!("{what} requires an array or typed array"));
+        }
+        Ok((self.emitted_name(name, scope).to_owned(), local.ty))
+    }
+
+    /// `left op right` for a compound element assignment of numbers.
+    fn numeric_operation(&self, op: Binary, left: &str, right: &str) -> String {
+        if op.is_bitwise() {
+            self.integer_call(op, left, right)
+        } else {
+            format!("{left} {op} {right}")
+        }
     }
 
     fn decode_module(&self) -> &str {
@@ -3731,6 +4024,120 @@ impl<'m> Emitter<'m> {
             Expr::InstanceOf { value, class } => {
                 (Scalar::Bool, self.instance_of(value, class, scope)?)
             }
+            Expr::TypedNew { ty, length, source } => {
+                let Some(kind) = ty.typed() else {
+                    return invalid("typed array construction requires a typed array type");
+                };
+                let element = kind.rust();
+                let module = self.typed_module().to_owned();
+                match (length, source) {
+                    (Some(length), None) => {
+                        let length = self
+                            .expression(length, scope)?
+                            .expect(Scalar::F64, "typed array length")?;
+                        self.require_helpers(&["typed_new"]);
+                        (
+                            *ty,
+                            format!("self::{module}::zeroed::<{element}>({length})"),
+                        )
+                    }
+                    (None, Some(source)) => {
+                        let source_ty = self.expression_type(source, scope)?;
+                        let view = if source_ty == Scalar::Bytes {
+                            self.expression(source, scope)?
+                                .expect(Scalar::Bytes, "typed array source")?
+                        } else {
+                            self.array_view(source, scope)?
+                        };
+                        let same = source_ty == *ty
+                            || (source_ty == Scalar::Bytes && kind == crate::types::Typed::U8);
+                        let rust = if same {
+                            format!("{view}.to_vec()")
+                        } else if source_ty == Scalar::NumberArray {
+                            let convert = self.typed_conversion(kind, "value");
+                            format!(
+                                "{view}.iter().map(|&value| {convert}).collect::<::std::vec::Vec<{element}>>()"
+                            )
+                        } else if source_ty.typed().is_some() || source_ty == Scalar::Bytes {
+                            let convert =
+                                self.typed_conversion(kind, "::core::primitive::f64::from(value)");
+                            format!(
+                                "{view}.iter().map(|&value| {convert}).collect::<::std::vec::Vec<{element}>>()"
+                            )
+                        } else {
+                            return invalid(format!(
+                                "a typed array cannot be built from {source_ty}"
+                            ));
+                        };
+                        (*ty, rust)
+                    }
+                    _ => return invalid("typed array construction takes a length or a source"),
+                }
+            }
+            Expr::TypedAt { input, index } => {
+                let ty = self.expression_type(input, scope)?;
+                if !ty
+                    .typed()
+                    .is_some_and(|kind| kind != crate::types::Typed::View)
+                {
+                    return invalid(format!("typed index reads are unsupported for {ty}"));
+                }
+                let input = self.array_view(input, scope)?;
+                let index = self
+                    .expression(index, scope)?
+                    .expect(Scalar::F64, "typed array index")?;
+                self.require_helpers(&["array_at"]);
+                let module = self.array_module();
+                (
+                    Scalar::OptionalNumber,
+                    format!(
+                        "self::{module}::at({input}, {index}).map(::core::primitive::f64::from)"
+                    ),
+                )
+            }
+            Expr::ByteView { input } => {
+                let ty = self.expression_type(input, scope)?;
+                if !matches!(
+                    ty.typed(),
+                    Some(crate::types::Typed::U8 | crate::types::Typed::View)
+                ) {
+                    return invalid(format!("a byte view requires owned bytes, got {ty}"));
+                }
+                (Scalar::Bytes, self.array_view(input, scope)?)
+            }
+            Expr::BufferView { input } => {
+                if !matches!(&**input, Expr::Move { .. }) && !is_fresh(input) {
+                    return invalid("a DataView result must own its bytes");
+                }
+                let value = self
+                    .expression(input, scope)?
+                    .expect(Scalar::typed_of(crate::types::Typed::U8), "DataView bytes")?;
+                (Scalar::typed_of(crate::types::Typed::View), value)
+            }
+            Expr::TextEncode { input } => {
+                let text = self.text_view(input, scope)?;
+                self.require_helpers(&["text_encode"]);
+                (
+                    Scalar::typed_of(crate::types::Typed::U8),
+                    format!("self::{}::encode({text})", self.typed_module()),
+                )
+            }
+            Expr::BigIntFrom { value } => {
+                let value = self
+                    .expression(value, scope)?
+                    .expect(Scalar::F64, "BigInt argument")?;
+                self.require_helpers(&["bigint_from"]);
+                (
+                    Scalar::bigint(),
+                    format!("self::{}::bigint({value})", self.typed_module()),
+                )
+            }
+            Expr::BigIntNumber { value } => {
+                let value = self
+                    .render_expression(value, scope, true)?
+                    .expect(Scalar::bigint(), "Number argument")?;
+                (Scalar::F64, wrap(format!("{value} as f64")))
+            }
             Expr::Caught { .. } | Expr::CaughtIs { .. } | Expr::CaughtObject { .. } => {
                 let (ty, rust) = self.caught_expression(expr, scope)?;
                 (ty, wrap(rust))
@@ -3870,7 +4277,7 @@ impl<'m> Emitter<'m> {
             }
             Expr::ArraySlice { input, start, end } => {
                 let ty = self.expression_type(input, scope)?;
-                if ty.element().is_none() {
+                if !ty.is_sequence() {
                     return invalid(format!("slice is unsupported for {ty}"));
                 }
                 let input = self.array_view(input, scope)?;
@@ -4046,6 +4453,48 @@ impl<'m> Emitter<'m> {
                 let negate = matches!(op, Binary::Ne | Binary::RustNe);
                 (Scalar::Bool, self.identity(left, right, negate, scope)?)
             }
+            Expr::Binary { op, left, right }
+                if self.expression_type(left, scope)? == Scalar::bigint() =>
+            {
+                let left = self
+                    .render_expression(left, scope, true)?
+                    .expect(Scalar::bigint(), "bigint operand")?;
+                let right = self
+                    .render_expression(right, scope, true)?
+                    .expect(Scalar::bigint(), "bigint operand")?;
+                let method = match op {
+                    Binary::Add => "add",
+                    Binary::Sub => "sub",
+                    Binary::Mul => "mul",
+                    Binary::Div => "div",
+                    Binary::Rem => "rem",
+                    Binary::Lt
+                    | Binary::Le
+                    | Binary::Gt
+                    | Binary::Ge
+                    | Binary::Eq
+                    | Binary::Ne
+                    | Binary::RustEq
+                    | Binary::RustNe => {
+                        return Ok(Rendered {
+                            ty: Scalar::Bool,
+                            rust: binary_source(left, *op, right),
+                        });
+                    }
+                    _ => return invalid(format!("unsupported bigint operator {op}")),
+                };
+                self.require_helpers(&[match method {
+                    "add" => "bigint_add",
+                    "sub" => "bigint_sub",
+                    "mul" => "bigint_mul",
+                    "div" => "bigint_div",
+                    _ => "bigint_rem",
+                }]);
+                (
+                    Scalar::bigint(),
+                    format!("self::{}::{method}({left}, {right})", self.typed_module()),
+                )
+            }
             Expr::Binary { op, left, right } => {
                 let left = self.render_expression(left, scope, true)?;
                 if matches!(left.ty, Scalar::Bytes | Scalar::DataView) {
@@ -4112,11 +4561,60 @@ impl<'m> Emitter<'m> {
                         args.len()
                     ));
                 }
+                // A local lent mutably can also be read by copying in another argument
+                // (`f(bytes, bytes.slice())`): every other argument is evaluated first, in order.
+                let lent: HashSet<&str> = args
+                    .iter()
+                    .zip(*params)
+                    .filter(|(_, param)| param.mutable)
+                    .filter_map(|(arg, _)| match arg {
+                        Expr::Variable { name } => Some(name.as_str()),
+                        _ => None,
+                    })
+                    .collect();
+                let hoist = !lent.is_empty()
+                    && args.iter().zip(*params).any(|(arg, param)| {
+                        !param.mutable
+                            && crate::effects::expression_names(arg)
+                                .iter()
+                                .any(|name| lent.contains(name))
+                    });
+                let mut hoisted = Vec::new();
                 let args = args
                     .iter()
                     .zip(*params)
                     .enumerate()
                     .map(|(index, (arg, param))| {
+                        if hoist && !param.mutable && !param.ty.has_function() {
+                            let temp = self.fresh_local_name(&format!("__tsr_arg{index}"), scope);
+                            let fresh = |value: &Expr| is_fresh(value) || matches!(value, Expr::ArraySlice { .. });
+                            let (value, pass) = match arg {
+                                Expr::ByteView { input } if param.ty == Scalar::Bytes && fresh(input) => (
+                                    self.expression(input, scope)?.rust,
+                                    format!("{temp}.as_slice()"),
+                                ),
+                                _ if param.ty.is_sequence() && fresh(arg) => (
+                                    self.expression(arg, scope)?.expect(param.ty, "call argument")?,
+                                    format!("{temp}.as_slice()"),
+                                ),
+                                _ if !param.ty.is_composite()
+                                    && param.default.is_none()
+                                    && !matches!(param.ty, Scalar::Bytes | Scalar::DataView) =>
+                                {
+                                    (
+                                        self.expression(arg, scope)?.expect(param.ty, "call argument")?,
+                                        temp.clone(),
+                                    )
+                                }
+                                _ => {
+                                    return invalid(
+                                        "an argument reading a local lent to the same call must copy what it reads",
+                                    );
+                                }
+                            };
+                            hoisted.push(format!("let {temp} = {value};"));
+                            return Ok(pass);
+                        }
                         if param.ty.has_function() {
                             let fallible = self.fallible_params.contains(&(name.as_str(), index));
                             // A defaulted function parameter takes an optional function.
@@ -4172,6 +4670,11 @@ impl<'m> Emitter<'m> {
                 let fallible = self.fallible.contains(name.as_str());
                 let name = &self.emitted_globals[name.as_str()];
                 let call = format!("{name}({})", args.join(", "));
+                let call = if hoisted.is_empty() {
+                    call
+                } else {
+                    format!("{{ {} {call} }}", hoisted.join(" "))
+                };
                 let call = if !fallible || !propagate {
                     call
                 } else if let Some(propagated) = self.propagated(&call) {
@@ -4387,6 +4890,7 @@ impl<'m> Emitter<'m> {
                 let little = self
                     .expression(little, scope)?
                     .expect(Scalar::Bool, "DataView endianness")?;
+                self.require_helpers(&["data_view_read"]);
                 let helper = self.data_view_module();
                 let call = format!(
                     "self::{helper}::read::<{width}>({input}, {index}, {little}, {signed})"
@@ -4885,6 +5389,9 @@ fn is_fresh(value: &Expr) -> bool {
             | Expr::Call { .. }
             | Expr::RegexCall { .. }
             | Expr::TextOp { .. }
+            | Expr::TypedNew { .. }
+            | Expr::TextEncode { .. }
+            | Expr::BufferView { .. }
     )
 }
 
@@ -5033,6 +5540,9 @@ fn literal(ty: Scalar, value: &str) -> Result<String> {
     match ty {
         Scalar::Bool if matches!(value, "true" | "false") => Ok(value.to_owned()),
         Scalar::F64 if valid_decimal(value) => Ok(format!("{value}_f64")),
+        _ if ty == Scalar::bigint() && !value.starts_with('+') && value.parse::<i128>().is_ok() => {
+            Ok(format!("{value}_i128"))
+        }
         _ => invalid(format!("invalid {ty} literal: {value:?}")),
     }
 }

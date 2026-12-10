@@ -709,6 +709,41 @@ pub(crate) enum Expr {
         #[serde(rename = "type")]
         ty: Scalar,
     },
+    /// `new Uint8Array(length)`, or a typed array converted from an array or another typed
+    /// array (`new Uint32Array(values)`).
+    TypedNew {
+        #[serde(rename = "type")]
+        ty: Scalar,
+        #[serde(default)]
+        length: Option<Box<Expr>>,
+        #[serde(default)]
+        source: Option<Box<Expr>>,
+    },
+    /// A typed array index read: a number, or `undefined` outside the array.
+    TypedAt {
+        input: Box<Expr>,
+        index: Box<Expr>,
+    },
+    /// The bytes of an owned `Uint8Array` (or a `DataView`'s buffer) as a borrowed view.
+    ByteView {
+        input: Box<Expr>,
+    },
+    /// An owned `Uint8Array` returned as the `DataView` over its whole buffer.
+    BufferView {
+        input: Box<Expr>,
+    },
+    /// `new TextEncoder().encode(text)`: UTF-8, lone surrogates as U+FFFD.
+    TextEncode {
+        input: Box<Expr>,
+    },
+    /// `BigInt(number)`: a RangeError (panic) unless the number is an integer.
+    BigIntFrom {
+        value: Box<Expr>,
+    },
+    /// `Number(bigint)`, rounded to the nearest number.
+    BigIntNumber {
+        value: Box<Expr>,
+    },
 }
 
 /// What is read from a caught error.
@@ -846,6 +881,49 @@ pub(crate) enum Stmt {
     /// `throw error` of the catch binding `name`: the caught error, unchanged.
     Rethrow {
         name: String,
+    },
+    /// `items[index] = value` (or a compound assignment) on a typed array local: the value
+    /// is converted to the element type; an index outside the array writes nothing.
+    TypedSet {
+        name: String,
+        index: Expr,
+        op: Assign,
+        value: Expr,
+    },
+    /// `items[index] = value` (or a compound assignment) on an array local: an index at the
+    /// end appends; one beyond it, or one that is not an array index, panics (JavaScript would
+    /// make a hole or a plain property).
+    ArraySet {
+        name: String,
+        index: Expr,
+        op: Assign,
+        value: Expr,
+    },
+    /// `target.set(source, offset?)`: a RangeError (panic) when the source does not fit.
+    TypedCopy {
+        name: String,
+        source: Expr,
+        #[serde(default)]
+        offset: Option<Expr>,
+    },
+    /// `target.fill(value, start?, end?)`.
+    TypedFill {
+        name: String,
+        value: Expr,
+        #[serde(default)]
+        start: Option<Expr>,
+        #[serde(default)]
+        end: Option<Expr>,
+    },
+    /// A `DataView` write into the owned bytes of a local (`view.setUint32(offset, value)`).
+    DataViewWrite {
+        name: String,
+        index: Expr,
+        value: Expr,
+        little: Expr,
+        width: usize,
+        #[serde(default)]
+        bigint: bool,
     },
 }
 

@@ -36,4 +36,19 @@ mod __tsr_array_ops {
     }
 
     // @end-helper
+    // @helper array_set
+    /// A JavaScript array element write: an index inside the array replaces the element and
+    /// the index at its end appends. Any other index would make a hole or a plain property,
+    /// which compiled arrays cannot hold, so it panics.
+    pub(super) fn set<T>(items: &mut ::std::vec::Vec<T>, index: f64, value: T) {
+        if index >= 0.0 && index.fract() == 0.0 && index < items.len() as f64 {
+            items[index as usize] = value;
+        } else if index == items.len() as f64 && index < 4_294_967_295.0 {
+            items.push(value);
+        } else {
+            ::core::panic!("array index {index} is neither inside the array nor at its end");
+        }
+    }
+
+    // @end-helper
 }
