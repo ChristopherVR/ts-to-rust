@@ -444,11 +444,11 @@ export function analyzeSource(source, program, project, { allowPackages = [] } =
       validateData(node.left);
       return validateData(node.right);
     }
-    if (ts.isPropertyAccessExpression(node) && !node.questionDotToken) return validateData(node.expression);
+    if (ts.isPropertyAccessExpression(node) && !q(node)) return validateData(node.expression);
     if (ts.isArrayLiteralExpression(node)) return node.elements.forEach(validateData);
     // Compiled functions cannot reach mutable module state or I/O, so calling one while
     // building data is unobservable apart from when a panic would surface.
-    if (ts.isCallExpression(node) && !node.questionDotToken && ts.isIdentifier(node.expression)) {
+    if (ts.isCallExpression(node) && !q(node) && ts.isIdentifier(node.expression)) {
       return node.arguments.forEach(validateData);
     }
     if (ts.isObjectLiteralExpression(node)) {
@@ -795,13 +795,71 @@ export function analyzeSource(source, program, project, { allowPackages = [] } =
       }
       return canonical(symbol);
     }
-    if (ts.isPropertyAccessExpression(node) && !node.questionDotToken && ts.isIdentifier(node.expression)
+    if (ts.isPropertyAccessExpression(node) && !q(node) && ts.isIdentifier(node.expression)
         && namespaceImports.has(checker.getSymbolAtLocation(node.expression))) {
       return canonical(checker.getSymbolAtLocation(node.name));
     }
   }
 
+  // Optional chains (`a?.b.c`): the base is tested once, and the rest of the chain is lowered
+  // with the base replaced by its defined value. Links already handled read as plain accesses.
+  const plainLinks = new Set();
+  const chainValues = new Map();
+  let chainCount = 0;
+  const q = node => Boolean(node.questionDotToken) && !plainLinks.has(node);
+  // The checker's type of an expression; inside an optional chain the tested base is defined.
+  // A part of an active chain is typed `T | undefined` only because of the chain itself.
+  const inChain = node => {
+    for (let current = node; current; current = ts.isPropertyAccessExpression(current)
+        || ts.isElementAccessExpression(current) || ts.isCallExpression(current) || ts.isNonNullExpression(current)
+      ? current.expression : undefined) {
+      if (chainValues.has(current)) return true;
+    }
+    return false;
+  };
+  const typeAt = node => chainValues.size && inChain(node)
+    ? checker.getNonNullableType(checker.getTypeAtLocation(node)) : checker.getTypeAtLocation(node);
+  function optionalChain(node, locals) {
+    let link;
+    for (let current = node; ts.isPropertyAccessExpression(current) || ts.isElementAccessExpression(current)
+        || ts.isCallExpression(current) || ts.isNonNullExpression(current); current = current.expression) {
+      if (q(current)) link = current;
+    }
+    if (!link) return undefined;
+    // `match.groups?.name` is a named capture read, lowered by itself.
+    if (ts.isPropertyAccessExpression(link.expression) && link.expression.name.text === 'groups'
+        && valueType(checker.getTypeAtLocation(link.expression.expression)) === 'match') return undefined;
+    const base = expression(link.expression, locals);
+    plainLinks.add(link);
+    try {
+      const defined = definedOf(base.type);
+      if (!defined) return expression(node, locals);
+      const name = '__tsr_chain' + chainCount++;
+      chainValues.set(link.expression, { type: defined, ir: { kind: 'variable', name } });
+      let then;
+      try {
+        then = expression(node, locals);
+      } finally {
+        chainValues.delete(link.expression);
+      }
+      if (then.type === 'void' || then.type === 'bytes' || then.type === 'dataview') {
+        fail(node, 'unsupported optional chain result');
+      }
+      const type = definedOf(then.type) ? then.type : optionalOf(then.type);
+      if (!type) fail(node, 'unsupported optional chain result');
+      return { type, ir: { kind: 'optionalchain', input: base.ir, name, then: then.ir } };
+    } finally {
+      plainLinks.delete(link);
+    }
+  }
+
   function expression(node, locals) {
+    if (chainValues.has(node)) return chainValues.get(node);
+    if (ts.isPropertyAccessExpression(node) || ts.isElementAccessExpression(node) || ts.isCallExpression(node)
+        || ts.isNonNullExpression(node)) {
+      const chained = optionalChain(node, locals);
+      if (chained) return chained;
+    }
     if (ts.isCallExpression(node)) {
       const lowered = regexCall(node, locals) ?? callbackCall(node, locals) ?? builtinCall(node, locals);
       if (lowered) return lowered;
@@ -822,7 +880,7 @@ export function analyzeSource(source, program, project, { allowPackages = [] } =
       const units = Array.from({ length: node.text.length }, (_, index) => node.text.charCodeAt(index));
       return { type: 'text', ir: { kind: 'textliteral', units } };
     }
-    if (ts.isElementAccessExpression(node) && !node.questionDotToken) {
+    if (ts.isElementAccessExpression(node) && !q(node)) {
       const input = expression(node.expression, locals);
       const index = expression(node.argumentExpression, locals);
       if (index.type === 'text' && dictOf(input.type)) {
@@ -979,17 +1037,17 @@ export function analyzeSource(source, program, project, { allowPackages = [] } =
       });
       return { type, ir: { kind: 'recordliteral', type, fields: values } };
     }
-    if (ts.isPropertyAccessExpression(node) && !node.questionDotToken
+    if (ts.isPropertyAccessExpression(node) && !q(node)
         && !(ts.isIdentifier(node.expression) && namespaceImports.has(checker.getSymbolAtLocation(node.expression)))
-        && dictOf(valueType(checker.getTypeAtLocation(node.expression)) ?? '')) {
+        && dictOf(valueType(typeAt(node.expression)) ?? '')) {
       const input = expression(node.expression, locals);
       const key = node.name.text;
       return { type: dictRead(input.type), ir: { kind: 'dictget', input: input.ir,
         key: { kind: 'textliteral', units: Array.from({ length: key.length }, (_, i) => key.charCodeAt(i)) } } };
     }
-    if (ts.isPropertyAccessExpression(node) && !node.questionDotToken
+    if (ts.isPropertyAccessExpression(node) && !q(node)
         && !(ts.isIdentifier(node.expression) && namespaceImports.has(checker.getSymbolAtLocation(node.expression)))
-        && recordOf(valueType(checker.getTypeAtLocation(node.expression)) ?? '')) {
+        && recordOf(valueType(typeAt(node.expression)) ?? '')) {
       const input = expression(node.expression, locals);
       const field = recordFields(input.type)?.find(candidate => candidate.name === node.name.text);
       if (!field) fail(node, 'unknown record field ' + node.name.text);
@@ -999,7 +1057,7 @@ export function analyzeSource(source, program, project, { allowPackages = [] } =
       if (narrowed && narrowed === definedOf(field.type)) return { type: narrowed, ir: { kind: 'unwrap', value: read } };
       return { type: field.type, ir: read };
     }
-    if (ts.isPropertyAccessExpression(node) && node.name.text === 'length' && !node.questionDotToken
+    if (ts.isPropertyAccessExpression(node) && node.name.text === 'length' && !q(node)
         && !symbols.has(targetSymbol(node))) {
       const input = expression(node.expression, locals);
       if (input.type === 'bytes' || input.type === 'text') {
@@ -1040,7 +1098,7 @@ export function analyzeSource(source, program, project, { allowPackages = [] } =
       const args = node.arguments ?? [];
       const properties = ['buffer', 'byteOffset', 'byteLength'];
       if (node.typeArguments || args.length !== properties.length ||
-          args.some((arg, index) => !ts.isPropertyAccessExpression(arg) || arg.questionDotToken ||
+          args.some((arg, index) => !ts.isPropertyAccessExpression(arg) || q(arg) ||
              arg.name.text !== properties[index] || !ts.isIdentifier(arg.expression))) {
         fail(node, 'DataView requires a Uint8Array backing buffer and its exact byteOffset and byteLength');
       }
@@ -1166,9 +1224,9 @@ export function analyzeSource(source, program, project, { allowPackages = [] } =
       return { type, ir: { kind: 'conditional', test: test.ir, yes: coerce(yes, type, node.whenTrue), no: coerce(no, type, node.whenFalse) } };
     }
     if (ts.isCallExpression(node)) {
-      if (node.questionDotToken || node.typeArguments) fail(node, 'optional and generic calls are not supported');
+      if (q(node) || node.typeArguments) fail(node, 'optional and generic calls are not supported');
       const target = node.expression;
-      if (ts.isPropertyAccessExpression(target) && !target.questionDotToken && target.name.text === 'decode') {
+      if (ts.isPropertyAccessExpression(target) && !q(target) && target.name.text === 'decode') {
         const receiver = target.expression;
         const decoder = isDecoder(receiver) ? decoderConfig(receiver)
           : ts.isIdentifier(receiver) ? decoders.get(checker.getSymbolAtLocation(receiver)) : undefined;
@@ -1216,7 +1274,7 @@ export function analyzeSource(source, program, project, { allowPackages = [] } =
         });
         return { type: fn.result, ir: { kind: 'call', name: fn.name, args: ir } };
       }
-      if (ts.isPropertyAccessExpression(target) && !target.questionDotToken) {
+      if (ts.isPropertyAccessExpression(target) && !q(target)) {
         const name = target.name.text;
         const receiver = target.expression;
         const getter = /^get(Uint|Int)(8|16|32)$/u.exec(name);
@@ -1251,13 +1309,13 @@ export function analyzeSource(source, program, project, { allowPackages = [] } =
               input: input.ir, args: args.map(arg => arg.ir) } };
         }
       }
-      if (ts.isPropertyAccessExpression(target) && !target.questionDotToken && ts.isIdentifier(target.expression)
+      if (ts.isPropertyAccessExpression(target) && !q(target) && ts.isIdentifier(target.expression)
           && target.expression.text === 'Object' && builtin(target.expression)
           && ['keys', 'values'].includes(target.name.text) && args.length === 1 && dictOf(args[0].type)) {
         const kind = target.name.text === 'keys' ? 'dictkeys' : 'dictvalues';
         return { type: kind === 'dictkeys' ? arrayOf('text') : arrayOf(dictOf(args[0].type)), ir: { kind, input: args[0].ir } };
       }
-      if (ts.isPropertyAccessExpression(target) && !target.questionDotToken
+      if (ts.isPropertyAccessExpression(target) && !q(target)
           && ts.isIdentifier(target.expression) && target.expression.text === 'Math') {
         const decls = checker.getSymbolAtLocation(target.expression)?.declarations;
         const name = target.name.text;
@@ -1318,9 +1376,9 @@ export function analyzeSource(source, program, project, { allowPackages = [] } =
   let truthyReturn = false;
   function callbackCall(node, locals) {
     const target = node.expression;
-    if (!ts.isPropertyAccessExpression(target) || target.questionDotToken
+    if (!ts.isPropertyAccessExpression(target) || q(target)
         || !Object.hasOwn(CALLBACK_OPS, target.name.text)) return undefined;
-    const receiverType = checker.getTypeAtLocation(target.expression);
+    const receiverType = typeAt(target.expression);
     if (!checker.isArrayType(receiverType) && !checker.isTupleType(receiverType)) return undefined;
     const op = CALLBACK_OPS[target.name.text];
     const input = expression(target.expression, locals);
@@ -1446,9 +1504,9 @@ export function analyzeSource(source, program, project, { allowPackages = [] } =
       }
       default:
     }
-    if (!ts.isPropertyAccessExpression(target) || target.questionDotToken) return undefined;
+    if (!ts.isPropertyAccessExpression(target) || q(target)) return undefined;
     const name = target.name.text;
-    const receiverType = valueType(checker.getTypeAtLocation(target.expression));
+    const receiverType = valueType(typeAt(target.expression));
     if (receiverType === 'f64' && name === 'toString') {
       const value = expression(target.expression, locals);
       const radix = node.arguments[0];
@@ -1494,7 +1552,7 @@ export function analyzeSource(source, program, project, { allowPackages = [] } =
 
   function regexCall(node, locals) {
     const target = node.expression;
-    if (!ts.isPropertyAccessExpression(target) || target.questionDotToken) return undefined;
+    if (!ts.isPropertyAccessExpression(target) || q(target)) return undefined;
     const name = target.name.text;
     if (name === 'join' && node.arguments.length <= 1) {
       const items = expression(target.expression, locals);
@@ -1579,12 +1637,12 @@ export function analyzeSource(source, program, project, { allowPackages = [] } =
       return { type, ir };
     };
     const isMatch = inner => valueType(checker.getTypeAtLocation(inner)) === 'match';
-    if (ts.isElementAccessExpression(node) && !node.questionDotToken && isMatch(node.expression)
+    if (ts.isElementAccessExpression(node) && !q(node) && isMatch(node.expression)
         && ts.isNumericLiteral(node.argumentExpression)) {
       const input = expression(node.expression, locals);
       return typed('optionaltext', { kind: 'matchget', input: input.ir, index: Number(node.argumentExpression.text) });
     }
-    if (ts.isPropertyAccessExpression(node) && !node.questionDotToken && isMatch(node.expression)
+    if (ts.isPropertyAccessExpression(node) && !q(node) && isMatch(node.expression)
         && (node.name.text === 'index' || node.name.text === 'length')) {
       const input = expression(node.expression, locals);
       return typed('f64', { kind: node.name.text === 'index' ? 'matchindex' : 'matchlength', input: input.ir });
@@ -1592,7 +1650,7 @@ export function analyzeSource(source, program, project, { allowPackages = [] } =
     if (ts.isPropertyAccessExpression(node)) {
       let groups = node.expression;
       if (ts.isNonNullExpression(groups)) groups = groups.expression;
-      if (ts.isPropertyAccessExpression(groups) && groups.name.text === 'groups' && !groups.questionDotToken
+      if (ts.isPropertyAccessExpression(groups) && groups.name.text === 'groups' && !q(groups)
           && isMatch(groups.expression)) {
         const input = expression(groups.expression, locals);
         return typed('optionaltext', { kind: 'matchgroup', input: input.ir, name: node.name.text });
@@ -1608,6 +1666,14 @@ export function analyzeSource(source, program, project, { allowPackages = [] } =
     if (value.type === 'bool') {
       const text = word => ({ kind: 'textliteral', units: Array.from(word, char => char.charCodeAt(0)) });
       return { kind: 'conditional', test: value.ir, yes: text('true'), no: text('false') };
+    }
+    const defined = definedOf(value.type);
+    if (defined === 'text' || defined === 'f64' || defined === 'bool') {
+      // An optional value: its defined value's text, else "undefined".
+      const name = '__tsr_chain' + chainCount++;
+      const then = toText({ type: defined, ir: { kind: 'variable', name } }, node);
+      return { kind: 'bytefallback', left: { kind: 'optionalchain', input: value.ir, name, then },
+        right: { kind: 'textliteral', units: Array.from('undefined', char => char.charCodeAt(0)) } };
     }
     fail(node, 'only strings, numbers and booleans convert to strings here');
   }
@@ -1824,7 +1890,7 @@ export function analyzeSource(source, program, project, { allowPackages = [] } =
         value: { kind: 'literal', type: 'f64', value: '1' } }];
     }
     if (ts.isCallExpression(update) && ts.isPropertyAccessExpression(update.expression)
-        && !update.expression.questionDotToken && !update.questionDotToken && update.expression.name.text === 'push') {
+        && !q(update.expression) && !q(update) && update.expression.name.text === 'push') {
       const receiver = update.expression.expression;
       const symbol = ts.isIdentifier(receiver) && checker.getSymbolAtLocation(receiver);
       const local = symbol && locals.get(symbol);
@@ -1847,7 +1913,7 @@ export function analyzeSource(source, program, project, { allowPackages = [] } =
     if (!ts.isBinaryExpression(update)) fail(statement, 'unsupported statement: ' + K[statement.kind]);
     const { left, right, operatorToken } = update;
     if (operatorToken.kind === K.EqualsToken && (ts.isElementAccessExpression(left) || ts.isPropertyAccessExpression(left))
-        && !left.questionDotToken && ts.isIdentifier(left.expression)) {
+        && !q(left) && ts.isIdentifier(left.expression)) {
       const symbol = checker.getSymbolAtLocation(left.expression);
       const local = symbol && locals.get(symbol);
       if (dictOf(local?.type)) {
@@ -1879,7 +1945,7 @@ export function analyzeSource(source, program, project, { allowPackages = [] } =
     let subject = node.expression;
     while (ts.isParenthesizedExpression(subject)) subject = subject.expression;
     const pure = value => ts.isIdentifier(value)
-      || ts.isPropertyAccessExpression(value) && !value.questionDotToken && pure(value.expression);
+      || ts.isPropertyAccessExpression(value) && !q(value) && pure(value.expression);
     if (!pure(subject)) fail(node.expression, 'switch requires a local or field read as its discriminant');
     const nested = inLoop === true || inLoop === 'switch-in-loop' ? 'switch-in-loop' : 'switch';
     const groups = [];

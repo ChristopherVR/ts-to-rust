@@ -1250,6 +1250,79 @@ impl<'m> Emitter<'m> {
         Ok((ty, text))
     }
 
+    /// `input?.rest`: `then` evaluated with `name` bound to the defined input, else `None`.
+    #[inline(never)]
+    fn optional_chain(
+        &self,
+        input: &Expr,
+        name: &str,
+        then: &Expr,
+        scope: &Scopes,
+    ) -> Result<(Scalar, String)> {
+        let input_ty = self.expression_type(input, scope)?;
+        let Some(defined) = input_ty.defined() else {
+            return invalid("optional chain requires an optional value");
+        };
+        // An owned value in a place is borrowed; anything else is matched by value.
+        let place = self.place(input, scope)?;
+        let borrowed = defined.is_owned() && place.is_some();
+        let scrutinee = match (&place, borrowed) {
+            (Some((place, _)), true) => format!("{place}.as_ref()"),
+            (Some((place, _)), false) => place.clone(),
+            (None, _) => self.expression(input, scope)?.rust,
+        };
+        let mut inner = scope.clone();
+        inner.enter();
+        self.bind_local(
+            &mut inner,
+            name,
+            Local {
+                ty: defined,
+                mutable: false,
+                borrowed,
+            },
+        )?;
+        let emitted = self.emitted_name(name, &inner).to_owned();
+        let value = self.expression(then, &inner)?;
+        let (result, method) = if value.ty.defined().is_some() {
+            (value.ty, "and_then")
+        } else {
+            let Some(result) = Scalar::optional(value.ty) else {
+                return invalid("unsupported optional chain result");
+            };
+            (result, "map")
+        };
+        let body = &value.rust;
+        if body.contains('?') {
+            // `?` cannot leave a closure: test the value with a match instead.
+            let arm = if method == "map" {
+                format!("::core::option::Option::Some({body})")
+            } else {
+                body.clone()
+            };
+            return Ok((
+                result,
+                format!(
+                    "match {scrutinee} {{ ::core::option::Option::Some({emitted}) => {arm}, ::core::option::Option::None => ::core::option::Option::None }}"
+                ),
+            ));
+        }
+        // `|x| f(x)` is just `f` (clippy::redundant_closure).
+        let call_suffix = format!("({emitted})");
+        if let Some(function) = body.strip_suffix(&call_suffix)
+            && !function.is_empty()
+            && function
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == ':')
+        {
+            return Ok((result, format!("({scrutinee}).{method}({function})")));
+        }
+        Ok((
+            result,
+            format!("({scrutinee}).{method}(|{emitted}| {body})"),
+        ))
+    }
+
     /// The value a callback's `return` yields: like a function result, but never wrapped in
     /// `Ok` (a failing call inside propagates out of the enclosing function with `?`).
     fn callback_value(&self, value: &Expr, scope: &Scopes, result: Scalar) -> Result<String> {
@@ -2101,6 +2174,9 @@ impl<'m> Emitter<'m> {
                 initial,
             } => self.array_callback(*op, input, callback, initial.as_deref(), scope)?,
             Expr::Void => return invalid("no value where one is required"),
+            Expr::OptionalChain { input, name, then } => {
+                self.optional_chain(input, name, then, scope)?
+            }
             Expr::Copy { name } => {
                 let Some(local) = scope.get(name) else {
                     return invalid(format!("unknown parameter {name:?}"));

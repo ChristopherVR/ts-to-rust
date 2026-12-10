@@ -102,6 +102,11 @@ impl<'a> Effects<'a> {
 
     fn expression(&mut self, expr: &'a Expr) {
         match expr {
+            Expr::OptionalChain { input, name, then } => {
+                self.names.insert(name);
+                self.expression(input);
+                self.expression(then);
+            }
             Expr::ArrayCallback {
                 input,
                 callback,

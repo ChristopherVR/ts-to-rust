@@ -436,6 +436,12 @@ pub(crate) enum Expr {
     DictValues {
         input: Box<Expr>,
     },
+    /// `input?.rest`: when `input` is defined, `then` with `name` bound to its value.
+    OptionalChain {
+        input: Box<Expr>,
+        name: String,
+        then: Box<Expr>,
+    },
     /// The missing value of `return;` in a function returning nothing.
     Void,
     /// `items.map(callback)` and the other callback methods; `initial` is reduce's start value.
