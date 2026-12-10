@@ -1,0 +1,51 @@
+import { test } from 'node:test';
+import { compareStrings, rejects } from './support/compare.mjs';
+
+const SOURCE = `
+function halve(value: number): number { return value / 2; }
+
+function channels(r: number, g: number, round: (value: number) => number = Math.round): string {
+  return round(r * 1.5) + ',' + round(g * 1.5);
+}
+
+function scaled(value: number, scale: (value: number) => number = halve, offset = 1): number {
+  return scale(value) + offset;
+}
+
+function labelled(value: number, label: (value: number) => string = (n) => '#' + n): string {
+  return label(value) + label(value + 1);
+}
+
+function unused(value: number, ignore: (value: number) => number = Math.floor): number {
+  return value;
+}
+
+export function defaults(): string {
+  const parts: string[] = [];
+  parts.push(channels(1, 2.5));
+  parts.push(channels(-1.5, 0.3, Math.floor === Math.floor ? (n) => Math.trunc(n) : Math.ceil));
+  parts.push(channels(3.3, 1, (n) => n * 10));
+  parts.push(String(scaled(9)));
+  parts.push(String(scaled(9, (n) => n * 3)));
+  parts.push(String(scaled(9, (n) => n, 0)));
+  let calls = 0;
+  parts.push(String(scaled(4, (n) => { calls++; return n + calls; })));
+  parts.push(labelled(7));
+  parts.push(labelled(7, (n) => '<' + n + '>'));
+  parts.push(String(unused(5)));
+  return parts.join(' ');
+}
+`;
+
+test('function-typed parameters default to module functions, Math functions and arrow functions', async t => {
+  await compareStrings(t, SOURCE.replace("Math.floor === Math.floor ? (n) => Math.trunc(n) : Math.ceil", '(n) => Math.trunc(n)'), ['defaults']);
+});
+
+test('function-typed defaults that capture or do not match fail closed', async t => {
+  await rejects(t, [
+    ['captures an earlier parameter', 'function f(a: number, g: (n: number) => number = (n) => n + a): number { return g(1); }\nexport function h(): number { return f(1); }',
+      /cannot use parameters or locals/u],
+    ['mismatched Math function', 'function f(g: (n: number, m: number) => number = Math.round): number { return g(1, 2); }\nexport function h(): number { return f(); }',
+      /does not match|TS2322/u],
+  ]);
+});

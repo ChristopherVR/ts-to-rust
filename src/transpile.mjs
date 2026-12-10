@@ -651,10 +651,7 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
       const declared = checker.getTypeAtLocation(parameter);
       const type = declared.flags & ts.TypeFlags.Unknown ? unknownTypes[index] : valueType(declared);
       if (!type) fail(parameter, 'unsupported parameter type: ' + typeName(declared));
-      if (hasFn(type) && (parameter.initializer || !fnOf(definedOf(type) ?? type))) {
-        fail(parameter, parameter.initializer ? 'default values for function-typed parameters are unsupported'
-          : 'function values inside parameter types are unsupported');
-      }
+      if (hasFn(type) && !fnOf(definedOf(type) ?? type)) fail(parameter, 'function values inside parameter types are unsupported');
       defaults.push(Boolean(parameter.initializer));
       if (parameter.initializer) {
         const external = definedOf(type) ? type : optionalOf(type);
@@ -2144,6 +2141,26 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
     const result = returned.flags & ts.TypeFlags.Void ? 'void' : valueType(returned);
     if (!result || hasFn(result) || result === 'bytes' || result === 'dataview') return undefined;
     return `fn<${[result, ...params].join(';')}>`;
+  }
+
+  // The default of a function-typed parameter: a module function, a built-in `Math` function of
+  // one number (wrapped in a closure), or an arrow function that uses no locals.
+  function functionDefault(node, type, locals) {
+    const initializer = stripParens(node);
+    if (ts.isPropertyAccessExpression(initializer) && !q(initializer) && ts.isIdentifier(initializer.expression)
+        && initializer.expression.text === 'Math' && builtin(initializer.expression) && mathMethods.has(initializer.name.text)) {
+      if (type !== 'fn<f64;f64>') fail(node, `Math.${initializer.name.text} does not match the parameter's function type`);
+      const name = '__tsr_value';
+      return { kind: 'closure', type, params: [{ name }],
+        body: [{ kind: 'return', value: { kind: 'math', name: initializer.name.text, value: { kind: 'variable', name } } }] };
+    }
+    if (ts.isArrowFunction(initializer) || ts.isFunctionExpression(initializer)) {
+      if (closureCaptures(initializer, locals).reads.size) fail(node, 'a default function value cannot use parameters or locals');
+      return closureExpression(initializer, locals, type).ir;
+    }
+    const value = expression(node, locals);
+    if (value.ir.kind !== 'fnref') fail(node, 'a function parameter defaults to a module function, a Math function or an arrow function');
+    return coerce(value, type, node);
   }
 
   // A module function used as a value.
@@ -4478,7 +4495,8 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
     const params = implementation.parameters.map((param, index) => {
       if (fn.defaults[index]) {
         const type = definedOf(fn.params[index]);
-        const value = coerce(expression(param.initializer, locals), type, param.initializer);
+        const value = fnOf(type) ? functionDefault(param.initializer, type, locals)
+          : coerce(expression(param.initializer, locals), type, param.initializer);
         const binding = bindLocal(param.name, { type, parameter: true }, locals);
         return { name: binding.name, type, default: value };
       }

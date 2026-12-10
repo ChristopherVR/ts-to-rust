@@ -639,12 +639,75 @@ impl<'m> Emitter<'m> {
                     let emitted = scope.emitted(&parameter.name).expect("bound parameter");
                     if parameter.ty.has_function() {
                         let optional = parameter.ty.defined().is_some();
-                        if parameter.default.is_some()
-                            || (parameter.ty.signature().is_none() && !optional)
-                        {
+                        if parameter.ty.signature().is_none() && !optional {
                             return invalid("unsupported function-typed parameter");
                         }
                         let fallible = self.fallible_params.contains(&(name.as_str(), index));
+                        if let Some(default) = &parameter.default {
+                            // `f: F = g`: callers pass `Option<&mut dyn FnMut>`; `None` takes the
+                            // default, a closure or module function owned by this call.
+                            if fallible {
+                                return invalid(
+                                    "a function parameter with a default cannot take throwing functions",
+                                );
+                            }
+                            let value = match default {
+                                Expr::Closure { body, .. } => {
+                                    let captures = crate::effects::used_names(body)
+                                        .into_iter()
+                                        .any(|name| scope.get(name).is_some());
+                                    if captures || crate::effects::body_fails(body, &self.fallible)
+                                    {
+                                        return invalid(
+                                            "a default function value cannot capture parameters or throw",
+                                        );
+                                    }
+                                    self.closure(default, parameter.ty, false, &scope)?
+                                }
+                                Expr::FnRef { name } if !self.fallible.contains(name.as_str()) => {
+                                    if self.function_reference_type(name)? != parameter.ty {
+                                        return invalid(
+                                            "default function type differs from the parameter",
+                                        );
+                                    }
+                                    format!(
+                                        "{} as fn{}",
+                                        self.emitted_globals[name.as_str()],
+                                        self.callable(parameter.ty)?
+                                    )
+                                }
+                                _ => {
+                                    return invalid(
+                                        "a function parameter defaults to a closure or a module function that cannot throw",
+                                    );
+                                }
+                            };
+                            self.function_locals.borrow_mut().insert(
+                                emitted.to_owned(),
+                                FunctionLocal {
+                                    kind: FunctionKind::Parameter,
+                                    fallible: false,
+                                },
+                            );
+                            let ty = self.function_parameter_type(parameter.ty, false)?;
+                            let Some(external) = Scalar::optional(parameter.ty) else {
+                                return invalid(
+                                    "a function parameter default needs an optional type",
+                                );
+                            };
+                            let external = self.function_parameter_type(external, false)?;
+                            if used.contains(parameter.name.as_str()) {
+                                defaults
+                                    .push(format!("let mut __tsr_default_{emitted} = {value};"));
+                                defaults.push(format!(
+                                    "let {emitted}: {ty} = match {emitted} {{ ::core::option::Option::Some(__tsr_given) => __tsr_given, ::core::option::Option::None => &mut __tsr_default_{emitted} }};"
+                                ));
+                                signature.push(format!("{emitted}: {external}"));
+                            } else {
+                                signature.push(format!("_{emitted}: {external}"));
+                            }
+                            continue;
+                        }
                         self.function_locals.borrow_mut().insert(
                             emitted.to_owned(),
                             FunctionLocal {
@@ -4019,7 +4082,12 @@ impl<'m> Emitter<'m> {
                     .map(|(index, (arg, param))| {
                         if param.ty.has_function() {
                             let fallible = self.fallible_params.contains(&(name.as_str(), index));
-                            return self.function_argument(arg, param.ty, fallible, scope);
+                            // A defaulted function parameter takes an optional function.
+                            let ty = match param.default {
+                                Some(_) => Scalar::optional(param.ty).expect("checked default"),
+                                None => param.ty,
+                            };
+                            return self.function_argument(arg, ty, fallible, scope);
                         }
                         if param.mutable {
                             // Shared with the callee, which changes it in place.
