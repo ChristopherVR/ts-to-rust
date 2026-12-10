@@ -3372,6 +3372,19 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
     if (scope !== ts.NodeFlags.Const && scope !== ts.NodeFlags.Let) fail(list, 'only const or let local declarations are supported');
     const mutable = scope === ts.NodeFlags.Let;
     return list.declarations.flatMap(decl => {
+      if (!decl.initializer && mutable && ts.isIdentifier(decl.name)) {
+        // `let x: T;`: TypeScript proves `x` is assigned before any read unless `T` admits
+        // `undefined`, in which case it starts as `undefined`.
+        const checked = checker.getTypeAtLocation(decl.name);
+        const type = valueType(checked);
+        if (!type || isCollection(definedOf(type) ?? type) || hasFn(type) || type === 'bytes' || type === 'dataview') {
+          fail(decl, 'a local without an initializer must have a supported value type: ' + typeName(checked));
+        }
+        const local = bindLocal(decl.name, { type, mutable: true }, locals);
+        if (definedOf(type)) return [{ kind: 'let', name: local.name, type, mutable: true, value: { kind: 'undefined', type } }];
+        if (mayBeEmpty(checked)) fail(decl, 'a local without an initializer must have a supported value type: ' + typeName(checked));
+        return [{ kind: 'declare', name: local.name, type }];
+      }
       if (!decl.initializer) fail(decl, 'local must have an initializer');
       if (!mutable && ts.isIdentifier(decl.name) && ts.isRegularExpressionLiteral(stripAssertions(decl.initializer))) {
         return [];
