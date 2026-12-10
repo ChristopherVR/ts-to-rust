@@ -466,6 +466,11 @@ pub(crate) enum Stmt {
     },
     Break,
     Continue,
+    /// `throw new Error(message)` and the other built-in error constructors.
+    Throw {
+        name: String,
+        message: Expr,
+    },
 }
 
 macro_rules! printable {

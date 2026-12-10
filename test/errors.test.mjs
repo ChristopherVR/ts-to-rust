@@ -1,0 +1,118 @@
+import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { createRequire } from 'node:module';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { test } from 'node:test';
+import { build } from 'esbuild';
+
+const cli = fileURLToPath(new URL('../bin/ts-to-rust.mjs', import.meta.url));
+const require = createRequire(import.meta.url);
+const TSCONFIG = JSON.stringify({ compilerOptions: { strict: true, noUncheckedIndexedAccess: true,
+  exactOptionalPropertyTypes: true, target: 'ES2022', module: 'ESNext', moduleResolution: 'Bundler' }, include: ['*.ts'] });
+
+function workspace(t) {
+  const root = mkdtempSync(join(tmpdir(), 'ts-rust-errors-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const run = (command, args) => {
+    const result = spawnSync(command, args, { cwd: root, encoding: 'utf8', timeout: 120_000, windowsHide: true });
+    assert.ifError(result.error);
+    return result;
+  };
+  const write = (path, text) => writeFileSync(join(root, path), text);
+  write('tsconfig.json', TSCONFIG);
+  const compile = () => {
+    const emitter = process.env.TS_TO_RUST_TEST_EMITTER;
+    return run(process.execPath, [cli, '--project', 'tsconfig.json', '--input', 'entry.ts', '--output', 'generated.rs',
+      ...(emitter ? ['--emitter', emitter] : [])]);
+  };
+  return { root, run, write, compile };
+}
+
+function success({ status, stdout, stderr }) {
+  assert.equal(status, 0, stderr || stdout);
+  return stdout.trim();
+}
+
+const SOURCE = `
+function op(token: string): number {
+  switch (token) {
+    case 'M': return 1;
+    case 'L': return 2;
+    default:
+      throw new Error(\`Unknown path op \${token}\`);
+  }
+}
+
+function checked(value: number): number {
+  if (value < 0) throw new RangeError('negative ' + value);
+  if (Number.isNaN(value)) throw new TypeError();
+  return value * 2;
+}
+
+export function total(tokens: string): number {
+  let sum = 0;
+  for (const token of tokens.split(' ')) sum += op(token);
+  return checked(sum - 5);
+}
+
+export function safe(value: number): number {
+  return value + 1;
+}
+
+const decoder = new TextDecoder('utf-8', { fatal: true });
+export function decodeOrThrow(bytes: Uint8Array, limit: number): string {
+  const text = decoder.decode(bytes);
+  if (text.length > limit) throw new Error('too long');
+  return text;
+}
+`;
+
+test('thrown errors become Err values with JavaScript names and messages', async t => {
+  const { root, run, write, compile } = workspace(t);
+  write('entry.ts', SOURCE);
+  await build({ absWorkingDir: root, entryPoints: ['entry.ts'], outfile: 'bundle.cjs',
+    bundle: true, platform: 'node', format: 'cjs', logLevel: 'silent' });
+  const js = require(join(root, 'bundle.cjs'));
+  const outcome = f => { try { return 'ok ' + f(); } catch (error) { return 'err ' + String(error); } };
+  const cases = [['M L L', 'M L L L'], ['M', 'M Q L'], ['L L L', 'M M M']].flat();
+  const lines = cases.map(tokens => outcome(() => js.total(tokens)));
+  lines.push(outcome(() => js.safe(1)));
+  for (const [bytes, limit] of [[[104, 105], 5], [[104, 105], 1], [[255], 5]]) {
+    lines.push(outcome(() => js.decodeOrThrow(new Uint8Array(bytes), limit)));
+  }
+  success(compile());
+  write('main.rs', [
+    '#[allow(dead_code, unused_imports)]',
+    'mod generated;',
+    'fn show<T: std::fmt::Display>(r: Result<T, generated::__tsr_error::Error>) -> String {',
+    '    match r { Ok(v) => format!("ok {v}"), Err(e) => format!("err {e}") }',
+    '}',
+    'fn t(s: &str) -> Vec<u16> { s.encode_utf16().collect() }',
+    'fn main() {',
+    ...cases.map(tokens => `    println!("{}", show(generated::total(t(${JSON.stringify(tokens)}))));`),
+    '    println!("ok {}", generated::safe(1.0));',
+    ...[[[104, 105], 5], [[104, 105], 1], [[255], 5]].map(([bytes, limit]) =>
+      `    println!("{}", show(generated::decode_or_throw(&[${bytes.join(', ')}], ${limit}.0).map(|v| String::from_utf16(&v).unwrap())));`),
+    '}',
+  ].join('\n'));
+  const executable = join(root, process.platform === 'win32' ? 'main.exe' : 'main');
+  success(run('clippy-driver', ['--edition=2024', '-Dwarnings', 'main.rs', '-o', executable]));
+  assert.deepEqual(success(run(executable, [])).split(/\r?\n/u), lines);
+});
+
+test('throwing anything but a built-in error fails closed', t => {
+  const { write, compile } = workspace(t);
+  for (const [source, message] of [
+    ['export function f(): number { throw "oops"; }', /built-in error/u],
+    ['export function f(): number { throw new Error("a", { cause: 1 }); }', /cause/u],
+    ['export function f(): number { try { return 1; } catch { return 2; } }', /unsupported/u],
+  ]) {
+    write('entry.ts', source);
+    const result = compile();
+    assert.notEqual(result.status, 0, source);
+    assert.match(result.stderr, message, source);
+  }
+});

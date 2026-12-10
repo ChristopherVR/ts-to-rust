@@ -97,6 +97,8 @@ pub(crate) struct Emitter<'m> {
     fallible: HashSet<&'m str>,
     current_fallible: bool,
     data_view: bool,
+    /// The module throws its own errors: every failure is a `__tsr_error::Error`.
+    throws: bool,
     data_view_helper: std::cell::OnceCell<String>,
     decode_helper: std::cell::OnceCell<String>,
     text_helpers: std::cell::OnceCell<String>,
@@ -167,7 +169,7 @@ impl<'m> Emitter<'m> {
             used_names.insert(emitted.clone());
             emitted_globals.insert(name.as_str(), emitted);
         }
-        let (fallible, data_view) = fallible_functions(module);
+        let (fallible, data_view, throws) = fallible_functions(module);
         let mut records = HashMap::new();
         for record in &module.records {
             identifier(&record.name)?;
@@ -204,6 +206,7 @@ impl<'m> Emitter<'m> {
             emitted_globals,
             fallible,
             data_view,
+            throws,
             data_view_helper: std::cell::OnceCell::new(),
             current_fallible: false,
             decode_helper: std::cell::OnceCell::new(),
@@ -221,6 +224,26 @@ impl<'m> Emitter<'m> {
         }
         for item in &module.items {
             emitter.item(item)?;
+        }
+        if emitter.throws {
+            if emitter.uses_global_name("__tsr_error") {
+                return invalid("module binding conflicts with the error helper");
+            }
+            emitter.output.push_str(ERROR_MODULE);
+            if let Some(decode) = emitter.decode_helper.get() {
+                writeln!(
+                    emitter.output,
+                    "\nimpl ::core::convert::From<self::{decode}::TextDecodeError> for self::__tsr_error::Error {{\n    fn from(_: self::{decode}::TextDecodeError) -> Self {{\n        Self {{ name: \"TypeError\", message: \"The encoded data was not valid for encoding utf-8\".encode_utf16().collect() }}\n    }}\n}}"
+                )
+                .expect("writing to a String cannot fail");
+            }
+            if let Some(view) = emitter.data_view_helper.get() {
+                writeln!(
+                    emitter.output,
+                    "\nimpl ::core::convert::From<self::{view}::ReadError> for self::__tsr_error::Error {{\n    fn from(_: self::{view}::ReadError) -> Self {{\n        Self {{ name: \"RangeError\", message: \"Offset is outside the bounds of the DataView\".encode_utf16().collect() }}\n    }}\n}}"
+                )
+                .expect("writing to a String cannot fail");
+            }
         }
         let used_regexes = emitter.used_regexes.take();
         for index in used_regexes {
@@ -474,7 +497,9 @@ impl<'m> Emitter<'m> {
                     signature.push(format!("{underscore}{emitted}: {ty}"));
                 }
                 self.current_fallible = self.fallible.contains(name.as_str());
-                let result_type = if self.current_fallible && self.data_view {
+                let result_type = if self.current_fallible && self.throws {
+                    format!("::core::result::Result<{result}, self::__tsr_error::Error>")
+                } else if self.current_fallible && self.data_view {
                     format!(
                         "::core::result::Result<{result}, self::{}::ReadError>",
                         self.data_view_module()
@@ -665,6 +690,10 @@ impl<'m> Emitter<'m> {
                 let tail = self.return_expression(value, scope, result)?;
                 self.line(depth, &tail);
             }
+            Stmt::Throw { name, message } => {
+                let error = self.thrown(name, message, scope)?;
+                self.line(depth, &error);
+            }
             Stmt::If {
                 test,
                 yes,
@@ -688,6 +717,31 @@ impl<'m> Emitter<'m> {
             _ => return invalid("tail block must end in return"),
         }
         Ok(())
+    }
+
+    /// `Err(Error { .. })` for a thrown built-in error.
+    fn thrown(&self, name: &str, message: &Expr, scope: &Scopes<'_>) -> Result<String> {
+        const ERRORS: [&str; 7] = [
+            "Error",
+            "TypeError",
+            "RangeError",
+            "SyntaxError",
+            "ReferenceError",
+            "EvalError",
+            "URIError",
+        ];
+        if !ERRORS.contains(&name) {
+            return invalid(format!("unsupported error constructor {name}"));
+        }
+        if !self.current_fallible || !self.throws {
+            return invalid("throw outside a fallible function");
+        }
+        let message = self
+            .expression(message, scope)?
+            .expect(Scalar::Text, "error message")?;
+        Ok(format!(
+            "::core::result::Result::Err(self::__tsr_error::Error {{ name: {name:?}, message: {message} }})"
+        ))
     }
 
     fn block(
@@ -896,6 +950,10 @@ impl<'m> Emitter<'m> {
                 })();
                 scope.exit();
                 outcome?;
+            }
+            Stmt::Throw { name, message } => {
+                let error = self.thrown(name, message, scope)?;
+                self.line(depth, &format!("return {error};"));
             }
             Stmt::Break | Stmt::Continue => {
                 let statement = match (in_loop, node) {
@@ -1977,10 +2035,14 @@ impl<'m> Emitter<'m> {
                             .expect(param.ty, "call argument")
                     })
                     .collect::<Result<Vec<_>>>()?;
-                let propagation = if propagate && self.fallible.contains(name.as_str()) {
+                let propagation = if !self.fallible.contains(name.as_str()) || !propagate {
+                    ""
+                } else if self.current_fallible {
                     "?"
                 } else {
-                    ""
+                    // Only module data reaches here: JavaScript would throw while loading the
+                    // module, so the first use of the data panics instead.
+                    ".unwrap_or_else(|error| ::core::panic!(\"{error}\"))"
                 };
                 let name = &self.emitted_globals[name.as_str()];
                 (*result, format!("{name}({}){propagation}", args.join(", ")))
@@ -2127,7 +2189,7 @@ impl<'m> Emitter<'m> {
                     Encoding::Utf16Be => "UTF16_BE",
                 };
                 self.require_helpers(&[encoding]);
-                let convert = if *fatal && self.data_view {
+                let convert = if *fatal && self.data_view && !self.throws {
                     self.require_helpers(&["data_view_malformed_text"]);
                     format!(
                         ".map_err(|_| self::{}::ReadError::MalformedText)",
@@ -2466,6 +2528,34 @@ fn regex_node(node: &crate::ir::RegexNode, groups: usize) -> Result<String> {
     })
 }
 
+/// The error a module that throws reports: the JavaScript error's name and message.
+const ERROR_MODULE: &str = r#"
+pub mod __tsr_error {
+    /// A thrown JavaScript error: its constructor name and its message (UTF-16).
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    pub struct Error {
+        pub name: &'static str,
+        pub message: ::std::vec::Vec<u16>,
+    }
+
+    impl ::core::fmt::Display for Error {
+        fn fmt(&self, f: &mut ::core::fmt::Formatter<'_>) -> ::core::fmt::Result {
+            // `Error.prototype.toString`: the name, then `: message` when there is one.
+            f.write_str(self.name)?;
+            if !self.message.is_empty() {
+                f.write_str(": ")?;
+                for c in ::core::char::decode_utf16(self.message.iter().copied()) {
+                    ::core::fmt::Write::write_char(f, c.unwrap_or(::core::char::REPLACEMENT_CHARACTER))?;
+                }
+            }
+            Ok(())
+        }
+    }
+
+    impl ::std::error::Error for Error {}
+}
+"#;
+
 /// An expression that builds a new array or dictionary, which a local may own outright.
 fn is_fresh(value: &Expr) -> bool {
     matches!(
@@ -2484,7 +2574,7 @@ fn is_fresh(value: &Expr) -> bool {
 /// Whether every path through the body's last statement returns, through if/else only.
 fn returns_in_tail(body: &[Stmt]) -> bool {
     match body.last() {
-        Some(Stmt::Return { .. }) => true,
+        Some(Stmt::Return { .. } | Stmt::Throw { .. }) => true,
         Some(Stmt::If {
             yes, no: Some(no), ..
         }) => returns_in_tail(yes) && returns_in_tail(no),
@@ -2519,7 +2609,7 @@ fn standardized_name(name: &str, is_const: bool) -> String {
 
 fn guarantees_return(body: &[Stmt]) -> bool {
     body.iter().any(|statement| match statement {
-        Stmt::Return { .. } => true,
+        Stmt::Return { .. } | Stmt::Throw { .. } => true,
         Stmt::If {
             yes, no: Some(no), ..
         } => guarantees_return(yes) && guarantees_return(no),

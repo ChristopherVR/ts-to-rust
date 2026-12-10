@@ -4,6 +4,7 @@ use std::collections::{HashMap, HashSet};
 #[derive(Default)]
 struct Effects<'a> {
     fatal: bool,
+    throws: bool,
     data_view: bool,
     calls: Vec<&'a str>,
     names: HashSet<&'a str>,
@@ -63,6 +64,11 @@ impl<'a> Effects<'a> {
                     self.statements(body);
                 }
                 Stmt::Break | Stmt::Continue => {}
+                Stmt::Throw { message, .. } => {
+                    self.fatal = true;
+                    self.throws = true;
+                    self.expression(message);
+                }
             }
         }
     }
@@ -211,16 +217,20 @@ impl<'a> Effects<'a> {
     }
 }
 
-pub(crate) fn fallible_functions(module: &Module) -> (HashSet<&str>, bool) {
+/// Functions that can fail (directly or through calls), whether the module reads DataViews,
+/// and whether it throws its own errors.
+pub(crate) fn fallible_functions(module: &Module) -> (HashSet<&str>, bool, bool) {
     let mut callers: HashMap<&str, Vec<&str>> = HashMap::new();
     let mut result = HashSet::new();
     let mut pending = Vec::new();
     let mut data_view = false;
+    let mut throws = false;
     for item in &module.items {
         if let Item::Function { name, body, .. } = item {
             let mut effects = Effects::default();
             effects.statements(body);
             data_view |= effects.data_view;
+            throws |= effects.throws;
             if effects.fatal && result.insert(name.as_str()) {
                 pending.push(name.as_str());
             }
@@ -236,5 +246,5 @@ pub(crate) fn fallible_functions(module: &Module) -> (HashSet<&str>, bool) {
             }
         }
     }
-    (result, data_view)
+    (result, data_view, throws)
 }

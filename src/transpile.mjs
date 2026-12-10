@@ -1605,6 +1605,21 @@ export function analyzeSource(source, program, project, { allowPackages = [] } =
       return [{ kind: 'while', test: test.ir, body: block(node.statement, true) }];
     }
     if (ts.isSwitchStatement(node)) return switchIr(node, locals, result, inLoop);
+    if (ts.isThrowStatement(node)) {
+      // `throw new Error(message)`: the function returns Err; callers propagate it.
+      const thrown = node.expression;
+      const errors = ['Error', 'TypeError', 'RangeError', 'SyntaxError', 'ReferenceError', 'EvalError', 'URIError'];
+      if (!thrown || !ts.isNewExpression(thrown) || !ts.isIdentifier(thrown.expression)
+          || !errors.includes(thrown.expression.text) || !builtin(thrown.expression)) {
+        fail(node, 'only `throw new Error(message)` (or another built-in error) is supported');
+      }
+      const args = thrown.arguments ?? [];
+      if (args.length > 1) fail(thrown, 'error options such as `cause` are unsupported');
+      const message = args.length ? expression(args[0], locals)
+        : { type: 'text', ir: { kind: 'textliteral', units: [] } };
+      if (message.type !== 'text') fail(args[0], 'error message must be a string');
+      return [{ kind: 'throw', name: thrown.expression.text, message: message.ir }];
+    }
     if (ts.isBreakStatement(node) || ts.isContinueStatement(node)) {
       // Inside a switch, `break` targets the switch: only a case's final `break` is lowered.
       const target = ts.isBreakStatement(node) ? inLoop === true : inLoop === true || inLoop === 'switch-in-loop';
