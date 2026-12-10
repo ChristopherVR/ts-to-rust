@@ -61,6 +61,8 @@ enum Def {
     /// A union of primitives (`number | string`, `string | boolean`, ...): a Rust enum with
     /// one variant per member, in the order `f64`, `bool`, `text`.
     Union(Vec<Scalar>),
+    /// An object of a package kept as JavaScript (interop mode): a handle into the engine.
+    JsObject,
 }
 
 /// The element kind of an owned typed array.
@@ -250,6 +252,11 @@ impl Scalar {
     /// A JavaScript error value.
     pub(crate) fn error() -> Self {
         Self::intern(Def::Error)
+    }
+
+    /// A handle to an object of a package kept as JavaScript.
+    pub(crate) fn js_object() -> Self {
+        Self::intern(Def::JsObject)
     }
 
     /// A function type's parameter that changes `inner` in place.
@@ -531,6 +538,7 @@ impl Scalar {
             "unit" | "nullunit" => Self::unit(),
             "symbol" => Self::symbol(),
             "error" => Self::error(),
+            "jsobject" => Self::js_object(),
             _ => {
                 let inner = |prefix: &str| {
                     text.strip_prefix(prefix)
@@ -637,6 +645,7 @@ impl fmt::Display for Scalar {
                     .collect();
                 write!(f, "self::__tsr_union::{}", names.join("Or"))
             }
+            Def::JsObject => f.write_str("self::__tsr_js::Object"),
         }
     }
 }

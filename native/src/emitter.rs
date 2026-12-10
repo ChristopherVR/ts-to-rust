@@ -1,5 +1,6 @@
 mod classes;
 mod errors;
+pub(crate) mod interop;
 mod promises;
 
 use crate::CompileError;
@@ -163,6 +164,8 @@ pub(crate) struct Emitter<'m> {
     caught: RefCell<HashSet<String>>,
     /// Promises and async functions.
     promises: promises::PromiseState,
+    /// Packages kept as JavaScript (interop mode).
+    interop: Option<&'m interop::Interop>,
 }
 
 /// How a function-valued local is held in Rust.
@@ -334,6 +337,7 @@ impl<'m> Emitter<'m> {
             try_labels: std::cell::Cell::new(0),
             caught: RefCell::default(),
             promises: promise_state,
+            interop: module.interop.as_ref(),
         };
         for record in &module.records {
             emitter.record(&record.name, &mut Vec::new())?;
@@ -341,6 +345,13 @@ impl<'m> Emitter<'m> {
         emitter.class_types()?;
         for item in &module.items {
             emitter.item(item)?;
+        }
+        if emitter.interop.is_some() {
+            if emitter.uses_global_name("__tsr_js") {
+                return invalid("module binding conflicts with the interop runtime");
+            }
+            let items = emitter.interop_items()?;
+            emitter.output.borrow_mut().push_str(&items);
         }
         if emitter.throws || emitter.output.borrow().contains("self::__tsr_async::") {
             if emitter.uses_global_name("__tsr_error") {
@@ -497,6 +508,13 @@ impl<'m> Emitter<'m> {
             }
         }
         let mut output = emitter.output.into_inner();
+        if emitter.interop.is_some() {
+            let header = output.find('\n').map_or(0, |index| index + 1);
+            output.insert_str(
+                header,
+                &format!("// Cargo dependency: {}\n", interop::DEPENDENCY),
+            );
+        }
         if output.contains("__tsr_catch!(") {
             let header = output.find('\n').map_or(0, |index| index + 1);
             output.insert_str(header, errors::CATCH_MACRO);
@@ -1374,6 +1392,7 @@ impl<'m> Emitter<'m> {
                         | Expr::Mutate { .. }
                         | Expr::ArrayPop { .. }
                         | Expr::Diverge { .. }
+                        | Expr::Js { .. }
                 ) && !crate::effects::is_promise_expression(value)
                 {
                     return invalid("only calls can be statements");
@@ -3231,6 +3250,7 @@ impl<'m> Emitter<'m> {
             }
             Expr::Call { name, .. } => self.fallible.contains(name.as_str()),
             Expr::Invoke { callee, .. } => self.callee(callee, scope)?.2,
+            Expr::Js { .. } => true,
             _ => false,
         };
         // Inside a `try` block the failure is caught, so the value cannot be returned as is.
@@ -4841,6 +4861,11 @@ impl<'m> Emitter<'m> {
                     format!("self::{}::bigint({value})", self.typed_module()),
                 )
             }
+            Expr::Js {
+                function,
+                receiver,
+                args,
+            } => self.js_call(function, receiver.as_deref(), args, scope, propagate)?,
             Expr::BigIntNumber { value } => {
                 let value = self
                     .render_expression(value, scope, true)?
@@ -6282,6 +6307,7 @@ fn is_fresh(value: &Expr) -> bool {
             | Expr::TypedToArray { .. }
             | Expr::ArrayConcat { .. }
             | Expr::Call { .. }
+            | Expr::Js { .. }
             | Expr::RegexCall { .. }
             | Expr::TextOp { .. }
             | Expr::TypedNew { .. }

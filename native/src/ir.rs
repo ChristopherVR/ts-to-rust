@@ -13,6 +13,9 @@ pub(crate) struct Module {
     #[serde(default)]
     pub classes: Vec<Class>,
     pub items: Vec<Item>,
+    /// Packages kept as JavaScript (interop mode).
+    #[serde(default)]
+    pub interop: Option<crate::emitter::interop::Interop>,
 }
 
 /// A class. Every class of one hierarchy shares the handle type of its root (`class<Root>`);
@@ -949,6 +952,13 @@ pub(crate) enum Expr {
     SetTimeout {
         callback: Box<Expr>,
         delay: Box<Expr>,
+    },
+    /// An operation on a package kept as JavaScript, by its interop wrapper.
+    Js {
+        function: String,
+        #[serde(default)]
+        receiver: Option<Box<Expr>>,
+        args: Vec<Expr>,
     },
 }
 

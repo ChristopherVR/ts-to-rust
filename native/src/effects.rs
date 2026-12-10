@@ -615,6 +615,15 @@ impl<'a> Effects<'a> {
                 self.expression(input);
                 self.expression(index);
             }
+            // A call into JavaScript (interop mode) can throw.
+            Expr::Js { receiver, args, .. } => {
+                self.fatal = true;
+                self.throws = true;
+                if let Some(receiver) = receiver {
+                    self.expression(receiver);
+                }
+                self.expressions(args);
+            }
             Expr::ArraySearch { input, needle, .. } => {
                 self.expression(input);
                 self.expression(needle);
