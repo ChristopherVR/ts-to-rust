@@ -725,13 +725,14 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
     const params = implementation.parameters.map((parameter, index) => {
       const allowed = [K.PublicKeyword, K.PrivateKeyword, K.ProtectedKeyword, K.ReadonlyKeyword];
       if (parameter.modifiers?.length && !(propertyModifiers && parameter.modifiers.every(modifier => allowed.includes(modifier.kind)))
-          || parameter.dotDotDotToken
+          || parameter.dotDotDotToken && (index !== implementation.parameters.length - 1 || parameter.questionToken)
           || !ts.isIdentifier(parameter.name) || parameter.name.text === 'this') {
         fail(parameter, 'only named parameters without rest or modifiers are supported');
       }
       const declared = checker.getTypeAtLocation(parameter);
       const type = declared.flags & ts.TypeFlags.Unknown ? unknownTypes[index] : valueType(declared);
       if (!type) fail(parameter, 'unsupported parameter type: ' + typeName(declared));
+      if (parameter.dotDotDotToken && (!elementOf(type) || tupleOf(type))) fail(parameter, 'a rest parameter must be an array');
       if (hasFn(type) && !fnOf(definedOf(type) ?? type)) fail(parameter, 'function values inside parameter types are unsupported');
       defaults.push(Boolean(parameter.initializer));
       if (parameter.initializer) {
@@ -748,9 +749,11 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
     if (!result || result === 'bytes' || result === 'dataview') {
       fail(implementation.type ?? implementation, 'unsupported result type: ' + (returned ? typeName(returned) : 'unknown'));
     }
-    const optional = params.map((type, index) => defaults[index]
+    // A rest parameter receives a fresh array of the remaining arguments.
+    const rest = Boolean(implementation.parameters.at(-1)?.dotDotDotToken);
+    const optional = params.map((type, index) => defaults[index] || rest && index === params.length - 1
       || Boolean(definedOf(type)) && params.slice(index).every(later => definedOf(later)));
-    return { params, defaults, result, optional };
+    return { params, defaults, result, optional, rest };
   }
 
   function declareCallable(owner, nameNode, implementation, moduleIndex, exported) {
@@ -1656,9 +1659,11 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
           return { type: 'text', ir: { kind: 'decodetext', ...decoder, input: input.ir } };
         }
       }
-      const args = node.arguments.map(arg => expression(arg, locals));
       let fn = funcs.get(targetSymbol(target));
+      const gathers = fn?.rest || fn?.generic && fn.declaration.parameters.at(-1)?.dotDotDotToken;
+      let args = gathers ? undefined : node.arguments.map(arg => expression(arg, locals));
       if (fn?.generic) fn = instantiate(fn, node);
+      args ??= argumentValues(fn, node, locals);
       if (fn && args.length <= fn.params.length && fn.params.every((_, index) => index < args.length || fn.optional[index])) {
         return { type: fn.result, ir: { kind: 'call', name: fn.name, args: callArguments(fn, node, args, locals) } };
       }
@@ -1763,6 +1768,10 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
       fail(node, 'the arguments do not match the parameters of the function called');
     }
     const ir = fn.params.map((type, index) => {
+      if (fn.rest && index === fn.params.length - 1) {
+        if (mutatedParams.get(fn.declaration)?.has(index)) fail(node, 'a function that changes its rest parameter is unsupported');
+        return args[index].ir;
+      }
       if (index >= args.length) return { kind: 'undefined', type };
       const argument = argNodes[index];
       if (mutatedParams.get(fn.declaration)?.has(index) && isCollection(type)) {
@@ -1796,6 +1805,23 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
     });
     checkClosureArguments(node, args, locals);
     return ir;
+  }
+
+  // The argument values of a call of `fn`: the arguments for a rest parameter are gathered into
+  // a fresh array (spread arguments are copied in).
+  function argumentValues(fn, node, locals) {
+    const argNodes = node.arguments ?? [];
+    if (!fn?.rest) return argNodes.map(arg => expression(arg, locals));
+    const fixed = fn.params.length - 1;
+    if (argNodes.slice(0, fixed).some(ts.isSpreadElement)) fail(node, 'spread arguments before a rest parameter are unsupported');
+    const values = argNodes.slice(0, fixed).map(arg => expression(arg, locals));
+    while (values.length < fixed) {
+      if (!fn.optional[values.length]) fail(node, 'the arguments do not match the parameters of the function called');
+      values.push({ type: fn.params[values.length], ir: { kind: 'undefined', type: fn.params[values.length] } });
+    }
+    const type = fn.params[fixed];
+    values.push({ type, ir: arrayElements(argNodes.slice(fixed), type, locals) });
+    return values;
   }
 
   // The IR of an array of `type` from literal elements, which may include spreads.
@@ -2381,6 +2407,7 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
   function functionReference(fn, node) {
     if (fn.generic) fail(node, 'a generic function cannot be used as a value; wrap the call in an arrow function');
     if (fn.defaults.some(Boolean)) fail(node, 'a function with default parameter values cannot be used as a value');
+    if (fn.rest) fail(node, 'a function with a rest parameter cannot be used as a value');
     if (mutatedParams.get(fn.declaration)?.size) fail(node, 'a function that changes its parameters cannot be used as a value');
     const type = `fn<${[fn.result, ...fn.params].join(';')}>`;
     if (fn.params.some(hasFn)) fail(node, 'a function taking function values cannot itself be used as a value');
@@ -4124,7 +4151,7 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
       const signature = owner?.ctorSignature ?? { params: [], defaults: [], optional: [] };
       info.ctorBinding = { name: memberFnName(prefix + '_new'), module: info.node.getSourceFile(),
         declaration: owner?.ctor ?? info.node, params: signature.params, defaults: signature.defaults,
-        optional: signature.optional, result: classType(info) };
+        optional: signature.optional, rest: signature.rest, result: classType(info) };
     }
     const thisType = classType(info);
     for (const member of info.methods) {
@@ -4253,7 +4280,7 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
     if (!member) return undefined;
     if (member.kind !== 'method') fail(node, 'calling a field or accessor value is unsupported; declare a method');
     if (node.typeArguments) fail(node, 'explicit type arguments are unsupported');
-    const args = node.arguments.map(arg => expression(arg, locals));
+    const args = argumentValues(member.binding, node, locals);
     if (member.static) {
       staticReceiver(callee.expression, member);
       return { type: member.binding.result, ir: { kind: 'call', name: member.binding.name,
@@ -4334,7 +4361,7 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
     if (!info) return undefined;
     if (info.abstract) fail(node, 'cannot create an instance of an abstract class');
     if (node.typeArguments) fail(node, 'explicit type arguments are unsupported');
-    const args = (node.arguments ?? []).map(arg => expression(arg, locals));
+    const args = argumentValues(info.ctorBinding, node, locals);
     return { type: classType(info), ir: { kind: 'call', name: info.ctorBinding.name,
       args: callArguments(info.ctorBinding, node, args, locals) } };
   }
