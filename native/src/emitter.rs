@@ -636,7 +636,16 @@ impl<'m> Emitter<'m> {
                 if matches!(*result, Scalar::Bytes | Scalar::DataView) {
                     return invalid("functions cannot return borrowed byte views");
                 }
-                if result.has_function() {
+                // A function value is returned as a Rust `fn` pointer (it captures nothing).
+                let pointer = result.defined().unwrap_or(*result).signature().is_some_and(
+                    |(params, result)| {
+                        !result.has_function()
+                            && params
+                                .iter()
+                                .all(|param| !param.has_function() && param.lent().is_none())
+                    },
+                );
+                if result.has_function() && !pointer {
                     return invalid("returning a function value is unsupported");
                 }
                 self.check_type(*result, &mut Vec::new())?;
@@ -3203,7 +3212,15 @@ impl<'m> Emitter<'m> {
                 .render_with_effect(bare, scope, false, false)?
                 .expect(result, "fallible return");
         }
-        let value = self.return_value(expression, scope, result)?;
+        let mut value = self.return_value(expression, scope, result)?;
+        if matches!(bare, Expr::FnRef { .. } | Expr::Closure { .. })
+            && let Some(inner) = value
+                .strip_prefix('(')
+                .and_then(|rest| rest.strip_suffix(')'))
+        {
+            // A returned `fn` pointer (`(f as fn(..))`) needs no parentheses of its own.
+            value = inner.to_owned();
+        }
         if self.current_fallible.get() {
             Ok(format!("::core::result::Result::Ok({value})"))
         } else {
@@ -4419,7 +4436,7 @@ impl<'m> Emitter<'m> {
                     .any(|name| scope.get(name).is_some());
                 if captures {
                     return invalid(
-                        "a closure that captures locals cannot be stored in an array, record or map",
+                        "a closure that captures locals cannot be stored in an array, record or map, or returned",
                     );
                 }
                 if crate::effects::body_fails(body, &self.fallible) {

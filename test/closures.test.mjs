@@ -230,7 +230,7 @@ test('function values fail closed where Rust would differ from JavaScript', t =>
   const { write, compile } = workspace(t);
   const apply = 'function apply(x: number, cb: () => number): number { return x + cb(); }\n';
   for (const [source, message] of [
-    ['export function entry(): () => number { return () => 1; }', /returning a function value/u],
+    ['export function entry(n: number): () => number { return () => n; }', /captures locals cannot be stored in an array, record or map, or returned/u],
     ['export function entry(n: number): number { const fs = [() => n]; return fs.length; }', /captures locals cannot be stored/u],
     ['export function entry(): number { const g = function (this: { x: number }) { return this.x; }; return 1; }', /`this` is unsupported/u],
     [apply + 'export function entry(): number { return apply(1, function () { return arguments.length; }); }', /`arguments` is unsupported/u],

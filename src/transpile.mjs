@@ -2461,8 +2461,10 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
       const callable = fnOf(valueType(typeAt(target)) ?? '');
       if (!fn && callable && (ts.isIdentifier(calleeNode) ? Boolean(locals.get(targetSymbol(calleeNode))) || chainValues.has(calleeNode)
           : ts.isPropertyAccessExpression(calleeNode) ? !q(calleeNode) && Boolean(dictOf(valueType(typeAt(calleeNode.expression)) ?? ''))
-          : ts.isElementAccessExpression(calleeNode) || ts.isNonNullExpression(calleeNode) || chainValues.has(calleeNode))) {
-        // A call of a function value: a function-typed parameter or local, or module data.
+          : ts.isElementAccessExpression(calleeNode) || ts.isNonNullExpression(calleeNode) || chainValues.has(calleeNode)
+            || ts.isCallExpression(calleeNode))) {
+        // A call of a function value: a function-typed parameter or local, module data, or a
+        // function returned by a call (a `fn` pointer).
         return invokeIr(expression(target, locals), args, node, locals);
       }
       if (ts.isPropertyAccessExpression(target) && !q(target)) {
