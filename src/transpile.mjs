@@ -166,7 +166,12 @@ export function analyzeFile(input, project, { allowPackages = [], compilePackage
   if (compilePackages.length) {
     let lowered;
     try {
-      lowered = lowerPackages(input, project && dirname(project), compilePackages);
+      // The program's own TypeScript modules (before the packages are typed, a package import
+      // resolves to its declarations): every module that may import a compiled package.
+      const sources = ts.createProgram({ rootNames: [input], options }).getSourceFiles()
+        .filter(file => !file.isDeclarationFile && !file.fileName.split(/[\\/]/u).includes('node_modules'))
+        .map(file => file.fileName);
+      lowered = lowerPackages(input, project && dirname(project), compilePackages, sources);
     } catch (error) {
       if (error instanceof JsError) throw new Error(error.message);
       throw error;

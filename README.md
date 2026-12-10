@@ -28,7 +28,9 @@ node bin/ts-to-rust.mjs --project tsconfig.json --compile-package shapes --input
 Nothing in the package is run or ported. The compiler loads the package entry (`exports` with
 the `require`/`node`/`default` conditions, or `main`) and every module it reaches through static
 relative `require('./x')` calls; other packages, dynamic `require` and ESM packages fail closed.
-It then
+The package is found in `node_modules` from the input's directory up to the project's directory.
+Any TypeScript module of the program may import it (not only the input): declarations are kept
+for the names every importing module imports. It then
 
 1. reads each module's object model: `require()` bindings and `exports.x = ...` or
    `module.exports = { ... }`, functions, and constructor functions. A function becomes a class

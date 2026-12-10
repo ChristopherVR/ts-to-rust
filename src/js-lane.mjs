@@ -84,13 +84,18 @@ function analyzePackage(pkg, errors) {
   return { model, types };
 }
 
-// Analyze the packages and return the typed modules that replace their JavaScript.
-export function lowerPackages(input, projectRoot, names) {
+// Analyze the packages and return the typed modules that replace their JavaScript. `sources`
+// are the program's TypeScript modules (the input and every module it reaches): a package
+// imported by a dependency of the input keeps what that dependency imports and names.
+export function lowerPackages(input, projectRoot, names, sources = [input]) {
   const packages = names.map(name => loadPackage(name, dirname(input), projectRoot));
   const virtual = new Map();
+  const memberNames = new Set(sources.flatMap(file => [...usedNames(file)]));
   for (const pkg of packages) {
     const { model, types } = analyzePackage(pkg);
-    const files = emitPackage(model, types, importedNames(input, pkg.name), { memberNames: usedNames(input) });
+    const imported = sources.map(file => importedNames(file, pkg.name));
+    const names = imported.includes(undefined) ? undefined : new Set(imported.flatMap(set => [...set]));
+    const files = emitPackage(model, types, names, { memberNames });
     for (const file of files.values()) virtual.set(resolve(file.path), file);
     pkg.virtualEntry = resolve(virtualPath(pkg.entry));
   }

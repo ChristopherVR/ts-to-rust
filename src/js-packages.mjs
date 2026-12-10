@@ -73,6 +73,8 @@ export function requireCalls(source) {
 export function loadPackage(name, fromDirectory, projectRoot) {
   if (!packageName.test(name)) throw new Error('Expected an exact package name after --compile-package: ' + name);
   let directory = resolve(fromDirectory);
+  // Compare normalized paths: a project given with `/` separators on Windows is the same root.
+  if (projectRoot) projectRoot = resolve(projectRoot);
   let manifest;
   for (;;) {
     const candidate = join(directory, 'node_modules', ...name.split('/'), 'package.json');
