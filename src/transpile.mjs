@@ -366,6 +366,34 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
     return result;
   }
 
+  // A tuple of different element types (`[string, number]`) is a record with fields `_0`, `_1`,
+  // ...: fixed length, every element required, read by literal index or destructuring.
+  const tupleRecords = new Set();
+  function tupleRecord(type) {
+    const { elementFlags, hasRestElement } = type.target;
+    if (hasRestElement || elementFlags.some(flag => !(flag & ts.ElementFlags.Required))) return undefined;
+    const fields = [];
+    for (const [index, element] of checker.getTypeArguments(type).entries()) {
+      const field = valueType(element);
+      if (!field || field === 'bytes' || field === 'dataview' || hasFn(field)) return undefined;
+      fields.push({ name: '_' + index, type: field });
+    }
+    if (!fields.length) return undefined;
+    const shape = JSON.stringify(['tuple', ...fields.map(field => field.type)]);
+    let record = recordsByShape.get(shape);
+    if (!record) {
+      let name = 'Tuple' + fields.length;
+      for (let n = 2; recordNames.has(name); n++) name = 'Tuple' + fields.length + '_' + n;
+      recordNames.add(name);
+      record = { name, fields };
+      recordsByShape.set(shape, record);
+      recordList.push(record);
+      tupleRecords.add(name);
+    }
+    return 'record<' + record.name + '>';
+  }
+  const tupleOf = type => tupleRecords.has(recordOf(type)) ? recordFields(type) : undefined;
+
   function recordFields(type) {
     const name = recordOf(type);
     return name && recordList.find(record => record.name === name).fields;
@@ -401,8 +429,10 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
       // `as const` arrays are readonly tuples; a homogeneous one is an array.
       const elements = new Set(checker.getTypeArguments(type).map(valueType));
       const [element] = elements;
-      return elements.size === 1 && element && !definedOf(element) && element !== 'bytes' && element !== 'dataview'
-        ? arrayOf(element) : undefined;
+      if (elements.size === 1 && element && !definedOf(element) && element !== 'bytes' && element !== 'dataview') {
+        return arrayOf(element);
+      }
+      return tupleRecord(type);
     }
     if (checker.isArrayType(type) || type.symbol?.name === 'ArrayLike' && type.symbol.declarations?.every(
       decl => program.isSourceFileDefaultLibrary(decl.getSourceFile()))) {
@@ -1087,11 +1117,20 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
     if (ts.isElementAccessExpression(node) && !q(node)) {
       const input = expression(node.expression, locals);
       const index = expression(node.argumentExpression, locals);
+      if (tupleOf(input.type)) {
+        const position = stripParens(node.argumentExpression);
+        const field = ts.isNumericLiteral(position) && tupleOf(input.type)[Number(position.text)];
+        if (!field || !Number.isInteger(Number(position.text))) fail(node, 'a tuple is read by a literal index within its length');
+        return { type: field.type, ir: { kind: 'field', input: input.ir, name: field.name } };
+      }
       if (index.type === 'text' && dictOf(input.type)) {
         return { type: dictRead(input.type), ir: { kind: 'dictget', input: input.ir, key: index.ir } };
       }
       if (index.type === 'f64' && elementOf(input.type)) {
-        return { type: optionalOf(elementOf(input.type)), ir: { kind: 'arrayat', input: input.ir, index: index.ir } };
+        const read = { kind: 'arrayat', input: input.ir, index: index.ir };
+        // A literal index of a required tuple element is always present.
+        if (tupleElement(node)) return { type: elementOf(input.type), ir: { kind: 'unwrap', value: read } };
+        return { type: optionalOf(elementOf(input.type)), ir: read };
       }
       if (input.type !== 'bytes' || index.type !== 'f64') fail(node, 'expected a Uint8Array and a numeric index');
       return { type: 'optionalnumber', ir: { kind: 'byteat', input: input.ir, index: index.ir } };
@@ -1100,6 +1139,15 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
       const contextual = checker.getContextualType(node);
       let type = contextual && valueType(contextual);
       if (definedOf(type)) type = definedOf(type);
+      if (!tupleOf(type) && !elementOf(type)) type = valueType(checker.getTypeAtLocation(node)) ?? type;
+      if (tupleOf(type)) {
+        const fields = tupleOf(type);
+        if (node.elements.length !== fields.length || node.elements.some(item => ts.isSpreadElement(item) || ts.isOmittedExpression(item))) {
+          fail(node, 'a tuple literal must list every element');
+        }
+        const values = node.elements.map((item, index) => coerce(owned(expression(item, locals), item), fields[index].type, item));
+        return { type, ir: { kind: 'recordliteral', type, fields: values } };
+      }
       if (!elementOf(type)) type = valueType(checker.getTypeAtLocation(node));
       if (!elementOf(type)) fail(node, 'array literal needs a supported element type; annotate it');
       const element = elementOf(type);
@@ -1584,6 +1632,17 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
       fail(node, 'unsupported call; only supported scalar functions and selected built-in Math operations are allowed: ' + node.expression.getText().slice(0, 60));
     }
     fail(node, 'unsupported expression: ' + K[node.kind]);
+  }
+
+  // Whether `items[n]` reads a required element of a tuple type by a literal index in range.
+  function tupleElement(node) {
+    const type = checker.getNonNullableType(typeAt(node.expression));
+    const index = stripParens(node.argumentExpression);
+    if (!checker.isTupleType(type) || !ts.isNumericLiteral(index)) return false;
+    const position = Number(index.text);
+    const { fixedLength, elementFlags } = type.target;
+    return Number.isInteger(position) && position >= 0 && position < fixedLength
+      && Boolean(elementFlags[position] & ts.ElementFlags.Required);
   }
 
   // The arguments of a call of a compiled function (or method or constructor) with
@@ -2443,6 +2502,7 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
       return { type: 'text', ir: { kind: 'numberradix', value: value.ir, radix: Number(radix.text) } };
     }
     if (elementOf(receiverType) && name === 'pop' && !node.arguments.length) {
+      if (checker.isTupleType(checker.getNonNullableType(typeAt(target.expression)))) fail(node, 'pop of a tuple is unsupported');
       const receiver = stripParens(target.expression);
       const symbol = ts.isIdentifier(receiver) && checker.getSymbolAtLocation(receiver);
       const local = symbol && locals.get(symbol);
@@ -2741,10 +2801,40 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
 
   // `const [a, , b = x, ...rest] = items`: element reads (undefined past the end, as the
   // binding's type says) and a sliced rest. A non-local array is held in a hidden local first.
+  // `const [a, b] = pair` of a tuple record: each name reads its field.
+  function tuplePattern(pattern, expr, mutable, locals) {
+    const fields = tupleOf(expr.type);
+    const statements = [];
+    let source = expr.ir;
+    if (source.kind !== 'variable') {
+      const name = '__tsr_tuple' + forOfEntries++;
+      statements.push({ kind: 'let', name, type: expr.type, mutable: false, value: expr.ir });
+      locals.set(Symbol(name), { name, type: expr.type, mutable: false });
+      source = { kind: 'variable', name };
+    }
+    pattern.elements.forEach((item, position) => {
+      if (ts.isOmittedExpression(item)) return;
+      if (!ts.isIdentifier(item.name) || item.dotDotDotToken || item.initializer || !fields[position]) {
+        fail(item, 'tuple destructuring supports plain names only');
+      }
+      const local = bindLocal(item.name, { type: fields[position].type, mutable }, locals);
+      statements.push({ kind: 'let', name: local.name, type: local.type, mutable,
+        value: { kind: 'field', input: source, name: fields[position].name } });
+    });
+    return statements;
+  }
+
   function arrayPattern(decl, expr, mutable, locals) {
     const statements = [];
     let source = expr.ir;
-    if (!ts.isIdentifier(decl.initializer)) {
+    // A side-effect-free read (`pairs[i]!`, `a.b`) is read again for each element.
+    const reread = node => {
+      node = stripParens(node);
+      if (ts.isNonNullExpression(node)) return reread(node.expression);
+      if (ts.isElementAccessExpression(node) && !q(node)) return reread(node.expression) && isPure(node.argumentExpression);
+      return isPure(node);
+    };
+    if (!ts.isIdentifier(decl.initializer) && !(reread(decl.initializer) && ['unwrap', 'field', 'variable'].includes(expr.ir.kind))) {
       const name = '__tsr_items' + (locals.size + statements.length);
       statements.push({ kind: 'let', name, type: expr.type, mutable: false, value: expr.ir });
       source = { kind: 'variable', name };
@@ -2793,6 +2883,7 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
       }
       const expr = expression(decl.initializer, locals);
       if (ts.isArrayBindingPattern(decl.name) && elementOf(expr.type)) return arrayPattern(decl, expr, mutable, locals);
+      if (ts.isArrayBindingPattern(decl.name) && tupleOf(expr.type)) return tuplePattern(decl.name, expr, mutable, locals);
       if (ts.isArrayBindingPattern(decl.name)) {
         if (mutable || decl.type || expr.type !== 'bytes' || !ts.isIdentifier(decl.initializer))
           fail(decl, 'only const destructuring of a Uint8Array binding is supported');
@@ -3126,8 +3217,10 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
       const overMap = mapLoop(node, locals, result);
       if (overMap) return overMap;
       const list = node.initializer;
+      const pattern = ts.isVariableDeclarationList(list) && list.declarations.length === 1
+        && ts.isArrayBindingPattern(list.declarations[0].name) ? list.declarations[0].name : undefined;
       if (!ts.isVariableDeclarationList(list) || list.declarations.length !== 1
-          || !ts.isIdentifier(list.declarations[0].name) || list.declarations[0].type) {
+          || !(ts.isIdentifier(list.declarations[0].name) || pattern) || list.declarations[0].type) {
         fail(list, 'for...of requires one const or let binding');
       }
       const scope = list.flags & ts.NodeFlags.BlockScoped;
@@ -3138,10 +3231,25 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
       const iterated = ts.isIdentifier(node.expression) && checker.getSymbolAtLocation(node.expression);
       const bodyScope = new Map(locals);
       const mutable = scope === ts.NodeFlags.Let;
-      const local = bindLocal(list.declarations[0].name, { type: element, mutable }, bodyScope);
+      let local;
+      const unpacked = [];
+      if (pattern) {
+        // `for (const [a, b] of pairs)`: each element is destructured like a const declaration.
+        if (mutable) fail(list, 'destructuring for...of bindings must be const');
+        const name = '__tsr_entry' + forOfEntries++;
+        local = { name };
+        bodyScope.set(Symbol(name), { name, type: element, mutable: false, parameter: true });
+        const entry = { type: element, ir: { kind: 'variable', name } };
+        if (tupleOf(element)) unpacked.push(...tuplePattern(pattern, entry, false, bodyScope));
+        else if (!elementOf(element)) fail(pattern, 'for...of destructuring requires array or tuple elements');
+        else unpacked.push(...arrayPattern({ name: pattern, initializer: ts.factory.createIdentifier(name) }, entry, false, bodyScope));
+      } else {
+        local = bindLocal(list.declarations[0].name, { type: element, mutable }, bodyScope);
+      }
       if (iterated) iterating.add(iterated);
       try {
-        const body = lowerList((ts.isBlock(node.statement) ? node.statement.statements : [node.statement]), bodyScope, result, true);
+        const body = [...unpacked,
+          ...lowerList((ts.isBlock(node.statement) ? node.statement.statements : [node.statement]), bodyScope, result, true)];
         return [{ kind: 'forof', name: local.name, mutable, input: input.ir, body }];
       } finally {
         if (iterated) iterating.delete(iterated);
@@ -4422,6 +4530,7 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
   const exposed = new Set();
   // Per function: arrays that `push` mutates (and so need `mut`), and arrays being iterated.
   let pushedArrays = new Set();
+  let forOfEntries = 0;
   let currentFunction;
   // Parameters each function copies into values, and the call arguments that reach them.
   const escaping = new Map();
