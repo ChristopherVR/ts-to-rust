@@ -5590,8 +5590,21 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
       if (info.root === errorRoot && key === 'toString' && !isStatic) {
         fail(member, 'overriding toString on an Error subclass is unsupported');
       }
+      if (ts.isPropertyDeclaration(member) && isAbstract) {
+        // `abstract readonly kind: Kind`: an abstract getter, which each concrete subclass
+        // implements with `get kind()` (a subclass field of that name fails as a redeclaration).
+        const readonly = member.modifiers?.some(modifier => modifier.kind === K.ReadonlyKeyword);
+        if (!readonly || isStatic || member.initializer || member.questionToken || ts.isPrivateIdentifier(name)) {
+          fail(member, 'abstract properties must be readonly, without initializer, and implemented by getters');
+        }
+        if (inheritedMember(info, key)) fail(member, 'redeclaring or overriding an inherited field is unsupported: ' + key);
+        const accessor = { kind: 'accessor', key, class: info, abstract: true, get: member };
+        info.members.set(key, accessor);
+        info.methods.push(accessor);
+        memberByDecl.set(member, accessor);
+        continue;
+      }
       if (ts.isPropertyDeclaration(member)) {
-        if (isAbstract) fail(member, 'abstract properties are unsupported');
         if (member.questionToken && member.exclamationToken) fail(member, 'unsupported field declaration');
         const symbol = checker.getSymbolAtLocation(name);
         const declared = checker.getTypeOfSymbol(symbol);
@@ -5747,7 +5760,13 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
       for (const which of ['get', 'set']) {
         const decl = member[which];
         if (!decl) continue;
-        const signature = signatureOf(decl);
+        // An abstract property reads like a getter of its type.
+        const signature = ts.isPropertyDeclaration(decl)
+          ? { params: [], defaults: [], optional: [], rest: false, result: ownedType(checker.getTypeAtLocation(decl)) }
+          : signatureOf(decl);
+        if (!signature.result || ['bytes', 'dataview'].includes(signature.result) || hasFn(signature.result)) {
+          fail(decl, 'unsupported field type: ' + unsupportedType(checker.getTypeAtLocation(decl)));
+        }
         member[which + 'Binding'] = { name: memberFnName(joinName(`${prefix}_${which}`, snake(member.key))),
           module: info.node.getSourceFile(), declaration: decl, ...signature, thisType };
         const inherited = member.base?.[which + 'Binding'];
