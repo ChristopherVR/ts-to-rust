@@ -210,6 +210,31 @@ export function inferTypes(model, { seeds } = {}) {
     if (checker.isArrayType(type)) return hasAny(checker.getTypeArguments(type)[0], depth + 1);
     return false;
   }
+  // Facts of a value computed at load time (src/js-eval.mjs).
+  const valueSlots = new WeakMap();
+  let nextValue = 0;
+  function fromValue(value) {
+    if (value === null) return ['null'];
+    if (value === undefined) return ['undefined'];
+    if (typeof value === 'number' || typeof value === 'string' || typeof value === 'boolean') return [typeof value];
+    if (value instanceof RegExp) return ['regexp'];
+    if (Array.isArray(value)) {
+      if (!valueSlots.has(value)) {
+        const id = slot('value:' + nextValue++, 'element');
+        valueSlots.set(value, id);
+        for (const item of value) add(id, fromValue(item));
+      }
+      return ['array:' + valueSlots.get(value)];
+    }
+    return [];
+  }
+  // The initial facts of a module variable, data member or static: its load-time constant, or
+  // its initializer.
+  function initialFacts(holder) {
+    if (holder.constant) return fromValue(holder.constant.value);
+    if (!holder.init) return [];
+    return typeOf(holder.init, { fn: undefined, thisClasses: [] });
+  }
   const checkerFacts = node => {
     const type = checker.getTypeAtLocation(node);
     return hasAny(type) ? [] : fromType(type);
@@ -613,7 +638,7 @@ export function inferTypes(model, { seeds } = {}) {
     const decl = symbol?.valueDeclaration;
     if (symbol && classes.has(symbol)) return ['ctor:' + classes.get(symbol).order];
     if (decl && isFunctionNode(decl)) return ['fn:' + nodeId(decl)];
-    if (decl && ts.isVariableDeclaration(decl) && model.variables.has(symbol)) return read(symbolSlot(symbol, decl));
+    if (decl && model.variables.has(symbol)) return read(symbolSlot(symbol, decl));
     const receiver = typeOf(node.expression, context);
     const result = [];
     let matched = false;
@@ -827,13 +852,13 @@ export function inferTypes(model, { seeds } = {}) {
     failures.clear();
     for (const [root, kind] of roots) {
       if (kind === 'data') {
-        add(propertySlot(declaringClass(root.info, root.member.key), root.member.key), typeOf(root.member.init, { fn: undefined, thisClasses: [] }));
+        add(propertySlot(declaringClass(root.info, root.member.key), root.member.key), initialFacts(root.member));
       } else if (kind === 'static') {
-        add(staticSlot(root.info, root.member.key), typeOf(root.member.init, { fn: undefined, thisClasses: [] }));
+        add(staticSlot(root.info, root.member.key), initialFacts(root.member));
       } else if (kind === 'export') {
         typeOf(root.value, { fn: undefined, thisClasses: [] });
       } else if (kind === null) {
-        add(symbolSlot(root.symbol, root.declaration), typeOf(root.init, { fn: undefined, thisClasses: [] }));
+        add(symbolSlot(root.symbol, root.declaration), initialFacts(root));
       } else {
         walkFunction(root, shared.get(root) ?? kind);
       }
@@ -860,7 +885,6 @@ export function inferTypes(model, { seeds } = {}) {
     const kinds = new Set(rest.map(fact => fact.replace(/:.*/u, '')));
     if (kinds.has('fn') || kinds.has('method')) return { error: 'function value' };
     if (kinds.has('ctor')) return { error: 'constructor function value' };
-    if (kinds.has('regexp')) return { error: 'regular expression value' };
     if (kinds.size > 1 || rest.filter(fact => PRIMITIVES.includes(fact)).length > 1) {
       return { error: 'conflicting types: ' + [...kinds].sort().join(' | ') };
     }
@@ -877,7 +901,7 @@ export function inferTypes(model, { seeds } = {}) {
       stack.delete(id);
       if (element.error) return { error: 'array element: ' + element.error };
       text = /[|]/u.test(element.text) ? `(${element.text})[]` : element.text + '[]';
-    } else text = rest[0];
+    } else text = rest[0] === 'regexp' ? 'RegExp' : rest[0];
     if (rest.length && empty.length) text += ' | ' + empty[0];
     return { text, nullable: empty[0] };
   }
@@ -895,6 +919,7 @@ export function inferTypes(model, { seeds } = {}) {
     failures: [...failures.values()],
     parameter: (parameter, classRef) => resultFor(paramSlot(parameter), classRef),
     variable: (declaration, classRef) => resultFor(symbolSlot(checker.getSymbolAtLocation(declaration.name), declaration), classRef),
+    binding: (info, classRef) => resultFor(symbolSlot(info.symbol, info.declaration), classRef),
     result: (fn, classRef) => resultFor(returnSlot(fn), classRef),
     property: (info, key, classRef) => resultFor(propertySlot(info, key), classRef),
     staticProperty: (info, key, classRef) => resultFor(staticSlot(info, key), classRef),

@@ -73,6 +73,7 @@ export function emitPackage(model, types, rootNames, { errors } = {}) {
   function exportedSymbol(module, name) {
     const exported = module.exports.get(name);
     if (!exported) return undefined;
+    if (exported.constant) return exported.constant.symbol;
     const value = exported.value;
     return model.resolve(ts.isPropertyAccessExpression(value) ? checker.getSymbolAtLocation(value.name)
       : checker.getSymbolAtLocation(value));
@@ -101,7 +102,7 @@ export function emitPackage(model, types, rootNames, { errors } = {}) {
         for (const part of [member.fn, member.init, member.get, member.set]) if (part) scan(part);
       }
     } else if (declaration.kind === 'function') scan(declaration.info.decl);
-    else scan(declaration.info.init);
+    else if (declaration.info.init && !declaration.info.constant) scan(declaration.info.init);
   }
 
   const files = new Map();
@@ -123,7 +124,7 @@ export function emitPackage(model, types, rootNames, { errors } = {}) {
     for (const declaration of module.declarations) {
       if (!reachable.has(declaration)) continue;
       const node = declaration.kind === 'variable' ? declaration.info.init : declaration.info.decl;
-      const nodes = [node];
+      const nodes = node && !declaration.info.constant ? [node] : [];
       if (declaration.kind === 'class') {
         for (const member of [...declaration.info.members.values(), ...declaration.info.statics.values()]) {
           nodes.push(...[member.fn, member.init, member.get, member.set].filter(Boolean));
@@ -168,6 +169,16 @@ export function emitPackage(model, types, rootNames, { errors } = {}) {
       if (declaration.kind === 'function') emitFunction(declaration.info.decl, out, classRef, typed);
       else if (declaration.kind === 'variable') {
         const { info } = declaration;
+        if (info.failure) jsFail(info.declaration, info.failure);
+        if (info.constant) {
+          // A value computed at load time, as a literal.
+          const inferred = types.binding(info, classRef);
+          const value = info.constant.value;
+          const annotation = inferred.error && (value instanceof RegExp || typeof value === 'object' && value !== null && !Array.isArray(value))
+            ? '' : ': ' + typed(inferred, info.declaration, info.name);
+          out.add(`export const ${info.name}${annotation} = ${info.constant.text};\n`, info.declaration.getStart(source));
+          return;
+        }
         // An object literal or regular expression literal constant takes the checker's type.
         const inferred = types.variable(info.declaration, classRef);
         const annotation = inferred.error && (ts.isObjectLiteralExpression(info.init) || ts.isRegularExpressionLiteral(info.init)) ? ''
@@ -235,6 +246,10 @@ export function emitPackage(model, types, rootNames, { errors } = {}) {
   }
 
   function emitFunction(fn, out, classRef, typed) {
+    const info = model.functions.get(checker.getSymbolAtLocation(fn.name));
+    if (info?.properties) {
+      jsFail(fn, `function ${fn.name.text} is given properties at load time (${info.properties.join(', ')}); functions with properties are unsupported`);
+    }
     const { params, returns } = signature(fn, classRef, typed);
     out.add(`export function ${fn.name.text}(${params.join(', ')}): ${returns} `, fn.getStart(fn.getSourceFile()));
     bodyText(fn, out, classRef, typed);
@@ -244,7 +259,10 @@ export function emitPackage(model, types, rootNames, { errors } = {}) {
   // ---- Classes ----
   function emitClass(info, out, classRef, typed) {
     const source = info.decl.getSourceFile();
-    out.add(`export class ${info.name}${info.base ? ' extends ' + classRef(info.base) : ''} {\n`, info.decl.getStart(source));
+    if (info.failures?.length) jsFail(info.failures[0].node, info.failures[0].message);
+    const at = node => (node.getSourceFile() === source ? node : info.decl).getStart(source);
+    const heritage = info.base ? ' extends ' + classRef(info.base) : info.extendsError ? ' extends Error' : '';
+    out.add(`export class ${info.name}${heritage} {\n`, info.decl.getStart(source));
     const assigned = types.definitelyAssigned(info);
     for (const key of types.ownProperties(info)) {
       if (info.members.get(key)?.kind === 'data') continue;
@@ -255,16 +273,19 @@ export function emitPackage(model, types, rootNames, { errors } = {}) {
     for (const [key, member] of info.members) {
       if (member.kind !== 'data') continue;
       const type = typed(types.property(info, key, classRef), member.node, `property ${info.name}.${key}`);
-      out.add(`  ${key}: ${type} = `, member.node.getStart(source));
-      const edits = [];
-      collectEdits(member.init, edits, classRef, typed);
-      out.slice(member.init.getStart(source), member.init.end, edits);
-      out.add(';\n');
+      emitInitializer(`  ${member.readonly ? 'readonly ' : ''}${key}: ${type} = `, member);
     }
     for (const [key, member] of info.statics) {
       if (member.kind === 'method') continue;
       const type = typed(types.staticProperty(info, key, classRef), member.node, `static ${info.name}.${key}`);
-      out.add(`  static ${key}: ${type} = `, member.node.getStart(source));
+      emitInitializer(`  static ${member.readonly ? 'readonly ' : ''}${key}: ${type} = `, member);
+    }
+    function emitInitializer(head, member) {
+      out.add(head, at(member.node));
+      if (member.constant) {
+        out.add(member.constant.text + ';\n');
+        return;
+      }
       const edits = [];
       collectEdits(member.init, edits, classRef, typed);
       out.slice(member.init.getStart(source), member.init.end, edits);
@@ -274,6 +295,9 @@ export function emitPackage(model, types, rootNames, { errors } = {}) {
     const ctor = info.decl;
     const { params } = signature(ctor, classRef, typed, { result: false });
     const edits = [];
+    if (info.extendsError && !info.base) {
+      edits.push({ pos: ctor.body.getStart(source) + 1, end: ctor.body.getStart(source) + 1, text: ' super();' });
+    }
     if (info.base && !info.superCall) {
       let emptyBase = true;
       for (let current = info.base; current; current = current.base) {

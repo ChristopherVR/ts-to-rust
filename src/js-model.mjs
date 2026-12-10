@@ -1,8 +1,12 @@
-// The static object model of a CommonJS JavaScript package: modules, their `require()`
-// imports and `exports`, plain functions, and constructor functions with their prototypes,
-// which become classes. Nothing is evaluated; every recognized pattern has a fixed meaning,
-// and any top-level statement outside these patterns fails with its source location.
+// The object model of a CommonJS JavaScript package: modules, their `require()` imports and
+// `exports`, plain functions, and constructor functions with their prototypes, which become
+// classes. Common declaration patterns are read statically, keeping their source text; the
+// module initialization as a whole is also evaluated at compile time (src/js-eval.mjs), and
+// the final heap decides what the static patterns cannot: members and statics added by
+// load-time code, inheritance set up by helpers, and the values of module bindings computed at
+// load time. A top-level statement the evaluator cannot run fails with its source location.
 import ts from 'typescript';
+import { evaluatePackage, JsFunction, JsObject, materialize, ownKeys } from './js-eval.mjs';
 
 const K = ts.SyntaxKind;
 
@@ -168,6 +172,26 @@ export function buildModel(program, pkg, { errors } = {}) {
     fileOf.set(source, file);
     return source;
   });
+  // Module initialization, evaluated at compile time.
+  const heap = evaluatePackage(pkg, file => program.getSourceFile(file));
+  const where = node => {
+    const source = node.getSourceFile();
+    const { line, character } = source.getLineAndCharacterOfPosition(node.getStart(source));
+    return `${source.fileName}:${line + 1}:${character + 1}`;
+  };
+  // Whether a top-level statement ran at load time; otherwise why it could not.
+  function evaluated(module, statement) {
+    const state = heap.modules.get(module.file);
+    const index = module.source.statements.indexOf(statement);
+    if (state && index < state.completed) return { ok: true };
+    const failure = state?.failure;
+    if (!failure) return { ok: false, reason: 'module initialization was not evaluated' };
+    const inside = failure.node.getSourceFile() === module.source && failure.node.pos >= statement.pos && failure.node.end <= statement.end;
+    if (inside) return { ok: false, reason: failure.message, at: failure.node };
+    if (index === state.completed) return { ok: false, reason: failure.message };
+    return { ok: false, reason: `not evaluated: module initialization stops at ${where(failure.node)}: ${failure.message}` };
+  }
+
   const used = new SymbolMap();
   for (const source of sources) {
     (function visit(node) {
@@ -198,11 +222,22 @@ export function buildModel(program, pkg, { errors } = {}) {
     }
   }
 
-  function writesTo(symbol, except) {
+  // Writes to a binding; with `inFunctions`, only those inside function bodies (load-time
+  // writes at module level are evaluated).
+  function writesTo(symbol, except, inFunctions = false) {
     let found = false;
     for (const source of sources) {
       (function visit(node) {
         if (found) return;
+        if (inFunctions && node.parent === source && !isFunctionLike(node)) {
+          // Top-level statements: only function bodies inside them count.
+          (function inner(child) {
+            if (found) return;
+            if (isFunctionLike(child)) visit(child);
+            else ts.forEachChild(child, inner);
+          })(node);
+          return;
+        }
         if ((ts.isBinaryExpression(node) && ts.isAssignmentOperator(node.operatorToken.kind) && node.left !== except
             && ts.isIdentifier(strip(node.left)) && checker.getSymbolAtLocation(strip(node.left)) === symbol)
             || ((ts.isPrefixUnaryExpression(node) || ts.isPostfixUnaryExpression(node))
@@ -220,8 +255,15 @@ export function buildModel(program, pkg, { errors } = {}) {
   // Pass 2: the remaining top-level statements.
   for (const module of modules.values()) {
     const { source } = module;
+    const state = heap.modules.get(module.file);
     for (const statement of source.statements) {
       try {
+        // The statement where initialization stops (it throws, or the evaluator cannot run it):
+        // the module cannot load as the static patterns would describe it.
+        if (state?.status === 'failed' && source.statements.indexOf(statement) === state.completed) {
+          const run = evaluated(module, statement);
+          throw new JsError(`${where(run.at ?? statement)}: unsupported top-level statement in a JavaScript module: ${run.reason}`);
+        }
         if (ts.isFunctionDeclaration(statement)) {
           if (!statement.name || !statement.body) jsFail(statement, 'expected a named function declaration with a body');
           continue;
@@ -259,9 +301,14 @@ export function buildModel(program, pkg, { errors } = {}) {
               namedImports.add(declaration);
               continue;
             }
-            if (!declaration.initializer) jsFail(declaration, 'module variables need an initializer');
-            if (writesTo(symbol, undefined)) jsFail(declaration, 'mutable module state is unsupported: ' + declaration.name.text);
-            const info = { name: declaration.name.text, symbol, declaration, init: unfrozen(declaration.initializer), module };
+            if (writesTo(symbol, undefined, true)) jsFail(declaration, 'mutable module state is unsupported: ' + declaration.name.text);
+            const loadTime = writesTo(symbol, undefined);
+            if ((!declaration.initializer || loadTime) && !evaluated(module, statement).ok) {
+              jsFail(declaration, 'a module variable without an initializer or assigned at load time needs evaluation: '
+                + evaluated(module, statement).reason);
+            }
+            const info = { name: declaration.name.text, symbol, declaration, init: declaration.initializer && unfrozen(declaration.initializer),
+              module, loadTime: loadTime || !declaration.initializer };
             variables.set(symbol, info);
             module.declarations.push({ kind: 'variable', info, node: declaration });
           }
@@ -385,8 +432,18 @@ export function buildModel(program, pkg, { errors } = {}) {
         }
         jsFail(statement, 'unsupported top-level statement in a JavaScript module');
       } catch (error) {
-        if (!errors || !(error instanceof JsError)) throw error;
-        errors.push(error.message);
+        if (!(error instanceof JsError)) throw error;
+        // A statement outside the static patterns: its effects come from the evaluated heap.
+        const declares = ts.isVariableStatement(statement) || ts.isFunctionDeclaration(statement);
+        const run = declares ? undefined : evaluated(module, statement);
+        if (run?.ok) {
+          module.removed.add(statement);
+          continue;
+        }
+        const message = declares ? error
+          : new JsError(`${where(run.at ?? statement)}: unsupported top-level statement in a JavaScript module: ${run.reason}`);
+        if (!errors) throw message;
+        errors.push(message.message);
       }
     }
   }
@@ -416,6 +473,192 @@ export function buildModel(program, pkg, { errors } = {}) {
       if (member) return { ...member, owner: current };
     }
     return undefined;
+  }
+
+  importHeap();
+
+  // ---- The evaluated heap ----
+  // A function value written by load-time code keeps its source text in the compiled class, so
+  // every name it uses must mean the same thing there: it must not capture a local of the
+  // load-time code that created it.
+  function capturedLocal(fn) {
+    let found;
+    (function visit(node) {
+      if (found) return;
+      if (ts.isIdentifier(node)) {
+        const decl = checker.getSymbolAtLocation(node)?.valueDeclaration;
+        if (decl && !(decl.pos >= fn.pos && decl.end <= fn.end)) {
+          const owner = ts.findAncestor(decl.parent, isFunctionLike);
+          if (owner && owner.pos <= fn.pos && fn.end <= owner.end) found = node.text;
+        }
+      }
+      if (ts.isArrowFunction(fn) && node.kind === K.ThisKeyword && ts.findAncestor(fn.parent, isFunctionLike)) found = 'this';
+      ts.forEachChild(node, visit);
+    })(fn.body ?? fn);
+    return found;
+  }
+  // A heap value as a member: a function (method), an accessor pair, or a constant.
+  function heapMember(key, prop, owner) {
+    const name = typeof key === 'symbol' ? `[${key.description}]` : key;
+    const functionNode = (value, what) => {
+      if (!(value instanceof JsFunction)) return { error: `${what} ${name} is not a function of the package` };
+      const fn = value.node;
+      if (fn.getSourceFile() !== owner.getSourceFile()) return { error: `${what} ${name} is a function of another module` };
+      const local = capturedLocal(fn);
+      if (local) return { error: `${what} ${name} captures ${local}, a local of load-time code` };
+      return { fn };
+    };
+    if (!('value' in prop)) {
+      const member = { kind: 'accessor', key, node: prop.site ?? owner };
+      for (const which of ['get', 'set']) {
+        if (prop[which] === undefined) continue;
+        const found = functionNode(prop[which], 'accessor');
+        if (found.error) return found;
+        member[which] = found.fn;
+      }
+      return { member };
+    }
+    if (prop.value instanceof JsFunction) {
+      const found = functionNode(prop.value, 'member');
+      if (found.error) return found;
+      return { member: { kind: 'method', key, fn: found.fn, node: prop.site ?? found.fn } };
+    }
+    const constant = materialize(prop.value, heap);
+    if (constant.error) return { error: `member ${name} holds ${constant.error}` };
+    return { member: { kind: 'data', key, constant: { value: prop.value, text: constant.text }, readonly: !prop.writable, node: prop.site ?? owner } };
+  }
+  function sameMember(a, b) {
+    if (!a || a.kind !== b.kind) return false;
+    if (a.kind === 'method') return a.fn === b.fn;
+    if (a.kind === 'accessor') return a.get === b.get && a.set === b.set;
+    // A statically read data member keeps its source initializer.
+    return a.init !== undefined ? !b.readonly : a.readonly === b.readonly && a.constant?.text === b.constant.text;
+  }
+  function importHeap() {
+    const functionValue = info => {
+      const state = heap.modules.get(info.module.file);
+      if (state?.status !== 'done') return undefined;
+      const value = state.scope.vars.get(info.name)?.value;
+      return value instanceof JsFunction && value.node === info.decl ? value : undefined;
+    };
+    const byPrototype = new Map();
+    for (const info of classes.values()) {
+      const fn = functionValue(info);
+      const prototype = fn?.props.get('prototype').value;
+      if (prototype instanceof JsObject) byPrototype.set(prototype, info);
+    }
+    for (const info of classes.values()) {
+      info.failures = [];
+      info.omitted = [];
+      const fn = functionValue(info);
+      if (!fn) continue;
+      const prototype = fn.props.get('prototype').value;
+      if (!(prototype instanceof JsObject)) {
+        info.failures.push({ node: info.decl, message: 'the prototype is not an object' });
+        continue;
+      }
+      // Inheritance: the prototype's own prototype.
+      if (prototype.proto === heap.ErrorPrototype) info.extendsError = true;
+      else if (prototype.proto !== heap.ObjectPrototype) {
+        const base = byPrototype.get(prototype.proto);
+        if (!base) info.failures.push({ node: info.decl, message: 'the prototype inherits from an object that is not a constructor prototype' });
+        else if (info.base !== base) {
+          try {
+            setBase(info, base, info.decl);
+          } catch (error) {
+            if (!(error instanceof JsError)) throw error;
+            info.failures.push({ node: info.decl, message: error.message.replace(/^.*?:\d+:\d+: /u, '') });
+          }
+        }
+      } else if (info.base) info.failures.push({ node: info.decl, message: 'the evaluated prototype has no base' });
+      // Members: the final prototype's own properties.
+      const keys = ownKeys(prototype);
+      for (const key of [...info.members.keys()]) if (!keys.includes(key)) info.members.delete(key);
+      for (const key of keys) {
+        const prop = prototype.props.get(key);
+        if (key === 'constructor') {
+          if (!('value' in prop) || prop.value !== fn) info.failures.push({ node: prop.site ?? info.decl, message: 'prototype.constructor is not its own constructor' });
+          continue;
+        }
+        if (key === Symbol.iterator) {
+          // Compiled code cannot iterate an instance (no `for...of` over class instances), so the
+          // member is unreachable; a program that iterates one fails to type-check.
+          info.omitted.push('[Symbol.iterator]');
+          info.members.delete(key);
+          continue;
+        }
+        const found = heapMember(key, prop, info.decl);
+        if (found.error) {
+          info.failures.push({ node: prop.site ?? info.decl, message: found.error });
+          info.members.delete(key);
+          continue;
+        }
+        if (typeof key === 'symbol') {
+          info.failures.push({ node: prop.site ?? info.decl, message: 'symbol-keyed members are unsupported' });
+          continue;
+        }
+        if (!sameMember(info.members.get(key), found.member)) info.members.set(key, found.member);
+      }
+      // Statics: the constructor's own properties.
+      const statics = ownKeys(fn).filter(key => key !== 'prototype' && key !== 'name' && key !== 'length');
+      for (const key of [...info.statics.keys()]) if (!statics.includes(key)) info.statics.delete(key);
+      for (const key of statics) {
+        const found = typeof key === 'symbol' ? { error: 'symbol-keyed statics are unsupported' } : heapMember(key, fn.props.get(key), info.decl);
+        if (found.error) {
+          info.failures.push({ node: fn.props.get(key).site ?? info.decl, message: found.error });
+          info.statics.delete(key);
+          continue;
+        }
+        if (!sameMember(info.statics.get(key), found.member)) info.statics.set(key, found.member);
+      }
+    }
+    // Plain functions given properties at load time.
+    for (const info of functions.values()) {
+      const state = heap.modules.get(info.module.file);
+      const fn = state?.status === 'done' ? state.scope.vars.get(info.name)?.value : undefined;
+      if (!(fn instanceof JsFunction) || fn.node !== info.decl) continue;
+      const own = ownKeys(fn).filter(key => key !== 'prototype' && key !== 'name' && key !== 'length');
+      if (own.length) info.properties = own.map(String);
+    }
+    // Module variables: the binding's value at the end of initialization.
+    for (const info of variables.values()) {
+      const state = heap.modules.get(info.module.file);
+      if (state?.status !== 'done') continue;
+      const value = state.scope.vars.get(info.name)?.value;
+      const init = info.init && strip(info.init);
+      const fresh = init && !info.loadTime && (
+        (ts.isObjectLiteralExpression(init) && value instanceof JsObject && value.origin === init && !value.mutated)
+        || (ts.isArrayLiteralExpression(init) && heap.arrayOrigin(value) === init && !heap.isMutatedArray(value))
+        || ts.isRegularExpressionLiteral(init) || ts.isFunctionExpression(init) || ts.isArrowFunction(init)
+        || ts.isNumericLiteral(init) || ts.isStringLiteral(init));
+      if (fresh) continue;
+      const constant = materialize(value, heap);
+      if (!constant.error) info.constant = { value, text: constant.text };
+      else if (info.loadTime || value instanceof JsObject && value.origin && value.mutated || heap.arrayOrigin(value) && heap.isMutatedArray(value)) {
+        info.failure = `the value of ${info.name} is computed at load time and holds ${constant.error}`;
+      }
+    }
+    // Exports of values that are not declarations: constants computed at load time.
+    for (const module of modules.values()) {
+      const state = heap.modules.get(module.file);
+      if (state?.status !== 'done') continue;
+      const exportsObject = state.module.props.get('exports')?.value;
+      for (const exported of module.exports.values()) {
+        const value = exported.value;
+        if (ts.isIdentifier(value) || ts.isPropertyAccessExpression(value)) continue;
+        const prop = exportsObject instanceof JsObject && exportsObject.props.get(exported.name);
+        if (!prop || !('value' in prop)) continue;
+        const left = ts.isBinaryExpression(exported.node) ? strip(exported.node.left) : undefined;
+        const symbol = (left && ts.isPropertyAccessExpression(left) ? checker.getSymbolAtLocation(left.name) : undefined)
+          ?? { name: exported.name, valueDeclaration: exported.node };
+        exported.constant = { symbol };
+        const constant = materialize(prop.value, heap);
+        const info = { name: exported.name, symbol, declaration: exported.node, init: undefined, module, synthetic: true,
+          ...(constant.error ? { failure: `the exported value ${exported.name} holds ${constant.error}` } : { constant: { value: prop.value, text: constant.text } }) };
+        variables.set(symbol, info);
+        module.declarations.push({ kind: 'variable', info, node: exported.node });
+      }
+    }
   }
 
   // Constructors: `Base.call(this, ...)` as a top-level statement of a derived constructor is

@@ -40,8 +40,35 @@ It then
    (`function inherit(C, S) { function t() {} t.prototype = S.prototype; ... C.prototype = ... }`),
    and `G.call(this, ...)` as the base constructor call. `Object.freeze(x)` is `x` (compiled
    records are immutable). Module constants holding an object or regular expression literal keep
-   the checker's type. Any other top-level statement fails with its JavaScript position.
-2. infers a type for every binding, parameter, property and function result (`src/infer.mjs`):
+   the checker's type.
+2. evaluates every module's initialization at compile time (`src/js-eval.mjs`), in Node's order
+   (the entry first, each `require` on first use), and reads the final heap: members, accessors
+   and statics added by load-time code (`'a,b'.replace(/\w+/g, fn)` adding methods,
+   `copy(constants, F.prototype)`, `Object.defineProperty` inside a top-level `try`), the
+   prototype chain set up by helpers (`Object.create(Error.prototype, {...})` makes an
+   `Error` subclass), and the final values of module bindings and exports computed at load time,
+   which become literals: strings, numbers, booleans, arrays and plain data objects, and regular
+   expressions assembled from pieces (`new RegExp(a.source + b, flags)`), which lower as
+   regular expression literals. The evaluator accepts a deterministic subset of JavaScript with
+   exact semantics: functions and closures, `arguments`, `this`, `call`/`apply`, prototypes,
+   `new`, `instanceof`, property attributes (writable, enumerable, configurable, accessors,
+   `Object.freeze`), `for`/`for...in`/`while`/`do`/`switch`/`try`/`throw`, `Object.keys`,
+   `entries`, `create`, `defineProperty`, `defineProperties`, `getOwnPropertyDescriptors`,
+   `assign`, array methods, string and number methods and regular expression matching (on
+   primitives, delegated to the host engine), `Symbol`, `JSON.stringify` and deterministic `Math`.
+   Everything else fails closed at its JavaScript position: I/O (`console`, `process`),
+   non-determinism (`Math.random`, `Date`), other globals, `Error.captureStackTrace` and
+   `stack` (machine-specific), changes to built-in objects, conversions of objects to
+   primitives, class syntax, generators and async functions, and loops beyond a fixed step
+   budget. A module whose initialization throws cannot load, so it fails too. The host is the
+   Node.js running the compiler, so feature detection evaluates as on a modern Node (for example,
+   the RegExp `u` flag is supported). A function written onto a prototype by load-time code keeps
+   its source text, so it must not capture a local of that code. A `[Symbol.iterator]` member is
+   left out (compiled code cannot iterate class instances, so a program that tries fails to
+   type-check); other symbol-keyed members, non-constant values stored at load time, and
+   functions given properties (`walkDOM.STOP = Symbol()`) fail when their declaration is
+   lowered.
+3. infers a type for every binding, parameter, property and function result (`src/infer.mjs`):
    a whole-program fixpoint over sets of facts (`number`, `string`, `boolean`, `null`,
    `undefined`, instances of the package's classes, arrays of a unified element slot). Facts
    come from literals, operators, `new`, the checker's own non-`any` types (including JSDoc) and
@@ -54,7 +81,7 @@ It then
    `undefined`, as in JavaScript. A slot whose facts have no single supported type (for example
    both `null` and `undefined`, `number | string`, a function value, or no evidence) fails with
    that reason.
-3. lowers each reachable declaration (tree-shaken from the names the program imports) to a typed
+4. lowers each reachable declaration (tree-shaken from the names the program imports) to a typed
    TypeScript module: constructor functions become `class` declarations with typed fields and
    members, `var` becomes `let`/`const` only where every use is inside its block and no closure
    captures a loop variable, and proved in-bounds reads gain `!`. The original function bodies
@@ -68,11 +95,11 @@ prints inference coverage for a whole package: slots the checker leaves `any` an
 inference resolves, slots it types, failure kinds with counts, unsupported top-level statements,
 unresolved expression kinds, and how many declarations lower and type-check.
 
-`@xmldom/xmldom` 0.9.12 does not compile yet: its module setup builds prototypes and regular
-expressions at load time (`'a,b'.replace(/\w+/g, ...)` adding methods, `copy(constants, Node.prototype)`,
-`Object.defineProperties`, feature detection in `try`, regular expressions assembled with
-`new RegExp`), which needs compile-time evaluation of module initialization, and its methods use
-`arguments`, function-valued options and `Symbol.iterator`.
+`@xmldom/xmldom` 0.9.12 does not compile yet. Its whole module initialization evaluates at
+compile time (a test compares the evaluated exports, prototypes, statics and property attributes
+with what Node builds), but inference still leaves slots without a type (mostly no evidence and
+values that are both `null` and `undefined`), and its methods use `arguments`, function-valued
+options and `try/catch`.
 
 ## Native source frontend
 
@@ -132,7 +159,7 @@ native boundary.
 - The official TypeScript compiler API parses and type-checks the input and its imports. It never evaluates them. The front end lowers supported constructs to a versioned typed intermediate representation. A Rust backend validates the representation and emits source. Unsupported constructs fail without generating stubs.
 - Interfaces, type aliases and inferred object types with supported fields become Rust structs (records), including optional fields, object literals, shorthand properties and object spreads (also conditional `...(c ? {a} : {})`). Records are immutable values; sharing that would make object identity observable fails at conversion. `Record<string, T>` dictionaries keep JavaScript property order (array-index keys ascending, then insertion order); reading an inherited `Object.prototype` name panics.
 - Discriminated unions and `switch` statements (without fall-through), template literals, number-to-string conversions, and the string methods `trim`, `trimStart`, `trimEnd`, `toUpperCase`, `toLowerCase`, `substring`, `padStart`, `padEnd`, `repeat`, `lastIndexOf` and `split`.
-- Regular expression literals compile to a backtracking matcher over UTF-16 that follows ECMAScript semantics, including flags, Unicode property escapes, case-insensitive matching, named groups and lookbehind. Matching has no backtracking budget, so a catastrophic pattern runs as long as it does in JavaScript. A `split` that would put an undefined capture into the result panics.
+- Regular expression literals, and `const` bindings of them (also read through a module namespace import, `ns.RE.test(s)`), compile to a backtracking matcher over UTF-16 that follows ECMAScript semantics, including flags, Unicode property escapes, case-insensitive matching, named groups and lookbehind. Matching has no backtracking budget, so a catastrophic pattern runs as long as it does in JavaScript. A `split` that would put an undefined capture into the result panics.
 - Optional chains (`a?.b.c`, `a?.[i]`, `a?.m()`) test their base once. `String(x)` of an optional string, number or boolean gives `"undefined"` when the value is missing.
 - Generic functions and functions with `unknown` parameters are compiled once per distinct set of argument types used in the module. `typeof` tests on such parameters, and conditions that fold to constants, remove dead branches. Exported generic functions are not exposed.
 - `throw new Error(message)` and the other built-in error constructors make the function return Rust `Result<T, Error>`, where the error's `Display` matches `Error.prototype.toString`. Callers propagate the error with `?`. Module-level data that calls a fallible function panics on error, and data is initialized lazily on first use. A `RangeError` from a built-in operation (such as `repeat` with a negative count) panics, unless the module has a `try` statement (see below). Classes extending `Error` can be thrown too (see below). Throwing other values is not supported.

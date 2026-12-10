@@ -1895,8 +1895,12 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
     node = stripAssertions(node);
     let literal = node;
     let fresh = true;
-    if (ts.isIdentifier(node)) {
-      const declaration = canonical(checker.getSymbolAtLocation(node))?.valueDeclaration;
+    // A constant named directly or as a member of an imported module namespace.
+    const name = ts.isIdentifier(node) ? node
+      : ts.isPropertyAccessExpression(node) && ts.isIdentifier(node.expression)
+        && checker.getSymbolAtLocation(node.expression)?.flags & ts.SymbolFlags.Alias ? node.name : undefined;
+    if (name) {
+      const declaration = canonical(checker.getSymbolAtLocation(name))?.valueDeclaration;
       if (!declaration || !ts.isVariableDeclaration(declaration) || !declaration.initializer
           || !(ts.getCombinedNodeFlags(declaration) & ts.NodeFlags.Const)) return undefined;
       literal = stripAssertions(declaration.initializer);

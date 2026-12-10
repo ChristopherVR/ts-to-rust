@@ -209,9 +209,161 @@ test('inference coverage reports resolved slots and failure kinds', t => {
   assert.equal(report.slots.total, report.slots.any + report.slots.typed);
 });
 
-// xmldom does not compile yet; it must fail closed at the first statement the compiler cannot
-// model, and the coverage report must name what blocks it.
-test('xmldom fails closed at its module setup and reports coverage', t => {
+// Module initialization that builds prototypes, statics and constants at load time.
+const loader = name => ({ [name]: {
+  'package.json': JSON.stringify({ name, version: '1.0.0', main: 'index.js', types: 'index.d.ts' }),
+  'index.d.ts': [
+    'export declare class Item { constructor(text: string); text: string; kind: number; readonly valid: boolean;',
+    '  first(): number; second(): number; static ELEMENT: number; static TEXT: number; }',
+    'export declare function kinds(): string;',
+    'export declare const LIMITS: { readonly low: number; readonly high: number };',
+  ].join('\n'),
+  'grammar.js': [
+    "'use strict';",
+    'function detect(Impl) {',
+    '\ttry {',
+    "\t\tif (typeof Impl !== 'function') Impl = RegExp;",
+    "\t\tvar match = new Impl('\\\\u{1d306}', 'u').exec('\\u{1d306}');",
+    '\t\treturn !!match && match[0].length === 2;',
+    '\t} catch (error) {}',
+    '\treturn false;',
+    '}',
+    'var UNICODE = detect();',
+    'function reg() {',
+    '\treturn new RegExp(Array.prototype.slice.call(arguments).map(function (part) {',
+    "\t\treturn typeof part === 'string' ? part : part.source;",
+    "\t}).join(''), UNICODE ? 'u' : '');",
+    '}',
+    'var Letter = /[a-z]/;',
+    "if (UNICODE) Letter = reg('[', Letter.source.slice(1, -1), '\\\\u{10000}-\\\\u{10FFFF}', ']');",
+    "var Word = reg('^', Letter, '+$');",
+    'exports.Word = Word;',
+  ].join('\n'),
+  'index.js': [
+    "'use strict';",
+    "var grammar = require('./grammar');",
+    'var Kind = {};',
+    'var TEXT = (Kind.TEXT = 3);',
+    'Kind.ELEMENT = 1;',
+    'var KINDS = Object.keys(Kind);',
+    'function copy(src, dest) {',
+    '\tfor (var p in src) {',
+    '\t\tif (Object.prototype.hasOwnProperty.call(src, p)) dest[p] = src[p];',
+    '\t}',
+    '}',
+    'function Item(text) {',
+    '\tthis.text = text;',
+    '}',
+    'Item.prototype.kind = TEXT;',
+    "'first,second'.replace(/\\w+/g, function (key) {",
+    '\tItem.prototype[key] = function () {',
+    '\t\treturn this.text.length;',
+    '\t};',
+    '});',
+    'copy(Kind, Item);',
+    'try {',
+    "\tObject.defineProperty(Item.prototype, 'valid', {",
+    '\t\tget: function () {',
+    '\t\t\treturn grammar.Word.test(this.text);',
+    '\t\t},',
+    '\t});',
+    '} catch (e) {}',
+    'function kinds() {',
+    "\treturn KINDS.join(',') + ' ' + Item.ELEMENT + ' ' + Item.TEXT;",
+    '}',
+    'exports.Item = Item;',
+    'exports.kinds = kinds;',
+    "exports.LIMITS = Object.freeze({ low: 1, high: TEXT * 2 });",
+  ].join('\n'),
+} });
+
+test('module initialization is evaluated at compile time and matches JavaScript', async t => {
+  const generated = await matchesNode(t, [loader('loader')], `
+import { Item, kinds, LIMITS } from 'loader';
+
+export function members(): string {
+  const item = new Item('abc');
+  return item.first() + ' ' + item.second() + ' ' + item.kind + ' ' + item.valid + ' ' + new Item('a1').valid
+    + ' ' + new Item('\\u{10000}x').valid;
+}
+
+export function statics(): string {
+  return kinds() + ' ' + LIMITS.low + ' ' + LIMITS.high;
+}
+`, ['--compile-package', 'loader']);
+  // The regular expression assembled at load time is a literal with the 'u' flag.
+  assert.doesNotMatch(generated, /detect|fn reg\b/u);
+});
+
+test('load-time code outside the evaluated subset fails closed', t => {
+  const cases = [
+    [{ 'index.js': 'var x = 1;\nif (Math.random() > 2) x = 2;\nexports.x = x;\n' }, 'x', /index\.js:2:5: unsupported top-level statement in a JavaScript module: the built-in member random/u],
+    [{ 'index.js': "'use strict';\nfunction F() {}\nF.prototype.m = function () { return 1; };\nObject.freeze(F.prototype);\nF.prototype.n = 2;\nexports.F = F;\n" }, 'F',
+      /index\.js:5:1: unsupported top-level statement in a JavaScript module: initialization throws an uncaught exception: Cannot add property n/u],
+    [{ 'index.js': "function F() {}\n['a'].forEach(function (k) { F.prototype[k] = function () { return k; }; });\nexports.F = F;\n" }, 'F',
+      /index\.js:2:1: member a captures k, a local of load-time code/u],
+  ];
+  for (const [files, name, message] of cases) {
+    const { write, compile } = workspace(t, [{ bad: { 'package.json': JSON.stringify({ name: 'bad', main: 'index.js' }), ...files } }]);
+    write('entry.ts', `import { ${name} } from 'bad';\nexport function g(): number { return 1; }\n`);
+    const result = compile('--compile-package', 'bad');
+    assert.notEqual(result.status, 0);
+    assert.match(result.stderr, message);
+  }
+});
+
+// The load-time heap of xmldom (exports, prototypes, statics, property attributes and
+// constants) matches what Node builds.
+test('evaluated xmldom initialization matches Node', async () => {
+  const { loadPackage } = await import('../src/js-packages.mjs');
+  const { evaluatePackage, JsObject, ownKeys } = await import('../src/js-eval.mjs');
+  const ts = (await import('typescript')).default;
+  const root = fileURLToPath(new URL('..', import.meta.url));
+  const pkg = loadPackage('@xmldom/xmldom', root);
+  const heap = evaluatePackage(pkg, file => ts.createSourceFile(file, readFileSync(file, 'utf8'), ts.ScriptTarget.ES2022, true, ts.ScriptKind.JS));
+  let compared = 0;
+  function compare(path, real, ours, depth) {
+    compared++;
+    if (real === null || typeof real !== 'object' && typeof real !== 'function') {
+      if (typeof real === 'symbol') assert.equal(typeof ours, 'symbol', path);
+      else assert.ok(Object.is(real, ours), path);
+      return;
+    }
+    if (real instanceof RegExp) {
+      assert.ok(ours instanceof RegExp, path);
+      assert.equal(String(ours), String(real), path);
+      return;
+    }
+    if (Array.isArray(real)) {
+      assert.ok(Array.isArray(ours), path);
+      assert.equal(ours.length, real.length, path);
+      real.forEach((item, index) => compare(`${path}[${index}]`, item, ours[index], depth + 1));
+      return;
+    }
+    assert.ok(ours instanceof JsObject, path);
+    if (depth > 4) return;
+    const hidden = typeof real === 'function' ? ['length', 'name', 'prototype', 'arguments', 'caller'] : [];
+    const keys = Reflect.ownKeys(real).filter(key => !hidden.includes(key));
+    assert.deepEqual(ownKeys(ours).filter(key => !hidden.includes(key)).map(String), keys.map(String), path);
+    for (const key of keys) {
+      const descriptor = Object.getOwnPropertyDescriptor(real, key);
+      const prop = ours.props.get(key);
+      assert.deepEqual([prop.enumerable, prop.configurable, prop.writable], [descriptor.enumerable, descriptor.configurable, descriptor.writable],
+        `${path}.${String(key)}`);
+      if ('value' in descriptor) compare(`${path}.${String(key)}`, descriptor.value, prop.value, depth + 1);
+    }
+    if (typeof real === 'function' && real.prototype) compare(path + '.prototype', real.prototype, ours.props.get('prototype').value, depth + 1);
+  }
+  for (const [file, state] of heap.modules) {
+    assert.equal(state.status, 'done', file);
+    compare(file, require(file), state.module.props.get('exports').value, 0);
+  }
+  assert.ok(compared > 5000);
+});
+
+// xmldom does not compile yet. Its whole initialization is evaluated; what blocks it is
+// reported by the coverage report and at the JavaScript position of the first failure.
+test('xmldom fails closed and reports coverage', t => {
   const { root, run, write, compile } = workspace(t, []);
   const installed = fileURLToPath(new URL('../node_modules/@xmldom/xmldom', import.meta.url));
   cpSync(installed, join(root, 'node_modules', '@xmldom', 'xmldom'), { recursive: true });
@@ -222,7 +374,7 @@ test('xmldom fails closed at its module setup and reports coverage', t => {
   assert.match(result.stderr, /xmldom[\\/]lib[\\/][a-z-]+\.js:\d+:\d+: /u);
   const report = JSON.parse(success(run(process.execPath, [cli, 'infer', '--package', '@xmldom/xmldom', '--from', root])));
   assert.equal(report.modules, 8);
-  assert.ok(report.unsupportedTopLevel.some(entry => entry.startsWith('lib/dom.js:')));
+  assert.deepEqual(report.unsupportedTopLevel, []);
   assert.ok(report.slots.anyResolved > 0);
 });
 
