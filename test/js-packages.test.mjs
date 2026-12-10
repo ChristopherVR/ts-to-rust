@@ -112,10 +112,15 @@ const kit = name => ({ [name]: {
   'index.d.ts': [
     'export declare function at(xs: number[], i: number): number | undefined;',
     'export declare function sum(xs: number[]): number;',
+    'export declare function isNumber(text: string): boolean;',
     'export declare class Stack { constructor(); push(v: string): number; readonly size: number; top(): string | undefined; }',
   ].join('\n'),
   'index.js': [
     "'use strict';",
+    'var DIGITS = /^\\d+$/;',
+    'function isNumber(text) {',
+    '\treturn DIGITS.test(text);',
+    '}',
     'function at(xs, i) {',
     '\treturn xs[i];',
     '}',
@@ -142,16 +147,17 @@ const kit = name => ({ [name]: {
     '\t\treturn this.items.length;',
     '\t},',
     '});',
-    'module.exports = { at: at, sum: sum, Stack: Stack };',
+    'module.exports = { at: at, sum: sum, isNumber: isNumber, Stack: Stack };',
   ].join('\n'),
 } });
 
 test('plain functions, module.exports objects, accessors and out-of-bounds reads match JavaScript', async t => {
   await matchesNode(t, [kit('kit')], `
-import { at, sum, Stack } from 'kit';
+import { at, isNumber, sum, Stack } from 'kit';
 
 export function reads(): string {
-  return String(at([1, 2], 1)) + ' ' + String(at([1, 2], 5)) + ' ' + sum([1, 2, 3.5]);
+  return String(at([1, 2], 1)) + ' ' + String(at([1, 2], 5)) + ' ' + sum([1, 2, 3.5])
+    + ' ' + isNumber('123') + ' ' + isNumber('12a');
 }
 
 export function stack(): string {
@@ -201,6 +207,23 @@ test('inference coverage reports resolved slots and failure kinds', t => {
   assert.deepEqual(report.unsupportedTopLevel, []);
   assert.ok(report.slots.anyResolved > 0 && report.slots.anyResolved <= report.slots.any);
   assert.equal(report.slots.total, report.slots.any + report.slots.typed);
+});
+
+// xmldom does not compile yet; it must fail closed at the first statement the compiler cannot
+// model, and the coverage report must name what blocks it.
+test('xmldom fails closed at its module setup and reports coverage', t => {
+  const { root, run, write, compile } = workspace(t, []);
+  const installed = fileURLToPath(new URL('../node_modules/@xmldom/xmldom', import.meta.url));
+  cpSync(installed, join(root, 'node_modules', '@xmldom', 'xmldom'), { recursive: true });
+  write('entry.ts', "import { DOMParser } from '@xmldom/xmldom';\n"
+    + "export function f(): string { return new DOMParser().parseFromString('<a/>', 'text/xml').documentElement?.nodeName ?? ''; }\n");
+  const result = compile('--compile-package', '@xmldom/xmldom');
+  assert.notEqual(result.status, 0);
+  assert.match(result.stderr, /xmldom[\\/]lib[\\/][a-z-]+\.js:\d+:\d+: /u);
+  const report = JSON.parse(success(run(process.execPath, [cli, 'infer', '--package', '@xmldom/xmldom', '--from', root])));
+  assert.equal(report.modules, 8);
+  assert.ok(report.unsupportedTopLevel.some(entry => entry.startsWith('lib/dom.js:')));
+  assert.ok(report.slots.anyResolved > 0);
 });
 
 test('bare JavaScript packages need --compile-package', t => {

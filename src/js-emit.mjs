@@ -168,9 +168,9 @@ export function emitPackage(model, types, rootNames, { errors } = {}) {
       if (declaration.kind === 'function') emitFunction(declaration.info.decl, out, classRef, typed);
       else if (declaration.kind === 'variable') {
         const { info } = declaration;
-        // An object literal constant takes the checker's type of the literal.
+        // An object literal or regular expression literal constant takes the checker's type.
         const inferred = types.variable(info.declaration, classRef);
-        const annotation = inferred.error && ts.isObjectLiteralExpression(info.init) ? ''
+        const annotation = inferred.error && (ts.isObjectLiteralExpression(info.init) || ts.isRegularExpressionLiteral(info.init)) ? ''
           : ': ' + typed(inferred, info.declaration, info.name);
         out.add(`export const ${info.name}${annotation} = `, info.declaration.getStart(source));
         const edits = [];

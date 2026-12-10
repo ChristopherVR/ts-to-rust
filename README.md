@@ -39,7 +39,8 @@ It then
    `F.prototype = Object.create(G.prototype)` or the classic surrogate-constructor helper
    (`function inherit(C, S) { function t() {} t.prototype = S.prototype; ... C.prototype = ... }`),
    and `G.call(this, ...)` as the base constructor call. `Object.freeze(x)` is `x` (compiled
-   records are immutable). Any other top-level statement fails with its JavaScript position.
+   records are immutable). Module constants holding an object or regular expression literal keep
+   the checker's type. Any other top-level statement fails with its JavaScript position.
 2. infers a type for every binding, parameter, property and function result (`src/infer.mjs`):
    a whole-program fixpoint over sets of facts (`number`, `string`, `boolean`, `null`,
    `undefined`, instances of the package's classes, arrays of a unified element slot). Facts
@@ -65,7 +66,7 @@ rest of the program; instances are shared handles like TypeScript classes. Diagn
 conversion errors point at the JavaScript source. `ts-to-rust infer --package NAME [--from dir]`
 prints inference coverage for a whole package: slots the checker leaves `any` and how many
 inference resolves, slots it types, failure kinds with counts, unsupported top-level statements,
-and unresolved expression kinds.
+unresolved expression kinds, and how many declarations lower and type-check.
 
 `@xmldom/xmldom` 0.9.12 does not compile yet: its module setup builds prototypes and regular
 expressions at load time (`'a,b'.replace(/\w+/g, ...)` adding methods, `copy(constants, Node.prototype)`,
