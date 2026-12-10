@@ -568,7 +568,7 @@ impl<'m> Emitter<'m> {
                 if !matches!(*ty, Scalar::F64 | Scalar::Bool) {
                     return invalid("constant must be a number, boolean, or UTF-16 text literal");
                 }
-                if !matches!(value, Expr::Literal { .. }) {
+                if !matches!(value, Expr::Literal { .. } | Expr::NonFinite { .. }) {
                     return invalid(format!("constant {name} requires a scalar literal"));
                 }
                 let value = self
@@ -881,7 +881,9 @@ impl<'m> Emitter<'m> {
                                 .expect(element, "array element")
                         })
                         .collect::<Result<Vec<_>>>()?;
-                    let mutable = pushes(&items[index + folded + 1..], name);
+                    let mutable = pushes(&items[index + folded + 1..], name)
+                        || crate::effects::assigned_names(&items[index + folded + 1..])
+                            .contains(name.as_str());
                     self.bind_local(
                         scope,
                         name,
@@ -1127,6 +1129,23 @@ impl<'m> Emitter<'m> {
                     .unwrap_or_else(|| self.direct_return(value.as_deref()));
                 self.line(depth, &statement);
             }
+            Stmt::Expr {
+                value: value @ Expr::ArraySort { input, .. },
+            } => {
+                // `items.sort(...)` as a statement sorts an owned local in place.
+                let Expr::Variable { name } = &**input else {
+                    return invalid("only a local array can be sorted in place");
+                };
+                if !scope
+                    .get(name)
+                    .is_some_and(|local| local.mutable && !local.borrowed)
+                {
+                    return invalid("only an owned, mutable local array can be sorted in place");
+                }
+                let rust = self.expression(value, scope)?.rust;
+                let emitted = self.emitted_name(name, scope);
+                self.line(depth, &format!("{emitted} = {rust};"));
+            }
             Stmt::Expr { value } => {
                 if !matches!(
                     value,
@@ -1134,6 +1153,7 @@ impl<'m> Emitter<'m> {
                         | Expr::MapChange { .. }
                         | Expr::Invoke { .. }
                         | Expr::Mutate { .. }
+                        | Expr::ArrayPop { .. }
                 ) {
                     return invalid("only calls can be statements");
                 }
@@ -1680,6 +1700,136 @@ impl<'m> Emitter<'m> {
             text.push_str(&format!("    {line}\n"));
         }
         text.push_str(&format!("    {body}\n    {result_name}\n}}"));
+        Ok((ty, text))
+    }
+
+    /// `items.sort(compare?)` on an owned array: a stable binary insertion sort with the
+    /// comparator inlined (so it may throw and use the enclosing locals), or JavaScript's
+    /// default order, which compares the elements' strings by UTF-16 code units.
+    fn array_sort(
+        &self,
+        input: &Expr,
+        callback: Option<&Callback>,
+        reverse: bool,
+        scope: &Scopes,
+    ) -> Result<(Scalar, String)> {
+        let ty = self.expression_type(input, scope)?;
+        let Some(element) = ty.element() else {
+            return invalid("sort requires an array");
+        };
+        let label = self.loop_labels.get();
+        self.loop_labels.set(label + 1);
+        // An owned local sorted in place is taken out of its binding and written back.
+        let values = match input {
+            Expr::Variable { name }
+                if scope
+                    .get(name)
+                    .is_some_and(|local| local.mutable && !local.borrowed) =>
+            {
+                format!("::core::mem::take(&mut {})", self.emitted_name(name, scope))
+            }
+            _ => self.owned_value(input, scope)?.expect(ty, "sorted array")?,
+        };
+        let sorted = format!("__tsr_sorted_{label}");
+        if reverse {
+            if callback.is_some() {
+                return invalid("reverse takes no comparator");
+            }
+            return Ok((
+                ty,
+                format!("{{ let mut {sorted}: {ty} = {values}; {sorted}.reverse(); {sorted} }}"),
+            ));
+        }
+        let Some(callback) = callback else {
+            let order = match element {
+                Scalar::Text => format!("{sorted}.sort();"),
+                Scalar::Bool => format!("{sorted}.sort();"),
+                Scalar::F64 => {
+                    self.require_helpers(&["number_text"]);
+                    let module = self.int_module();
+                    format!(
+                        "{sorted}.sort_by_cached_key(|value| self::{module}::number_text(*value));"
+                    )
+                }
+                _ => {
+                    return invalid(
+                        "sort without a comparator is supported for string, number and boolean arrays",
+                    );
+                }
+            };
+            return Ok((
+                ty,
+                format!("{{ let mut {sorted}: {ty} = {values}; {order} {sorted} }}"),
+            ));
+        };
+        if callback.result != Scalar::F64
+            || callback.accumulator.is_some()
+            || callback.index.is_some()
+        {
+            return invalid("a sort comparator takes two elements and returns a number");
+        }
+        let used = crate::effects::used_names(&callback.body);
+        let mut inner = scope.clone();
+        inner.enter();
+        let item = format!("__tsr_item_{label}");
+        let low = format!("__tsr_low_{label}");
+        let high = format!("__tsr_high_{label}");
+        let middle = format!("__tsr_middle_{label}");
+        let reference = if element.is_owned() { "&" } else { "" };
+        let mut prologue = Vec::new();
+        for (name, value) in [
+            (&callback.element, item.clone()),
+            (&callback.other, format!("{sorted}[{middle}]")),
+        ] {
+            let Some(name) = name.as_ref().filter(|name| used.contains(name.as_str())) else {
+                continue;
+            };
+            self.bind_local(
+                &mut inner,
+                name,
+                Local {
+                    ty: element,
+                    mutable: false,
+                    borrowed: element.is_owned(),
+                },
+            )?;
+            let emitted = self.emitted_name(name, &inner);
+            prologue.push(format!("let {emitted} = {reference}{value};"));
+        }
+        let saved = self.output.replace(String::new());
+        self.callbacks
+            .borrow_mut()
+            .push(CallbackFrame { label, void: false });
+        let tail = returns_in_tail(&callback.body);
+        let outcome = self.callback_frame(|| {
+            if tail {
+                self.tail(&callback.body, &mut inner, Scalar::F64, 4)
+            } else {
+                self.statements(&callback.body, &mut inner, Scalar::F64, 4, Loop::Outside)
+            }
+        });
+        self.callbacks.borrow_mut().pop();
+        let body = self.output.replace(saved);
+        outcome?;
+        if !tail && !self.leaves(&callback.body) {
+            return invalid("every path through a callback must end in a return");
+        }
+        let labeled = if body.contains(&format!("'__tsr_cb_{label}")) {
+            format!("'__tsr_cb_{label}: ")
+        } else {
+            String::new()
+        };
+        let value = format!("__tsr_value_{label}");
+        let mut text = format!(
+            "{{\n    let mut {sorted}: {ty} = ::std::vec::Vec::new();\n    for {item} in {values} {{\n        let mut {low} = 0_usize;\n        let mut {high} = {sorted}.len();\n        while {low} < {high} {{\n            let {middle} = {low} + ({high} - {low}) / 2;\n"
+        );
+        for line in &prologue {
+            text.push_str(&format!("            {line}\n"));
+        }
+        // A NaN result counts as zero: the element stays after equal ones (a stable sort).
+        text.push_str(&format!(
+            "            let {value}: f64 = {labeled}{{\n{body}            }};\n            if {value} < 0.0 {{\n                {high} = {middle};\n            }} else {{\n                {low} = {middle} + 1;\n            }}\n        }}\n        {sorted}.insert({low}, {item});\n    }}\n    {sorted}\n}}"
+        ));
         Ok((ty, text))
     }
 
@@ -2760,6 +2910,13 @@ impl<'m> Emitter<'m> {
             }
         };
         let binary_source = |left: String, op: Binary, right: String| {
+            // `x / x`, `x - x` and `x === x` are meaningful in JavaScript (NaN), but Clippy's
+            // `eq_op` rejects equal operands; a call on one side hides the equality from it.
+            let left = if left == right && !matches!(op, Binary::Add | Binary::Mul) {
+                format!("::core::convert::identity({left})")
+            } else {
+                left
+            };
             // A leading block in an ungrouped tail can be parsed as a statement.
             if !parenthesize && left.starts_with('{') {
                 format!("({left}) {op} {right}")
@@ -2769,6 +2926,15 @@ impl<'m> Emitter<'m> {
         };
         let (ty, rust) = match expr {
             Expr::Literal { ty, value } => (*ty, literal(*ty, value)?),
+            Expr::NonFinite { value } => (
+                Scalar::F64,
+                match value {
+                    crate::ir::NonFinite::Nan => "f64::NAN",
+                    crate::ir::NonFinite::Infinity => "f64::INFINITY",
+                    crate::ir::NonFinite::NegativeInfinity => "f64::NEG_INFINITY",
+                }
+                .to_owned(),
+            ),
             Expr::Variable { name } => {
                 let ty = scope
                     .get(name)
@@ -3054,7 +3220,13 @@ impl<'m> Emitter<'m> {
                             ),
                         )
                     }
-                    _ => return invalid("join supports string and number arrays"),
+                    Some(Scalar::Bool) => (
+                        Scalar::Text,
+                        format!(
+                            "{items}.iter().map(|value| if *value {{ \"true\" }} else {{ \"false\" }}.encode_utf16().collect::<::std::vec::Vec<u16>>()).collect::<::std::vec::Vec<_>>().join({separator})"
+                        ),
+                    ),
+                    _ => return invalid("join supports string, number and boolean arrays"),
                 }
             }
             Expr::MatchGet { input, index } => {
@@ -3341,6 +3513,36 @@ impl<'m> Emitter<'m> {
                 callback,
                 initial,
             } => self.array_callback(*op, input, callback, initial.as_deref(), scope)?,
+            Expr::ArraySort {
+                input,
+                callback,
+                reverse,
+            } => self.array_sort(input, callback.as_deref(), *reverse, scope)?,
+            Expr::ArrayPop { name } => {
+                let Some(local) = scope.get(name).filter(|local| local.mutable) else {
+                    return invalid(format!("pop requires a mutable array: {name}"));
+                };
+                let Some(optional) = local.ty.optional_element() else {
+                    return invalid("pop requires an array of defined values");
+                };
+                (
+                    optional,
+                    format!("{}.pop()", self.emitted_name(name, scope)),
+                )
+            }
+            Expr::DictHas {
+                input,
+                key,
+                inherited,
+            } => {
+                let (dict, ty) = self.receiver(input, scope)?;
+                if ty.dict_value().is_none() {
+                    return invalid("key presence requires a dictionary");
+                }
+                let key = self.text_view(key, scope)?;
+                self.require_helpers(&["dict_has"]);
+                (Scalar::Bool, format!("{dict}.has({key}, {inherited})"))
+            }
             Expr::Void => return invalid("no value where one is required"),
             Expr::Closure { ty, body, .. } => {
                 // Stored in a value: only as a plain `fn` pointer, which captures nothing.
@@ -3700,6 +3902,18 @@ impl<'m> Emitter<'m> {
                     .expression(right, scope)?
                     .expect(Scalar::F64, "bitwise right operand")?;
                 (Scalar::F64, self.integer_call(*op, &left, &right))
+            }
+            Expr::Binary { op, left, right }
+                if matches!(op, Binary::Lt | Binary::Le | Binary::Gt | Binary::Ge)
+                    && self.expression_type(left, scope)? == Scalar::Text =>
+            {
+                // JavaScript orders strings by UTF-16 code units, as Rust orders `[u16]`.
+                let left = self.text_view(left, scope)?;
+                if self.expression_type(right, scope)? != Scalar::Text {
+                    return invalid("expected text right operand");
+                }
+                let right = self.text_view(right, scope)?;
+                (Scalar::Bool, binary_source(left, *op, right))
             }
             Expr::Binary { op, left, right }
                 if matches!(
@@ -4188,13 +4402,27 @@ impl<'m> Emitter<'m> {
                 if !matches!(op, Binary::Eq | Binary::Ne) {
                     return invalid("expected a strict optional-byte equality comparison");
                 }
-                let optional = |value: Rendered| match value.ty {
-                    Scalar::OptionalNumber => Ok(value.rust),
-                    Scalar::F64 => Ok(format!("::core::option::Option::Some({})", value.rust)),
-                    _ => invalid("expected an optional byte or number"),
+                // `undefined` equals only `undefined`; defined numbers, booleans and strings
+                // compare by value (NaN is unequal to itself, as in JavaScript).
+                let optional = |value: Rendered| {
+                    let defined = value.ty.defined().unwrap_or(value.ty);
+                    if !matches!(defined, Scalar::F64 | Scalar::Bool | Scalar::Text) {
+                        return invalid("expected an optional number, boolean or string");
+                    }
+                    Ok((
+                        defined,
+                        if value.ty.defined().is_some() {
+                            value.rust
+                        } else {
+                            format!("::core::option::Option::Some({})", value.rust)
+                        },
+                    ))
                 };
-                let left = optional(self.render_expression(left, scope, false)?)?;
-                let right = optional(self.render_expression(right, scope, false)?)?;
+                let (left_ty, left) = optional(self.render_expression(left, scope, false)?)?;
+                let (right_ty, right) = optional(self.render_expression(right, scope, false)?)?;
+                if left_ty != right_ty {
+                    return invalid("strict equality of different types");
+                }
                 (Scalar::Bool, binary_source(left, *op, right))
             }
             Expr::Math { name, value } => {
@@ -4216,6 +4444,26 @@ impl<'m> Emitter<'m> {
                     format!("({arg}).{name}()")
                 };
                 (Scalar::F64, rust)
+            }
+            Expr::Pow { left, right } => {
+                let base = self
+                    .expression(left, scope)?
+                    .expect(Scalar::F64, "exponentiation base")?;
+                let exponent = self
+                    .expression(right, scope)?
+                    .expect(Scalar::F64, "exponent")?;
+                let b = self.fresh_pattern_name("__tsr_pow_base");
+                let e = self.fresh_pattern_name("__tsr_pow_exponent");
+                // ECMAScript Number::exponentiate is IEEE pow except that a NaN exponent, and
+                // an infinite exponent of a base with magnitude 1, give NaN.
+                (
+                    Scalar::F64,
+                    format!(
+                        "{{ let {b}: f64 = {base}; let {e}: f64 = {exponent}; \
+                         if {e}.is_nan() || ({e}.is_infinite() && {b}.abs() == 1.0) {{ f64::NAN }} \
+                         else {{ {b}.powf({e}) }} }}"
+                    ),
+                )
             }
             Expr::Extremum { op, args } => {
                 let args = args
@@ -4264,14 +4512,19 @@ const UNREACHABLE: &str = "::core::unreachable!(\"abstract method without an imp
 /// unobservable. Unknown shapes answer false.
 fn independent(expr: &Expr, name: &str) -> bool {
     match expr {
-        Expr::Literal { .. } | Expr::TextLiteral { .. } | Expr::Undefined { .. } => true,
+        Expr::Literal { .. }
+        | Expr::NonFinite { .. }
+        | Expr::TextLiteral { .. }
+        | Expr::Undefined { .. } => true,
         Expr::Variable { name: other } | Expr::Move { name: other } => other != name,
         Expr::Group { value }
         | Expr::Unary { value, .. }
         | Expr::Some { value }
         | Expr::Math { value, .. }
         | Expr::Field { input: value, .. } => independent(value, name),
-        Expr::Binary { left, right, .. } => independent(left, name) && independent(right, name),
+        Expr::Binary { left, right, .. } | Expr::Pow { left, right } => {
+            independent(left, name) && independent(right, name)
+        }
         Expr::Conditional { test, yes, no } => {
             independent(test, name) && independent(yes, name) && independent(no, name)
         }
@@ -4285,6 +4538,9 @@ fn independent(expr: &Expr, name: &str) -> bool {
 fn pushes(body: &[Stmt], name: &str) -> bool {
     body.iter().any(|statement| match statement {
         Stmt::Push { name: target, .. } => target == name,
+        Stmt::Expr {
+            value: Expr::ArraySort { input, .. },
+        } => matches!(&**input, Expr::Variable { name: target } if target == name),
         Stmt::If { yes, no, .. } => {
             pushes(yes, name) || no.as_deref().is_some_and(|no| pushes(no, name))
         }
@@ -4478,6 +4734,7 @@ fn is_fresh(value: &Expr) -> bool {
         value,
         Expr::Copy { .. }
             | Expr::ArrayCallback { .. }
+            | Expr::ArraySort { .. }
             | Expr::ArrayLiteral { .. }
             | Expr::ArraySlice { .. }
             | Expr::DictLiteral { .. }

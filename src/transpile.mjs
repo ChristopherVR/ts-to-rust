@@ -62,6 +62,14 @@ const fnOf = type => {
 };
 const hasFn = type => Boolean(type?.includes('fn<'));
 
+// A number literal's IR; NaN and the infinities have their own spelling.
+function numberIr(type, value) {
+  if (type === 'f64' && ['NaN', 'Infinity', '-Infinity'].includes(value)) {
+    return { kind: 'nonfinite', value: value.toLowerCase() };
+  }
+  return { kind: 'literal', type, value };
+}
+
 function fail(node, message) {
   const source = node.getSourceFile();
   // Typed modules lowered from a JavaScript package report their JavaScript position.
@@ -868,6 +876,12 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
     const owner = binding.declaration;
     function read(node) {
       if (ts.isParenthesizedExpression(node)) return read(node.expression);
+      if (ts.isIdentifier(node) && (node.text === 'NaN' || node.text === 'Infinity') && builtin(node)) {
+        return { type: 'f64', value: node.text };
+      }
+      if (ts.isBinaryExpression(node) && node.operatorToken.kind === K.AsteriskAsteriskToken) {
+        return foldNumber(node, numberValue(node.left) ** numberValue(node.right));
+      }
       if (ts.isIdentifier(node)) {
         const referenced = symbols.get(canonical(checker.getSymbolAtLocation(node)));
         if (!referenced) fail(node, 'module initializer requires another checked scalar constant');
@@ -878,7 +892,8 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
         return { type: value.type, value: value.value, units: value.units };
       }
       if (ts.isPrefixUnaryExpression(node) && node.operator === K.MinusToken) {
-        return foldNumber(node, -numberValue(node.operand));
+        const operand = numberValue(node.operand);
+        return foldNumber(node, -operand, !Number.isFinite(operand));
       }
       // String concatenation and templates fold with JavaScript's own ToString.
       if (ts.isTemplateExpression(node)) {
@@ -924,8 +939,9 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
       if (value.type !== 'f64') fail(node, 'module arithmetic requires numbers, not coercion');
       return Number(value.value);
     }
-    function foldNumber(node, value) {
-      if (!Number.isFinite(value)) fail(node, 'module arithmetic must produce a finite number');
+    // Arithmetic must stay finite; the NaN and Infinity globals (and their negation) are explicit.
+    function foldNumber(node, value, explicit = false) {
+      if (!explicit && !Number.isFinite(value)) fail(node, 'module arithmetic must produce a finite number');
       return { type: 'f64', value: Object.is(value, -0) ? '-0' : value.toString() };
     }
     if (!owner.initializer) fail(owner, 'const must have an initializer');
@@ -1051,7 +1067,7 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
       fail(node, 'computed member access on objects is unsupported');
     }
     if (ts.isCallExpression(node)) {
-      const lowered = mapCall(node, locals) ?? regexCall(node, locals) ?? callbackCall(node, locals)
+      const lowered = mapCall(node, locals) ?? regexCall(node, locals) ?? sortCall(node, locals) ?? callbackCall(node, locals)
         ?? builtinCall(node, locals);
       if (lowered) return lowered;
     }
@@ -1288,6 +1304,9 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
       }
       if (elementOf(input.type)) return { type: 'f64', ir: { kind: 'arraylength', input: input.ir } };
     }
+    if (ts.isIdentifier(node) && (node.text === 'NaN' || node.text === 'Infinity') && builtin(node)) {
+      return { type: 'f64', ir: numberIr('f64', node.text) };
+    }
     if (ts.isIdentifier(node) || ts.isPropertyAccessExpression(node)) {
       const symbol = targetSymbol(node);
       const local = locals.get(symbol);
@@ -1313,7 +1332,7 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
       const useLocalConstant = binding.module === source && node.getSourceFile() === source
         && ts.isIdentifier(node) && checker.getSymbolAtLocation(node) === symbol;
             const literal = binding.type === 'text' ? { kind: 'textliteral', units: binding.units }
-        : { kind: 'literal', type: binding.type, value: binding.value };
+        : numberIr(binding.type, binding.value);
       return { type: binding.type, ir: useLocalConstant ? { kind: 'variable', name: binding.name }
         : { kind: 'group', value: literal } };
     }
@@ -1414,7 +1433,12 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
         return { type: 'text', ir: { kind: 'textconcat', left: toText(left, node.left), right: toText(right, node.right) } };
       }
       if (arithmetic.has(operator)) return pair(left, right, 'f64', arithmetic.get(operator));
+      if (operator === K.AsteriskAsteriskToken) {
+        if (left.type !== 'f64' || right.type !== 'f64') fail(node, 'unsupported operand types for **');
+        return { type: 'f64', ir: { kind: 'pow', left: left.ir, right: right.ir } };
+      }
       if (bitwise.has(operator)) return pair(left, right, 'f64', bitwise.get(operator));
+      if (comparison.has(operator) && left.type === 'text') return pair(left, right, 'text', comparison.get(operator), 'bool');
       if (comparison.has(operator)) return pair(left, right, 'f64', comparison.get(operator), 'bool');
       // A left side that can never be undefined or null is the result; the right never runs.
       if (operator === K.QuestionQuestionToken && !definedOf(left.type) && left.type !== 'undefined') return left;
@@ -1437,12 +1461,17 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
           return { type: 'bool', ir: { kind: 'binary', op: strictEquality.get(operator),
             left: coerce(left, type, node.left), right: coerce(right, type, node.right) } };
         }
-        if (left.type !== right.type && [left.type, right.type].every(type => type === 'optionalnumber' || type === 'f64')) {
+        if (left.type !== right.type && ['f64', 'bool', 'text'].some(scalar => [left.type, right.type]
+          .every(type => type === scalar || type === optionalOf(scalar)))) {
           return { type: 'bool', ir: { kind: 'bytecompare', op: strictEquality.get(operator), left: left.ir, right: right.ir } };
         }
         return pair(left, right, left.type, strictEquality.get(operator), 'bool');
       }
       if (logical.has(operator)) return pair(left, right, 'bool', logical.get(operator));
+      if (operator === K.InKeyword && left.type === 'text' && dictOf(right.type)) {
+        // `in` also finds the names every object inherits from Object.prototype.
+        return { type: 'bool', ir: { kind: 'dicthas', input: right.ir, key: left.ir, inherited: true } };
+      }
       fail(node, 'unsupported binary operator: ' + node.operatorToken.getText());
     }
     if (ts.isConditionalExpression(node)) {
@@ -1529,6 +1558,11 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
         }
       }
       if (ts.isPropertyAccessExpression(target) && !q(target) && ts.isIdentifier(target.expression)
+          && target.expression.text === 'Object' && builtin(target.expression) && target.name.text === 'hasOwn'
+          && args.length === 2 && dictOf(args[0].type) && args[1].type === 'text') {
+        return { type: 'bool', ir: { kind: 'dicthas', input: args[0].ir, key: args[1].ir, inherited: false } };
+      }
+      if (ts.isPropertyAccessExpression(target) && !q(target) && ts.isIdentifier(target.expression)
           && target.expression.text === 'Object' && builtin(target.expression)
           && ['keys', 'values'].includes(target.name.text) && args.length === 1 && dictOf(args[0].type)) {
         const kind = target.name.text === 'keys' ? 'dictkeys' : 'dictvalues';
@@ -1542,12 +1576,15 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
           if (mathMethods.has(name) && args.length === 1 && args[0].type === 'f64') {
             return { type: 'f64', ir: { kind: 'math', name, value: args[0].ir } };
           }
+          if (name === 'pow' && args.length === 2 && args.every(arg => arg.type === 'f64')) {
+            return { type: 'f64', ir: { kind: 'pow', left: args[0].ir, right: args[1].ir } };
+          }
           if (extrema.has(name) && args.every(arg => arg.type === 'f64')) {
             return { type: 'f64', ir: { kind: 'extremum', op: name, args: args.map(arg => arg.ir) } };
           }
         }
       }
-      fail(node, 'unsupported call; only supported scalar functions and selected built-in Math operations are allowed');
+      fail(node, 'unsupported call; only supported scalar functions and selected built-in Math operations are allowed: ' + node.expression.getText().slice(0, 60));
     }
     fail(node, 'unsupported expression: ' + K[node.kind]);
   }
@@ -1931,6 +1968,54 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
   const CALLBACK_OPS = { map: 'map', filter: 'filter', some: 'some', every: 'every', find: 'find',
     findIndex: 'findindex', reduce: 'reduce', flatMap: 'flatmap', forEach: 'foreach' };
   let truthyReturn = false;
+  // `items.sort(compare?)`. JavaScript sorts in place and returns the same array, so the
+  // receiver must be a fresh array (a literal, spread or call result), or, as a statement,
+  // an owned local array, sorted in place.
+  function sortCall(node, locals, statement = false) {
+    const target = node.expression;
+    if (!ts.isPropertyAccessExpression(target) || q(target) || q(node) || !['sort', 'reverse'].includes(target.name.text)) return undefined;
+    const reverse = target.name.text === 'reverse';
+    if (reverse && node.arguments.length) fail(node, 'reverse takes no arguments');
+    const receiverType = typeAt(target.expression);
+    if (!checker.isArrayType(receiverType) && !checker.isTupleType(receiverType)) return undefined;
+    if (node.arguments.length > 1) fail(node, 'sort takes at most a comparator');
+    const receiver = stripAssertions(target.expression);
+    let input;
+    if (ts.isIdentifier(receiver)) {
+      const symbol = checker.getSymbolAtLocation(receiver);
+      const local = symbol && locals.get(symbol);
+      if (!statement || !local || !elementOf(local.type)) {
+        fail(node, `${target.name.text} changes the array in place and returns it (JavaScript would share it); use a copy such as [...items].${target.name.text}(), or change a local array as a statement`);
+      }
+      if (local.parameter || local.loopBorrow) fail(receiver, 'only a local array the function owns can be sorted in place');
+      if (iterating.has(symbol)) fail(node, 'an array cannot change while for...of iterates it');
+      for (const arg of node.arguments) {
+        (function scan(child) {
+          if (ts.isIdentifier(child) && checker.getSymbolAtLocation(child) === symbol) {
+            fail(child, 'a sort comparator cannot use the array it sorts');
+          }
+          ts.forEachChild(child, scan);
+        })(arg);
+      }
+      input = { type: local.type, ir: { kind: 'variable', name: local.name } };
+    } else if (ts.isArrayLiteralExpression(receiver) || ts.isCallExpression(receiver)) {
+      input = expression(receiver, locals);
+      if (sharedRead(input)) fail(node, 'sorting an array read from a field would change the shared array; sort a copy such as [...items].sort()');
+    } else {
+      fail(node, `${target.name.text} changes the array in place and returns it (JavaScript would share it); use a copy such as [...items].${target.name.text}()`);
+    }
+    const element = elementOf(input.type);
+    if (!element) fail(receiver, 'sort requires an array of supported values');
+    const ir = { kind: 'arraysort', input: input.ir };
+    if (reverse) ir.reverse = true;
+    else if (node.arguments.length) {
+      ir.callback = lowerCallback(node.arguments[0], locals, { element, result: 'f64', owner: 'sort' });
+    } else if (!['text', 'f64', 'bool'].includes(element)) {
+      fail(node, 'sort without a comparator compares strings; supported for string, number and boolean arrays');
+    }
+    return { type: input.type, ir };
+  }
+
   function callbackCall(node, locals) {
     const target = node.expression;
     if (!ts.isPropertyAccessExpression(target) || q(target)
@@ -1960,19 +2045,20 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
   function lowerCallback(fnNode, locals, { element, result, reduce, truthy, void: isVoid, index: indexType = 'f64',
     owner = 'array' }) {
     fnNode = stripParens(fnNode);
-    const roles = reduce ? ['accumulator', 'element', 'index'] : owner === 'Set' ? ['element'] : ['element', 'index'];
+    const roles = reduce ? ['accumulator', 'element', 'index'] : owner === 'Set' ? ['element']
+      : owner === 'sort' ? ['element', 'other'] : ['element', 'index'];
     const scope = new Map(locals);
     const callback = { type: result, body: [] };
     if (ts.isIdentifier(fnNode)) {
       // A named function: JavaScript passes (element, index, array); only one-parameter
       // functions (two for reduce) are safe to call with exactly the values they declare.
       const fn = funcs.get(targetSymbol(fnNode));
-      const arity = reduce ? 2 : 1;
+      const arity = reduce || owner === 'sort' ? 2 : 1;
       if (!fn || fn.params.length !== arity) {
         fail(fnNode, `a function passed as a callback must be a known function with exactly ${arity} parameter(s)`);
       }
-      const names = reduce ? ['__tsr_acc', '__tsr_element'] : ['__tsr_element'];
-      const types = reduce ? [result, element] : [element];
+      const names = reduce ? ['__tsr_acc', '__tsr_element'] : owner === 'sort' ? ['__tsr_element', '__tsr_other'] : ['__tsr_element'];
+      const types = reduce ? [result, element] : owner === 'sort' ? [element, element] : [element];
       names.forEach((name, index) => {
         if (fn.params[index] !== types[index]) fail(fnNode, 'callback parameter type does not match the array');
         callback[roles[index]] = name;
@@ -2004,7 +2090,7 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
       if (declared !== type) fail(param, `callback parameter has type ${declared ?? 'unsupported'}, expected ${type}`);
       const binding = bindLocal(param.name, role === 'accumulator' ? { type, mutable: true }
         : { type, mutable: false, parameter: true }, scope);
-      if (owner !== 'array' && role !== 'accumulator') loopBorrowed.add(checker.getSymbolAtLocation(param.name));
+      if (owner !== 'array' && owner !== 'sort' && role !== 'accumulator') loopBorrowed.add(checker.getSymbolAtLocation(param.name));
       callback[role] = binding.name;
     });
     const savedTruthy = truthyReturn;
@@ -2090,7 +2176,7 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
       const grand = parent.parent;
       if (ts.isBinaryExpression(grand) && ts.isAssignmentOperator(grand.operatorToken.kind) && grand.left === parent) return true;
       if (ts.isPropertyAccessExpression(parent) && ts.isCallExpression(grand) && grand.expression === parent
-          && ['push', 'set', 'add', 'delete', 'clear'].includes(parent.name.text)) return true;
+          && ['push', 'set', 'add', 'delete', 'clear', 'sort', 'reverse', 'pop'].includes(parent.name.text)) return true;
     }
     const callable = fnOf(definedOf(local.type) ?? local.type);
     if (ts.isCallExpression(parent) && parent.arguments.includes(node)) {
@@ -2339,6 +2425,17 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
       if (!ts.isNumericLiteral(radix) || node.arguments.length > 1) fail(radix, 'toString radix must be a numeric literal');
       return { type: 'text', ir: { kind: 'numberradix', value: value.ir, radix: Number(radix.text) } };
     }
+    if (elementOf(receiverType) && name === 'pop' && !node.arguments.length) {
+      const receiver = stripParens(target.expression);
+      const symbol = ts.isIdentifier(receiver) && checker.getSymbolAtLocation(receiver);
+      const local = symbol && locals.get(symbol);
+      if (!local || !elementOf(local.type) || local.loopBorrow || (local.parameter && !local.changes)) {
+        fail(node, 'pop requires a local array or an array parameter the function changes');
+      }
+      if (iterating.has(symbol)) fail(node, 'an array cannot change while for...of iterates it');
+      if (definedOf(elementOf(local.type))) fail(node, 'pop of optional elements is unsupported');
+      return { type: optionalOf(elementOf(local.type)), ir: { kind: 'arraypop', name: local.name } };
+    }
     if (elementOf(receiverType) && name === 'slice' && node.arguments.length <= 2) {
       const input = expression(target.expression, locals);
       const [start, end] = expectTypes(args(), ['f64', 'f64']);
@@ -2378,7 +2475,7 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
     const name = target.name.text;
     if (name === 'join' && node.arguments.length <= 1) {
       const items = expression(target.expression, locals);
-      if (items.type === arrayOf('text') || items.type === arrayOf('f64')) {
+      if (items.type === arrayOf('text') || items.type === arrayOf('f64') || items.type === arrayOf('bool')) {
         const separator = node.arguments.length ? expression(node.arguments[0], locals)
           : { type: 'text', ir: { kind: 'textliteral', units: [44] } };
         if (separator.type !== 'text') fail(node, 'join separator must be a string');
@@ -2758,6 +2855,13 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
         });
       }
     }
+    if (ts.isCallExpression(update)) {
+      const sorted = sortCall(update, locals, true);
+      if (sorted) {
+        if (sorted.ir.input.kind !== 'variable') fail(update, 'reordering a fresh array as a statement has no effect');
+        return [{ kind: 'expr', value: sorted.ir }];
+      }
+    }
     if (ts.isCallExpression(update) && ts.isPropertyAccessExpression(update.expression) && !q(update.expression)
         && !q(update) && ['set', 'add', 'delete', 'clear'].includes(update.expression.name.text)
         && collectionType(update.expression.expression)) {
@@ -2778,7 +2882,7 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
     if (ts.isCallExpression(update)) {
       // A call for its effect: a function returning nothing, or a result left unused.
       const call = expression(update, locals);
-      if (call.ir.kind !== 'call' && call.ir.kind !== 'invoke' && call.ir.kind !== 'mutate') {
+      if (call.ir.kind !== 'call' && call.ir.kind !== 'invoke' && call.ir.kind !== 'mutate' && call.ir.kind !== 'arraypop') {
         fail(update, 'only calls to module functions can be statements');
       }
       return [{ kind: 'expr', value: call.ir }];
@@ -2799,8 +2903,14 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
           value: coerce(owned(expression(right, locals), right), dictOf(local.type), right) }];
       }
     }
-    const op = assignment.get(operatorToken.kind);
     const local = ts.isIdentifier(left) && locals.get(checker.getSymbolAtLocation(left));
+    if (operatorToken.kind === K.AsteriskAsteriskEqualsToken && local?.mutable && local.type === 'f64') {
+      const exponent = expression(right, locals);
+      if (exponent.type !== 'f64') fail(right, 'unsupported operand types for **=');
+      return [{ kind: 'assign', name: local.name, op: '=',
+        value: { kind: 'pow', left: { kind: 'variable', name: local.name }, right: exponent.ir } }];
+    }
+    const op = assignment.get(operatorToken.kind);
     if (!op || !local?.mutable) fail(left, 'assignment requires a mutable scalar let binding in this function');
     const expr = expression(right, locals);
     if (op === '=') return [{ kind: 'assign', name: local.name, op, value: coerce(expr, local.type, right) }];
@@ -3110,7 +3220,8 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
         };
         (function scan(node) {
           if (ts.isCallExpression(node) && ts.isPropertyAccessExpression(node.expression)
-              && node.expression.name.text === 'push') {
+              && (node.expression.name.text === 'push' || node.expression.name.text === 'pop' && !node.arguments.length
+                && elementOf(valueType(checker.getTypeAtLocation(node.expression.expression)) ?? ''))) {
             mark(paramIndex(implementation, node.expression.expression));
           }
           if (changesMap(node)) mark(paramIndex(implementation, changedMap(node)));
@@ -4226,7 +4337,7 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
   function scanPushed(root) {
     (function scan(node) {
       if (ts.isCallExpression(node) && ts.isPropertyAccessExpression(node.expression)
-          && node.expression.name.text === 'push' && ts.isIdentifier(node.expression.expression)) {
+          && ['push', 'sort', 'reverse', 'pop'].includes(node.expression.name.text) && ts.isIdentifier(node.expression.expression)) {
         const symbol = checker.getSymbolAtLocation(node.expression.expression);
         if (symbol) pushedArrays.add(symbol);
       }
@@ -4306,7 +4417,7 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
     if (exported) exposed.add(name);
     emitted.push({ kind: 'constant', name, type: binding.type, exported: Boolean(exported),
       value: binding.type === 'text' ? { kind: 'textliteral', units: binding.units }
-        : { kind: 'literal', type: binding.type, value: binding.value } });
+        : numberIr(binding.type, binding.value) });
   }
   function emitFunction(name, params, result, body, exported) {
     if (exported) exposed.add(name);
@@ -4338,7 +4449,7 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
     closureRegions = [];
     (function scan(node) {
       if (ts.isCallExpression(node) && ts.isPropertyAccessExpression(node.expression)
-          && node.expression.name.text === 'push' && ts.isIdentifier(node.expression.expression)) {
+          && ['push', 'sort', 'reverse', 'pop'].includes(node.expression.name.text) && ts.isIdentifier(node.expression.expression)) {
         const symbol = checker.getSymbolAtLocation(node.expression.expression);
         if (symbol) pushedArrays.add(symbol);
       }

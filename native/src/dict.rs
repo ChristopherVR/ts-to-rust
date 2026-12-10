@@ -89,6 +89,13 @@ pub mod __tsr_dict {
             }
         }
 
+        // @helper dict_has
+        /// `Object.hasOwn(dict, key)`, or `key in dict` when `inherited` names also count.
+        pub fn has(&self, key: &[u16], inherited_names: bool) -> bool {
+            self.index.contains_key(key) || (inherited_names && inherited(key))
+        }
+
+        // @end-helper
         // @helper dict_order
         fn ordered(&self) -> Vec<usize> {
             let mut indices: Vec<(u32, usize)> = self

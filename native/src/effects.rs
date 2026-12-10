@@ -284,9 +284,14 @@ impl<'a> Effects<'a> {
     }
 
     fn callback(&mut self, callback: &'a crate::ir::Callback) {
-        for name in [&callback.accumulator, &callback.element, &callback.index]
-            .into_iter()
-            .flatten()
+        for name in [
+            &callback.accumulator,
+            &callback.element,
+            &callback.index,
+            &callback.other,
+        ]
+        .into_iter()
+        .flatten()
         {
             self.names.insert(name);
         }
@@ -344,6 +349,22 @@ impl<'a> Effects<'a> {
                 }
                 self.callback(callback);
             }
+            Expr::ArrayPop { name } => {
+                self.names.insert(name);
+                self.assigned.insert(name);
+            }
+            Expr::DictHas { input, key, .. } => {
+                self.expression(input);
+                self.expression(key);
+            }
+            Expr::ArraySort {
+                input, callback, ..
+            } => {
+                self.expression(input);
+                if let Some(callback) = callback {
+                    self.callback(callback);
+                }
+            }
             Expr::DecodeText { fatal, input, .. } => {
                 self.fatal |= *fatal;
                 self.expression(input);
@@ -376,6 +397,7 @@ impl<'a> Effects<'a> {
                 self.expression(no);
             }
             Expr::Binary { left, right, .. }
+            | Expr::Pow { left, right }
             | Expr::TextConcat { left, right }
             | Expr::ByteCompare { left, right, .. }
             | Expr::ByteFallback { left, right }
@@ -525,6 +547,7 @@ impl<'a> Effects<'a> {
                 self.names.insert(name);
             }
             Expr::Literal { .. }
+            | Expr::NonFinite { .. }
             | Expr::TextLiteral { .. }
             | Expr::Undefined { .. }
             | Expr::Void => {}

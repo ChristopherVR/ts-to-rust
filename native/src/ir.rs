@@ -159,9 +159,22 @@ pub(crate) struct Callback {
     /// The element's index, as a number.
     #[serde(default)]
     pub index: Option<String>,
+    /// The second element a `sort` comparator compares the first with.
+    #[serde(default)]
+    pub other: Option<String>,
     #[serde(rename = "type")]
     pub result: Scalar,
     pub body: Vec<Stmt>,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq)]
+pub(crate) enum NonFinite {
+    #[serde(rename = "nan")]
+    Nan,
+    #[serde(rename = "infinity")]
+    Infinity,
+    #[serde(rename = "-infinity")]
+    NegativeInfinity,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq)]
@@ -285,6 +298,10 @@ pub(crate) enum Expr {
     Variable {
         name: String,
     },
+    /// The JavaScript globals `NaN` and `Infinity`, and `-Infinity` (module constants).
+    NonFinite {
+        value: NonFinite,
+    },
     Group {
         value: Box<Expr>,
     },
@@ -390,6 +407,11 @@ pub(crate) enum Expr {
     Extremum {
         op: Extremum,
         args: Vec<Expr>,
+    },
+    /// `left ** right` and `Math.pow(left, right)`: IEEE `pow` with ECMAScript's NaN cases.
+    Pow {
+        left: Box<Expr>,
+        right: Box<Expr>,
     },
     /// ECMAScript ToBoolean of a number, string or optional byte, used only where the
     /// source tests the value as a condition.
@@ -580,6 +602,25 @@ pub(crate) enum Expr {
         callback: Box<Callback>,
         #[serde(default)]
         initial: Option<Box<Expr>>,
+    },
+    /// `items.sort(compare?)` (or `items.reverse()` when `reverse`) of an array the
+    /// expression owns: a stable sort, returning it.
+    ArraySort {
+        input: Box<Expr>,
+        #[serde(default)]
+        callback: Option<Box<Callback>>,
+        #[serde(default)]
+        reverse: bool,
+    },
+    /// `items.pop()` on an owned local or a parameter the function changes.
+    ArrayPop {
+        name: String,
+    },
+    /// `Object.hasOwn(dict, key)`, or `key in dict` (`inherited`: Object.prototype names too).
+    DictHas {
+        input: Box<Expr>,
+        key: Box<Expr>,
+        inherited: bool,
     },
     /// A copy of a borrowed array or dictionary parameter (callers pass fresh values).
     Copy {
