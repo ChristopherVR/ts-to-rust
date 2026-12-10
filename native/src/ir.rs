@@ -139,6 +139,8 @@ pub(crate) enum TextOp {
     ParseFloat,
     /// `text[index]`: the code unit as a string, or `undefined`.
     Index,
+    /// `Number(text)`: StringToNumber.
+    ToNumber,
 }
 
 /// Operations on a `T | null | undefined` value (`Option<Option<T>>`: `None` is
@@ -383,8 +385,12 @@ pub(crate) enum Expr {
         separator: Box<Expr>,
         replacement: Option<Box<Expr>>,
     },
+    /// `String.fromCharCode(...)`, or `String.fromCodePoint(...)` when `points` (a RangeError
+    /// panic for a value that is not an integer code point).
     TextFromCodes {
         args: Vec<Expr>,
+        #[serde(default)]
+        points: bool,
     },
     /// ECMAScript ToString of a number (`String(n)`, template substitutions, `'' + n`).
     NumberText {
@@ -631,6 +637,13 @@ pub(crate) enum Expr {
         value: Box<Expr>,
         #[serde(rename = "type")]
         ty: Scalar,
+    },
+    /// `items.includes(x)` (SameValueZero), `items.indexOf(x)` or `items.lastIndexOf(x)`
+    /// (strict equality) over an array of numbers, strings or booleans.
+    ArraySearch {
+        op: String,
+        input: Box<Expr>,
+        needle: Box<Expr>,
     },
     /// `[...bytes]` or `Array.from(bytes)` of a typed array: a fresh number array.
     TypedToArray {

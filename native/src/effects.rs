@@ -567,7 +567,7 @@ impl<'a> Effects<'a> {
                 self.assigned.insert(name);
                 self.expressions(args);
             }
-            Expr::TextFromCodes { args }
+            Expr::TextFromCodes { args, .. }
             | Expr::Extremum { args, .. }
             | Expr::MathCall { args, .. }
             | Expr::ArrayLiteral { items: args, .. }
@@ -609,6 +609,10 @@ impl<'a> Effects<'a> {
             Expr::TypedAt { input, index } => {
                 self.expression(input);
                 self.expression(index);
+            }
+            Expr::ArraySearch { input, needle, .. } => {
+                self.expression(input);
+                self.expression(needle);
             }
             Expr::ArrayFill { length, value, .. } => {
                 self.expression(length);

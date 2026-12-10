@@ -2422,6 +2422,14 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
         if (value.type === 'bigint') {
           return target.text === 'BigInt' ? value : { type: 'f64', ir: { kind: 'bigintnumber', value: value.ir } };
         }
+        if (target.text === 'Number') {
+          // ToNumber: strings by StringToNumber, booleans as 0 or 1.
+          if (value.type === 'f64') return value;
+          if (value.type === 'text') return { type: 'f64', ir: { kind: 'textop', op: 'tonumber', input: value.ir, args: [] } };
+          if (value.type === 'bool') {
+            return { type: 'f64', ir: { kind: 'conditional', test: value.ir, yes: numberIr('f64', '1'), no: numberIr('f64', '0') } };
+          }
+        }
       }
       if (ts.isPropertyAccessExpression(target) && !q(target) && target.name.text === 'decode') {
         const receiver = target.expression;
@@ -2467,9 +2475,13 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
             little: args[1]?.ir ?? { kind: 'literal', type: 'bool', value: 'false' },
             width, signed: getter[1] === 'Int' } };
         }
-        if (name === 'fromCharCode' && ts.isIdentifier(receiver) && receiver.text === 'String'
+        if ((name === 'fromCharCode' || name === 'fromCodePoint') && ts.isIdentifier(receiver) && receiver.text === 'String'
             && builtin(receiver) && args.every(arg => arg.type === 'f64')) {
-          return { type: 'text', ir: { kind: 'textfromcodes', args: args.map(arg => arg.ir) } };
+          // An invalid code point is a RangeError, which panics (as other built-in RangeErrors).
+          if (name === 'fromCodePoint' && insideCaughtBlock(node)) {
+            fail(node, 'String.fromCodePoint inside a try block with a catch clause is unsupported');
+          }
+          return { type: 'text', ir: { kind: 'textfromcodes', args: args.map(arg => arg.ir), points: name === 'fromCodePoint' } };
         }
         if (name === 'subarray') {
           let input = expression(receiver, locals);
@@ -3842,6 +3854,17 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
         if (bounds[1]) ir.end = bounds[1];
         return { type: input.type, ir };
       }
+    }
+    if (elementOf(receiverType) && ['includes', 'indexOf', 'lastIndexOf'].includes(name) && node.arguments.length === 1) {
+      // `includes` compares with SameValueZero (NaN is found), `indexOf` and `lastIndexOf` with
+      // `===`. The array is read after the argument is evaluated, as in JavaScript.
+      const input = expression(target.expression, locals);
+      const element = elementOf(input.type);
+      if (!['f64', 'bool', 'text'].includes(element)) fail(node, name + ' searches arrays of numbers, strings or booleans');
+      const needle = expression(node.arguments[0], locals);
+      if (needle.type !== element) fail(node.arguments[0], `${name} needs a ${element} argument`);
+      return { type: name === 'includes' ? 'bool' : 'f64',
+        ir: { kind: 'arraysearch', op: name.toLowerCase(), input: input.ir, needle: needle.ir } };
     }
     if (elementOf(receiverType) && name === 'slice' && node.arguments.length <= 2) {
       const input = expression(target.expression, locals);

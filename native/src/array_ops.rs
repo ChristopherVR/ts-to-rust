@@ -36,6 +36,30 @@ mod __tsr_array_ops {
     }
 
     // @end-helper
+    // @helper array_search
+    /// `items.includes(needle)` (SameValueZero: NaN finds NaN; `same_nan` is false for
+    /// values that are never NaN) and `items.indexOf(needle)` / `lastIndexOf` (strict
+    /// equality), over numbers, strings and booleans.
+    pub(super) fn includes<T: PartialEq<N>, N>(
+        items: &[T],
+        needle: N,
+        same_nan: impl Fn(&T, &N) -> bool,
+    ) -> bool {
+        items
+            .iter()
+            .any(|item| *item == needle || same_nan(item, &needle))
+    }
+
+    pub(super) fn index_of<T: PartialEq<N>, N>(items: &[T], needle: N, last: bool) -> f64 {
+        let found = if last {
+            items.iter().rposition(|item| *item == needle)
+        } else {
+            items.iter().position(|item| *item == needle)
+        };
+        found.map_or(-1.0, |index| index as f64)
+    }
+
+    // @end-helper
     // @helper array_fill
     /// `new Array(length).fill(value)`: the length must be a valid array length.
     pub(super) fn filled<T: Clone>(length: f64, value: T) -> ::std::vec::Vec<T> {

@@ -179,6 +179,28 @@ mod __tsr_text_ops {
     }
 
     // @end-helper
+    // @helper from_points
+    /// `String.fromCodePoint(...)`: UTF-16 for each code point; a value that is not an
+    /// integer from 0 to 0x10FFFF is a RangeError.
+    pub(super) fn from_points(values: &[f64]) -> Vec<u16> {
+        let mut units = Vec::with_capacity(values.len());
+        for &value in values {
+            if value.fract() != 0.0 || !(0.0..=1_114_111.0).contains(&value) {
+                panic!("RangeError: Invalid code point {value}");
+            }
+            let point = value as u32;
+            if point < 0x1_0000 {
+                units.push(point as u16);
+            } else {
+                let offset = point - 0x1_0000;
+                units.push(0xD800 + (offset >> 10) as u16);
+                units.push(0xDC00 + (offset & 0x3FF) as u16);
+            }
+        }
+        units
+    }
+
+    // @end-helper
     // @helper concat
     pub(super) fn concat(mut left: Vec<u16>, right: &[u16]) -> Vec<u16> {
         left.extend_from_slice(right);
@@ -496,6 +518,118 @@ mod __tsr_text_ops {
             }
         };
         sign * value
+    }
+
+    // @end-helper
+    // @helper to_number
+    /// `Number(text)`: ECMAScript StringToNumber. Surrounding white space is ignored, the
+    /// empty string is 0, `0x`/`0o`/`0b` integers (unsigned) round once to the nearest double,
+    /// `Infinity` takes a sign, and anything else must be a whole decimal literal (else NaN).
+    pub(super) fn to_number(text: &[u16]) -> f64 {
+        let mut start = 0;
+        let mut end = text.len();
+        while start < end && is_space(text[start]) {
+            start += 1;
+        }
+        while end > start && is_space(text[end - 1]) {
+            end -= 1;
+        }
+        let Some(body) = text[start..end]
+            .iter()
+            .map(|&unit| u8::try_from(unit).ok().filter(u8::is_ascii))
+            .collect::<Option<::std::vec::Vec<u8>>>()
+        else {
+            return f64::NAN;
+        };
+        if body.is_empty() {
+            return 0.0;
+        }
+        if body.len() > 2 && body[0] == b'0' {
+            let radix = match body[1] {
+                b'x' | b'X' => 16,
+                b'o' | b'O' => 8,
+                b'b' | b'B' => 2,
+                _ => 0,
+            };
+            if radix != 0 {
+                let Some(digits) = body[2..]
+                    .iter()
+                    .map(|&byte| char::from(byte).to_digit(radix))
+                    .collect::<Option<::std::vec::Vec<u32>>>()
+                else {
+                    return f64::NAN;
+                };
+                // The top 64 significant bits, a sticky bit for any further nonzero bit, and
+                // the count of bits below them: one rounding, to nearest even.
+                let width = radix.trailing_zeros();
+                let (mut top, mut sticky, mut shifted) = (0_u64, false, 0_i32);
+                for digit in digits {
+                    for bit in (0..width).rev() {
+                        let one = (digit >> bit) & 1 == 1;
+                        if top >> 63 == 1 {
+                            sticky |= one;
+                            shifted += 1;
+                        } else {
+                            top = (top << 1) | u64::from(one);
+                        }
+                    }
+                }
+                let value = (top | u64::from(sticky)) as f64;
+                return if shifted > 1100 {
+                    f64::INFINITY
+                } else {
+                    value * 2_f64.powi(shifted)
+                };
+            }
+        }
+        let unsigned = match body[0] {
+            b'+' | b'-' => &body[1..],
+            _ => &body[..],
+        };
+        if unsigned == b"Infinity" {
+            return if body[0] == b'-' {
+                f64::NEG_INFINITY
+            } else {
+                f64::INFINITY
+            };
+        }
+        let mut i = 0;
+        let mut digits = 0;
+        while i < unsigned.len() && unsigned[i].is_ascii_digit() {
+            i += 1;
+            digits += 1;
+        }
+        if i < unsigned.len() && unsigned[i] == b'.' {
+            i += 1;
+            while i < unsigned.len() && unsigned[i].is_ascii_digit() {
+                i += 1;
+                digits += 1;
+            }
+        }
+        if digits == 0 {
+            return f64::NAN;
+        }
+        if i < unsigned.len() && (unsigned[i] == b'e' || unsigned[i] == b'E') {
+            i += 1;
+            if i < unsigned.len() && (unsigned[i] == b'+' || unsigned[i] == b'-') {
+                i += 1;
+            }
+            let exponent = i;
+            while i < unsigned.len() && unsigned[i].is_ascii_digit() {
+                i += 1;
+            }
+            if i == exponent {
+                return f64::NAN;
+            }
+        }
+        if i != unsigned.len() {
+            return f64::NAN;
+        }
+        // A validated decimal literal: Rust's parser rounds correctly, as engines do.
+        ::core::str::from_utf8(&body)
+            .ok()
+            .and_then(|literal| literal.parse::<f64>().ok())
+            .unwrap_or(f64::NAN)
     }
 
     // @end-helper

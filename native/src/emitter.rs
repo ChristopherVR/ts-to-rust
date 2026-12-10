@@ -3681,7 +3681,13 @@ impl<'m> Emitter<'m> {
                     }
                 };
                 let arity = match op {
-                    T::Trim | T::TrimStart | T::TrimEnd | T::Upper | T::Lower | T::ParseFloat => 0,
+                    T::Trim
+                    | T::TrimStart
+                    | T::TrimEnd
+                    | T::Upper
+                    | T::Lower
+                    | T::ParseFloat
+                    | T::ToNumber => 0,
                     T::Repeat | T::Index => 1,
                     _ => 2,
                 };
@@ -3700,6 +3706,7 @@ impl<'m> Emitter<'m> {
                     T::ParseInt => &["parse_int", "text_space", "text_vec"],
                     T::ParseFloat => &["parse_float", "text_space"],
                     T::Index => &["text_index", "text_vec"],
+                    T::ToNumber => &["to_number", "text_space"],
                 };
                 if matches!(op, T::Repeat | T::PadStart | T::PadEnd)
                     && self.catches
@@ -3796,6 +3803,7 @@ impl<'m> Emitter<'m> {
                         Scalar::OptionalText,
                         format!("index_at({view}, {})", number(0, "0.0_f64")?),
                     ),
+                    T::ToNumber => (Scalar::F64, format!("to_number({view})")),
                 };
                 (ty, format!("self::{module}::{call}"))
             }
@@ -4171,6 +4179,50 @@ impl<'m> Emitter<'m> {
                     return invalid(format!("an array of {element} is unsupported"));
                 };
                 (array, format!("{map}.{method}()"))
+            }
+            Expr::ArraySearch { op, input, needle } => {
+                let ty = self.expression_type(input, scope)?;
+                let Some(element) = ty.element() else {
+                    return invalid(format!("{op} requires an array, got {ty}"));
+                };
+                let items = self.array_view(input, scope)?;
+                let (value, same_nan) = match element {
+                    Scalar::F64 => (
+                        self.expression(needle, scope)?
+                            .expect(Scalar::F64, "search value")?,
+                        "|item: &f64, needle: &f64| item.is_nan() && needle.is_nan()",
+                    ),
+                    Scalar::Bool => (
+                        self.expression(needle, scope)?
+                            .expect(Scalar::Bool, "search value")?,
+                        "|_: &bool, _: &bool| false",
+                    ),
+                    Scalar::Text => (
+                        self.text_view(needle, scope)?,
+                        "|_: &::std::vec::Vec<u16>, _: &&[u16]| false",
+                    ),
+                    _ => {
+                        return invalid(format!(
+                            "{op} searches arrays of numbers, strings or booleans"
+                        ));
+                    }
+                };
+                self.require_helpers(&["array_search"]);
+                let module = self.array_module();
+                match op.as_str() {
+                    "includes" => (
+                        Scalar::Bool,
+                        format!("self::{module}::includes({items}, {value}, {same_nan})"),
+                    ),
+                    "indexof" | "lastindexof" => (
+                        Scalar::F64,
+                        format!(
+                            "self::{module}::index_of({items}, {value}, {})",
+                            op == "lastindexof"
+                        ),
+                    ),
+                    _ => return invalid(format!("unknown array search {op}")),
+                }
             }
             Expr::Diverge { value, ty } => {
                 let fallible = match &**value {
@@ -5364,13 +5416,14 @@ impl<'m> Emitter<'m> {
                     format!("self::{module}::rejoin({input}, {separator}, {replacement})"),
                 )
             }
-            Expr::TextFromCodes { args } => {
-                self.require_helpers(&["from_codes", "text_vec"]);
+            Expr::TextFromCodes { args, points } => {
+                let helper = if *points { "from_points" } else { "from_codes" };
+                self.require_helpers(&[helper, "text_vec"]);
                 let args = self.numeric_arguments(args, scope)?;
                 let module = self.text_module();
                 (
                     Scalar::Text,
-                    format!("self::{module}::from_codes(&[{}])", args.join(", ")),
+                    format!("self::{module}::{helper}(&[{}])", args.join(", ")),
                 )
             }
             Expr::TextConcat { left, right } => {
