@@ -398,6 +398,7 @@ impl<'a> Effects<'a> {
             }
             Expr::Binary { left, right, .. }
             | Expr::Pow { left, right }
+            | Expr::Choose { left, right, .. }
             | Expr::TextConcat { left, right }
             | Expr::ByteCompare { left, right, .. }
             | Expr::ByteFallback { left, right }

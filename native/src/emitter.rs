@@ -4508,10 +4508,40 @@ impl<'m> Emitter<'m> {
                          else {{ let {floor} = {number}.floor(); \
                          if {number} - {floor} < 0.5 {{ {floor} }} else {{ {floor} + 1.0 }} }} }}"
                     )
+                } else if *name == Math::Sign {
+                    // `signum` gives 1 for +0 and -1 for -0; JavaScript keeps the zero.
+                    let number = self.fresh_pattern_name("__tsr_sign_number");
+                    format!(
+                        "{{ let {number}: f64 = {arg}; if {number} == 0.0 || {number}.is_nan() {{ {number} }} else {{ {number}.signum() }} }}"
+                    )
                 } else {
                     format!("({arg}).{name}()")
                 };
                 (Scalar::F64, rust)
+            }
+            Expr::Choose { and, left, right } => {
+                let first = self.expression(left, scope)?;
+                let other = self
+                    .expression(right, scope)?
+                    .expect(first.ty, "logical operand")?;
+                let value = self.fresh_pattern_name("__tsr_choice");
+                let truthy = match first.ty {
+                    Scalar::F64 => format!("{value} != 0.0 && !{value}.is_nan()"),
+                    Scalar::Text => format!("!{value}.is_empty()"),
+                    _ => return invalid("|| and && values need numbers or strings"),
+                };
+                let (yes, no) = if *and {
+                    (other, value.clone())
+                } else {
+                    (value.clone(), other)
+                };
+                (
+                    first.ty,
+                    format!(
+                        "{{ let {value} = {}; if {truthy} {{ {yes} }} else {{ {no} }} }}",
+                        first.rust
+                    ),
+                )
             }
             Expr::Pow { left, right } => {
                 let base = self
@@ -4590,9 +4620,9 @@ fn independent(expr: &Expr, name: &str) -> bool {
         | Expr::Some { value }
         | Expr::Math { value, .. }
         | Expr::Field { input: value, .. } => independent(value, name),
-        Expr::Binary { left, right, .. } | Expr::Pow { left, right } => {
-            independent(left, name) && independent(right, name)
-        }
+        Expr::Binary { left, right, .. }
+        | Expr::Pow { left, right }
+        | Expr::Choose { left, right, .. } => independent(left, name) && independent(right, name),
         Expr::Conditional { test, yes, no } => {
             independent(test, name) && independent(yes, name) && independent(no, name)
         }

@@ -21,7 +21,7 @@ const bitwise = new Map([[K.AmpersandToken, '&'], [K.BarToken, '|'], [K.CaretTok
   [K.GreaterThanGreaterThanGreaterThanToken, '>>>']]);
 const strictEquality = new Map([[K.EqualsEqualsEqualsToken, '==='], [K.ExclamationEqualsEqualsToken, '!==']]);
 const logical = new Map([[K.AmpersandAmpersandToken, '&&'], [K.BarBarToken, '||']]);
-const mathMethods = new Set(['floor', 'ceil', 'abs', 'sqrt', 'trunc', 'round']);
+const mathMethods = new Set(['floor', 'ceil', 'abs', 'sqrt', 'trunc', 'round', 'sign']);
 const decoderLabels = new Map([['utf-8', 'utf8'], ['utf-16le', 'utf16le'], ['utf-16be', 'utf16be']]);
 const extrema = new Set(['min', 'max']);
 const commonJsWrapperBindings = new Set(['exports', 'module', 'require', '__filename', '__dirname', 'Object']);
@@ -419,6 +419,17 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
           && !checker.getIndexInfosOfType(part).length && !part.getCallSignatures().length)) {
         const value = typeSubst.get(parameters[0]);
         return value && (definedOf(value) ?? value);
+      }
+      // A branded primitive (`number & { readonly [brand]: 'twips' }`): the object part exists
+      // only for the checker, so at run time the value is the primitive itself.
+      const primitives = type.types.filter(part => part.flags & (F.NumberLike | F.StringLike | F.BooleanLike));
+      const brands = type.types.filter(part => !primitives.includes(part));
+      if (primitives.length && brands.every(part => part.flags & F.Object && !part.getCallSignatures().length
+          && !part.getConstructSignatures().length && !checker.getIndexInfosOfType(part).length
+          && checker.getPropertiesOfType(part).every(property => !(property.flags & (ts.SymbolFlags.Method | ts.SymbolFlags.Accessor))))) {
+        const values = new Set(primitives.map(part => part.flags & F.BooleanLike ? 'bool' : valueType(part)));
+        const [only] = values;
+        return values.size === 1 && only ? only : undefined;
       }
       return undefined;
     }
@@ -848,6 +859,8 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
         if (!statement.isTypeOnly && module.fileName.endsWith('.cts')) moduleBindingName(statement.name);
         continue;
       }
+      // `declare const brand: unique symbol;` and other ambient declarations have no run-time value.
+      if (ts.isVariableStatement(statement) && statement.modifiers?.some(modifier => modifier.kind === K.DeclareKeyword)) continue;
       if (ts.isImportDeclaration(statement) || ts.isExportAssignment(statement)
           || ts.isExportDeclaration(statement) || typeOnlyStatement(statement)) continue;
       if (ts.isVariableStatement(statement)) {
@@ -1512,6 +1525,10 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
         }
         return pair(left, right, left.type, strictEquality.get(operator), 'bool');
       }
+      if (logical.has(operator) && left.type === right.type && (left.type === 'f64' || left.type === 'text')) {
+        // `n || 0`, `s || 'default'`: the right side runs only when the left does not decide.
+        return { type: left.type, ir: { kind: 'choose', and: operator === K.AmpersandAmpersandToken, left: left.ir, right: right.ir } };
+      }
       if (logical.has(operator)) return pair(left, right, 'bool', logical.get(operator));
       if (operator === K.InKeyword && left.type === 'text' && dictOf(right.type)) {
         // `in` also finds the names every object inherits from Object.prototype.
@@ -1535,7 +1552,11 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
       return { type, ir: { kind: 'conditional', test: test.ir, yes: coerce(yes, type, node.whenTrue), no: coerce(no, type, node.whenFalse) } };
     }
     if (ts.isCallExpression(node)) {
-      if (q(node) || node.typeArguments) fail(node, 'optional and generic calls are not supported');
+      // Explicit type arguments are fine for a generic module function: instances follow the
+      // checker's resolved signature.
+      if (q(node) || node.typeArguments && !funcs.get(targetSymbol(node.expression))?.generic) {
+        fail(node, 'optional and generic calls are not supported');
+      }
       const target = node.expression;
       if (ts.isPropertyAccessExpression(target) && !q(target) && target.name.text === 'decode') {
         const receiver = target.expression;

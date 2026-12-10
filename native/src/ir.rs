@@ -408,6 +408,13 @@ pub(crate) enum Expr {
         op: Extremum,
         args: Vec<Expr>,
     },
+    /// `left || right` (or `left && right` when `and`) of two numbers or two strings, as a
+    /// value: the left side when it is truthy (falsy for `&&`), else the right side.
+    Choose {
+        and: bool,
+        left: Box<Expr>,
+        right: Box<Expr>,
+    },
     /// `left ** right` and `Math.pow(left, right)`: IEEE `pow` with ECMAScript's NaN cases.
     Pow {
         left: Box<Expr>,
@@ -866,7 +873,7 @@ printable!(Assign {
     Set => "=", Add => "+=", Sub => "-=", Mul => "*=", Div => "/=", Rem => "%=",
     BitAnd => "&=", BitOr => "|=", BitXor => "^=", Shl => "<<=", Shr => ">>=", UShr => ">>>=",
 });
-printable!(Math { Abs => "abs", Ceil => "ceil", Floor => "floor", Sqrt => "sqrt", Trunc => "trunc", Round => "round" });
+printable!(Math { Abs => "abs", Ceil => "ceil", Floor => "floor", Sqrt => "sqrt", Trunc => "trunc", Round => "round", Sign => "sign" });
 
 impl Binary {
     /// JavaScript integer operators: both operands go through ToInt32 (ToUint32 for the left
