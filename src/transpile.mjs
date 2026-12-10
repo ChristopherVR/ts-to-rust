@@ -371,6 +371,14 @@ export function analyzeSource(source, program, project, { allowPackages = [] } =
     // Shared module data never changes, so the emitter copies it instead.
     if (symbols.get(canonical(symbol))?.data) return value;
     const declaration = symbol?.valueDeclaration;
+    if (declaration && ts.isParameter(declaration) && declaration.parent === currentFunction) {
+      // A borrowed parameter copied into a value: unobservable only when every caller passes a
+      // fresh value or module data, which the call sites check once all bodies are lowered.
+      const index = currentFunction.parameters.indexOf(declaration);
+      if (!escaping.has(currentFunction)) escaping.set(currentFunction, new Set());
+      escaping.get(currentFunction).add(index);
+      return { type: value.type, ir: { kind: 'copy', name: value.ir.name } };
+    }
     if (!declaration || ts.isParameter(declaration)) {
       fail(node, 'a borrowed array parameter cannot be stored in a value; build a local array');
     }
@@ -443,6 +451,22 @@ export function analyzeSource(source, program, project, { allowPackages = [] } =
     return Boolean(type.flags & empty) || (type.isUnion() && type.types.some(part => part.flags & empty));
   }
 
+  // Syntactically side-effect free: literals, reads, and operators over them.
+  function isPure(node) {
+    node = stripAssertions(node);
+    if (ts.isIdentifier(node) || ts.isLiteralExpression(node) || node.kind === K.TrueKeyword
+        || node.kind === K.FalseKeyword || node.kind === K.NullKeyword) return true;
+    if (ts.isPropertyAccessExpression(node)) return isPure(node.expression);
+    if (ts.isNonNullExpression(node)) return isPure(node.expression);
+    if (ts.isPrefixUnaryExpression(node)) {
+      return node.operator !== K.PlusPlusToken && node.operator !== K.MinusMinusToken && isPure(node.operand);
+    }
+    if (ts.isBinaryExpression(node)) {
+      return !ts.isAssignmentOperator(node.operatorToken.kind) && isPure(node.left) && isPure(node.right);
+    }
+    return false;
+  }
+
   function stripParens(node) {
     while (ts.isParenthesizedExpression(node)) node = node.expression;
     return node;
@@ -488,7 +512,7 @@ export function analyzeSource(source, program, project, { allowPackages = [] } =
     const name = moduleBindingName(nameNode);
     const binding = {
       name: module === source ? name : '__tsr_m' + moduleIndex + '_' + name,
-      module, params, defaults, exported, result,
+      module, params, defaults, exported, result, declaration: implementation,
       optional: params.map((type, index) => defaults[index]
         || Boolean(definedOf(type)) && params.slice(index).every(later => definedOf(later))),
     };
@@ -746,33 +770,96 @@ export function analyzeSource(source, program, project, { allowPackages = [] } =
       if (!recordOf(type)) type = valueType(checker.getTypeAtLocation(node));
       const fields = recordFields(type);
       if (!fields) fail(node, 'object literal does not have a supported record type');
-      const given = new Map();
-      for (const property of node.properties) {
-        if (!(ts.isPropertyAssignment(property) || ts.isShorthandPropertyAssignment(property))
-            || !(ts.isIdentifier(property.name) || ts.isStringLiteral(property.name))) {
-          fail(property, 'object literals support plain and shorthand properties only');
-        }
-        if (given.has(property.name.text)) fail(property, 'repeated property');
-        given.set(property.name.text, property);
-      }
-      const values = fields.map(field => {
-        const property = given.get(field.name);
-        given.delete(field.name);
-        if (!property) {
-          if (definedOf(field.type)) return { kind: 'undefined', type: field.type };
-          fail(node, 'missing property ' + field.name);
-        }
+      const fieldOf = name => fields.find(field => field.name === name);
+      // Each field's value so far, composed in source order (spreads included).
+      const current = new Map();
+      const assign = (name, value, property) => {
+        const previous = current.get(name);
+        if (previous && !previous.pure) fail(property, 'a property value that is later overwritten must be side-effect free');
+        current.set(name, value);
+      };
+      const plainValue = property => {
         if (ts.isShorthandPropertyAssignment(property)) {
           // `{ name }` names the property; the value is the binding the checker resolves.
           const symbol = checker.getShorthandAssignmentValueSymbol(property);
           const local = symbol && locals.get(symbol);
           if (!local) fail(property, 'shorthand property must name a local binding');
-          const value = { type: local.type, ir: { kind: 'variable', name: local.name } };
-          return coerce(owned(value, property.name, symbol), field.type, property);
+          const narrowed = definedOf(local.type) && !mayBeEmpty(checker.getTypeAtLocation(property.name))
+            ? { type: definedOf(local.type), ir: { kind: 'unwrap', value: { kind: 'variable', name: local.name } } }
+            : { type: local.type, ir: { kind: 'variable', name: local.name } };
+          return { value: owned(narrowed, property.name, symbol), pure: true };
         }
-        return coerce(owned(expression(property.initializer, locals), property.initializer), field.type, property);
+        return { value: owned(expression(property.initializer, locals), property.initializer), pure: isPure(property.initializer) };
+      };
+      const plainName = property => {
+        if (!(ts.isPropertyAssignment(property) || ts.isShorthandPropertyAssignment(property))
+            || !(ts.isIdentifier(property.name) || ts.isStringLiteral(property.name))) {
+          fail(property, 'object literals support plain, shorthand and spread properties only');
+        }
+        return property.name.text;
+      };
+      const seen = new Set();
+      for (const property of node.properties) {
+        if (ts.isSpreadAssignment(property)) {
+          const spread = stripAssertions(property.expression);
+          if (ts.isConditionalExpression(spread)) {
+            // `...(test ? { a } : {})`: each field the branches name takes the branch's value.
+            const branches = [stripAssertions(spread.whenTrue), stripAssertions(spread.whenFalse)];
+            if (!branches.every(ts.isObjectLiteralExpression) || !isPure(spread.condition)) {
+              fail(spread, 'conditional spreads need object literal branches and a side-effect-free test');
+            }
+            const test = condition(spread.condition, locals);
+            if (test.type !== 'bool') fail(spread.condition, 'conditional spread requires a boolean test');
+            const named = new Set(branches.flatMap(branch => branch.properties.map(plainName)));
+            for (const name of named) {
+              const field = fieldOf(name);
+              if (!field) fail(property, 'property is not part of the record type: ' + name);
+              const pick = branch => {
+                const found = branch.properties.find(candidate => plainName(candidate) === name);
+                if (found) return coerce(plainValue(found).value, field.type, found);
+                const previous = current.get(name);
+                if (previous) return previous.ir;
+                if (definedOf(field.type)) return { kind: 'undefined', type: field.type };
+                fail(property, 'missing property ' + name);
+              };
+              const [yes, no] = [pick(branches[0]), pick(branches[1])];
+              current.set(name, { ir: { kind: 'conditional', test: test.ir, yes, no }, pure: false });
+            }
+            continue;
+          }
+          if (!isPure(spread)) fail(spread, 'spread source must be a side-effect-free read');
+          const input = expression(spread, locals);
+          const sourceFields = recordFields(input.type);
+          if (!sourceFields) fail(spread, 'only records can be spread into a record');
+          for (const sourceField of sourceFields) {
+            const field = fieldOf(sourceField.name);
+            if (!field) continue;
+            const read = { type: sourceField.type, ir: { kind: 'field', input: input.ir, name: sourceField.name } };
+            const previous = current.get(field.name);
+            if (definedOf(sourceField.type) && previous) {
+              // An absent optional source field leaves the earlier value in place.
+              const fallback = { kind: 'bytefallback', left: read.ir, right: previous.ir };
+              current.set(field.name, { ir: fallback, pure: previous.pure });
+            } else {
+              assign(field.name, { ir: coerce(read, field.type, spread), pure: true }, property);
+            }
+          }
+          continue;
+        }
+        const name = plainName(property);
+        if (seen.has(name) && !ts.isSpreadAssignment(property)) fail(property, 'repeated property');
+        seen.add(name);
+        const field = fieldOf(name);
+        if (!field) fail(property, 'property is not part of the record type');
+        const { value, pure } = plainValue(property);
+        assign(name, { ir: coerce(value, field.type, property), pure }, property);
+      }
+      const values = fields.map(field => {
+        const value = current.get(field.name);
+        if (value) return value.ir;
+        if (definedOf(field.type)) return { kind: 'undefined', type: field.type };
+        fail(node, 'missing property ' + field.name);
       });
-      if (given.size) fail([...given.values()][0], 'property is not part of the record type');
       return { type, ir: { kind: 'recordliteral', type, fields: values } };
     }
     if (ts.isPropertyAccessExpression(node) && !node.questionDotToken
@@ -966,8 +1053,18 @@ export function analyzeSource(source, program, project, { allowPackages = [] } =
       const args = node.arguments.map(arg => expression(arg, locals));
       const fn = funcs.get(targetSymbol(target));
       if (fn && args.length <= fn.params.length && fn.params.every((_, index) => index < args.length || fn.optional[index])) {
-        const ir = fn.params.map((type, index) => index < args.length
-          ? coerce(args[index], type, node.arguments[index]) : { kind: 'undefined', type });
+        const ir = fn.params.map((type, index) => {
+          if (index >= args.length) return { kind: 'undefined', type };
+          const argument = node.arguments[index];
+          if (isCollection(definedOf(type) ?? type)) {
+            if (definedOf(type) || fn.optional[index]) {
+              // An optional collection parameter is passed by value: the callee owns it.
+              return coerce(owned(args[index], argument), type, argument);
+            }
+            escapingChecks.push({ declaration: fn.declaration, index, node: argument });
+          }
+          return coerce(args[index], type, argument);
+        });
         return { type: fn.result, ir: { kind: 'call', name: fn.name, args: ir } };
       }
       if (ts.isPropertyAccessExpression(target) && !target.questionDotToken) {
@@ -1634,6 +1731,9 @@ export function analyzeSource(source, program, project, { allowPackages = [] } =
   // Per function: arrays that `push` mutates (and so need `mut`), and arrays being iterated.
   let pushedArrays = new Set();
   let currentFunction;
+  // Parameters each function copies into values, and the call arguments that reach them.
+  const escaping = new Map();
+  const escapingChecks = [];
   const usedData = new Set();
   const iterating = new Set();
   function emitConstant(name, binding, exported) {
@@ -1753,6 +1853,17 @@ export function analyzeSource(source, program, project, { allowPackages = [] } =
     }
   }
   if (!exposed.size) fail(source, 'input must contain at least one supported export; refusing empty output');
+  for (const check of escapingChecks) {
+    if (!escaping.get(check.declaration)?.has(check.index)) continue;
+    let argument = stripAssertions(check.node);
+    const data = ts.isIdentifier(argument) && symbols.get(canonical(checker.getSymbolAtLocation(argument)))?.data;
+    const fresh = ts.isArrayLiteralExpression(argument) || ts.isObjectLiteralExpression(argument)
+      || ts.isCallExpression(argument) || ts.isNewExpression(argument);
+    if (!fresh && !data) {
+      fail(check.node, 'the callee keeps a copy of this array or dictionary, which JavaScript would share; pass a fresh value');
+    }
+  }
+
   // Only records the emitted code names, directly or through other records' fields.
   const named = text => [...text.matchAll(/record<([A-Za-z0-9]+)>/gu)].map(match => match[1]);
   const reachable = new Set(named(JSON.stringify(emitted)));

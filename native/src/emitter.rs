@@ -1687,6 +1687,21 @@ impl<'m> Emitter<'m> {
                     (array, format!("{dict}.values()"))
                 }
             }
+            Expr::Copy { name } => {
+                let Some(local) = scope.get(name) else {
+                    return invalid(format!("unknown parameter {name:?}"));
+                };
+                if !local.borrowed || !local.ty.is_collection() {
+                    return invalid("copy requires a borrowed array or dictionary parameter");
+                }
+                let emitted = self.emitted_name(name, scope);
+                let method = if local.ty.element().is_some() {
+                    "to_vec"
+                } else {
+                    "clone"
+                };
+                (local.ty, format!("{emitted}.{method}()"))
+            }
             Expr::Move { name } => {
                 let Some(local) = scope.get(name).filter(|local| !local.borrowed) else {
                     return invalid(format!("only an owned local can be moved: {name}"));
@@ -2560,7 +2575,8 @@ pub mod __tsr_error {
 fn is_fresh(value: &Expr) -> bool {
     matches!(
         value,
-        Expr::ArrayLiteral { .. }
+        Expr::Copy { .. }
+            | Expr::ArrayLiteral { .. }
             | Expr::ArraySlice { .. }
             | Expr::DictLiteral { .. }
             | Expr::DictKeys { .. }

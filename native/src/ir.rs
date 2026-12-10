@@ -400,6 +400,10 @@ pub(crate) enum Expr {
     DictValues {
         input: Box<Expr>,
     },
+    /// A copy of a borrowed array or dictionary parameter (callers pass fresh values).
+    Copy {
+        name: String,
+    },
     /// The last use of an owned local array, moved into a value such as a record field.
     Move {
         name: String,
