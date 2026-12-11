@@ -1577,6 +1577,60 @@ test('string match with a non-global regular expression matches JavaScript', asy
   } }], "import { run } from 'matching';\nexport function main(): string { return run('x<?xml 10-20 here') + ',' + run('Hello') + ',' + run('42'); }\n", ['--compile-package', 'matching']);
 });
 
+// A catch binding narrowed by `instanceof` to a class extending Error is an instance of it:
+// passed on (as xmldom passes it to `fatalError` as the cause) and read through its fields.
+test('caught errors narrowed by instanceof and passed on match JavaScript', async t => {
+  await matchesNode(t, [{ caught: {
+    'package.json': JSON.stringify({ name: 'caught', version: '1.0.0', main: 'index.js', types: 'index.d.ts' }),
+    'index.d.ts': "export declare function run(n: number): string;\n",
+    'index.js': [
+      "'use strict';",
+      'function extendError(constructor) {',
+      '\tconstructor.prototype = Object.create(Error.prototype, {',
+      '\t\tconstructor: { value: constructor },',
+      '\t\tname: { value: constructor.name, enumerable: true },',
+      '\t});',
+      '}',
+      'function Oops(message) {',
+      '\tthis.message = message;',
+      '}',
+      'extendError(Oops);',
+      'function Wrapped(message, cause) {',
+      '\tthis.message = message;',
+      '\tthis.cause = cause;',
+      '}',
+      'extendError(Wrapped);',
+      'function risky(n) {',
+      "\tif (n > 1) throw new Oops('too big ' + n);",
+      "\tif (n < 0) throw new Error('negative');",
+      '\treturn n;',
+      '}',
+      'function fatal(message, cause) {',
+      '\tthrow new Wrapped(message, cause);',
+      '}',
+      'function step(n) {',
+      '\ttry {',
+      "\t\treturn 'ok ' + risky(n);",
+      '\t} catch (e) {',
+      '\t\tif (e instanceof Oops) {',
+      "\t\t\treturn fatal('wrapped: ' + e.message, e);",
+      '\t\t}',
+      "\t\treturn 'other ' + String(e);",
+      '\t}',
+      '}',
+      'function run(n) {',
+      '\ttry {',
+      '\t\treturn step(n);',
+      '\t} catch (w) {',
+      "\t\tif (w instanceof Wrapped) return w.message + ' / ' + w.cause.message;",
+      '\t\tthrow w;',
+      '\t}',
+      '}',
+      'exports.run = run;',
+    ].join('\n'),
+  } }], "import { run } from 'caught';\nexport function main(): string { return run(1) + ',' + run(5) + ',' + run(-1); }\n", ['--compile-package', 'caught']);
+});
+
 // A property every class sets to its own constant tells the classes apart: comparing it
 // narrows to the matching classes (`item.kind === LEAF` also tests `instanceof`, and a guard
 // function testing it is a type predicate). Calls of function values drop arguments no
@@ -1660,7 +1714,7 @@ test('xmldom DOMParser parses and serializes OOXML parts like Node', async t => 
   write('entry.ts', source);
   const result = compile('--compile-package', '@xmldom/xmldom');
   if (result.status !== 0) {
-    assert.match(result.stderr, /xmldom[\\/]lib[\\/]sax\.js:262:\d+: TS2345: Argument of type 'DOMException'/u);
+    assert.match(result.stderr, /xmldom[\\/]lib[\\/]sax\.js:531:\d+: TS18048: 'currentNSMap' is possibly 'undefined'/u);
     return;
   }
   await matchesNode(t, [{ installed: '@xmldom/xmldom' }], source, ['--compile-package', '@xmldom/xmldom']);

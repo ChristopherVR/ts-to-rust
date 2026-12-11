@@ -1653,6 +1653,8 @@ export function inferTypes(model, { seeds, imported, recordClasses = new Map(), 
       const info = model.classOfIdentifier(strip(condition.right));
       if (!info) return list;
       if (!truth) return list.filter(fact => !(fact.startsWith('class:') && chain(classByOrder.get(Number(fact.slice(6)))).includes(info)));
+      // A catch binding (any thrown value) that is an instance of the class.
+      if (ref.symbol?.valueDeclaration && ts.isCatchClause(ref.symbol.valueDeclaration.parent)) return ['class:' + info.order];
       const kept = [];
       for (const fact of list) {
         if (!fact.startsWith('class:')) continue;
@@ -1733,8 +1735,9 @@ export function inferTypes(model, { seeds, imported, recordClasses = new Map(), 
     return found;
   }
   function narrow(node, list) {
-    if (!list.length) return list;
     const ref = refOf(node);
+    // (A catch binding has no facts of its own: only `instanceof` tells what it holds.)
+    if (!list.length && !(ref?.symbol?.valueDeclaration && ts.isCatchClause(ref.symbol.valueDeclaration.parent))) return list;
     if (!ref) return list;
     if (ref.symbol && changedByClosure(ref.symbol)) return list;
     let dereferenced = false;
@@ -2774,6 +2777,11 @@ export function inferTypes(model, { seeds, imported, recordClasses = new Map(), 
     if (ts.isReturnStatement(statement) || ts.isThrowStatement(statement)) return true;
     if (ts.isBlock(statement)) return endsAbruptly(statement.statements.at(-1));
     if (ts.isIfStatement(statement)) return endsAbruptly(statement.thenStatement) && endsAbruptly(statement.elseStatement);
+    // A `try` whose `finally` ends abruptly, or whose block and `catch` block both do.
+    if (ts.isTryStatement(statement)) {
+      return endsAbruptly(statement.finallyBlock)
+        || endsAbruptly(statement.tryBlock) && (!statement.catchClause || endsAbruptly(statement.catchClause.block));
+    }
     // A loop whose condition is `true` (or missing) and that no `break` leaves never completes.
     if (ts.isWhileStatement(statement) || ts.isDoStatement(statement) || ts.isForStatement(statement)) {
       const condition = ts.isForStatement(statement) ? statement.condition : statement.expression;
