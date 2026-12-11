@@ -83,3 +83,23 @@ export function manualNext(): string {
   const first = a.done ? -1 : a.value;
   return a.done + ',' + b.done + ',' + c.done + ' ' + first;
 }
+
+// Collection iterators used as objects (over copies: nothing changes the collections).
+export function collectionIterators(): string {
+  const counts = new Map<string, number>([['a', 1], ['b', 2]]);
+  const keys = counts.keys();
+  const values = counts.values();
+  const tags = new Set(['x', 'y']);
+  const tagIt = tags.values();
+  const list = [5, 6, 7];
+  const items = list.values();
+  const indexes = list.keys();
+  const parts: string[] = [];
+  for (let k = keys.next(); !k.done; k = keys.next()) parts.push(k.value);
+  parts.push(String([...values].join('+')));
+  parts.push(String(tagIt.next().value));
+  parts.push([...items].join(';'));
+  indexes.next();
+  for (const i of indexes) parts.push('i' + i);
+  return parts.join(',');
+}

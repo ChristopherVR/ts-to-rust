@@ -400,6 +400,8 @@ export function createGeneratorLowering(ctx) {
       const callee = node.expression;
       const called = ctx.stripParens(callee);
       if (ts.isFunctionExpression(called) && called.asteriskToken) return immediate(node, called, locals);
+      const collection = collectionIterator(node, locals);
+      if (collection) return collection;
       if (ts.isPropertyAccessExpression(callee) && !callee.questionDotToken && !node.questionDotToken
           && ['next', 'return', 'throw'].includes(callee.name.text)) {
         const receiverType = ctx.typeAt(callee.expression);
@@ -567,6 +569,33 @@ export function createGeneratorLowering(ctx) {
       ir.value = ctx.coerce(ctx.owned(ctx.expression(arg, locals), arg), target, arg);
     }
     return { type, ir };
+  }
+
+  // `array.values()`, `array.keys()`, `map.keys()`, `map.values()`, `set.values()` as iterator
+  // objects (outside for...of and spread, which read them directly): an iterator over a copy
+  // of the values, exact only while nothing can change the collection (JavaScript's iterators
+  // see changes made while they are alive). Undefined for other calls.
+  function collectionIterator(node, locals) {
+    const callee = node.expression;
+    if (!ts.isPropertyAccessExpression(callee) || callee.questionDotToken || node.questionDotToken || node.arguments.length
+        || !['keys', 'values', 'entries'].includes(callee.name.text)) return undefined;
+    const method = callee.name.text;
+    const receiver = ctx.valueType(ctx.typeAt(callee.expression));
+    let array;
+    if (ctx.collectionType(callee.expression)) {
+      if (method === 'entries') fail(node, '[key, value] entry iterators of a Map or Set are unsupported; iterate with for...of instead');
+      array = ctx.iterableArray(node, locals);
+    } else if (ctx.elementOf(receiver)) {
+      if (method === 'entries') fail(node, '[index, value] entry iterators of an array are unsupported; iterate with for...of instead');
+      const input = ctx.expression(callee.expression, locals);
+      array = method === 'values' ? input
+        : { type: 'array<f64>', ir: { kind: 'arrayrange', length: { kind: 'arraylength', input: input.ir } } };
+    } else return undefined;
+    checkCopied(callee.expression, `a ${method}() iterator`);
+    const type = generatorType({ yields: ctx.elementOf(array.type) });
+    const expected = ctx.valueType(ctx.typeAt(node));
+    if (expected !== type) fail(node, `unsupported iterator type: ${checker.typeToString(ctx.typeAt(node))}`);
+    return { type, ir: { kind: 'genfromarray', input: array.ir } };
   }
 
   // An iterator operand: a generator object, or `map.keys()` / `map.values()` / `set.values()`

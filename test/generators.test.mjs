@@ -26,7 +26,7 @@ test('the generator protocol matches Node', async t => {
 // Iterator objects written by hand, and collection iterators used outside for...of.
 test('hand-written iterators match Node', async t => {
   const source = readFileSync(new URL('./fixtures/iterators.ts', import.meta.url), 'utf8');
-  await compareStrings(t, source, ['forOfHandWritten', 'spreadHandWritten', 'iterableObjects', 'manualNext']);
+  await compareStrings(t, source, ['forOfHandWritten', 'spreadHandWritten', 'iterableObjects', 'manualNext', 'collectionIterators']);
 });
 
 // A generator object is a Send + Sync handle: it can move to another thread and resume there.
@@ -90,6 +90,10 @@ test('generator features outside the supported subset fail at conversion', async
     ['an iterator result whose value has effects', 'let n = 0;\nclass It { next(): IteratorResult<number> { return { value: n++, done: n > 3 }; }\n'
       + '[Symbol.iterator](): It { return this; } }\nexport function f(): number { return [...new It()].length; }',
     /an iterator result value must be a name or a literal/u],
+    ['an iterator over an array changed later', 'export function f(): number { const xs = [1]; const it = xs.values(); xs.push(2); return [...it].length; }',
+      /a values\(\) iterator keeps a copy of xs, which changes later/u],
+    ['entries() as an iterator object', 'export function f(): number { const it = [1].entries(); return [...it].length; }',
+      /entry iterators of an array are unsupported/u],
     ['an immediately called generator with arguments', 'export function f(): number { return [...(function* (n: number) { yield n; })(1)].length; }',
       /must be anonymous and take no arguments/u],
   ]);
