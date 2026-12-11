@@ -312,6 +312,13 @@ mod __tsr_text_ops {
     // @end-helper
     // @helper trim
     pub(super) fn trim(text: &[u16], start: bool, end: bool) -> Vec<u16> {
+        trimmed(text, start, end).to_vec()
+    }
+
+    // @end-helper
+    // @helper trimmed
+    /// The part of `text` that `trim` / `trimStart` / `trimEnd` keeps, borrowed.
+    pub(super) fn trimmed(text: &[u16], start: bool, end: bool) -> &[u16] {
         let mut from = 0;
         let mut to = text.len();
         if start {
@@ -324,7 +331,7 @@ mod __tsr_text_ops {
                 to -= 1;
             }
         }
-        text[from..to].to_vec()
+        &text[from..to]
     }
 
     // @end-helper

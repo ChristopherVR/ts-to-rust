@@ -224,6 +224,25 @@ pub mod __tsr_map {
             }
         }
 
+        /// `map.set(key, f(map.get(key)))` with one lookup: `value` gets the current value
+        /// (None for a new key, which is copied and added last).
+        pub fn update_ref(&mut self, key: &K::Query, value: impl FnOnce(Option<V>) -> V)
+        where
+            K::Query: ::std::borrow::ToOwned<Owned = K>,
+        {
+            match K::find(&self.index, key) {
+                Some(position) => {
+                    if let Some(entry) = self.entries[position].as_mut() {
+                        entry.1 = value(Some(entry.1.clone()));
+                    }
+                }
+                None => {
+                    let value = value(None);
+                    self.set(key.to_owned(), value);
+                }
+            }
+        }
+
         pub fn delete(&mut self, key: &K::Query) -> bool {
             let Some(position) = K::take(&mut self.index, key) else {
                 return false;
