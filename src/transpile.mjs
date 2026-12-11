@@ -2181,6 +2181,14 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
       const chained = optionalChain(node, locals);
       if (chained) return chained;
     }
+    if (settledLogical.has(node)) {
+      // `(o.f ??= v)` whose statements already ran (see `logicalAssignment`): the field, now set.
+      const left = stripParens(node.left);
+      const member = memberAt(left);
+      const read = { kind: 'load', target: fieldTarget(left, member, locals) };
+      if (nullishOf(member.type)) return { type: nullishOf(member.type), ir: { kind: 'unwrap', value: { kind: 'unwrap', value: read } } };
+      return definedOf(member.type) ? { type: definedOf(member.type), ir: { kind: 'unwrap', value: read } } : { type: member.type, ir: read };
+    }
     const js = interop.expression(node, locals) ?? host.expression(node, locals);
     if (js) return js;
     const date = dateExpression(node, locals);
@@ -5968,6 +5976,9 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
     if (scope !== ts.NodeFlags.Const && scope !== ts.NodeFlags.Let) fail(list, 'only const or let local declarations are supported');
     const mutable = scope === ts.NodeFlags.Let;
     return list.declarations.flatMap(decl => {
+      // `const b = (o.f ??= v)`: the assignment, then the declaration reading the field.
+      const settled = decl.initializer ? settleLogical(decl.initializer, locals) : [];
+      if (settled.length) return [...settled, ...declarationsIr({ ...list, flags: list.flags, declarations: [decl] }, locals)];
       if (!decl.initializer && mutable && ts.isIdentifier(decl.name)) {
         // `let x: T;`: TypeScript proves `x` is assigned before any read unless `T` admits
         // `undefined`, in which case it starts as `undefined`.
@@ -7289,30 +7300,88 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
   // `o['f'] op= v`, `o[key] op= v` (a key typed as a union of field names), `o[key]++`, of an
   // object whose fields change (see `findSharedRecords`): the field the key names, through the
   // class member machinery. The key and value are evaluated once, before the field is chosen.
+  // `o.f ??= v` of a field of an object (a class instance or a record whose fields change) held
+  // by a name: `if (o.f === undefined) o.f = v` (`null` too for a field that may hold it). Its
+  // value as an expression (`const b = (o.f ??= {})`, `(o.f ??= {})[k] = x`) is read after these
+  // statements run: the caller emits them first and marks the node settled.
+  const settledLogical = new Set();
+  function logicalAssignment(node, locals) {
+    node = stripParens(node);
+    if (!ts.isBinaryExpression(node) || node.operatorToken.kind !== K.QuestionQuestionEqualsToken
+        || settledLogical.has(node)) return undefined;
+    const left = stripParens(node.left);
+    if (!ts.isPropertyAccessExpression(left) || q(left) || !isPure(left.expression)) return undefined;
+    const member = memberAt(left);
+    if (!member || member.kind !== 'field') return undefined;
+    // The field's declared type: the checker narrows the left of `??=` to its defined type.
+    const read = { type: member.type, ir: { kind: 'load', target: fieldTarget(left, member, locals) } };
+    let test;
+    if (nullishOf(read.type)) test = { kind: 'nullish', op: 'isempty', value: read.ir };
+    else if (definedOf(read.type)) test = { kind: 'isundefined', value: read.ir, negate: false };
+    else return { statements: [], node };
+    const value = owned(expression(node.right, locals), node.right);
+    return { statements: [{ kind: 'if', test, yes: assignMember(left, member, '=', value, node.right, locals) }], node };
+  }
+  // The statements of every settled `??=` an expression starts from (`(o.f ??= v)[k]`).
+  function settleLogical(node, locals) {
+    const found = logicalAssignment(node, locals);
+    if (!found) return [];
+    settledLogical.add(found.node);
+    return found.statements;
+  }
+
   function sharedKeyedWrite(left, op, right, locals) {
     if (!ts.isElementAccessExpression(left) || q(left)) return undefined;
     const name = sharedRecordOf(safeValueType(checker.getNonNullableType(typeAt(left.expression))));
     const names = name && fieldKeys(left);
     if (!names) return undefined;
-    if (!isPure(left.expression)) fail(left.expression, 'a keyed field write needs the object held by a name');
     const info = sharedRecords.get(name);
     const members = names.map(key => info.members.get(key) ?? fail(left, 'unknown record field ' + key));
-    const valueNode = right.ir ? left : right;
-    const value = right.ir ? right : owned(expression(right, locals), right);
-    if (names.length === 1) return assignMember(left, members[0], op, value, valueNode, locals);
     if (new Set(members.map(member => member.type)).size !== 1) fail(left, 'the fields a key names must have one type');
-    const key = expression(left.argumentExpression, locals);
-    if (key.type !== 'text') fail(left.argumentExpression, 'a record key must be a string');
-    const keyName = '__tsr_key_' + (++assignedCount);
-    const valueName = '__tsr_value_' + (++assignedCount);
-    const type = op === '=' ? members[0].type : value.type;
-    const statements = [{ kind: 'let', name: keyName, type: 'text', mutable: false, value: key.ir },
-      { kind: 'let', name: valueName, type, mutable: false, value: op === '=' ? coerce(value, type, valueNode) : value.ir }];
-    const read = { type, ir: { kind: 'variable', name: valueName } };
+    const type = members[0].type;
+    const statements = settleLogical(left.expression, locals);
+    // JavaScript evaluates the object, then the key, then the value. The object is a handle, so
+    // naming it once shares the same object.
+    const object = definedReceiver(expression(left.expression, locals), left.expression);
+    if (definedOf(object.type)) fail(left.expression, 'changing a field of an object that may be missing is unsupported here; test it first');
+    let objectIr = object.ir;
+    if (!isPure(left.expression)) {
+      const temp = '__tsr_object_' + (++assignedCount);
+      statements.push({ kind: 'let', name: temp, type: object.type, mutable: false, value: object.ir });
+      objectIr = { kind: 'variable', name: temp };
+    }
+    let keyIr;
+    if (names.length > 1) {
+      const key = expression(left.argumentExpression, locals);
+      if (key.type !== 'text') fail(left.argumentExpression, 'a record key must be a string');
+      const keyName = '__tsr_key_' + (++assignedCount);
+      statements.push({ kind: 'let', name: keyName, type: 'text', mutable: false, value: key.ir });
+      keyIr = { kind: 'variable', name: keyName };
+    }
+    const valueNode = right.ir ? left : right;
+    let value = right.ir ? right : owned(expression(right, locals), right);
+    if (op === '=') value = { type, ir: coerce(value, type, valueNode) };
+    else if (!(type === 'f64' && value.type === 'f64') && !(op === '+=' && type === 'text')) {
+      fail(valueNode, 'arithmetic assignment requires numbers (or += on a string)');
+    }
+    if (names.length > 1) {
+      const valueName = '__tsr_value_' + (++assignedCount);
+      statements.push({ kind: 'let', name: valueName, type: value.type, mutable: false, value: value.ir });
+      value = { type: value.type, ir: { kind: 'variable', name: valueName } };
+    }
+    const store = member => {
+      const target = { kind: 'field', object: objectIr, field: member.ir };
+      if (op === '=') return [{ kind: 'store', target, value: value.ir }];
+      const read = { kind: 'load', target };
+      const combined = type === 'text' ? { kind: 'textconcat', left: read, right: toText(value, valueNode) }
+        : { kind: 'binary', op: op.slice(0, -1), left: read, right: value.ir };
+      return [{ kind: 'store', target, value: combined }];
+    };
+    if (names.length === 1) return [...statements, ...store(members[0])];
     const chain = names.reduceRight((rest, field, index) => [{ kind: 'if',
-      test: { kind: 'binary', op: '===', left: { kind: 'variable', name: keyName },
+      test: { kind: 'binary', op: '===', left: keyIr,
         right: { kind: 'textliteral', units: Array.from(field, char => char.charCodeAt(0)) } },
-      yes: assignMember(left, members[index], op, read, valueNode, locals),
+      yes: store(members[index]),
       ...(rest.length ? { no: rest } : {}) }], []);
     return [...statements, ...chain];
   }
@@ -7914,6 +7983,8 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
   // Statements that change objects: field assignment, `++`/`--` on fields, setters, and
   // in-place changes of collections held in fields.
   function classUpdate(update, locals) {
+    const logical = logicalAssignment(update, locals);
+    if (logical) return logical.statements;
     if ((ts.isPrefixUnaryExpression(update) || ts.isPostfixUnaryExpression(update))
         && (update.operator === K.PlusPlusToken || update.operator === K.MinusMinusToken)) {
       let operand = stripParens(update.operand);

@@ -231,8 +231,20 @@ mod __tsr_typed_ops {
     pub(super) fn zeroed<T: ::core::clone::Clone + ::core::default::Default>(
         length: f64,
     ) -> ::std::vec::Vec<T> {
+        zeroed_as(length, false)
+    }
+
+    /// `new ArrayBuffer(length)` (`buffer`) or `new Uint8Array(length)`: the RangeError names
+    /// what is made.
+    pub(super) fn zeroed_as<T: ::core::clone::Clone + ::core::default::Default>(
+        length: f64,
+        buffer: bool,
+    ) -> ::std::vec::Vec<T> {
         let length = if length.is_nan() { 0.0 } else { length.trunc() };
         if !(0.0..=9_007_199_254_740_991.0).contains(&length) {
+            if buffer {
+                ::core::panic!("RangeError: Invalid array buffer length");
+            }
             ::core::panic!("RangeError: Invalid typed array length: {length}");
         }
         let mut items = ::std::vec::Vec::new();

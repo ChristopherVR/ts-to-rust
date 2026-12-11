@@ -50,6 +50,35 @@ export function params(): string {
   toggle(info, 'italic', 1);
   return spent.join(',') + ':' + budget.remaining + ':' + budget.used + ':' + info.bold + ':' + info.italic;
 }
+interface Refs { a?: number; b?: number }
+interface Props { fontIds?: Refs; n: number }
+function setFont(p: Props, slot: keyof Refs, v: number): void {
+  (p.fontIds ??= {})[slot] = v;
+}
+interface Retained { left: number }
+interface Budget2 { left: number; retained?: Retained }
+interface Globals { budget?: Budget2; issue?: string }
+function take(g: Globals): number {
+  const budget = (g.budget ??= { left: 3 });
+  budget.retained ??= { left: 1 };
+  budget.left--;
+  g.issue ??= 'first';
+  g.issue ??= 'second';
+  return budget.left + (g.budget.retained?.left ?? 0);
+}
+export function logical(): string {
+  const g: Globals = {};
+  const a = take(g);
+  const b = take(g);
+  return a + ':' + b + ':' + g.issue;
+}
+export function nested(): string {
+  const p: Props = { n: 0 };
+  setFont(p, 'a', 1);
+  setFont(p, 'b', 2);
+  setFont(p, 'a', 3);
+  return p.fontIds?.a + ':' + p.fontIds?.b;
+}
 export function main(): string {
   const out: string[] = [];
   for (let i = 0; i < 4; i++) {
@@ -66,7 +95,7 @@ export function main(): string {
 `;
 
 test('record field writes on fresh record locals match JavaScript', async t => {
-  await compareStrings(t, SOURCE, ['main', 'params', 'lent']);
+  await compareStrings(t, SOURCE, ['main', 'params', 'lent', 'nested', 'logical']);
 });
 
 // Records whose fields change are objects with identity (see shared-records.test.mjs): these
