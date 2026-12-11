@@ -655,6 +655,11 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
   const recordsByType = new Map();
   const recordsByShape = new Map();
   const recordNames = new Set();
+  // Records being built by `recordType` (type -> { name }), and the names of records whose
+  // fields hold records of their own type (directly or through other records): their objects
+  // are shared handles (see `findSharedRecords`), as a Rust struct cannot contain itself.
+  const pendingRecords = new Map();
+  const recursiveRecords = new Set();
   const recordList = [];
   // JSON.stringify shapes (records, by id) and the creation order facts of records: per record
   // name, `edges` (key -> keys created after it), `includes` (records whose objects a spread
@@ -764,7 +769,23 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       : checker.getPropertyOfType(type, name);
   }
 
+  function recordName(type) {
+    const source = type.aliasSymbol?.name ?? (type.symbol && !type.symbol.name.startsWith('__') ? type.symbol.name : 'Record');
+    let base = source.replace(/[^A-Za-z0-9]/gu, '');
+    base = /^[A-Za-z]/u.test(base) ? base[0].toUpperCase() + base.slice(1) : 'Record' + base;
+    let name = base;
+    for (let n = 2; recordNames.has(name); n++) name = base + n;
+    recordNames.add(name);
+    return name;
+  }
   function recordType(type) {
+    if (pendingRecords.has(type)) {
+      // A field holding a record of the type being built: it refers to the record by name.
+      const pending = pendingRecords.get(type);
+      pending.name ??= recordName(type);
+      recursiveRecords.add(pending.name);
+      return 'record<' + pending.name + '>';
+    }
     if (recordsByType.has(type)) return recordsByType.get(type);
     const F = ts.TypeFlags;
     // An intersection of plain object types (`Entry & { readonly category: Id }`) is one record.
@@ -787,6 +808,14 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     if (!properties.length) return undefined;
     const pending = { name: undefined };
     recordsByType.set(type, undefined);
+    pendingRecords.set(type, pending);
+    try {
+      return buildRecord(type, pending, properties);
+    } finally {
+      pendingRecords.delete(type);
+    }
+  }
+  function buildRecord(type, pending, properties) {
     const fields = [];
     // A mapped type of function values (`Record<'a' | 'b', F>`) is a table of `fn` pointers (a
     // dictionary), not a record.
@@ -800,7 +829,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
         return undefined;
       }
       let field = ownedType(checker.getTypeOfSymbol(property));
-      if (field && property.flags & ts.SymbolFlags.Optional && !definedOf(field)) field = optionalOf(field);
+      if (field && property.flags & ts.SymbolFlags.Optional && !definedOf(field) && !nullishOf(field)) field = optionalOf(field);
       // A function-valued field (or a method member) holds an owned function value.
       if (field && !tableOfFunctions) field = toFunc(field);
       if (!field || field === 'bytes' || field === 'dataview' || hasFn(field)) {
@@ -810,18 +839,14 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       fields.push({ name: symbol || property.name, type: field });
     }
     const shape = JSON.stringify(fields.map(f => [f.name, f.type]).sort());
-    let record = recordsByShape.get(shape);
+    // A recursive record names itself in its shape, so it is its own record.
+    let record = pending.name ? undefined : recordsByShape.get(shape);
     if (!record) {
-      const source = type.aliasSymbol?.name ?? (type.symbol && !type.symbol.name.startsWith('__') ? type.symbol.name : 'Record');
-      let base = source.replace(/[^A-Za-z0-9]/gu, '');
-      base = /^[A-Za-z]/u.test(base) ? base[0].toUpperCase() + base.slice(1) : 'Record' + base;
-      let name = base;
-      for (let n = 2; recordNames.has(name); n++) name = base + n;
-      recordNames.add(name);
-      record = { name, fields };
+      record = { name: pending.name ?? recordName(type), fields };
       recordsByShape.set(shape, record);
       recordList.push(record);
     }
+    if (recursiveRecords.has(record.name)) shareRecord(record.name);
     pending.name = record.name;
     const result = 'record<' + record.name + '>';
     recordsByType.set(type, result);
@@ -962,6 +987,15 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
   // Whether `valueType` gives owned bytes (`typed<u8>`, `typed<view>`) for a Uint8Array or
   // DataView: results, record fields and other values that keep them.
   let ownedBytes = false;
+  function borrowedType(type) {
+    const saved = ownedBytes;
+    ownedBytes = false;
+    try {
+      return valueType(type);
+    } finally {
+      ownedBytes = saved;
+    }
+  }
   function ownedType(type) {
     const saved = ownedBytes;
     ownedBytes = true;
@@ -1320,6 +1354,8 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     }
     if (unionAt(value.type) && !union) return unionNarrowed(value, target, node);
     if (target === 'unit' && value.type === 'undefined' && !value.null) return UNIT;
+    // An optional `undefined` (a field `x?: undefined`) read as `undefined`: its only value.
+    if (target === 'unit' && definedOf(value.type) === 'unit' && ['variable', 'field', 'get'].includes(value.ir?.kind)) return UNIT;
     if (target === 'nullunit' && value.type === 'undefined' && value.null) return UNIT;
     if (value.type === 'unit') value = { type: 'undefined', ir: null };
     if (value.type === 'nullunit') value = { type: 'undefined', ir: null, null: true };
@@ -3595,7 +3631,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
         const value = current.get(field.name);
         if (mayBeUndefined(field.type)) notePresence(presenceKey(type, field.name), value?.origin ?? MISSING, node);
         if (value) return value.ir;
-        if (definedOf(field.type)) return { kind: 'undefined', type: field.type };
+        if (definedOf(field.type) || nullishOf(field.type)) return { kind: 'undefined', type: field.type };
         fail(node, 'missing property ' + field.name);
       });
       return { type, ir: { kind: 'recordliteral', type, fields: values } };
@@ -3894,6 +3930,11 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       if ((node.operator === K.MinusToken || node.operator === K.TildeToken) && arg.type === 'bigint') {
         return { type: 'bigint', ir: { kind: 'unary', op: node.operator === K.MinusToken ? '-' : '~', value: arg.ir } };
       }
+      // `+x` is ToNumber: a number as it is, a boolean as 0 or 1 (`+!dict`).
+      if (node.operator === K.PlusToken && arg.type === 'f64') return arg;
+      if (node.operator === K.PlusToken && arg.type === 'bool') {
+        return { type: 'f64', ir: { kind: 'conditional', test: arg.ir, yes: numberIr('f64', '1'), no: numberIr('f64', '0') } };
+      }
       fail(node, 'unsupported unary operator or coercion');
     }
     const loose = node => ts.isBinaryExpression(node)
@@ -3997,9 +4038,13 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       let operator = node.operatorToken.kind;
       // `==` / `!=` where one side is a number, string or boolean and the other one of the same
       // kind or empty: no conversion applies, so it is `===` / `!==`.
+      // Also two values that may each be `undefined` (not `null`): `undefined == undefined` as
+      // `===`.
       if ((operator === K.EqualsEqualsToken || operator === K.ExclamationEqualsToken) && ['f64', 'text', 'bool'].some(scalar =>
         [left.type, right.type].includes(scalar) && [left.type, right.type].every(type => type === scalar
-          || type === optionalOf(scalar) || nullishOf(type) === scalar))) {
+          || type === optionalOf(scalar) || nullishOf(type) === scalar)
+        || [left.type, right.type].every(type => type === scalar || type === optionalOf(scalar))
+          && ![node.left, node.right].some(side => typeAt(side).isUnion() && typeAt(side).types.some(part => part.flags & ts.TypeFlags.Null)))) {
         operator = operator === K.EqualsEqualsToken ? K.EqualsEqualsEqualsToken : K.ExclamationEqualsEqualsToken;
       }
       if (operator === K.PlusToken && (left.type === 'text' || right.type === 'text')) {
@@ -4046,8 +4091,20 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       if (bitwise.has(operator)) return pair(left, right, 'f64', bitwise.get(operator));
       if (comparison.has(operator) && left.type === 'text') return pair(left, right, 'text', comparison.get(operator), 'bool');
       if (comparison.has(operator)) return pair(left, right, 'f64', comparison.get(operator), 'bool');
+      // `x ?? y` of a pure `x` that is always `undefined` (a field only ever missing): `y`.
+      if (operator === K.QuestionQuestionToken && (left.type === 'unit' || left.type === 'undefined' || definedOf(left.type) === 'unit')
+          && isPure(node.left)) return right;
+      // `x ?? y` of a pure `T | null | undefined`: `x` when it holds a value, else `y`.
+      if (operator === K.QuestionQuestionToken && nullishOf(left.type) && isPure(node.left)) {
+        const type = valueType(checker.getTypeAtLocation(node));
+        if (type) {
+          const held = { type: nullishOf(left.type), ir: { kind: 'unwrap', value: { kind: 'unwrap', value: left.ir } } };
+          return { type, ir: { kind: 'conditional', test: { kind: 'nullish', op: 'isempty', value: left.ir },
+            yes: coerce(right, type, node.right), no: coerce(held, type, node.left) } };
+        }
+      }
       // A left side that can never be undefined or null is the result; the right never runs.
-      if (operator === K.QuestionQuestionToken && !definedOf(left.type) && left.type !== 'undefined') return left;
+      if (operator === K.QuestionQuestionToken && !definedOf(left.type) && !nullishOf(left.type) && left.type !== 'undefined') return left;
       // `x ?? null` / `x ?? undefined` keeps the optional value as it is.
       if (operator === K.QuestionQuestionToken && definedOf(left.type) && right.type === 'undefined'
           && valueType(checker.getTypeAtLocation(node)) === left.type) return left;
@@ -4354,6 +4411,46 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
             fail(node, 'String.fromCodePoint inside a try block with a catch clause is unsupported');
           }
           return { type: 'text', ir: { kind: 'textfromcodes', args: args.map(arg => arg.ir), points: name === 'fromCodePoint' } };
+        }
+        if (name === 'subarray' && returnedValue(node) && args.length <= 2 && args.every(arg => arg.type === 'f64')) {
+          // `return bytes.subarray(a, b)` (also `return { c: bytes.subarray(a, b) }`) of a typed
+          // array this function owns, named once by the return: nothing else can see the buffer
+          // once the function returns, so the window copied out is the view.
+          const asserted = ts.isNonNullExpression(receiver);
+          const base = asserted ? stripParens(receiver.expression) : receiver;
+          const symbol = ts.isIdentifier(base) && checker.getSymbolAtLocation(base);
+          const local = symbol && locals.get(symbol);
+          const type = local && (asserted ? definedOf(local.type) ?? local.type : local.type);
+          // Other uses of the array the returned value holds (not a number read from it, nor the
+          // branch of a conditional not taken with this one).
+          let named = 0;
+          const scan = child => {
+            let use = child;
+            while (ts.isParenthesizedExpression(use.parent) || ts.isNonNullExpression(use.parent)) use = use.parent;
+            const parent = use.parent;
+            if (ts.isIdentifier(child) && checker.getSymbolAtLocation(child) === symbol
+                && !(ts.isPropertyAccessExpression(parent) && parent.expression === use && parent.name.text === 'length')
+                && !(ts.isElementAccessExpression(parent) && parent.expression === use)) named++;
+            ts.forEachChild(child, scan);
+          };
+          for (let child = node, parent = node.parent; !ts.isReturnStatement(child); child = parent, parent = parent.parent) {
+            if (child === node) scan(child);
+            else ts.forEachChild(child, sibling => {
+              const skipped = ts.isConditionalExpression(child) && sibling !== child.condition && !(sibling.pos <= node.pos && node.end <= sibling.end);
+              if (!(sibling.pos <= node.pos && node.end <= sibling.end) && !skipped) scan(sibling);
+            });
+          }
+          if (local && (type === 'typed<u8>' || numericTyped(type)) && named === 1 && !local.parameter && !local.loopBorrow
+              && !local.viewOf && !local.cell && !symbols.get(canonical(symbol))?.data) {
+            if (type !== 'typed<u8>') {
+              const ir = { kind: 'arrayslice', input: expression(receiver, locals).ir, start: args[0]?.ir ?? { kind: 'literal', type: 'f64', value: '0' } };
+              if (args[1]) ir.end = args[1].ir;
+              return { type, ir };
+            }
+            const input = { type: 'bytes', ir: coerce(expression(receiver, locals), 'bytes', receiver) };
+            return { type: 'typed<u8>', ir: { kind: 'typednew', type: 'typed<u8>',
+              source: { kind: 'bytesubarray', input: input.ir, args: args.map(arg => arg.ir) } } };
+          }
         }
         if (name === 'subarray') {
           // A view of a shared handle's bytes is a view of a copy: exact only when nothing
@@ -4856,6 +4953,24 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     }
     const signature = fnOf(callee.type);
     if (!signature) fail(node.expression, 'expected a function value');
+    // A local closure taking lifted locals (see liftedCaptures): this call lends them first.
+    const closureLocal = ts.isIdentifier(stripParens(node.expression)) && locals.get(referenced(stripParens(node.expression)));
+    const lifted = closureLocal?.closure && liftedParams.get(closureLocal.closure);
+    if (lifted) {
+      const lent = lifted.map(item => {
+        const local = locals.get(item.symbol);
+        if (!local || !local.mutable) fail(node, `${item.name} must be a mutable local of this function to be lent to the closure`);
+        node.arguments.forEach(argument => (function scan(child) {
+          if (ts.isIdentifier(child) && referenced(child) === item.symbol) fail(argument, `${item.name} is lent to the closure and cannot be used in its arguments`);
+          ts.forEachChild(child, scan);
+        })(argument));
+        return { kind: 'variable', name: local.name };
+      });
+      const rest = signature.params.slice(lifted.length);
+      if (args.length !== rest.length) fail(node, 'a function value must be called with exactly its declared parameters');
+      return { type: signature.result, ir: { kind: 'invoke', callee: callee.ir,
+        args: [...lent, ...args.map((arg, index) => coerce(arg, rest[index], node.arguments[index]))] } };
+    }
     const missing = fill(signature.params);
     return { type: signature.result, ir: { kind: 'invoke', callee: callee.ir,
       args: [...args.map((arg, index) => signature.params[index].startsWith('mut<')
@@ -4869,7 +4984,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
   function fallbackCall(node, locals, statement = false) {
     if (!ts.isCallExpression(node) || q(node) || node.arguments.some(ts.isSpreadElement)) return undefined;
     const callee = stripParens(node.expression);
-    if (!ts.isBinaryExpression(callee) || callee.operatorToken.kind !== K.BarBarToken || !isPure(callee.left)) return undefined;
+    if (!ts.isBinaryExpression(callee) || ![K.BarBarToken, K.QuestionQuestionToken].includes(callee.operatorToken.kind) || !isPure(callee.left)) return undefined;
     const fallback = ts.isIdentifier(stripParens(callee.right)) && funcs.get(targetSymbol(stripParens(callee.right)));
     const value = expression(callee.left, locals);
     const defined = definedOf(value.type);
@@ -5954,6 +6069,8 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
   // exclusively while it can still be called, so any other use of that local in that time,
   // and changing a local a living closure reads, fail closed instead of relying on rustc.
   const closureInfo = new Map();
+  // Local closures -> the locals lent to them at each call (see liftedCaptures).
+  const liftedParams = new Map();
   // Closure IR -> its function node.
   const closureNodes = new WeakMap();
   const closureStack = [];
@@ -5977,7 +6094,8 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       // An optional parameter (`value?: string`, or one with a default) takes `undefined` when
       // a call leaves it out.
       const optional = declaration && ts.isParameter(declaration) && (declaration.questionToken || declaration.initializer);
-      let value = valueType(checker.getTypeOfSymbol(param));
+      // A parameter borrows its value, also of a function type a value owns (a record field).
+      let value = borrowedType(checker.getTypeOfSymbol(param));
       if (optional && value && !definedOf(value) && !nullishOf(value) && value !== 'unit') value = optionalOf(value);
       if (optional && !(definedOf(value) || nullishOf(value))) return undefined;
       if (!value || value === 'void' || hasFn(value)) return undefined;
@@ -6227,6 +6345,55 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
   // called; an owned closure keeps copies, so a local it changes, or one assigned after it is
   // made, is a cell.
   const cellCache = new WeakMap();
+  // Collection locals (arrays, typed arrays, dictionaries, Maps, Sets, or optionals of one) that
+  // a local closure assigns: lent to the closure at each call instead of captured, so the
+  // closure and its function change the one local in turn (`const grow = (n) => { buf = bigger(buf, n); }`).
+  // The closure must only be called directly by its own function, and no other nested function
+  // may use the local.
+  const liftedCache = new WeakMap();
+  function liftedCaptures(fnNode) {
+    if (!currentFunction) return new Set();
+    if (liftedCache.has(fnNode)) return liftedCache.get(fnNode);
+    const lifted = new Set();
+    liftedCache.set(fnNode, lifted);
+    if (closureKind(fnNode) !== 'local') return lifted;
+    let node = fnNode;
+    while (ts.isParenthesizedExpression(node.parent)) node = node.parent;
+    const name = ts.isFunctionDeclaration(fnNode) ? fnNode.name : node.parent.name;
+    const symbol = checker.getSymbolAtLocation(name);
+    const enclosing = child => ts.findAncestor(child.parent, ancestor => ts.isFunctionLike(ancestor));
+    const inside = (outer, child) => child.pos >= outer.pos && child.end <= outer.end;
+    let direct = true;
+    (function scan(child) {
+      if (ts.isIdentifier(child) && child !== name && referenced(child) === symbol) {
+        let use = child;
+        while (ts.isParenthesizedExpression(use.parent)) use = use.parent;
+        if (!(ts.isCallExpression(use.parent) && use.parent.expression === use) || enclosing(child) !== currentFunction) direct = false;
+      }
+      ts.forEachChild(child, scan);
+    })(currentFunction);
+    if (!direct) return lifted;
+    (function scan(child) {
+      if (ts.isIdentifier(child) && ts.isBinaryExpression(child.parent) && child.parent.operatorToken.kind === K.EqualsToken
+          && stripParens(child.parent.left) === child) {
+        const captured = referenced(child);
+        const decl = captured?.valueDeclaration;
+        if (decl && (ts.isVariableDeclaration(decl) || ts.isParameter(decl)) && ts.isIdentifier(decl.name)
+            && inside(currentFunction, decl) && !inside(fnNode, decl)) {
+          const type = valueType(checker.getTypeAtLocation(decl.name));
+          if (type && type !== 'bytes' && isCollection(definedOf(type) ?? type)) lifted.add(captured);
+        }
+      }
+      ts.forEachChild(child, scan);
+    })(fnNode.body);
+    // No other nested function may use a lifted local.
+    (function scan(child) {
+      if (child === fnNode) return;
+      if (ts.isIdentifier(child) && lifted.has(referenced(child)) && enclosing(child) !== currentFunction) lifted.delete(referenced(child));
+      ts.forEachChild(child, scan);
+    })(currentFunction);
+    return lifted;
+  }
   function isCell(symbol) {
     if (!symbol || !currentFunction) return false;
     if (!cellCache.has(currentFunction)) cellCache.set(currentFunction, cellsOf(currentFunction));
@@ -6294,7 +6461,9 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       if (kind === 'argument') continue;
       const captured = capturesOf.get(fnNode);
       const end = kind === 'local' ? closureLifetime(fnNode) : Infinity;
+      const lifted = liftedCaptures(fnNode);
       for (const [symbol, { write }] of captured) {
+        if (lifted.has(symbol)) continue;
         let usedOutside = false;
         let changedOutside = false;
         const loops = [];
@@ -6495,10 +6664,11 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
   function closureCaptures(fnNode, locals) {
     const reads = new Set();
     const writes = new Set();
+    const lifted = liftedCaptures(fnNode);
     (function scan(node) {
       if (ts.isIdentifier(node)) {
         const symbol = referenced(node);
-        const local = symbol && locals.get(symbol);
+        const local = symbol && !lifted.has(symbol) && locals.get(symbol);
         if (local) {
           reads.add(symbol);
           if (isWriteSite(node, local) && !local.cell) writes.add(symbol);
@@ -6637,6 +6807,20 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
         unpacked.push({ param, entry: { type: declared, ir: { kind: 'variable', name } } });
       }
     }
+    // Lifted locals (see liftedCaptures): leading parameters lent by each call.
+    const lifted = [...liftedCaptures(fnNode)].map(symbol => {
+      const outer = locals.get(symbol);
+      if (!outer || !isCollection(definedOf(outer.type) ?? outer.type) || outer.cell || outer.loopBorrow) {
+        fail(symbol.valueDeclaration, 'a collection a closure assigns must be a local of its function');
+      }
+      scope.set(symbol, { ...outer, mutable: true, reassignable: true, lent: true, parameter: false, changes: true });
+      return { symbol, name: outer.name, type: outer.type };
+    });
+    if (lifted.length) {
+      params.unshift(...lifted.map(item => ({ name: item.name })));
+      type = `fn<${[signature.result, ...lifted.map(item => `mut<${item.type}>`), ...signature.params].join(';')}>`;
+      liftedParams.set(fnNode, lifted);
+    }
     const captures = closureCaptures(fnNode, locals);
     closureInfo.set(fnNode, captures);
     const savedTruthy = truthyReturn, savedSpread = spreadReturn;
@@ -6743,9 +6927,14 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     })(currentFunction);
     closureRegions.push({ start, end, reads: captures.reads });
     for (const user of earlier) closureRegions.push({ start: user.pos, end: user.end, reads: captures.reads });
+    const passed = references.some(reference => {
+      let node = reference;
+      while (ts.isParenthesizedExpression(node.parent)) node = node.parent;
+      return ts.isCallExpression(node.parent) && node.parent.arguments.includes(node);
+    });
     // Lent to calls as `&mut f` when it changes what it captures, else as `&mut &f`.
     const binding = bindLocal(nameNode, { type, mutable: false, closure: fnNode, fnMut: captures.writes.size > 0 }, locals);
-    return { kind: 'let', name: binding.name, type, mutable: captures.writes.size > 0, value: value.ir };
+    return { kind: 'let', name: binding.name, type, mutable: captures.writes.size > 0 || passed, value: value.ir };
   }
 
   // A closure passed as an argument borrows what it captures for the call: the call's other
@@ -8417,6 +8606,73 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     })(currentFunction);
     return found;
   }
+  // `const w = o.subarray(a, b)` whose elements the function then changes (`w[i] = v`, `w` lent
+  // to a function that changes it): in JavaScript the writes land in `o`. When `o` is an owned
+  // typed array local of this function that nothing uses while `w` is live (every later use of
+  // `o` comes after `w`'s last use, outside any loop that also uses `w`, and no closure uses
+  // either), `w` is a mutable window borrowing `o` (`&mut o[a..b]`), so the writes land in `o`
+  // too. `w` itself may only be indexed, measured, windowed or passed to calls. Undefined when
+  // the declaration is not such a window; other uses fail at conversion.
+  function typedWindow(decl, locals) {
+    const init = decl.initializer && stripParens(decl.initializer);
+    if (!init || !ts.isIdentifier(decl.name) || !ts.isCallExpression(init) || !ts.isPropertyAccessExpression(init.expression)
+        || q(init.expression) || init.expression.name.text !== 'subarray' || !ts.isIdentifier(stripParens(init.expression.expression))) return undefined;
+    const symbol = checker.getSymbolAtLocation(decl.name);
+    if (!symbol || !changedAfter(symbol, decl.end)) return undefined;
+    const arrayNode = stripParens(init.expression.expression);
+    const arraySymbol = checker.getSymbolAtLocation(arrayNode);
+    const array = arraySymbol && locals.get(arraySymbol);
+    if (!array || !(array.type === 'typed<u8>' || numericTyped(array.type))) return undefined;
+    if (array.parameter || array.loopBorrow || array.viewOf || array.cell || array.lent || array.reassignable
+        || symbols.get(canonical(arraySymbol))?.data) {
+      fail(decl, 'a window written through must view a typed array local this function owns');
+    }
+    if (init.arguments.length > 2 || init.arguments.some(ts.isSpreadElement)) fail(init, 'subarray takes at most two numbers');
+    const inClosure = node => {
+      for (let parent = node.parent; parent && parent !== currentFunction; parent = parent.parent) {
+        if (ts.isFunctionLike(parent)) return true;
+      }
+      return false;
+    };
+    const windowUses = [];
+    const arrayUses = [];
+    (function scan(node) {
+      if (ts.isIdentifier(node) && node !== decl.name) {
+        const target = checker.getSymbolAtLocation(node);
+        if (target === symbol) windowUses.push(node);
+        else if (target === arraySymbol && node.pos >= decl.end) arrayUses.push(node);
+      }
+      ts.forEachChild(node, scan);
+    })(currentFunction);
+    for (const use of windowUses) {
+      if (inClosure(use)) fail(use, 'a window written through cannot be used by a closure');
+      let outer = use;
+      while (ts.isParenthesizedExpression(outer.parent) || ts.isNonNullExpression(outer.parent)) outer = outer.parent;
+      const parent = outer.parent;
+      const allowed = (ts.isElementAccessExpression(parent) && parent.expression === outer)
+        || ts.isPropertyAccessExpression(parent) && parent.expression === outer
+          && ['length', 'subarray', 'slice', 'set', 'fill', 'join', 'indexOf', 'includes'].includes(parent.name.text)
+        || ts.isCallExpression(parent) && parent.arguments.includes(outer);
+      if (!allowed) fail(use, 'a window written through can only be indexed, measured or passed to calls (JavaScript would share it)');
+    }
+    const last = Math.max(decl.end, ...windowUses.map(use => use.end));
+    for (const use of arrayUses) {
+      if (inClosure(use)) fail(use, 'a typed array viewed by a window written through cannot be used by a closure');
+      if (use.pos < last) fail(use, 'a typed array cannot be used while a window written through it is in use');
+      for (let parent = use.parent; parent && parent !== currentFunction; parent = parent.parent) {
+        if (ts.isIterationStatement(parent, false) && windowUses.some(w => w.pos >= parent.pos && w.end <= parent.end)
+            && !(decl.pos >= parent.pos && decl.end <= parent.end)) {
+          fail(use, 'a typed array cannot be used in a loop that also uses a window written through it');
+        }
+      }
+    }
+    if (windowUses.some(use => use.pos < decl.end) ) fail(decl, 'a window cannot be used before its declaration');
+    const args = init.arguments.map(arg => expression(arg, locals));
+    if (args.some(arg => arg.type !== 'f64')) fail(init, 'subarray takes at most two numbers');
+    const local = bindLocal(decl.name, { type: array.type, mutable: true, window: array }, locals);
+    return [{ kind: 'let', name: local.name, type: array.type, mutable: true,
+      value: { kind: 'typedwindow', name: array.name, args: args.map(arg => arg.ir) } }];
+  }
 
   function changedAfter(symbol, position) {
     let found = false;
@@ -8828,7 +9084,14 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
         // `let pair: [number, number] | undefined = undefined` would).
         const checked = checker.getTypeAtLocation(decl.name);
         const type = valueType(checked);
-        if (!type || isCollection(type) || hasFn(type) || type === 'bytes' || type === 'dataview') {
+        // `let list: Uint16Array;` of an array, typed array, dictionary, Map or Set: TypeScript
+        // proves an assignment comes before every read, and each assignment gives the local a new
+        // value whole (see collectionAssignment).
+        if (type && isCollection(type) && !definedOf(type) && type !== 'bytes' && !isCell(checker.getSymbolAtLocation(decl.name))) {
+          const local = bindLocal(decl.name, { type, mutable: true, reassignable: true }, locals);
+          return [{ kind: 'declare', name: local.name, type }];
+        }
+        if (!type || isCollection(definedOf(type) ?? type) || hasFn(type) || type === 'bytes' || type === 'dataview') {
           fail(decl, 'a local without an initializer must have a supported value type: ' + typeName(checked));
         }
         // `let x!: T` of a number, string or boolean in a lowered JavaScript package: assigned
@@ -8922,6 +9185,8 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
         const binding = bindLocal(decl.name, { type: 'typed<view>', mutable: true }, locals);
         return [{ kind: 'let', name: binding.name, type: 'typed<view>', mutable: true, value: { kind: 'bufferview', input: buffer.ir } }];
       }
+      const window = typedWindow(decl, locals);
+      if (window) return window;
       let expr = expression(decl.initializer, locals);
       if (ts.isArrayBindingPattern(decl.name) && elementOf(expr.type)) return arrayPattern(decl, expr, mutable, locals);
       if (ts.isArrayBindingPattern(decl.name) && tupleOf(expr.type)) return tuplePattern(decl.name, expr, mutable, locals);
@@ -9092,7 +9357,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     (function scan(node) {
       if (ts.isIdentifier(node) && checker.getSymbolAtLocation(node) === symbol) {
         for (let parent = node.parent; parent && parent !== currentFunction; parent = parent.parent) {
-          if (ts.isFunctionLike(parent)) fail(node, 'an array assigned again cannot be used by a closure');
+          if (ts.isFunctionLike(parent) && !liftedCaptures(parent).has(symbol)) fail(node, 'an array assigned again cannot be used by a closure');
         }
       }
       ts.forEachChild(node, scan);
@@ -9238,6 +9503,23 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
         return statements;
       }
     }
+    if (ts.isBinaryExpression(update) && assignment.has(update.operatorToken.kind) && !chainValues.has(update.right)
+        && ts.isExpressionStatement(statement)) {
+      // `m += n += v;` as a statement (fflate's adler32): the inner compound assignment to a
+      // local runs first, and its value is the local's new value. (Loop updates stay standalone.)
+      const inner = stripParens(update.right);
+      if (ts.isBinaryExpression(inner) && assignment.has(inner.operatorToken.kind) && inner.operatorToken.kind !== K.EqualsToken
+          && ts.isIdentifier(stripParens(inner.left)) && simpleTarget(inner.left, locals)) {
+        const statements = updateIr(inner, locals, statement);
+        chainValues.set(update.right, expression(inner.left, locals));
+        try {
+          statements.push(...updateIr(update, locals, statement));
+        } finally {
+          chainValues.delete(update.right);
+        }
+        return statements;
+      }
+    }
     const changed = interop.update(update, locals) ?? sharedUpdate(update, locals) ?? classUpdate(update, locals)
       ?? stateUpdate(update, locals);
     if (changed) return changed;
@@ -9366,6 +9648,10 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     }
     if (local?.cell) return cellAssignment(local, assignment.get(operatorToken.kind), right, left, locals);
     if (local?.reassignable && operatorToken.kind === K.EqualsToken) return collectionAssignment(left, local, right, locals);
+    // An optional array or typed array local takes a new value whole, as a collection `let` does.
+    if (local?.mutable && operatorToken.kind === K.EqualsToken && isCollection(definedOf(local.type) ?? local.type)) {
+      return collectionAssignment(left, local, right, locals);
+    }
     const op = assignment.get(operatorToken.kind);
     if (!op || !local?.mutable) fail(left, 'assignment requires a mutable scalar let binding in this function');
     // `n = n * k` of a number and a pure `k` is `n *= k` (as Rust's lints want it).
@@ -9393,8 +9679,13 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
   // The local (or changed parameter) an in-place change targets, checked for ownership.
   function changeableLocal(receiver, what, locals) {
     receiver = stripParens(receiver);
+    // `list!` of an optional array or typed array local: the value it holds (a panic when it
+    // holds `undefined`, where JavaScript throws a TypeError).
+    const asserted = ts.isNonNullExpression(receiver);
+    if (asserted) receiver = stripParens(receiver.expression);
     const symbol = ts.isIdentifier(receiver) && checker.getSymbolAtLocation(receiver);
-    const local = symbol && locals.get(symbol);
+    const found = symbol && locals.get(symbol);
+    const local = asserted && found && definedOf(found.type) ? { ...found, type: definedOf(found.type) } : found;
     if (!local || local.viewOf) return undefined;
     if (symbols.get(canonical(symbol))?.data) fail(receiver, `module data cannot change (${what})`);
     if (local.loopBorrow) failShared(receiver, shareableKind(local.type), `${what}: a value read from another collection cannot change (JavaScript would share it)`);
@@ -9409,11 +9700,15 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
   // `items[i] = value` and `items[i] op= value` on a local array or typed array; without `right`,
   // `items[i]++` or `items[i]--` (`op` is `+=` or `-=`).
   function elementWrite(left, op, right, locals) {
-    const receiver = stripParens(left.expression);
+    let receiver = stripParens(left.expression);
+    // `list![i] = v` of an optional array or typed array local (see changeableLocal).
+    const asserted = ts.isNonNullExpression(receiver);
+    if (asserted) receiver = stripParens(receiver.expression);
     const symbol = ts.isIdentifier(receiver) && checker.getSymbolAtLocation(receiver);
-    const local = symbol && locals.get(symbol);
+    const found = symbol && locals.get(symbol);
+    const local = asserted && found && definedOf(found.type) ? { ...found, type: definedOf(found.type) } : found;
     if (!local || !(elementOf(local.type) || numericTyped(local.type))) return undefined;
-    changeableLocal(receiver, 'element write', locals);
+    changeableLocal(left.expression, 'element write', locals);
     if (tupleOf(local.type)) fail(left, 'tuples cannot change');
     const index = expression(left.argumentExpression, locals);
     if (index.type !== 'f64') fail(left.argumentExpression, 'element writes need a numeric index');
@@ -9437,6 +9732,21 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     // An increment or decrement (no right side) adds or subtracts one.
     const value = right ? coerce(owned(expression(right, locals), right), element, right) : { kind: 'literal', type: 'f64', value: '1' };
     return [{ kind: typed ? 'typedset' : 'arrayset', name: local.name, index: index.ir, op, value }];
+  }
+
+  // Whether `node` is the value a `return` gives (through parentheses, assertions and the
+  // branches of conditionals).
+  // The return statement whose value `node` is (also as a field of a returned object literal or
+  // an element of a returned array literal), or undefined.
+  function returnedValue(node) {
+    for (let child = node, parent = node.parent; parent; child = parent, parent = parent.parent) {
+      if (ts.isReturnStatement(parent)) return parent;
+      if (!(ts.isParenthesizedExpression(parent) || ts.isNonNullExpression(parent) || ts.isAsExpression(parent)
+          || ts.isConditionalExpression(parent) && parent.condition !== child
+          || ts.isPropertyAssignment(parent) && parent.initializer === child || ts.isObjectLiteralExpression(parent)
+          || ts.isArrayLiteralExpression(parent))) return undefined;
+    }
+    return undefined;
   }
 
   // `bytes.set(source, offset?)`, `bytes.fill(value, start?, end?)` and DataView setters.
@@ -13776,6 +14086,14 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       delete local.parameter;
       const entry = params[index + (fn.thisType ? 1 : 0)];
       entry.name = `__tsr_in_${local.name}`;
+      if (local.type === 'bytes') {
+        // A borrowed Uint8Array parameter the body assigns (`dat = newDat`, fflate's dopt):
+        // the local owns a copy of the bytes, so it can hold the arrays assigned to it.
+        local.type = 'typed<u8>';
+        rebound.push({ kind: 'let', name: local.name, type: local.type, mutable: true,
+          value: { kind: 'typednew', type: 'typed<u8>', source: { kind: 'variable', name: entry.name } } });
+        return;
+      }
       rebound.push({ kind: 'let', name: local.name, type: local.type, mutable: true,
         value: ownedBytes ? { kind: 'typednew', type: 'typed<u8>', source: { kind: 'variable', name: entry.name } }
           : { kind: 'variable', name: entry.name } });

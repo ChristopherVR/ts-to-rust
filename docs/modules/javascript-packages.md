@@ -105,7 +105,7 @@ A slot holding both `null` and `undefined` is typed `T | null | undefined` (Java
 
 ### Records and dictionaries
 
-Plain object literals are records: records flowing into one slot merge, and a field some of them lack is optional (`{ name: string; prefix?: string }`); a record read or written with computed string keys is a dictionary, `Record<string, T | undefined>` (a missing key reads `undefined`). A key that may be `null` or `undefined` is the string JavaScript converts it to (`dict[String(key)]`), as is the argument of a regular expression's `test` or `exec`. `Object.create(null)` is a fresh record without a prototype (so no key reads an inherited member); it is kinded by where it is created, so two such dictionaries passed to one helper keep their own value types, and it lowers to an empty dictionary.
+Plain object literals are records: records flowing into one slot merge, and a field some of them lack is optional (`{ name: string; prefix?: string }`); a record read or written with computed string keys is a dictionary, `Record<string, T | undefined>` (a missing key reads `undefined`). A key that may be `null` or `undefined` is the string JavaScript converts it to (`dict[String(key)]`), as is the argument of a regular expression's `test` or `exec`. `Object.create(null)` is a fresh record without a prototype (so no key reads an inherited member); it is kinded by where it is created, so two such dictionaries passed to one helper keep their own value types, and it lowers to an empty dictionary. A record whose fields hold records of its own kind (fflate's Huffman tree nodes, `{ s, f, l, r }`) is a named interface (`Record1`) declared by the module that creates the first of them; the Rust lane holds such records as shared objects. The comparator of `sort` takes two elements. `for (var k in a) o[k] = a[k];` over records (fflate's `mrg`, an object spread) copies the fields of `a` into `o` and lowers as `o = { ...o, ...a };`; a top-level function that copies a parameter this way gets one copy per record passed to it, so merging two records does not merge their types.
 
 ### Array-like classes
 
@@ -119,7 +119,7 @@ Top-level functions are analyzed once per tuple of argument kinds, like a generi
 
 ### Where facts come from
 
-Facts come from literals, operators, `new`, the checker's own non-`any` types (including JSDoc) and the package's declaration file, matched to the JavaScript by export name (a declared class, or an interface with a same-named constructor variable). They flow through assignments, initializers, call arguments, returns, property writes and reads, and method calls resolved through the receiver's classes (overrides share one signature).
+Facts come from literals, operators, `new`, the checker's own non-`any` types (including JSDoc) and the package's declaration file, matched to the JavaScript by export name (a declared class, or an interface with a same-named constructor variable). A declared object type of data properties (`interface DeflateOptions { level?: ...; mem?: number }`) is a record with those fields, an optional field possibly missing; a field declared with values of several kinds (`mtime?: Date | string | number`) gets its facts from the code that writes it. They flow through assignments, initializers, call arguments, returns, property writes and reads, and method calls resolved through the receiver's classes (overrides share one signature).
 
 A property not assigned by every run of the constructor chain, and an element read not proved to be in bounds by its `for (i = 0; i < a.length; i++)` loop (with no change to `i` or `a` in the body), include `undefined`, as in JavaScript.
 
@@ -188,6 +188,8 @@ A top-level function using `this` that no prototype holds gets the receiver each
 Everything else fails closed: such a function used as a value (`var h = f; h()`: the receiver depends on how each call is made), called without a receiver in sloppy mode (`this` is the global object) or given a primitive, `null` or `undefined` receiver there (a wrapper or the global object), and a module receiver used other than in a comparison.
 
 A function whose result includes `undefined` and other types and whose body can fall off its end ends with `return undefined;`, and `s.charCodeAt()` (`charAt`, `codePointAt`) of a string passes the position 0 it defaults to.
+
+Minified forms lower to statements the compiler takes: `return a, b, c;` becomes `a; b; return c;`, and `a && b` used as a value, where `a` is an object or `undefined`, becomes `(a ? b : undefined)` (`(a ? b : NaN)` as an arithmetic operand, which is its number). A local named like a module binding of its file (fflate's `fl` in `zlh` and its table `fl`) is renamed `fl_1`, since the compiler rejects the shadowing.
 
 A package class that only inferred types name (a parameter typed `DocumentType`) is declared as well. The original function bodies are kept verbatim otherwise.
 

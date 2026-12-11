@@ -1282,6 +1282,129 @@ test('defaulted built-in parameters and empty array-like fallbacks match JavaScr
 // element reads outside the array (NaN in arithmetic), booleans added as numbers, a local read
 // after its assignment, `String.fromCharCode.apply` over a typed array, a codec behind a
 // feature test, and a Blob feature test evaluated at load time.
+test('trees of records built and sorted in the style of fflate match JavaScript', async t => {
+  // Recursive records (a node's `l` and `r` are nodes) become a named interface of shared
+  // objects; sort comparators take two elements; `(l[i] = d)` as a value is the number stored;
+  // a returned window of a local typed array is a copy.
+  await matchesNode(t, [{ trees: {
+    'package.json': JSON.stringify({ name: 'trees', version: '1.0.0', main: 'index.js', types: 'index.d.ts' }),
+    'index.d.ts': 'export declare function describe(d: Uint8Array): string;\n',
+    'index.js': [
+      "'use strict';",
+      "var u8 = Uint8Array, u16 = Uint16Array;",
+      "var ln = function (n, l, d) {",
+      "\treturn n.s == -1",
+      "\t\t? Math.max(ln(n.l, l, d + 1), ln(n.r, l, d + 1))",
+      "\t\t: (l[n.s] = d);",
+      "};",
+      "var tree = function (d) {",
+      "\tvar t = [];",
+      "\tfor (var i = 0; i < d.length; ++i) {",
+      "\t\tif (d[i])",
+      "\t\t\tt.push({ s: i, f: d[i] });",
+      "\t}",
+      "\tvar s = t.length;",
+      "\tvar t2 = t.slice();",
+      "\tif (s < 2)",
+      "\t\treturn { t: new u8(0), l: 0 };",
+      "\tt.sort(function (a, b) { return a.f - b.f; });",
+      "\tt.push({ s: -1, f: 25001 });",
+      "\tvar l = t[0], r = t[1], i0 = 0, i1 = 1, i2 = 2;",
+      "\tt[0] = { s: -1, f: l.f + r.f, l: l, r: r };",
+      "\twhile (i1 != s - 1) {",
+      "\t\tl = t[t[i0].f < t[i2].f ? i0++ : i2++];",
+      "\t\tr = t[i0 != i1 && t[i0].f < t[i2].f ? i0++ : i2++];",
+      "\t\tt[i1++] = { s: -1, f: l.f + r.f, l: l, r: r };",
+      "\t}",
+      "\tvar tr = new u16(d.length);",
+      "\tvar mbt = ln(t[i1 - 1], tr, 0);",
+      "\tt2.sort(function (a, b) { return tr[b.s] - tr[a.s] || a.f - b.f; });",
+      "\treturn { t: new u8(tr), l: mbt, order: t2.map(function (x) { return x.s; }).join(',') };",
+      "};",
+      "var run = function (d) {",
+      "\tvar c = new u16(d.length);",
+      "\tvar n = 0;",
+      "\tfor (var i = 0; i < d.length; ++i)",
+      "\t\tif (d[i] > 2)",
+      "\t\t\tc[n++] = d[i] * 3;",
+      "\treturn { c: c.subarray(0, n), n: n };",
+      "};",
+      "var describe = function (d) {",
+      "\tvar h = tree(d);",
+      "\tvar r = run(d);",
+      "\treturn Array.from(h.t).join(',') + ' ' + h.l + ' ' + h.order + ' ' + Array.from(r.c).join(',') + ' ' + r.n;",
+      "};",
+      "exports.describe = describe;",
+    ].join('\n'),
+  } }], `
+import { describe } from 'trees';
+export function main(): string {
+  return describe(new Uint8Array([5, 0, 3, 9, 1, 7, 2, 2, 8])) + ' / ' + describe(new Uint8Array([4]));
+}
+`, ['--compile-package', 'trees']);
+});
+
+// Options objects in the style of fflate's deflateSync: the declaration file's option
+// interface is a record (optional fields may be missing); `for (k in a) o[k] = a[k]` copies a
+// record (`mrg`, one copy of the function per record); a local named like a module binding
+// (`fl`) is renamed; `return a, b, c`; `o.dictionary && 32` as a number and `opts && opts.out`
+// as a value; `process.version` at load time is the Node.js version compiled code matches.
+test('option records, merged records and minified statements in the style of fflate match JavaScript', async t => {
+  await matchesNode(t, [{ opts: {
+    'package.json': JSON.stringify({ name: 'opts', version: '1.0.0', main: 'index.js', types: 'index.d.ts' }),
+    'index.d.ts': [
+      'export interface PackOptions { level?: 0 | 1 | 6 | 9; mem?: number; dictionary?: Uint8Array; }',
+      'export interface UnpackOptions { out?: Uint8Array; }',
+      'export declare function pack(data: Uint8Array, opts?: PackOptions): string;',
+      'export declare function unpack(data: Uint8Array, opts?: UnpackOptions): number;',
+      'export declare const modern: boolean;',
+    ].join('\n') + '\n',
+    'index.js': [
+      "'use strict';",
+      "var fl = new Uint8Array([3, 1, 4]);",
+      "var mrg = function (a, b) {",
+      "\tvar o = {};",
+      "\tfor (var k in a)",
+      "\t\to[k] = a[k];",
+      "\tfor (var k in b)",
+      "\t\to[k] = b[k];",
+      "\treturn o;",
+      "};",
+      "var head = function (c, o) {",
+      "\tvar lv = o.level, fl = lv == 0 ? 0 : lv < 6 ? 1 : lv == 9 ? 3 : 2;",
+      "\tc[0] = 120, c[1] = (fl << 6) | (o.dictionary && 32);",
+      "\treturn c[1] + fl;",
+      "};",
+      "var mix = function (o) {",
+      "\tvar c = new Uint8Array(2);",
+      "\tvar n = head(c, o);",
+      "\treturn n, c[0], c[1] + fl[0];",
+      "};",
+      "function pack(data, opts) {",
+      "\tif (!opts)",
+      "\t\topts = {};",
+      "\tvar m = mrg(opts, { size: data.length });",
+      "\treturn mix(opts) + ':' + (m.level == null ? 6 : m.level) + ':' + m.size;",
+      "}",
+      "function unpack(data, opts) {",
+      "\tvar out = opts && opts.out;",
+      "\treturn out ? out.length + data.length : data.length;",
+      "}",
+      "var modern = !process.version || process.version.indexOf('v0.') !== 0;",
+      "exports.pack = pack;",
+      "exports.unpack = unpack;",
+      "exports.modern = modern;",
+    ].join('\n'),
+  } }], `
+import { pack, unpack, modern } from 'opts';
+export function main(): string {
+  const d = new Uint8Array([1, 2, 3]);
+  return [pack(d), pack(d, { level: 0 }), pack(d, { level: 9, dictionary: new Uint8Array(1) }), pack(d, { mem: 4 }),
+    String(unpack(d)), String(unpack(d, { out: new Uint8Array(5) })), String(modern)].join(' ');
+}
+`, ['--compile-package', 'opts']);
+});
+
 test('typed array code in the style of fflate matches JavaScript', async t => {
   await matchesNode(t, [{ bits: {
     'package.json': JSON.stringify({ name: 'bits', version: '1.0.0', main: 'index.js', types: 'index.d.ts' }),
@@ -1330,7 +1453,7 @@ test('typed array code in the style of fflate matches JavaScript', async t => {
       '\t\tcaught = "threw";',
       '\t}',
       "\tvar decoded = td ? td.decode(new u8([104, 105])) : '-';",
-      "\treturn [counts(d), t.length, flags, far, text, caught, decoded].join(' ');",
+      "\treturn counts(d) + ' ' + t.length + ' ' + flags + ' ' + far + ' ' + text + ' ' + caught + ' ' + decoded;",
       '}',
       "exports.blob = typeof Blob != 'undefined' && new Blob([new u8(2), 'ab']).size === 4;",
       'exports.run = run;',

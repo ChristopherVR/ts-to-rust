@@ -8,7 +8,7 @@
 // Each output position maps back to its JavaScript source for diagnostics.
 import { dirname, relative } from 'node:path';
 import ts from 'typescript';
-import { JsError, jsFail, ownersOf, strip, SymbolMap, varProblem, hoistedVarSymbols } from './js-model.mjs';
+import { JsError, jsFail, ownersOf, splitVarDeclaration, strip, SymbolMap, varProblem, hoistedVarSymbols } from './js-model.mjs';
 import { arrayPrototypeCall, isObjectCreate, isObjectCreateNull } from './infer.mjs';
 import { JsFunction } from './js-eval.mjs';
 
@@ -663,6 +663,13 @@ export function emitPackage(model, types, rootNames, { errors, memberNames, extr
       added = true;
       const file = files.get(wrapper.module.file);
       const classRef = classRefIn(wrapper.module);
+      if (wrapper.recursive) {
+        const body = types.recordBody(wrapper, classRef);
+        if (body.error) jsFail(wrapper.module.source, `cannot infer the type of a recursive record: ${body.error}`);
+        file.map.push({ at: file.text.length, origin: wrapper.module.source.getStart?.() ?? 0, mapped: false });
+        file.text += `export interface ${wrapper.name} ${body.text}\n`;
+        continue;
+      }
       if (wrapper.error) {
         const fields = types.errorFields(wrapper, classRef);
         if (fields.error) jsFail(wrapper.module.source, `cannot infer the type of an error's properties: ${fields.error}`);
@@ -1310,6 +1317,63 @@ ${fields.map(field => `  ${field.key}: ${field.type} = undefined;\n`).join('')}}
   // `Array.prototype.indexOf.call(list, item)` on instances of one array-like class hierarchy
   // declared in this module. The predicate or item is a parameter, whose type the helper takes;
   // a predicate declared with one parameter ignores the index and list JavaScript also passes.
+  // Whether an array literal initializes a variable used only as `name[index]` reads.
+  function onlyElementReads(literal) {
+    let holder = literal;
+    while (ts.isParenthesizedExpression(holder.parent)) holder = holder.parent;
+    const declaration = holder.parent;
+    if (!ts.isVariableDeclaration(declaration) || declaration.initializer !== holder || !ts.isIdentifier(declaration.name)) return false;
+    const symbol = checker.getSymbolAtLocation(declaration.name);
+    let only = true;
+    const scan = node => {
+      if (!only) return;
+      if (ts.isIdentifier(node) && node !== declaration.name && checker.getSymbolAtLocation(node) === symbol) {
+        const read = ts.isElementAccessExpression(node.parent) && node.parent.expression === node && !isWriteTarget(node.parent);
+        if (!read) only = false;
+      }
+      ts.forEachChild(node, scan);
+    };
+    // Code that is lowered: the reachable declarations of every module.
+    for (const module of model.modules.values()) {
+      for (const item of module.declarations) {
+        if (!reachable.has(item)) continue;
+        const nodes = item.kind === 'variable' ? [item.info.init] : [item.info.decl];
+        if (item.kind === 'class') {
+          for (const member of [...item.info.members.values(), ...item.info.statics.values()]) nodes.push(member.fn, member.init, member.get, member.set);
+        }
+        for (const node of nodes) if (node) scan(node);
+      }
+    }
+    return only;
+  }
+  // A module's helper: `String.fromCharCode(...list)` of a typed array of one kind.
+  function fromCharCodesHelper(node, kind) {
+    const module = [...model.modules.values()].find(candidate => candidate.source === node.getSourceFile());
+    const key = JSON.stringify([module.file, 'fromCharCodes', kind]);
+    if (!arrayLikeHelpers.has(key)) {
+      const name = `fromCharCodes${kind}Builtin${arrayLikeHelpers.size}`;
+      arrayLikeHelpers.set(key, { name, module, text: `export function ${name}(list: ${kind}): string {
+  let text: string = '';
+  for (let index: number = 0; index < list.length; index++) text += String.fromCharCode(list[index]!);
+  return text;
+}
+` });
+    }
+    return arrayLikeHelpers.get(key).name;
+  }
+  // A module's helper throwing the TypeError of reading an element of `undefined` or `null`.
+  function nothingReadHelper(node, base, statement = false) {
+    const module = [...model.modules.values()].find(candidate => candidate.source === node.getSourceFile());
+    const key = JSON.stringify([module.file, 'nothingRead', base, statement]);
+    if (!arrayLikeHelpers.has(key)) {
+      const name = `read${base === 'null' ? 'Null' : 'Undefined'}Builtin${arrayLikeHelpers.size}`;
+      arrayLikeHelpers.set(key, { name, module, text: `export function ${name}(key: number | string): ${statement ? 'void' : 'never'} {
+  throw new TypeError("Cannot read properties of ${base} (reading '" + String(key) + "')");
+}
+` });
+    }
+    return arrayLikeHelpers.get(key).name;
+  }
   // A module's helper changing an element of one typed array kind by `delta` (see collectEdits).
   function incrementHelper(node, kind) {
     const module = [...model.modules.values()].find(candidate => candidate.source === node.getSourceFile());
@@ -1320,6 +1384,19 @@ ${fields.map(field => `  ${field.key}: ${field.type} = undefined;\n`).join('')}}
   const old: number = list[index] ?? NaN;
   list[index] = old + delta;
   return prefix ? old + delta : old;
+}
+` });
+    }
+    return arrayLikeHelpers.get(key).name;
+  }
+  function storeHelper(node, kind) {
+    const module = [...model.modules.values()].find(candidate => candidate.source === node.getSourceFile());
+    const key = JSON.stringify([module.file, 'store', kind]);
+    if (!arrayLikeHelpers.has(key)) {
+      const name = `store${kind}Builtin${arrayLikeHelpers.size}`;
+      arrayLikeHelpers.set(key, { name, module, text: `export function ${name}(list: ${kind}, index: number, value: number): number {
+  list[index] = value;
+  return value;
 }
 ` });
     }
@@ -1432,9 +1509,64 @@ ${fields.map(field => `  ${field.key}: ${field.type} = undefined;\n`).join('')}}
     }
     return false;
   }
+  // A local variable of a function named like a module-level variable of its file (fflate's
+  // `fl` of `zlh` and its table `fl`): the compiler rejects the shadowing (Rust would read
+  // the name in a pattern as the module constant), so the local gets a fresh name.
+  var topNames, localNames;
+  function localName(symbol) {
+    topNames ??= new Map();
+    localNames ??= new Map();
+    if (!symbol) return undefined;
+    if (localNames.has(symbol)) return localNames.get(symbol);
+    let renamed;
+    const declaration = symbol.valueDeclaration;
+    if (declaration && ts.isVariableDeclaration(declaration) && ts.isIdentifier(declaration.name)
+        && ts.findAncestor(declaration.parent, isFunctionNode)) {
+      const file = declaration.getSourceFile();
+      if (!topNames.has(file)) {
+        const names = new Set();
+        for (const statement of file.statements) {
+          if (ts.isVariableStatement(statement)) {
+            for (const item of statement.declarationList.declarations) if (ts.isIdentifier(item.name)) names.add(item.name.text);
+          }
+        }
+        topNames.set(file, names);
+      }
+      const names = topNames.get(file);
+      const name = declaration.name.text;
+      if (names.has(name)) {
+        const fn = ts.findAncestor(declaration.parent, isFunctionNode);
+        const used = new Set();
+        (function visit(node) {
+          if (ts.isIdentifier(node)) used.add(node.text);
+          ts.forEachChild(node, visit);
+        })(fn);
+        let index = 1;
+        while (names.has(`${name}_${index}`) || used.has(`${name}_${index}`)) index++;
+        renamed = `${name}_${index}`;
+      }
+    }
+    localNames.set(symbol, renamed);
+    return renamed;
+  }
+  // Whether the value of `node` is only tested for truthiness: a condition, an operand of `!`,
+  // or an operand of `&&` / `||` that is itself tested.
+  function inTest(node) {
+    let outer = node;
+    while (ts.isParenthesizedExpression(outer.parent)) outer = outer.parent;
+    const parent = outer.parent;
+    if (ts.isPrefixUnaryExpression(parent) && parent.operator === K.ExclamationToken) return true;
+    if ((ts.isIfStatement(parent) || ts.isWhileStatement(parent) || ts.isDoStatement(parent)) && parent.expression === outer) return true;
+    if ((ts.isConditionalExpression(parent) || ts.isForStatement(parent)) && parent.condition === outer) return true;
+    if (ts.isBinaryExpression(parent) && [K.AmpersandAmpersandToken, K.BarBarToken].includes(parent.operatorToken.kind)) {
+      return parent.left === outer && parent.operatorToken.kind === K.AmpersandAmpersandToken || inTest(parent);
+    }
+    return false;
+  }
   function collectEdits(root, edits, classRef, typed) {
     const source = root.getSourceFile();
     const chained = [];
+    const localChains = [];
     const splitArguments = [];
     (function visit(node) {
       if (isFunctionNode(node) && node !== root) {
@@ -1471,10 +1603,17 @@ ${fields.map(field => `  ${field.key}: ${field.type} = undefined;\n`).join('')}}
           // (`x!: T`, a definite assignment assertion, which the Rust lane gives a placeholder.)
           const placeholder = !empty && ['number', 'string', 'boolean'].includes(type)
             && (types.isProvedAssigned(declaration) || closureRead(declaration, node.parent));
-          return `${declaration.name.text}${placeholder ? '!' : ''}: ${type}${empty ? ' = undefined' : ''}`;
+          return `${localName(checker.getSymbolAtLocation(declaration.name)) ?? declaration.name.text}${placeholder ? '!' : ''}: ${type}${empty ? ' = undefined' : ''}`;
         });
         const at = node.getStart(source) + 1;
         edits.push({ pos: at, end: at, text: ` let ${declared.join(', ')};`, after: true });
+      }
+      if (ts.isIdentifier(node) && !(ts.isPropertyAccessExpression(node.parent) && node.parent.name === node)
+          && !(ts.isPropertyAssignment(node.parent) && node.parent.name === node)) {
+        const shorthand = ts.isShorthandPropertyAssignment(node.parent);
+        const symbol = shorthand ? checker.getShorthandAssignmentValueSymbol(node.parent) : checker.getSymbolAtLocation(node);
+        const renamed = localName(symbol);
+        if (renamed) edits.push({ pos: node.getStart(source), end: node.end, text: shorthand ? `${node.text}: ${renamed}` : renamed });
       }
       // A use of an alias of a built-in global (`new u8(n)`) names the global.
       if (ts.isIdentifier(node) && !(ts.isPropertyAccessExpression(node.parent) && node.parent.name === node)) {
@@ -1618,7 +1757,7 @@ ${fields.map(field => `  ${field.key}: ${field.type} = undefined;\n`).join('')}}
       // TypeScript sees, for one, that a function ends in its `return`).
       if (ts.isIfStatement(node) && types.isPureCondition(node.expression)) {
         const live = types.isDead(node.thenStatement, env.s) ? node.elseStatement
-          : node.elseStatement && types.isDead(node.elseStatement, env.s) ? node.thenStatement : undefined;
+          : node.elseStatement && types.isDead(node.elseStatement, env.s) || types.isAlwaysTaken(node, env.s) ? node.thenStatement : undefined;
         // A block branch stands in for the `if` when nothing in it is block-scoped (the compiled
         // lane has no bare blocks).
         const lexical = statement => ts.isVariableStatement(statement) && statement.declarationList.flags & ts.NodeFlags.BlockScoped
@@ -1705,7 +1844,18 @@ ${fields.map(field => `  ${field.key}: ${field.type} = undefined;\n`).join('')}}
         }
       }
       // `a && b` whose `a` is always falsy is `a`: `b` never runs.
-      if (ts.isBinaryExpression(node) && node.operatorToken.kind === K.BarBarToken && types.isDead(node.left, env.s)) {
+      // `a || b` of an object or nothing: `(a) ?? (b)` (parenthesized, as `??` cannot mix with
+      // `||` and `&&`).
+      if (ts.isBinaryExpression(node) && node.operatorToken.kind === K.BarBarToken && types.isNullishOr(node, env.s)
+          && !types.isDead(node.left, env.s) && !types.isDead(node.right, env.s) && !types.emptyFallback(node, env.s)) {
+        edits.push({ pos: node.getStart(source), end: node.left.getStart(source), text: '((' });
+        edits.push({ pos: node.left.end, end: node.right.getStart(source), text: ') ?? (' });
+        edits.push({ pos: node.right.end, end: node.end, text: '))', after: true });
+        visit(node.left);
+        visit(node.right);
+        return;
+      }
+      if (ts.isBinaryExpression(node) && [K.BarBarToken, K.AmpersandAmpersandToken].includes(node.operatorToken.kind) && types.isDead(node.left, env.s)) {
         edits.push({ pos: node.getStart(source), end: node.right.getStart(source), text: '(' });
         edits.push({ pos: node.right.end, end: node.end, text: ')' });
         visit(node.right);
@@ -1732,9 +1882,59 @@ ${fields.map(field => `  ${field.key}: ${field.type} = undefined;\n`).join('')}}
       }
       // A numeric operand that may be `undefined` is NaN (ToNumber), and an argument a built-in
       // rejects when it is `undefined` is asserted.
-      if (ts.isExpression(node) && types.isNanOperand(node, env.s)) {
+      // `return a, b, c;` (minified code): `{ a; b; return c; }`.
+      if (ts.isReturnStatement(node) && node.expression && ts.isBinaryExpression(node.expression)
+          && node.expression.operatorToken.kind === K.CommaToken) {
+        const commas = [];
+        let last = node.expression;
+        while (ts.isBinaryExpression(last) && last.operatorToken.kind === K.CommaToken) {
+          commas.push(last.operatorToken);
+          last = last.left;
+        }
+        // (Braces only where one statement is expected: the compiler takes no nested blocks.)
+        const braces = !ts.isBlock(node.parent) && !ts.isCaseOrDefaultClause(node.parent);
+        edits.push({ pos: node.getStart(source), end: node.expression.getStart(source), text: braces ? '{ ' : '' });
+        // An operand that only reads (`n`, `c[0]`) has no effect: it is left out.
+        const pure = operand => isPureRead(operand) || ts.isElementAccessExpression(strip(operand))
+          && isPureRead(strip(operand).expression) && (ts.isIdentifier(strip(strip(operand).argumentExpression))
+            || ts.isNumericLiteral(strip(strip(operand).argumentExpression)));
+        for (const comma of commas.reverse()) {
+          const operand = comma.parent.left;
+          const first = !(ts.isBinaryExpression(operand) && operand.operatorToken.kind === K.CommaToken);
+          if (first && pure(operand)) edits.push({ pos: operand.getStart(source), end: comma.end, text: '' });
+          else if (!first && pure(operand.right)) edits.push({ pos: operand.operatorToken.end, end: comma.end, text: '' });
+          else edits.push({ pos: comma.getStart(source), end: comma.end, text: ';' });
+        }
+        edits.push({ pos: node.expression.right.getStart(source), end: node.expression.right.getStart(source), text: 'return ' });
+        if (braces) edits.push({ pos: node.end, end: node.end, text: ' }', after: true });
+      }
+      // `a && b` of an object-or-undefined `a` used as a value (`opts && opts.out`): `b` or
+      // `undefined`, which `(a ? b : undefined)` says in types the compiler takes.
+      if (ts.isBinaryExpression(node) && node.operatorToken.kind === K.AmpersandAmpersandToken
+          && types.emptyAnd(node, env.s) === 'undefined' && !inTest(node) && !(() => {
+            for (let at = node; ; at = at.parent) {
+              if (types.isNanOperand(at, env.s)) return true;
+              if (!ts.isParenthesizedExpression(at.parent)) return false;
+            }
+          })()) {
         edits.push({ pos: node.getStart(source), end: node.getStart(source), text: '(' });
-        edits.push({ pos: node.end, end: node.end, text: ' ?? NaN)', after: true });
+        edits.push({ pos: node.operatorToken.getStart(source), end: node.operatorToken.end, text: '?' });
+        edits.push({ pos: node.end, end: node.end, text: ' : undefined)', after: true });
+      }
+      if (ts.isExpression(node) && types.isNanOperand(node, env.s)) {
+        // `a && b` of an object-or-empty `a` (`o.dictionary && 32`): `(a ? b : NaN)`, an empty
+        // `a` as its number (`undefined` NaN, `null` 0).
+        const logical = ts.isBinaryExpression(strip(node)) && strip(node).operatorToken.kind === K.AmpersandAmpersandToken;
+        const empty = logical && types.emptyAnd(strip(node), env.s);
+        if (logical && empty && empty !== 'both') {
+          const and = strip(node);
+          edits.push({ pos: and.getStart(source), end: and.getStart(source), text: '(' });
+          edits.push({ pos: and.operatorToken.getStart(source), end: and.operatorToken.end, text: '?' });
+          edits.push({ pos: and.end, end: and.end, text: ` : ${empty === 'null' ? '0' : 'NaN'})`, after: true });
+        } else {
+          edits.push({ pos: node.getStart(source), end: node.getStart(source), text: logical ? 'Number(' : '(' });
+          edits.push({ pos: node.end, end: node.end, text: logical ? ')' : ' ?? NaN)', after: true });
+        }
       }
       // `list[i]++` of a typed array: `list[i] += 1` as a statement, otherwise a helper that
       // stores the changed element and returns the old (postfix) or new (prefix) number.
@@ -1759,11 +1959,44 @@ ${fields.map(field => `  ${field.key}: ${field.type} = undefined;\n`).join('')}}
         visit(target.argumentExpression);
         return;
       }
+      // `for (var k in a) o[k] = a[k];` over records: `o = { ...o, ...a };`.
+      if (ts.isForInStatement(node) && types.isCopyLoop(node, env.s)) {
+        const { target, source: from } = types.copyLoop(node);
+        const guard = types.copyLoopMayBeEmpty(node, env.s) ? `if (${from.text}) ` : '';
+        edits.push({ pos: node.getStart(source), end: node.end, text: `${guard}${target.text} = { ...${target.text}, ...${from.text} };` });
+        return;
+      }
+      // `(list[i] = v)` of a typed array whose value is used: a helper that stores `v` and returns
+      // it (the assigned number, not the element it converts to).
+      if (ts.isBinaryExpression(node) && node.operatorToken.kind === K.EqualsToken && ts.isElementAccessExpression(strip(node.left))
+          && types.typedElementKind(strip(node.left), env.s)) {
+        // Unused: a statement, a `for` head, or a comma operand whose value is unused.
+        const unusedValue = expression => {
+          let outer = expression;
+          while (ts.isParenthesizedExpression(outer.parent)) outer = outer.parent;
+          const parent = outer.parent;
+          return ts.isExpressionStatement(parent) || ts.isForStatement(parent) && (parent.incrementor === outer || parent.initializer === outer)
+            || ts.isBinaryExpression(parent) && parent.operatorToken.kind === K.CommaToken && (parent.left === outer || unusedValue(parent));
+        };
+        if (!unusedValue(node)) {
+          const target = strip(node.left);
+          const name = storeHelper(node, types.typedElementKind(target, env.s));
+          edits.push({ pos: node.getStart(source), end: target.getStart(source), text: `${name}(` });
+          visit(target.expression);
+          edits.push({ pos: target.expression.end, end: target.argumentExpression.getStart(source), text: ', ' });
+          visit(target.argumentExpression);
+          edits.push({ pos: target.argumentExpression.end, end: node.right.getStart(source), text: ', ' });
+          visit(node.right);
+          edits.push({ pos: node.right.end, end: node.end, text: ')', after: true });
+          return;
+        }
+      }
       // A typed array element read not proved inside the array, whose value is used other than
       // as an operand (where outside the array it is NaN, see isNanOperand) or in an equality
       // test: asserted, so a read outside the array stops the program rather than continuing
       // differently.
       if (ts.isElementAccessExpression(node) && types.isUncheckedElement(node, env.s) && !types.isNanOperand(node, env.s)
+          && !types.isStoredElement(node, env.s)
           && !isWriteTarget(node) && !(ts.isBinaryExpression(node.parent) && [K.QuestionQuestionToken, K.EqualsEqualsEqualsToken,
             K.ExclamationEqualsEqualsToken, K.EqualsEqualsToken, K.ExclamationEqualsToken].includes(node.parent.operatorToken.kind))
           && !ts.isTypeOfExpression(node.parent) && !(model.inBounds(node) || types.isEvidenceInBounds(node, env.s))) {
@@ -1772,13 +2005,47 @@ ${fields.map(field => `  ${field.key}: ${field.type} = undefined;\n`).join('')}}
         while (ts.isParenthesizedExpression(outer.parent)) outer = outer.parent;
         const parent = outer.parent;
         const condition = ts.isPrefixUnaryExpression(parent) && parent.operator === K.ExclamationToken
-          || (ts.isIfStatement(parent) || ts.isWhileStatement(parent) || ts.isDoStatement(parent) || ts.isConditionalExpression(parent)) && parent.condition === outer
+          || (ts.isIfStatement(parent) || ts.isWhileStatement(parent) || ts.isDoStatement(parent)) && parent.expression === outer
+          || (ts.isConditionalExpression(parent) || ts.isForStatement(parent)) && parent.condition === outer
           || (ts.isIfStatement(parent) || ts.isWhileStatement(parent) || ts.isDoStatement(parent)) && parent.expression === outer
           || ts.isForStatement(parent) && parent.condition === outer;
         if (condition) {
           edits.push({ pos: node.getStart(source), end: node.getStart(source), text: '(' });
           edits.push({ pos: node.end, end: node.end, text: ' ?? NaN)', after: true });
         } else edits.push({ pos: node.end, end: node.end, text: '!', after: true });
+      }
+      // `nothing[k]` of a value always `undefined` (or `null`): JavaScript's TypeError, thrown
+      // after the key is evaluated.
+      if (ts.isElementAccessExpression(node) && types.nothingRead(node, env.s)) {
+        const name = nothingReadHelper(node, types.nothingRead(node, env.s));
+        // `target = nothing[k];` with a target of names only: evaluating the target has no
+        // effect, so the statement is the throw.
+        const pure = target => ts.isIdentifier(target) || ts.isPropertyAccessExpression(target) && pure(strip(target.expression))
+          || ts.isElementAccessExpression(target) && pure(strip(target.expression))
+            && (ts.isIdentifier(strip(target.argumentExpression)) || ts.isLiteralExpression(strip(target.argumentExpression)))
+          || ts.isNonNullExpression(target) && pure(strip(target.expression));
+        let value = node;
+        while (ts.isParenthesizedExpression(value.parent)) value = value.parent;
+        const assignment = value.parent;
+        if (ts.isBinaryExpression(assignment) && assignment.operatorToken.kind === K.EqualsToken && assignment.right === value
+            && ts.isExpressionStatement(assignment.parent) && pure(strip(assignment.left))) {
+          // (A statement helper returns `void`: code after it stays reachable to the compiler.)
+          const statement = nothingReadHelper(node, types.nothingRead(node, env.s), true);
+          edits.push({ pos: assignment.getStart(source), end: node.argumentExpression.getStart(source), text: `${statement}(` });
+          edits.push({ pos: node.argumentExpression.end, end: assignment.end, text: ')', after: true });
+          visit(node.argumentExpression);
+          return;
+        }
+        edits.push({ pos: node.getStart(source), end: node.argumentExpression.getStart(source), text: `${name}(` });
+        edits.push({ pos: node.argumentExpression.end, end: node.end, text: ')', after: true });
+        visit(node.argumentExpression);
+        return;
+      }
+      // A hole of an array literal held by a variable whose every use reads an element: reads of
+      // a hole and of `undefined` agree (only `in`, own keys and iteration tell them apart).
+      if (ts.isOmittedExpression(node) && ts.isArrayLiteralExpression(node.parent) && onlyElementReads(node.parent)) {
+        edits.push({ pos: node.getStart(source), end: node.getStart(source), text: 'undefined' });
+        return;
       }
       if (ts.isExpression(node) && types.isNumberOperand(node, env.s)) {
         edits.push({ pos: node.getStart(source), end: node.getStart(source), text: 'Number(' });
@@ -1791,6 +2058,14 @@ ${fields.map(field => `  ${field.key}: ${field.type} = undefined;\n`).join('')}}
           && ['String.fromCharCode', 'String.fromCodePoint', 'Math.max', 'Math.min'].includes(strip(strip(node.expression).expression).getText(source))
           && types.isListArgument(node.arguments[1], env.s)) {
         const callee = strip(node.expression);
+        const kind = types.listArgumentKind(node.arguments[1], env.s);
+        if (callee.expression.getText(source) === 'String.fromCharCode' && kind !== 'array') {
+          // Over a typed array: a helper adding one code unit per element (the same string).
+          const name = fromCharCodesHelper(node, kind);
+          edits.push({ pos: node.getStart(source), end: node.arguments[1].getStart(source), text: `${name}(` });
+          visit(node.arguments[1]);
+          return;
+        }
         edits.push({ pos: callee.expression.end, end: node.arguments[1].getStart(source), text: '(...' });
         visit(node.arguments[1]);
         return;
@@ -2063,6 +2338,31 @@ ${fields.map(field => `  ${field.key}: ${field.type} = undefined;\n`).join('')}}
           edits.push({ pos: node.end, end: node.end, text: '.items', after: true });
         }
       }
+      // `t.f = x += v` (also `=` inside) as a statement or an item of a comma list of one, with
+      // `x` a local and `t.f` a chain of names not naming `x`: `x += v, t.f = x`. The target's
+      // names are read after the inner assignment instead of before; it does not change them.
+      if (ts.isExpressionStatement(node) || ts.isForStatement(node) && node.incrementor) {
+        const items = [];
+        (function flatten(expression) {
+          if (ts.isBinaryExpression(expression) && expression.operatorToken.kind === K.CommaToken) {
+            flatten(expression.left);
+            flatten(expression.right);
+          } else items.push(expression);
+        })(ts.isExpressionStatement(node) ? node.expression : node.incrementor);
+        const names = expression => ts.isIdentifier(expression) || ts.isPropertyAccessExpression(expression) && names(expression.expression);
+        for (const item of items) {
+          if (!ts.isBinaryExpression(item) || item.operatorToken.kind !== K.EqualsToken || !names(item.left)) continue;
+          const inner = strip(item.right);
+          if (!ts.isBinaryExpression(inner) || !ts.isAssignmentOperator(inner.operatorToken.kind) || !ts.isIdentifier(strip(inner.left))) continue;
+          const local = strip(inner.left).text;
+          let mentions = false;
+          (function scan(child) {
+            if (ts.isIdentifier(child) && child.text === local) mentions = true;
+            ts.forEachChild(child, scan);
+          })(item.left);
+          if (!mentions) localChains.push({ outer: item, inner, local });
+        }
+      }
       // `a = d[k] = v;` storing into a dictionary: `d[k] = v; a = d[k];`. Reading the entry back
       // gives the value just written (a dictionary has no accessors), and the receiver and key
       // are names, so evaluating them again has no effect.
@@ -2090,6 +2390,15 @@ ${fields.map(field => `  ${field.key}: ${field.type} = undefined;\n`).join('')}}
         return text.text;
       });
       edits.push({ pos: literal.getStart(source), end: literal.end, text: values.join(', ') });
+    }
+    for (const { outer, inner, local } of localChains) {
+      const target = outer.left;
+      const inside = edits.filter(edit => edit.pos >= target.getStart(source) && edit.end <= target.end);
+      const text = new Output(source);
+      text.slice(target.getStart(source), target.end, inside);
+      for (const edit of inside) edits.splice(edits.indexOf(edit), 1);
+      edits.push({ pos: outer.getStart(source), end: inner.getStart(source), text: '' });
+      edits.push({ pos: inner.end, end: outer.end, text: `, ${text.text} = ${local}`, after: true });
     }
     for (const { statement, outer, inner } of chained) {
       const target = inner.left;
@@ -2191,20 +2500,25 @@ ${fields.map(field => `  ${field.key}: ${field.type} = undefined;\n`).join('')}}
         const problem = varProblem(checker, symbol, fn);
         if (problem) jsFail(problem.node, problem.message);
       }
+      const split = flags === 0 && splitVarDeclaration(checker, symbol, declaration) === declaration;
       const writes = (() => {
         let found = false;
         (function visit(node) {
           if (found) return;
           // Unreachable code lowers to nothing.
           if (types.isDead(node, env.s)) return;
-          if (ts.isBinaryExpression(node) && ts.isAssignmentOperator(node.operatorToken.kind)
-              && ts.isIdentifier(strip(node.left)) && checker.getSymbolAtLocation(strip(node.left)) === symbol) found = true;
+          // A `var` declared again in another block is one binding per declaration (see
+          // splitVarDeclaration): only writes to this one count.
+          const ours = target => ts.isIdentifier(target) && checker.getSymbolAtLocation(target) === symbol
+            && (!split || splitVarDeclaration(checker, symbol, target) === declaration);
+          if (ts.isBinaryExpression(node) && ts.isAssignmentOperator(node.operatorToken.kind) && ours(strip(node.left))) found = true;
+          // A for...in copy into it becomes an assignment of a spread (see types.copyLoop).
+          if (ts.isForInStatement(node) && types.isCopyLoop(node, env.s) && ours(types.copyLoop(node).target)) found = true;
           if ((ts.isPrefixUnaryExpression(node) || ts.isPostfixUnaryExpression(node))
-              && (node.operator === K.PlusPlusToken || node.operator === K.MinusMinusToken)
-              && ts.isIdentifier(strip(node.operand)) && checker.getSymbolAtLocation(strip(node.operand)) === symbol) found = true;
+              && (node.operator === K.PlusPlusToken || node.operator === K.MinusMinusToken) && ours(strip(node.operand))) found = true;
           ts.forEachChild(node, visit);
         })(fn);
-        return found || symbol.declarations.length > 1;
+        return found || !split && symbol.declarations.length > 1;
       })();
       const inLoopHead = ts.isForInStatement(list.parent) || ts.isForOfStatement(list.parent);
       // A for-in/of head binds a fresh constant each iteration unless the body changes it.

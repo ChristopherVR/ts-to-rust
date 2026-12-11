@@ -427,9 +427,31 @@ export function inferTypes(model, { seeds, imported, recordClasses = new Map(), 
   // The copy of `fn` that a call with these argument facts runs, from code running in `context`.
   const kindsSeen = new Map();
   const constantRecords = new Set();
+  // Parameters a function copies with `for (k in p) o[k] = p[k]` (fflate's `mrg`): each record
+  // passed is its own kind, so the copy made for one call does not merge the records of others.
+  const copiedParams = new Map();
+  function copiedParam(fn, index) {
+    if (!copiedParams.has(fn)) {
+      const found = new Set();
+      (function visit(node) {
+        if (node !== fn && isFunctionNode(node)) return;
+        const copy = ts.isForInStatement(node) && copyLoop(node);
+        if (copy) {
+          const symbol = checker.getSymbolAtLocation(copy.source);
+          const at = fn.parameters.findIndex(parameter => ts.isIdentifier(parameter.name) && checker.getSymbolAtLocation(parameter.name) === symbol);
+          if (at >= 0) found.add(at);
+        }
+        ts.forEachChild(node, visit);
+      })(fn);
+      copiedParams.set(fn, found);
+    }
+    return copiedParams.get(fn).has(index);
+  }
   function variantFor(fn, call, argumentFacts, context, receiver = undefined) {
     const kinds = fn.parameters.map((parameter, index) => {
-      const list = [...new Set((argumentFacts[index] ?? []).map(kindOf).filter(Boolean))].sort();
+      const kind = copiedParam(fn, index)
+        ? fact => fact.startsWith('record:') ? 'record:' + find(Number(fact.slice(7))) : kindOf(fact) : kindOf;
+      const list = [...new Set((argumentFacts[index] ?? []).map(kind).filter(Boolean))].sort();
       const seen = kindsSeen.get(`${nodeId(fn)}:${index}`) ?? new Set();
       kindsSeen.set(`${nodeId(fn)}:${index}`, seen);
       for (const kind of list) seen.add(kind);
@@ -680,8 +702,39 @@ export function inferTypes(model, { seeds, imported, recordClasses = new Map(), 
         return ['class:' + info.order];
       }
     }
+    // A declared object type of data properties (`interface DeflateOptions { level?: ... }`): a
+    // record of those fields; an optional one may be missing. One record per declared type.
+    const inLibrary = decl => /(^|[\\/])lib\.[\w.]*\.d\.ts$/u.test(decl.getSourceFile().fileName);
+    if (type.flags & F.Object && !type.getCallSignatures().length && !type.getConstructSignatures().length
+        && !checker.getIndexInfosOfType(type).length && checker.getPropertiesOfType(type).length
+        && !(type.symbol?.declarations ?? []).some(inLibrary)) {
+      const key = 'trec:' + checker.typeToString(type, undefined, ts.TypeFormatFlags.NoTruncation | ts.TypeFormatFlags.UseFullyQualifiedType);
+      if (declaredRecords.has(key)) return ['record:' + find(declaredRecords.get(key))];
+      const root = slot(key, 'record');
+      declaredRecords.set(key, root);
+      const info = recordInfo(root);
+      for (const property of checker.getPropertiesOfType(type)) {
+        if (property.flags & (ts.SymbolFlags.Method | ts.SymbolFlags.Accessor)) continue;
+        // A field declared with values of several kinds (`mtime?: Date | string | number`), or of
+        // a type with no facts (`any`, a function), is a field without seeded values: the code
+        // that writes it is the evidence.
+        const facts = fromType(checker.getTypeOfSymbol(property), thisClass);
+        const kinds = new Set(facts.filter(fact => fact !== 'undefined' && fact !== 'null').map(fact => fact.replace(/:.*/u, '')));
+        const seeded = kinds.size <= 1;
+        const field = slot(`${key}:${property.name}`, property.name);
+        recordInfo(root).fields.set(property.name, field);
+        if (property.flags & ts.SymbolFlags.Optional) {
+          recordInfo(root).optional.add(property.name);
+          add(field, ['undefined']);
+        }
+        if (seeded) add(field, facts);
+      }
+      void info;
+      return ['record:' + find(root)];
+    }
     return [];
   }
+  const declaredRecords = new Map();
   function hasAny(type, depth = 0) {
     if (!type || depth > 4) return false;
     if (type.flags & F.Any) return true;
@@ -1016,7 +1069,13 @@ export function inferTypes(model, { seeds, imported, recordClasses = new Map(), 
     return Number(array.slice(6));
   }
 
-  function callbackFlow(callback, element, context, extra = []) {
+  // `secondFacts`: the facts of the callback's second parameter (an index; for `sort`, the other
+  // element: pass 'element').
+  function callbackFlow(callback, element, context, extra = [], secondFacts = ['number']) {
+    const secondFlow = (parameter, s) => {
+      if (secondFacts !== 'element') add(paramSlot(parameter, s), secondFacts);
+      else if (element !== undefined) unify(paramSlot(parameter, s), element);
+    };
     callback = callback && strip(callback);
     if (callback && !ts.isFunctionExpression(callback) && !ts.isArrowFunction(callback)) {
       // A function value (a parameter, a variable): each function it may hold is called.
@@ -1025,7 +1084,7 @@ export function inferTypes(model, { seeds, imported, recordClasses = new Map(), 
         for (const parameter of fn.parameters) fromArgument(paramSlot(parameter, s), undefined);
         const [first, second] = fn.parameters;
         if (first && element !== undefined) unify(paramSlot(first, s), element);
-        if (second) add(paramSlot(second, s), ['number']);
+        if (second) secondFlow(second, s);
         extra.forEach((facts, index) => {
           const parameter = fn.parameters[index + 2];
           if (parameter) add(paramSlot(parameter, s), facts);
@@ -1039,7 +1098,7 @@ export function inferTypes(model, { seeds, imported, recordClasses = new Map(), 
     for (const parameter of callback.parameters) fromArgument(paramSlot(parameter, s), undefined);
     const [first, second] = callback.parameters;
     if (first && element !== undefined) unify(paramSlot(first, s), element);
-    if (second) add(paramSlot(second, s), ['number']);
+    if (second) secondFlow(second, s);
     extra.forEach((facts, index) => {
       const parameter = callback.parameters[index + 2];
       if (parameter) add(paramSlot(parameter, s), facts);
@@ -1080,7 +1139,7 @@ export function inferTypes(model, { seeds, imported, recordClasses = new Map(), 
         }
         return receiver.filter(fact => fact.startsWith('array:'));
       case 'sort': case 'filter': case 'forEach': case 'some': case 'every': case 'find': case 'findIndex': {
-        callbackFlow(args[0], element, context);
+        callbackFlow(args[0], element, context, [], name === 'sort' ? 'element' : undefined);
         if (name === 'filter' || name === 'sort') return receiver.filter(fact => fact.startsWith('array:'));
         if (name === 'find') return element === undefined ? [] : [...read(element), 'undefined'];
         if (name === 'findIndex') return ['number'];
@@ -1206,6 +1265,56 @@ export function inferTypes(model, { seeds, imported, recordClasses = new Map(), 
     K.LessThanLessThanToken, K.GreaterThanGreaterThanToken, K.GreaterThanGreaterThanGreaterThanToken, K.AmpersandToken, K.BarToken,
     K.CaretToken, K.LessThanToken, K.GreaterThanToken, K.LessThanEqualsToken, K.GreaterThanEqualsToken]);
   const nanOperands = new Set();
+  // `if` statements without `else` whose condition is always true.
+  const alwaysTaken = new Set();
+  // Element reads of `undefined` or `null` (see the ElementAccessExpression case): which one.
+  const nothingReads = new Map();
+  // `a || b` whose `a` is an object or nothing (see binary): lowered as `a ?? b`.
+  const nullishOrs = new Set();
+  // `for (var k in a) o[k] = a[k];` (fflate's `mrg`, "Walmart object spread"): the source
+  // and target identifiers, or undefined. Over records it is `o = { ...o, ...a }`: for...in
+  // visits a plain object's own keys in the order a spread copies them.
+  const copyLoops = new Map();
+  const emptyAnds = new Map();
+  function copyLoop(statement) {
+    if (!ts.isForInStatement(statement) || !ts.isVariableDeclarationList(statement.initializer)
+        || statement.initializer.declarations.length !== 1 || !ts.isIdentifier(statement.initializer.declarations[0].name)) return undefined;
+    const key = statement.initializer.declarations[0].name;
+    const source = strip(statement.expression);
+    let body = statement.statement;
+    if (ts.isBlock(body) && body.statements.length === 1) body = body.statements[0];
+    if (!ts.isIdentifier(source) || !ts.isExpressionStatement(body)) return undefined;
+    const assignment = strip(body.expression);
+    if (!ts.isBinaryExpression(assignment) || assignment.operatorToken.kind !== K.EqualsToken) return undefined;
+    const left = strip(assignment.left);
+    const right = strip(assignment.right);
+    const keyed = (access, object) => ts.isElementAccessExpression(access) && ts.isIdentifier(strip(access.argumentExpression))
+      && strip(access.argumentExpression).text === key.text && ts.isIdentifier(strip(access.expression))
+      && (!object || strip(access.expression).text === object);
+    if (!keyed(left) || !keyed(right, source.text)) return undefined;
+    return { target: strip(left.expression), source, key };
+  }
+  // Unchecked typed array reads stored into a local as they are (see the typed element read).
+  const storedElements = new Set();
+  function storedRead(node) {
+    let outer = node;
+    while (ts.isParenthesizedExpression(outer.parent)) outer = outer.parent;
+    const parent = outer.parent;
+    return ts.isBinaryExpression(parent) && parent.operatorToken.kind === K.EqualsToken && parent.right === outer
+      && ts.isIdentifier(strip(parent.left));
+  }
+  // Whether only the truthiness of `node`'s value is used: a test of `if`, a loop or `?:`, the
+  // operand of `!`, or an operand of `&&`/`||` that is itself a test.
+  function testPosition(node) {
+    let outer = node;
+    while (ts.isParenthesizedExpression(outer.parent)) outer = outer.parent;
+    const parent = outer.parent;
+    if ((ts.isIfStatement(parent) || ts.isWhileStatement(parent) || ts.isDoStatement(parent)) && parent.expression === outer
+        || (ts.isConditionalExpression(parent) || ts.isForStatement(parent)) && parent.condition === outer) return true;
+    if (ts.isPrefixUnaryExpression(parent) && parent.operator === K.ExclamationToken) return true;
+    return ts.isBinaryExpression(parent) && [K.AmpersandAmpersandToken, K.BarBarToken].includes(parent.operatorToken.kind)
+      && testPosition(parent);
+  }
   // Typed array element reads not proved inside the array (outside it they read `undefined`).
   const uncheckedElements = new Set();
   // Typed array element accesses: the typed array kinds of their receiver.
@@ -1214,7 +1323,7 @@ export function inferTypes(model, { seeds, imported, recordClasses = new Map(), 
     node = strip(node);
     return ts.isElementAccessExpression(node) && uncheckedElements.has(nodeId(node) + sfx(node, context));
   };
-  const listArguments = new Set();
+  const listArguments = new Map();
   const numberOperands = new Set();
   // Arguments a built-in method rejects with a TypeError when they are `undefined` or `null`
   // (`bytes.set(source)`): the lowering asserts them, as it asserts a receiver.
@@ -2351,6 +2460,15 @@ export function inferTypes(model, { seeds, imported, recordClasses = new Map(), 
         noteReceiver(node, object);
         collectionUse(node.expression, object, context);
         const index = typeOf(node.argumentExpression, context);
+        // A read of an element of `undefined` (or `null`) always throws a TypeError: it gives no
+        // value (the lowering throws it).
+        if (object.length && (object.every(fact => fact === 'undefined') || object.every(fact => fact === 'null'))
+            && !node.questionDotToken && !(ts.isBinaryExpression(node.parent) && ts.isAssignmentOperator(node.parent.operatorToken.kind)
+              && node.parent.left === node) && !((ts.isPrefixUnaryExpression(node.parent) || ts.isPostfixUnaryExpression(node.parent))
+              && (node.parent.operator === K.PlusPlusToken || node.parent.operator === K.MinusMinusToken))) {
+          nothingReads.set(nodeId(node) + sfx(node, context), object[0]);
+          return [];
+        }
         // A constant position of a tuple.
         const position = strip(node.argumentExpression);
         const constantIndex = ts.isNumericLiteral(position) ? Number(position.text) : undefined;
@@ -2380,6 +2498,12 @@ export function inferTypes(model, { seeds, imported, recordClasses = new Map(), 
         if (librariesOf(object).length && librariesOf(object).every(name => TYPED_ARRAY_NAMES.includes(name)) && index.every(fact => fact === 'number')) {
           if (!model.inBounds(node)) uncheckedElements.add(nodeId(node) + sfx(node, context));
           typedElements.set(nodeId(node) + sfx(node, context), [...new Set(librariesOf(object))]);
+          // Assigned to a local (`x = list[i]`, as fflate's `cln = c[i]` one past the end): the
+          // `undefined` it is in JavaScript.
+          if (!model.inBounds(node) && storedRead(node)) {
+            storedElements.add(nodeId(node) + sfx(node, context));
+            return ['number', 'undefined'];
+          }
           return ['number'];
         }
         // A record read with a computed key is a dictionary; a missing key reads `undefined`.
@@ -2423,6 +2547,9 @@ export function inferTypes(model, { seeds, imported, recordClasses = new Map(), 
       flowsFrom(node.right, value, node);
       assignmentFacts.set(nodeId(node) + sfx(node, context), value);
       assignTo(node.left, value, context);
+      // A typed array element given `undefined` stores ToNumber(undefined), NaN.
+      if (value.includes('undefined') && value.includes('number') && ts.isElementAccessExpression(strip(node.left))
+          && typedElements.has(nodeId(strip(node.left)) + sfx(node, context))) nanOperands.add(nodeId(node.right) + sfx(node, context));
       return value;
     }
     if (ts.isAssignmentOperator(operator)) {
@@ -2473,6 +2600,17 @@ export function inferTypes(model, { seeds, imported, recordClasses = new Map(), 
           deadCode.add(nodeId(node.right) + sfx(node, context));
           return left;
         }
+        // A pure `a` that is always an object: the value is `b`.
+        if (left.length && left.every(truthyOnly) && pureCondition(node.left)) {
+          deadCode.add(nodeId(node.left) + sfx(node, context));
+          return right;
+        }
+        // `a && b` of an object-or-empty `a`: its number (an operand of `|`) is `a ? +b : +a`,
+        // with `+undefined` NaN and `+null` 0.
+        if (left.length && left.every(fact => truthyOnly(fact) || isEmpty(fact))) {
+          const empty = new Set(left.filter(isEmpty));
+          emptyAnds.set(nodeId(node) + sfx(node, context), empty.size === 2 ? 'both' : [...empty][0] ?? 'none');
+        }
         return right.length ? [...right, ...left.filter(f => isEmpty(f) || PRIMITIVES.includes(f)).map(f => f === 'boolean' ? 'false' : f)] : [];
       // `a || b` is a truthy `a` or `b`.
       // `a || b` is a truthy `a` or `b`; `b` is never evaluated when `a` is always truthy.
@@ -2487,6 +2625,11 @@ export function inferTypes(model, { seeds, imported, recordClasses = new Map(), 
         if (pureCondition(node.left) && deadBranch(node.left, context) === true) {
           deadCode.add(nodeId(node.left) + sfx(node, context));
           return right;
+        }
+        // An object or `undefined`/`null`: objects are truthy, so `a || b` is `a ?? b`.
+        // (Only where its value is used: as a test, `||` already only asks for truthiness.)
+        if (left.some(isEmpty) && left.every(fact => isEmpty(fact) || truthyOnly(fact)) && !testPosition(node)) {
+          nullishOrs.add(nodeId(node) + sfx(node, context));
         }
         const empty = emptyInstanceClass(node, left);
         if (empty) {
@@ -2628,7 +2771,68 @@ export function inferTypes(model, { seeds, imported, recordClasses = new Map(), 
     if (ts.isBinaryExpression(node) && !ts.isAssignmentOperator(node.operatorToken.kind)) return pureCondition(node.left) && pureCondition(node.right);
     return false;
   }
+  // Record fields some reachable code assigns (`o.k = v`), as `root:key` (see constantOf).
+  const assignedFields = new Set();
+  // The number a pure expression always has, as `{ value }`: a numeric literal; `!x`; a `var`
+  // or `let` never assigned after its initializer; a field of records whose every object
+  // literal gives it the same numeric literal and that no reachable code assigns (fflate's
+  // `st = { l: 1 }`). Undefined otherwise.
+  function constantOf(node, context, seen = new Set()) {
+    node = strip(node);
+    if (ts.isNumericLiteral(node)) return { value: Number(node.text) };
+    if (ts.isPrefixUnaryExpression(node) && node.operator === K.ExclamationToken) {
+      const operand = constantOf(node.operand, context, seen);
+      return operand && { value: !operand.value };
+    }
+    if (ts.isIdentifier(node)) {
+      const symbol = model.resolve(checker.getSymbolAtLocation(node));
+      const decl = symbol?.valueDeclaration;
+      if (!decl || !ts.isVariableDeclaration(decl) || !ts.isIdentifier(decl.name) || !decl.initializer || seen.has(decl)) return undefined;
+      let scope = decl.parent;
+      while (scope && !isFunctionNode(scope) && !ts.isSourceFile(scope)) scope = scope.parent;
+      let assigned = false;
+      (function visit(child) {
+        if (assigned) return;
+        if (ts.isBinaryExpression(child) && ts.isAssignmentOperator(child.operatorToken.kind) && isSymbolAt(strip(child.left), symbol)
+            || (ts.isPrefixUnaryExpression(child) || ts.isPostfixUnaryExpression(child))
+              && (child.operator === K.PlusPlusToken || child.operator === K.MinusMinusToken) && isSymbolAt(strip(child.operand), symbol)
+            || ts.isVariableDeclaration(child) && child !== decl && isSymbolAt(child.name, symbol)
+            || (ts.isForInStatement(child) || ts.isForOfStatement(child)) && isSymbolAt(strip(child.initializer), symbol)) assigned = true;
+        else ts.forEachChild(child, visit);
+      })(scope ?? decl.getSourceFile());
+      if (assigned) return undefined;
+      seen.add(decl);
+      return constantOf(decl.initializer, context, seen);
+    }
+    if (ts.isPropertyAccessExpression(node) && !node.questionDotToken) {
+      // (Reading from `undefined` or `null` throws before the value matters.)
+      const receiver = typeOf(node.expression, context).filter(fact => fact !== 'undefined' && fact !== 'null');
+      if (!receiver.length || !receiver.every(fact => fact.startsWith('record:'))) return undefined;
+      const key = node.name.text;
+      let value;
+      for (const root of recordsOf(receiver).map(find)) {
+        if (assignedFields.has(root + ':' + key)) return undefined;
+        const literals = [...recordLiterals.values()].filter(([, id]) => find(id) === root).map(([literal]) => literal);
+        if (!literals.length) return undefined;
+        for (const literal of literals) {
+          if (literal.properties.some(property => !ts.isPropertyAssignment(property) && !ts.isShorthandPropertyAssignment(property))) return undefined;
+          const property = literal.properties.find(item => item.name && ts.isIdentifier(item.name) && item.name.text === key);
+          const initializer = property && ts.isPropertyAssignment(property) && strip(property.initializer);
+          if (!initializer || !ts.isNumericLiteral(initializer)) return undefined;
+          if (value !== undefined && value !== Number(initializer.text)) return undefined;
+          value = Number(initializer.text);
+        }
+      }
+      return value === undefined ? undefined : { value };
+    }
+    return undefined;
+  }
   function deadBranch(condition, context) {
+    // A pure condition whose value is a known constant.
+    if (pureCondition(condition)) {
+      const constant = constantOf(condition, context);
+      if (constant) return !constant.value;
+    }
     // A pure condition that is always `undefined` or `null` is always false.
     if (pureCondition(condition)) {
       const facts = typeOf(condition, context);
@@ -2698,6 +2902,7 @@ export function inferTypes(model, { seeds, imported, recordClasses = new Map(), 
       for (const root of recordsOf(receiver)) {
         matched = true;
         add(recordField(root, key), value);
+        assignedFields.add(find(root) + ':' + key);
       }
       if (recordsOf(receiver).length || key === 'length') mutates(receiver);
       collectionUse(target.expression, receiver, context);
@@ -2720,7 +2925,10 @@ export function inferTypes(model, { seeds, imported, recordClasses = new Map(), 
         for (const info of classesOf(object)) add(indexSlot(info), value);
         if (index.includes('undefined')) assertedIndexes.add(nodeId(target) + sfx(target, context));
       } else if (element !== undefined) add(element, value);
-      else note(target, 'element assignment to a value that is not an array');
+      else if (librariesOf(object).length && librariesOf(object).every(name => TYPED_ARRAY_NAMES.includes(name))) {
+        // A typed array element write (the kind names the array for the lowering).
+        typedElements.set(nodeId(target) + sfx(target, context), [...new Set(librariesOf(object))]);
+      } else note(target, 'element assignment to a value that is not an array');
       return;
     }
     note(target, 'unsupported assignment target');
@@ -2828,7 +3036,8 @@ export function inferTypes(model, { seeds, imported, recordClasses = new Map(), 
         && ['String.fromCharCode', 'String.fromCodePoint', 'Math.max', 'Math.min'].includes(strip(callee.expression).getText())) {
       const list = typeOf(node.arguments[1], context);
       if (list.length && list.every(fact => fact.startsWith('array:') || fact.startsWith('lib:') && TYPED_ARRAY_NAMES.includes(fact.slice(4)))) {
-        listArguments.add(nodeId(node.arguments[1]) + sfx(node, context));
+        const kinds = [...new Set(list.map(fact => fact.startsWith('lib:') ? fact.slice(4) : 'array'))];
+        listArguments.set(nodeId(node.arguments[1]) + sfx(node, context), kinds.length === 1 ? kinds[0] : 'array');
         return strip(callee.expression).getText().startsWith('String') ? ['string'] : ['number'];
       }
     }
@@ -3312,6 +3521,7 @@ export function inferTypes(model, { seeds, imported, recordClasses = new Map(), 
         const dead = folded ?? deadBranch(statement.expression, context);
         if (dead !== true) walkStatement(statement.thenStatement, context);
         else if (folded === undefined) markDead(statement.thenStatement, sfx(statement, context));
+        if (dead === false && folded === undefined && !statement.elseStatement) alwaysTaken.add(nodeId(statement) + sfx(statement, context));
         if (dead !== false) walkStatement(statement.elseStatement, context);
         else if (statement.elseStatement && folded === undefined) markDead(statement.elseStatement, sfx(statement, context));
         return;
@@ -3330,6 +3540,26 @@ export function inferTypes(model, { seeds, imported, recordClasses = new Map(), 
         walkStatement(statement.statement, context);
         return;
       case K.ForInStatement: case K.ForOfStatement: {
+        // `for (k in a) o[k] = a[k]` of records: a spread of `a` into `o` (see copyLoop).
+        const copy = copyLoop(statement);
+        if (copy) {
+          const source = typeOf(copy.source, context);
+          const target = typeOf(copy.target, context);
+          // (Not known yet: nothing to copy this round, and no dictionary use either.)
+          const records = facts => facts.every(fact => fact.startsWith('record:') || isEmpty(fact));
+          if (records(source) && records(target)) {
+            // (A source that may be `undefined` or `null` copies nothing then.)
+            copyLoops.set(nodeId(statement) + sfx(statement, context), source.some(isEmpty));
+            for (const from of recordsOf(source)) {
+              const info = recordInfo(from);
+              if (info.dict !== undefined) note(statement, 'a for...in copy of a dictionary');
+              for (const [key, field] of [...info.fields]) {
+                for (const into of recordsOf(target)) add(recordField(into, key), read(field));
+              }
+            }
+            return;
+          }
+        }
         const collection = typeOf(statement.expression, context);
         collectionUse(statement.expression, collection, context);
         if (statement.kind === K.ForInStatement) observe(collection);
@@ -3465,6 +3695,12 @@ export function inferTypes(model, { seeds, imported, recordClasses = new Map(), 
     foldedComparisons.clear();
     narrowedReads.clear();
     nanOperands.clear();
+    alwaysTaken.clear();
+    nothingReads.clear();
+    nullishOrs.clear();
+    storedElements.clear();
+    copyLoops.clear();
+    emptyAnds.clear();
     uncheckedElements.clear();
     typedElements.clear();
     listArguments.clear();
@@ -4093,6 +4329,33 @@ export function inferTypes(model, { seeds, imported, recordClasses = new Map(), 
     }
     return { text: classRef(errorClasses.get(root)) };
   }
+  // Records whose fields hold records of their own kind (a tree's `{ l: node, r: node }`): a
+  // type cannot spell itself inline, so each is a named interface (root -> its declaration),
+  // declared by the module creating the first of its objects.
+  const recursiveRecords = new Map();
+  const recordStack = new Set();
+  function recursiveRecord(root) {
+    if (!recursiveRecords.has(root)) {
+      const literal = [...recordLiterals.values()].filter(([, id]) => find(id) === root).map(([node]) => node)
+        .sort((a, b) => a.getSourceFile().fileName < b.getSourceFile().fileName ? -1 : a.getSourceFile().fileName > b.getSourceFile().fileName ? 1 : a.pos - b.pos)[0];
+      const module = literal && moduleOfFile.get(literal.getSourceFile());
+      if (!module) return undefined;
+      const taken = new Set([...model.modules.values()].flatMap(other => [...other.source.locals?.keys() ?? []].map(String)));
+      let name = `Record${recursiveRecords.size + 1}`;
+      while (taken.has(name) || [...classes.values()].some(other => other.name === name)) name += '_';
+      recursiveRecords.set(root, { name, module, wrapper: true, recursive: true, root });
+    }
+    return recursiveRecords.get(root);
+  }
+  // The `{ a: T; b?: U }` text of a record's fields (`part` types a field slot).
+  function recordText(info, part) {
+    const fields = [...info.fields].map(([key, field]) => {
+      const name = /^[A-Za-z_$][\w$]*$/u.test(key) ? key : JSON.stringify(key);
+      const type = part(field, `field ${key}`);
+      return info.optional.has(key) ? `${name}?: ${type.replace(/ \| undefined$/u, '')}` : `${name}: ${type}`;
+    });
+    return `{ ${fields.join('; ')} }`;
+  }
   const typeCache = new Map();
   function typeOfSlot(id, classRef, stack = new Set(), extra = [], items = false) {
     id = find(id);
@@ -4156,15 +4419,22 @@ export function inferTypes(model, { seeds, imported, recordClasses = new Map(), 
       } else if (kinds.has('record')) {
         const info = recordInfo(Number(rest[0].slice(7)));
         // A missing key reads `undefined`, so the value type includes it.
+        const root = find(Number(rest[0].slice(7)));
         if (info.dict !== undefined) text = `Record<string, ${part(info.dict, 'dictionary value').replace(/(?: \| undefined)?$/u, ' | undefined')}>`;
-        else {
-          if (!info.fields.size) return { error: 'empty object' };
-          const fields = [...info.fields].map(([key, field]) => {
-            const name = /^[A-Za-z_$][\w$]*$/u.test(key) ? key : JSON.stringify(key);
-            const type = part(field, `field ${key}`);
-            return info.optional.has(key) ? `${name}?: ${type.replace(/ \| undefined$/u, '')}` : `${name}: ${type}`;
-          });
-          text = `{ ${fields.join('; ')} }`;
+        else if (!info.fields.size) return { error: 'empty object' };
+        else if (recordStack.has(root)) {
+          // A record inside itself: its named interface.
+          const named = recursiveRecord(root);
+          if (!named) return { error: 'recursive record type' };
+          text = classRef(named);
+        } else {
+          recordStack.add(root);
+          try {
+            text = recordText(info, part);
+          } finally {
+            recordStack.delete(root);
+          }
+          if (recursiveRecords.has(root)) text = classRef(recursiveRecords.get(root));
         }
       }
     } catch (error) {
@@ -4182,11 +4452,12 @@ export function inferTypes(model, { seeds, imported, recordClasses = new Map(), 
     } else if (kinds.has('array')) {
       stack.add(id);
       const element = typeOfSlot(Number(rest[0].slice(6)), classRef, stack);
-      // A tuple whose positions differ: `[number, string]`.
+      // An array only read at constant positions is a tuple (`[number, string]`): its reads are
+      // inside it.
       const positions = tupleOf(Number(rest[0].slice(6)));
       const parts = positions?.map(position => typeOfSlot(position, classRef, stack));
       stack.delete(id);
-      if (parts && parts.every(part => !part.error) && (element.error || new Set(parts.map(part => part.text)).size > 1)) {
+      if (parts?.length && parts.every(part => !part.error)) {
         text = `[${parts.map(part => part.text).join(', ')}]`;
       } else {
         if (element.error) return { error: 'array element: ' + element.error };
@@ -4314,6 +4585,14 @@ export function inferTypes(model, { seeds, imported, recordClasses = new Map(), 
     // some copy): JavaScript throws a TypeError there.
     mayBeEmpty: node => (receivers.get(node) ?? []).some(isEmpty),
     isNanOperand: (node, s = '') => nanOperands.has(nodeId(node) + s),
+    isAlwaysTaken: (node, s = '') => alwaysTaken.has(nodeId(node) + s),
+    nothingRead: (node, s = '') => nothingReads.get(nodeId(node) + s),
+    isNullishOr: (node, s = '') => nullishOrs.has(nodeId(node) + s),
+    isStoredElement: (node, s = '') => storedElements.has(nodeId(node) + s),
+    isCopyLoop: (node, s = '') => copyLoops.has(nodeId(node) + s),
+    copyLoopMayBeEmpty: (node, s = '') => copyLoops.get(nodeId(node) + s) === true,
+    emptyAnd: (node, s = '') => emptyAnds.get(nodeId(node) + s),
+    copyLoop,
     isUncheckedElement: (node, s = '') => uncheckedElements.has(nodeId(node) + s),
     // The one typed array kind an element access reads (`Uint16Array`), or undefined.
     typedElementKind: (node, s = '') => {
@@ -4321,6 +4600,8 @@ export function inferTypes(model, { seeds, imported, recordClasses = new Map(), 
       return kinds?.length === 1 ? kinds[0] : undefined;
     },
     isListArgument: (node, s = '') => listArguments.has(nodeId(node) + s),
+    // The typed array kind of a list argument (`Uint8Array`), or `array`.
+    listArgumentKind: (node, s = '') => listArguments.get(nodeId(node) + s),
     isNumberOperand: (node, s = '') => numberOperands.has(nodeId(node) + s),
     isPureCondition: node => pureCondition(node),
     assertsArgument: (node, s = '') => assertedArguments.has(nodeId(node) + s),
@@ -4436,6 +4717,22 @@ export function inferTypes(model, { seeds, imported, recordClasses = new Map(), 
       return { text: `Record<string, ${entry}>`, entry };
     },
     // The fields an error subclass declares: [{ key, type }] or { error }.
+    // The `{ ... }` body of a recursive record's interface (see recursiveRecord).
+    recordBody: (wrapper, classRef) => {
+      recordStack.add(wrapper.root);
+      try {
+        return { text: recordText(recordInfo(wrapper.root), (slot, what) => {
+          const result = typeOfSlot(slot, classRef);
+          if (result.error) throw new SlotError(`${what}: ${result.error}`);
+          return result.text;
+        }) };
+      } catch (error) {
+        if (error instanceof SlotError) return { error: error.message };
+        throw error;
+      } finally {
+        recordStack.delete(wrapper.root);
+      }
+    },
     errorFields: (wrapper, classRef) => {
       const info = recordInfo(wrapper.root);
       const fields = [];

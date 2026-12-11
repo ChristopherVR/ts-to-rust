@@ -216,6 +216,14 @@ mod __tsr_text_ops {
     }
 
     // @end-helper
+    // @helper subarray_mut
+    pub(super) fn subarray_mut<T>(input: &mut [T], start: f64, end: f64) -> &mut [T] {
+        let start = relative(input.len(), start);
+        let end = relative(input.len(), end).max(start);
+        &mut input[start..end]
+    }
+
+    // @end-helper
     // @helper view_window
     /// `new DataView(x.buffer, x.byteOffset + offset, length?)`: the bytes from `offset`
     /// (ECMAScript ToIndex), `length` of them or the rest. An offset or length outside the

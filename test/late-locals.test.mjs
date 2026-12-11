@@ -34,7 +34,6 @@ test('let declarations without an initializer match JavaScript', async t => {
 
 test('let declarations without an initializer fail closed on unsupported types', async t => {
   await rejects(t, [
-    ['array', 'export function f(): number { let xs: number[]; xs = [1]; return xs.length; }', /without an initializer/u],
     ['function', 'export function f(): number { let g: () => number; g = () => 1; return g(); }', /without an initializer/u],
   ]);
 });

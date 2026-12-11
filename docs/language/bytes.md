@@ -12,6 +12,7 @@ Required parameters typed as the built-in `Uint8Array` (also `Uint8Array | Uint8
 - Missing bytes compare as JavaScript `undefined` against numeric values or other byte reads, and work with numeric `??` defaults.
 - Inputs are plain byte sequences, without JavaScript subclassing, custom iteration, resizing or detachment.
 - Identity and returning borrowed byte arrays are unsupported.
+- A parameter the body assigns (`dat = withDictionary`) owns a copy of the bytes it was given, so it can hold the new array.
 
 ## Owned typed arrays
 
@@ -23,6 +24,7 @@ Required parameters typed as the built-in `Uint8Array` (also `Uint8Array | Uint8
 - `.length`, `.byteLength`, element reads (`undefined` when out of range).
 - Element writes, `x[i] = f(x[i])` and `x[i]++`/`x[i]--` statements (also on number arrays, where they are `x[i] += 1`) with ToUint8/ToInt8/ToUint16/ToInt16/ToUint32/ToInt32 wrapping (writes outside the array are ignored, as in JavaScript).
 - `.set(source, offset?)` (a RangeError panic when the source does not fit), `.fill(value, start?, end?)`, `.slice` (a copy), `.subarray` (a borrowed window), `for...of` and returning.
+- A returned `subarray` of a typed array local the function owns (also as a field of a returned object literal), when the return names the array nowhere else except for `.length` and element reads: nothing else can see the buffer afterwards, so the window is copied out.
 - `.join(separator?)`, `.indexOf(x)`, `.lastIndexOf(x)` and `.includes(x)`, as on a number array of the elements (also on borrowed `Uint8Array`s).
 - `.reverse()` and `.sort()` (numeric order; for float arrays `-0` before `+0` and every NaN last) as statements on a local or a parameter the function changes; their result (the receiver itself) cannot be used, and `sort` with a comparator fails at conversion.
 - `new Int32Array(n).fill(value)` (any typed array) as a value: a new array of the value converted to the element type.
@@ -32,7 +34,7 @@ Required parameters typed as the built-in `Uint8Array` (also `Uint8Array | Uint8
 ### Ownership rules
 
 - A function that writes into a `Uint8Array` parameter takes `&mut Vec<u8>` and callers pass a local they own.
-- Because a subarray shares memory in JavaScript, a window of an owned array is only allowed when the array does not change afterwards in the function; an argument may read a typed array lent mutably to the same call only through a copy (`f(x, x.slice())`).
+- Because a subarray shares memory in JavaScript, a window of an owned array is only allowed when the array does not change afterwards in the function, or, for `const w = o.subarray(a, b)` written through (element writes, `set`, `fill`, passed to a function that changes it), when `o` is not used at all until `w`'s last use and is a local the function owns (not a parameter, closure capture or loop borrow): then `w` is a mutable window of `o` (`&mut o[a..b]`, the writes land in `o`). Otherwise it fails closed; an argument may read a typed array lent mutably to the same call only through a copy (`f(x, x.slice())`).
 - Owned `Uint8Array`s are also class fields (`private chunks: Uint8Array[] = []`), elements of arrays, Map and dictionary values and tuple elements; an array parameter of them (`readonly Uint8Array[]`) borrows a slice of owned arrays.
 - A value that keeps a borrowed `Uint8Array` parameter (pushing it into a field, storing it in a record) holds a copy, which is unobservable only when no other reference to those bytes survives. So every caller must pass fresh bytes (a `new` or literal, or a call result other than `subarray`, `fill`, `set`, `sort`, `reverse` or `copyWithin`, which return a view of or the receiver itself), or a local at its last use (no later use of it or of a local initialized from it, such as a `DataView` over its buffer, no closure using it, and not inside a loop it outlives). A parameter passed on as it is makes the same demand of its own callers.
 - An optional `Uint8Array` (`data?: Uint8Array`, `Uint8Array | undefined`) is owned and passed by value, like other optional collections.

@@ -34,6 +34,8 @@ Records whose fields code changes (`name.localSheet = itab - 1`, `group.count++`
 
 Spreading such an object copies its fields when every field is required and none is a collection (JavaScript would share the collection and skip a missing field); destructuring reads its fields, and a `const` binding of a collection field is a copy when nothing in its scope can change that field (see [Shared collections](sharing.md#copies-that-need-no-handle)). Union records, tuples, module data and records converted from class instances cannot change; changing them fails at conversion. A field of an optional object changes in place once the checker proves it present (`if (previous) previous.items.push(x)`). `o.f ??= v` sets a missing field of such an object (or of a class instance) held by a name, also as a value (`const b = (o.f ??= {})`, `(o.f ??= {})[key] = x`); other logical assignments fail at conversion.
 
+A record whose fields hold records of its own type, directly or through other records (`interface Node { l?: Node; r?: Node }`), is such an object as well, since a Rust struct cannot contain itself.
+
 ## Tuples
 
 - A tuple of one element type (`readonly [number, number]`, also with element names) is an array of that type.

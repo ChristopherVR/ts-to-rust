@@ -15,6 +15,8 @@ Arrays (`T[]`, `readonly T[]`, `Array<T>`, `ReadonlyArray<T>`) of supported valu
 JavaScript reference identity must never become observable with copies: where a program aliases an array it changes (or compares arrays with `===`), arrays of that kind become [shared handles](sharing.md) instead, and changing an array while `for...of` iterates it fails at conversion. A result `a ?? b` or `t ? a : b` of two fresh arrays (literals, call results, copies) is itself fresh.
 
 - A `let` array, typed array, dictionary, `Map` or `Set` assigned again (`chunk = new Uint8Array(n)`) takes the new value whole: a fresh value, or a local at its last use. Assigning one that an alias, a view (`subarray`), a closure or a `for...of` loop still refers to fails at conversion (in JavaScript they would keep the old value).
+- A collection `let` declared without a value (`let co: Uint16Array;`) is assigned before every read, as the checker requires.
+- A local closure that assigns a collection local of its function (`buf = nbuf`, also an optional one) takes it as a leading parameter it changes, lent at each call, so the closure and the function see one current array. The closure must only be called directly (not passed or stored), and the lent local cannot also appear in the call's arguments; otherwise conversion fails.
 
 - `const view = items` names a collection local (or parameter) a second time: reads through either name see the same array, as in JavaScript; changing, storing or returning it through the alias fails at conversion.
 - `const row = TABLE[i]!` copies an array out of module data into a local that cannot change.

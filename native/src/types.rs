@@ -602,10 +602,11 @@ impl Scalar {
         Self::intern(Def::JsObject)
     }
 
-    /// A function type's parameter that changes `inner` in place.
+    /// A function type's parameter that changes `inner` (a collection, or an optional one a
+    /// closure assigns) in place.
     pub(crate) fn lent_of(inner: Self) -> Option<Self> {
-        (inner.is_collection() && inner.signature().is_none())
-            .then(|| Self::intern(Def::Mut(inner)))
+        let collection = inner.is_collection() || inner.defined().is_some_and(Self::is_collection);
+        (collection && inner.signature().is_none()).then(|| Self::intern(Def::Mut(inner)))
     }
 
     /// The collection a function type's changed parameter lends mutably.

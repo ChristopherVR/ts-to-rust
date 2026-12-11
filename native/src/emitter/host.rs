@@ -1378,7 +1378,7 @@ impl Emitter<'_> {
         for (param, arg) in params.iter().zip(args) {
             rendered.push(self.host_argument(*param, arg, scope)?);
         }
-        rendered.push(format!("{emitted}.as_mut_slice()"));
+        rendered.push(format!("&mut {emitted}[..]"));
         let call = format!("self::{module}::{function}({})", rendered.join(", "));
         Ok(format!("{};", self.must_propagate(&call)?))
     }

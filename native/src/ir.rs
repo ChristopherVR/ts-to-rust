@@ -848,6 +848,13 @@ pub(crate) enum Expr {
         input: Box<Expr>,
         args: Vec<Expr>,
     },
+    /// `o.subarray(a, b)` of the owned typed array local `name` held by a `let` that writes
+    /// through it: a mutable window borrowing `o` (the compiler proves `o` unused while the
+    /// window lives). Only a `let` initializer.
+    TypedWindow {
+        name: String,
+        args: Vec<Expr>,
+    },
     /// The bytes a `DataView` with an offset (and length) covers within a Uint8Array's
     /// bytes; `whole` when they are the whole buffer (owned bytes), so a window outside them
     /// is JavaScript's RangeError.

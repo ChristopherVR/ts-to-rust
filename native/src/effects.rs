@@ -699,6 +699,11 @@ impl<'a> Effects<'a> {
                 }
                 self.expressions(items);
             }
+            Expr::TypedWindow { name, args } => {
+                self.names.insert(name);
+                self.assigned.insert(name);
+                self.expressions(args);
+            }
             Expr::DictHas { input, key, .. } => {
                 self.expression(input);
                 self.expression(key);

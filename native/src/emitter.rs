@@ -531,7 +531,12 @@ impl<'m> Emitter<'m> {
                 return invalid("module binding conflicts with the error helper");
             }
             emitter.output.borrow_mut().push_str(ERROR_MODULE);
-            if let Some(decode) = emitter.decode_helper.get() {
+            // Only a fatal decoder fails (the error type exists only then).
+            if let Some(decode) = emitter
+                .decode_helper
+                .get()
+                .filter(|_| emitter.helper_fragments.borrow().contains("fatal_decode"))
+            {
                 writeln!(
                     emitter.output.borrow_mut(),
                     "\nimpl ::core::convert::From<self::{decode}::TextDecodeError> for self::__tsr_error::Error {{\n    fn from(_: self::{decode}::TextDecodeError) -> Self {{\n        Self::new(\"TypeError\", \"The encoded data was not valid for encoding utf-8\".encode_utf16().collect())\n    }}\n}}"
@@ -1211,6 +1216,11 @@ impl<'m> Emitter<'m> {
                             });
                             format!("::core::option::Option<{}>", parameter.ty)
                         }
+                        // A typed array cannot change length: a changed one is lent as a slice, so
+                        // a window of a longer array (`o.subarray(a, b)`) can be lent too.
+                        None if parameter.mutable && parameter.ty.typed().is_some() => {
+                            format!("&mut [{}]", parameter.ty.typed().expect("typed").rust())
+                        }
                         None if parameter.mutable => format!("&mut {}", parameter.ty),
                         None if lent => format!("&{}", parameter.ty),
                         None => parameter.ty.parameter(),
@@ -1261,7 +1271,16 @@ impl<'m> Emitter<'m> {
                 if *exported && !self.environment.is_empty() {
                     self.line(1, "self::__tsr_check_environment();");
                 }
-                if void {
+                if void
+                    && self.current_fallible.get()
+                    && matches!(
+                        body.last(),
+                        Some(Stmt::Throw { .. } | Stmt::ThrowObject { .. })
+                    )
+                {
+                    // A body ending in `throw`: its error is the tail value.
+                    self.tail(body, &mut scope, *result, 1)?;
+                } else if void {
                     self.statements(body, &mut scope, *result, 1, Loop::Outside)?;
                     if self.current_fallible.get() && !self.leaves(body) {
                         self.line(1, "::core::result::Result::Ok(())");
@@ -1795,6 +1814,57 @@ impl<'m> Emitter<'m> {
             Stmt::Let {
                 name,
                 ty,
+                value: Expr::TypedWindow { name: array, args },
+                ..
+            } => {
+                let Some(kind) = ty.typed() else {
+                    return invalid("a typed array window must have a typed array type");
+                };
+                let Some(local) = scope.get(array) else {
+                    return invalid(format!("unknown typed array {array}"));
+                };
+                if local.ty != *ty || !local.mutable || local.borrowed {
+                    return invalid(
+                        "a typed array window needs an owned mutable typed array local",
+                    );
+                }
+                if args.len() > 2 {
+                    return invalid("subarray accepts at most two numeric arguments");
+                }
+                self.require_helpers(&["subarray_mut", "text_window", "text_integer"]);
+                let args = self.numeric_arguments(args, scope)?;
+                let start = args.first().map_or("0.0", String::as_str);
+                let end = args
+                    .get(1)
+                    .map_or("::core::primitive::f64::INFINITY", String::as_str);
+                let helper = self.text_module();
+                let array = self.emitted_name(array, scope).to_owned();
+                self.bind_local(
+                    scope,
+                    name,
+                    Local {
+                        ty: *ty,
+                        mutable: true,
+                        borrowed: true,
+                    },
+                )?;
+                // The bounds read the array before the window borrows it.
+                let start_name = self.fresh_local_name("__tsr_start", scope);
+                let end_name = self.fresh_local_name("__tsr_end", scope);
+                self.line(depth, &format!("let {start_name} = {start};"));
+                self.line(depth, &format!("let {end_name} = {end};"));
+                let name = self.emitted_name(name, scope);
+                self.line(
+                    depth,
+                    &format!(
+                        "let {name}: &mut [{}] = self::{helper}::subarray_mut(&mut {array}[..], {start_name}, {end_name});",
+                        kind.rust()
+                    ),
+                );
+            }
+            Stmt::Let {
+                name,
+                ty,
                 mutable,
                 value,
                 placeholder,
@@ -1892,7 +1962,23 @@ impl<'m> Emitter<'m> {
                     let expr = self
                         .owned_value(value, scope)?
                         .expect(binding.ty, "assignment")?;
-                    self.line(depth, &format!("{name} = {expr};"));
+                    // Through `&mut` for a collection lent to a closure.
+                    let place = if binding.borrowed {
+                        format!("*{name}")
+                    } else {
+                        name.to_owned()
+                    };
+                    self.line(depth, &format!("{place} = {expr};"));
+                    return Ok(());
+                }
+                if binding.borrowed && binding.ty.defined().is_some_and(Scalar::is_collection) {
+                    if *op != Assign::Set {
+                        return invalid("an optional collection is only assigned whole");
+                    }
+                    let expr = self
+                        .owned_value(value, scope)?
+                        .expect(binding.ty, "assignment")?;
+                    self.line(depth, &format!("*{name} = {expr};"));
                     return Ok(());
                 }
                 if *op == Assign::Add && binding.ty == Scalar::Text {
@@ -2422,7 +2508,7 @@ impl<'m> Emitter<'m> {
                         )
                     } else {
                         format!(
-                            "self::{}::at({emitted}.as_slice(), {index_name})",
+                            "self::{}::at(&{emitted}[..], {index_name})",
                             self.array_module()
                         )
                     };
@@ -2442,7 +2528,7 @@ impl<'m> Emitter<'m> {
                 if typed {
                     self.require_helpers(&["typed_set"]);
                     lines.push(format!(
-                        "self::{}::set({emitted}.as_mut_slice(), {index_name}, {stored});",
+                        "self::{}::set(&mut {emitted}[..], {index_name}, {stored});",
                         self.typed_module()
                     ));
                 } else {
@@ -2483,7 +2569,7 @@ impl<'m> Emitter<'m> {
                 self.line(
                     depth,
                     &format!(
-                        "{{ let {source_name} = {source}.to_vec(); let {offset_name} = {offset}; self::{}::copy({emitted}.as_mut_slice(), &{source_name}, {offset_name}); }}",
+                        "{{ let {source_name} = {source}.to_vec(); let {offset_name} = {offset}; self::{}::copy(&mut {emitted}[..], &{source_name}, {offset_name}); }}",
                         self.typed_module()
                     ),
                 );
@@ -2553,7 +2639,7 @@ impl<'m> Emitter<'m> {
                 self.line(
                     depth,
                     &format!(
-                        "{{ let {value_name} = {value}; let {start_name} = {start}; let {end_name} = {end}; self::{}::fill({emitted}.as_mut_slice(), {converted}, {start_name}, {end_name}); }}",
+                        "{{ let {value_name} = {value}; let {start_name} = {start}; let {end_name} = {end}; self::{}::fill(&mut {emitted}[..], {converted}, {start_name}, {end_name}); }}",
                         self.typed_module()
                     ),
                 );
@@ -2610,7 +2696,7 @@ impl<'m> Emitter<'m> {
                 let value_name = self.fresh_local_name("__tsr_value", scope);
                 let little_name = self.fresh_local_name("__tsr_little", scope);
                 let call = format!(
-                    "self::{helper}::write::<{width}>({emitted}.as_mut_slice(), {index_name}, {value_name}, {little_name})"
+                    "self::{helper}::write::<{width}>(&mut {emitted}[..], {index_name}, {value_name}, {little_name})"
                 );
                 let call = self.must_propagate(&call)?;
                 self.line(
@@ -3522,18 +3608,21 @@ impl<'m> Emitter<'m> {
         inner.enter();
         let mut signature = Vec::with_capacity(params.len());
         for (ClosureParam { name }, param_ty) in params.iter().zip(&types) {
-            // A parameter the closure changes in place is lent mutably (`&mut`), as a module
-            // function's changed parameter is.
-            let lent = param_ty.lent();
-            self.bind_local(
-                &mut inner,
-                name,
-                Local {
-                    ty: lent.unwrap_or(*param_ty),
-                    mutable: lent.is_some(),
-                    borrowed: lent.is_some() || param_ty.is_composite() || param_ty.is_class(),
+            // A lent parameter (a local of the enclosing function the closure assigns, lent by
+            // each call) is changed in place through `&mut`.
+            let local = match param_ty.lent() {
+                Some(lent) => Local {
+                    ty: lent,
+                    mutable: true,
+                    borrowed: true,
                 },
-            )?;
+                None => Local {
+                    ty: *param_ty,
+                    mutable: false,
+                    borrowed: param_ty.is_composite() || param_ty.is_class(),
+                },
+            };
+            self.bind_local(&mut inner, name, local)?;
             let emitted = self.emitted_name(name, &inner);
             let underscore = if used.contains(name.as_str()) {
                 ""
@@ -4732,6 +4821,25 @@ impl<'m> Emitter<'m> {
                         self.emitted_name(name, scope)
                     )
                 }
+                // `return list ?? fresh` of an owned optional local: the value it holds moves out.
+                Expr::ByteFallback { left, right }
+                    if is_fresh(right)
+                        && matches!(&**left, Expr::Variable { name }
+                    if scope.get(name).is_some_and(|local| local.ty.defined() == Some(result) && !local.borrowed)
+                        && !self.is_captured(name)) =>
+                {
+                    let Expr::Variable { name } = &**left else {
+                        return invalid("expected a local");
+                    };
+                    let held = self.emitted_name(name, scope).to_owned();
+                    let fallback = self
+                        .expression(right, scope)?
+                        .expect(result, "returned array")?;
+                    let value = self.fresh_local_name("__tsr_value", scope);
+                    format!(
+                        "match {held} {{ ::core::option::Option::Some({value}) => {value}, ::core::option::Option::None => {fallback} }}"
+                    )
+                }
                 _ if is_fresh(bare) || matches!(bare, Expr::Move { .. }) => self
                     .expression(bare, scope)?
                     .expect(result, "returned array")?,
@@ -4788,6 +4896,9 @@ impl<'m> Emitter<'m> {
             let name = self.emitted_name(name, scope);
             return Ok(if local.borrowed && !local.mutable {
                 name.to_owned()
+            } else if local.borrowed {
+                // A slice or array lent mutably (`&mut [T]`, `&mut Vec<T>`), read in place.
+                format!("{name}.iter().as_slice()")
             } else {
                 format!("{name}.as_slice()")
             });
@@ -5164,10 +5275,18 @@ impl<'m> Emitter<'m> {
                 "{what} requires a mutable local or changed parameter: {name}"
             ));
         };
+        let emitted = self.emitted_name(name, scope);
+        // An optional array or typed array (`list![i] = v`): the value it holds, or a panic.
+        if let Some(defined) = local.ty.defined().filter(|ty| ty.is_sequence()) {
+            return Ok((
+                format!("(*{emitted}.as_mut().expect(\"value is not undefined\"))"),
+                defined,
+            ));
+        }
         if !local.ty.is_sequence() {
             return invalid(format!("{what} requires an array or typed array"));
         }
-        Ok((self.emitted_name(name, scope).to_owned(), local.ty))
+        Ok((emitted.to_owned(), local.ty))
     }
 
     /// `left op right` for a compound element assignment of numbers.
@@ -7283,10 +7402,18 @@ impl<'m> Emitter<'m> {
                         rust: format!("{emitted}.to_vec()"),
                     });
                 }
-                if !local.borrowed || !local.ty.is_collection() {
-                    return invalid("copy requires a borrowed array or dictionary parameter");
+                if !local.ty.is_collection() {
+                    return invalid("copy requires an array or dictionary");
                 }
                 let emitted = self.emitted_name(name, scope);
+                // An owned local that never changes (a copy itself, such as an array read from a
+                // record into a `const`): another copy.
+                if !local.borrowed {
+                    return Ok(Rendered {
+                        ty: local.ty,
+                        rust: format!("{emitted}.clone()"),
+                    });
+                }
                 let method = if local.ty.element().is_some() {
                     "to_vec"
                 } else {
@@ -7655,11 +7782,17 @@ impl<'m> Emitter<'m> {
                 (Scalar::Bool, format!("{}.{method}()", value.rust))
             }
             Expr::Unwrap { value } => {
+                let value_ir = &**value;
                 let value = self.render_expression(value, scope, true)?;
                 let Some(defined) = value.ty.defined() else {
                     return invalid("only optional values can be unwrapped");
                 };
-                (defined, format!("{}.expect({UNWRAP_MESSAGE})", value.rust))
+                if defined == Scalar::unit() && read_only(value_ir) {
+                    // `undefined` is the only value of an optional `undefined`.
+                    (defined, String::from("()"))
+                } else {
+                    (defined, format!("{}.expect({UNWRAP_MESSAGE})", value.rust))
+                }
             }
             Expr::Expect {
                 value,
@@ -8301,6 +8434,9 @@ impl<'m> Emitter<'m> {
                     },
                 )
             }
+            Expr::TypedWindow { .. } => {
+                return invalid("a typed array window only initializes a local");
+            }
             Expr::ByteSubarray { input, args } => {
                 self.require_helpers(&["subarray", "text_window", "text_integer"]);
                 if args.len() > 2 {
@@ -8420,8 +8556,13 @@ impl<'m> Emitter<'m> {
                 while let Expr::Group { value } | Expr::Unary { value, .. } = cheap {
                     cheap = value;
                 }
+                // A constant such as `f64::NAN` (`x ?? NaN`) is as cheap.
+                let constant = default
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | ':' | '.'));
                 if matches!(cheap, Expr::Literal { .. } | Expr::NonFinite { .. })
                     || matches!(cheap, Expr::Variable { name } if scope.get(name).is_some())
+                    || constant
                 {
                     (defined, format!("({value}).unwrap_or({default})"))
                 } else {
@@ -9242,6 +9383,8 @@ fn is_fresh(value: &Expr) -> bool {
     matches!(
         value,
         Expr::Copy { .. }
+            // A dictionary read clones the stored value.
+            | Expr::DictGet { .. }
             | Expr::ArrayFill { .. }
             | Expr::ArrayRange { .. }
             | Expr::ArrayCallback { .. }
@@ -9287,6 +9430,15 @@ fn is_fresh(value: &Expr) -> bool {
 }
 
 /// Whether every path through the body's last statement returns, through if/else only.
+/// A read of a local or of fields of one: evaluating it has no effect.
+fn read_only(value: &Expr) -> bool {
+    match value {
+        Expr::Variable { .. } => true,
+        Expr::Field { input, .. } => read_only(input),
+        _ => false,
+    }
+}
+
 fn returns_in_tail(body: &[Stmt]) -> bool {
     match body.last() {
         Some(
