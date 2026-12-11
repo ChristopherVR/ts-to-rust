@@ -1,3 +1,8 @@
+---
+title: Native frontend and discovery
+nav_order: 8
+---
+
 # Native TypeScript project discovery
 
 The compiler offers a Rust executable for inspecting a TypeScript project's source

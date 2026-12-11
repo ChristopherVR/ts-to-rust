@@ -1,3 +1,9 @@
+---
+title: Module resolution
+parent: Modules and packages
+nav_order: 1
+---
+
 # Module-resolution parity
 
 The compiler checks supported TypeScript module graphs and emits standalone Rust. It does not run project build scripts, bundler configuration, or imported code during conversion.
@@ -14,9 +20,9 @@ node bin/ts-to-rust.mjs --project tsconfig.browser.json --allow-package @example
 
 ## Wildcards and CommonJS
 
-Both `exports` and `imports` support single-wildcard keys, such as `"./features/*"` and `"#internal/*.js"`. Exact keys win. If patterns overlap, the longest prefix wins, followed by the longest pattern. A winning `null` blocks the request without falling back. Capture substitution may span directories, but the resulting file must stay in the same package scope and exactly match the checkerâ€™s source.
+Both `exports` and `imports` support single-wildcard keys, such as `"./features/*"` and `"#internal/*.js"`. Exact keys win. If patterns overlap, the longest prefix wins, followed by the longest pattern. A winning `null` blocks the request without falling back. Capture substitution may span directories, but the resulting file must stay in the same package scope and exactly match the checker's source.
 
-Use `import name = require("â€¦")` for static CommonJS TypeScript dependencies and `.cjs` specifiers for relative imports of `.cts` files. Those files can expose named scalar values and functions, or use `export =` with one local immutable scalar or named scalar function. A root entry using `export =` exposes that declaration under its local name in Rust.
+Use `import name = require("…")` for static CommonJS TypeScript dependencies and `.cjs` specifiers for relative imports of `.cts` files. Those files can expose named scalar values and functions, or use `export =` with one local immutable scalar or named scalar function. A root entry using `export =` exposes that declaration under its local name in Rust.
 
 For a bundler project with package maps, set `module` to `Preserve` and `moduleResolution` to `Bundler`. A static require uses the `require` condition, and the map must point at a checked `.cts` source, not a JavaScript implementation or declaration. Explicit require of local `.cts` sources is also tested under NodeNext. If an actual relative `.cjs` in an allowlisted package shadows the inferred `.cts` file, conversion stops.
 
