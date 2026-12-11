@@ -45,6 +45,27 @@ export function table(): string {
 }
 `;
 
+// A table built by a function call becomes a lazily initialized static.
+const BUILT_SOURCE = `
+const TABLE: Uint32Array = makeTable();
+
+function makeTable(): Uint32Array {
+  const table = new Uint32Array(4);
+  for (let n = 0; n < 4; n++) table[n] = (n * 0x9e3779b1) >>> 0;
+  return table;
+}
+
+export function built(): string {
+  let text = "";
+  for (const value of TABLE) text += value + ",";
+  return text;
+}
+`;
+
+test('module data built by a function call initializes lazily and passes Clippy', async t => {
+  await compareStrings(t, BUILT_SOURCE, ['built']);
+});
+
 test('top-level statements that fill module data run at compile time', async t => {
   await compareStrings(t, TABLE_SOURCE, ['table']);
 });

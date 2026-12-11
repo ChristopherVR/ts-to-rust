@@ -697,9 +697,17 @@ impl<'m> Emitter<'m> {
                         } else {
                             ""
                         };
-                        // A call without arguments is passed as the function itself.
+                        // A call of a named function without arguments is passed as the
+                        // function itself (Clippy's `redundant_closure`).
                         let init = match value.strip_suffix("()") {
-                            Some(function) if symbol => function.to_owned(),
+                            Some(function)
+                                if symbol
+                                    || function
+                                        .chars()
+                                        .all(|c| c.is_ascii_alphanumeric() || c == '_') =>
+                            {
+                                function.to_owned()
+                            }
                             _ => format!("|| {value}"),
                         };
                         writeln!(
