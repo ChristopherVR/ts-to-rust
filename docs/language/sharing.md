@@ -1,0 +1,64 @@
+---
+title: Shared collections
+---
+
+# Shared collections
+
+Arrays, dictionaries, `Map`s and `Set`s are [values](arrays.md#ownership) in compiled code: a local owns its collection, a parameter borrows it. JavaScript shares a collection with every reference to it instead, so a program in which two references to one collection are alive while one of them changes it, or compares them with `===`, would behave differently with copies. Such collections become **shared handles**, and everything else keeps the owned, copy-free representation.
+
+## Which collections are shared
+
+Sharing is decided for the whole program, per collection kind: the compiler type of the collection, such as `array<f64>` (every `number[]`), `map<text,array<record<Entry>>>`, or `typed<u8>` (every `Uint8Array`).
+
+1. The program is lowered with every collection as a value. Each place where the value model would have to copy a collection JavaScript shares names the kind of that collection: a local that aliases another value (`const aug = onA ? augA : augB`), an array read from a `Map` and then changed (`byEdge.get(i)!.sort(...)`), a collection read from a field and returned or stored, a value read from another collection that changes, and so on.
+2. Each kind so named becomes shared, and the program is lowered again, until no more kinds are named (at most eight).
+3. A failure that names no kind, or a kind already shared, stands, with its message. When kinds were shared before it, the message also says why each was: often the change to make is at that place.
+
+A program that never aliases a collection it changes is lowered once, exactly as without sharing, so it pays nothing. The analysis is flow-insensitive per kind: once a kind is shared, every collection of that kind is a handle, including ones a finer analysis would prove unshared. That costs a lock per access, never exactness.
+
+Set `TS_TO_RUST_TRACE_SHARING=1` to print each kind the compiler shares and the place that made it share it.
+
+## Representation
+
+A shared collection is an object with one field, `items`, holding the collection: the same `Handle<T>` (`Arc<RwLock<T>>`) as a [class instance](classes.md#representation), so it is `Send + Sync`, copying the handle aliases the collection, and `===` compares identity.
+
+- **Making one.** A new collection (a literal, `new Map()`, a call result, `map`/`filter`/`slice` results) stored where a handle is expected (a local, a field, a `Map` value, an argument, a result) is put in a new handle at that point. A local whose own collection moves into a handle is used no more.
+- **In signatures.** A parameter, field or result of a shared kind has the handle type (a `pub type SharedArray1 = Handle<...>` and so on), in exported functions too: a Rust caller passes a handle and sees the callee's changes, as a JavaScript caller does.
+- **Changing one.** `push`, `pop`, `shift`, `unshift`, `splice` (every form), `fill`, element writes `xs[i] = v` and `xs[i] += v` (also `-=`, `*=`, `/=`, `%=`), `set`, `add`, `delete`, `clear`, keyed writes `d[k] = v`, `delete d[k]`, `sort` and `reverse` change the collection the handle holds, under its lock, after their operands are evaluated; every reference sees the change. A compound write evaluates the array and the index once. `sort`, `reverse` and `fill` used as values are the same array (`xs.sort() === xs`). An owned array that uses `shift`, `unshift`, `splice` or `fill` makes its kind shared.
+- **Sorting.** `sort` and `reverse` work as V8 does: the elements are copied, the copy is sorted with V8's TimSort (the same comparator calls, in the same order, with the same arguments; a `NaN` result counts as 0), and the sorted elements are written back over the first positions. A comparator may read and change the array: it sees the array as it was before the sort, elements it appends stay after the sorted ones, and writes to the first positions are overwritten. A comparator that throws leaves the array unchanged. Owned arrays sort with the same TimSort.
+- **Typed arrays.** A `Uint8Array` (or other typed array) two references hold while one writes it is a `SharedTyped` handle. Element writes, `set` and `fill` change it under the lock; reads, and arguments of built-in functions, read it in place. A view of shared bytes (`subarray`, or bytes the program writes given where a `Uint8Array` is kept) is exact only while nothing writes them: otherwise it fails at conversion with a hint to copy with `slice`.
+- **Module data.** A module-level `const` of a shared kind is a handle created when it is first used; every function that changes it changes the one collection, as in JavaScript.
+- **Reading one.** Element and key reads, `length`, `size`, `get`, `has`, `join`, `slice` and similar run on the stored collection under the lock without copying it. Other reads (iteration, callback methods, spreads, built-in functions such as `Array.from`) work on a copy, which is exact only while nothing changes the collection: as for [collection fields](classes.md#collections-in-fields), a read whose surrounding statement (a whole `for...of`, a callback) may change a collection of the same kind, directly or through any function it calls, fails at conversion. A `const` local holding a new collection that is only read, changed through its own name, returned or passed to parameters that only read it, is checked more precisely: only changes made through that name count.
+
+A callback that runs later (`then`, `catch`, `finally`, `setTimeout`, `setInterval`, `queueMicrotask`) captures shared collections by handle, so it sees changes made in the meantime. A `for (let ...)` variable is a new binding on each iteration, so a callback created in the body captures that iteration's value, as in JavaScript.
+
+```ts
+const byEdge = new Map<number, Entry[]>();
+for (const inter of intersections) {
+  const list = byEdge.get(inter.edge) ?? [];  // the stored array, or a new one
+  list.push({ pt: inter.pt, t: inter.t });    // changes the array byEdge holds
+  byEdge.set(inter.edge, list);
+}
+const edge = byEdge.get(0);
+edge?.sort((a, b) => a.t - b.t);              // byEdge.get(0) is sorted too
+```
+
+## Copies that need no handle
+
+Several cases JavaScript shares are exact as copies, because no program can tell the difference. They keep the owned representation:
+
+- `sort()` and `reverse()` of a local used no more (`groups.push(ids.sort(compare))`) return the local's own array, moved out.
+- A `const` local bound to module data read on either side of a conditional (`flag ? TABLE['a']! : TABLE['b']!`), or to a record's array or a fresh one (`report.details ?? []`), owns a copy it cannot change.
+- An array a `flatMap` callback returns is read for its elements at once, so returning a field (`groups.flatMap((g) => g.titles)`) is exact.
+- Destructuring an array another value holds (`const [x, y] = table[key] ?? [0, 0]`) reads its elements from a copy, unless a default could run code in between.
+- A `const` binding destructured from a collection field of an [object whose fields change](records.md#records-whose-fields-change) (`for (const { kind, values } of tokens)`) is a copy when nothing in its scope (the loop body, or the rest of the block, and every function they call) changes that field and no closure there reads the binding; it cannot be stored or returned.
+- `await f()` of an `async` function: the promise is new and only this `await` reads it, so the value may change.
+- A function returning a parameter (`return poly`, also as an arm of `c ? [...poly].reverse() : poly`) returns a copy; every call must pass a fresh value or the last use of a local, which the call sites check. An exported function, whose callers are outside the program, shares the kind instead, so it returns the caller's own array.
+- An array of `T` given where an array of `T | undefined` is expected (`labels(names: readonly (string | undefined)[] = NAMES)`) is a converted copy when the array is a literal or a call result, or module data given as a parameter default (a defaulted parameter is never changed in place).
+
+## Not supported yet
+
+- Shared collections crossing into packages kept as JavaScript.
+- Element writes past the end of a shared array (JavaScript would leave holes), compound writes with bitwise operators or `**=`, and `copyWithin`.
+- `sort`, `reverse` and `copyWithin` of a shared typed array, and views (`subarray`, `new Uint8Array(buffer, offset, length)`) of typed arrays the program shares and writes.
+- A kind is shared program-wide; a finer, per-value analysis would keep more collections owned.

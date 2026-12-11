@@ -15,6 +15,7 @@ These pages list every TypeScript construct the compiler supports, how each one 
 | `Uint8Array` and other typed arrays, `DataView`, `TextEncoder`/`TextDecoder` | [Bytes and binary data](bytes.md) |
 | Records, tuples, dictionaries, `Map`, `Set` | [Records and collections](records.md) |
 | `unknown`, `object`, `Record<string, unknown>`, `JSON.parse` | [Dynamically typed values](dynamic-values.md) |
+| Collections several references share and change, identity of collections | [Shared collections](sharing.md) |
 | Functions, closures, function values, generics, rest parameters | [Functions and closures](functions.md) |
 | Classes, inheritance, accessors, identity | [Classes](classes.md) |
 | `throw`, `try`/`catch`/`finally`, error classes | [Errors and exceptions](errors.md) |

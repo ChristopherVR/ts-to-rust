@@ -32,7 +32,7 @@ With `exactOptionalPropertyTypes` off an optional field may hold an explicit `un
 
 Records whose fields code changes (`name.localSheet = itab - 1`, `group.count++`, `group.titles.push(t)`, `target.titles = [...]`, `ctx.map.set(k, v)`, anywhere in the program) are objects with identity instead of values: JavaScript shares an object with every reference to it, so a copy would show. Such a record lowers like a class without methods (a shared `Arc<RwLock<..>>` handle, see [Classes](./classes.md)): its object literals create objects, every reference (locals, parameters, array elements, Map values, fields of other records) aliases the object, `===` compares identity, and its fields are read, written, incremented and changed in place under the object's lock (also through a literal key, `info['name'] = s`, or a key typed as a union of field names of one type, `p[key] = v`), with the class field rules (a collection field read that the surrounding statement may change, or that is stored or returned, fails at conversion).
 
-Spreading such an object copies its fields when every field is required and none is a collection (JavaScript would share the collection and skip a missing field); destructuring reads its fields except collections. Union records, tuples, module data and records converted from class instances cannot change; changing them fails at conversion. A field of an optional object changes in place once the checker proves it present (`if (previous) previous.items.push(x)`). `o.f ??= v` sets a missing field of such an object (or of a class instance) held by a name, also as a value (`const b = (o.f ??= {})`, `(o.f ??= {})[key] = x`); other logical assignments fail at conversion.
+Spreading such an object copies its fields when every field is required and none is a collection (JavaScript would share the collection and skip a missing field); destructuring reads its fields, and a `const` binding of a collection field is a copy when nothing in its scope can change that field (see [Shared collections](sharing.md#copies-that-need-no-handle)). Union records, tuples, module data and records converted from class instances cannot change; changing them fails at conversion. A field of an optional object changes in place once the checker proves it present (`if (previous) previous.items.push(x)`). `o.f ??= v` sets a missing field of such an object (or of a class instance) held by a name, also as a value (`const b = (o.f ??= {})`, `(o.f ??= {})[key] = x`); other logical assignments fail at conversion.
 
 ## Tuples
 
@@ -68,7 +68,7 @@ Supported:
 - `for (const [k, v] of map)`, `keys()`/`values()`/`entries()` loops, `for (const v of set)`, `forEach`.
 - `[...x]` or `Array.from(x)` of Sets and Map keys or values.
 
-Like arrays, a local owns its collection, parameters borrow it (`&mut` when the function changes it) and module-level collections are read-only data.
+Like arrays, a local owns its collection, parameters borrow it (`&mut` when the function changes it) and module-level collections are read-only data; a kind of collection the program aliases and changes is a [shared handle](sharing.md).
 
 ### The grouping idiom
 

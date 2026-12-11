@@ -12,7 +12,7 @@ Arrays (`T[]`, `readonly T[]`, `Array<T>`, `ReadonlyArray<T>`) of supported valu
 - A function that changes a parameter (with `push`, a keyed write, or by passing it on to such a function) takes `&mut`, found by a fixpoint over the call graph; callers must pass a local.
 - Exported functions copy their inputs in.
 
-JavaScript reference identity must never become observable, so aliasing a local array, keeping a copy of a shared array, changing an array while `for...of` iterates it and returning a borrowed array fail at conversion. A result `a ?? b` or `t ? a : b` of two fresh arrays (literals, call results, copies) is itself fresh.
+JavaScript reference identity must never become observable with copies: where a program aliases an array it changes (or compares arrays with `===`), arrays of that kind become [shared handles](sharing.md) instead, and changing an array while `for...of` iterates it fails at conversion. A result `a ?? b` or `t ? a : b` of two fresh arrays (literals, call results, copies) is itself fresh.
 
 - A `let` array, typed array, dictionary, `Map` or `Set` assigned again (`chunk = new Uint8Array(n)`) takes the new value whole: a fresh value, or a local at its last use. Assigning one that an alias, a view (`subarray`), a closure or a `for...of` loop still refers to fails at conversion (in JavaScript they would keep the old value).
 
@@ -37,9 +37,9 @@ JavaScript reference identity must never become observable, so aliasing a local 
 
 ## Sorting and reversing
 
-`sort(compare?)` and `reverse()` change the array in place and return it, so they apply to a fresh array (`[...xs].sort(...)`, a literal or a call result), or, as a statement, to a local array the function owns. Sorting a parameter or using the result of sorting a named array fails.
+`sort(compare?)` and `reverse()` change the array in place and return it, so they apply to a fresh array (`[...xs].sort(...)`, a literal or a call result), as a statement to a local array the function owns, or as a value to a local array used no more (`groups.push(ids.sort(compare))` moves the sorted array out of `ids`). Sorting a parameter, or another array that other references hold, sorts a [shared handle](sharing.md).
 
-Sorting is stable and takes O(n log n) comparisons (binary insertion within runs of 32 elements, the whole array below 64, then merges). A comparator is inlined (it may throw and use other locals, but not the array being sorted) and a NaN result counts as zero; without one, elements compare as strings by UTF-16 code units (string, number and boolean arrays only).
+Sorting is stable and takes O(n log n) comparisons. With a comparator it is V8's TimSort, so the comparator is called with the same arguments in the same order as in Node, and a comparator that is inconsistent or has side effects gives the same result. A comparator is inlined (it may throw and use other locals, but not the array being sorted) and a NaN result counts as zero; without one, elements compare as strings by UTF-16 code units (string, number and boolean arrays only).
 
 ## Element reads
 
