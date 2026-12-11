@@ -15,16 +15,16 @@ declare var process: NodeProcess;
 
 declare module 'node:fs' {
   /** The file's bytes. */
-  export function readFileSync(path: string): Uint8Array<ArrayBuffer>;
+  export function readFileSync(path: string | URL): Uint8Array<ArrayBuffer>;
   /** The file's text, decoded as UTF-8 (with U+FFFD for malformed bytes) or Latin-1. */
-  export function readFileSync(path: string, encoding: 'utf8' | 'utf-8' | 'latin1'): string;
-  export function readFileSync(path: string, options: { encoding: 'utf8' | 'utf-8' | 'latin1' }): string;
+  export function readFileSync(path: string | URL, encoding: 'utf8' | 'utf-8' | 'latin1'): string;
+  export function readFileSync(path: string | URL, options: { encoding: 'utf8' | 'utf-8' | 'latin1' }): string;
   /** Replaces the file's contents: a string is written as UTF-8. */
-  export function writeFileSync(path: string, data: string | Uint8Array): void;
-  export function existsSync(path: string): boolean;
+  export function writeFileSync(path: string | URL, data: string | Uint8Array): void;
+  export function existsSync(path: string | URL): boolean;
   /** The names of a directory's entries. */
-  export function readdirSync(path: string): string[];
-  export function mkdirSync(path: string, options?: { recursive?: boolean }): void;
+  export function readdirSync(path: string | URL): string[];
+  export function mkdirSync(path: string | URL, options?: { recursive?: boolean }): void;
 }
 
 declare module 'fs' {
@@ -32,12 +32,12 @@ declare module 'fs' {
 }
 
 declare module 'node:fs/promises' {
-  export function readFile(path: string): Promise<Uint8Array<ArrayBuffer>>;
-  export function readFile(path: string, encoding: 'utf8' | 'utf-8' | 'latin1'): Promise<string>;
-  export function readFile(path: string, options: { encoding: 'utf8' | 'utf-8' | 'latin1' }): Promise<string>;
-  export function writeFile(path: string, data: string | Uint8Array): Promise<void>;
-  export function readdir(path: string): Promise<string[]>;
-  export function mkdir(path: string, options?: { recursive?: boolean }): Promise<void>;
+  export function readFile(path: string | URL): Promise<Uint8Array<ArrayBuffer>>;
+  export function readFile(path: string | URL, encoding: 'utf8' | 'utf-8' | 'latin1'): Promise<string>;
+  export function readFile(path: string | URL, options: { encoding: 'utf8' | 'utf-8' | 'latin1' }): Promise<string>;
+  export function writeFile(path: string | URL, data: string | Uint8Array): Promise<void>;
+  export function readdir(path: string | URL): Promise<string[]>;
+  export function mkdir(path: string | URL, options?: { recursive?: boolean }): Promise<void>;
 }
 
 declare module 'fs/promises' {
@@ -202,3 +202,30 @@ declare module 'path/win32' {
   export import win32 = TsrNodePath.win32;
   export default TsrNodePath;
 }
+
+declare module 'node:url' {
+  const URL_: typeof globalThis.URL;
+  type URL_ = globalThis.URL;
+  const URLSearchParams_: typeof globalThis.URLSearchParams;
+  type URLSearchParams_ = globalThis.URLSearchParams;
+  export { URL_ as URL, URLSearchParams_ as URLSearchParams };
+  /** The path of a `file:` URL (POSIX or Windows as the platform is, or as `windows` says). */
+  export function fileURLToPath(url: string | URL, options?: { windows?: boolean | undefined }): string;
+  /** The `file:` URL of a path (resolved against the working directory). */
+  export function pathToFileURL(path: string, options?: { windows?: boolean | undefined }): URL;
+}
+
+declare module 'url' {
+  export * from 'node:url';
+}
+
+interface ImportMeta {
+  /** The directory of the module's source file. */
+  readonly dirname: string;
+  /** The path of the module's source file. */
+  readonly filename: string;
+}
+
+/** CommonJS (`.cts`): the directory and the path of the module's source file. */
+declare var __dirname: string;
+declare var __filename: string;

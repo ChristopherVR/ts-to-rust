@@ -134,6 +134,18 @@ fn optional_text() -> Scalar {
     Scalar::OptionalText
 }
 
+fn url() -> Scalar {
+    Scalar::host(Host::Url)
+}
+
+fn optional_url() -> Scalar {
+    Scalar::optional(url()).expect("an optional URL")
+}
+
+fn search_params() -> Scalar {
+    Scalar::host(Host::UrlSearchParams)
+}
+
 fn bytes() -> Scalar {
     Scalar::typed_of(Typed::U8)
 }
@@ -150,6 +162,10 @@ const CONSOLE: &str = "__tsr_host_console";
 const PATH: &str = "__tsr_host_path";
 const LOCALTIME: &str = "__tsr_host_localtime";
 const PROCESS: &str = "__tsr_host_process";
+const URL: &str = "__tsr_host_url";
+
+/// Runtime modules another module's source uses (embedded along with it).
+const MODULE_NEEDS: &[(&str, &[&str])] = &[(URL, &[PATH])];
 /// The event loop (native/src/async_runtime.rs), embedded with promises.
 const ASYNC: &str = "__tsr_async";
 
@@ -168,6 +184,21 @@ const MODULES: &[(&str, &str, &[FragmentCrates])] = &[
     (CONSOLE, include_str!("../host/console.rs"), &[]),
     (PATH, include_str!("../host/path.rs"), &[]),
     (PROCESS, include_str!("../host/process.rs"), &[]),
+    (
+        URL,
+        include_str!("../host/url.rs"),
+        &[(
+            None,
+            &[
+                r#"idna = "=1.1.0""#,
+                r#"idna_adapter = "=1.2.2""#,
+                r#"icu_normalizer = "=2.4.0""#,
+                r#"icu_properties = "=2.4.0""#,
+                r#"icu_normalizer_data = "=2.4.0""#,
+                r#"icu_properties_data = "=2.4.0""#,
+            ],
+        )],
+    ),
     (
         LOCALTIME,
         include_str!("../host/localtime.rs"),
@@ -215,6 +246,195 @@ macro_rules! op {
 use Param::{Bits, Bool, Bytes, Number, Text, Value};
 
 const OPS: &[Op] = &[
+    op!(
+        "url.new",
+        URL,
+        "new",
+        None,
+        [Text, Value(optional_text)],
+        Returns::Type(url),
+        true
+    ),
+    op!(
+        "url.parse",
+        URL,
+        "parse",
+        None,
+        [Text, Value(optional_text)],
+        Returns::Type(optional_url),
+        false
+    ),
+    op!(
+        "url.canParse",
+        URL,
+        "can_parse",
+        None,
+        [Text, Value(optional_text)],
+        Returns::Type(boolean),
+        false
+    ),
+    op!(
+        "url.get",
+        URL,
+        "get",
+        None,
+        [Bits, Value(url)],
+        Returns::Type(text),
+        false
+    ),
+    op!(
+        "url.setHref",
+        URL,
+        "set",
+        None,
+        [Bits, Value(url), Text],
+        Returns::Type(void),
+        true
+    ),
+    op!(
+        "url.set",
+        URL,
+        "set_part",
+        None,
+        [Bits, Value(url), Text],
+        Returns::Type(void),
+        false
+    ),
+    op!(
+        "url.searchParams",
+        URL,
+        "search_params",
+        None,
+        [Value(url)],
+        Returns::Type(search_params),
+        false
+    ),
+    op!(
+        "url.fileURLToPath",
+        URL,
+        "file_url_to_path_text",
+        None,
+        [Bits, Text],
+        Returns::Type(text),
+        true
+    ),
+    op!(
+        "url.fileURLToPathOfUrl",
+        URL,
+        "file_url_to_path_url",
+        None,
+        [Bits, Value(url)],
+        Returns::Type(text),
+        true
+    ),
+    op!(
+        "url.pathToFileURL",
+        URL,
+        "path_to_file_url",
+        None,
+        [Bits, Text],
+        Returns::Type(url),
+        true
+    ),
+    op!(
+        "params.new",
+        URL,
+        "params",
+        None,
+        [Value(optional_text)],
+        Returns::Type(search_params),
+        false
+    ),
+    op!(
+        "params.of",
+        URL,
+        "params_of",
+        None,
+        [Value(texts), Value(texts)],
+        Returns::Type(search_params),
+        false
+    ),
+    op!(
+        "params.size",
+        URL,
+        "size",
+        None,
+        [Value(search_params)],
+        Returns::Type(number),
+        false
+    ),
+    op!(
+        "params.get",
+        URL,
+        "param",
+        None,
+        [Value(search_params), Text],
+        Returns::Type(optional_text),
+        false
+    ),
+    op!(
+        "params.getAll",
+        URL,
+        "param_all",
+        None,
+        [Value(search_params), Text],
+        Returns::Type(texts),
+        false
+    ),
+    op!(
+        "params.has",
+        URL,
+        "has",
+        None,
+        [Value(search_params), Text, Value(optional_text)],
+        Returns::Type(boolean),
+        false
+    ),
+    op!(
+        "params.append",
+        URL,
+        "append",
+        None,
+        [Value(search_params), Text, Text],
+        Returns::Type(void),
+        false
+    ),
+    op!(
+        "params.set",
+        URL,
+        "set_param",
+        None,
+        [Value(search_params), Text, Text],
+        Returns::Type(void),
+        false
+    ),
+    op!(
+        "params.delete",
+        URL,
+        "delete",
+        None,
+        [Value(search_params), Text, Value(optional_text)],
+        Returns::Type(void),
+        false
+    ),
+    op!(
+        "params.sort",
+        URL,
+        "sort",
+        None,
+        [Value(search_params)],
+        Returns::Type(void),
+        false
+    ),
+    op!(
+        "params.toString",
+        URL,
+        "params_text",
+        None,
+        [Value(search_params)],
+        Returns::Type(text),
+        false
+    ),
     op!(
         "process.argv",
         PROCESS,
@@ -1142,8 +1362,15 @@ impl Emitter<'_> {
         let enabled = self.helper_fragments.borrow();
         let mut out = String::new();
         let mut crates = Vec::new();
+        let used = |module: &str| self.output.borrow().contains(&format!("self::{module}::"));
+        let needed = |module: &str| {
+            used(module)
+                || MODULE_NEEDS
+                    .iter()
+                    .any(|(user, needs)| needs.contains(&module) && used(user))
+        };
         for (module, source, fragments) in MODULES {
-            if !self.output.borrow().contains(&format!("self::{module}::")) {
+            if !needed(module) {
                 continue;
             }
             out.push('\n');

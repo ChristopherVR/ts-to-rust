@@ -9,7 +9,8 @@
 // The target is a host with these APIs (as Node.js is): feature detection of them
 // (`typeof globalThis.crypto`, `crypto?.getRandomValues`) folds to present, while other
 // non-ECMAScript globals stay absent (see `hostTypeof` in transpile.mjs).
-import { fileURLToPath } from 'node:url';
+import { dirname, resolve } from 'node:path';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import ts from 'typescript';
 import { ENCODINGS, FIRST_SINGLE_BYTE, encodingOfLabel } from './host-encoding.mjs';
 
@@ -29,6 +30,12 @@ const HOST_TYPES = new Map([
   ['Process', { members: { argv: 'object', env: 'object', cwd: 'function', platform: 'string', version: 'string',
     exit: 'function' } }],
   ['TextDecoder', { type: 'host<textdecoder>', members: { decode: 'function', encoding: 'string', fatal: 'boolean', ignoreBOM: 'boolean' } }],
+  ['URL', { type: 'host<url>', members: { href: 'string', origin: 'string', protocol: 'string', username: 'string',
+    password: 'string', host: 'string', hostname: 'string', port: 'string', pathname: 'string', search: 'string',
+    hash: 'string', searchParams: 'object', toString: 'function', toJSON: 'function' } }],
+  ['URLSearchParams', { type: 'host<urlsearchparams>', members: { append: 'function', delete: 'function', get: 'function',
+    getAll: 'function', has: 'function', set: 'function', sort: 'function', toString: 'function', size: 'number',
+    forEach: 'function', keys: 'function', values: 'function', entries: 'function' } }],
 ]);
 // Host globals and their `typeof`; objects name their interface in HOST_TYPES.
 const HOST_GLOBALS = new Map([
@@ -44,7 +51,12 @@ const HOST_GLOBALS = new Map([
   ['AbortController', { typeof: 'function' }],
   ['AbortSignal', { typeof: 'function' }],
   ['process', { typeof: 'object', interface: 'Process' }],
+  ['URL', { typeof: 'function' }],
+  ['URLSearchParams', { typeof: 'function' }],
 ]);
+// A URL's components, by the number the runtime names them with (`origin` cannot be set).
+const URL_COMPONENTS = ['href', 'origin', 'protocol', 'username', 'password', 'host', 'hostname', 'port', 'pathname',
+  'search', 'hash'];
 // The Node.js version the compiled program's host is (`process.version`): the one the host layer
 // is verified against.
 const NODE_VERSION = 'v24.14.1';
@@ -58,7 +70,7 @@ const TYPED = new Map([['Uint8Array', 'typed<u8>'], ['Uint32Array', 'typed<u32>'
 // The Node.js built-in modules the layer provides, and the declarations of them it adds to a
 // program without `@types/node` (they declare only the supported functions).
 const PATH_MODULES = new Set(['node:path', 'path', 'node:path/posix', 'path/posix', 'node:path/win32', 'path/win32']);
-const HOST_MODULES = new Set(['node:fs', 'fs', 'node:fs/promises', 'fs/promises', ...PATH_MODULES]);
+const HOST_MODULES = new Set(['node:fs', 'fs', 'node:fs/promises', 'fs/promises', 'node:url', 'url', ...PATH_MODULES]);
 // The functions and constants of `node:path` the layer provides.
 const PATH_FUNCTIONS = new Set(['join', 'resolve', 'normalize', 'isAbsolute', 'relative', 'dirname', 'basename', 'extname',
   'parse', 'format', 'toNamespacedPath']);
@@ -67,6 +79,7 @@ const PATH_PARTS = ['root', 'dir', 'base', 'ext', 'name'];
 // A path module's variant: 0 for POSIX, 1 for Windows, 2 for the platform's.
 const pathModuleVariant = specifier => specifier.endsWith('/posix') ? 0 : specifier.endsWith('/win32') ? 1 : 2;
 const NODE_DECLARATIONS = fileURLToPath(new URL('./host-node.d.ts', import.meta.url));
+const URL_DECLARATIONS = fileURLToPath(new URL('./host-url.d.ts', import.meta.url));
 
 export const isHostModule = specifier => HOST_MODULES.has(specifier);
 // Whether a host module is imported only by named imports of its functions (`node:fs`); the
@@ -77,21 +90,28 @@ export const namedImportsOnly = specifier => !PATH_MODULES.has(specifier);
 // has `@types/node`.
 export function hostRoots(input, options) {
   const types = ts.resolveTypeReferenceDirective('node', input, options, ts.sys).resolvedTypeReferenceDirective;
-  return types ? [input] : [input, NODE_DECLARATIONS];
+  if (types) return [input];
+  // The default libraries include the DOM's, which declares the URL classes.
+  const dom = !options.noLib && (!options.lib || options.lib.some(lib => /(^|[\\/])lib\.dom\.d\.ts$/iu.test(lib)));
+  return dom ? [input, NODE_DECLARATIONS] : [input, NODE_DECLARATIONS, URL_DECLARATIONS];
 }
 
 const normalized = path => path.replace(/\\/gu, '/');
 // A declaration of a Node.js built-in module: the layer's own, or `@types/node`'s.
 const isNodeDeclarationFile = file => normalized(file.fileName) === normalized(NODE_DECLARATIONS)
+  || normalized(file.fileName) === normalized(URL_DECLARATIONS)
   || normalized(file.fileName).includes('/node_modules/@types/node/');
+const isOwnDeclarationFile = file => normalized(file.fileName) === normalized(URL_DECLARATIONS);
 const TEXT_ENCODINGS = new Map([['utf8', false], ['utf-8', false], ['latin1', true]]);
 
 export function createHost(ctx) {
   const { checker, fail, isDefaultLibrary } = ctx;
   const strip = node => ctx.stripAssertions(node);
 
+  // Declared by the standard library, or by the layer's own declarations (src/host-url.d.ts
+  // for a program without the DOM library).
   const libraryDeclared = symbol => Boolean(symbol?.declarations?.length)
-    && symbol.declarations.every(decl => isDefaultLibrary(decl.getSourceFile()));
+    && symbol.declarations.every(decl => isDefaultLibrary(decl.getSourceFile()) || isOwnDeclarationFile(decl.getSourceFile()));
   // The host interface a checked type is (by its standard library declaration), if any.
   function hostInterface(type) {
     const symbol = type?.aliasSymbol ?? type?.getSymbol?.() ?? type?.symbol;
@@ -101,6 +121,18 @@ export function createHost(ctx) {
     const symbol = type?.getSymbol?.() ?? type?.symbol;
     return symbol?.name === 'ArrayBuffer' && libraryDeclared(symbol) && !type.isUnion?.();
   };
+  // A global value (`URL`, possibly imported from `node:url`) declared by the standard library or
+  // the Node.js declarations.
+  function hostValue(node) {
+    node = strip(node);
+    if (!ts.isIdentifier(node)) return undefined;
+    let symbol = checker.getSymbolAtLocation(node);
+    if (symbol && symbol.flags & ts.SymbolFlags.Alias) symbol = checker.getAliasedSymbol(symbol);
+    const declarations = symbol?.declarations;
+    if (!declarations?.length || !declarations.every(decl => isDefaultLibrary(decl.getSourceFile())
+      || isNodeDeclarationFile(decl.getSourceFile()))) return undefined;
+    return symbol.name.replace(/_$/u, '');
+  }
   const interfaceAt = node => hostInterface(checker.getNonNullableType(checker.getTypeAtLocation(node)));
   // The host interface of a value that cannot be null or undefined.
   const definedInterfaceAt = node => hostInterface(checker.getTypeAtLocation(node));
@@ -408,17 +440,167 @@ export function createHost(ctx) {
     return recursive ? lower(recursive, locals, 'bool', 'the recursive option') : { kind: 'literal', type: 'bool', value: 'false' };
   }
 
+  // A text, or a URL as its `href` (as JavaScript converts one to a string).
+  function urlText(node, locals, what) {
+    const value = ctx.expression(strip(node), locals);
+    if (value.type === 'text') return value.ir;
+    if (value.type === 'host<url>') return host('url.get', [bits(0), value.ir], 'text').ir;
+    fail(node, `${what} must be a string or a URL, got ${value.type}`);
+  }
+
+  // An optional base URL: a string, a URL, or undefined.
+  function urlBase(node, locals) {
+    if (!node) return { kind: 'undefined', type: 'optionaltext' };
+    const value = ctx.expression(strip(node), locals);
+    if (value.type === 'host<url>') return ctx.coerce(host('url.get', [bits(0), value.ir], 'text'), 'optionaltext', node);
+    if (value.type !== 'text' && value.type !== 'optionaltext') fail(node, `the base URL must be a string or a URL, got ${value.type}`);
+    return ctx.coerce(value, 'optionaltext', node);
+  }
+
+  // The `windows` option of `fileURLToPath` and `pathToFileURL`: the path variant (0 POSIX, 1
+  // Windows, 2 the platform's).
+  function windowsOption(node) {
+    if (!node) return bits(2);
+    const properties = literalProperties(node, 'the options', ['windows']);
+    if (!properties) fail(node, 'the options must be an object literal');
+    const windows = properties.get('windows');
+    if (!windows) return bits(2);
+    const value = strip(windows);
+    if (value.kind === K.TrueKeyword) return bits(1);
+    if (value.kind === K.FalseKeyword) return bits(0);
+    if (ts.isIdentifier(value) && value.text === 'undefined') return bits(2);
+    fail(windows, 'the windows option must be true, false or undefined');
+  }
+
+  // A path argument of `node:fs`: a string, or a file URL (converted as Node.js converts it).
+  function fsPath(node, locals) {
+    const value = ctx.expression(strip(node), locals);
+    if (value.type === 'text') return value.ir;
+    if (value.type === 'host<url>') return host('url.fileURLToPathOfUrl', [bits(2), value.ir], 'text').ir;
+    fail(node, `the path must be a string or a URL, got ${value.type}`);
+  }
+
+  // `fileURLToPath` and `pathToFileURL` of `node:url`.
+  function urlModuleCall(node, name, locals) {
+    const args = node.arguments;
+    if (args.some(ts.isSpreadElement)) fail(node, 'spread arguments are unsupported');
+    if (name === 'fileURLToPath' && (args.length === 1 || args.length === 2)) {
+      const value = ctx.expression(strip(args[0]), locals);
+      const variant = windowsOption(args[1]);
+      if (value.type === 'text') return host('url.fileURLToPath', [variant, value.ir], 'text');
+      if (value.type === 'host<url>') return host('url.fileURLToPathOfUrl', [variant, value.ir], 'text');
+      fail(args[0], `fileURLToPath takes a string or a URL, got ${value.type}`);
+    }
+    if (name === 'pathToFileURL' && (args.length === 1 || args.length === 2)) {
+      const variant = windowsOption(args[1]);
+      return host('url.pathToFileURL', [variant, lower(args[0], locals, 'text', 'the path')], 'host<url>');
+    }
+    fail(node, `${name} of node:url is not supported by the host layer`);
+  }
+
+  // `new URL(input, base?)`, `URL.parse` and `URL.canParse`.
+  function urlConstruct(node, op, type, locals) {
+    const args = node.arguments ?? [];
+    if (args.length < 1 || args.length > 2 || args.some(ts.isSpreadElement)) fail(node, 'URL takes an input and an optional base');
+    return host(op, [urlText(args[0], locals, 'the URL'), urlBase(args[1], locals)], type);
+  }
+
+  // `new URLSearchParams(init?)` of a string, or of an object literal or an array literal of
+  // name and value pairs.
+  function newSearchParams(node, locals) {
+    const args = node.arguments ?? [];
+    if (args.length > 1 || args.some(ts.isSpreadElement)) fail(node, 'URLSearchParams takes one initializer');
+    if (!args.length) return host('params.new', [{ kind: 'undefined', type: 'optionaltext' }], 'host<urlsearchparams>');
+    const init = strip(args[0]);
+    const names = [];
+    const values = [];
+    const text = (part, what) => lower(part, locals, 'text', what);
+    if (ts.isObjectLiteralExpression(init)) {
+      for (const property of init.properties) {
+        if (!ts.isPropertyAssignment(property) || !(ts.isIdentifier(property.name) || ts.isStringLiteral(property.name))) {
+          fail(property, 'URLSearchParams: only plain named properties are supported');
+        }
+        names.push({ kind: 'textliteral', units: Array.from(property.name.text, char => char.charCodeAt(0)) });
+        values.push(text(property.initializer, 'a parameter value'));
+      }
+    } else if (ts.isArrayLiteralExpression(init)) {
+      for (const pair of init.elements) {
+        const literal = strip(pair);
+        if (!ts.isArrayLiteralExpression(literal) || literal.elements.length !== 2 || literal.elements.some(ts.isSpreadElement)) {
+          fail(pair, 'URLSearchParams pairs must be array literals of a name and a value');
+        }
+        names.push(text(literal.elements[0], 'a parameter name'));
+        values.push(text(literal.elements[1], 'a parameter value'));
+      }
+    } else {
+      const value = ctx.expression(init, locals);
+      if (value.type !== 'text' && value.type !== 'optionaltext') fail(init, `URLSearchParams takes a string, got ${value.type}`);
+      return host('params.new', [ctx.coerce(value, 'optionaltext', init)], 'host<urlsearchparams>');
+    }
+    const list = items => ({ kind: 'arrayliteral', type: 'array<text>', items });
+    return host('params.of', [list(names), list(values)], 'host<urlsearchparams>');
+  }
+
+  // A method call on a URL or its search parameters.
+  function urlCall(node, owner, method, receiver, locals) {
+    const args = node.arguments;
+    if (args.some(ts.isSpreadElement)) fail(node, 'spread arguments are unsupported');
+    const expect = count => {
+      if (!count.includes(args.length)) fail(node, `${owner}.${method} takes ${count.join(' or ')} arguments`);
+    };
+    if (owner === 'URL') {
+      if (method === 'toString' || method === 'toJSON') {
+        expect([0]);
+        return host('url.get', [bits(0), receiver], 'text');
+      }
+      fail(node, `URL.prototype.${method} is not supported by the host layer`);
+    }
+    const text = (arg, what) => lower(arg, locals, 'text', what);
+    const optionalValue = arg => {
+      if (!arg) return { kind: 'undefined', type: 'optionaltext' };
+      const value = ctx.expression(strip(arg), locals);
+      if (value.type !== 'text' && value.type !== 'optionaltext') fail(arg, 'the parameter value must be a string');
+      return ctx.coerce(value, 'optionaltext', arg);
+    };
+    switch (method) {
+      case 'get': expect([1]); return host('params.get', [receiver, text(args[0], 'the name')], 'optionaltext');
+      case 'getAll': expect([1]); return host('params.getAll', [receiver, text(args[0], 'the name')], 'array<text>');
+      case 'has': expect([1, 2]); return host('params.has', [receiver, text(args[0], 'the name'), optionalValue(args[1])], 'bool');
+      case 'append':
+      case 'set': expect([2]); return host(`params.${method}`, [receiver, text(args[0], 'the name'), text(args[1], 'the value')], 'void');
+      case 'delete': expect([1, 2]); return host('params.delete', [receiver, text(args[0], 'the name'), optionalValue(args[1])], 'void');
+      case 'sort': expect([0]); return host('params.sort', [receiver], 'void');
+      case 'toString': expect([0]); return host('params.toString', [receiver], 'text');
+      default: fail(node, `URLSearchParams.prototype.${method} is not supported by the host layer`);
+    }
+  }
+
+  // `url.href = value` and the other setters, as a statement.
+  function assignment(node, locals) {
+    if (!ts.isBinaryExpression(node) || !ts.isPropertyAccessExpression(node.left) || node.left.questionDotToken) return undefined;
+    const owner = interfaceAt(node.left.expression);
+    if (owner !== 'URL' && owner !== 'URLSearchParams') return undefined;
+    const name = node.left.name.text;
+    const index = URL_COMPONENTS.indexOf(name);
+    if (owner !== 'URL' || index < 0 || name === 'origin') fail(node.left, `${owner}.${name} cannot be set in compiled code`);
+    if (node.operatorToken.kind !== K.EqualsToken) fail(node, `only = assigns a URL's ${name}`);
+    const receiver = lower(node.left.expression, locals, 'host<url>', 'the URL');
+    const value = lower(node.right, locals, 'text', `the ${name}`);
+    return [{ kind: 'expr', value: host(index === 0 ? 'url.setHref' : 'url.set', [bits(index), receiver, value], 'void').ir }];
+  }
+
   // `readFileSync(...)` and the other functions of `node:fs` and `node:fs/promises`.
   function nodeCall(node, { module, name }, locals) {
     const args = node.arguments;
     if (args.some(ts.isSpreadElement)) fail(node, 'spread arguments are unsupported');
+    if (module === 'url') return urlModuleCall(node, name, locals);
     const promised = module === 'fs/promises';
     if (module !== 'fs' && !promised) fail(node, `${module}.${name} is not supported by the host layer`);
     const base = promised ? { readFile: 'readFile', writeFile: 'writeFile', readdir: 'readdir', mkdir: 'mkdir' }[name]
       : { readFileSync: 'readFile', writeFileSync: 'writeFile', existsSync: 'exists', readdirSync: 'readdir', mkdirSync: 'mkdir' }[name];
     if (!base) fail(node, `${name} of ${module} is not supported by the host layer`);
     const op = suffix => `fs.${suffix}${promised ? '' : 'Sync'}`;
-    const path = () => lower(args[0], locals, 'text', 'the path');
+    const path = () => fsPath(args[0], locals);
     const promise = inner => promised ? `promise<${inner}>` : inner;
     const expect = (count, usage) => {
       if (!count.includes(args.length)) fail(node, `${name} takes ${usage}`);
@@ -438,6 +620,8 @@ export function createHost(ctx) {
     }
     if (base === 'exists') {
       expect([1], 'a path');
+      // Node.js's `existsSync` answers false for a URL it cannot convert, rather than throwing.
+      if (ctx.expression(strip(args[0]), locals).type !== 'text') fail(args[0], 'existsSync takes a string path');
       return host('fs.existsSync', [path()], 'bool');
     }
     if (base === 'readdir') {
@@ -636,7 +820,33 @@ export function createHost(ctx) {
     return host(signal.optional ? 'throwIfAbortedOptional' : 'throwIfAborted', [signal.ir], 'void');
   }
 
+  // `import.meta.url`, `import.meta.dirname` and `import.meta.filename`, and CommonJS's
+  // `__dirname` and `__filename`: the source file's location where it was compiled (as Node.js
+  // reports the location of the module it runs).
+  function moduleLocation(node) {
+    let name;
+    if (ts.isPropertyAccessExpression(node) && ts.isMetaProperty(node.expression)
+        && node.expression.keywordToken === K.ImportKeyword) {
+      name = node.name.text;
+      if (!['url', 'dirname', 'filename'].includes(name)) fail(node, `import.meta.${name} is not supported by the host layer`);
+    } else if (ts.isIdentifier(node) && (node.text === '__dirname' || node.text === '__filename')) {
+      const declarations = checker.getSymbolAtLocation(node)?.declarations;
+      if (!declarations?.length || !declarations.every(decl => isNodeDeclarationFile(decl.getSourceFile()))) return undefined;
+      if (!node.getSourceFile().fileName.endsWith('.cts')) {
+        fail(node, `${node.text} is not defined in an ES module (a ReferenceError in Node.js); use import.meta.${node.text.slice(2)}`);
+      }
+      name = node.text.slice(2);
+    } else {
+      return undefined;
+    }
+    const file = resolve(node.getSourceFile().fileName);
+    const value = name === 'url' ? pathToFileURL(file).href : name === 'dirname' ? dirname(file) : file;
+    return { type: 'text', ir: textLiteral(value) };
+  }
+
   function expression(node, locals) {
+    const located = moduleLocation(node);
+    if (located) return located;
     const processed = processExpression(node, locals);
     if (processed) return processed;
     if (ts.isCallExpression(node)) {
@@ -651,6 +861,29 @@ export function createHost(ctx) {
     if (ts.isCallExpression(node)) {
       const imported = nodeFunction(node.expression);
       if (imported) return nodeCall(node, imported, locals);
+    }
+    if (ts.isNewExpression(node) && hostValue(node.expression) === 'URL') return urlConstruct(node, 'url.new', 'host<url>', locals);
+    if (ts.isNewExpression(node) && hostValue(node.expression) === 'URLSearchParams') return newSearchParams(node, locals);
+    if (ts.isCallExpression(node) && ts.isPropertyAccessExpression(node.expression) && !node.questionDotToken
+        && hostValue(node.expression.expression) === 'URL') {
+      const method = node.expression.name.text;
+      if (method === 'parse') return urlConstruct(node, 'url.parse', 'optional<host<url>>', locals);
+      if (method === 'canParse') return urlConstruct(node, 'url.canParse', 'bool', locals);
+      fail(node, `URL.${method} is not supported by the host layer`);
+    }
+    if (ts.isPropertyAccessExpression(node) && !node.questionDotToken && !(ts.isCallExpression(node.parent) && node.parent.expression === node)) {
+      const owner = interfaceAt(node.expression);
+      const name = node.name.text;
+      if (owner === 'URL') {
+        const receiver = lower(node.expression, locals, 'host<url>', 'the URL');
+        if (name === 'searchParams') return host('url.searchParams', [receiver], 'host<urlsearchparams>');
+        if (URL_COMPONENTS.includes(name)) return host('url.get', [bits(URL_COMPONENTS.indexOf(name)), receiver], 'text');
+        fail(node, `URL.prototype.${name} is not supported by the host layer`);
+      }
+      if (owner === 'URLSearchParams') {
+        if (name === 'size') return host('params.size', [lower(node.expression, locals, 'host<urlsearchparams>', 'the parameters')], 'f64');
+        fail(node, `URLSearchParams.prototype.${name} is not supported as a value by the host layer`);
+      }
     }
     if (ts.isNewExpression(node) && ts.isIdentifier(node.expression) && node.expression.text === 'TextDecoder'
         && libraryDeclared(checker.getSymbolAtLocation(node.expression))) {
@@ -751,6 +984,10 @@ export function createHost(ctx) {
     if (owner === 'AbortSignal' && method === 'throwIfAborted' && !node.arguments.length) {
       return host('throwIfAborted', [lower(target.expression, locals, 'host<abortsignal>', 'the signal')], 'void');
     }
+    if (owner === 'URL' || owner === 'URLSearchParams') {
+      const receiver = lower(target.expression, locals, owner === 'URL' ? 'host<url>' : 'host<urlsearchparams>', `the ${owner}`);
+      return urlCall(node, owner, method, receiver, locals);
+    }
     if (owner === 'TextDecoder') {
       // A decoder the front end configures at compile time decodes there (see transpile.mjs).
       if (ctx.staticDecoder(target.expression)) return undefined;
@@ -816,5 +1053,8 @@ export function createHost(ctx) {
     return { name: 'DOMException:' + (name ? name.text : 'Error'), message };
   }
 
-  return { domException, optionalCall, typeofPath, memberTypeof, truthy, valueType, expression, update, statement, randomFillTarget, literalEncoding, decodeSingleByte };
+  // Whether an identifier names a host global (`process`, `crypto`) by its declarations.
+  const isGlobal = node => ts.isIdentifier(node) && HOST_GLOBALS.has(node.text) && Boolean(hostValue(node));
+
+  return { assignment, isGlobal, domException, optionalCall, typeofPath, memberTypeof, truthy, valueType, expression, update, statement, randomFillTarget, literalEncoding, decodeSingleByte };
 }

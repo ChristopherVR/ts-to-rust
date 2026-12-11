@@ -5,7 +5,7 @@
 import { spawnSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { existsSync as existsSync5, readFileSync as readFileSync6, renameSync, unlinkSync, writeFileSync } from "node:fs";
-import { basename as basename2, dirname as dirname11, resolve as resolve10 } from "node:path";
+import { basename as basename2, dirname as dirname12, resolve as resolve11 } from "node:path";
 import { fileURLToPath as fileURLToPath2 } from "node:url";
 import { parseArgs } from "node:util";
 
@@ -2251,7 +2251,7 @@ function buildModel(program, pkg, { errors } = {}) {
   const functions = new SymbolMap();
   const variables = new SymbolMap();
   const namedImports = /* @__PURE__ */ new Set();
-  function resolve11(symbol, seen = /* @__PURE__ */ new Set()) {
+  function resolve12(symbol, seen = /* @__PURE__ */ new Set()) {
     while (symbol && !seen.has(symbol)) {
       seen.add(symbol);
       if (symbol.flags & typescript_default.SymbolFlags.Alias) {
@@ -2281,7 +2281,7 @@ function buildModel(program, pkg, { errors } = {}) {
   }
   function valueAt(node) {
     const symbol = typescript_default.isPropertyAccessExpression(node) ? checker.getSymbolAtLocation(node.name) : checker.getSymbolAtLocation(node);
-    return resolve11(symbol);
+    return resolve12(symbol);
   }
   function classOfIdentifier(node) {
     if (!node) return void 0;
@@ -2322,7 +2322,7 @@ function buildModel(program, pkg, { errors } = {}) {
         used.set(symbol, true);
         const decl = symbol?.valueDeclaration;
         if (decl && typescript_default.isVariableDeclaration(decl) && decl.initializer && typescript_default.isPropertyAccessExpression(strip2(decl.initializer))) {
-          const target = resolve11(checker.getSymbolAtLocation(strip2(decl.initializer).name));
+          const target = resolve12(checker.getSymbolAtLocation(strip2(decl.initializer).name));
           if (target) used.set(target, true);
         }
       }
@@ -2814,7 +2814,7 @@ function buildModel(program, pkg, { errors } = {}) {
       typescript_default.forEachChild(node, visit);
     })(body);
   }
-  const model = { program, checker, pkg, modules, classes, functions, variables, resolve: resolve11, valueAt, classOfIdentifier, findMember };
+  const model = { program, checker, pkg, modules, classes, functions, variables, resolve: resolve12, valueAt, classOfIdentifier, findMember };
   model.inBounds = boundsProver(model);
   model.evaluateCall = (fn, args) => heap.callFunction(fileOf.get(fn.getSourceFile()), fn.name.text, args);
   model.fold = (node, bindings) => heap.fold(fileOf.get(node.getSourceFile()), node, bindings);
@@ -6486,9 +6486,9 @@ function coverage(model, types) {
     for (let node = fn; node; node = node.parent) if (isFunctionNode(node)) outer = node;
     return types.specializable(outer) ? outer : void 0;
   };
-  const allCopies = (fn, resolve11) => {
+  const allCopies = (fn, resolve12) => {
     const outer = topLevel(fn);
-    const results = (outer ? types.copiesOf(outer) : [""]).map(resolve11);
+    const results = (outer ? types.copiesOf(outer) : [""]).map(resolve12);
     return results.find((result) => result.error) ?? results[0];
   };
   for (const fn of functions) {
@@ -8532,18 +8532,19 @@ function packageHost(options, lowered) {
 // src/project.mjs
 import { createHash } from "node:crypto";
 import { realpathSync as realpathSync5 } from "node:fs";
-import { dirname as dirname10, isAbsolute as isAbsolute4, relative as relative7, resolve as resolve9 } from "node:path";
+import { dirname as dirname11, isAbsolute as isAbsolute4, relative as relative7, resolve as resolve10 } from "node:path";
 
 // src/transpile.mjs
-import { dirname as dirname9, resolve as resolve8 } from "node:path";
+import { dirname as dirname10, resolve as resolve9 } from "node:path";
 import vm2 from "node:vm";
 
 // src/modules.mjs
 import { realpathSync as realpathSync3 } from "node:fs";
-import { dirname as dirname6, isAbsolute as isAbsolute2 } from "node:path";
+import { dirname as dirname7, isAbsolute as isAbsolute2 } from "node:path";
 
 // src/host.mjs
-import { fileURLToPath } from "node:url";
+import { dirname as dirname6, resolve as resolve5 } from "node:path";
+import { fileURLToPath, pathToFileURL } from "node:url";
 
 // src/host-encoding.mjs
 var ENCODINGS = [
@@ -8849,7 +8850,38 @@ var HOST_TYPES = /* @__PURE__ */ new Map([
     version: "string",
     exit: "function"
   } }],
-  ["TextDecoder", { type: "host<textdecoder>", members: { decode: "function", encoding: "string", fatal: "boolean", ignoreBOM: "boolean" } }]
+  ["TextDecoder", { type: "host<textdecoder>", members: { decode: "function", encoding: "string", fatal: "boolean", ignoreBOM: "boolean" } }],
+  ["URL", { type: "host<url>", members: {
+    href: "string",
+    origin: "string",
+    protocol: "string",
+    username: "string",
+    password: "string",
+    host: "string",
+    hostname: "string",
+    port: "string",
+    pathname: "string",
+    search: "string",
+    hash: "string",
+    searchParams: "object",
+    toString: "function",
+    toJSON: "function"
+  } }],
+  ["URLSearchParams", { type: "host<urlsearchparams>", members: {
+    append: "function",
+    delete: "function",
+    get: "function",
+    getAll: "function",
+    has: "function",
+    set: "function",
+    sort: "function",
+    toString: "function",
+    size: "number",
+    forEach: "function",
+    keys: "function",
+    values: "function",
+    entries: "function"
+  } }]
 ]);
 var HOST_GLOBALS = /* @__PURE__ */ new Map([
   ["crypto", { typeof: "object", interface: "Crypto" }],
@@ -8863,15 +8895,30 @@ var HOST_GLOBALS = /* @__PURE__ */ new Map([
   ["performance", { typeof: "object", interface: "Performance" }],
   ["AbortController", { typeof: "function" }],
   ["AbortSignal", { typeof: "function" }],
-  ["process", { typeof: "object", interface: "Process" }]
+  ["process", { typeof: "object", interface: "Process" }],
+  ["URL", { typeof: "function" }],
+  ["URLSearchParams", { typeof: "function" }]
 ]);
+var URL_COMPONENTS = [
+  "href",
+  "origin",
+  "protocol",
+  "username",
+  "password",
+  "host",
+  "hostname",
+  "port",
+  "pathname",
+  "search",
+  "hash"
+];
 var NODE_VERSION = "v24.14.1";
 var ARRAY_MUTATORS = /* @__PURE__ */ new Set(["push", "pop", "shift", "unshift", "splice", "sort", "reverse", "fill", "copyWithin"]);
 var TEXT_FUNCTIONS = /* @__PURE__ */ new Set(["atob", "btoa", "encodeURIComponent", "encodeURI", "decodeURIComponent", "decodeURI"]);
 var USAGES = { encrypt: 1, decrypt: 2, sign: 4, verify: 8, deriveKey: 16, deriveBits: 32, wrapKey: 64, unwrapKey: 128 };
 var TYPED = /* @__PURE__ */ new Map([["Uint8Array", "typed<u8>"], ["Uint32Array", "typed<u32>"], ["Int32Array", "typed<i32>"]]);
 var PATH_MODULES = /* @__PURE__ */ new Set(["node:path", "path", "node:path/posix", "path/posix", "node:path/win32", "path/win32"]);
-var HOST_MODULES = /* @__PURE__ */ new Set(["node:fs", "fs", "node:fs/promises", "fs/promises", ...PATH_MODULES]);
+var HOST_MODULES = /* @__PURE__ */ new Set(["node:fs", "fs", "node:fs/promises", "fs/promises", "node:url", "url", ...PATH_MODULES]);
 var PATH_FUNCTIONS = /* @__PURE__ */ new Set([
   "join",
   "resolve",
@@ -8889,19 +8936,23 @@ var PATH_CONSTANTS = /* @__PURE__ */ new Set(["sep", "delimiter"]);
 var PATH_PARTS = ["root", "dir", "base", "ext", "name"];
 var pathModuleVariant = (specifier) => specifier.endsWith("/posix") ? 0 : specifier.endsWith("/win32") ? 1 : 2;
 var NODE_DECLARATIONS = fileURLToPath(new URL("./host-node.d.ts", import.meta.url));
+var URL_DECLARATIONS = fileURLToPath(new URL("./host-url.d.ts", import.meta.url));
 var isHostModule = (specifier) => HOST_MODULES.has(specifier);
 var namedImportsOnly = (specifier) => !PATH_MODULES.has(specifier);
 function hostRoots(input, options) {
   const types = typescript_default.resolveTypeReferenceDirective("node", input, options, typescript_default.sys).resolvedTypeReferenceDirective;
-  return types ? [input] : [input, NODE_DECLARATIONS];
+  if (types) return [input];
+  const dom = !options.noLib && (!options.lib || options.lib.some((lib) => /(^|[\\/])lib\.dom\.d\.ts$/iu.test(lib)));
+  return dom ? [input, NODE_DECLARATIONS] : [input, NODE_DECLARATIONS, URL_DECLARATIONS];
 }
 var normalized = (path) => path.replace(/\\/gu, "/");
-var isNodeDeclarationFile = (file) => normalized(file.fileName) === normalized(NODE_DECLARATIONS) || normalized(file.fileName).includes("/node_modules/@types/node/");
+var isNodeDeclarationFile = (file) => normalized(file.fileName) === normalized(NODE_DECLARATIONS) || normalized(file.fileName) === normalized(URL_DECLARATIONS) || normalized(file.fileName).includes("/node_modules/@types/node/");
+var isOwnDeclarationFile = (file) => normalized(file.fileName) === normalized(URL_DECLARATIONS);
 var TEXT_ENCODINGS = /* @__PURE__ */ new Map([["utf8", false], ["utf-8", false], ["latin1", true]]);
 function createHost(ctx) {
   const { checker, fail: fail3, isDefaultLibrary } = ctx;
   const strip3 = (node) => ctx.stripAssertions(node);
-  const libraryDeclared = (symbol) => Boolean(symbol?.declarations?.length) && symbol.declarations.every((decl) => isDefaultLibrary(decl.getSourceFile()));
+  const libraryDeclared = (symbol) => Boolean(symbol?.declarations?.length) && symbol.declarations.every((decl) => isDefaultLibrary(decl.getSourceFile()) || isOwnDeclarationFile(decl.getSourceFile()));
   function hostInterface(type) {
     const symbol = type?.aliasSymbol ?? type?.getSymbol?.() ?? type?.symbol;
     return symbol && HOST_TYPES.has(symbol.name) && libraryDeclared(symbol) ? symbol.name : void 0;
@@ -8910,6 +8961,15 @@ function createHost(ctx) {
     const symbol = type?.getSymbol?.() ?? type?.symbol;
     return symbol?.name === "ArrayBuffer" && libraryDeclared(symbol) && !type.isUnion?.();
   };
+  function hostValue(node) {
+    node = strip3(node);
+    if (!typescript_default.isIdentifier(node)) return void 0;
+    let symbol = checker.getSymbolAtLocation(node);
+    if (symbol && symbol.flags & typescript_default.SymbolFlags.Alias) symbol = checker.getAliasedSymbol(symbol);
+    const declarations2 = symbol?.declarations;
+    if (!declarations2?.length || !declarations2.every((decl) => isDefaultLibrary(decl.getSourceFile()) || isNodeDeclarationFile(decl.getSourceFile()))) return void 0;
+    return symbol.name.replace(/_$/u, "");
+  }
   const interfaceAt = (node) => hostInterface(checker.getNonNullableType(checker.getTypeAtLocation(node)));
   const definedInterfaceAt = (node) => hostInterface(checker.getTypeAtLocation(node));
   const isGlobalThis = (node) => typescript_default.isIdentifier(node) && node.text === "globalThis" && !checker.getSymbolAtLocation(node)?.declarations?.length;
@@ -9183,15 +9243,160 @@ function createHost(ctx) {
     const recursive = properties2.get("recursive");
     return recursive ? lower(recursive, locals, "bool", "the recursive option") : { kind: "literal", type: "bool", value: "false" };
   }
+  function urlText(node, locals, what) {
+    const value = ctx.expression(strip3(node), locals);
+    if (value.type === "text") return value.ir;
+    if (value.type === "host<url>") return host("url.get", [bits(0), value.ir], "text").ir;
+    fail3(node, `${what} must be a string or a URL, got ${value.type}`);
+  }
+  function urlBase(node, locals) {
+    if (!node) return { kind: "undefined", type: "optionaltext" };
+    const value = ctx.expression(strip3(node), locals);
+    if (value.type === "host<url>") return ctx.coerce(host("url.get", [bits(0), value.ir], "text"), "optionaltext", node);
+    if (value.type !== "text" && value.type !== "optionaltext") fail3(node, `the base URL must be a string or a URL, got ${value.type}`);
+    return ctx.coerce(value, "optionaltext", node);
+  }
+  function windowsOption(node) {
+    if (!node) return bits(2);
+    const properties2 = literalProperties(node, "the options", ["windows"]);
+    if (!properties2) fail3(node, "the options must be an object literal");
+    const windows = properties2.get("windows");
+    if (!windows) return bits(2);
+    const value = strip3(windows);
+    if (value.kind === K5.TrueKeyword) return bits(1);
+    if (value.kind === K5.FalseKeyword) return bits(0);
+    if (typescript_default.isIdentifier(value) && value.text === "undefined") return bits(2);
+    fail3(windows, "the windows option must be true, false or undefined");
+  }
+  function fsPath(node, locals) {
+    const value = ctx.expression(strip3(node), locals);
+    if (value.type === "text") return value.ir;
+    if (value.type === "host<url>") return host("url.fileURLToPathOfUrl", [bits(2), value.ir], "text").ir;
+    fail3(node, `the path must be a string or a URL, got ${value.type}`);
+  }
+  function urlModuleCall(node, name, locals) {
+    const args = node.arguments;
+    if (args.some(typescript_default.isSpreadElement)) fail3(node, "spread arguments are unsupported");
+    if (name === "fileURLToPath" && (args.length === 1 || args.length === 2)) {
+      const value = ctx.expression(strip3(args[0]), locals);
+      const variant = windowsOption(args[1]);
+      if (value.type === "text") return host("url.fileURLToPath", [variant, value.ir], "text");
+      if (value.type === "host<url>") return host("url.fileURLToPathOfUrl", [variant, value.ir], "text");
+      fail3(args[0], `fileURLToPath takes a string or a URL, got ${value.type}`);
+    }
+    if (name === "pathToFileURL" && (args.length === 1 || args.length === 2)) {
+      const variant = windowsOption(args[1]);
+      return host("url.pathToFileURL", [variant, lower(args[0], locals, "text", "the path")], "host<url>");
+    }
+    fail3(node, `${name} of node:url is not supported by the host layer`);
+  }
+  function urlConstruct(node, op, type, locals) {
+    const args = node.arguments ?? [];
+    if (args.length < 1 || args.length > 2 || args.some(typescript_default.isSpreadElement)) fail3(node, "URL takes an input and an optional base");
+    return host(op, [urlText(args[0], locals, "the URL"), urlBase(args[1], locals)], type);
+  }
+  function newSearchParams(node, locals) {
+    const args = node.arguments ?? [];
+    if (args.length > 1 || args.some(typescript_default.isSpreadElement)) fail3(node, "URLSearchParams takes one initializer");
+    if (!args.length) return host("params.new", [{ kind: "undefined", type: "optionaltext" }], "host<urlsearchparams>");
+    const init = strip3(args[0]);
+    const names = [];
+    const values = [];
+    const text = (part, what) => lower(part, locals, "text", what);
+    if (typescript_default.isObjectLiteralExpression(init)) {
+      for (const property2 of init.properties) {
+        if (!typescript_default.isPropertyAssignment(property2) || !(typescript_default.isIdentifier(property2.name) || typescript_default.isStringLiteral(property2.name))) {
+          fail3(property2, "URLSearchParams: only plain named properties are supported");
+        }
+        names.push({ kind: "textliteral", units: Array.from(property2.name.text, (char) => char.charCodeAt(0)) });
+        values.push(text(property2.initializer, "a parameter value"));
+      }
+    } else if (typescript_default.isArrayLiteralExpression(init)) {
+      for (const pair of init.elements) {
+        const literal = strip3(pair);
+        if (!typescript_default.isArrayLiteralExpression(literal) || literal.elements.length !== 2 || literal.elements.some(typescript_default.isSpreadElement)) {
+          fail3(pair, "URLSearchParams pairs must be array literals of a name and a value");
+        }
+        names.push(text(literal.elements[0], "a parameter name"));
+        values.push(text(literal.elements[1], "a parameter value"));
+      }
+    } else {
+      const value = ctx.expression(init, locals);
+      if (value.type !== "text" && value.type !== "optionaltext") fail3(init, `URLSearchParams takes a string, got ${value.type}`);
+      return host("params.new", [ctx.coerce(value, "optionaltext", init)], "host<urlsearchparams>");
+    }
+    const list = (items) => ({ kind: "arrayliteral", type: "array<text>", items });
+    return host("params.of", [list(names), list(values)], "host<urlsearchparams>");
+  }
+  function urlCall(node, owner, method, receiver, locals) {
+    const args = node.arguments;
+    if (args.some(typescript_default.isSpreadElement)) fail3(node, "spread arguments are unsupported");
+    const expect = (count) => {
+      if (!count.includes(args.length)) fail3(node, `${owner}.${method} takes ${count.join(" or ")} arguments`);
+    };
+    if (owner === "URL") {
+      if (method === "toString" || method === "toJSON") {
+        expect([0]);
+        return host("url.get", [bits(0), receiver], "text");
+      }
+      fail3(node, `URL.prototype.${method} is not supported by the host layer`);
+    }
+    const text = (arg, what) => lower(arg, locals, "text", what);
+    const optionalValue = (arg) => {
+      if (!arg) return { kind: "undefined", type: "optionaltext" };
+      const value = ctx.expression(strip3(arg), locals);
+      if (value.type !== "text" && value.type !== "optionaltext") fail3(arg, "the parameter value must be a string");
+      return ctx.coerce(value, "optionaltext", arg);
+    };
+    switch (method) {
+      case "get":
+        expect([1]);
+        return host("params.get", [receiver, text(args[0], "the name")], "optionaltext");
+      case "getAll":
+        expect([1]);
+        return host("params.getAll", [receiver, text(args[0], "the name")], "array<text>");
+      case "has":
+        expect([1, 2]);
+        return host("params.has", [receiver, text(args[0], "the name"), optionalValue(args[1])], "bool");
+      case "append":
+      case "set":
+        expect([2]);
+        return host(`params.${method}`, [receiver, text(args[0], "the name"), text(args[1], "the value")], "void");
+      case "delete":
+        expect([1, 2]);
+        return host("params.delete", [receiver, text(args[0], "the name"), optionalValue(args[1])], "void");
+      case "sort":
+        expect([0]);
+        return host("params.sort", [receiver], "void");
+      case "toString":
+        expect([0]);
+        return host("params.toString", [receiver], "text");
+      default:
+        fail3(node, `URLSearchParams.prototype.${method} is not supported by the host layer`);
+    }
+  }
+  function assignment2(node, locals) {
+    if (!typescript_default.isBinaryExpression(node) || !typescript_default.isPropertyAccessExpression(node.left) || node.left.questionDotToken) return void 0;
+    const owner = interfaceAt(node.left.expression);
+    if (owner !== "URL" && owner !== "URLSearchParams") return void 0;
+    const name = node.left.name.text;
+    const index = URL_COMPONENTS.indexOf(name);
+    if (owner !== "URL" || index < 0 || name === "origin") fail3(node.left, `${owner}.${name} cannot be set in compiled code`);
+    if (node.operatorToken.kind !== K5.EqualsToken) fail3(node, `only = assigns a URL's ${name}`);
+    const receiver = lower(node.left.expression, locals, "host<url>", "the URL");
+    const value = lower(node.right, locals, "text", `the ${name}`);
+    return [{ kind: "expr", value: host(index === 0 ? "url.setHref" : "url.set", [bits(index), receiver, value], "void").ir }];
+  }
   function nodeCall(node, { module, name }, locals) {
     const args = node.arguments;
     if (args.some(typescript_default.isSpreadElement)) fail3(node, "spread arguments are unsupported");
+    if (module === "url") return urlModuleCall(node, name, locals);
     const promised = module === "fs/promises";
     if (module !== "fs" && !promised) fail3(node, `${module}.${name} is not supported by the host layer`);
     const base = promised ? { readFile: "readFile", writeFile: "writeFile", readdir: "readdir", mkdir: "mkdir" }[name] : { readFileSync: "readFile", writeFileSync: "writeFile", existsSync: "exists", readdirSync: "readdir", mkdirSync: "mkdir" }[name];
     if (!base) fail3(node, `${name} of ${module} is not supported by the host layer`);
     const op = (suffix) => `fs.${suffix}${promised ? "" : "Sync"}`;
-    const path = () => lower(args[0], locals, "text", "the path");
+    const path = () => fsPath(args[0], locals);
     const promise = (inner) => promised ? `promise<${inner}>` : inner;
     const expect = (count, usage2) => {
       if (!count.includes(args.length)) fail3(node, `${name} takes ${usage2}`);
@@ -9211,6 +9416,7 @@ function createHost(ctx) {
     }
     if (base === "exists") {
       expect([1], "a path");
+      if (ctx.expression(strip3(args[0]), locals).type !== "text") fail3(args[0], "existsSync takes a string path");
       return host("fs.existsSync", [path()], "bool");
     }
     if (base === "readdir") {
@@ -9378,7 +9584,28 @@ function createHost(ctx) {
     const signal = maybeSignal(target.expression, locals);
     return host(signal.optional ? "throwIfAbortedOptional" : "throwIfAborted", [signal.ir], "void");
   }
+  function moduleLocation(node) {
+    let name;
+    if (typescript_default.isPropertyAccessExpression(node) && typescript_default.isMetaProperty(node.expression) && node.expression.keywordToken === K5.ImportKeyword) {
+      name = node.name.text;
+      if (!["url", "dirname", "filename"].includes(name)) fail3(node, `import.meta.${name} is not supported by the host layer`);
+    } else if (typescript_default.isIdentifier(node) && (node.text === "__dirname" || node.text === "__filename")) {
+      const declarations2 = checker.getSymbolAtLocation(node)?.declarations;
+      if (!declarations2?.length || !declarations2.every((decl) => isNodeDeclarationFile(decl.getSourceFile()))) return void 0;
+      if (!node.getSourceFile().fileName.endsWith(".cts")) {
+        fail3(node, `${node.text} is not defined in an ES module (a ReferenceError in Node.js); use import.meta.${node.text.slice(2)}`);
+      }
+      name = node.text.slice(2);
+    } else {
+      return void 0;
+    }
+    const file = resolve5(node.getSourceFile().fileName);
+    const value = name === "url" ? pathToFileURL(file).href : name === "dirname" ? dirname6(file) : file;
+    return { type: "text", ir: textLiteral(value) };
+  }
   function expression(node, locals) {
+    const located = moduleLocation(node);
+    if (located) return located;
     const processed = processExpression(node, locals);
     if (processed) return processed;
     if (typescript_default.isCallExpression(node)) {
@@ -9393,6 +9620,28 @@ function createHost(ctx) {
     if (typescript_default.isCallExpression(node)) {
       const imported = nodeFunction(node.expression);
       if (imported) return nodeCall(node, imported, locals);
+    }
+    if (typescript_default.isNewExpression(node) && hostValue(node.expression) === "URL") return urlConstruct(node, "url.new", "host<url>", locals);
+    if (typescript_default.isNewExpression(node) && hostValue(node.expression) === "URLSearchParams") return newSearchParams(node, locals);
+    if (typescript_default.isCallExpression(node) && typescript_default.isPropertyAccessExpression(node.expression) && !node.questionDotToken && hostValue(node.expression.expression) === "URL") {
+      const method2 = node.expression.name.text;
+      if (method2 === "parse") return urlConstruct(node, "url.parse", "optional<host<url>>", locals);
+      if (method2 === "canParse") return urlConstruct(node, "url.canParse", "bool", locals);
+      fail3(node, `URL.${method2} is not supported by the host layer`);
+    }
+    if (typescript_default.isPropertyAccessExpression(node) && !node.questionDotToken && !(typescript_default.isCallExpression(node.parent) && node.parent.expression === node)) {
+      const owner2 = interfaceAt(node.expression);
+      const name2 = node.name.text;
+      if (owner2 === "URL") {
+        const receiver = lower(node.expression, locals, "host<url>", "the URL");
+        if (name2 === "searchParams") return host("url.searchParams", [receiver], "host<urlsearchparams>");
+        if (URL_COMPONENTS.includes(name2)) return host("url.get", [bits(URL_COMPONENTS.indexOf(name2)), receiver], "text");
+        fail3(node, `URL.prototype.${name2} is not supported by the host layer`);
+      }
+      if (owner2 === "URLSearchParams") {
+        if (name2 === "size") return host("params.size", [lower(node.expression, locals, "host<urlsearchparams>", "the parameters")], "f64");
+        fail3(node, `URLSearchParams.prototype.${name2} is not supported as a value by the host layer`);
+      }
     }
     if (typescript_default.isNewExpression(node) && typescript_default.isIdentifier(node.expression) && node.expression.text === "TextDecoder" && libraryDeclared(checker.getSymbolAtLocation(node.expression))) {
       return newDecoder(node, locals);
@@ -9480,6 +9729,10 @@ function createHost(ctx) {
     if (owner === "AbortSignal" && method === "throwIfAborted" && !node.arguments.length) {
       return host("throwIfAborted", [lower(target.expression, locals, "host<abortsignal>", "the signal")], "void");
     }
+    if (owner === "URL" || owner === "URLSearchParams") {
+      const receiver = lower(target.expression, locals, owner === "URL" ? "host<url>" : "host<urlsearchparams>", `the ${owner}`);
+      return urlCall(node, owner, method, receiver, locals);
+    }
     if (owner === "TextDecoder") {
       if (ctx.staticDecoder(target.expression)) return void 0;
       return decoderCall(node, method, lower(target.expression, locals, "host<textdecoder>", "the decoder"), locals);
@@ -9531,7 +9784,8 @@ function createHost(ctx) {
     const message = args[0] ? lower(args[0], locals, "text", "the DOMException message") : { kind: "textliteral", units: [] };
     return { name: "DOMException:" + (name ? name.text : "Error"), message };
   }
-  return { domException, optionalCall, typeofPath, memberTypeof, truthy, valueType, expression, update, statement, randomFillTarget, literalEncoding, decodeSingleByte };
+  const isGlobal = (node) => typescript_default.isIdentifier(node) && HOST_GLOBALS.has(node.text) && Boolean(hostValue(node));
+  return { assignment: assignment2, isGlobal, domException, optionalCall, typeofPath, memberTypeof, truthy, valueType, expression, update, statement, randomFillTarget, literalEncoding, decodeSingleByte };
 }
 
 // src/modules.mjs
@@ -9550,7 +9804,7 @@ function discoverModules(source, program, project, allowPackages, fail3, compile
   const pending = /* @__PURE__ */ new Set();
   const namespaceImports = /* @__PURE__ */ new Set();
   const dependencies2 = /* @__PURE__ */ new Map();
-  const rootPath = project && realpathSync3(dirname6(project));
+  const rootPath = project && realpathSync3(dirname7(project));
   function visitDependency(specifier, owner, require2 = false) {
     if (!require2 && owner.getSourceFile().fileName.endsWith(".cts")) {
       fail3(owner, "CommonJS dependencies must use static TypeScript import = require");
@@ -9743,7 +9997,7 @@ function typeOnlyStatement(node) {
 // src/interop.mjs
 import { existsSync as existsSync3, readFileSync as readFileSync4, realpathSync as realpathSync4, statSync as statSync4 } from "node:fs";
 import { builtinModules as builtinModules2, createRequire as createRequire3 } from "node:module";
-import { dirname as dirname7, extname as extname3, join as join4, relative as relative4, resolve as resolve5, sep as sep3 } from "node:path";
+import { dirname as dirname8, extname as extname3, join as join4, relative as relative4, resolve as resolve6, sep as sep3 } from "node:path";
 var packageName3 = /^(?:@[a-z0-9_.-]+\/)?[a-z0-9_][a-z0-9_.-]*$/u;
 var builtins = new Set(builtinModules2);
 var isBuiltin = (specifier) => specifier.startsWith("node:") || builtins.has(specifier);
@@ -9760,20 +10014,20 @@ function regularFile2(path) {
   return existsSync3(path) && statSync4(path).isFile();
 }
 function packageDirectory(name, fromDirectory) {
-  for (let directory = resolve5(fromDirectory); ; directory = dirname7(directory)) {
+  for (let directory = resolve6(fromDirectory); ; directory = dirname8(directory)) {
     const manifest = join4(directory, "node_modules", ...name.split("/"), "package.json");
-    if (regularFile2(manifest)) return dirname7(manifest);
-    if (dirname7(directory) === directory) return void 0;
+    if (regularFile2(manifest)) return dirname8(manifest);
+    if (dirname8(directory) === directory) return void 0;
   }
 }
 function owningPackage(file) {
-  for (let directory = dirname7(file); ; directory = dirname7(directory)) {
+  for (let directory = dirname8(file); ; directory = dirname8(directory)) {
     const manifest = join4(directory, "package.json");
     if (regularFile2(manifest)) {
       const data = JSON.parse(readFileSync4(manifest, "utf8"));
       if (typeof data.name === "string") return { name: data.name, directory, data };
     }
-    if (dirname7(directory) === directory) return void 0;
+    if (dirname8(directory) === directory) return void 0;
   }
 }
 function formatOf(file, fail3) {
@@ -9799,7 +10053,7 @@ function resolvePackageEntry(specifier, fromDirectory, fail3) {
   } else {
     target = parts.key;
   }
-  const base = resolve5(directory, target);
+  const base = resolve6(directory, target);
   const found = [base, base + ".js", base + ".json", join4(base, "index.js")].find(regularFile2);
   if (!found) fail3(`cannot resolve ${specifier} in ${directory}`);
   return found;
@@ -9849,10 +10103,10 @@ var InteropBundle = class {
             this.fail(`${position(node)}: cannot resolve require('${specifier}'): ${error.message.split("\n")[0]}`);
           }
         } else if (specifier.startsWith("./") || specifier.startsWith("../") || specifier.startsWith("/")) {
-          target = resolve5(dirname7(file), specifier);
+          target = resolve6(dirname8(file), specifier);
           if (!regularFile2(target)) this.fail(`${position(node)}: cannot resolve import '${specifier}' (ES modules name exact files)`);
         } else {
-          target = resolvePackageEntry(specifier, dirname7(file), (message) => this.fail(`${position(node)}: ${message}`));
+          target = resolvePackageEntry(specifier, dirname8(file), (message) => this.fail(`${position(node)}: ${message}`));
         }
         const targetFormat = formatOf(target, this.fail);
         if (format === "module" && targetFormat === "commonjs") {
@@ -9902,7 +10156,7 @@ var InteropBundle = class {
   entry(specifier, fromFile) {
     const existing = this.entries.findIndex((entry) => entry.specifier === specifier);
     if (existing >= 0) return existing;
-    const file = resolvePackageEntry(specifier, dirname7(fromFile), this.fail);
+    const file = resolvePackageEntry(specifier, dirname8(fromFile), this.fail);
     this.entries.push({ specifier, file: this.add(file) });
     return this.entries.length - 1;
   }
@@ -9940,7 +10194,7 @@ function createInterop(names, env) {
     const list = directories.get(name) ?? [];
     directories.set(name, list);
     for (const candidate of [name, "@types/" + (name.startsWith("@") ? name.slice(1).replace("/", "__") : name)]) {
-      const directory = packageDirectory(candidate, dirname7(fromFile));
+      const directory = packageDirectory(candidate, dirname8(fromFile));
       if (directory && !list.includes(realpathSync4.native(directory))) list.push(realpathSync4.native(directory));
     }
   }
@@ -10590,7 +10844,7 @@ function createInterop(names, env) {
 
 // src/package-units.mjs
 import { existsSync as existsSync4, readFileSync as readFileSync5, statSync as statSync5 } from "node:fs";
-import { isAbsolute as isAbsolute3, join as join5, relative as relative5, resolve as resolve6, sep as sep4 } from "node:path";
+import { isAbsolute as isAbsolute3, join as join5, relative as relative5, resolve as resolve7, sep as sep4 } from "node:path";
 var unitNotes = /* @__PURE__ */ new WeakMap();
 var packageName4 = /^(?:@[a-z0-9_.-]+\/)?[a-z0-9_][a-z0-9_.-]*$/u;
 var declarationFile = /\.d\.(?:ts|mts|cts)$/u;
@@ -10639,7 +10893,7 @@ function parsePackageSources(entries = []) {
     if (!packageName4.test(name) || !dir) throw new Error("Expected --package-source NAME=DIR: " + entry);
     if (seen.has(name)) throw new Error("Package source named twice: " + name);
     seen.add(name);
-    return { name, dir: resolve6(dir) };
+    return { name, dir: resolve7(dir) };
   });
 }
 var cache = /* @__PURE__ */ new Map();
@@ -10654,7 +10908,7 @@ function signature(paths) {
   }).join("\n");
 }
 function configurePackage({ name, dir }) {
-  const root2 = resolve6(dir);
+  const root2 = resolve7(dir);
   const configPath = join5(root2, "tsconfig.json");
   const manifestPath = join5(root2, "package.json");
   const where = `package source ${name} (${root2})`;
@@ -10696,7 +10950,7 @@ function checkPackage(config, hostFor, dependencies2) {
   const imported = [];
   const host = hostFor(programOptions, (unit2) => imported.push(unit2));
   const program = typescript_default.createProgram({ rootNames: parsed.fileNames, options: programOptions, host });
-  const compiled = program.getSourceFiles().filter(isCompiledPackageFile).map((file) => resolve6(file.fileName));
+  const compiled = program.getSourceFiles().filter(isCompiledPackageFile).map((file) => resolve7(file.fileName));
   const outsideRoot = (diagnostic) => diagnostic.code === 6059 && compiled.some((path) => typescript_default.flattenDiagnosticMessageText(diagnostic.messageText, "\n").includes(`File '${path}' is not under 'rootDir'`));
   const diagnostics = typescript_default.getPreEmitDiagnostics(program).filter((d) => d.category === typescript_default.DiagnosticCategory.Error && !outsideRoot(d));
   if (diagnostics.length) {
@@ -10704,12 +10958,12 @@ function checkPackage(config, hostFor, dependencies2) {
 ${diagnostics.map(formatDiagnostic).join("\n")}`);
   }
   const surfaces = /* @__PURE__ */ new Map();
-  const own = (file) => !file.isDeclarationFile && inside2(root2, resolve6(file.fileName));
+  const own = (file) => !file.isDeclarationFile && inside2(root2, resolve7(file.fileName));
   const emitErrors = [];
   for (const file of program.getSourceFiles().filter(own)) {
     const emitted = program.emit(file, (fileName, text, _bom, _onError, sourceFiles) => {
       const source = sourceFiles?.length === 1 ? program.getSourceFile(sourceFiles[0].fileName) : void 0;
-      if (declarationFile.test(fileName) && source) surfaces.set(resolve6(fileName), { text, source });
+      if (declarationFile.test(fileName) && source) surfaces.set(resolve7(fileName), { text, source });
     }, void 0, true);
     emitErrors.push(...emitted.diagnostics.filter((d) => d.category === typescript_default.DiagnosticCategory.Error));
   }
@@ -10718,7 +10972,7 @@ ${diagnostics.map(formatDiagnostic).join("\n")}`);
 ${emitErrors.map(formatDiagnostic).join("\n")}`);
   }
   for (const file of program.getSourceFiles()) if (own(file)) unitNotes.set(file, ` [in ${header}]`);
-  const surfaceOfSource = new Map([...surfaces].map(([path, surface]) => [resolve6(surface.source.fileName), path]));
+  const surfaceOfSource = new Map([...surfaces].map(([path, surface]) => [resolve7(surface.source.fileName), path]));
   const unit = {
     name,
     root: root2,
@@ -10744,7 +10998,7 @@ function loadUnits(entries, baseHost = (options) => typescript_default.createCom
       if (a !== b && inside2(a.root, b.root)) throw new Error(`package source ${b.name} is inside package source ${a.name}`);
     }
   }
-  const ownerConfig = (file) => configs.find((config) => inside2(config.root, resolve6(file)));
+  const ownerConfig = (file) => configs.find((config) => inside2(config.root, resolve7(file)));
   const loaded = /* @__PURE__ */ new Map();
   const loading = [];
   const dependencies2 = { load: (name) => load2(configs.find((config) => config.name === name)) };
@@ -10759,7 +11013,7 @@ function loadUnits(entries, baseHost = (options) => typescript_default.createCom
       const unit = checkPackage(config, (options, imported) => wrapHost(baseHost(options), options, config, imported), dependencies2);
       for (const file of unit.program.getSourceFiles()) {
         if (file.isDeclarationFile || unit.program.isSourceFileDefaultLibrary(file) || isCompiledPackageFile(file)) continue;
-        if (!inside2(unit.root, resolve6(file.fileName))) {
+        if (!inside2(unit.root, resolve7(file.fileName))) {
           throw new Error(`${unit.header}: ${file.fileName} is outside the package root; a package compiled from source imports its own files by relative paths and other packages by name`);
         }
       }
@@ -10786,7 +11040,7 @@ function loadUnits(entries, baseHost = (options) => typescript_default.createCom
     } else {
       target = spec.key;
     }
-    let path = resolve6(unit.root, target);
+    let path = resolve7(unit.root, target);
     if (!inside2(unit.root, path)) fail3("the export target escapes the package");
     if (!declarationFile.test(path)) {
       const swapped = path.replace(/\.(m|c)?(?:js|ts)$/u, (_, kind) => `.d.${kind ?? ""}ts`);
@@ -10805,7 +11059,7 @@ function loadUnits(entries, baseHost = (options) => typescript_default.createCom
       return unit;
     };
     const surface = (path) => {
-      const full = resolve6(path);
+      const full = resolve7(path);
       return unitAt(full)?.surfaces.get(full);
     };
     const created = /* @__PURE__ */ new Map();
@@ -10822,7 +11076,7 @@ function loadUnits(entries, baseHost = (options) => typescript_default.createCom
     host.readFile = (fileName) => surface(fileName)?.text ?? readFile(fileName);
     const directoryExists = host.directoryExists?.bind(host);
     host.directoryExists = (dir) => {
-      const full = resolve6(dir);
+      const full = resolve7(dir);
       const unit = unitAt(full);
       if (unit && [...unit.surfaces.keys()].some((path) => inside2(full, path))) return true;
       return directoryExists ? directoryExists(dir) : typescript_default.sys.directoryExists(dir);
@@ -10852,7 +11106,7 @@ function loadUnits(entries, baseHost = (options) => typescript_default.createCom
         const target = resolved?.resolvedModule?.resolvedFileName;
         const into = target && unitAt(target);
         if (into) {
-          const full = resolve6(target);
+          const full = resolve7(target);
           const path = into.surfaces.has(full) ? full : into.surfaceOfSource.get(full);
           if (!path) throw new Error(`${containingFile}: import '${literal.text}' resolves to ${target}, which is not a compiled source of ${into.header}`);
           return { resolvedModule: { resolvedFileName: path, extension: typescript_default.Extension.Dts, isExternalLibraryImport: false } };
@@ -10863,7 +11117,7 @@ function loadUnits(entries, baseHost = (options) => typescript_default.createCom
     return host;
   }
   const packages = configs.map(load2);
-  const owner = (file) => packages.find((unit) => inside2(unit.root, resolve6(file)));
+  const owner = (file) => packages.find((unit) => inside2(unit.root, resolve7(file)));
   return { packages, owner, wrapHost: (host, options) => wrapHost(host, options, void 0) };
 }
 function packageSourceFiles(entries) {
@@ -10882,7 +11136,7 @@ function unitContext(program, units) {
     for (const file of files) {
       const unit = units.owner(file.fileName);
       if (!unit || unit === self) continue;
-      const surface = unit.surfaces.get(resolve6(file.fileName));
+      const surface = unit.surfaces.get(resolve7(file.fileName));
       if (surface) sourceOfSurface.set(file, { unit, source: surface.source });
       else throw new Error(`${file.fileName} is inside ${unit.header} but is not one of its declarations`);
     }
@@ -11186,7 +11440,7 @@ function createModuleEvaluator(program, checker, source, modules) {
 }
 
 // src/class-rewrite.mjs
-import { resolve as resolve7 } from "node:path";
+import { resolve as resolve8 } from "node:path";
 
 // src/source-edits.mjs
 function applyEdits(text, edits) {
@@ -11235,7 +11489,7 @@ function emitNode(node, override) {
 }
 
 // src/rewrite-imports.mjs
-import { dirname as dirname8, relative as relative6 } from "node:path";
+import { dirname as dirname9, relative as relative6 } from "node:path";
 function createImporter({ checker, files, entry, edits, fresh, fail: fail3 }) {
   const imports = /* @__PURE__ */ new Map();
   const autoExported = /* @__PURE__ */ new Set();
@@ -11277,7 +11531,7 @@ function createImporter({ checker, files, entry, edits, fresh, fail: fail3 }) {
     if (!own.has(key)) {
       let specifier = file.statements.filter(typescript_default.isImportDeclaration).map((statement) => statement.moduleSpecifier).find((item) => typescript_default.isStringLiteral(item) && checker.getSymbolAtLocation(item)?.valueDeclaration === targetFile)?.text;
       if (!specifier) {
-        specifier = relative6(dirname8(file.fileName), targetFile.fileName).replace(/\\/gu, "/").replace(/\.(m|c)?tsx?$/u, "");
+        specifier = relative6(dirname9(file.fileName), targetFile.fileName).replace(/\\/gu, "/").replace(/\.(m|c)?tsx?$/u, "");
         if (!specifier.startsWith(".")) specifier = "./" + specifier;
       }
       const typeOnly = !(target.flags & typescript_default.SymbolFlags.Value);
@@ -13121,20 +13375,20 @@ function rewriteClasses(program, entry, host, fail3) {
   eraseCompileTimeOnly({ checker, entry, files, edits, runtimeNodes, decoratorNodes, erased });
   const texts = /* @__PURE__ */ new Map();
   for (const [file, list] of edits) {
-    if (list.length) texts.set(resolve7(file.fileName), { ...applyEdits(file.text, list), source: file, origin: file.fileName });
+    if (list.length) texts.set(resolve8(file.fileName), { ...applyEdits(file.text, list), source: file, origin: file.fileName });
   }
   if (process.env.TS_TO_RUST_DUMP_REWRITE) for (const item of texts.values()) process.stderr.write(`--- ${item.origin}
 ${item.text}
 `);
   const rewrittenHost = Object.create(host);
   rewrittenHost.getSourceFile = (fileName, languageVersion, onError, shouldCreate) => {
-    const rewritten3 = texts.get(resolve7(fileName));
+    const rewritten3 = texts.get(resolve8(fileName));
     if (!rewritten3) return host.getSourceFile(fileName, languageVersion, onError, shouldCreate);
     rewritten3.sourceFile ??= typescript_default.createSourceFile(fileName, rewritten3.text, languageVersion, true, typescript_default.ScriptKind.TS);
     setRewrittenOrigin(rewritten3.sourceFile, rewritten3);
     return rewritten3.sourceFile;
   };
-  rewrittenHost.readFile = (fileName) => texts.get(resolve7(fileName))?.text ?? host.readFile(fileName);
+  rewrittenHost.readFile = (fileName) => texts.get(resolve8(fileName))?.text ?? host.readFile(fileName);
   const options = { ...program.getCompilerOptions(), noUnusedLocals: false, noUnusedParameters: false };
   const rewritten2 = typescript_default.createProgram({ rootNames: program.getRootFileNames(), options, host: rewrittenHost, oldProgram: program });
   setEvaluatedTexts(rewritten2, new Map([...texts.values()].filter((item) => item.sourceFile).map((item) => [item.sourceFile.fileName, item.source.text + "\n" + (evaluationExtras.get(item.source) ?? []).join("\n")])));
@@ -13485,7 +13739,7 @@ function createPromiseLowering(ctx) {
     if (fnNode.parameters.length > 2) fail3(fnNode.parameters[2], "a Promise executor takes resolve and reject");
     const scope = new Map(locals);
     const resolver = `resolver<${promisedOf(type)}>`;
-    const [resolve11, reject] = fnNode.parameters.map((param, index) => ctx.bindLocal(param.name, { type: resolver, resolver: index ? "reject" : "resolve", mutable: false }, scope).name);
+    const [resolve12, reject] = fnNode.parameters.map((param, index) => ctx.bindLocal(param.name, { type: resolver, resolver: index ? "reject" : "resolve", mutable: false }, scope).name);
     for (const param of fnNode.parameters) {
       const symbol = checker.getSymbolAtLocation(param.name);
       (function scan(child) {
@@ -13497,7 +13751,7 @@ function createPromiseLowering(ctx) {
     }
     const body = bodyStatements(fnNode, scope, "void");
     const ir = { kind: "promisenew", type, body };
-    if (resolve11) ir.resolve = resolve11;
+    if (resolve12) ir.resolve = resolve12;
     if (reject) ir.reject = reject;
     return { type, ir };
   }
@@ -16293,7 +16547,7 @@ function analyzeFile(input, project, { allowPackages = [], compilePackages = [],
   if (project) {
     const config = typescript_default.readConfigFile(project, typescript_default.sys.readFile);
     if (config.error) throw new Error(formatDiagnostic2(config.error));
-    const parsed = typescript_default.parseJsonConfigFileContent(config.config, typescript_default.sys, dirname9(project), {}, project);
+    const parsed = typescript_default.parseJsonConfigFileContent(config.config, typescript_default.sys, dirname10(project), {}, project);
     if (parsed.errors.length) throw new Error(parsed.errors.map(formatDiagnostic2).join("\n"));
     configured = parsed.options;
   }
@@ -16302,8 +16556,8 @@ function analyzeFile(input, project, { allowPackages = [], compilePackages = [],
   if (compilePackages.length) {
     let lowered;
     try {
-      const sources = [.../* @__PURE__ */ new Set([...typescript_default.createProgram({ rootNames: hostRoots(input, options), options }).getSourceFiles().filter((file) => !file.isDeclarationFile && !file.fileName.split(/[\\/]/u).includes("node_modules")).map((file) => resolve8(file.fileName)), ...packageSourceFiles(packageSources).map((file) => resolve8(file))])];
-      lowered = lowerPackages(input, project && dirname9(project), compilePackages, sources);
+      const sources = [.../* @__PURE__ */ new Set([...typescript_default.createProgram({ rootNames: hostRoots(input, options), options }).getSourceFiles().filter((file) => !file.isDeclarationFile && !file.fileName.split(/[\\/]/u).includes("node_modules")).map((file) => resolve9(file.fileName)), ...packageSourceFiles(packageSources).map((file) => resolve9(file))])];
+      lowered = lowerPackages(input, project && dirname10(project), compilePackages, sources);
     } catch (error) {
       if (error instanceof JsError) throw new Error(error.message);
       throw error;
@@ -16311,7 +16565,7 @@ function analyzeFile(input, project, { allowPackages = [], compilePackages = [],
     baseHost = (hostOptions) => packageHost(hostOptions, lowered);
   }
   const units = packageSources.length ? loadUnits(packageSources, baseHost) : void 0;
-  if (units?.owner(resolve8(input))) throw new Error("Input belongs to a package compiled from source: " + input);
+  if (units?.owner(resolve9(input))) throw new Error("Input belongs to a package compiled from source: " + input);
   const host = units ? units.wrapHost(baseHost(options), options) : baseHost(options);
   let program = typescript_default.createProgram({ rootNames: hostRoots(input, options), options, host });
   let source = program.getSourceFile(input);
@@ -18399,8 +18653,10 @@ function analyzeSource(source, program, project, { allowPackages = [], compilePa
       return { type: "symbol", ir: { kind: "symbolnew" } };
     }
     if (typescript_default.isTypeOfExpression(node)) {
-      const value = expression(node.expression, locals);
       const word = (text) => ({ kind: "textliteral", units: Array.from(text, (char) => char.charCodeAt(0)) });
+      const hosted = hostTypeof(node.expression);
+      if (hosted) return { type: "text", ir: word(hosted) };
+      const value = expression(node.expression, locals);
       const kindOf = (type) => type === "f64" ? "number" : type === "bool" ? "boolean" : type === "text" ? "string" : type === "bigint" ? "bigint" : type === "symbol" ? "symbol" : fnOf(type) || funcOf(type) ? "function" : "object";
       const union2 = unionAt(value.type);
       if (union2 && !nullishOf(value.type)) {
@@ -22076,6 +22332,8 @@ function analyzeSource(source, program, project, { allowPackages = [], compilePa
   function toText(value, node, empty = void 0) {
     if (value.type === "text") return value.ir;
     if (value.type === DYN) return dynamic.text(value);
+    if (value.type === "host<url>") return { kind: "host", op: "url.get", args: [{ kind: "literal", type: "f64", value: "0" }, value.ir] };
+    if (value.type === "host<urlsearchparams>") return { kind: "host", op: "params.toString", args: [value.ir] };
     if (unionArray(value.type) || unionArray(definedOf(value.type))) {
       fail2(node, "converting a union with an array member to a string is unsupported");
     }
@@ -22136,7 +22394,7 @@ function analyzeSource(source, program, project, { allowPackages = [], compilePa
     subject = stripParens3(subject);
     const isGlobal = (node) => typescript_default.isIdentifier(node) && node.text === "globalThis" && !checker.getSymbolAtLocation(node)?.declarations?.length;
     if (isGlobal(subject)) return "object";
-    if (typescript_default.isIdentifier(subject) && builtin(subject)) return host.typeofPath([subject.text]);
+    if (typescript_default.isIdentifier(subject) && (builtin(subject) || host.isGlobal(subject))) return host.typeofPath([subject.text]);
     const member = host.memberTypeof(subject);
     if (member) return member;
     const chain = [];
@@ -22145,6 +22403,7 @@ function analyzeSource(source, program, project, { allowPackages = [], compilePa
       if (typescript_default.isPropertyAccessExpression(current)) chain.unshift(current);
       current = current.expression;
     }
+    if (chain.length && host.isGlobal(current)) return host.typeofPath([current.text, ...chain.map((link) => link.name.text)]);
     if (!chain.length || !isGlobal(current)) return void 0;
     const name = chain[0].name.text;
     if (ECMASCRIPT_GLOBALS.has(name)) return void 0;
@@ -23134,6 +23393,8 @@ function analyzeSource(source, program, project, { allowPackages = [], compilePa
       return [{ kind: "expr", value: call.ir }];
     }
     if (!typescript_default.isBinaryExpression(update)) fail2(statement, "unsupported statement: " + K16[statement.kind]);
+    const hostAssigned = host.assignment(update, locals);
+    if (hostAssigned) return hostAssigned;
     const { left, right, operatorToken } = update;
     if (operatorToken.kind === K16.EqualsToken && typescript_default.isPropertyAccessExpression(left) && !q(left) && left.name.text === "lastIndex" && valueType(typeAt(left.expression)) === "regexp") {
       const re = expression(left.expression, locals);
@@ -27229,9 +27490,9 @@ var simpleSources = /\.(?:ts|mts|cts)$/u;
 var slash = (path) => path.replaceAll("\\", "/");
 function physicalPath(path) {
   try {
-    return realpathSync5.native(resolve9(path));
+    return realpathSync5.native(resolve10(path));
   } catch {
-    return resolve9(path);
+    return resolve10(path);
   }
 }
 var compare = (a, b) => a < b ? -1 : a > b ? 1 : 0;
@@ -27267,14 +27528,14 @@ function importEdges(program, source) {
   }
   visit(source);
   for (const reference of source.referencedFiles) {
-    const target = resolve9(dirname10(source.fileName), reference.fileName);
+    const target = resolve10(dirname11(source.fileName), reference.fileName);
     edges.push({ specifier: reference.fileName, kind: "reference", target: program.getSourceFile(target)?.fileName ?? null, literal: true });
   }
   return edges;
 }
 function auditProjects(configPaths, emit, { allowPackages = [], root: root2, inventory } = {}) {
-  const roots = [...new Set(configPaths.map((path) => resolve9(path)))].sort(compare);
-  const base = physicalPath(root2 ?? dirname10(roots[0]));
+  const roots = [...new Set(configPaths.map((path) => resolve10(path)))].sort(compare);
+  const base = physicalPath(root2 ?? dirname11(roots[0]));
   const stablePaths = /* @__PURE__ */ new Map();
   const pathName = (path) => {
     if (!stablePaths.has(path)) stablePaths.set(path, slash(relative7(base, physicalPath(path)) || "."));
@@ -27394,12 +27655,12 @@ function auditProjects(configPaths, emit, { allowPackages = [], root: root2, inv
       projects.push({ path: project, roots: [], references: [] });
       return;
     }
-    const refs = (parsed.projectReferences ?? []).map((ref) => resolve9(typescript_default.resolveProjectReferencePath(ref)));
+    const refs = (parsed.projectReferences ?? []).map((ref) => resolve10(typescript_default.resolveProjectReferencePath(ref)));
     projects.push({ path: project, roots: parsed.fileNames.map(pathName).sort(compare), references: refs.map(pathName).sort(compare) });
     inspect(project, config, parsed);
-    const omittedDirs = [parsed.options.outDir, parsed.options.declarationDir].filter(Boolean).map((dir) => relative7(dirname10(config), dir)).filter((dir) => dir && !dir.startsWith("..") && !isAbsolute4(dir)).map((dir) => slash(dir) + "/**");
+    const omittedDirs = [parsed.options.outDir, parsed.options.declarationDir].filter(Boolean).map((dir) => relative7(dirname11(config), dir)).filter((dir) => dir && !dir.startsWith("..") && !isAbsolute4(dir)).map((dir) => slash(dir) + "/**");
     if (!inventory && (parsed.fileNames.length || !refs.length)) {
-      for (const file of typescript_default.sys.readDirectory(dirname10(config), sourceExtensions, [...defaultExcludes, ...omittedDirs])) {
+      for (const file of typescript_default.sys.readDirectory(dirname11(config), sourceExtensions, [...defaultExcludes, ...omittedDirs])) {
         const path = pathName(file);
         if (!excludedCandidates.has(path)) excludedCandidates.set(path, project);
       }
@@ -27413,7 +27674,7 @@ function auditProjects(configPaths, emit, { allowPackages = [], root: root2, inv
       if (typeof entry !== "string" || !entry || isAbsolute4(entry) || /^[A-Za-z]:/u.test(entry)) {
         throw new Error("Expected inventory to contain only repository-relative source paths.");
       }
-      const file = pathName(resolve9(base, entry));
+      const file = pathName(resolve10(base, entry));
       if (file === ".." || file.startsWith("../") || isAbsolute4(file)) {
         throw new Error("Inventory source resolves outside the requested root: " + entry);
       }
@@ -27423,7 +27684,7 @@ function auditProjects(configPaths, emit, { allowPackages = [], root: root2, inv
   const unmatched = inventory ? [...excludedCandidates.keys()].filter((path) => !configured.has(path)) : [];
   if (unmatched.length > 0) {
     blocked = true;
-    const fileNames = unmatched.map((path) => resolve9(base, path)).filter(typescript_default.sys.fileExists);
+    const fileNames = unmatched.map((path) => resolve10(base, path)).filter(typescript_default.sys.fileExists);
     if (fileNames.length) inspect(null, null, { fileNames, options: {
       target: typescript_default.ScriptTarget.ES2022,
       module: typescript_default.ModuleKind.ESNext,
@@ -27462,16 +27723,16 @@ var maximumBytes = 16 * 1024 * 1024;
 function emitNative(ir, explicit) {
   const input = JSON.stringify(ir);
   if (Buffer.byteLength(input) > maximumBytes) throw new Error("Compiler input exceeds the intermediate representation limit.");
-  const target = resolve10(root, "target");
+  const target = resolve11(root, "target");
   const host = !explicit && process.env.TS_TO_RUST_EMITTER;
-  const executable = explicit ? resolve10(explicit) : host;
+  const executable = explicit ? resolve11(explicit) : host;
   const options = { encoding: "utf8", timeout: 12e4, maxBuffer: maximumBytes, windowsHide: true };
   const result = executable ? spawnSync(executable, host ? ["emit"] : [], { ...options, input }) : spawnSync("cargo", [
     "run",
     "--quiet",
     "--locked",
     "--manifest-path",
-    resolve10(root, "Cargo.toml"),
+    resolve11(root, "Cargo.toml"),
     "--target-dir",
     target,
     "--bin",
@@ -27483,7 +27744,7 @@ function emitNative(ir, explicit) {
   return result.stdout;
 }
 function writeAtomically(output, content) {
-  const temp = resolve10(dirname11(output), "." + basename2(output) + "." + randomUUID() + ".tmp");
+  const temp = resolve11(dirname12(output), "." + basename2(output) + "." + randomUUID() + ".tmp");
   try {
     writeFileSync(temp, content, { encoding: "utf8", flag: "wx" });
     renameSync(temp, output);
@@ -27504,8 +27765,8 @@ try {
     if (values.help) console.log(inferUsage);
     else {
       if (!values.package) throw new Error(inferUsage);
-      const report = JSON.stringify(packageCoverage(values.package, resolve10(values.from ?? ".")), null, 2) + "\n";
-      if (values.report) writeAtomically(resolve10(values.report), report);
+      const report = JSON.stringify(packageCoverage(values.package, resolve11(values.from ?? ".")), null, 2) + "\n";
+      if (values.report) writeAtomically(resolve11(values.report), report);
       else process.stdout.write(report);
     }
   } else if (process.argv[2] === "project") {
@@ -27525,13 +27786,13 @@ try {
     else {
       if (!values.project?.length || !values.report?.endsWith(".json")) throw new Error(projectUsage);
       if (values.inventory && !values.root) throw new Error("--inventory requires --root.");
-      const inventory = values.inventory && JSON.parse(readFileSync6(resolve10(values.inventory), "utf8"));
+      const inventory = values.inventory && JSON.parse(readFileSync6(resolve11(values.inventory), "utf8"));
       const report = auditProjects(
         values.project,
         (ir) => emitNative(ir, values.emitter),
         { allowPackages: values["allow-package"], root: values.root, inventory }
       );
-      writeAtomically(resolve10(values.report), JSON.stringify(report, null, 2) + "\n");
+      writeAtomically(resolve11(values.report), JSON.stringify(report, null, 2) + "\n");
       if (report.status !== "passed") process.exitCode = 1;
     }
   } else {
@@ -27554,14 +27815,14 @@ try {
       if (!/\.(?:ts|mts|cts)$/u.test(values.input ?? "") || /\.d\.(?:ts|mts|cts)$/u.test(values.input) || !values.output?.endsWith(".rs")) {
         throw new Error(usage);
       }
-      const ir = analyzeFile(resolve10(values.input), values.project && resolve10(values.project), {
+      const ir = analyzeFile(resolve11(values.input), values.project && resolve11(values.project), {
         allowPackages: values["allow-package"],
         compilePackages: values["compile-package"],
         packageSources: values["package-source"],
         interopPackages: values["interop-package"]
       });
       const rust = emitNative(ir, values.emitter);
-      const output = resolve10(values.output);
+      const output = resolve11(values.output);
       const dependencies2 = output.replace(/\.rs$/u, ".deps.toml");
       const header = [];
       for (const line of rust.split("\n").slice(1)) {

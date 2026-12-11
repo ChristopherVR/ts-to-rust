@@ -124,6 +124,31 @@ Fails at conversion: other `console` functions, spread arguments, and arguments 
 
 A path module object is not a value (`const p = path` fails at conversion), and a path function can only be called. `matchesGlob` and chains such as `path.posix.win32` fail at conversion.
 
+## URLs: `URL`, `URLSearchParams` and `node:url`
+
+The WHATWG `URL` and `URLSearchParams` globals (also imported from `node:url` or `url`), with the URL Standard's parser as Node.js 24 has it (ada 3.4.2): the parser's states, IPv4 in every radix, IPv6 compression, opaque hosts, percent-encode sets, Windows drive letters in `file:` URLs, and every setter's state override. They match Node.js on the web-platform-tests' URL data and setter tests and on tens of thousands of generated inputs.
+
+| Form | Notes |
+|---|---|
+| `new URL(url, base?)` | A `TypeError` `Invalid URL` when it fails, as in Node.js. `base` is a string or a `URL`. |
+| `URL.parse(url, base?)`, `URL.canParse(url, base?)` | `null` and `false` instead of throwing. |
+| `href`, `origin`, `protocol`, `username`, `password`, `host`, `hostname`, `port`, `pathname`, `search`, `hash` | Reads, and plain assignments (`url.port = '8080'`) except to `origin`; assigning an invalid `href` throws a `TypeError`. |
+| `url.searchParams` | The same `URLSearchParams` object on every read, kept in step with the URL in both directions. |
+| `String(url)`, `\`${url}\``, `url.toString()`, `url.toJSON()` | The `href`. |
+| `new URLSearchParams(init?)` | `init` is a string (a leading `?` is skipped), an object literal of strings, or an array literal of `[name, value]` pairs. |
+| `get`, `getAll`, `has(name, value?)`, `append`, `set`, `delete(name, value?)`, `sort()`, `size`, `toString()` | |
+| `fileURLToPath(url, { windows }?)`, `pathToFileURL(path, { windows }?)` | `url` is a string or a `URL`; the `windows` option is a literal, and without it the variant is the platform's, chosen when the program runs. Node.js's errors (`The URL must be of scheme file`, `File URL path must be absolute`, ...) are reproduced. |
+
+`URL`s compare by identity. The `node:fs` functions above also take a `file:` `URL` as the path, converted as `fileURLToPath` converts it.
+
+`URLSearchParams` decodes names and values as Node.js does, which differs from the standard in one corner: where an escape is not UTF-8, Node.js decodes the text byte by byte and keeps only the low byte of each non-ASCII character (`'%e2%82\u{E000}'` decodes to U+FFFD U+0000), and so does the compiled program. Iterating a `URLSearchParams` (`for...of`, `keys()`, `entries()`, `forEach`) fails at conversion, and so do compound assignments to URL components and `pathToFileURL` of a UNC path whose server name is not a valid host (Node.js aborts the process there; the compiled program panics).
+
+Domain names go through UTS #46 processing (the `idna` crate 1.1.0 with ICU4X 2.4.0 data). Node.js 24.14.1 uses Unicode 17 data; ICU4X 2.4.0's is newer, so a domain that uses a character assigned after Unicode 17 is accepted where Node.js rejects it.
+
+### `import.meta`, `__dirname` and `__filename`
+
+`import.meta.url` is the `file:` URL of the module's source file, and `import.meta.dirname` and `import.meta.filename` its directory and path, fixed when the program is compiled (as Node.js reports the location of the module it runs). `new URL('data.json', import.meta.url)` therefore names a file next to the source. `__dirname` and `__filename` are the same in a CommonJS module (`.cts`) and fail at conversion in an ES module, where Node.js throws a `ReferenceError`.
+
 ## `process`
 
 Node.js's `process` global (from `@types/node`, or the compiler's own declaration of these members without it):
@@ -186,7 +211,7 @@ Everything not listed above fails at conversion, among them:
 - `getRandomValues` of float arrays, `BigInt64Array`s or arrays that are neither fresh nor a changeable local;
 - `structuredClone` with options, and of the values listed above;
 - `TextDecoder` for the multi-byte legacy encodings and streaming decode (see [`TextDecoder`](#textdecoder));
-- `fetch`, `Request`/`Response`, `Blob`, streams (`ReadableStream`, `DecompressionStream`, `CompressionStream`), workers, `OffscreenCanvas`, `setImmediate`, other `performance` members, the DOM, and Node.js built-in modules other than the `node:fs` and `node:path` functions above (`node:url`, `node:zlib`, `node:crypto`, `Buffer`, ...).
+- `fetch`, `Request`/`Response`, `Blob`, streams (`ReadableStream`, `DecompressionStream`, `CompressionStream`), workers, `OffscreenCanvas`, `setImmediate`, other `performance` members, the DOM, and Node.js built-in modules other than the `node:fs`, `node:path` and `node:url` functions above (`node:zlib`, `node:crypto`, `Buffer`, ...).
 
 ### Compression
 

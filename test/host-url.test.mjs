@@ -1,0 +1,297 @@
+// The host platform layer: the WHATWG URL and URLSearchParams, and node:url's file path
+// conversions, compared with Node on generated inputs.
+import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
+import { test } from 'node:test';
+import { dependencies, matchesNode, runRust, workspace } from './support/host.mjs';
+
+// A deterministic pseudo-random source for generated inputs (mulberry32).
+function random(seed) {
+  return () => {
+    seed = (seed + 0x6D2B79F5) | 0;
+    let t = Math.imul(seed ^ (seed >>> 15), 1 | seed);
+    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+}
+
+const CODES = `
+function codes(text: string): string {
+  const out: string[] = [];
+  for (let i = 0; i < text.length; i++) {
+    const code = text.charCodeAt(i);
+    out.push(code < 32 || code > 126 ? '#' + code : text.charAt(i));
+  }
+  return out.join('');
+}
+`;
+
+// Pieces that reach the parser's states: schemes, slashes of both kinds, credentials, hosts of
+// every kind (domains needing IDNA, IPv4 in every radix, IPv6, opaque hosts), ports, dot
+// segments, Windows drive letters, and characters each percent-encode set treats differently.
+const PIECES = ['/', '\\', '//', ':', '@', '?', '#', '.', '..', '%2e', '%2E%2e', '%', '%41', '%zz', '[', ']', 'a', 'B', '1',
+  '0x7f', '0X', '255', '256', '4294967296', '010', ' ', '\t', '\n', 'C|', 'c:', 'file:', 'http:', 'HTTPS:', 'ws:', 'ftp:',
+  'sc:', 'blob:', 'javascript:', 'localhost', 'xn--', 'xn--nxasmq6b', 'ß', 'ＡＢ', '\u3002', '\u00ad', '[::1]', '[1:0::]',
+  '[::ffff:1.2.3.4]', '1.2.3.4', '0.0.0.0.', '::', '"', '<', '>', '`', '{', '}', '^', '|', "'", '~', '!', '$', '&', '+',
+  ',', ';', '=', '😀', 'é', '\uD800', '\u0000', '\u007F', '\u0080', 'user:pass@', ':8080', ':0080', ':99999', ':80'];
+const BASES = ['http://example.com/a/b?c#d', 'file:///C:/x/y', 'file://host/p', 'sc:opaque', 'sc://h/p/q',
+  'https://u:p@h:99/x/', 'about:blank', 'blob:https://a.example/id', 'file:///'];
+
+function inputs(seed, count) {
+  const next = random(seed);
+  const out = ['', ' ', 'http://example.com', 'HTTP://EXAMPLE.COM:80/./a/../b/%2e%2E/c?x#y', 'https://[0::0:1]:443/',
+    'http://0x7F.1/', 'http://256.256.256.256', 'http://1.2.3.4.5', 'http://faß.de/', 'http://xn--fa-hia.de/',
+    'http://a.b.c./', 'file:///C|/x', 'file://localhost/etc', 'file:c:\\x\\..\\y', '\\\\server\\share', 'sc: a b ',
+    'sc:a ?q', 'javascript:alert(1)', 'mailto:x@y', 'blob:http://h/x', 'http://u:p@h:/p', 'non-spec:/.//p', 'http:/x',
+    'http:\\\\h\\p', '//h/p', '?q', '#f', '../../x', 'data:text/plain,a b'];
+  for (let i = 0; i < count; i++) {
+    let text = '';
+    const length = 1 + Math.floor(next() * 8);
+    for (let j = 0; j < length; j++) text += PIECES[Math.floor(next() * PIECES.length)];
+    out.push(text);
+  }
+  return out;
+}
+
+const COMPONENTS = ['href', 'origin', 'protocol', 'username', 'password', 'host', 'hostname', 'port', 'pathname', 'search',
+  'hash'];
+
+test('URL parses, serializes and sets every component as Node does', async t => {
+  const list = inputs(17, 700);
+  const next = random(3);
+  const pick = () => list[Math.floor(next() * list.length)];
+  const relative = Array.from({ length: 400 }, () => [pick(), BASES[Math.floor(next() * BASES.length)]]);
+  const sets = Array.from({ length: 500 }, () => [BASES[Math.floor(next() * BASES.length)],
+    COMPONENTS.filter(name => name !== 'origin')[Math.floor(next() * 10)], pick()]);
+  const source = `import { URL as NodeURL } from 'node:url';
+${CODES}
+const INPUTS: readonly string[] = ${JSON.stringify(list)};
+const RELATIVE: readonly (readonly [string, string])[] = ${JSON.stringify(relative)};
+const SETS: readonly (readonly [string, string, string])[] = ${JSON.stringify(sets)};
+
+function parts(url: URL): string {
+  return [url.href, url.origin, url.protocol, url.username, url.password, url.host, url.hostname, url.port, url.pathname,
+    url.search, url.hash].map(codes).join(',');
+}
+
+export function absolute(): string {
+  const out: string[] = [];
+  for (const input of INPUTS) {
+    try {
+      out.push(parts(new URL(input)));
+    } catch (error) {
+      out.push(error instanceof TypeError ? 'TypeError ' + error.message : 'other');
+    }
+  }
+  return out.join('|');
+}
+export function relative(): string {
+  const out: string[] = [];
+  for (const [input, base] of RELATIVE) {
+    const parsed = URL.parse(input, base);
+    out.push(parsed === null ? 'null' : parts(parsed));
+    out.push(String(URL.canParse(input, base)) + String(URL.canParse(input)));
+    if (parsed !== null) out.push(codes(new NodeURL('x/../y', parsed).href));
+  }
+  return out.join('|');
+}
+export function setters(): string {
+  const out: string[] = [];
+  for (const [href, name, value] of SETS) {
+    const url = new URL(href);
+    try {
+      if (name === 'href') url.href = value;
+      else if (name === 'protocol') url.protocol = value;
+      else if (name === 'username') url.username = value;
+      else if (name === 'password') url.password = value;
+      else if (name === 'host') url.host = value;
+      else if (name === 'hostname') url.hostname = value;
+      else if (name === 'port') url.port = value;
+      else if (name === 'pathname') url.pathname = value;
+      else if (name === 'search') url.search = value;
+      else url.hash = value;
+      out.push(parts(url));
+    } catch (error) {
+      out.push(error instanceof TypeError ? 'TypeError ' + error.message : 'other');
+    }
+  }
+  return out.join('|');
+}
+export function conversions(): string {
+  const url = new URL('https://example.com/a b?q=1#h');
+  const same = url;
+  const other = new URL(url);
+  return [String(url), \`\${url}\`, url.toString(), url.toJSON(), String(url === same), String(url === other),
+    String(url.searchParams === url.searchParams), codes(other.href), typeof URL, typeof URLSearchParams].join('|');
+}
+`;
+  await matchesNode(t, source);
+});
+
+test('URLSearchParams parses, changes and serializes as Node does, and follows its URL', async t => {
+  const next = random(11);
+  const WORDS = ['a', 'b', '', ' ', '+', '%20', '%zz', '%e2%82', '😀', '\uD800', '=', '&', 'é', '~', '*', '\uE000',
+    '\u{10000}', 'a=b', '?'];
+  const word = () => WORDS[Math.floor(next() * WORDS.length)];
+  const inits = Array.from({ length: 150 }, () => {
+    let text = Math.floor(next() * 3) === 0 ? '?' : '';
+    for (let j = Math.floor(next() * 6); j > 0; j--) text += word() + ['=', '&', ''][Math.floor(next() * 3)];
+    return text;
+  });
+  const steps = Array.from({ length: 150 }, () => Array.from({ length: 1 + Math.floor(next() * 6) },
+    () => [['append', 'set', 'delete', 'deleteValue', 'sort', 'get', 'getAll', 'has', 'hasValue'][Math.floor(next() * 9)],
+      word(), word()]));
+  const source = `${CODES}
+const INITS: readonly string[] = ${JSON.stringify(inits)};
+const STEPS: readonly (readonly (readonly [string, string, string])[])[] = ${JSON.stringify(steps)};
+
+function play(params: URLSearchParams, steps: readonly (readonly [string, string, string])[], out: string[]): void {
+  for (const [op, a, b] of steps) {
+    if (op === 'append') params.append(a, b);
+    else if (op === 'set') params.set(a, b);
+    else if (op === 'delete') params.delete(a);
+    else if (op === 'deleteValue') params.delete(a, b);
+    else if (op === 'sort') params.sort();
+    else if (op === 'get') out.push(codes(params.get(a) ?? 'null'));
+    else if (op === 'getAll') out.push(params.getAll(a).map(codes).join(';'));
+    else if (op === 'has') out.push(String(params.has(a)));
+    else out.push(String(params.has(a, b)));
+    out.push(codes(params.toString()) + ' ' + String(params.size));
+  }
+}
+
+export function standalone(): string {
+  const out: string[] = [];
+  INITS.forEach((init, index) => {
+    play(new URLSearchParams(init), STEPS[index] ?? [], out);
+  });
+  return out.join('|');
+}
+export function linked(): string {
+  const out: string[] = [];
+  const hrefs = ['http://h/p?a=1&b=2#f', 'sc:x  ?y', 'sc:x  #y', 'https://h/', 'sc:x ?a=b'];
+  STEPS.forEach((steps, index) => {
+    const url = new URL(hrefs[index % hrefs.length] ?? '');
+    const params = url.searchParams;
+    play(params, steps, out);
+    out.push(codes(url.href));
+    url.search = INITS[index] ?? '';
+    out.push(codes(params.toString()), codes(url.href));
+    url.href = 'http://other/?n=v&n=w';
+    out.push(String(params.getAll('n').length), codes(String(params)));
+  });
+  return out.join('|');
+}
+export function initializers(): string {
+  const params = new URLSearchParams({ b: '2', a: '1 1', 'c d': '\\u00e9' });
+  const pairs = new URLSearchParams([['x', 'y'], ['x', 'z'], ['', '']]);
+  const empty = new URLSearchParams();
+  return [params.toString(), pairs.toString(), empty.toString(), String(empty.size), String(pairs)].join('|');
+}
+`;
+  await matchesNode(t, source);
+});
+
+test('fileURLToPath and pathToFileURL match Node for both variants and the platform', async t => {
+  const next = random(23);
+  const PIECES = ['/', '\\', 'a', 'C:', 'c:', '%', '#', '?', ' ', '\n', '\t', '..', '.', '😀', 'é', '\\\\', '//', 'srv',
+    'share', '?\\UNC\\', '%2f', '%5c', '%2F', '\uD800', ':', '|', '[', ']', '~', '%e9', '%c3%a9', '%ff'];
+  const paths = Array.from({ length: 300 }, () => {
+    let text = '';
+    for (let j = 1 + Math.floor(next() * 6); j > 0; j--) text += PIECES[Math.floor(next() * PIECES.length)];
+    return text;
+  });
+  // A UNC path whose server is not a valid host aborts Node.js (the generated code panics).
+  const serverOf = path => path.slice(path.startsWith('\\\\?\\UNC\\') ? 8 : 2).split('\\')[0];
+  const safe = paths.map(path => !path.startsWith('\\\\') || /^[a-z0-9.]+$/iu.test(serverOf(path)));
+  const prefixes = ['file://', 'file:///', 'file://h/', 'http://x/', 'file:', 'FILE://localhost/', ''];
+  const urls = paths.map((path, index) => prefixes[index % prefixes.length] + path);
+  const source = `import { fileURLToPath, pathToFileURL } from 'node:url';
+import { fileURLToPath as toPathOf } from 'url';
+${CODES}
+const PATHS: readonly string[] = ${JSON.stringify(paths)};
+const SAFE: readonly boolean[] = ${JSON.stringify(safe)};
+const URLS: readonly string[] = ${JSON.stringify(urls)};
+
+function attempt(f: () => string): string {
+  try {
+    return codes(f());
+  } catch (error) {
+    return error instanceof Error ? error.name + ' ' + codes(error.message) : 'other';
+  }
+}
+
+export function toUrl(): string {
+  const out: string[] = [];
+  PATHS.forEach((path, index) => {
+    if (SAFE[index]) out.push(attempt(() => pathToFileURL(path, { windows: true }).href));
+    out.push(attempt(() => pathToFileURL('/' + path, { windows: false }).href));
+    out.push(attempt(() => pathToFileURL('C:\\\\' + path).pathname));
+  });
+  return out.join('|');
+}
+export function toPath(): string {
+  const out: string[] = [];
+  for (const text of URLS) {
+    out.push(attempt(() => fileURLToPath(text, { windows: true })));
+    out.push(attempt(() => fileURLToPath(text, { windows: false })));
+    out.push(attempt(() => toPathOf(new URL(text))));
+  }
+  return out.join('|');
+}
+export function roundTrip(): string {
+  const out: string[] = [];
+  for (const path of PATHS) out.push(attempt(() => fileURLToPath(pathToFileURL('/x/' + path))));
+  return out.join('|');
+}
+`;
+  await matchesNode(t, source);
+});
+
+test('import.meta and node:fs take file URLs as Node does', async t => {
+  const space = workspace(t);
+  const source = `import { readFileSync, writeFileSync } from 'node:fs';
+import { fileURLToPath } from 'node:url';
+
+export function located(): string {
+  const here = new URL('.', import.meta.url);
+  writeFileSync(new URL('data.txt', here), 'from a URL');
+  return [import.meta.url, import.meta.dirname, import.meta.filename, String(fileURLToPath(import.meta.url) === import.meta.filename),
+    readFileSync(new URL('./data.txt', import.meta.url), 'utf8')].join('|');
+}
+export function notFile(): string {
+  try {
+    return readFileSync(new URL('https://example.com/x'), 'utf8');
+  } catch (error) {
+    return error instanceof TypeError ? 'TypeError ' + error.message : 'other';
+  }
+}
+`;
+  space.write('entry.ts', source);
+  space.write('run.mjs', `import * as app from './entry.ts';
+for (const name of ['located', 'notFile']) console.log(name + ': ' + app[name]());
+`);
+  const node = spawnSync(process.execPath, ['run.mjs'], { cwd: space.root, encoding: 'utf8' });
+  assert.equal(node.status, 0, node.stderr);
+  const compiled = space.compile();
+  assert.equal(compiled.status, 0, compiled.stderr);
+  const rust = runRust(space.read('generated.rs'), dependencies(space), ['located', 'notFile'], space.root);
+  assert.equal(rust.status, 0, rust.stderr);
+  assert.equal(rust.stdout, node.stdout);
+});
+
+test('URL forms the layer cannot make exact fail at conversion', async t => {
+  const cases = [
+    ['const u = new URL("http://h/"); export const x = u.origin;\nexport function f(): void { u.origin = "x"; }', /origin/u],
+    ['export function f(): string { const u = new URL("http://h/"); u.pathname += "x"; return u.href; }', /only = assigns/u],
+    ['export function f(): number { const p = new URLSearchParams("a=1"); let n = 0; p.forEach(() => { n++; }); return n; }', /forEach/u],
+    ['export function f(): string { return __dirname; }', /not defined in an ES module/u],
+  ];
+  for (const [source, message] of cases) {
+    const space = workspace(t);
+    space.write('entry.ts', source);
+    const result = space.compile();
+    assert.notEqual(result.status, 0, source);
+    assert.match(result.stderr, message, source);
+  }
+});

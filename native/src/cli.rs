@@ -13,6 +13,12 @@ use ts_to_rust::{MAX_INPUT_BYTES, emit};
 
 /// `native/frontend/ts-to-rust.mjs`, generated from `bin/` and `src/` by `npm run bundle`.
 const FRONT_END: &str = include_str!("../frontend/ts-to-rust.mjs");
+/// The declarations of the host platform layer the front end adds to programs (src/host.mjs
+/// finds them next to itself).
+const DECLARATIONS: [(&str, &str); 2] = [
+    ("host-node.d.ts", include_str!("../../src/host-node.d.ts")),
+    ("host-url.d.ts", include_str!("../../src/host-url.d.ts")),
+];
 
 /// The oldest Node.js major version the front end supports (`engines` in package.json).
 const NODE_MAJOR: u32 = 22;
@@ -102,30 +108,40 @@ fn cache_dir() -> Result<PathBuf, String> {
     })
 }
 
-/// Writes the bundle into `dir` unless an identical copy is there, atomically (a temporary file
-/// renamed into place), so concurrent runs never see a partial file.
+/// Writes the bundle and its declarations into a directory of `dir` named after their content,
+/// each file unless an identical copy is there, atomically (a temporary file renamed into
+/// place), so concurrent runs never see a partial file.
 fn install_front_end(dir: &Path) -> Result<PathBuf, String> {
-    let name = format!(
-        "front-end-{}-{:016x}.mjs",
-        env!("CARGO_PKG_VERSION"),
-        content_hash(FRONT_END)
-    );
-    let path = dir.join(name);
-    if fs::read_to_string(&path).is_ok_and(|existing| existing == FRONT_END) {
-        return Ok(path);
-    }
-    let failed = |error: io::Error| format!("writing the front end to {}: {error}", dir.display());
-    fs::create_dir_all(dir).map_err(failed)?;
-    let temp = dir.join(format!(".front-end-{}.tmp", std::process::id()));
-    fs::write(&temp, FRONT_END).map_err(failed)?;
-    if let Err(error) = fs::rename(&temp, &path) {
-        let _ = fs::remove_file(&temp);
-        // Another run may hold the file open while installing the same content.
-        if !fs::read_to_string(&path).is_ok_and(|existing| existing == FRONT_END) {
-            return Err(failed(error));
+    let hash = DECLARATIONS
+        .iter()
+        .fold(content_hash(FRONT_END), |hash, (_, text)| {
+            hash.rotate_left(5) ^ content_hash(text)
+        });
+    let home = dir.join(format!(
+        "front-end-{}-{hash:016x}",
+        env!("CARGO_PKG_VERSION")
+    ));
+    let failed = |error: io::Error| format!("writing the front end to {}: {error}", home.display());
+    let files = [("ts-to-rust.mjs", FRONT_END)]
+        .into_iter()
+        .chain(DECLARATIONS);
+    for (name, text) in files {
+        let path = home.join(name);
+        if fs::read_to_string(&path).is_ok_and(|existing| existing == text) {
+            continue;
+        }
+        fs::create_dir_all(&home).map_err(failed)?;
+        let temp = home.join(format!(".{name}-{}.tmp", std::process::id()));
+        fs::write(&temp, text).map_err(failed)?;
+        if let Err(error) = fs::rename(&temp, &path) {
+            let _ = fs::remove_file(&temp);
+            // Another run may hold the file open while installing the same content.
+            if !fs::read_to_string(&path).is_ok_and(|existing| existing == text) {
+                return Err(failed(error));
+            }
         }
     }
-    Ok(path)
+    Ok(home.join("ts-to-rust.mjs"))
 }
 
 fn convert(arguments: Vec<OsString>) -> Result<ExitCode, String> {

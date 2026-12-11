@@ -105,10 +105,12 @@ pub(crate) enum Host {
     TextDecoder,
     AbortController,
     AbortSignal,
+    Url,
+    UrlSearchParams,
 }
 
 impl Host {
-    const ALL: [(Self, &'static str, &'static str); 6] = [
+    const ALL: [(Self, &'static str, &'static str); 8] = [
         (Self::Crypto, "crypto", "self::__tsr_host_crypto::Crypto"),
         (Self::Subtle, "subtle", "self::__tsr_host_crypto::Subtle"),
         (
@@ -130,6 +132,12 @@ impl Host {
             Self::AbortSignal,
             "abortsignal",
             "self::__tsr_host_abort::AbortSignal",
+        ),
+        (Self::Url, "url", "self::__tsr_host_url::Url"),
+        (
+            Self::UrlSearchParams,
+            "urlsearchparams",
+            "self::__tsr_host_url::SearchParams",
         ),
     ];
 

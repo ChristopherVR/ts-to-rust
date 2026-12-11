@@ -2811,10 +2811,14 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
       return { type: 'symbol', ir: { kind: 'symbolnew' } };
     }
     if (ts.isTypeOfExpression(node)) {
+      const word = text => ({ kind: 'textliteral', units: Array.from(text, char => char.charCodeAt(0)) });
+      // A host API or a global the host lacks (`typeof process`, `typeof process.cwd`): known
+      // at compile time, as in a comparison (see `hostTypeof`).
+      const hosted = hostTypeof(node.expression);
+      if (hosted) return { type: 'text', ir: word(hosted) };
       // `typeof value` as a string: decided by the Rust type, and for an optional by which
       // value (if any) it holds.
       const value = expression(node.expression, locals);
-      const word = text => ({ kind: 'textliteral', units: Array.from(text, char => char.charCodeAt(0)) });
       const kindOf = type => type === 'f64' ? 'number' : type === 'bool' ? 'boolean' : type === 'text' ? 'string'
         : type === 'bigint' ? 'bigint' : type === 'symbol' ? 'symbol' : fnOf(type) || funcOf(type) ? 'function' : 'object';
       const union = unionAt(value.type);
@@ -6941,6 +6945,9 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
   function toText(value, node, empty = undefined) {
     if (value.type === 'text') return value.ir;
     if (value.type === DYN) return dynamic.text(value);
+    // A URL is its `href`, search parameters their serialization (their `toString`).
+    if (value.type === 'host<url>') return { kind: 'host', op: 'url.get', args: [{ kind: 'literal', type: 'f64', value: '0' }, value.ir] };
+    if (value.type === 'host<urlsearchparams>') return { kind: 'host', op: 'params.toString', args: [value.ir] };
     if (unionArray(value.type) || unionArray(definedOf(value.type))) {
       fail(node, 'converting a union with an array member to a string is unsupported');
     }
@@ -7018,7 +7025,7 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
       && !checker.getSymbolAtLocation(node)?.declarations?.length;
     if (isGlobal(subject)) return 'object';
     // A host API by its own name (`typeof crypto`, `typeof atob`), or a member of a host object.
-    if (ts.isIdentifier(subject) && builtin(subject)) return host.typeofPath([subject.text]);
+    if (ts.isIdentifier(subject) && (builtin(subject) || host.isGlobal(subject))) return host.typeofPath([subject.text]);
     const member = host.memberTypeof(subject);
     if (member) return member;
     const chain = [];
@@ -7027,6 +7034,8 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
       if (ts.isPropertyAccessExpression(current)) chain.unshift(current);
       current = current.expression;
     }
+    // A member of a host global by its own name (`typeof process.cwd`).
+    if (chain.length && host.isGlobal(current)) return host.typeofPath([current.text, ...chain.map(link => link.name.text)]);
     if (!chain.length || !isGlobal(current)) return undefined;
     const name = chain[0].name.text;
     if (ECMASCRIPT_GLOBALS.has(name)) return undefined;
@@ -8178,6 +8187,8 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
       return [{ kind: 'expr', value: call.ir }];
     }
     if (!ts.isBinaryExpression(update)) fail(statement, 'unsupported statement: ' + K[statement.kind]);
+    const hostAssigned = host.assignment(update, locals);
+    if (hostAssigned) return hostAssigned;
     const { left, right, operatorToken } = update;
     if (operatorToken.kind === K.EqualsToken && ts.isPropertyAccessExpression(left) && !q(left)
         && left.name.text === 'lastIndex' && valueType(typeAt(left.expression)) === 'regexp') {
