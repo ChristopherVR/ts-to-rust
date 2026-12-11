@@ -302,17 +302,36 @@ impl Scalar {
         }
     }
 
-    /// A union of two or three of `f64`, `bool` and `text`.
+    /// A union of two or more of `f64`, `bool`, `text` and one array type (last).
     pub(crate) fn union(members: &[Self]) -> Option<Self> {
-        let ordered: Vec<Self> = [Self::F64, Self::Bool, Self::Text]
+        let arrays: Vec<Self> = members
+            .iter()
+            .copied()
+            .filter(|member| member.element().is_some())
+            .collect();
+        let mut ordered: Vec<Self> = [Self::F64, Self::Bool, Self::Text]
             .into_iter()
             .filter(|member| members.contains(member))
             .collect();
+        ordered.extend(arrays.first().copied());
         (ordered.len() >= 2
-            && members
-                .iter()
-                .all(|member| matches!(*member, Self::F64 | Self::Bool | Self::Text)))
+            && arrays.len() <= 1
+            && arrays.iter().all(|array| {
+                array
+                    .element()
+                    .is_some_and(|element| !matches!(element.def(), Def::Fn(..) | Def::Func(..)))
+            })
+            && members.iter().all(|member| {
+                matches!(*member, Self::F64 | Self::Bool | Self::Text) || arrays.contains(member)
+            }))
         .then(|| Self::intern(Def::Union(ordered)))
+    }
+
+    /// The array member of a union, if it has one.
+    pub(crate) fn union_array(self) -> Option<Self> {
+        self.union_members()?
+            .into_iter()
+            .find(|member| member.element().is_some())
     }
 
     /// The members of a primitive union.
@@ -342,6 +361,7 @@ impl Scalar {
             Self::F64 => Some("Number"),
             Self::Bool => Some("Boolean"),
             Self::Text => Some("String"),
+            _ if member.element().is_some() => Some("Array"),
             _ => None,
         }
     }
@@ -831,7 +851,12 @@ impl fmt::Display for Scalar {
                     .iter()
                     .filter_map(|member| Self::union_variant(*member))
                     .collect();
-                write!(f, "self::__tsr_union::{}", names.join("Or"))
+                write!(f, "self::__tsr_union::{}", names.join("Or"))?;
+                match members.last().and_then(|member| member.element()) {
+                    // The array member's element type is the enum's type parameter.
+                    Some(element) => write!(f, "<{element}>"),
+                    None => Ok(()),
+                }
             }
             Def::JsObject => f.write_str("self::__tsr_js::Object"),
             Def::Func(..) => write!(f, "self::__TsrFn{}", self.0),

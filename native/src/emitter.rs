@@ -474,7 +474,7 @@ impl<'m> Emitter<'m> {
             if emitter.uses_global_name("__tsr_union") {
                 return invalid("module binding conflicts with the union helper");
             }
-            emitter.output.borrow_mut().push_str(UNION_MODULE);
+            emitter.output.borrow_mut().push_str(&union_module());
         }
         if emitter.output.borrow().contains("self::__tsr_object::") {
             if emitter.uses_global_name("__tsr_object") {
@@ -3909,6 +3909,26 @@ impl<'m> Emitter<'m> {
                     _ => Ok(None),
                 }
             }
+            // The array a union place holds, read in place (TypeScript proved the member).
+            Expr::Union {
+                op: crate::ir::UnionOp::Get,
+                value,
+                ty,
+            } if ty.element().is_some() => {
+                let Some((place, union)) = self.place(value, scope)? else {
+                    return Ok(None);
+                };
+                if union.union_array() != Some(*ty) {
+                    return Ok(None);
+                }
+                Ok(Some((
+                    format!(
+                        "(*match &{place} {{ {}::Array(value) => value, _ => ::core::panic!(\"value is not an array\") }})",
+                        union_path(union)
+                    ),
+                    *ty,
+                )))
+            }
             _ => Ok(None),
         }
     }
@@ -3987,7 +4007,7 @@ impl<'m> Emitter<'m> {
             if !members.contains(&value.ty) {
                 return invalid(format!("{} is not a member of {ty}", value.ty));
             }
-            return Ok((ty, format!("{ty}::{variant}({})", value.rust)));
+            return Ok((ty, format!("{}::{variant}({})", union_path(ty), value.rust)));
         }
         // A place is matched by reference (its members copied out); a value is consumed.
         let (subject, union, borrowed) = match self.place(value, scope)? {
@@ -4000,8 +4020,12 @@ impl<'m> Emitter<'m> {
         let Some(members) = union.union_members() else {
             return invalid(format!("expected a primitive union, got {union}"));
         };
+        // The enum's path without its type parameter (inferred), usable in patterns.
+        let union_type = union;
+        let union = union_path(union);
         let take = |text: &str, member: Scalar| match (borrowed, member) {
             (true, Scalar::Text) => format!("{text}.clone()"),
+            (true, _) if member.element().is_some() => format!("{text}.clone()"),
             (true, _) => format!("*{text}"),
             (false, _) => text.to_owned(),
         };
@@ -4010,7 +4034,9 @@ impl<'m> Emitter<'m> {
                 .iter()
                 .map(|member| {
                     let variant = Scalar::union_variant(*member).expect("a union member");
-                    format!("{union}::{variant}(value) => {}", arm(*member, "value"))
+                    let arm = arm(*member, "value");
+                    let binding = if arm.contains("value") { "value" } else { "_" };
+                    format!("{union}::{variant}({binding}) => {arm}")
                 })
                 .collect::<Vec<_>>()
                 .join(", ")
@@ -4020,7 +4046,7 @@ impl<'m> Emitter<'m> {
             UnionOp::Is => {
                 let Some(variant) = Scalar::union_variant(ty).filter(|_| members.contains(&ty))
                 else {
-                    return invalid(format!("{ty} is not a member of {union}"));
+                    return invalid(format!("{ty} is not a member of {union_type}"));
                 };
                 (
                     Scalar::Bool,
@@ -4030,22 +4056,26 @@ impl<'m> Emitter<'m> {
             UnionOp::Get => {
                 let Some(variant) = Scalar::union_variant(ty).filter(|_| members.contains(&ty))
                 else {
-                    return invalid(format!("{ty} is not a member of {union}"));
+                    return invalid(format!("{ty} is not a member of {union_type}"));
                 };
                 (
                     ty,
                     format!(
-                        "match {subject} {{ {union}::{variant}(value) => {}, _ => ::core::panic!(\"value is not a {}\") }}",
+                        "match {subject} {{ {union}::{variant}(value) => {}, _ => ::core::panic!(\"value is not {}\") }}",
                         take("value", ty),
                         match ty {
-                            Scalar::F64 => "number",
-                            Scalar::Bool => "boolean",
-                            _ => "string",
+                            Scalar::F64 => "a number",
+                            Scalar::Bool => "a boolean",
+                            Scalar::Text => "a string",
+                            _ => "an array",
                         }
                     ),
                 )
             }
             UnionOp::Text => {
+                if union_type.union_array().is_some() {
+                    return invalid(format!("{union_type} has no string conversion"));
+                }
                 if members.contains(&Scalar::F64) {
                     self.require_helpers(&["number_text"]);
                 }
@@ -4070,7 +4100,9 @@ impl<'m> Emitter<'m> {
                 let arms = arms(&|member, name| match member {
                     Scalar::F64 => format!("self::{module}::truthy({})", take(name, member)),
                     Scalar::Bool => take(name, member),
-                    _ => format!("!{name}.is_empty()"),
+                    Scalar::Text => format!("!{name}.is_empty()"),
+                    // An array is an object: always truthy.
+                    _ => "true".to_owned(),
                 });
                 (Scalar::Bool, format!("match {subject} {{ {arms} }}"))
             }
@@ -7000,6 +7032,56 @@ pub mod __tsr_union {
 }
 ";
 
+/// The union module: the primitive unions, and for each combination of primitives one generic
+/// enum with an array member (`StringOrArray<A>`). An array compares by identity, which a value
+/// cannot: the compiler only compares such a union with a primitive, so an array is unequal to
+/// every value compared with it.
+fn union_path(union: Scalar) -> String {
+    let path = union.to_string();
+    match path.find('<') {
+        Some(index) => path[..index].to_owned(),
+        None => path,
+    }
+}
+
+fn union_module() -> String {
+    let mut module = UNION_MODULE.trim_end().trim_end_matches('}').to_owned();
+    let primitives = [
+        ("Number", "f64"),
+        ("Boolean", "bool"),
+        ("String", "::std::vec::Vec<u16>"),
+    ];
+    for mask in 1..8_usize {
+        let members: Vec<_> = primitives
+            .iter()
+            .enumerate()
+            .filter(|(index, _)| mask & (1 << index) != 0)
+            .map(|(_, member)| *member)
+            .collect();
+        let name = members
+            .iter()
+            .map(|(variant, _)| *variant)
+            .chain(["Array"])
+            .collect::<Vec<_>>()
+            .join("Or");
+        let variants: String = members
+            .iter()
+            .map(|(variant, ty)| format!("        {variant}({ty}),\n"))
+            .collect();
+        let equal: String = members
+            .iter()
+            .map(|(variant, _)| {
+                format!("            (Self::{variant}(a), Self::{variant}(b)) => a == b,\n")
+            })
+            .collect();
+        module.push_str(&format!(
+            "\n    #[derive(Clone, Debug)]\n    pub enum {name}<A> {{\n{variants}        Array(::std::vec::Vec<A>),\n    }}\n\n    impl<A> PartialEq for {name}<A> {{\n        fn eq(&self, other: &Self) -> bool {{\n            #[allow(unreachable_patterns)]\n            match (self, other) {{\n{equal}                _ => false,\n            }}\n        }}\n    }}\n"
+        ));
+    }
+    module.push_str("}\n");
+    module
+}
+
 const UNWRAP_MESSAGE: &str = "\"value is not undefined\"";
 
 const UNREACHABLE: &str = "::core::unreachable!(\"abstract method without an implementation\")";
@@ -7230,9 +7312,12 @@ fn is_fresh(value: &Expr) -> bool {
     if let Expr::ByteFallback { left, right } = value {
         return is_fresh(left) && is_fresh(right);
     }
-    // `c ? a : b` of two fresh values is one of them.
+    // `t ? a : b` of two fresh values is one of them.
     if let Expr::Conditional { yes, no, .. } = value {
         return is_fresh(yes) && is_fresh(no);
+    }
+    if let Expr::Group { value } = value {
+        return is_fresh(value);
     }
     matches!(
         value,

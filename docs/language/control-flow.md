@@ -37,6 +37,13 @@ Labelled loop control (`break label`, `continue label`) is not supported.
 
 Unions of primitive kinds (`number | string`, `number | boolean`, `boolean | string`, all three, each also optional) are Rust enums: `typeof` narrows them exactly, `===` compares kind and value as JavaScript does (`1 !== '1'`, `NaN !== NaN`), and `String()`, template literals and truthiness follow the member held.
 
+A union may also have one array member (`string | readonly string[]`, `number | number[]`, also optional): a generic Rust enum (`StringOrArray<T>`) that `typeof` (`"object"`) and `Array.isArray` tell apart exactly; `Array.isArray` of a value whose type is or is not an array is constant.
+
+- A narrowed read of the array member borrows it in place; it is only read (the union owns its array).
+- An array flows into such a union as the array does into any value: a fresh array, or a local at its last use (`f(xs)` followed by `xs.length` fails, since JavaScript would share it).
+- `===` compares such a union only with a primitive (or `undefined`): two arrays compare by identity, which the enum cannot reproduce. `String()`, template literals and `+` of such a union fail at conversion (JavaScript would join the array).
+- An array literal (also `[]`) where such a union is expected is its array member.
+
 ## `null` and `undefined`
 
 - `T | null` and `T | undefined` are a Rust `Option<T>` (the checked type says which empty value `None` is).
