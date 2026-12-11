@@ -18,9 +18,9 @@ test('unsupported object types name the failing member', async t => {
     ['a method parameter', 'export interface Store { size: number; find(path: Set<object>): number }\n'
       + 'export function f(s: Store): number { return s.size; }',
       /Store \(method find: \(path: Set<object>\) => number \(parameter path: Set<object>/u],
-    ['a method result', 'export interface Store { size: number; open(): WeakMap<object, number> }\n'
+    ['a method result', 'export interface Store { size: number; open(): WeakMap<object, number[]> }\n'
       + 'export function f(s: Store): number { return s.size; }',
-      /Store \(method open: \(\) => WeakMap<object, number> \(result WeakMap<object, number>/u],
+      /Store \(method open: \(\) => WeakMap<object, number\[\]> \(result WeakMap<object, number\[\]>/u],
     ['an accessor', 'export interface Store { get size(): number }\nexport function f(s: Store): number { return s.size; }',
       /Store \(accessor size\)/u],
   ]);

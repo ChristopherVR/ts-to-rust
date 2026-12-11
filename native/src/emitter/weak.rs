@@ -16,7 +16,8 @@ impl Emitter<'_> {
     ) -> Result<(Scalar, String)> {
         let module = "self::__tsr_weak";
         let arity = match op {
-            WeakOp::New => 0..=0,
+            // `new WeakMap([[k, v], ..])` and `new WeakSet([k, ..])`: the entries, flattened.
+            WeakOp::New => 0..=usize::MAX,
             WeakOp::NewRef | WeakOp::NewRegistry | WeakOp::Deref => 1..=1,
             WeakOp::Get | WeakOp::Has | WeakOp::Add | WeakOp::Delete | WeakOp::Unregister => 2..=2,
             WeakOp::Set => 3..=3,
@@ -48,7 +49,9 @@ impl Emitter<'_> {
         // An object argument, borrowed: a key, a target or an unregister token.
         let object = |arg: &Expr, expected: Option<Scalar>| -> Result<String> {
             let ty = self.expression_type(arg, scope)?;
-            if expected.is_some_and(|expected| expected != ty)
+            // `object` (a `WeakMap<object, V>` key) takes any object with identity.
+            let any = expected.is_none_or(Scalar::is_weak_object);
+            if expected.is_some_and(|expected| expected != ty && !any)
                 || !(ty.is_class() || ty.record_name().is_some())
             {
                 return invalid(format!("a weak key or target must be an object, got {ty}"));
@@ -58,10 +61,43 @@ impl Emitter<'_> {
         Ok(match op {
             WeakOp::New => {
                 let ty = made.expect("a constructor's type");
-                match ty.weak_parts() {
-                    Some(("weakmap" | "weakset", ..)) => (ty, format!("<{ty}>::new()")),
+                let (map, key, value) = match ty.weak_parts() {
+                    Some(("weakmap", key, value)) => (true, key, value),
+                    Some(("weakset", key, _)) => (false, key, None),
                     _ => return invalid(format!("new needs a WeakMap or WeakSet type, got {ty}")),
+                };
+                if args.is_empty() {
+                    return Ok((ty, format!("<{ty}>::new()")));
                 }
+                if map && !args.len().is_multiple_of(2) {
+                    return invalid("new WeakMap entries come in key and value pairs");
+                }
+                // The entries are evaluated first (they are an array literal), then added in order.
+                let mut parts = String::from("{ ");
+                let mut adds = String::new();
+                let collection = self.fresh_local_name("__tsr_weak", scope);
+                for (index, arg) in args.iter().enumerate() {
+                    let name = self.fresh_local_name(&format!("__tsr_entry{index}"), scope);
+                    let rust = if map && index % 2 == 1 {
+                        let value = value.expect("a map's value type");
+                        self.owned_value(arg, scope)?
+                            .expect(value, "WeakMap value")?
+                    } else {
+                        object(arg, Some(key))?
+                    };
+                    parts.push_str(&format!("let {name} = {rust}; "));
+                    if !map {
+                        adds.push_str(&format!("{collection}.add({name}); "));
+                    } else if index % 2 == 0 {
+                        adds.push_str(&format!("{collection}.set({name}, "));
+                    } else {
+                        adds.push_str(&format!("{name}); "));
+                    }
+                }
+                parts.push_str(&format!(
+                    "let {collection} = <{ty}>::new(); {adds}{collection} }}"
+                ));
+                (ty, parts)
             }
             WeakOp::NewRef => {
                 let ty = made.expect("a constructor's type");

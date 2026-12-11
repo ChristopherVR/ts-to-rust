@@ -106,6 +106,83 @@ test('weak collections and references match JavaScript', async t => {
   await compareStrings(t, SOURCE, ['maps', 'records', 'fields', 'many', 'refs', 'registries']);
 });
 
+// `WeakMap<object, V>` keyed by objects of different classes (through functions taking
+// `object`), readonly collection values, and maps and sets made from entries.
+const KEYS = `
+class Zip { files = 0; }
+class Doc { name = 'd'; }
+interface Env { stamp: number; label?: string }
+interface Guide { name: string; args: readonly number[] }
+interface Shape { name: string; guides: readonly string[] }
+const bound = new WeakMap<object, Env>();
+const seen = new WeakSet<object>();
+let counter = 0;
+function fresh(): Env { counter += 1; return { stamp: counter }; }
+function bind<T extends object>(target: T, env: Env): T {
+  bound.set(target, env);
+  return target;
+}
+function envOf(target: object | undefined): Env {
+  const env = target && bound.get(target);
+  if (env) return env;
+  const made = fresh();
+  if (target) bound.set(target, made);
+  return made;
+}
+function mark(target: object): boolean {
+  const before = seen.has(target);
+  seen.add(target);
+  return before;
+}
+export function objects(): string {
+  const z = bind(new Zip(), { stamp: 100 });
+  const d = new Doc();
+  const other = new Zip();
+  const out = [envOf(z).stamp, envOf(d).stamp, envOf(d).stamp, envOf(other).stamp, envOf(z).stamp].map(n => String(n));
+  out.push(String(bound.has(z)), String(bound.has(new Zip())), String(bound.delete(d)), String(bound.has(d)), String(envOf(d).stamp));
+  out.push(String(mark(z)), String(mark(z)), String(mark(d)), String(seen.has(other)));
+  return out.join(',');
+}
+const compiled = new WeakMap<Shape, readonly Guide[]>();
+const EMPTY: readonly Guide[] = [];
+let compiles = 0;
+function compile(shape: Shape): readonly Guide[] {
+  compiles += 1;
+  return shape.guides.map((name, index) => ({ name: name + compiles, args: [index, compiles] }));
+}
+function guidesOf(shape: Shape): readonly Guide[] {
+  if (shape.guides.length === 0) return EMPTY;
+  let cached = compiled.get(shape);
+  if (!cached) {
+    cached = compile(shape);
+    compiled.set(shape, cached);
+  }
+  return cached;
+}
+export function caches(): string {
+  const a: Shape = { name: 'a', guides: ['x', 'y'] };
+  const b: Shape = { name: 'b', guides: [] };
+  const first = guidesOf(a);
+  const second = guidesOf(a);
+  const out = [first.map(g => g.name + ':' + g.args.join('/')).join(' '), second.map(g => g.name).join(' '),
+    String(guidesOf(b).length), String(compiles), String(compiled.has(a)), String(compiled.has(b))];
+  return out.join('|');
+}
+export function entries(): string {
+  const z = new Zip();
+  const d = new Doc();
+  const m = new WeakMap<object, string>([[z, 'zip'], [d, 'doc'], [z, 'again']]);
+  const s = new WeakSet<Doc>([d, d]);
+  const typed = new WeakMap<Zip, readonly number[]>([[z, [1, 2]]]);
+  return [m.get(z) ?? '-', m.get(d) ?? '-', m.get(new Zip()) ?? '-', String(s.has(d)), String(s.has(new Doc())),
+    (typed.get(z) ?? []).join('+')].join(',');
+}
+`;
+
+test('object keys, readonly values and initial entries match JavaScript', async t => {
+  await compareStrings(t, KEYS, ['objects', 'caches', 'entries']);
+});
+
 // When a target is collected is the engine's choice in JavaScript. Compiled code releases an
 // object with its last handle, keeps WeakRef targets until the microtask checkpoint ends (the
 // continuation after \`await 0\` still runs inside it), and runs cleanups as host tasks after the
@@ -160,12 +237,19 @@ test('collection timing is defined for compiled code', async t => {
 test('weak collections outside the exact subset fail at conversion', async t => {
   const NODE = 'class Node { name = ""; }\n';
   await rejects(t, [
-    ['a collection value', 'export function f(n: Node): number { const m = new WeakMap<Node, string[]>(); return m.get(n)?.length ?? 0; }',
-      /WeakMap values cannot be arrays, Maps, Sets, dictionaries or typed arrays/u],
-    ['an object key', 'export function f(n: Node): number { const m = new WeakMap<object, number>(); return m.get(n) ?? 0; }',
-      /WeakMap keys and targets must be class instances or object types/u],
-    ['initial entries', 'export function f(n: Node): boolean { const m = new WeakMap<Node, number>([[n, 1]]); return m.has(n); }',
-      /new WeakMap\(entries\) is unsupported/u],
+    ['a changeable collection value', 'export function f(n: Node): number { const m = new WeakMap<Node, string[]>(); return m.get(n)?.length ?? 0; }',
+      /WeakMap values that are arrays, Maps, Sets, dictionaries or typed arrays must be readonly all the way down/u],
+    ['a changeable collection inside a value', 'export function f(n: Node): number { const m = new WeakMap<Node, readonly number[][]>(); return m.get(n)?.length ?? 0; }',
+      /must be readonly all the way down/u],
+    ['a module constant with a changeable value', 'const m = new WeakMap<Node, number[]>();\nexport function f(n: Node): number { return m.get(n)?.length ?? 0; }',
+      /must be readonly all the way down/u],
+    ['a WeakRef to object', 'export function f(n: Node): boolean { const r = new WeakRef<object>(n); return r.deref() !== undefined; }',
+      /a WeakRef target must be a class instance or an object type, not object/u],
+    ['entries that are not a literal', 'export function f(n: Node): boolean { const pairs: [Node, number][] = [[n, 1]]; const m = new WeakMap<Node, number>(pairs); return m.has(n); }',
+      /new WeakMap\(entries\) needs an array literal of \[key, value\] pairs/u],
+    ['a dynamic value as a key', 'const m = new WeakMap<object, number>();\nfunction g(o: object | undefined): boolean { return o ? m.has(o) : false; }\n'
+      + 'export function f(): boolean { return g(undefined); }',
+      /a dynamic value \(from unknown, object or JSON.parse\) as a weak key or target is unsupported/u],
     ['set as a value', 'export function f(n: Node): boolean { const m = new WeakMap<Node, number>(); return m.set(n, 1).has(n); }',
       /use set as a statement/u],
   ], NODE);

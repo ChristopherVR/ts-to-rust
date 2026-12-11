@@ -976,21 +976,24 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     if (WEAK_TYPES.has(type.symbol?.name) && type.symbol.declarations?.every(
       decl => isDefaultLibrary(decl.getSourceFile()))) {
       // Keys and targets are objects with identity: class instances and records (records used
-      // so are shared objects, see `findSharedRecords`). Values cannot be collections, whose
-      // copies would betray JavaScript's sharing.
+      // so are shared objects, see `findSharedRecords`); `object` keys a map or set by any of
+      // them. Held values cannot be collections, whose copies would betray JavaScript's
+      // sharing; map values can when they are readonly all the way down, so neither the map
+      // nor a reader can change them and a copy is indistinguishable from the shared value.
       const kind = WEAK_TYPES.get(type.symbol.name);
       const [keyType, valueTypeArgument] = checker.getTypeArguments(type);
-      const plain = value => value && !['bytes', 'dataview', 'void'].includes(value) && !hasFn(value)
-        && !isCollection(definedOf(value) ?? value);
+      const owned = value => value && !['bytes', 'dataview', 'void'].includes(value) && !hasFn(value);
+      const plain = value => owned(value) && !isCollection(definedOf(value) ?? value);
       if (kind === 'finreg') {
         const held = keyType && ownedType(keyType);
         return plain(held) ? `finreg<${held}>` : undefined;
       }
-      const key = keyType && valueType(keyType);
-      if (!classOf(key) && !(recordOf(key) && !tupleRecords.has(recordOf(key)))) return undefined;
+      const anyObject = keyType && keyType.flags & ts.TypeFlags.NonPrimitive && kind !== 'weakref';
+      const key = anyObject ? 'object' : keyType && valueType(keyType);
+      if (!anyObject && !classOf(key) && !(recordOf(key) && !tupleRecords.has(recordOf(key)))) return undefined;
       if (kind !== 'weakmap') return `${kind}<${key}>`;
       const value = valueTypeArgument && ownedType(valueTypeArgument);
-      return plain(value) ? `weakmap<${key};${value}>` : undefined;
+      return plain(value) || owned(value) && deeplyReadonly(valueTypeArgument) ? `weakmap<${key};${value}>` : undefined;
     }
     if (COLLECTIONS.has(type.symbol?.name) && type.symbol.declarations?.every(
       decl => isDefaultLibrary(decl.getSourceFile()))) {
@@ -1988,8 +1991,10 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       }
       if (!ts.isIdentifier(parameter.name) && parameter.modifiers?.length) fail(parameter, 'a parameter property must be a name');
       const declared = checker.getTypeAtLocation(parameter);
-      // A method's `unknown` parameter (not compiled per use) takes dynamic values.
-      let type = declared.flags & ts.TypeFlags.Unknown ? unknownTypes[index] ?? DYN : valueType(declared);
+      // A method's `unknown` parameter (not compiled per use) takes dynamic values; so does an
+      // `object` parameter given something other than an object with identity.
+      let type = declared.flags & ts.TypeFlags.Unknown ? unknownTypes[index] ?? DYN
+        : objectParameter(declared) ? unknownTypes[index] ?? valueType(declared) : valueType(declared);
       if (!type) fail(parameter, 'unsupported parameter type: ' + unsupportedType(declared));
       if (parameter.dotDotDotToken && (!elementOf(type) || tupleOf(type))) fail(parameter, 'a rest parameter must be an array');
       if (hasFn(type) && !fnOf(definedOf(type) ?? type)) fail(parameter, 'function values inside parameter types are unsupported');
@@ -2136,7 +2141,8 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     // Generic functions, and functions with `unknown` parameters, are compiled once per
     // combination of types they are called with.
     const generic = Boolean(implementation.typeParameters?.length) || implementation.parameters
-      .some(parameter => checker.getTypeAtLocation(parameter).flags & ts.TypeFlags.Unknown);
+      .some(parameter => checker.getTypeAtLocation(parameter).flags & ts.TypeFlags.Unknown
+        || objectParameter(checker.getTypeAtLocation(parameter)));
     const binding = generic ? { ...base, generic: true, instances: new Map() }
       : { ...base, ...signatureOf(implementation) };
     if (nameNode) declare(nameNode, binding, funcs);
@@ -2196,6 +2202,14 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     return symbol && checker.getExportsOfModule(symbol).find(item => item.escapedName === 'default');
   }
 
+  // A parameter typed `object` (or `object | undefined`): like a type parameter, it takes the
+  // type of each call's argument (an object with identity keeps it through the call).
+  function objectParameter(declared) {
+    if (declared.flags & ts.TypeFlags.NonPrimitive) return true;
+    return declared.isUnion() && declared.types.some(member => member.flags & ts.TypeFlags.NonPrimitive)
+      && declared.types.every(member => member.flags & (ts.TypeFlags.NonPrimitive | ts.TypeFlags.Undefined));
+  }
+
   // Type parameter -> Rust value type, while lowering one instance of a generic function.
   let typeSubst = new Map();
   const pendingInstances = [];
@@ -2253,6 +2267,16 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
         if (!argument) fail(node, 'an unknown parameter needs an argument');
         unknownTypes[index] = valueType(checker.getTypeAtLocation(argument)) ?? (dynamic.isDynamicNode(argument) ? DYN : undefined);
         if (!unknownTypes[index]) fail(argument, 'unsupported argument type: ' + typeName(checker.getTypeAtLocation(argument)));
+        return;
+      }
+      if (objectParameter(declared)) {
+        // The argument's own type when it is a class instance or a record with identity
+        // (optional when the parameter takes `undefined` too); else a dynamic value.
+        const actual = argument && valueType(checker.getTypeAtLocation(argument));
+        const object = actual && (definedOf(actual) ?? actual);
+        if (object && (objectOf(object) || sharedRecordOf(object))) {
+          unknownTypes[index] = declared.isUnion() ? optionalOf(object) : actual;
+        }
         return;
       }
       const actualSymbol = resolved?.parameters[index];
@@ -2448,6 +2472,8 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
           } else if (isDataInitializer(declaration.initializer) || isComposite(declaration) || isDataReference(declaration)) {
             const type = ownedType(checker.getTypeAtLocation(declaration.name));
             if (!type || ['f64', 'bool', 'text', 'bytes', 'dataview'].includes(type)) {
+              const declared = checker.getTypeAtLocation(declaration.name);
+              if (!type && WEAK_TYPES.has(declared.symbol?.name)) weakProblem(declaration, declared);
               fail(declaration, 'unsupported module constant type: ' + unsupportedType(checker.getTypeAtLocation(declaration.name)));
             }
             Object.assign(binding, { data: true, type, irName: root ? name : joinName('__tsr_m' + index, name) });
@@ -6855,21 +6881,47 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
 
   // `WeakMap`, `WeakSet`, `WeakRef` and `FinalizationRegistry` (native/src/weak.rs): objects
   // with identity, whose keys and targets are objects with identity.
+  // Whether a collection type cannot be changed through it, nor through any collection in it:
+  // `readonly T[]`, readonly tuples, `ReadonlyMap`, `ReadonlySet`, nested only in such (records
+  // never change in place, and class instances keep their identity when copied).
+  function deeplyReadonly(type) {
+    const defined = checker.getNonNullableType(type);
+    if (defined.isUnion()) return defined.types.every(deeplyReadonly);
+    const name = defined.symbol?.name;
+    const library = defined.symbol?.declarations?.every(decl => isDefaultLibrary(decl.getSourceFile()));
+    if (checker.isTupleType(defined)) {
+      return Boolean(defined.target?.readonly) && checker.getTypeArguments(defined).every(deeplyReadonly);
+    }
+    if (checker.isArrayType(defined)) {
+      return name === 'ReadonlyArray' && checker.getTypeArguments(defined).every(deeplyReadonly);
+    }
+    if (library && ['ReadonlyMap', 'ReadonlySet'].includes(name)) return checker.getTypeArguments(defined).every(deeplyReadonly);
+    if (library && ['Map', 'Set', 'Array', 'Uint8Array', 'Uint32Array', 'Int32Array', 'DataView'].includes(name)) return false;
+    const owned = ownedType(defined);
+    return !owned || !isCollection(definedOf(owned) ?? owned) || recordOf(owned) !== undefined;
+  }
   function weakProblem(node, type) {
     const name = type.symbol?.name ?? type.aliasSymbol?.name;
     const [first, second] = checker.getTypeArguments(type);
-    if (name !== 'FinalizationRegistry') {
+    if (name === 'WeakRef' && first && first.flags & ts.TypeFlags.NonPrimitive) {
+      fail(node, 'a WeakRef target must be a class instance or an object type, not object (deref() would have no type)');
+    }
+    if (name !== 'FinalizationRegistry' && !(first && first.flags & ts.TypeFlags.NonPrimitive)) {
       const key = first && safeValueType(first);
       if (!classOf(key) && !recordOf(key)) {
-        fail(node, `${name} keys and targets must be class instances or object types (objects with identity), not ${typeName(first)}`);
+        fail(node, `${name} keys and targets must be class instances, object types (objects with identity) or object, not ${typeName(first)}`);
       }
       if (recordOf(key) && !sharedRecords.has(recordOf(key))) {
         fail(node, `${name} keys must be objects with identity; ${typeName(first)} is a tuple or a union of object types`);
       }
     }
     const value = name === 'WeakMap' ? second : name === 'FinalizationRegistry' ? first : undefined;
+    if (value && name === 'WeakMap') {
+      fail(node, 'WeakMap values that are arrays, Maps, Sets, dictionaries or typed arrays must be readonly all the way down '
+        + `(readonly T[], ReadonlyMap, ReadonlySet; JavaScript would share them): ${typeName(value)}`);
+    }
     if (value) {
-      fail(node, `${name} ${name === 'WeakMap' ? 'values' : 'held values'} cannot be arrays, Maps, Sets, dictionaries or typed arrays `
+      fail(node, `FinalizationRegistry held values cannot be arrays, Maps, Sets, dictionaries or typed arrays `
         + `(JavaScript would share them): ${typeName(value)}`);
     }
     fail(node, `unsupported ${name} type: ${typeName(type)}`);
@@ -6893,7 +6945,10 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     const object = (arg, expected) => {
       if (ts.isSpreadElement(arg)) fail(arg, 'spread arguments are unsupported');
       const value = expression(arg, locals);
-      if (expected) return coerce(value, expected, arg);
+      if ((definedOf(value.type) ?? value.type) === DYN) {
+        fail(arg, 'a dynamic value (from unknown, object or JSON.parse) as a weak key or target is unsupported; pass a class instance or an object type with identity');
+      }
+      if (expected && expected !== 'object') return coerce(value, expected, arg);
       if (!objectOf(value.type) && !sharedRecordOf(value.type) || definedOf(value.type)) {
         fail(arg, 'a registered target or unregister token must be a class instance or an object type with identity');
       }
@@ -6910,8 +6965,23 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       const [kind, inner] = weakOf(type);
       const args = node.arguments ?? [];
       if (kind === 'weakmap' || kind === 'weakset') {
-        if (args.length) fail(node, `new ${name}(entries) is unsupported; add the entries after making the ${name}`);
-        return { type, ir: { kind: 'weakcall', op: 'new', type, args: [] } };
+        if (args.length > 1 || args.length && ts.isSpreadElement(args[0])) fail(node, `new ${name} takes one array of entries`);
+        // `new WeakMap([[key, value], ..])`, `new WeakSet([key, ..])`: an array literal, whose
+        // entries are evaluated before any is added (as the iteration of the array does).
+        const entries = args.length ? stripAssertions(args[0]) : undefined;
+        if (entries && !(ts.isArrayLiteralExpression(entries) && !entries.elements.some(ts.isSpreadElement))) {
+          fail(args[0], `new ${name}(entries) needs an array literal of ${kind === 'weakmap' ? '[key, value] pairs' : 'objects'}`);
+        }
+        const [key, value] = kind === 'weakmap' ? split(inner) : [inner];
+        const lowered = (entries?.elements ?? []).flatMap(element => {
+          if (kind === 'weakset') return [object(element, key)];
+          const pair = stripAssertions(element);
+          if (!ts.isArrayLiteralExpression(pair) || pair.elements.length !== 2 || pair.elements.some(ts.isSpreadElement)) {
+            fail(element, 'a WeakMap entry must be a [key, value] array literal');
+          }
+          return [object(pair.elements[0], key), coerce(owned(expression(pair.elements[1], locals), pair.elements[1]), value, pair.elements[1])];
+        });
+        return { type, ir: { kind: 'weakcall', op: 'new', type, args: lowered } };
       }
       if (kind === 'weakref') {
         if (args.length !== 1) fail(node, 'new WeakRef takes one target');

@@ -17747,16 +17747,18 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     )) {
       const kind = WEAK_TYPES.get(type.symbol.name);
       const [keyType, valueTypeArgument] = checker.getTypeArguments(type);
-      const plain = (value2) => value2 && !["bytes", "dataview", "void"].includes(value2) && !hasFn(value2) && !isCollection(definedOf(value2) ?? value2);
+      const owned2 = (value2) => value2 && !["bytes", "dataview", "void"].includes(value2) && !hasFn(value2);
+      const plain = (value2) => owned2(value2) && !isCollection(definedOf(value2) ?? value2);
       if (kind === "finreg") {
         const held = keyType && ownedType(keyType);
         return plain(held) ? `finreg<${held}>` : void 0;
       }
-      const key = keyType && valueType(keyType);
-      if (!classOf(key) && !(recordOf(key) && !tupleRecords.has(recordOf(key)))) return void 0;
+      const anyObject = keyType && keyType.flags & typescript_default.TypeFlags.NonPrimitive && kind !== "weakref";
+      const key = anyObject ? "object" : keyType && valueType(keyType);
+      if (!anyObject && !classOf(key) && !(recordOf(key) && !tupleRecords.has(recordOf(key)))) return void 0;
       if (kind !== "weakmap") return `${kind}<${key}>`;
       const value = valueTypeArgument && ownedType(valueTypeArgument);
-      return plain(value) ? `weakmap<${key};${value}>` : void 0;
+      return plain(value) || owned2(value) && deeplyReadonly(valueTypeArgument) ? `weakmap<${key};${value}>` : void 0;
     }
     if (COLLECTIONS2.has(type.symbol?.name) && type.symbol.declarations?.every(
       (decl) => isDefaultLibrary(decl.getSourceFile())
@@ -18564,7 +18566,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       }
       if (!typescript_default.isIdentifier(parameter.name) && parameter.modifiers?.length) fail2(parameter, "a parameter property must be a name");
       const declared = checker.getTypeAtLocation(parameter);
-      let type = declared.flags & typescript_default.TypeFlags.Unknown ? unknownTypes[index] ?? DYN : valueType(declared);
+      let type = declared.flags & typescript_default.TypeFlags.Unknown ? unknownTypes[index] ?? DYN : objectParameter(declared) ? unknownTypes[index] ?? valueType(declared) : valueType(declared);
       if (!type) fail2(parameter, "unsupported parameter type: " + unsupportedType(declared));
       if (parameter.dotDotDotToken && (!elementOf(type) || tupleOf(type))) fail2(parameter, "a rest parameter must be an array");
       if (hasFn(type) && !fnOf(definedOf(type) ?? type)) fail2(parameter, "function values inside parameter types are unsupported");
@@ -18682,7 +18684,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       exported,
       declaration: implementation
     };
-    const generic = Boolean(implementation.typeParameters?.length) || implementation.parameters.some((parameter) => checker.getTypeAtLocation(parameter).flags & typescript_default.TypeFlags.Unknown);
+    const generic = Boolean(implementation.typeParameters?.length) || implementation.parameters.some((parameter) => checker.getTypeAtLocation(parameter).flags & typescript_default.TypeFlags.Unknown || objectParameter(checker.getTypeAtLocation(parameter)));
     const binding = generic ? { ...base, generic: true, instances: /* @__PURE__ */ new Map() } : { ...base, ...signatureOf(implementation) };
     if (nameNode) declare(nameNode, binding, funcs);
     else funcs.set(defaultSymbol, binding);
@@ -18735,6 +18737,10 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
   function defaultExportOf(module) {
     const symbol = checker.getSymbolAtLocation(module);
     return symbol && checker.getExportsOfModule(symbol).find((item) => item.escapedName === "default");
+  }
+  function objectParameter(declared) {
+    if (declared.flags & typescript_default.TypeFlags.NonPrimitive) return true;
+    return declared.isUnion() && declared.types.some((member) => member.flags & typescript_default.TypeFlags.NonPrimitive) && declared.types.every((member) => member.flags & (typescript_default.TypeFlags.NonPrimitive | typescript_default.TypeFlags.Undefined));
   }
   let typeSubst = /* @__PURE__ */ new Map();
   const pendingInstances = [];
@@ -18789,6 +18795,14 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
         if (!argument) fail2(node, "an unknown parameter needs an argument");
         unknownTypes[index] = valueType(checker.getTypeAtLocation(argument)) ?? (dynamic.isDynamicNode(argument) ? DYN : void 0);
         if (!unknownTypes[index]) fail2(argument, "unsupported argument type: " + typeName(checker.getTypeAtLocation(argument)));
+        return;
+      }
+      if (objectParameter(declared)) {
+        const actual2 = argument && valueType(checker.getTypeAtLocation(argument));
+        const object = actual2 && (definedOf(actual2) ?? actual2);
+        if (object && (objectOf(object) || sharedRecordOf(object))) {
+          unknownTypes[index] = declared.isUnion() ? optionalOf(object) : actual2;
+        }
         return;
       }
       const actualSymbol = resolved?.parameters[index];
@@ -18953,6 +18967,8 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
           } else if (isDataInitializer(declaration.initializer) || isComposite(declaration) || isDataReference(declaration)) {
             const type = ownedType(checker.getTypeAtLocation(declaration.name));
             if (!type || ["f64", "bool", "text", "bytes", "dataview"].includes(type)) {
+              const declared = checker.getTypeAtLocation(declaration.name);
+              if (!type && WEAK_TYPES.has(declared.symbol?.name)) weakProblem(declaration, declared);
               fail2(declaration, "unsupported module constant type: " + unsupportedType(checker.getTypeAtLocation(declaration.name)));
             }
             Object.assign(binding, { data: true, type, irName: root2 ? name : joinName("__tsr_m" + index, name) });
@@ -22805,21 +22821,43 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     }
     if (!localeCases.get(key)) fail2(node, `${name} with the ${JSON.stringify(locales[0])} locale is unsupported: its case mapping is language-sensitive`);
   }
+  function deeplyReadonly(type) {
+    const defined = checker.getNonNullableType(type);
+    if (defined.isUnion()) return defined.types.every(deeplyReadonly);
+    const name = defined.symbol?.name;
+    const library = defined.symbol?.declarations?.every((decl) => isDefaultLibrary(decl.getSourceFile()));
+    if (checker.isTupleType(defined)) {
+      return Boolean(defined.target?.readonly) && checker.getTypeArguments(defined).every(deeplyReadonly);
+    }
+    if (checker.isArrayType(defined)) {
+      return name === "ReadonlyArray" && checker.getTypeArguments(defined).every(deeplyReadonly);
+    }
+    if (library && ["ReadonlyMap", "ReadonlySet"].includes(name)) return checker.getTypeArguments(defined).every(deeplyReadonly);
+    if (library && ["Map", "Set", "Array", "Uint8Array", "Uint32Array", "Int32Array", "DataView"].includes(name)) return false;
+    const owned2 = ownedType(defined);
+    return !owned2 || !isCollection(definedOf(owned2) ?? owned2) || recordOf(owned2) !== void 0;
+  }
   function weakProblem(node, type) {
     const name = type.symbol?.name ?? type.aliasSymbol?.name;
     const [first, second] = checker.getTypeArguments(type);
-    if (name !== "FinalizationRegistry") {
+    if (name === "WeakRef" && first && first.flags & typescript_default.TypeFlags.NonPrimitive) {
+      fail2(node, "a WeakRef target must be a class instance or an object type, not object (deref() would have no type)");
+    }
+    if (name !== "FinalizationRegistry" && !(first && first.flags & typescript_default.TypeFlags.NonPrimitive)) {
       const key = first && safeValueType(first);
       if (!classOf(key) && !recordOf(key)) {
-        fail2(node, `${name} keys and targets must be class instances or object types (objects with identity), not ${typeName(first)}`);
+        fail2(node, `${name} keys and targets must be class instances, object types (objects with identity) or object, not ${typeName(first)}`);
       }
       if (recordOf(key) && !sharedRecords.has(recordOf(key))) {
         fail2(node, `${name} keys must be objects with identity; ${typeName(first)} is a tuple or a union of object types`);
       }
     }
     const value = name === "WeakMap" ? second : name === "FinalizationRegistry" ? first : void 0;
+    if (value && name === "WeakMap") {
+      fail2(node, `WeakMap values that are arrays, Maps, Sets, dictionaries or typed arrays must be readonly all the way down (readonly T[], ReadonlyMap, ReadonlySet; JavaScript would share them): ${typeName(value)}`);
+    }
     if (value) {
-      fail2(node, `${name} ${name === "WeakMap" ? "values" : "held values"} cannot be arrays, Maps, Sets, dictionaries or typed arrays (JavaScript would share them): ${typeName(value)}`);
+      fail2(node, `FinalizationRegistry held values cannot be arrays, Maps, Sets, dictionaries or typed arrays (JavaScript would share them): ${typeName(value)}`);
     }
     fail2(node, `unsupported ${name} type: ${typeName(type)}`);
   }
@@ -22842,7 +22880,10 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     const object = (arg, expected) => {
       if (typescript_default.isSpreadElement(arg)) fail2(arg, "spread arguments are unsupported");
       const value2 = expression(arg, locals);
-      if (expected) return coerce(value2, expected, arg);
+      if ((definedOf(value2.type) ?? value2.type) === DYN) {
+        fail2(arg, "a dynamic value (from unknown, object or JSON.parse) as a weak key or target is unsupported; pass a class instance or an object type with identity");
+      }
+      if (expected && expected !== "object") return coerce(value2, expected, arg);
       if (!objectOf(value2.type) && !sharedRecordOf(value2.type) || definedOf(value2.type)) {
         fail2(arg, "a registered target or unregister token must be a class instance or an object type with identity");
       }
@@ -22858,8 +22899,21 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       const [kind2, inner2] = weakOf(type2);
       const args2 = node.arguments ?? [];
       if (kind2 === "weakmap" || kind2 === "weakset") {
-        if (args2.length) fail2(node, `new ${name2}(entries) is unsupported; add the entries after making the ${name2}`);
-        return { type: type2, ir: { kind: "weakcall", op: "new", type: type2, args: [] } };
+        if (args2.length > 1 || args2.length && typescript_default.isSpreadElement(args2[0])) fail2(node, `new ${name2} takes one array of entries`);
+        const entries = args2.length ? stripAssertions(args2[0]) : void 0;
+        if (entries && !(typescript_default.isArrayLiteralExpression(entries) && !entries.elements.some(typescript_default.isSpreadElement))) {
+          fail2(args2[0], `new ${name2}(entries) needs an array literal of ${kind2 === "weakmap" ? "[key, value] pairs" : "objects"}`);
+        }
+        const [key2, value2] = kind2 === "weakmap" ? split(inner2) : [inner2];
+        const lowered2 = (entries?.elements ?? []).flatMap((element) => {
+          if (kind2 === "weakset") return [object(element, key2)];
+          const pair = stripAssertions(element);
+          if (!typescript_default.isArrayLiteralExpression(pair) || pair.elements.length !== 2 || pair.elements.some(typescript_default.isSpreadElement)) {
+            fail2(element, "a WeakMap entry must be a [key, value] array literal");
+          }
+          return [object(pair.elements[0], key2), coerce(owned(expression(pair.elements[1], locals), pair.elements[1]), value2, pair.elements[1])];
+        });
+        return { type: type2, ir: { kind: "weakcall", op: "new", type: type2, args: lowered2 } };
       }
       if (kind2 === "weakref") {
         if (args2.length !== 1) fail2(node, "new WeakRef takes one target");

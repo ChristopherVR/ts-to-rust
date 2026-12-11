@@ -36,7 +36,7 @@ Object rest (`{ a, ...rest }`) is a new record of the other fields (a shallow co
 
 ## Generics and branded types
 
-- Generic functions and functions with `unknown` parameters are compiled once per distinct set of argument types used in the module. Calls may give explicit type arguments (`brand<Twips>(n)`).
+- Generic functions and functions with `unknown` or `object` parameters (`object | undefined` too) are compiled once per distinct set of argument types used in the module; an `object` parameter takes the argument's type when it is a class instance or a record with identity, and a dynamic value otherwise. Calls may give explicit type arguments (`brand<Twips>(n)`).
 - A branded primitive (`number & { readonly [brand]: 'twips' }`, with no methods in the object part) is the primitive itself, and ambient `declare const` statements (such as a `unique symbol` brand key) are skipped: they have no run-time value.
 - `typeof` tests on such parameters, and conditions that fold to constants, remove dead branches.
 - Exported generic functions are not exposed.

@@ -13,7 +13,7 @@ The compiler's contract is that a converted program behaves as it does in Node.j
 | Numbers, `bigint`, `Math`, integer operators | Supported |
 | Strings, template literals, regular expressions | Supported, UTF-16 exact; literal patterns only |
 | Arrays, tuples, records, dictionaries, `Map`, `Set` | Supported as values, and as shared handles where the program aliases a collection it changes |
-| `WeakMap`, `WeakSet`, `WeakRef`, `FinalizationRegistry` | Supported over class instances and object types with identity |
+| `WeakMap`, `WeakSet`, `WeakRef`, `FinalizationRegistry` | Supported over class instances, object types with identity and `object` keys; map values that are collections must be readonly |
 | `Uint8Array` and the other integer typed arrays, `Float32Array`/`Float64Array`, `DataView`, `TextEncoder`/`TextDecoder` | Supported (no shared `ArrayBuffer`s, no streaming decode) |
 | Functions, closures, owned function values, generics, rest parameters | Supported |
 | Classes, inheritance, accessors, `Error` subclasses | Supported, also generic classes, classes extending `Array`, static blocks, module-level class expressions, classes in functions, decorators (standard and `experimentalDecorators`), `accessor` fields and mixins; reference cycles are collected |

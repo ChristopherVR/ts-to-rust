@@ -24,6 +24,7 @@ pub mod __tsr_weak {
     use ::std::boxed::Box;
     use ::std::cell::RefCell;
     use ::std::collections::HashMap;
+    use ::core::marker::PhantomData;
     use ::std::sync::{Arc, Mutex, MutexGuard, PoisonError};
     use ::std::vec::Vec;
 
@@ -61,13 +62,23 @@ pub mod __tsr_weak {
         }
     }
 
-    struct Table<K: Target, V> {
-        entries: HashMap<usize, (K::Weak, V)>,
+    /// Whether a weakly held object is still alive.
+    type Alive = Box<dyn Fn() -> bool + Send + Sync>;
+
+    /// A weak handle with its type erased, so one map can hold keys of different classes
+    /// (`WeakMap<object, V>`).
+    fn erase<K: Target>(key: &K) -> Alive {
+        let weak = key.downgrade();
+        Box::new(move || K::alive(&weak))
+    }
+
+    struct Table<V> {
+        entries: HashMap<usize, (Alive, V)>,
         /// The number of entries after the last sweep: the next one runs at twice as many.
         swept: usize,
     }
 
-    impl<K: Target, V> Table<K, V> {
+    impl<V> Table<V> {
         fn new() -> Self {
             Self {
                 entries: HashMap::new(),
@@ -78,14 +89,14 @@ pub mod __tsr_weak {
         /// Drops the entries whose key has died, once the table has doubled since the last
         /// sweep (so the work stays proportional to the insertions), returning them so they
         /// are dropped after the lock is released.
-        fn sweep(&mut self) -> Vec<(K::Weak, V)> {
+        fn sweep(&mut self) -> Vec<(Alive, V)> {
             if self.entries.len() < 2 * self.swept.max(8) {
                 return Vec::new();
             }
             let dead: Vec<usize> = self
                 .entries
                 .iter()
-                .filter(|(_, (weak, _))| !K::alive(weak))
+                .filter(|(_, (alive, _))| !alive())
                 .map(|(address, _)| *address)
                 .collect();
             let removed = dead
@@ -97,16 +108,21 @@ pub mod __tsr_weak {
         }
     }
 
-    /// A JavaScript `WeakMap`: values by key identity, without keeping keys alive.
-    pub struct WeakMap<K: Target, V>(Arc<Mutex<Table<K, V>>>);
+    /// The key type of `WeakMap<object, V>` and `WeakSet<object>`: any object with identity.
+    pub enum Object {}
 
-    impl<K: Target, V> WeakMap<K, V> {
+    /// A JavaScript `WeakMap`: values by key identity, without keeping keys alive. `K` is the
+    /// key type the program declares (a class or record handle, or [`Object`] for any of
+    /// them); the map itself finds keys by identity alone.
+    pub struct WeakMap<K, V>(Arc<Mutex<Table<V>>>, PhantomData<fn() -> K>);
+
+    impl<K, V> WeakMap<K, V> {
         pub fn new() -> Self {
-            Self(Arc::new(Mutex::new(Table::new())))
+            Self(Arc::new(Mutex::new(Table::new())), PhantomData)
         }
 
         /// `map.get(key)`.
-        pub fn get(&self, key: &K) -> Option<V>
+        pub fn get<Q: Target>(&self, key: &Q) -> Option<V>
         where
             V: Clone,
         {
@@ -117,95 +133,93 @@ pub mod __tsr_weak {
         }
 
         /// `map.has(key)`.
-        pub fn has(&self, key: &K) -> bool {
+        pub fn has<Q: Target>(&self, key: &Q) -> bool {
             lock(&self.0).entries.contains_key(&key.address())
         }
 
         /// `map.set(key, value)`.
-        pub fn set(&self, key: &K, value: V) {
+        pub fn set<Q: Target>(&self, key: &Q, value: V) {
             let mut table = lock(&self.0);
-            let replaced = table
-                .entries
-                .insert(key.address(), (key.downgrade(), value));
+            let replaced = table.entries.insert(key.address(), (erase(key), value));
             let swept = table.sweep();
             drop(table);
             drop((replaced, swept));
         }
 
         /// `map.delete(key)`: whether the key was present.
-        pub fn delete(&self, key: &K) -> bool {
+        pub fn delete<Q: Target>(&self, key: &Q) -> bool {
             let removed = lock(&self.0).entries.remove(&key.address());
             removed.is_some()
         }
     }
 
-    impl<K: Target, V> Default for WeakMap<K, V> {
+    impl<K, V> Default for WeakMap<K, V> {
         fn default() -> Self {
             Self::new()
         }
     }
 
-    impl<K: Target, V> Clone for WeakMap<K, V> {
+    impl<K, V> Clone for WeakMap<K, V> {
         fn clone(&self) -> Self {
-            Self(Arc::clone(&self.0))
+            Self(Arc::clone(&self.0), PhantomData)
         }
     }
 
-    impl<K: Target, V> PartialEq for WeakMap<K, V> {
+    impl<K, V> PartialEq for WeakMap<K, V> {
         fn eq(&self, other: &Self) -> bool {
             Arc::ptr_eq(&self.0, &other.0)
         }
     }
 
-    impl<K: Target, V> ::core::fmt::Debug for WeakMap<K, V> {
+    impl<K, V> ::core::fmt::Debug for WeakMap<K, V> {
         fn fmt(&self, f: &mut ::core::fmt::Formatter<'_>) -> ::core::fmt::Result {
             f.write_str("WeakMap { <items unknown> }")
         }
     }
 
     /// A JavaScript `WeakSet`: object identities, without keeping the objects alive.
-    pub struct WeakSet<K: Target>(WeakMap<K, ()>);
+    pub struct WeakSet<K>(WeakMap<K, ()>);
 
-    impl<K: Target> WeakSet<K> {
+    impl<K> WeakSet<K> {
         pub fn new() -> Self {
             Self(WeakMap::new())
         }
 
         /// `set.add(value)`.
-        pub fn add(&self, value: &K) {
+        pub fn add<Q: Target>(&self, value: &Q) {
             self.0.set(value, ());
         }
 
         /// `set.has(value)`.
-        pub fn has(&self, value: &K) -> bool {
+        pub fn has<Q: Target>(&self, value: &Q) -> bool {
             self.0.has(value)
         }
 
         /// `set.delete(value)`: whether the value was present.
-        pub fn delete(&self, value: &K) -> bool {
+        pub fn delete<Q: Target>(&self, value: &Q) -> bool {
             self.0.delete(value)
         }
     }
 
-    impl<K: Target> Default for WeakSet<K> {
+    impl<K> Default for WeakSet<K> {
         fn default() -> Self {
             Self::new()
         }
     }
 
-    impl<K: Target> Clone for WeakSet<K> {
+    impl<K> Clone for WeakSet<K> {
         fn clone(&self) -> Self {
             Self(self.0.clone())
         }
     }
 
-    impl<K: Target> PartialEq for WeakSet<K> {
+    impl<K> PartialEq for WeakSet<K> {
         fn eq(&self, other: &Self) -> bool {
             self.0 == other.0
         }
     }
 
-    impl<K: Target> ::core::fmt::Debug for WeakSet<K> {
+    impl<K> ::core::fmt::Debug for WeakSet<K> {
         fn fmt(&self, f: &mut ::core::fmt::Formatter<'_>) -> ::core::fmt::Result {
             f.write_str("WeakSet { <items unknown> }")
         }
@@ -264,8 +278,6 @@ pub mod __tsr_weak {
             f.write_str("WeakRef")
         }
     }
-
-    type Alive = Box<dyn Fn() -> bool + Send + Sync>;
 
     struct Cell<H> {
         target: Alive,
@@ -337,9 +349,8 @@ pub mod __tsr_weak {
 
         /// `registry.register(target, held)`.
         pub fn register<K: Target>(&self, target: &K, held: H) {
-            let weak = target.downgrade();
             lock(&self.0).cells.push(Cell {
-                target: Box::new(move || K::alive(&weak)),
+                target: erase(target),
                 held,
                 token: None,
             });
@@ -347,12 +358,10 @@ pub mod __tsr_weak {
 
         /// `registry.register(target, held, token)`.
         pub fn register_token<K: Target, U: Target>(&self, target: &K, held: H, token: &U) {
-            let weak = target.downgrade();
-            let token_weak = token.downgrade();
             lock(&self.0).cells.push(Cell {
-                target: Box::new(move || K::alive(&weak)),
+                target: erase(target),
                 held,
-                token: Some((token.address(), Box::new(move || U::alive(&token_weak)))),
+                token: Some((token.address(), erase(token))),
             });
         }
 

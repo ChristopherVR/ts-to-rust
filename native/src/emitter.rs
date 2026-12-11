@@ -907,14 +907,16 @@ impl<'m> Emitter<'m> {
                         } else {
                             ""
                         };
-                        // A call of a named function without arguments is passed as the
-                        // function itself (Clippy's `redundant_closure`).
+                        // A call of a named function or a path (`Vec::<T>::new`) without
+                        // arguments is passed as the function itself (Clippy's
+                        // `redundant_closure`).
                         let init = match value.strip_suffix("()") {
                             Some(function)
                                 if symbol
-                                    || function
-                                        .chars()
-                                        .all(|c| c.is_ascii_alphanumeric() || c == '_') =>
+                                    || function.chars().all(|c| {
+                                        c.is_ascii_alphanumeric()
+                                            || matches!(c, '_' | ':' | '<' | '>' | ',' | ' ')
+                                    }) =>
                             {
                                 function.to_owned()
                             }
@@ -4270,9 +4272,33 @@ impl<'m> Emitter<'m> {
                 {
                     self.emitted_name(name, scope).to_owned()
                 }
+                // An owned optional local TypeScript narrowed to defined (`if (!cached) cached =
+                // make(); return cached;`): the return moves its value out.
+                Expr::Unwrap { value }
+                    if matches!(&**value, Expr::Variable { name }
+                        if scope.get(name).is_some_and(|local| {
+                            local.ty.defined() == Some(result) && !local.borrowed
+                        }) && !self.is_captured(name)) =>
+                {
+                    let Expr::Variable { name } = &**value else {
+                        unreachable!("matched a variable")
+                    };
+                    format!(
+                        "{}.expect({UNWRAP_MESSAGE})",
+                        self.emitted_name(name, scope)
+                    )
+                }
                 _ if is_fresh(bare) || matches!(bare, Expr::Move { .. }) => self
                     .expression(bare, scope)?
                     .expect(result, "returned array")?,
+                // Module data never changes: the result is a copy of it.
+                Expr::Variable { name }
+                    if scope.get(name).is_none()
+                        && self.place(bare, scope)?.is_some_and(|(_, ty)| ty == result) =>
+                {
+                    self.owned_value(bare, scope)?
+                        .expect(result, "returned array")?
+                }
                 _ => {
                     return invalid(
                         "an array result must be a fresh array or an owned local; returning a borrow is unsupported",
