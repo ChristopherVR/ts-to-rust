@@ -96,9 +96,28 @@ pub(crate) enum JsType {
         params: Vec<usize>,
         result: usize,
     },
+    /// A promise; `thenable`: declared `PromiseLike`, so any thenable JavaScript returns is
+    /// resolved as `await` resolves it.
     Promise {
         of: usize,
+        #[serde(default)]
+        thenable: bool,
     },
+    /// A `Date`, copied as its time value.
+    Date,
+    /// A `Map`, copied entry by entry in insertion order.
+    Map {
+        key: usize,
+        value: usize,
+    },
+    /// A `Set`, copied in insertion order.
+    Set {
+        of: usize,
+    },
+    Symbol,
+    /// A `RegExp` made from a regular expression literal of the program (`/source/flags`, held
+    /// as its text).
+    RegExp,
     /// A typed array: `u8`, `i8`, `u16`, `i16`, `u32` or `i32`.
     Typed {
         kind: String,
@@ -159,9 +178,9 @@ pub(crate) struct JsFunction {
     pub params: Vec<usize>,
     pub result: usize,
     pub label: String,
-    /// The position of a rest parameter, whose array argument is spread.
+    /// The positions of spread arguments (arrays for a rest parameter).
     #[serde(default)]
-    pub spread: Option<usize>,
+    pub spreads: Vec<usize>,
 }
 
 const VALUE: &str = "self::__tsr_js::Value";
@@ -240,7 +259,15 @@ impl Emitter<'_> {
                     .collect::<Result<Vec<_>>>()?;
                 Scalar::func(params, self.js_scalar_at(*result, depth + 1)?)
             }
-            JsType::Promise { of } => Scalar::promise(self.js_scalar_at(*of, depth + 1)?),
+            JsType::Promise { of, .. } => Scalar::promise(self.js_scalar_at(*of, depth + 1)?),
+            JsType::Date => Some(Scalar::date()),
+            JsType::Map { key, value } => Scalar::map(
+                self.js_scalar_at(*key, depth + 1)?,
+                self.js_scalar_at(*value, depth + 1)?,
+            ),
+            JsType::Set { of } => Scalar::set(self.js_scalar_at(*of, depth + 1)?),
+            JsType::Symbol => Some(Scalar::symbol()),
+            JsType::RegExp => Some(Scalar::Text),
             JsType::Typed { kind } => Scalar::parse(&format!("typed<{kind}>"))
                 .filter(|_| ["u8", "i8", "u16", "i16", "u32", "i32"].contains(&kind.as_str())),
             JsType::BigInt => Some(Scalar::bigint()),
@@ -467,7 +494,14 @@ impl Emitter<'_> {
             JsType::Function { params, result } | JsType::Func { params, result } => {
                 format!("Function(&[{}], &__TSR_JS_TY_{result})", type_refs(params))
             }
-            JsType::Promise { of } => format!("Promise(&__TSR_JS_TY_{of})"),
+            JsType::Promise { of, thenable } => {
+                format!("Promise(&__TSR_JS_TY_{of}, {thenable})")
+            }
+            JsType::Date => "Date".to_owned(),
+            JsType::Map { key, value } => format!("Map(&__TSR_JS_TY_{key}, &__TSR_JS_TY_{value})"),
+            JsType::Set { of } => format!("Set(&__TSR_JS_TY_{of})"),
+            JsType::Symbol => "Symbol".to_owned(),
+            JsType::RegExp => "RegExp".to_owned(),
             JsType::Typed { .. } => format!(
                 "Typed(self::__tsr_js::Typed::{})",
                 typed_variant(ty.typed().expect("typed array"))
@@ -623,7 +657,23 @@ impl Emitter<'_> {
             JsType::Handle { .. } | JsType::Any => {
                 (ty.to_string(), format!("{VALUE}::Object(value.clone())"))
             }
-            JsType::Promise { of } => {
+            JsType::Date => (ty.to_string(), format!("{VALUE}::Date(value.time())")),
+            JsType::Map { key, value } => (
+                ty.to_string(),
+                format!(
+                    "{VALUE}::Map(value.iter().map(|(key, item)| (__tsr_js_to_{key}(key), __tsr_js_to_{value}(item))).collect())"
+                ),
+            ),
+            JsType::Set { of } => (
+                ty.to_string(),
+                format!("{VALUE}::Set(value.iter().map(|item| __tsr_js_to_{of}(item)).collect())"),
+            ),
+            JsType::Symbol => (ty.to_string(), format!("{VALUE}::Symbol(value.id())")),
+            JsType::RegExp => (
+                "[u16]".to_owned(),
+                format!("{VALUE}::RegExp(value.to_vec())"),
+            ),
+            JsType::Promise { of, .. } => {
                 let back = if self.js_scalar(*of)? == Scalar::Void {
                     format!("{VALUE}::Undefined")
                 } else {
@@ -740,7 +790,23 @@ impl Emitter<'_> {
             JsType::Handle { .. } | JsType::Any => format!(
                 "match value {{ {VALUE}::Object(value) => ::core::result::Result::Ok(value), _ => ::core::result::Result::Err(self::__tsr_js::unexpected()) }}"
             ),
-            JsType::Promise { of } => {
+            JsType::Date => format!(
+                "match value {{ {VALUE}::Date(time) => ::core::result::Result::Ok(self::__tsr_date::Date::new(time)), _ => ::core::result::Result::Err(self::__tsr_js::unexpected()) }}"
+            ),
+            JsType::Map { key, value } => format!(
+                "match value {{ {VALUE}::Map(entries) => ::core::result::Result::Ok(self::__tsr_map::Map::from_entries(entries.into_iter().map(|(key, item)| ::core::result::Result::Ok((__tsr_js_from_{key}(key)?, __tsr_js_from_{value}(item)?))).collect::<::core::result::Result<::std::vec::Vec<_>, {THROWN}>>()?)), _ => ::core::result::Result::Err(self::__tsr_js::unexpected()) }}"
+            ),
+            JsType::Set { of } => format!(
+                "match value {{ {VALUE}::Set(items) => ::core::result::Result::Ok(self::__tsr_map::Set::from_values(items.into_iter().map(__tsr_js_from_{of}).collect::<::core::result::Result<::std::vec::Vec<_>, {THROWN}>>()?)), _ => ::core::result::Result::Err(self::__tsr_js::unexpected()) }}"
+            ),
+            JsType::Symbol => format!(
+                "match value {{ {VALUE}::Symbol(id) => ::core::result::Result::Ok(self::__tsr_symbol::Symbol::from_id(id)), _ => ::core::result::Result::Err(self::__tsr_js::unexpected()) }}"
+            ),
+            JsType::RegExp => {
+                "{ let _ = value; ::core::result::Result::Err(self::__tsr_js::unexpected()) }"
+                    .to_owned()
+            }
+            JsType::Promise { of, .. } => {
                 let value = if self.js_scalar(*of)? == Scalar::Void {
                     "{ let _ = value; ::core::result::Result::Ok(()) }".to_owned()
                 } else {
@@ -870,7 +936,7 @@ impl Emitter<'_> {
             result.to_string()
         };
         Ok(format!(
-            "\n/// {label}\nfn __tsr_js_{name}({params}) -> ::core::result::Result<{result_type}, self::__tsr_error::Error> {{\n    self::__tsr_js::start(&__TSR_JS_BUNDLE);\n    let op = self::__tsr_js::Op {{ entry: {entry}, kind: self::__tsr_js::Kind::{kind}, path: &[{path}], member: {member:?}, receiver: {receiver}, result: &__TSR_JS_TY_{result_index}, label: {label:?}, spread: {spread} }};\n    let value = self::__tsr_js::call(&__TSR_JS_BUNDLE, op, ::std::vec![{values}], &mut [{callbacks}]).map_err(__tsr_js_error)?;\n    {convert}\n}}\n",
+            "\n/// {label}\nfn __tsr_js_{name}({params}) -> ::core::result::Result<{result_type}, self::__tsr_error::Error> {{\n    self::__tsr_js::start(&__TSR_JS_BUNDLE);\n    let op = self::__tsr_js::Op {{ entry: {entry}, kind: self::__tsr_js::Kind::{kind}, path: &[{path}], member: {member:?}, receiver: {receiver}, result: &__TSR_JS_TY_{result_index}, label: {label:?}, spreads: &[{spread}] }};\n    let value = self::__tsr_js::call(&__TSR_JS_BUNDLE, op, ::std::vec![{values}], &mut [{callbacks}]).map_err(__tsr_js_error)?;\n    {convert}\n}}\n",
             label = function.label,
             name = function.name,
             params = params.join(", "),
@@ -888,10 +954,12 @@ impl Emitter<'_> {
                 "::core::option::Option::None"
             },
             result_index = function.result,
-            spread = match function.spread {
-                Some(index) => format!("::core::option::Option::Some({index})"),
-                None => "::core::option::Option::None".to_owned(),
-            },
+            spread = function
+                .spreads
+                .iter()
+                .map(usize::to_string)
+                .collect::<Vec<_>>()
+                .join(", "),
             values = values.join(", "),
             callbacks = callbacks.join(", "),
         ))

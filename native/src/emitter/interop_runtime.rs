@@ -105,8 +105,19 @@ pub mod __tsr_js {
         Handle(Option<(usize, &'static [&'static str])>, &'static str),
         /// A Rust function passed to JavaScript: parameter types and result.
         Function(&'static [&'static Ty], &'static Ty),
-        /// A promise of a value of the type.
-        Promise(&'static Ty),
+        /// A promise of a value of the type; `true`: declared `PromiseLike`, so any thenable is
+        /// resolved as `await` resolves it.
+        Promise(&'static Ty, bool),
+        /// A `Date`, copied as its time value.
+        Date,
+        /// A `Map`, copied in insertion order: key and value types.
+        Map(&'static Ty, &'static Ty),
+        /// A `Set`, copied in insertion order.
+        Set(&'static Ty),
+        /// A symbol: the program's symbols and JavaScript's are paired by id.
+        Symbol,
+        /// A `RegExp` (only from a regular expression literal of the program to JavaScript).
+        RegExp,
         /// A typed array, copied.
         Typed(Typed),
         BigInt,
@@ -145,6 +156,13 @@ pub mod __tsr_js {
         /// Another typed array's elements.
         Numbers(Typed, Vec<f64>),
         BigInt(i128),
+        /// A `Date`'s time value.
+        Date(f64),
+        Map(Vec<(Value, Value)>),
+        Set(Vec<Value>),
+        Symbol(u64),
+        /// A regular expression literal's text, `/source/flags`.
+        RegExp(Vec<u16>),
         /// A dictionary's entries in property order.
         Dict(Vec<(Vec<u16>, Value)>),
         /// A union's value: the index of its member type, and the value.
@@ -212,8 +230,8 @@ pub mod __tsr_js {
         pub result: &'static Ty,
         /// How messages name the operation (`pkg.fn`).
         pub label: &'static str,
-        /// The arguments from this position on are spread (a rest parameter).
-        pub spread: Option<usize>,
+        /// The positions of the arguments that are spread (arrays for a rest parameter).
+        pub spreads: &'static [usize],
     }
 
     /// A JavaScript value held by Rust. Copies share it; equality is JavaScript identity.
@@ -460,7 +478,7 @@ pub mod __tsr_js {
         if !__tsr_async::running() {
             return Err(Thrown::new(
                 "Error",
-                "timers of an interop package need the program's event loop (call the package from an async function)",
+                "timers of an interop package need the program's event loop, which runs while an export of the program runs",
             ));
         }
         Ok(match request {
@@ -687,11 +705,9 @@ pub mod __tsr_js {
       if (!held) throw new Error('interop object was released');
       return held.value;
     },
-    invoke(kind, entry, path, member, receiver, args, spread) {
-      if (spread >= 0) {
-        const rest = args[spread];
-        if (!Array.isArray(rest)) throw new TypeError('interop rest arguments must be an array');
-        args = args.slice(0, spread).concat(rest);
+    invoke(kind, entry, path, member, receiver, args, spreads) {
+      if (spreads.length) {
+        args = args.flatMap((arg, index) => spreads.includes(index) ? arg : [arg]);
       }
       let target;
       switch (kind) {
@@ -748,6 +764,47 @@ pub mod __tsr_js {
     isTyped: (value, name) => value instanceof globalThis[name],
     bigintText: value => value.toString(),
     bigint: text => BigInt(text),
+    isThenable: value => isObject(value) && typeof value.then === 'function',
+    resolveThenable: value => Promise.resolve(value),
+    isDate: value => value instanceof Date,
+    time: value => value.getTime(),
+    date: time => new Date(time),
+    isMap: value => value instanceof Map,
+    mapEntries: value => [...value].flat(1),
+    map(flat) {
+      const map = new Map();
+      for (let i = 0; i < flat.length; i += 2) map.set(flat[i], flat[i + 1]);
+      return map;
+    },
+    isSet: value => value instanceof Set,
+    setValues: value => [...value],
+    set: values => new Set(values),
+    // Symbols are paired with the program's by id; JavaScript's own get ids from 2^52 up.
+    symbols: new Map(),
+    symbolIds: new Map(),
+    nextSymbol: 2 ** 52,
+    symbolId(symbol) {
+      let id = host.symbolIds.get(symbol);
+      if (id === undefined) {
+        id = host.nextSymbol++;
+        host.symbolIds.set(symbol, id);
+        host.symbols.set(id, symbol);
+      }
+      return id;
+    },
+    symbolFor(id) {
+      let symbol = host.symbols.get(id);
+      if (symbol === undefined) {
+        symbol = Symbol();
+        host.symbols.set(id, symbol);
+        host.symbolIds.set(symbol, id);
+      }
+      return symbol;
+    },
+    regexp(text) {
+      const end = text.lastIndexOf('/');
+      return new RegExp(text.slice(1, end), text.slice(end + 1));
+    },
     isPlain: value => isObject(value) && typeof value !== 'function' && !Array.isArray(value) && !(value instanceof Promise),
     entries(object) {
       const out = [];
@@ -1412,7 +1469,7 @@ pub mod __tsr_js {
                     None => q::Value::new_undefined(self.ctx.clone()),
                 };
                 let kind = op.kind as u8 as i32;
-                let spread = op.spread.map_or(-1.0, |index| index as f64);
+                let spread: Vec<f64> = op.spreads.iter().map(|&index| index as f64).collect();
                 let value: q::Value = self
                     .method(
                         "invoke",
@@ -1545,6 +1602,39 @@ pub mod __tsr_js {
                         .map_err(|e| self.thrown(e))?
                 }
                 Value::Variant(_, value) => self.to_js(*value, call, label)?,
+                Value::Date(time) => self
+                    .method::<q::Value>("date", (time,))
+                    .map_err(|e| self.thrown(e))?,
+                Value::Map(entries) => {
+                    let flat = q::Array::new(ctx).map_err(|e| self.thrown(e))?;
+                    let mut index = 0;
+                    for (key, value) in entries {
+                        let key = self.to_js(key, call, label)?;
+                        let value = self.to_js(value, call, label)?;
+                        flat.set(index, key).map_err(|e| self.thrown(e))?;
+                        flat.set(index + 1, value).map_err(|e| self.thrown(e))?;
+                        index += 2;
+                    }
+                    self.method::<q::Value>("map", (flat,))
+                        .map_err(|e| self.thrown(e))?
+                }
+                Value::Set(items) => {
+                    let array = q::Array::new(ctx).map_err(|e| self.thrown(e))?;
+                    for (index, item) in items.into_iter().enumerate() {
+                        let item = self.to_js(item, call, label)?;
+                        array.set(index, item).map_err(|e| self.thrown(e))?;
+                    }
+                    self.method::<q::Value>("set", (array,))
+                        .map_err(|e| self.thrown(e))?
+                }
+                Value::Symbol(id) => self
+                    .method::<q::Value>("symbolFor", (id as f64,))
+                    .map_err(|e| self.thrown(e))?,
+                Value::RegExp(text) => {
+                    let text = self.string(text).map_err(|e| self.thrown(e))?;
+                    self.method::<q::Value>("regexp", (text,))
+                        .map_err(|e| self.thrown(e))?
+                }
             };
             Ok(converted)
         }
@@ -1654,7 +1744,15 @@ pub mod __tsr_js {
                     .unwrap_or(false),
                 Ty::Handle(..) => (value.is_object() || value.is_function()) && !value.is_promise(),
                 Ty::Function(..) => value.is_function(),
-                Ty::Promise(_) => value.is_promise(),
+                Ty::Promise(_, false) => value.is_promise(),
+                Ty::Promise(_, true) => self
+                    .method::<bool>("isThenable", (value.clone(),))
+                    .unwrap_or(false),
+                Ty::Date => self.method::<bool>("isDate", (value.clone(),)).unwrap_or(false),
+                Ty::Map(..) => self.method::<bool>("isMap", (value.clone(),)).unwrap_or(false),
+                Ty::Set(_) => self.method::<bool>("isSet", (value.clone(),)).unwrap_or(false),
+                Ty::Symbol => value.is_symbol(),
+                Ty::RegExp => false,
                 Ty::Typed(kind) => self
                     .method::<bool>("isTyped", (value.clone(), kind.name()))
                     .unwrap_or(false),
@@ -1770,10 +1868,71 @@ pub mod __tsr_js {
                 }
                 Ty::Any => self.hold(value)?,
                 Ty::Function(..) => return Err(mismatch()),
-                Ty::Promise(inner) => {
-                    if !value.is_promise() {
+                Ty::Date => {
+                    if !self.has_type(ty, &value) {
                         return Err(mismatch());
                     }
+                    Value::Date(self.method("time", (value,)).map_err(|e| self.thrown(e))?)
+                }
+                Ty::Map(key, item) => {
+                    if !self.has_type(ty, &value) {
+                        return Err(mismatch());
+                    }
+                    let flat: Vec<q::Value> = self
+                        .method("mapEntries", (value,))
+                        .map_err(|e| self.thrown(e))?;
+                    let mut entries = Vec::with_capacity(flat.len() / 2);
+                    let mut flat = flat.into_iter();
+                    while let (Some(k), Some(v)) = (flat.next(), flat.next()) {
+                        let what_key = ::std::format!("a key of {what}");
+                        let what_value = ::std::format!("a value of {what}");
+                        entries.push((
+                            self.from_js(key, k, label, &what_key)?,
+                            self.from_js(item, v, label, &what_value)?,
+                        ));
+                    }
+                    Value::Map(entries)
+                }
+                Ty::Set(item) => {
+                    if !self.has_type(ty, &value) {
+                        return Err(mismatch());
+                    }
+                    let items: Vec<q::Value> = self
+                        .method("setValues", (value,))
+                        .map_err(|e| self.thrown(e))?;
+                    let what = ::std::format!("a value of {what}");
+                    let mut values = Vec::with_capacity(items.len());
+                    for item_value in items {
+                        values.push(self.from_js(item, item_value, label, &what)?);
+                    }
+                    Value::Set(values)
+                }
+                Ty::Symbol => {
+                    if !value.is_symbol() {
+                        return Err(mismatch());
+                    }
+                    let id: f64 = self.method("symbolId", (value,)).map_err(|e| self.thrown(e))?;
+                    Value::Symbol(id as u64)
+                }
+                Ty::RegExp => {
+                    return Err(Thrown::new(
+                        "TypeError",
+                        &::std::format!(
+                            "interop boundary: {what} of {label} is a RegExp, which the program cannot hold"
+                        ),
+                    ));
+                }
+                Ty::Promise(inner, thenable) => {
+                    if !self.has_type(ty, &value) {
+                        return Err(mismatch());
+                    }
+                    // A thenable is resolved as `await` resolves it (`Promise.resolve`).
+                    let value = if *thenable {
+                        self.method::<q::Value>("resolveThenable", (value,))
+                            .map_err(|e| self.thrown(e))?
+                    } else {
+                        value
+                    };
                     let id = self.next_promise.get();
                     self.next_promise.set(id + 1);
                     self.promises.borrow_mut().insert(id, (inner, label));
@@ -1851,7 +2010,13 @@ pub mod __tsr_js {
             Ty::Dict(_) => "an object".into(),
             Ty::Handle(_, name) => ::std::format!("an object ({name})"),
             Ty::Function(..) => "a function".into(),
-            Ty::Promise(_) => "a Promise".into(),
+            Ty::Promise(_, false) => "a Promise".into(),
+            Ty::Promise(_, true) => "a thenable".into(),
+            Ty::Date => "a Date".into(),
+            Ty::Map(..) => "a Map".into(),
+            Ty::Set(_) => "a Set".into(),
+            Ty::Symbol => "a symbol".into(),
+            Ty::RegExp => "a RegExp".into(),
             Ty::Typed(kind) => ::std::format!("a {}", kind.name()),
             Ty::BigInt => "a bigint".into(),
             Ty::Any => "any value".into(),

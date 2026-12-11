@@ -265,17 +265,19 @@ export function mismatch(): number {
   return lie() + 1;
 }
 
-// A callback that changes a local it captures is borrowed for the call only.
+// A callback that reassigns a captured local that cannot be a cell (a record) is borrowed for
+// the call only.
+interface Calls { count: number }
 export function late(): number {
-  let calls = 0;
+  let calls: Calls = { count: 0 };
   hold(() => {
-    calls += 1;
-    return calls;
+    calls = { count: calls.count + 1 };
+    return calls.count;
   });
   return callHeld();
 }
 
-// One that changes none is an owned function the package may keep and call later.
+// Any other is an owned function the package may keep and call later.
 export function kept(): number {
   const base = 6;
   hold(() => base + 1);
@@ -293,12 +295,18 @@ export function kept(): number {
   ].join('\n'));
 });
 
-test('fails closed at compile time: thenables, functions as values, unselected packages', async t => {
+test('fails closed at compile time: boundary types, functions as values, unselected packages', async t => {
   const cases = [
-    ['thenable', `import { thenable } from 'counter-kit';\nexport function f(): number { thenable(); return 1; }\n`,
-      /the result of counter-kit\.thenable is a thenable \(PromiseLike<number>\); only native promises cross the interop boundary/u],
-    ['rest callback', `import { restCallback } from 'counter-kit';\nexport function f(): number { return restCallback((x: number) => x); }\n`,
-      /has a rest parameter; callbacks need plain or optional parameters/u],
+    ['RegExp result', `import { digits } from 'types-kit';\nexport function f(): boolean { return digits() !== undefined; }\n`,
+      /the result of types-kit\.digits is a RegExp, which the program cannot hold/u],
+    ['Error result', `import { makeError } from 'types-kit';\nexport function f(): number { makeError('x'); return 1; }\n`,
+      /the result of types-kit\.makeError is typed Error, a built-in object the program cannot hold/u],
+    ['rest tuple', `import { row } from 'types-kit';\nexport function f(): number { return row(2).length; }\n`,
+      /the result of types-kit\.row is a tuple \(\[string, \.\.\.number\[\]\]\) the program cannot hold/u],
+    ['records without a discriminant', `import { namedOrCounted } from 'types-kit';\nexport function f(): number { namedOrCounted(1); return 1; }\n`,
+      /typed Named \| Counted: a union the interop boundary cannot tell apart at run time/u],
+    ['spread before the rest parameter', `import { optional } from 'types-kit';\nexport function f(): string { const xs: [number, number] = [1, 2]; return optional(...xs); }\n`,
+      /a spread argument can only be passed for the rest parameter of an interop function/u],
     ['function value', `import { add } from 'counter-kit';\nexport function f(): number { const g = add; return g(1, 2); }\n`,
       /counter-kit\.add can only be called or constructed/u],
     ['class value', `import { Counter } from 'counter-kit';\nexport function f(): boolean { const C = Counter; return C === Counter; }\n`,
@@ -308,8 +316,8 @@ test('fails closed at compile time: thenables, functions as values, unselected p
     ['not selected', `import { add } from 'counter-kit';\nexport function f(): number { return add(1, 2); }\n`,
       /bare dependency requires an explicit tsconfig paths alias, --allow-package or --compile-package/u, []],
   ];
-  await Promise.all(cases.map(([label, source, expected, names = ['counter-kit']]) => t.test(label, child => {
-    const space = workspace(child, ['counter-kit']);
+  await Promise.all(cases.map(([label, source, expected, names = ['counter-kit', 'types-kit']]) => t.test(label, child => {
+    const space = workspace(child, ['counter-kit', 'types-kit']);
     space.write('entry.ts', source);
     space.write('generated.rs', 'previous output');
     const result = space.compile(names);

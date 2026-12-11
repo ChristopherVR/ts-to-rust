@@ -4839,7 +4839,11 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
     let node = fnNode;
     while (ts.isParenthesizedExpression(node.parent)) node = node.parent;
     const parent = node.parent;
-    if ((ts.isCallExpression(parent) || ts.isNewExpression(parent)) && parent.arguments?.includes(node)) return 'argument';
+    if ((ts.isCallExpression(parent) || ts.isNewExpression(parent)) && parent.arguments?.includes(node)) {
+      // A package kept as JavaScript may keep a callback and call it later: it owns what it
+      // captures, sharing the locals it changes as cells.
+      return interop.isInteropCall(parent) ? 'kept' : 'argument';
+    }
     const name = ts.isFunctionDeclaration(fnNode) ? fnNode.name
       : ts.isVariableDeclaration(parent) && parent.initializer === node && ts.isIdentifier(parent.name) ? parent.name : undefined;
     if (!name) return 'owned';
@@ -4938,7 +4942,10 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
           }
           ts.forEachChild(node, visit);
         })(fn);
-        if (kind === 'owned' ? write || changedOutside : write && usedOutside || changedOutside) cells.add(symbol);
+        // A callback a package may keep owns its captures where they can be cells (else it is
+        // borrowed for the call).
+        if (kind === 'kept' && !cellable(valueType(checker.getTypeOfSymbol(symbol)) ?? '')) continue;
+        if (kind === 'owned' || kind === 'kept' ? write || changedOutside : write && usedOutside || changedOutside) cells.add(symbol);
       }
     }
     return cells;

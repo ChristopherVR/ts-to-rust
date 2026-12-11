@@ -1069,16 +1069,8 @@ pub mod __tsr_async {
         }
     }
 
-    /// Runs a program to completion: `start` (which calls an async function), then every
-    /// microtask and timer until none is left, as Node.js does before it exits. Returns how
-    /// the promise `start` made settled; a rejection is the host's to handle.
-    ///
-    /// # Panics
-    ///
-    /// When called while a run is in progress on this thread, on an unhandled rejection or
-    /// an uncaught exception in a callback (as Node.js exits with them), and when the promise
-    /// never settles.
-    pub fn run<T: Clone + Send + 'static>(start: impl FnOnce() -> Promise<T>) -> Result<T, Error> {
+    /// Starts a run on this thread.
+    fn begin() {
         with_loop(|state| {
             assert!(!state.running, "__tsr_async::run cannot be nested");
             *state = EventLoop {
@@ -1086,9 +1078,10 @@ pub mod __tsr_async {
                 ..EventLoop::default()
             };
         });
-        let _running = Running;
-        let promise = start();
-        promise.mark_handled();
+    }
+
+    /// Runs every microtask, timer, host task and immediate until none is left.
+    fn drive() {
         loop {
             run_microtasks();
             // Timers already due run first (Node.js's timers phase), then host tasks in the
@@ -1119,6 +1112,42 @@ pub mod __tsr_async {
             };
             job();
         }
+    }
+
+    /// Runs a synchronous export (in a program that keeps packages as JavaScript): when no
+    /// run is in progress, `body` runs in one, and every job and timer it leads to (a timer a
+    /// package sets) runs before this returns, as Node.js runs them before it exits. Inside a
+    /// run, `body` just runs.
+    ///
+    /// # Panics
+    ///
+    /// As `run` does.
+    pub fn run_sync<T>(body: impl FnOnce() -> T) -> T {
+        if running() {
+            return body();
+        }
+        begin();
+        let _running = Running;
+        let value = body();
+        drive();
+        value
+    }
+
+    /// Runs a program to completion: `start` (which calls an async function), then every
+    /// microtask and timer until none is left, as Node.js does before it exits. Returns how
+    /// the promise `start` made settled; a rejection is the host's to handle.
+    ///
+    /// # Panics
+    ///
+    /// When called while a run is in progress on this thread, on an unhandled rejection or
+    /// an uncaught exception in a callback (as Node.js exits with them), and when the promise
+    /// never settles.
+    pub fn run<T: Clone + Send + 'static>(start: impl FnOnce() -> Promise<T>) -> Result<T, Error> {
+        begin();
+        let _running = Running;
+        let promise = start();
+        promise.mark_handled();
+        drive();
         promise
             .outcome()
             .expect("the promise settles before the event loop runs out of work")

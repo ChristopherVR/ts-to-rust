@@ -42,7 +42,8 @@ pub(super) fn exported_promises<'m>(
             result,
             ..
         } = item
-            && result.promised().is_some()
+            && (result.promised().is_some()
+                || module.interop.is_some() && *result != Scalar::never())
         {
             let public = emitted[name.as_str()].clone();
             let mut internal = format!("__tsr_async_{public}");
@@ -69,11 +70,14 @@ impl Emitter<'_> {
 
     /// The public wrapper of an exported function returning a promise: it runs the program
     /// until no job or timer is left and returns how the promise settled.
-    pub(super) fn promise_export(&self, name: &str, signature: &[String], result: Scalar) {
+    pub(super) fn promise_export(
+        &self,
+        name: &str,
+        signature: &[String],
+        result: Scalar,
+        arrow: &str,
+    ) {
         let Some(public) = self.promises.exports.get(name) else {
-            return;
-        };
-        let Some(value) = result.promised() else {
             return;
         };
         let internal = &self.emitted_globals[name];
@@ -84,16 +88,39 @@ impl Emitter<'_> {
                 name.strip_prefix("mut ").unwrap_or(name).to_owned()
             })
             .collect::<Vec<_>>();
+        let allow = if signature.iter().any(|param| param.contains("dyn FnMut")) {
+            "#[allow(clippy::type_complexity)]\n"
+        } else {
+            ""
+        };
+        let Some(value) = result.promised() else {
+            // A synchronous export of a program with interop packages: the event loop starts
+            // when the export runs outside one, for the timers and jobs a package queues.
+            let body = if args.is_empty() {
+                internal.clone()
+            } else {
+                format!("|| {internal}({})", args.join(", "))
+            };
+            writeln!(
+                self.output.borrow_mut(),
+                "\n/// Runs `{name}`, then every job and timer it leads to, as Node.js runs a program\n/// before it exits.\n{allow}pub fn {public}({}){arrow} {{\n    {ASYNC}::run_sync({body})\n}}",
+                signature.join(", ")
+            )
+            .expect("writing to a String cannot fail");
+            if public != name {
+                writeln!(
+                    self.output.borrow_mut(),
+                    "pub use self::{public} as {name};"
+                )
+                .expect("writing to a String cannot fail");
+            }
+            return;
+        };
         let fallible = self.fallible.contains(name);
         let (run, start) = match (fallible, args.is_empty()) {
             (false, true) => ("run", internal.clone()),
             (false, false) => ("run", format!("|| {internal}({})", args.join(", "))),
             (true, _) => ("run_result", format!("|| {internal}({})", args.join(", "))),
-        };
-        let allow = if signature.iter().any(|param| param.contains("dyn FnMut")) {
-            "#[allow(clippy::type_complexity)]\n"
-        } else {
-            ""
         };
         writeln!(
             self.output.borrow_mut(),

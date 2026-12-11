@@ -516,9 +516,19 @@ export function createPromiseLowering(ctx) {
       while (fn && !ts.isFunctionLike(fn)) fn = fn.parent;
       if (!isAsync(fn)) fail(node, 'await is only supported directly inside an async function');
       const type = ctx.typeAt(node.expression);
-      if (isThenable(type)) fail(node.expression, 'awaiting a thenable that is not a Promise is unsupported');
+      // A thenable is awaited only as a promise (a package's thenable, which the interop
+      // boundary resolves into one).
+      let value;
+      if (isThenable(type)) {
+        try {
+          value = ctx.expression(node.expression, locals);
+        } catch {
+          value = undefined;
+        }
+        if (!promisedOf(value?.type)) fail(node.expression, 'awaiting a thenable that is not a Promise is unsupported');
+      }
       const operand = ctx.stripParens(node.expression);
-      const value = ctx.expression(node.expression, locals);
+      value ??= ctx.expression(node.expression, locals);
       const inner = promisedOf(value.type);
       const fresh = !(ts.isIdentifier(operand) || ts.isPropertyAccessExpression(operand) || ts.isElementAccessExpression(operand));
       if (inner) return { type: inner, ir: { kind: 'await', value: value.ir, fresh } };

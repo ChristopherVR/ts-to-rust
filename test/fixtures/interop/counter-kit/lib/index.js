@@ -59,5 +59,3 @@ exports.lie = () => 'not a number';
 let held;
 exports.hold = f => { held = f; };
 exports.callHeld = () => held();
-exports.thenable = () => ({ then: resolve => resolve(1) });
-exports.restCallback = f => f(1, 2, 3);

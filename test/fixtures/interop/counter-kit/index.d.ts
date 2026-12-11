@@ -40,5 +40,3 @@ export declare function readConfig(): string;
 export declare function lie(): number;
 export declare function hold(f: () => number): void;
 export declare function callHeld(): number;
-export declare function thenable(): PromiseLike<number>;
-export declare function restCallback(f: (...values: number[]) => number): number;
