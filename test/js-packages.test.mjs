@@ -1411,6 +1411,26 @@ test('vars assigned on every path, never-completing loops and own-key reads matc
   } }], "import { run } from 'scan';\nexport function main(): string { return run('a&amp;b&lt;c&zz;d&q'); }\n", ['--compile-package', 'scan']);
 });
 
+// A named group that does not take part in a match is `undefined`, so testing it is not
+// folded away.
+test('named groups of a match that may not take part match JavaScript', async t => {
+  await matchesNode(t, [{ groups: {
+    'package.json': JSON.stringify({ name: 'groups', version: '1.0.0', main: 'index.js', types: 'index.d.ts' }),
+    'index.d.ts': 'export declare function run(text: string): string;\n',
+    'index.js': [
+      "'use strict';",
+      'var ID = /^(?:S(?<only>\\d+)|P(?<id>\\d+))$/;',
+      'function run(text) {',
+      '\tvar match = ID.exec(text);',
+      "\tif (!match) return 'none';",
+      "\tif (match.groups.only !== undefined) return 'only ' + match.groups.only;",
+      "\treturn 'pub ' + match.groups.id;",
+      '}',
+      'exports.run = run;',
+    ].join('\n'),
+  } }], "import { run } from 'groups';\nexport function main(): string { return run('S12') + ',' + run('P7') + ',' + run('x'); }\n", ['--compile-package', 'groups']);
+});
+
 // A property every class sets to its own constant tells the classes apart: comparing it
 // narrows to the matching classes (`item.kind === LEAF` also tests `instanceof`, and a guard
 // function testing it is a type predicate). Calls of function values drop arguments no

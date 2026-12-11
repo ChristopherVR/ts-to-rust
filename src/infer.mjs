@@ -2075,7 +2075,7 @@ export function inferTypes(model, { seeds, imported, recordClasses = new Map(), 
         // A record read with a computed key is a dictionary; a missing key reads `undefined`.
         if (recordsOf(object).length && dictionaryKey(node, index, context)) {
           const present = index.every(fact => fact === 'string') && ownKeyGuarded(node);
-          if (present) presentReads.add(nodeId(node) + sfx(node, context));
+          if (present) presentReads.set(nodeId(node) + sfx(node, context), recordsOf(object));
           return recordsOf(object).flatMap(root => present ? read(makeDictionary(root)) : [...read(makeDictionary(root)), 'undefined']);
         }
         note(node, 'element access on a value that is not an array');
@@ -2173,7 +2173,7 @@ export function inferTypes(model, { seeds, imported, recordClasses = new Map(), 
   // the roots of their hierarchies.
   const arrayLikeCalls = new Map();
   // Dictionary reads of a key an own-key test just proved present.
-  const presentReads = new Set();
+  const presentReads = new Map();
   // Whether the element read `d[k]` (plain names) is the whole value of the first statement
   // under `if (<own-key test of d and k>)` (a `return`, an expression statement, a declaration's
   // initializer or the right side of an assignment to a name): nothing runs between the test
@@ -2430,6 +2430,11 @@ export function inferTypes(model, { seeds, imported, recordClasses = new Map(), 
       const info = classByOrder.get(Number(fact.slice(5)));
       if (info.statics.has(key)) result.push(...read(staticSlot(info, key)));
     }
+    // A named group of a match (`m.groups.name`): `undefined` when it did not take part (the
+    // checker types the groups' index signature as `string`).
+    const groupsOf = strip(node.expression);
+    if (ts.isPropertyAccessExpression(groupsOf) && groupsOf.name.text === 'groups'
+        && (factsAt(strip(groupsOf.expression)) ?? []).includes('match')) return ['string', 'undefined'];
     for (const root of recordsOf(receiver)) {
       matched = true;
       result.push(...read(recordField(root, key)));
@@ -3011,7 +3016,7 @@ export function inferTypes(model, { seeds, imported, recordClasses = new Map(), 
   }
   if (proved.size > assignedVars.size) return inferTypes(model, { seeds, imported, recordClasses, assignedVars: proved });
   function factsAt(node) {
-    const id = nodeId(node);
+    const id = String(nodeId(node));
     const lists = [...readFacts].filter(([key]) => key === id || key.startsWith(id + '@')).map(([, facts]) => facts);
     return lists.length ? lists.flat() : undefined;
   }
@@ -3682,7 +3687,8 @@ export function inferTypes(model, { seeds, imported, recordClasses = new Map(), 
     // Whether a read may see `null` or `undefined` (in any copy).
     mayBeEmptyRead: (node, s = '') => emptyReads.has(nodeId(node) + s),
     // A dictionary read of a key an own-key test proved present (see ownKeyGuarded).
-    isPresentRead: (node, s = '') => presentReads.has(nodeId(node) + s),
+    // (Only where no value the dictionary stores is `undefined`: the read then asserts it.)
+    isPresentRead: (node, s = '') => presentReads.get(nodeId(node) + s)?.every(root => !read(makeDictionary(root)).includes('undefined')) ?? false,
     // Whether a property access may reach a member of a package class (or its static): false
     // only when its receiver is known to be something else.
     mayReachMember: node => {
