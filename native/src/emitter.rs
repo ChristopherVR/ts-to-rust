@@ -715,14 +715,16 @@ impl<'m> Emitter<'m> {
                 return invalid("module binding conflicts with the function value helper");
             }
             // Without classes no closure captures objects: the environment is empty.
-            let environment = if self.class_order.is_empty() {
-                "()"
+            let (environment, copy) = if self.class_order.is_empty() {
+                ("()", "()")
             } else {
-                "super::__tsr_object::Env"
+                ("super::__tsr_object::Env", "self.1.clone()")
             };
-            self.output
-                .borrow_mut()
-                .push_str(&FUNC_MODULE.replace("__TSR_ENV", environment));
+            self.output.borrow_mut().push_str(
+                &FUNC_MODULE
+                    .replace("__TSR_ENV_CLONE", copy)
+                    .replace("__TSR_ENV", environment),
+            );
         }
         if self.output.borrow().contains("self::__tsr_cell::") {
             if self.uses_global_name("__tsr_cell") {
@@ -7664,7 +7666,7 @@ pub mod __tsr_func {
 
     impl<F: ?Sized> Clone for Func<F> {
         fn clone(&self) -> Self {
-            Self(::std::sync::Arc::clone(&self.0), self.1.clone())
+            Self(::std::sync::Arc::clone(&self.0), __TSR_ENV_CLONE)
         }
     }
 
