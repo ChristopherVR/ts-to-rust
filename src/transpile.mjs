@@ -5964,6 +5964,26 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
   }
 
   // Whether `symbol` (an owned Uint8Array) may change after `position` in the current function.
+  // Whether a local is assigned again after `node` runs: later in the function, or anywhere in a
+  // loop that contains `node` (the next pass assigns it after `node`).
+  function assignedAfter(symbol, node) {
+    const loops = [];
+    for (let parent = node.parent; parent && parent !== currentFunction; parent = parent.parent) {
+      if (ts.isIterationStatement(parent, false)) loops.push(parent);
+    }
+    let found = false;
+    (function scan(child) {
+      if (found) return;
+      if (ts.isBinaryExpression(child) && ts.isAssignmentOperator(child.operatorToken.kind)
+          && ts.isIdentifier(stripParens(child.left)) && checker.getSymbolAtLocation(stripParens(child.left)) === symbol
+          && (child.pos >= node.end || loops.some(loop => child.pos >= loop.pos && child.end <= loop.end))) {
+        found = true;
+      }
+      ts.forEachChild(child, scan);
+    })(currentFunction);
+    return found;
+  }
+
   function changedAfter(symbol, position) {
     let found = false;
     (function scan(node) {
@@ -6307,7 +6327,7 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
           Object.values(ir).forEach(scan);
         })(expr.ir);
         for (const [symbol, local] of locals) {
-          if (typeof symbol !== 'symbol' && viewed.has(local.name) && (changedAfter(symbol, decl.end) || local.reassignable)) {
+          if (typeof symbol !== 'symbol' && viewed.has(local.name) && (changedAfter(symbol, decl.end) || local.reassignable && assignedAfter(symbol, decl))) {
             fail(decl, 'a view of a typed array that changes later would show the change in JavaScript; copy it with slice()');
           }
         }

@@ -448,3 +448,32 @@ export async function padding(): Promise<string> {
   return a.join(',') + '|' + b.join(',') + '|' + c.length + '|' + input.join(',');
 }`, ['padding']);
 });
+
+// A view of the assigned parameter, taken after its last assignment (aesCbcDecryptRaw's
+// `data.subarray(data.length - blockSize)`), sees the bytes JavaScript's view would.
+test('a view of a reassigned Uint8Array after its last assignment', async t => {
+  await compare(t, `
+async function lastBlock(data: Uint8Array): Promise<string> {
+  if (data.length % 4 !== 0) {
+    const padded = new Uint8Array(Math.ceil(data.length / 4) * 4);
+    padded.set(data);
+    data = padded;
+  }
+  await 0;
+  const last = data.subarray(data.length - 4);
+  return last.join(',');
+}
+export async function views(): Promise<string> {
+  return (await lastBlock(Uint8Array.of(1, 2, 3, 4, 5))) + '|' + (await lastBlock(Uint8Array.of(9, 8, 7, 6)));
+}`, ['views']);
+  rejects(t, `export function f(): string {
+  let data = Uint8Array.of(1, 2, 3);
+  const out: string[] = [];
+  for (let i = 0; i < 2; i++) {
+    const last = data.subarray(1);
+    out.push(last.join(','));
+    data = Uint8Array.of(7, 8);
+  }
+  return out.join('|');
+}`, /a view of a typed array that changes later/u);
+});

@@ -16944,6 +16944,21 @@ function analyzeSource(source, program, project, { allowPackages = [], compilePa
     const buffer = checker.getSymbolAtLocation(init.arguments[0])?.valueDeclaration;
     return buffer && (typescript_default.isParameter(buffer) || typescript_default.isVariableDeclaration(buffer) && typescript_default.getCombinedNodeFlags(buffer) & typescript_default.NodeFlags.Const) ? init.arguments[0] : void 0;
   }
+  function assignedAfter(symbol, node) {
+    const loops = [];
+    for (let parent = node.parent; parent && parent !== currentFunction; parent = parent.parent) {
+      if (typescript_default.isIterationStatement(parent, false)) loops.push(parent);
+    }
+    let found = false;
+    (function scan(child) {
+      if (found) return;
+      if (typescript_default.isBinaryExpression(child) && typescript_default.isAssignmentOperator(child.operatorToken.kind) && typescript_default.isIdentifier(stripParens2(child.left)) && checker.getSymbolAtLocation(stripParens2(child.left)) === symbol && (child.pos >= node.end || loops.some((loop) => child.pos >= loop.pos && child.end <= loop.end))) {
+        found = true;
+      }
+      typescript_default.forEachChild(child, scan);
+    })(currentFunction);
+    return found;
+  }
   function changedAfter(symbol, position) {
     let found = false;
     (function scan(node) {
@@ -17266,7 +17281,7 @@ function analyzeSource(source, program, project, { allowPackages = [], compilePa
           Object.values(ir2).forEach(scan);
         })(expr.ir);
         for (const [symbol, local2] of locals) {
-          if (typeof symbol !== "symbol" && viewed.has(local2.name) && (changedAfter(symbol, decl.end) || local2.reassignable)) {
+          if (typeof symbol !== "symbol" && viewed.has(local2.name) && (changedAfter(symbol, decl.end) || local2.reassignable && assignedAfter(symbol, decl))) {
             fail2(decl, "a view of a typed array that changes later would show the change in JavaScript; copy it with slice()");
           }
         }
