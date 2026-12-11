@@ -35,6 +35,72 @@ pub enum SourceSyntax {
     Declaration,
 }
 
+// Tree-sitter expects declare global inside a quoted ambient module, but
+// TypeScript also accepts bare global blocks there. Recognize only complete
+// identifier/block pairs; the blocks' contents still produce normal edges
+// and diagnostics.
+fn shorthand_global_augmentation(error: Node<'_>, source: &str) -> bool {
+    let statement = if error.is_error() {
+        error
+    } else if error.is_missing() && error.kind() == ";" {
+        let Some(statement) = error
+            .parent()
+            .filter(|node| node.kind() == "expression_statement" && node.child_count() == 2)
+        else {
+            return false;
+        };
+        statement
+    } else {
+        return false;
+    };
+    let Some(body) = statement
+        .parent()
+        .filter(|node| node.kind() == "statement_block")
+    else {
+        return false;
+    };
+    let Some(module) = body.parent().filter(|node| node.kind() == "module") else {
+        return false;
+    };
+    if module
+        .child_by_field_name("name")
+        .is_none_or(|name| name.kind() != "string")
+        || module
+            .parent()
+            .is_none_or(|parent| parent.kind() != "ambient_declaration")
+    {
+        return false;
+    }
+
+    let mut cursor = statement.walk();
+    let mut children = statement
+        .children(&mut cursor)
+        .filter(|node| node.kind() != "comment" && !node.is_missing());
+    let mut needs_block = false;
+    let mut saw_identifier = false;
+    for child in &mut children {
+        if needs_block {
+            if child.kind() != "statement_block" {
+                return false;
+            }
+        } else if child.kind() == "identifier" && child.utf8_text(source.as_bytes()) == Ok("global")
+        {
+            saw_identifier = true;
+        } else {
+            return false;
+        }
+        needs_block = !needs_block;
+    }
+    if needs_block {
+        let mut next = statement.next_sibling();
+        while next.is_some_and(|node| node.kind() == "comment") {
+            next = next.and_then(|node| node.next_sibling());
+        }
+        return next.is_some_and(|node| node.kind() == "statement_block");
+    }
+    saw_identifier
+}
+
 pub fn discover(
     parser: &mut Parser,
     source: &str,
@@ -116,7 +182,9 @@ pub fn discover(
     let mut first_error = None;
     let declaration = matches!(syntax, SourceSyntax::Declaration);
     while let Some(node) = pending.pop() {
-        if node.is_error() || node.is_missing() {
+        if (node.is_error() || node.is_missing())
+            && !(declaration && shorthand_global_augmentation(node, source))
+        {
             let point = node.start_position();
             let location = (point.row + 1, point.column + 1);
             if first_error.is_none_or(|previous| location < previous) {

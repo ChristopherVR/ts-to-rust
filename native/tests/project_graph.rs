@@ -3772,3 +3772,63 @@ fn legacy_package_entries_distinguish_disabled_javascript_from_missing_files() {
         "node_modules/present/extra.js"
     );
 }
+
+#[test]
+fn ambient_module_global_blocks_retain_dependency_edges() {
+    let fixture = Fixture::create(&[
+        ("tsconfig.json", r#"{"files":["types.d.ts"]}"#),
+        (
+            "types.d.ts",
+            r#"
+                declare module "example-host" {
+                    global {
+                        namespace Plain {
+                            type Value = import("./plain.js").Value;
+                        }
+                    }
+                    global /* scope augmentation */ {
+                        namespace Example {
+                            type Value = import("./value.js").Value;
+                        }
+                    }
+                }
+            "#,
+        ),
+        ("value.d.ts", "export interface Value { value: number; }"),
+        ("plain.d.ts", "export interface Value { plain: number; }"),
+    ]);
+    let (report, _) = fixture.graph("tsconfig.json", 0);
+    assert_eq!(
+        edge(&report, "types.d.ts", "./value.js")["to"],
+        "value.d.ts"
+    );
+    assert_eq!(edge(&report, "types.d.ts", "./value.js")["kind"], "type");
+    assert_eq!(
+        edge(&report, "types.d.ts", "./plain.js")["to"],
+        "plain.d.ts"
+    );
+}
+
+#[test]
+fn global_recovery_does_not_hide_unrelated_syntax_errors() {
+    for (name, source) in [
+        ("types.d.ts", "global { namespace Example {} }"),
+        (
+            "types.d.ts",
+            r#"declare module "host" { globals { namespace Example {} } }"#,
+        ),
+        (
+            "types.d.ts",
+            r#"declare module "host" { global { type Broken = ; } }"#,
+        ),
+        (
+            "value.ts",
+            r#"declare module "host" { global { namespace Example {} } }"#,
+        ),
+    ] {
+        let config = format!(r#"{{"files":["{name}"]}}"#);
+        let fixture = Fixture::create(&[("tsconfig.json", &config), (name, source)]);
+        let (report, _) = fixture.graph("tsconfig.json", 1);
+        assert_eq!(report["sources"][0]["status"], "syntax-error", "{source}");
+    }
+}
