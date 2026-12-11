@@ -289,7 +289,8 @@ export function buildModel(program, pkg, { errors } = {}) {
             const required = declaration.initializer && requireOf(declaration.initializer);
             if (required !== undefined) {
               if (writesTo(symbol)) jsFail(declaration, 'a module binding holding require() must not be reassigned');
-              module.namespaces.set(symbol, { symbol, name: declaration.name.text, target: pkg.modules.get(module.file).requires.get(required), declaration });
+              module.namespaces.set(symbol, { symbol, name: declaration.name.text, target: pkg.modules.get(module.file).requires.get(required),
+                builtin: pkg.modules.get(module.file).builtins?.get(required), declaration });
               continue;
             }
             const init = declaration.initializer && strip(declaration.initializer);
@@ -666,7 +667,12 @@ export function buildModel(program, pkg, { errors } = {}) {
         || ts.isNumericLiteral(init) || ts.isStringLiteral(init));
       if (fresh) continue;
       const constant = materialize(value, heap);
-      if (!constant.error) info.constant = { value, text: constant.text };
+      if (value?.nodeBuiltin) {
+        // A Node.js built-in module or function, read at load time (a feature test): code
+        // that uses it fails when it is compiled, code that does not compiles.
+        info.failure = `${info.name} holds the Node.js built-in ${value.nodeBuiltin}, which compiled code does not provide`;
+        info.nodeBuiltin = value.nodeBuiltin;
+      } else if (!constant.error) info.constant = { value, text: constant.text };
       else if (info.loadTime || value instanceof JsObject && value.origin && value.mutated || heap.arrayOrigin(value) && heap.isMutatedArray(value)) {
         info.failure = `the value of ${info.name} is computed at load time and holds ${constant.error}`;
       }

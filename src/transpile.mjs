@@ -6,7 +6,7 @@ import { JsError } from './js-model.mjs';
 import { discoverModules, typeOnlyStatement } from './modules.mjs';
 import { createHost } from './host.mjs';
 import { checkInteropPackages, createInterop } from './interop.mjs';
-import { loadUnits, unitContext, UnitMap, unitNotes, unitOptions } from './package-units.mjs';
+import { loadUnits, packageSourceFiles, unitContext, UnitMap, unitNotes, unitOptions } from './package-units.mjs';
 import { createModuleEvaluator } from './const-eval.mjs';
 import { createPromiseLowering } from './promises.mjs';
 import { createGeneratorLowering, yieldedOf } from './generators.mjs';
@@ -215,31 +215,31 @@ export function analyzeFile(input, project, { allowPackages = [], compilePackage
   }
   // Never load project plugins or emit JavaScript. Ignore unrelated program roots.
   const options = unitOptions(configured);
-  // TypeScript packages compiled from their own source, each under its own options; the
-  // program sees them through their declaration surfaces (see src/package-units.mjs).
-  const units = packageSources.length ? loadUnits(packageSources) : undefined;
-  const sourceHost = () => units ? units.wrapHost(ts.createCompilerHost(options), options) : undefined;
-  if (units?.owner(resolve(input))) throw new Error('Input belongs to a package compiled from source: ' + input);
-  // JavaScript packages compiled from source reach the program as typed modules.
-  let host;
+  // JavaScript packages compiled from source reach the program, and the TypeScript packages
+  // that import them, as typed modules.
+  let baseHost = hostOptions => ts.createCompilerHost(hostOptions);
   if (compilePackages.length) {
     let lowered;
     try {
-      // The program's own TypeScript modules (before the packages are typed, a package import
-      // resolves to its declarations): every module that may import a compiled package.
-      const sources = ts.createProgram({ rootNames: [input], options, host: sourceHost() }).getSourceFiles()
+      // The TypeScript modules that may import a compiled package: the program's own (before
+      // the packages are typed, a package import resolves to its declarations) and those of
+      // every package compiled from source.
+      const sources = [...new Set([...ts.createProgram({ rootNames: [input], options }).getSourceFiles()
         .filter(file => !file.isDeclarationFile && !file.fileName.split(/[\\/]/u).includes('node_modules'))
-        .map(file => file.fileName);
+        .map(file => resolve(file.fileName)), ...packageSourceFiles(packageSources).map(file => resolve(file))])];
       lowered = lowerPackages(input, project && dirname(project), compilePackages, sources);
     } catch (error) {
       if (error instanceof JsError) throw new Error(error.message);
       throw error;
     }
-    host = packageHost(options, lowered);
-    if (units) host = units.wrapHost(host, options);
-  } else {
-    host = sourceHost();
+    baseHost = hostOptions => packageHost(hostOptions, lowered);
   }
+  // TypeScript packages compiled from their own source, each under its own options; the
+  // program and the other packages see them through their declaration surfaces (see
+  // src/package-units.mjs).
+  const units = packageSources.length ? loadUnits(packageSources, baseHost) : undefined;
+  if (units?.owner(resolve(input))) throw new Error('Input belongs to a package compiled from source: ' + input);
+  const host = units ? units.wrapHost(baseHost(options), options) : baseHost(options);
   const program = ts.createProgram({ rootNames: [input], options, host });
   const source = program.getSourceFile(input);
   if (!source) throw new Error('Input TypeScript file could not be loaded: ' + input);

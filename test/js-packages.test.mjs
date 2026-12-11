@@ -185,7 +185,7 @@ test('JavaScript packages fail closed at their JavaScript source position', t =>
     [{ 'index.js': 'var x = 1;\nconsole.log(x);\nexports.x = x;\n' }, 'x',
       /index\.js:2:1: unsupported top-level statement in a JavaScript module/u],
     [{ 'index.js': "var other = require('other');\nexports.x = other.x;\n" }, 'x',
-      /index\.js:1:13: package dependency other is not compiled/u],
+      /index\.js:1:13: package dependency other cannot be compiled: --compile-package other: package is not installed/u],
   ];
   for (const [files, name, message] of cases) {
     const { write, compile } = workspace(t, [{ bad: { 'package.json': JSON.stringify({ name: 'bad', main: 'index.js' }), ...files } }]);

@@ -17,6 +17,7 @@
 import { existsSync, readFileSync, statSync } from 'node:fs';
 import { isAbsolute, join, relative, resolve, sep } from 'node:path';
 import ts from 'typescript';
+import { isCompiledPackageFile } from './js-lane.mjs';
 import { selectExport, splitPackage } from './package-resolution.mjs';
 
 // Source file of a package unit -> the unit's description, appended to lowering errors.
@@ -71,8 +72,8 @@ export function parsePackageSources(entries = []) {
   });
 }
 
-// Loaded units, reused while their configuration and sources are unchanged (a probe compiles
-// many entries against the same packages).
+// Loaded units, reused while their configuration and sources (and the units they import) are
+// unchanged (a probe compiles many entries against the same packages).
 const cache = new Map();
 
 function signature(paths) {
@@ -86,7 +87,8 @@ function signature(paths) {
   }).join('\n');
 }
 
-function loadPackage({ name, dir }) {
+// A package's configuration: its manifest and tsconfig, parsed (not yet checked).
+function configurePackage({ name, dir }) {
   const root = resolve(dir);
   const configPath = join(root, 'tsconfig.json');
   const manifestPath = join(root, 'package.json');
@@ -101,59 +103,104 @@ function loadPackage({ name, dir }) {
   });
   const errors = [...configErrors, ...(parsed?.errors ?? [])];
   if (!parsed || errors.length) throw new Error(`${where}: ${errors.map(formatDiagnostic).join('\n')}`);
+  const options = unitOptions(parsed.options);
+  const header = `package ${name} (${configPath}; ${describeOptions(options)})`;
+  return { name, root, configPath, manifestPath, manifest, parsed, options, header };
+}
+
+// Checks one package under its own options and emits its declaration surface. `hostFor` makes
+// the compiler host of its program, through which the package sees the packages it imports
+// (their surfaces, or the typed modules of JavaScript packages).
+function checkPackage(config, hostFor, dependencies) {
+  const { name, root, configPath, manifestPath, manifest, parsed, options, header } = config;
   const key = JSON.stringify([name, root]);
   const stamp = signature([configPath, manifestPath, ...parsed.fileNames]);
   const known = cache.get(key);
-  if (known?.stamp === stamp) return known.unit;
-
-  const options = unitOptions(parsed.options);
-  const header = `package ${name} (${configPath}; ${describeOptions(options)})`;
+  if (known?.stamp === stamp && known.dependencies.every(([dependency, unit]) => dependencies.load(dependency) === unit)) {
+    return known.unit;
+  }
   // The declaration surface is what `tsc` would write for the package: the same paths, emitted
   // from the same checked program (declaration emit adds its own checks).
-  const program = ts.createProgram({ rootNames: parsed.fileNames, options: {
+  const programOptions = {
     ...options, noEmit: false, declaration: true, emitDeclarationOnly: true, declarationMap: false,
     sourceMap: false, inlineSourceMap: false, composite: false, incremental: false, tsBuildInfoFile: undefined,
-  } });
-  const diagnostics = ts.getPreEmitDiagnostics(program).filter(d => d.category === ts.DiagnosticCategory.Error);
+  };
+  const imported = [];
+  const host = hostFor(programOptions, unit => imported.push(unit));
+  const program = ts.createProgram({ rootNames: parsed.fileNames, options: programOptions, host });
+  // The typed modules of JavaScript packages are part of the program but not of the package:
+  // they need not be under its `rootDir`, and no declarations are emitted for them.
+  const compiled = program.getSourceFiles().filter(isCompiledPackageFile).map(file => resolve(file.fileName));
+  const outsideRoot = diagnostic => diagnostic.code === 6059
+    && compiled.some(path => ts.flattenDiagnosticMessageText(diagnostic.messageText, '\n').includes(`File '${path}' is not under 'rootDir'`));
+  const diagnostics = ts.getPreEmitDiagnostics(program).filter(d => d.category === ts.DiagnosticCategory.Error && !outsideRoot(d));
   if (diagnostics.length) {
     throw new Error(`${header} does not type-check under its own options:\n${diagnostics.map(formatDiagnostic).join('\n')}`);
   }
   const surfaces = new Map();
-  const emitted = program.emit(undefined, (fileName, text, _bom, _onError, sourceFiles) => {
-    // (The emitter passes the transformed file; the declarations are those of the original.)
-    const source = sourceFiles?.length === 1 ? program.getSourceFile(sourceFiles[0].fileName) : undefined;
-    if (declarationFile.test(fileName) && source) surfaces.set(resolve(fileName), { text, source });
-  }, undefined, true);
-  const emitErrors = emitted.diagnostics.filter(d => d.category === ts.DiagnosticCategory.Error);
+  const own = file => !file.isDeclarationFile && inside(root, resolve(file.fileName));
+  const emitErrors = [];
+  for (const file of program.getSourceFiles().filter(own)) {
+    const emitted = program.emit(file, (fileName, text, _bom, _onError, sourceFiles) => {
+      // (The emitter passes the transformed file; the declarations are those of the original.)
+      const source = sourceFiles?.length === 1 ? program.getSourceFile(sourceFiles[0].fileName) : undefined;
+      if (declarationFile.test(fileName) && source) surfaces.set(resolve(fileName), { text, source });
+    }, undefined, true);
+    emitErrors.push(...emitted.diagnostics.filter(d => d.category === ts.DiagnosticCategory.Error));
+  }
   if (emitErrors.length) {
     throw new Error(`${header}: its declarations cannot be emitted:\n${emitErrors.map(formatDiagnostic).join('\n')}`);
   }
-  for (const file of program.getSourceFiles()) unitNotes.set(file, ` [in ${header}]`);
+  for (const file of program.getSourceFiles()) if (own(file)) unitNotes.set(file, ` [in ${header}]`);
   const surfaceOfSource = new Map([...surfaces].map(([path, surface]) => [resolve(surface.source.fileName), path]));
   const unit = { name, root, configPath, manifest, options, program, checker: program.getTypeChecker(), header,
-    surfaces, surfaceOfSource };
-  cache.set(key, { stamp, unit });
+    surfaces, surfaceOfSource, imports: [...new Set(imported)] };
+  // A package that sees compiled JavaScript packages depends on what the program imports from
+  // them, so it is checked again for each program.
+  if (!program.getSourceFiles().some(isCompiledPackageFile)) {
+    cache.set(key, { stamp, unit, dependencies: unit.imports.map(dependency => [dependency.name, dependency]) });
+  }
   return unit;
 }
 
-export function loadUnits(entries) {
-  const packages = parsePackageSources(entries).map(loadPackage);
-  for (const a of packages) {
-    for (const b of packages) {
+// Units of every `--package-source` entry. A package may import its own files by relative
+// paths, other packages compiled from source by name (through their declaration surfaces,
+// checked under its own options, as the program sees them), and JavaScript packages compiled
+// from source by name (`baseHost` serves their typed modules). Packages that import each other
+// in a cycle fail.
+export function loadUnits(entries, baseHost = options => ts.createCompilerHost(options)) {
+  const configs = parsePackageSources(entries).map(configurePackage);
+  for (const a of configs) {
+    for (const b of configs) {
       if (a !== b && inside(a.root, b.root)) throw new Error(`package source ${b.name} is inside package source ${a.name}`);
     }
   }
-  // A package's own imports stay inside its root (packages compiled from source do not yet
-  // import each other or installed packages).
-  for (const unit of packages) {
-    for (const file of unit.program.getSourceFiles()) {
-      if (file.isDeclarationFile || unit.program.isSourceFileDefaultLibrary(file)) continue;
-      if (!inside(unit.root, resolve(file.fileName))) {
-        throw new Error(`${unit.header}: ${file.fileName} is outside the package root; a package compiled from source may only import its own files`);
+  const ownerConfig = file => configs.find(config => inside(config.root, resolve(file)));
+  const loaded = new Map();
+  const loading = [];
+  const dependencies = { load: name => load(configs.find(config => config.name === name)) };
+  function load(config) {
+    if (!config) return undefined;
+    if (loaded.has(config.name)) return loaded.get(config.name);
+    if (loading.includes(config)) {
+      throw new Error(`packages compiled from source import each other in a cycle: ${[...loading.slice(loading.indexOf(config)), config].map(c => c.name).join(' -> ')}`);
+    }
+    loading.push(config);
+    try {
+      const unit = checkPackage(config, (options, imported) => wrapHost(baseHost(options), options, config, imported), dependencies);
+      // A package's own imports stay inside its root, or reach other packages by name.
+      for (const file of unit.program.getSourceFiles()) {
+        if (file.isDeclarationFile || unit.program.isSourceFileDefaultLibrary(file) || isCompiledPackageFile(file)) continue;
+        if (!inside(unit.root, resolve(file.fileName))) {
+          throw new Error(`${unit.header}: ${file.fileName} is outside the package root; a package compiled from source imports its own files by relative paths and other packages by name`);
+        }
       }
+      loaded.set(config.name, unit);
+      return unit;
+    } finally {
+      loading.pop();
     }
   }
-  const owner = file => packages.find(unit => inside(unit.root, resolve(file)));
 
   // The surface declaration a package import names, from the package's manifest as a consumer
   // resolves it (exports with the `types` condition first, then types/typings/main).
@@ -183,11 +230,19 @@ export function loadUnits(entries) {
     return path;
   }
 
-  // The importing program's host: package roots are seen through their surfaces.
-  function wrapHost(host, options) {
+  // A program's host (the importing program's, or a package's own, `self`): the roots of the
+  // other packages are seen through their surfaces, loading them on first use.
+  function wrapHost(host, options, self, imported = () => {}) {
+    const unitAt = path => {
+      const config = ownerConfig(path);
+      if (!config || config === self) return undefined;
+      const unit = load(config);
+      imported(unit);
+      return unit;
+    };
     const surface = path => {
       const full = resolve(path);
-      return owner(full)?.surfaces.get(full);
+      return unitAt(full)?.surfaces.get(full);
     };
     const created = new Map();
     const getSourceFile = host.getSourceFile.bind(host);
@@ -206,7 +261,7 @@ export function loadUnits(entries) {
     const directoryExists = host.directoryExists?.bind(host);
     host.directoryExists = dir => {
       const full = resolve(dir);
-      const unit = owner(full);
+      const unit = unitAt(full);
       if (unit && [...unit.surfaces.keys()].some(path => inside(full, path))) return true;
       return directoryExists ? directoryExists(dir) : ts.sys.directoryExists(dir);
     };
@@ -216,17 +271,18 @@ export function loadUnits(entries) {
       const defaults = base ? base(literals, containingFile, redirected, compilerOptions, containingSource, reused)
         : literals.map(literal => ts.resolveModuleName(literal.text, containingFile, compilerOptions, host, moduleCache, redirected,
           ts.getModeForUsageLocation(containingSource, literal, compilerOptions)));
-      const from = owner(containingFile);
       return literals.map((literal, index) => {
         const named = splitPackage(literal.text);
-        const unit = named && packages.find(candidate => candidate.name === named.name);
-        if (unit) {
+        const config = named && configs.find(candidate => candidate.name === named.name);
+        if (config && config !== self) {
+          const unit = load(config);
+          imported(unit);
           const path = surfaceFor(unit, literal.text, ts.getModeForUsageLocation(containingSource, literal, compilerOptions), compilerOptions);
           return { resolvedModule: { resolvedFileName: path, extension: ts.Extension.Dts, isExternalLibraryImport: false } };
         }
         const resolved = defaults[index];
         const target = resolved?.resolvedModule?.resolvedFileName;
-        const into = target && owner(target);
+        const into = target && unitAt(target);
         if (into) {
           // Reached through paths, a workspace link or a relative import (also one between
           // surface declarations): the file's surface, never the package's own source.
@@ -241,7 +297,15 @@ export function loadUnits(entries) {
     return host;
   }
 
-  return { packages, owner, wrapHost };
+  const packages = configs.map(load);
+  const owner = file => packages.find(unit => inside(unit.root, resolve(file)));
+  return { packages, owner, wrapHost: (host, options) => wrapHost(host, options, undefined) };
+}
+
+// The TypeScript files of each `--package-source` package (its tsconfig's files), without
+// checking them: the modules that may import JavaScript packages compiled from source.
+export function packageSourceFiles(entries) {
+  return parsePackageSources(entries).flatMap(entry => configurePackage(entry).parsed.fileNames);
 }
 
 // The lowering view over the importing program and every package unit.
@@ -250,13 +314,18 @@ export function unitContext(program, units) {
   const owners = new Map();
   for (const unit of units.packages) for (const file of unit.program.getSourceFiles()) owners.set(file, unit);
   for (const file of program.getSourceFiles()) owners.set(file, app);
-  // Surface source file (importing program) -> package source file it was emitted from.
+  // Surface source file (of the importing program, or of a package importing another) ->
+  // package source file it was emitted from.
   const sourceOfSurface = new Map();
-  for (const file of program.getSourceFiles()) {
-    const unit = units.owner(file.fileName);
-    const surface = unit?.surfaces.get(resolve(file.fileName));
-    if (surface) sourceOfSurface.set(file, { unit, source: surface.source });
-    else if (unit) throw new Error(`${file.fileName} is inside ${unit.header} but is not one of its declarations`);
+  for (const [files, self] of [[program.getSourceFiles(), undefined],
+    ...units.packages.map(unit => [unit.program.getSourceFiles(), unit])]) {
+    for (const file of files) {
+      const unit = units.owner(file.fileName);
+      if (!unit || unit === self) continue;
+      const surface = unit.surfaces.get(resolve(file.fileName));
+      if (surface) sourceOfSurface.set(file, { unit, source: surface.source });
+      else throw new Error(`${file.fileName} is inside ${unit.header} but is not one of its declarations`);
+    }
   }
   const unitOf = file => owners.get(file) ?? app;
   let recent = app;

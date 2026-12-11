@@ -12,7 +12,16 @@ title: JavaScript packages
 node bin/ts-to-rust.mjs --project tsconfig.json --compile-package shapes --input entry.ts --output entry.rs
 ```
 
-Nothing in the package is run or ported. The compiler loads the package entry (`exports` with the `require`/`node`/`default` conditions, or `main`) and every module it reaches through static relative `require('./x')` calls; other packages, dynamic `require` and ESM packages fail closed. The package is found in `node_modules` from the input's directory up to the project's directory. Any TypeScript module of the program may import it (not only the input): declarations are kept for the names every importing module imports. It then
+Nothing in the package is run or ported. The compiler loads the package entry (`exports` with the `require`/`node`/`default` conditions, or `main`) and every module it reaches through static `require` calls. The package is found in `node_modules` from the input's directory up to the project's directory. Any TypeScript module of the program, and any TypeScript package compiled from source (`--package-source`), may import it (not only the input): declarations are kept for the names every importing module imports.
+
+### Dependencies and the Node build
+
+- A relative `require('./x')` loads a file of the same package (`x`, `x.js`, `x.cjs`, `x/index.js`).
+- A bare `require('other')` or `require('other/sub')` loads another installed package, found from the requiring module as Node's `require` finds it (each ancestor's `node_modules`, nested ones first) and entered through its `exports` (the same conditions) or `main`. The dependency is compiled from its own source together with the package: one module graph, one inference, so a value flows across the packages as within one. Packages selected together cannot yet share a dependency, or be one another's (`--compile-package kit --compile-package kit-core`): that fails closed. A dependency that is not installed fails (`package dependency other cannot be compiled: --compile-package other: package is not installed`), as do ESM dependencies and wildcard or array `exports`.
+- The target is Node.js, not a browser: an `exports` map's `node` branch is chosen over the default (fflate's `lib/node.cjs` rather than `lib/browser.cjs`), and a legacy `browser` field, which only bundlers apply, is ignored as Node ignores it. The declarations of the chosen branch (its `types` condition) seed inference.
+- A Node.js built-in module (`require('worker_threads')`, `node:` names included) is not compiled. At load time its exports object exists, with what the Node.js running the compiler has, so feature tests evaluate as on Node: a function member is truthy and `typeof` gives `'function'`, a missing member reads `undefined`. Calling a member or reading a non-function member at load time fails closed. A module variable that ends up holding a built-in (`Worker = require('worker_threads').Worker` inside a `try`) is fine as long as the program does not reach code using it; when it does, conversion fails with `Worker holds the Node.js built-in worker_threads.Worker, which compiled code does not provide`. So a package's synchronous API compiles while its worker-based API fails closed.
+
+Dynamic `require`, ESM packages and JSON modules fail closed. It then
 
 The lane runs in four steps (`src/js-lane.mjs`), described below. Nothing in it is a hand-written port: the package's own source is the input.
 
@@ -26,7 +35,9 @@ The lane runs in four steps (`src/js-lane.mjs`), described below. Nothing in it 
 
 The evaluator accepts a deterministic subset of JavaScript with exact semantics: functions and closures, `arguments`, `this`, `call`/`apply`, prototypes, `new`, `instanceof`, property attributes (writable, enumerable, configurable, accessors, `Object.freeze`), `for`/`for...in`/`while`/`do`/`switch`/`try`/`throw`, `Object.keys`, `entries`, `create`, `defineProperty`, `defineProperties`, `getOwnPropertyDescriptors`, `assign`, array methods, string and number methods and regular expression matching (on primitives, delegated to the host engine), `Symbol`, `JSON.stringify` and deterministic `Math`.
 
-Everything else fails closed at its JavaScript position: I/O (`console`, `process`), non-determinism (`Math.random`, `Date`), other globals, `Error.captureStackTrace` and `stack` (machine-specific), changes to built-in objects, conversions of objects to primitives, class syntax, generators and async functions, and loops beyond a fixed step budget. A module whose initialization throws cannot load, so it fails too.
+`Object()`/`new Object()` (of nothing, `null`, `undefined` or an object) and the `Boolean(x)` conversion work as in JavaScript. A global that Node.js does not define at all (`document`, `window`) is missing as on Node: `typeof document` is `'undefined'` and reading it throws a `ReferenceError` that a load-time `try` can catch (xpath's DOM 3 install test).
+
+Everything else fails closed at its JavaScript position: I/O (`console`, `process`), non-determinism (`Math.random`, `Date`), other globals Node.js defines, `Error.captureStackTrace` and `stack` (machine-specific), changes to built-in objects, conversions of objects to primitives, class syntax, generators and async functions, and loops beyond a fixed step budget. A module whose initialization throws cannot load, so it fails too.
 
 The host is the Node.js running the compiler, so feature detection evaluates as on a modern Node (for example, the RegExp `u` flag is supported).
 

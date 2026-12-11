@@ -157,6 +157,12 @@ export function emitPackage(model, types, rootNames, { errors, memberNames, extr
     else if (declaration.info.init && !declaration.info.constant) scan(declaration.info.init);
   }
 
+  // A Node.js built-in read at load time and used by reachable code fails here, before the
+  // inference of the code using it is reported.
+  for (const declaration of reachable) {
+    if (!errors && declaration.kind === 'variable' && declaration.info.nodeBuiltin) jsFail(declaration.info.declaration, declaration.info.failure);
+  }
+
   const nodeKey = node => node.getSourceFile().fileName + ':' + node.pos;
   const owners = ownersOf(model);
   // The non-arrow function whose `this` a `this` keyword reads.
@@ -409,7 +415,10 @@ export function emitPackage(model, types, rootNames, { errors, memberNames, extr
       : reachable.has(declarationOf.get(exportedSymbol(module, exported.name))));
     for (const namespace of module.namespaces.values()) {
       if (!used.has(namespace.symbol)) continue;
-      if (!namespace.target) jsFail(namespace.declaration, 'unresolved require');
+      if (!namespace.target) {
+        jsFail(namespace.declaration, namespace.builtin ? `the Node.js built-in module ${namespace.builtin} is not available in compiled code`
+          : 'unresolved require');
+      }
       out.add(`import * as ${namespace.name} from '${specifierFrom(module.file, namespace.target)}';\n`);
     }
     for (const named of module.named.values()) {

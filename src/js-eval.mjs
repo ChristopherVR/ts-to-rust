@@ -18,7 +18,14 @@
 //
 // The host is the Node.js running the compiler (22 or newer), so feature detection evaluates as
 // it does on a modern Node, e.g. RegExp `u` flag support.
+import { createRequire } from 'node:module';
 import ts from 'typescript';
+
+const hostRequire = createRequire(import.meta.url);
+// Whether the Node.js running the compiler defines a global of this name (its own globals and
+// ECMAScript's): a package's feature test of any other name sees it missing, as on Node.
+const hostGlobals = new Set(Object.getOwnPropertyNames(globalThis));
+const hostGlobal = name => hostGlobals.has(name);
 
 const K = ts.SyntaxKind;
 const STEP_BUDGET = 20_000_000;
@@ -176,9 +183,14 @@ export function evaluatePackage(pkg, sourceOf) {
   method(FunctionPrototype, 'apply', (self, args, node) => call(self, args[0], args[1] == null ? [] : listOf(args[1], node), node), 2);
 
   // Object
-  const ObjectCtor = builtin('Object', (self, args, node) => {
-    throw new Unsupported(node, 'Object() as a function is unsupported at load time');
-  }, undefined, 1);
+  // `Object()` and `new Object()` of nothing, `null` or `undefined` make a plain object, and of
+  // an object return it; of a primitive they would make a wrapper object (unsupported).
+  const toObject = ([value], node) => {
+    if (value === undefined || value === null) return new JsObject(ObjectPrototype);
+    if (isObject(value) || isCallable(value)) return value;
+    throw new Unsupported(node, 'Object() of a primitive (a wrapper object) is unsupported at load time');
+  };
+  const ObjectCtor = builtin('Object', (self, args, node) => toObject(args, node), toObject, 1);
   ObjectCtor.props.set('prototype', dataProp(ObjectPrototype, false, false, false));
   ObjectPrototype.props.set('constructor', dataProp(ObjectCtor, true, false, true));
   const objectArg = (value, node, what) => {
@@ -423,14 +435,18 @@ export function evaluatePackage(pkg, sourceOf) {
     method(MathObject, name, (self, args, node) => Math[name](...args.map(arg => toNum(arg, node))), 2);
   }
 
+  // Boolean: the conversion only (a wrapper object from `new Boolean` is unsupported).
+  const BooleanCtor = builtin('Boolean', (self, [value]) => truthy(value), undefined, 1);
+
   for (const [ctor, host] of [[ObjectCtor, Object], [ArrayCtor, Array], [StringCtor, String], [NumberCtor, Number], [RegExpCtor, RegExp],
+    [BooleanCtor, Boolean],
     [SymbolCtor, Symbol], [JSONObject, JSON], [MathObject, Math], ...[...errors].map(([name, ctor]) => [ctor, globalThis[name]])]) {
     ctor.builtin = true;
     hostPrototypes.set(ctor, host);
   }
   const globals = new Map([
     ['Object', ObjectCtor], ['Array', ArrayCtor], ['String', StringCtor], ['Number', NumberCtor], ['RegExp', RegExpCtor],
-    ['Symbol', SymbolCtor], ['JSON', JSONObject], ['Math', MathObject], ['undefined', undefined], ['NaN', NaN], ['Infinity', Infinity],
+    ['Boolean', BooleanCtor], ['Symbol', SymbolCtor], ['JSON', JSONObject], ['Math', MathObject], ['undefined', undefined], ['NaN', NaN], ['Infinity', Infinity],
     ...errors,
   ]);
 
@@ -767,6 +783,8 @@ export function evaluatePackage(pkg, sourceOf) {
   function lookupName(name, node, scope) {
     const binding = scope.find(name);
     if (!binding) {
+      // A name Node.js does not define at all (`document` in a browser feature test) throws.
+      if (!hostGlobal(name)) throwError(errors.get('ReferenceError'), `${name} is not defined`, node);
       if (name === 'console' || name === 'process' || name === 'globalThis' || name === 'window' || name === 'Date'
           || name === 'setTimeout' || name === 'eval' || name === 'Function') {
         throw new Unsupported(node, `${name} is not available at load time (I/O, host state or non-determinism)`);
@@ -1243,6 +1261,7 @@ export function evaluatePackage(pkg, sourceOf) {
       case K.TypeOfExpression: {
         const operand = strip(node.expression);
         if (ts.isIdentifier(operand) && !scope.find(operand.text)) {
+          if (!hostGlobal(operand.text)) return 'undefined';
           throw new Unsupported(node, `typeof the global ${operand.text} is unsupported at load time`);
         }
         return typeOfValue(evaluate(operand, scope));
@@ -1345,7 +1364,50 @@ export function evaluatePackage(pkg, sourceOf) {
     throw new Unsupported(node, 'require must be called directly with a string literal');
   });
   const states = new Map();
+  // A Node.js built-in module (`require('worker_threads')`) is not compiled: its exports object
+  // exists at load time so feature tests see what the host Node.js has (a member that is
+  // missing reads `undefined`, a function is truthy and has typeof 'function'), but calling a
+  // member, or reading a member that is not a function, fails closed. Its functions stay
+  // opaque values (`nodeBuiltin` names them), which compiled code cannot use.
+  const nodeModules = new Map();
+  function nodeModule(name, node) {
+    if (nodeModules.has(name)) return nodeModules.get(name);
+    let host;
+    try {
+      host = hostRequire(name);
+    } catch {
+      throw new Unsupported(node, `the Node.js built-in module ${name} cannot be loaded`);
+    }
+    const exportsObject = new JsObject(null);
+    for (const key of Object.keys(host)) {
+      let value;
+      try {
+        value = host[key];
+      } catch {
+        continue;
+      }
+      if (typeof value === 'function') {
+        const unavailable = (_self, _args, at) => {
+          throw new Unsupported(at, `the Node.js built-in ${name}.${key} cannot run at compile time`);
+        };
+        const fn = builtin(`${name}.${key}`, unavailable, args => unavailable(undefined, args, node));
+        fn.nodeBuiltin = `${name}.${key}`;
+        exportsObject.props.set(key, dataProp(fn));
+      } else {
+        exportsObject.props.set(key, { get: builtin(`${name}.${key}`, (_self, _args, at) => {
+          throw new Unsupported(at, `the Node.js built-in ${name}.${key} is not a constant`);
+        }), set: undefined, enumerable: true, configurable: false });
+      }
+    }
+    exportsObject.builtin = true;
+    exportsObject.extensible = false;
+    exportsObject.nodeBuiltin = name;
+    nodeModules.set(name, exportsObject);
+    return exportsObject;
+  }
   function requireModule(file, specifier, node) {
+    const builtinModule = pkg.modules.get(file)?.builtins?.get(specifier);
+    if (builtinModule) return nodeModule(builtinModule, node);
     const target = pkg.modules.get(file)?.requires.get(specifier);
     if (!target) throw new Unsupported(node, `require('${specifier}') is not a module of the package`);
     const state = evaluateModule(target);

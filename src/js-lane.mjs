@@ -62,12 +62,27 @@ function usedNames(input) {
   return names;
 }
 
+// The checker sees each `require` as the package loader resolved it (relative files, other
+// installed packages by Node's CommonJS resolution, `exports` included).
+function requireHost(pkg) {
+  const host = ts.createCompilerHost(inferenceOptions);
+  const resolveDefault = (literal, containingFile, redirected, compilerOptions) => ts.resolveModuleName(literal.text, containingFile,
+    compilerOptions, host, undefined, redirected).resolvedModule;
+  host.resolveModuleNameLiterals = (literals, containingFile, redirected, compilerOptions) => literals.map(literal => {
+    const target = pkg.modules.get(resolve(containingFile))?.requires.get(literal.text);
+    if (!target) return { resolvedModule: resolveDefault(literal, containingFile, redirected, compilerOptions) };
+    return { resolvedModule: { resolvedFileName: target, extension: target.endsWith('.cjs') ? ts.Extension.Cjs : ts.Extension.Js,
+      isExternalLibraryImport: false } };
+  });
+  return host;
+}
+
 // Model and inferred types of one loaded package. With `errors`, unsupported top-level
 // statements are collected instead of failing (for coverage reports). `imported`: the export
 // names the program imports (undefined: any).
 function analyzePackage(pkg, errors, imported) {
   const roots = [...pkg.modules.keys(), ...(pkg.types ? [pkg.types] : [])];
-  const program = ts.createProgram(roots, inferenceOptions);
+  const program = ts.createProgram({ rootNames: roots, options: inferenceOptions, host: requireHost(pkg) });
   const model = buildModel(program, pkg, { errors });
   const runtimeExports = name => {
     const entry = model.modules.get(pkg.entry);
@@ -90,6 +105,16 @@ function analyzePackage(pkg, errors, imported) {
 // imported by a dependency of the input keeps what that dependency imports and names.
 export function lowerPackages(input, projectRoot, names, sources = [input]) {
   const packages = names.map(name => loadPackage(name, dirname(input), projectRoot));
+  // Each package is analyzed with the packages it requires; one package's modules cannot be
+  // analyzed twice (selected on its own and required by another, or required by two).
+  const analyzedBy = new Map();
+  for (const pkg of packages) {
+    for (const [folder, name] of pkg.packages) {
+      const other = analyzedBy.get(folder);
+      if (other) throw new Error(`--compile-package ${pkg.name}: ${name} is also compiled with ${other}; packages selected together cannot share a dependency yet`);
+      analyzedBy.set(folder, pkg.name);
+    }
+  }
   const virtual = new Map();
   const memberNames = new Set(sources.flatMap(file => [...usedNames(file)]));
   for (const pkg of packages) {
@@ -154,12 +179,16 @@ export function packageCoverage(name, fromDirectory) {
   };
 }
 
-// A compiler host serving the typed package modules and resolving the package names.
+// A compiler host serving the typed package modules and resolving the package names. Every
+// host made for one lowering (the program's, and those of TypeScript packages compiled from
+// source that import the packages) serves the same source files, so each declaration of a
+// package has one identity in every program.
 export function packageHost(options, lowered) {
   const host = ts.createCompilerHost(options);
   const { virtual, packages } = lowered;
   const byName = new Map(packages.map(pkg => [pkg.name, pkg]));
-  const sources = new Map();
+  lowered.sources ??= new Map();
+  const { sources } = lowered;
   const getSourceFile = host.getSourceFile.bind(host);
   host.getSourceFile = (fileName, languageVersion, onError, shouldCreate) => {
     const file = virtual.get(resolve(fileName));

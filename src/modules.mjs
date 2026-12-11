@@ -2,7 +2,7 @@ import { realpathSync } from 'node:fs';
 import { dirname, isAbsolute } from 'node:path';
 import ts from 'typescript';
 import { isCompiledPackageFile } from './js-lane.mjs';
-import { allowlistedPackages, insideDirectory } from './package-resolution.mjs';
+import { allowlistedPackages, insideDirectory, splitPackage } from './package-resolution.mjs';
 
 const K = ts.SyntaxKind;
 const importPath = /^#?[A-Za-z0-9_@.\/-]+$/u;
@@ -38,11 +38,13 @@ export function discoverModules(source, program, project, allowPackages, fail, c
     const relative = relativePath.test(name);
     const from = units?.packageOf(owner.getSourceFile());
     const into = target && units?.packageOf(target);
-    if (from || into) {
-      // A TypeScript package compiled from its own source (--package-source): the program
-      // imports it through its declaration surface (the checker maps that to the package's
-      // source), and the package imports only its own files, by relative paths.
-      if (from && (from !== into || !relative)) reject(`a package compiled from source imports only its own files (${from.name})`);
+    if ((from || into) && !(target && isCompiledPackageFile(target))) {
+      // A TypeScript package compiled from its own source (--package-source): the program, and
+      // other such packages, import it by name through its declaration surface (the checker
+      // maps that to the package's source); a package imports its own files by relative paths.
+      if (from && (from === into ? !relative : relative || !into || splitPackage(name)?.name !== into.name)) {
+        reject(`a package compiled from source imports its own files by relative paths and other packages by name (${from.name})`);
+      }
       if (!target || target.isDeclarationFile || !/\.(?:ts|mts|cts)$/u.test(target.fileName)) {
         reject('package dependency must resolve to TypeScript source');
       }
