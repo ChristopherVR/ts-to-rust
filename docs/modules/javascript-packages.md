@@ -253,7 +253,9 @@ Class discriminants and calls (the DOM's `nodeType`):
 
 The first remaining blocker in `sax.js` is the dictionaries with a prototype
 (`Object.create(currentNSMap)` in `appendElement`, on every element declaring a namespace),
-its only type error left. After it come the `parseHtmlSpecialContent` raw-text `closeTag`
+its only type error left. After it come the grammar's `reg` reading `arguments`
+(`Array.prototype.slice.call(arguments)`; its `this` lowers, see [Step 4](#step-4-lowering)),
+the `parseHtmlSpecialContent` raw-text `closeTag`
 regular expression built at run time from a tag name and `console.error` in the default error
 reporter.
 
