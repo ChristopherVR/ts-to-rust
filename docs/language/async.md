@@ -8,7 +8,7 @@ Async functions, async methods and async arrows passed as callbacks compile to R
 
 ## Event loop
 
-A thread-local loop with a microtask queue (promise jobs, `queueMicrotask`) and a timer queue (`setTimeout`). It runs every microtask before the next timer, as Node.js does.
+A thread-local loop with a microtask queue (promise jobs, `queueMicrotask`), a timer queue (`setTimeout`) and a queue of [host tasks](#host-tasks) (completions of host operations such as `crypto.subtle.digest`). It runs every microtask before the next timer or host task, as Node.js does.
 
 ## Promises
 
@@ -34,7 +34,11 @@ Promise jobs only run inside such a run: an async call from code that no wrapper
 
 ## Timers
 
-Delays use a virtual clock: when only timers are left, the clock jumps to the earliest one. Timers run in (due time, creation order) order, with Node's delay coercion (anything outside 1..2^31-1 ms becomes 1), so programs are deterministic and never sleep. Host operations (a later milestone) can complete as further macrotasks on this loop.
+Delays use a virtual clock: when only timers are left, the clock jumps to the earliest one. Timers run in (due time, creation order) order, with Node's delay coercion (anything outside 1..2^31-1 ms becomes 1), so programs are deterministic and never sleep.
+
+## Host tasks
+
+Host operations ([Host APIs](host-apis.md), such as `crypto.subtle.digest`) complete as host tasks, macrotasks of this loop: when no microtask is left, timers already due run first, then host tasks in the order their operations started (waiting for one that runs on another thread to finish), and only then does the virtual clock move to the next timer.
 
 ## Unhandled rejections and uncaught errors
 
@@ -58,10 +62,10 @@ Rejection reasons are `new Error(..)` (and the other built-in errors), caught er
 Async arrows and promise callbacks run later, so they own copies of the locals they use. That is exact only when nothing changes those locals:
 
 - capturing a local that is assigned or changed in place anywhere in the function, a function value, or borrowed bytes fails at conversion;
-- an async call copies an array, dictionary, Map, Set or record argument, so it must be fresh, module data or a local nothing changes (not a field read, or a parameter of a synchronous function);
+- an async call copies an array, dictionary, Map, Set, record or typed array argument, so it must be fresh, module data or a local nothing changes (not a field read, or a parameter of a synchronous function);
 - an awaited collection cannot change in place;
 - an async function cannot change a parameter in place.
 
 ## Not supported
 
-Failing at conversion: async generators and `for await`; awaiting, returning or resolving with thenables that are not native promises; `Promise.allSettled`; async function values other than callbacks; `setInterval`, `clearTimeout`, `setImmediate` and `process.nextTick`; and everything that needs the host platform layer (`fetch`, workers, `DecompressionStream`/`CompressionStream`, `crypto.subtle`, streams and the like), which is a later milestone.
+Failing at conversion: async generators and `for await`; awaiting, returning or resolving with thenables that are not native promises; `Promise.allSettled`; async function values other than callbacks; `setInterval`, `clearTimeout`, `setImmediate` and `process.nextTick`; and the host APIs the [host platform layer](host-apis.md) does not provide yet (`fetch`, workers, `DecompressionStream`/`CompressionStream`, streams and the like).

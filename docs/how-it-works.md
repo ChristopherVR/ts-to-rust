@@ -18,7 +18,7 @@ flowchart LR
     T -->|"JSON IR (version 1, stdin)"| E["native/ emitter<br/>ts-to-rust-emit"]
     E -->|"Rust source (stdout)"| Out["entry.rs<br/>+ embedded runtimes"]
     Interop -.->|"bundled JS + QuickJS boundary"| Out
-    Out -.->|"interop only"| Deps["entry.deps.toml"]
+    Out -.->|"host APIs, interop"| Deps["entry.deps.toml"]
     G["ts-to-rust-graph<br/>(Tree-sitter, no Node)"] -->|"scalar subset"| Out
 ```
 
@@ -30,7 +30,7 @@ The IR is limited to 16 MiB and the emitter to 120 seconds per call. Without `--
 
 ## Embedded runtimes
 
-The generated module is self-contained: the parts of the runtime a program uses are emitted into it as private submodules, so the output needs no crate besides `std` (interop mode adds `rquickjs`). Among them:
+The generated module is self-contained: the parts of the runtime a program uses are emitted into it as private submodules, so the output needs no crate besides `std` (host APIs such as Web Crypto add vetted crates, and interop mode adds `rquickjs`; see [Cargo dependencies](generated-code.md#cargo-dependencies)). Among them:
 
 | Submodule | What it provides | Source |
 |---|---|---|
@@ -47,6 +47,7 @@ The generated module is self-contained: the parts of the runtime a program uses 
 | `__tsr_date` | `Date` objects with V8's UTC semantics and ISO parsing | `native/src/date.rs` |
 | `__tsr_func` | Owned function values (`Func`) and shared cells (`Cell`) | `native/src/emitter.rs` |
 | `__tsr_js` | The QuickJS interop runtime (interop mode only) | `native/src/emitter/interop_runtime.rs` |
+| `__tsr_host_*` | The host platform layer: `atob`/`btoa`, Web Crypto, ... ([Host APIs](language/host-apis.md)) | `native/src/host/*.rs` |
 
 Only the runtime parts a program uses are emitted, and within them only the helpers it calls (each runtime file marks its helpers with `@helper` comments).
 

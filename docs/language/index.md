@@ -21,5 +21,6 @@ These pages list every TypeScript construct the compiler supports, how each one 
 | `async`/`await`, promises, timers, exact job order | [Async functions and promises](async.md) |
 | `Date` objects, UTC getters and setters, ISO parsing | [Dates](dates.md) |
 | Generators, `yield`, `for...of` over iterators, `return()` and `finally`, `Iterable` | [Generators and iteration](generators.md) |
+| `atob`/`btoa`, `structuredClone`, Web Crypto (`crypto.getRandomValues`, `crypto.subtle`) | [Host APIs](host-apis.md) |
 
 Imports and packages are covered under [Modules and packages](../modules/index.md).

@@ -59,7 +59,7 @@ export default defineConfig({
           { text: 'Async functions and promises', link: '/language/async' },
           { text: 'Dates', link: '/language/dates' },
           { text: 'Generators and iteration', link: '/language/generators' },
-          // { text: 'Host APIs', link: '/language/host-apis' },
+          { text: 'Host APIs', link: '/language/host-apis' },
         ],
       },
       {

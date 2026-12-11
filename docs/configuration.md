@@ -30,7 +30,7 @@ node bin/ts-to-rust.mjs [--project tsconfig.json] [--emitter path] [--allow-pack
 
 Package names must be exact names (`name` or `@scope/name`), not import subpaths.
 
-**Output.** On success the Rust module is written atomically (to a temporary file beside it, then renamed). In interop mode, when the generated module needs `rquickjs`, the compiler also writes `<output>.deps.toml` (for `entry.rs`, `entry.deps.toml`); when it does not, a stale `.deps.toml` beside the output is removed.
+**Output.** On success the Rust module is written atomically (to a temporary file beside it, then renamed). When the generated module needs crates (host APIs such as Web Crypto, or `rquickjs` in interop mode), the compiler also writes `<output>.deps.toml` (for `entry.rs`, `entry.deps.toml`) listing them with exact versions; when it does not, a stale `.deps.toml` beside the output is removed. See [Cargo dependencies](generated-code.md#cargo-dependencies).
 
 **Errors.** Any failure (bad arguments, a TypeScript diagnostic, an unsupported construct, an emitter error) prints the message to standard error and exits with status 1. Previous output is left unchanged.
 

@@ -48,4 +48,4 @@ Interop fails closed at compile time with the reason: boundary types the boundar
 
 Interop trades the compiled lane's guarantees for coverage: the package runs unmodified with JavaScript semantics, but in an interpreter (slower than compiled code), with a C dependency, copying data at every crossing, and type errors that the compiled lane finds at compile time surface at run time at the boundary. Compiling from source gives native code with no engine and no copies, for the subset of JavaScript the compiler supports.
 
-See [Generated code and embedding](../generated-code.md#interop-dependencies) for adding the dependency to a crate, and the [FAQ](../faq.md) for when to choose interop over compiling from source.
+See [Generated code and embedding](../generated-code.md#cargo-dependencies) for adding the dependency to a crate, and the [FAQ](../faq.md) for when to choose interop over compiling from source.
