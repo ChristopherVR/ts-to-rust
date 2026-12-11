@@ -6781,6 +6781,10 @@ fn is_fresh(value: &Expr) -> bool {
     matches!(
         value,
         Expr::Copy { .. }
+    // `c ? a : b` of two fresh values is one of them.
+    if let Expr::Conditional { yes, no, .. } = value {
+        return is_fresh(yes) && is_fresh(no);
+    }
             | Expr::ArrayFill { .. }
             | Expr::ArrayRange { .. }
             | Expr::ArrayCallback { .. }
@@ -6812,6 +6816,8 @@ fn is_fresh(value: &Expr) -> bool {
     )
 }
 
+            // A call that never returns gives no value at all.
+            | Expr::Diverge { .. }
 /// Whether every path through the body's last statement returns, through if/else only.
 fn returns_in_tail(body: &[Stmt]) -> bool {
     match body.last() {

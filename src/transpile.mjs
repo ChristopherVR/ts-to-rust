@@ -1249,7 +1249,8 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
       const element = checker.getTypeArguments(defined)[0];
       return element && !ownedType(element) ? `${name} (element ${unsupportedType(element, depth + 1)})` : name;
     }
-    if (!(defined.flags & ts.TypeFlags.Object) || defined.getCallSignatures().length) return name;
+    if (!(defined.flags & ts.TypeFlags.Object)) return name;
+    if (defined.getCallSignatures().length) return `${name}${unsupportedSignature(defined, depth)}`;
     // A Map or Set names its unsupported key or value rather than its first method.
     if (COLLECTIONS.has(defined.symbol?.name) && defined.symbol.declarations?.every(decl => isDefaultLibrary(decl.getSourceFile()))) {
       const [key, value] = checker.getTypeArguments(defined);
@@ -1257,17 +1258,45 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
       return value && !ownedType(value) ? `${name} (value ${unsupportedType(value, depth + 1)})` : name;
     }
     for (const property of checker.getPropertiesOfType(defined)) {
-      if (property.flags & (ts.SymbolFlags.Method | ts.SymbolFlags.Accessor)) return `${name} (method ${property.name})`;
+      if (property.flags & ts.SymbolFlags.Accessor) return `${name} (accessor ${property.name})`;
       const field = checker.getTypeOfSymbol(property);
-      const lowered = ownedType(field);
+      const method = property.flags & ts.SymbolFlags.Method;
+      let lowered = ownedType(field);
+      // A function-valued field or method member holds an owned function value.
+      if (lowered && !(ts.getObjectFlags(defined) & ts.ObjectFlags.Mapped)) lowered = toFunc(lowered);
       if (!lowered || lowered === 'bytes' || lowered === 'dataview' || hasFn(lowered)) {
-        return `${name} (field ${property.name}: ${unsupportedType(field, depth + 1)})`;
+        return `${name} (${method ? 'method' : 'field'} ${property.name}: ${unsupportedType(field, depth + 1)})`;
       }
     }
     return name;
   }
 
   // Whether a checked type admits `undefined` or `null`.
+  // Why a function type has no compiler type: its first parameter or result without one.
+  function unsupportedSignature(type, depth) {
+    const signatures = type.getCallSignatures();
+    if (signatures.length !== 1) return ' (overloads)';
+    const [signature] = signatures;
+    if (signature.typeParameters?.length) return ' (generic)';
+    for (const param of signature.parameters) {
+      const declaration = param.valueDeclaration;
+      if (declaration && ts.isParameter(declaration) && (declaration.dotDotDotToken || declaration.questionToken || declaration.initializer)) {
+        return ` (parameter ${param.name}: optional, defaulted and rest parameters of function values are unsupported)`;
+      }
+      const paramType = checker.getTypeOfSymbol(param);
+      const value = valueType(paramType);
+      if (!value || value === 'void') return ` (parameter ${param.name}: ${unsupportedType(paramType, depth + 1)})`;
+      if (hasFn(value)) return ` (parameter ${param.name}: function values taking functions are unsupported)`;
+    }
+    const returned = checker.getReturnTypeOfSignature(signature);
+    const result = returned.flags & ts.TypeFlags.Void ? 'void' : ownedType(returned);
+    if (!result || result === 'bytes' || result === 'dataview') return ` (result ${unsupportedType(returned, depth + 1)})`;
+    if (hasFn(result)) return ' (result: function values returning functions are unsupported)';
+    const fn = functionType(type);
+    if (fn && !toFunc(fn)) return ' (an owned function value cannot change a parameter in place)';
+    return '';
+  }
+
   function mayBeEmpty(type) {
     const empty = ts.TypeFlags.Undefined | ts.TypeFlags.Null;
     return Boolean(type.flags & empty) || (type.isUnion() && type.types.some(part => part.flags & empty));
@@ -2306,8 +2335,9 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
       }
       if (typedOf(input.type)) {
         const length = { kind: 'arraylength', input: input.ir };
-        return { type: 'f64', ir: ['u8', 'view'].includes(typedOf(input.type)) ? length
-          : { kind: 'binary', op: '*', left: length, right: { kind: 'literal', type: 'f64', value: '4' } } };
+        const size = { u8: 1, view: 1, i8: 1, u16: 2, i16: 2, u32: 4, i32: 4 }[typedOf(input.type)];
+        return { type: 'f64', ir: size === 1 ? length
+          : { kind: 'binary', op: '*', left: length, right: { kind: 'literal', type: 'f64', value: String(size) } } };
       }
     }
     if (ts.isIdentifier(node) && (node.text === 'NaN' || node.text === 'Infinity') && builtin(node)) {
@@ -5384,8 +5414,18 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
         if (ts.isAwaitExpression(init) && expr.ir.kind === 'await' && pushedArrays.has(checker.getSymbolAtLocation(decl.name))) {
           fail(decl, 'an awaited array, dictionary, Map or Set cannot change (every await of the promise shares it in JavaScript); copy it');
         }
-        if (!ts.isArrayLiteralExpression(init) && !ts.isObjectLiteralExpression(init) && !ts.isCallExpression(init)
-            && !ts.isNewExpression(init) && !(ts.isAwaitExpression(init) && expr.ir.kind === 'await')
+        // A fresh value: a literal, `new` collection or call result, also chosen by a
+        // conditional or `??`/`||` whose every operand is fresh (`c ? group(a) : new Uint8Array()`).
+        const fresh = node => {
+          node = stripAssertions(node);
+          if (ts.isConditionalExpression(node)) return fresh(node.whenTrue) && fresh(node.whenFalse);
+          if (ts.isBinaryExpression(node) && [K.QuestionQuestionToken, K.BarBarToken].includes(node.operatorToken.kind)) {
+            return fresh(node.left) && fresh(node.right);
+          }
+          return ts.isArrayLiteralExpression(node) || ts.isObjectLiteralExpression(node) || ts.isCallExpression(node)
+            || ts.isNewExpression(node);
+        };
+        if (!fresh(init) && !(ts.isAwaitExpression(init) && expr.ir.kind === 'await')
             && !writtenBack(decl, init, locals)) {
           fail(decl, 'an array, dictionary, Map or Set local must own a fresh literal, new collection or call result; aliasing is unsupported');
         }
@@ -7869,7 +7909,7 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
           value: { kind: 'cellnew', value: { kind: 'variable', name: entry.name } } });
         return;
       }
-      if (!local || fn.defaults[index] || isCollection(local.type) || hasFn(local.type)) return;
+      if (!local || isCollection(local.type) || hasFn(local.type)) return;
       let assigned = false;
       (function scan(node) {
         if (ts.isBinaryExpression(node) && ts.isAssignmentOperator(node.operatorToken.kind) && ts.isIdentifier(stripParens(node.left))

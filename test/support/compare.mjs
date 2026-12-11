@@ -40,9 +40,11 @@ export function success({ status, stdout, stderr }) {
 
 // Each name is an exported `(): string` function. Results must match Node's exactly, and the
 // generated Rust must build warning-free under strict Clippy.
-export async function compareStrings(t, source, names) {
+// `modules` maps further file names to their source, for programs of several modules.
+export async function compareStrings(t, source, names, modules = {}) {
   const { root, run, write, compile } = workspace(t);
   write('entry.ts', source);
+  for (const [path, text] of Object.entries(modules)) write(path, text);
   await build({ absWorkingDir: root, entryPoints: ['entry.ts'], outfile: 'bundle.cjs',
     bundle: true, platform: 'node', format: 'cjs', logLevel: 'silent' });
   const js = require(join(root, 'bundle.cjs'));

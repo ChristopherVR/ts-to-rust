@@ -5,8 +5,23 @@ import { rejects } from './support/compare.mjs';
 test('unsupported Map and Set types name their key or value', async t => {
   await rejects(t, [
     ['a value', 'const M = new Map<number, TextDecoder>();\nexport function f(): number { return M.size; }',
-      /Map<number, TextDecoder> \(value TextDecoder \(method decode\)\)/u],
+      /Map<number, TextDecoder> \(value TextDecoder \(method decode: .*\(parameter input: optional, defaulted and rest parameters of function values are unsupported\)/u],
     ['a key', 'export function f(s: Set<object>): number { return s.size; }',
       /Set<object> \(key object: only numbers, strings and booleans\)/u],
+  ]);
+});
+
+// An unsupported object type names the member that fails and why, down to the parameter or
+// result of a method.
+test('unsupported object types name the failing member', async t => {
+  await rejects(t, [
+    ['a method parameter', 'export interface Store { size: number; find(path: string | readonly string[]): number }\n'
+      + 'export function f(s: Store): number { return s.size; }',
+      /Store \(method find: \(path: string \| readonly string\[\]\) => number \(parameter path: string \| readonly string\[\]\)\)/u],
+    ['a method result', 'export interface Store { size: number; open(): WeakMap<object, number> }\n'
+      + 'export function f(s: Store): number { return s.size; }',
+      /Store \(method open: \(\) => WeakMap<object, number> \(result WeakMap<object, number>/u],
+    ['an accessor', 'export interface Store { get size(): number }\nexport function f(s: Store): number { return s.size; }',
+      /Store \(accessor size\)/u],
   ]);
 });

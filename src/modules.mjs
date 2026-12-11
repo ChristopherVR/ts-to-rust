@@ -189,7 +189,12 @@ export function discoverModules(source, program, project, allowPackages, fail, c
         continue;
       } else if (ts.isImportDeclaration(statement)) {
         const clause = statement.importClause;
-        if (clause?.isTypeOnly) continue;
+        if (clause?.isTypeOnly) {
+          // A class imported as a type only (`import type { C }`) still needs its module: values
+          // of the type are instances whose methods and accessors are compiled there.
+          if (importsClass(clause)) visitDependency(statement.moduleSpecifier, statement);
+          continue;
+        }
         if (!clause?.namedBindings || clause.name || statement.attributes) {
           fail(statement, 'default imports, module attributes, and side-effect-only imports are unsupported');
         }
@@ -209,6 +214,16 @@ export function discoverModules(source, program, project, allowPackages, fail, c
     }
     pending.delete(module);
     stack.pop();
+  }
+
+  function importsClass(clause) {
+    const bindings = clause.namedBindings;
+    if (!bindings || !ts.isNamedImports(bindings)) return false;
+    return bindings.elements.some(element => {
+      const symbol = checker.getSymbolAtLocation(element.name);
+      const target = symbol && symbol.flags & ts.SymbolFlags.Alias ? checker.getAliasedSymbol(symbol) : symbol;
+      return Boolean(target && target.flags & ts.SymbolFlags.Class);
+    });
   }
 
   visit(source);
