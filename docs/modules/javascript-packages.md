@@ -155,7 +155,107 @@ Its whole module initialization evaluates at compile time (a test compares the e
 
 `DOMParser` does not compile yet. Inference now gets through its constructor: a function value stored in a property (`this.assign = options.assign || conventions.assign`) is called through it (`this.assign(...)` flows the arguments to the functions the property holds); a property that only ever holds one constructor (`this.domHandler = options.domHandler || DOMHandler`) is not stored, and `new this.domHandler(...)` names the class; `f.apply(this, arguments)` in a strict-mode function whose every call passes one argument per parameter, with no parameter assigned before it, is `f(a, b, c)`; and a shared dictionary kind created in several modules is declared once and imported by the others.
 
-The first remaining blocker is the SAX parser's `parseStack`, an array holding both a plain record (`{ currentNSMap }`) and `ElementAttributes` instances; after it, the parser builds regular expressions at run time (`g.reg(...)`, `new RegExp(source, flags)`), which only literal regexes support today. Compiled together with a program, the first construct that fails is the grammar's `reg`: its `this` lowers (see [Step 4](#step-4-lowering)), but it reads `arguments`.
+For the SAX parser:
+
+- A record literal stored with instances of a class (`parseStack` holds `{ currentNSMap }` and
+  `ElementAttributes`) is an instance of that class, built by a generated factory, when nothing
+  can tell the difference: the class's constructor only assigns literal defaults, nothing
+  observes the record (`instanceof`, `in`, `for...in`, a built-in call), and every read of it is
+  of a field it sets or of a property a fresh instance lacks.
+- A local holding `false` or an object (`end > 0 && re.exec(text)`) is a nullable object when
+  only its truth is observed: every read is a truth test, flows into another such local, or is
+  narrowed past `false`; its `false` sources (a `false` literal, the left of `&&`) lower to
+  `null`.
+- Regular expressions built at run time from values known at compile time (`g.reg('^',
+  g.QName_group, g.S_OPT, '$')`, `new RegExp(re.source, re.flags + 'm')`) are evaluated at
+  compile time on the load-time heap and lower as regular expression literals (both make a
+  fresh object per evaluation). The evaluation may not change load-time state; it reads module
+  bindings no function assigns, regular expressions only through `source` and flags, and the
+  exports of modules that run-time code only reads (calling through them only functions without
+  `this`). Locals it reads are single-assignment, read after their declaration; a parameter of
+  a nested function that only receives arguments that fold folds once per argument, selected
+  by the argument's `source` and `flags`.
+
+- `for (k in x)` over a local that may be `null` or `undefined` is guarded by `x != null` (it
+  runs no iteration then), and inside the loop reads of `x` the body leaves alone are neither.
+- A match's capture groups other than `[0]` are `string | undefined` (a group may not take
+  part). An accessor that overrides a `T | null | undefined` property may have a getter of
+  `T | null`.
+
+Class discriminants and calls (the DOM's `nodeType`):
+
+- A property every class of a hierarchy gets from a primitive prototype constant (or lacks),
+  that no run-time code writes (no assignment to that name in a function, no run-time
+  `Object.defineProperty`, `Object.assign` or `Reflect`), tells the classes apart:
+  `x.nodeType === TEXT_NODE` (with a literal, a module binding no function assigns, or a
+  property of one, such as `Node.ELEMENT_NODE`) narrows `x` to the classes whose constant
+  matches. The lowering adds `&& x instanceof Text` (`|| !(x instanceof Text)` for `!==`),
+  which cannot fail where the comparison holds, so the checker narrows too, and a function
+  `return node && node.nodeType === ELEMENT_NODE` whose result is a boolean is a type
+  predicate (`node is Element`).
+- A call of a function value with more arguments than any function it may call declares
+  leaves out the extra arguments when evaluating them has no effect (names, literals and
+  reads of properties no class accessor serves); one with fewer passes the missing ones as
+  `undefined`, as does a call of a nested function declaration (unless a callee reads
+  `arguments`).
+- A field read that inference proves assigned but whose field also stores `null` asserts
+  only `undefined` away (`(x.f as T | null)`), except as the receiver of a member read.
+- `a.indexOf(x)`, `lastIndexOf` and `includes` with an `x` that may be `null` or `undefined`
+  where no element can be either find nothing then: `(x == null ? -1 : a.indexOf(x))`.
+- An `if` whose condition has no effect and cannot throw (names, literals, `typeof`, `!`,
+  `&&`, `||`, strict comparisons) and whose other branch inference proves unreachable lowers
+  to the live branch's statements, so the checker sees they always run.
+- A statement that always reads a member of a local or property path (`doc.documentElement`
+  in an `if` condition, outside `&&` / `||` / `?:` branches) narrows later reads of it in the
+  same block past `null` and `undefined` (reading the member would have thrown), and the
+  lowered read asserts it. Nothing in between may change it: no assignment, and for a
+  property no code that could run anything else (a call, `new`, a tagged template, `delete`,
+  an element access or an accessor). An `if` without `else` whose branch never completes (it
+  ends abruptly, or calls only functions that always throw) contributes only its condition.
+- A local that a nested function assigns is read at its declared type everywhere
+  (`(o as T | null)`, and in Rust its cell's value is not unwrapped): TypeScript's narrowing
+  ignores that a call in between may run that function.
+- A `var` read outside the block that declares it (`tagStart`, assigned at the top of a `try`
+  block and read after its `catch`) is not `undefined` there when a definite-assignment
+  analysis of its function proves every path to every such read assigns it. A `catch` clause
+  starts in the state of the first point of its `try` block that may throw; names, literals,
+  operators on primitives, and `length` or the non-throwing methods of a string (`indexOf`,
+  `charAt`, `substring`, ...) with primitive arguments cannot throw. Reads in closures,
+  labelled statements and `try` with `finally` are not analysed (the `var` stays possibly
+  `undefined`). The lowered declaration starts with a placeholder (`= 0`) no read observes.
+- A function whose body ends in `while (true)` / `for (;;)` that no `break` leaves, or in a
+  `switch` with a `default` whose last clause ends abruptly and that no `break` leaves, has no
+  implicit `undefined` result; nor does the checker's `void` for calls of functions that only
+  throw count as one. `return f()` of a function that never returns lowers to the call alone,
+  and `while (true)` lowers to Rust's `loop`.
+- A dictionary read `d[k]` (plain names, a string key) that is the whole value of the first
+  statement under `if (hasOwn(d, k))` is present: `Object.prototype.hasOwnProperty.call(d, k)`,
+  `Object.hasOwn(d, k)`, or a call of a function that only returns one of them over its
+  parameters. (`k in d` also sees inherited keys and does not count.)
+
+- A named group of a match (`m.groups.name`) is `string | undefined` (`undefined` when the
+  group did not take part), so testing it against `undefined` is not folded. A dictionary
+  read under an own-key test asserts presence only when no value the dictionary stores is
+  `undefined`. The keys a record lacks when records of different shapes meet in one
+  dictionary (the XML and HTML entity maps) are absent, not stored `undefined`, so they do not
+  count; a record that flows where another does (the same parameter) shares its stored values.
+- An update as a statement (`o.f++`, `--this.f`, a `for` incrementor) of a field holding a
+  number or `undefined` lowers to `o.f = (o.f ?? NaN) + 1`: JavaScript converts `undefined` to
+  `NaN`, and the update's one Get and one Set are kept. The receiver must be a name no closure
+  assigns or `this`.
+- `s.match(re)` where `re` is a name or property path whose value folds at compile time to
+  regular expressions without the `g` flag (`g.PI` of the grammar module) is `re.exec(s)`:
+  String.prototype.match runs RegExpExec then, so the result is an exec array (with `index`).
+  Other `match` calls keep the checker's `RegExpMatchArray`.
+- A catch binding narrowed by `e instanceof C` (a class extending Error) holds an instance of
+  `C`, so it may be passed on (`fatalError(message, e)` stores it as a `cause`). A `try`
+  whose block and `catch` block (or whose `finally`) end abruptly ends abruptly.
+
+The first remaining blocker in `sax.js` is the dictionaries with a prototype
+(`Object.create(currentNSMap)` in `appendElement`, on every element declaring a namespace),
+its only type error left. After it come the `parseHtmlSpecialContent` raw-text `closeTag`
+regular expression built at run time from a tag name and `console.error` in the default error
+reporter.
 
 ## Constructs added for xmldom
 
