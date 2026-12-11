@@ -1,0 +1,76 @@
+---
+title: Values and control flow
+parent: Language support
+nav_order: 1
+---
+
+# Values and control flow
+{: .no_toc }
+
+1. TOC
+{:toc}
+
+## Locals and statements
+
+- Local scalar constants and mutable bindings, assignment, standalone prefix and postfix numeric increments and decrements, conditional branches, `while` loops, `do...while` (also with an assignment in the condition), C-style `for` loops, unlabelled `break`/`continue`, explicit returns, scalar operators, and calls to the module's functions.
+- An increment or decrement must update a mutable numeric local and cannot supply a value to another expression (class fields are the exception: `object.n++` of a number field works as a value, see [Classes](classes.md)).
+- A `for` initializer declares locals or assigns existing ones, and its update is a comma list of such standalone updates; `continue` still runs the update, as in JavaScript.
+- Generated loops use labels only when the body needs them, so they build with warnings denied.
+- Chained assignments `a = b = v` (`v` evaluated once) and `const x = (o.f = v)`.
+- `let x: T;` without an initializer declares a number, boolean, string or record local that TypeScript proves is assigned before it is read (a Rust `let mut x: T;`); when `T` admits `undefined` it starts as `undefined`. Collections and function values still need an initializer.
+- A local that code decided away never reads is bound to `_`.
+- Discriminated unions (told apart by a string, number or boolean literal property, such as `ok: true` / `ok: false`) and `switch` statements (without fall-through), including `switch` over an optional number.
+- `for (const key in dict)` visits the keys present when the loop starts, in JavaScript's order, skipping a key deleted before the loop reaches it. `index in list` of an array-like class tests its index storage.
+
+Labelled loop control (`break label`, `continue label`) is not supported.
+
+## Conditions and truthiness
+
+- `if`, `while`, `for` and `?:` conditions and the operands of `!`, plus `&&` and `||` when their result is only tested, accept numbers, strings and optional numbers and strings using ECMAScript ToBoolean (zero, negative zero, NaN, the empty string and a missing element are false).
+- As values, `a || b` and `a && b` of two numbers or two strings give the deciding operand (the right side runs only when needed), as in JavaScript.
+- `a || b` where `a` is a pure read that may be empty (`T | undefined`, `T | null | undefined`) gives `a` when it is truthy, else `b`, converted to the expression's checked type (`options || {}`); `a && b` of a pure optional object read gives `b` when `a` is set, else `a`'s empty value.
+- `a && f();` and `a || f();` as statements are `if`s.
+- `(test && 'text') || ... || fallback` chains of non-empty string literals choose between the literals. `(test && a) || b` and `a && b` of possibly empty objects are supported.
+- Testing a function value is `true`; testing an `undefined`-only or `null`-only value is `false`.
+- Values never coerce elsewhere: `||` between different types, arithmetic on booleans, and arrays or byte views as conditions are rejected.
+
+## Equality
+
+- `===` and `!==` compare as JavaScript does.
+- `==` and `!=` between a number, string or boolean and a value of the same kind or an empty one are `===` and `!==` (no conversion applies).
+
+## Unions of primitives
+
+Unions of primitive kinds (`number | string`, `number | boolean`, `boolean | string`, all three, each also optional) are Rust enums: `typeof` narrows them exactly, `===` compares kind and value as JavaScript does (`1 !== '1'`, `NaN !== NaN`), and `String()`, template literals and truthiness follow the member held.
+
+## `null` and `undefined`
+
+- `T | null` and `T | undefined` are a Rust `Option<T>` (the checked type says which empty value `None` is).
+- `T | null | undefined` (a number, string, boolean or class instance) is `Option<Option<T>>`, which keeps them apart: `None` is `undefined` and `Some(None)` is `null`. Values of `T`, `T | null`, `T | undefined`, `null` and `undefined` flow into it (parameters, locals, results, fields).
+- `=== null`, `=== undefined`, `== null` (either), their negations, `===` with another value (also `null` against `undefined`, which differ), truthiness, `typeof` (`"object"` for `null`), `String(x)` and `+` (`"null"` or `"undefined"`), and non-null assertions follow JavaScript.
+- Where TypeScript narrows such a value (after `if (x === null) return;`, a local or field read is `T | undefined`), the read is the narrower value. `x !== null` of a value TypeScript already proved defined is constant.
+- Arrays and other collections of `T | null | undefined` values are unsupported (but see the arrays of `T | undefined` used by [compiled packages](../modules/javascript-packages.md#constructs-added-for-xmldom)).
+- A parameter or local typed `undefined` alone is Rust's `()`: nothing is stored, and reads are `undefined`. A value typed `null` alone (a record field only ever `null`) is `()` too and reads `null`; a trailing `undefined`-only parameter may be omitted.
+- Optional values support `??`, `=== undefined` / `!== undefined`, truthiness, and TypeScript flow narrowing: once the checker proves a local declared as `T | undefined` is defined at a use, the compiler unwraps it there.
+
+### Non-null assertions
+
+A non-null assertion (`xs[i]!`, `bytes[i]!`) unwraps; where JavaScript would continue with `undefined`, the native code panics instead. (In [packages compiled from JavaScript](../modules/javascript-packages.md#step-4-lowering), a property access whose receiver may be empty is lowered with such an assertion, `list.head!.value`: JavaScript throws a `TypeError` there, and the native code panics.) A catch clause could observe that difference, so a non-null assertion inside a `try` block with a `catch` fails at conversion.
+
+## Optional chains
+
+Optional chains (`a?.b.c`, `a?.[i]`, `a?.m()`) test their base once. `String(x)` of an optional string, number or boolean gives `"undefined"` when the value is missing.
+
+## Symbols
+
+`symbol` values are ids from a counter, compared by identity: `Symbol()` (no description or a string literal one; a module constant is created once), `===`, `typeof` (`"symbol"`). Descriptions, conversions, `Symbol.for` and well-known symbols are unsupported.
+
+## Host feature detection
+
+Compiled code runs without a JavaScript host, so `globalThis` holds only the ECMAScript built-ins:
+
+- `typeof globalThis` is `'object'`.
+- `typeof globalThis.crypto` (any global that is not an ECMAScript built-in, such as `process`, `window`, `document`, `fetch` or `Blob`), or an optional chain from it (`typeof globalThis.crypto?.subtle`), is `'undefined'`, so such checks fold to constants and the host branch is removed.
+- A property of an ECMAScript built-in global that TypeScript's `lib.es*` files do not declare (`Error.captureStackTrace`, a V8 extension) reads `undefined`; an `if` testing it is `if (false)`.
+
+This differs from Node and browsers, which have those globals: code that would use them takes its fallback path. A read that would throw (`globalThis.crypto.subtle` without `?.`) is not folded.

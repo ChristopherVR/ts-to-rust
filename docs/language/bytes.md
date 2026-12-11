@@ -1,0 +1,86 @@
+---
+title: Bytes and binary data
+parent: Language support
+nav_order: 5
+---
+
+# Bytes and binary data
+{: .no_toc }
+
+1. TOC
+{:toc}
+
+## Borrowed `Uint8Array` parameters
+
+Required parameters typed as the built-in `Uint8Array` (also `Uint8Array | Uint8ClampedArray` and `Uint8Array | ArrayBuffer`: compiled code only makes `Uint8Array`s) accept Rust byte slices (`&[u8]`).
+
+- Supported: read-only length, numeric indexing, relative read-only subarray windows, and fixed-position `const` destructuring of a byte binding.
+- Missing bytes compare as JavaScript `undefined` against numeric values or other byte reads, and work with numeric `??` defaults.
+- Inputs are plain byte sequences, without JavaScript subclassing, custom iteration, resizing or detachment.
+- Identity and returning borrowed byte arrays are unsupported.
+
+## Owned typed arrays
+
+`Uint8Array` locals, results and record fields, and `Uint32Array`/`Int32Array` parameters, locals and results are Rust `Vec<u8>`/`Vec<u32>`/`Vec<i32>`. Supported:
+
+- `new Uint8Array(length | numberArray | typedArray)`. A length is ToIndex: negative lengths panic with JavaScript's RangeError message.
+- `Uint8Array.of(a, b, ...)` (also `Uint32Array.of`, `Int32Array.of`; each number converted as the array stores it).
+- `Uint8Array.from(source, mapFn?)` (also `Uint32Array.from`, `Int32Array.from`) of a number array or typed array, with `mapFn(value, index)` over an array source; each result converted as the typed array stores it.
+- `.length`, `.byteLength`, element reads (`undefined` when out of range).
+- Element writes and `x[i] = f(x[i])` with ToUint8/ToUint32/ToInt32 wrapping (writes outside the array are ignored, as in JavaScript).
+- `.set(source, offset?)` (a RangeError panic when the source does not fit), `.fill(value, start?, end?)`, `.slice` (a copy), `.subarray` (a borrowed window), `for...of` and returning.
+- `[...bytes]` and `Array.from(bytes)` of a `Uint8Array`, `Uint32Array` or `Int32Array` give a number array.
+
+### Ownership rules
+
+- A function that writes into a `Uint8Array` parameter takes `&mut Vec<u8>` and callers pass a local they own.
+- Because a subarray shares memory in JavaScript, a window of an owned array is only allowed when the array does not change afterwards in the function; an argument may read a typed array lent mutably to the same call only through a copy (`f(x, x.slice())`).
+- Owned `Uint8Array`s are also class fields (`private chunks: Uint8Array[] = []`), elements of arrays, Map and dictionary values and tuple elements; an array parameter of them (`readonly Uint8Array[]`) borrows a slice of owned arrays.
+- A value that keeps a borrowed `Uint8Array` parameter (pushing it into a field, storing it in a record) holds a copy, which is unobservable only when no other reference to those bytes survives. So every caller must pass fresh bytes (a `new` or literal, or a call result other than `subarray`, `fill`, `set`, `sort`, `reverse` or `copyWithin`, which return a view of or the receiver itself), or a local at its last use (no later use of it or of a local initialized from it, such as a `DataView` over its buffer, no closure using it, and not inside a loop it outlives). A parameter passed on as it is makes the same demand of its own callers.
+- An optional `Uint8Array` (`data?: Uint8Array`, `Uint8Array | undefined`) is owned and passed by value, like other optional collections.
+- A `const` local bound to a typed array read from a record owns a copy; see [Records](records.md#records).
+
+### `ArrayBuffer`
+
+`ArrayBuffer | Uint8Array` is a `Uint8Array`: compiled code has no `ArrayBuffer` values (`bytes.buffer` is only accepted inside the `DataView` idioms), so `x instanceof Uint8Array` of such a value is `true`, `x instanceof ArrayBuffer` is `false`, and the conditional `x instanceof Uint8Array ? x : new Uint8Array(x)` is `x`.
+
+### Not supported
+
+Typed arrays over shared buffers (`new Uint8Array(buffer, offset)`), `sort`/`reverse`/`copyWithin` on typed arrays and aliasing a typed array fail at conversion. Operations that panic on a RangeError fail at conversion inside a `try` block with a `catch` clause.
+
+## `DataView`
+
+### Over owned bytes
+
+`new DataView(bytes.buffer)` over an owned `Uint8Array` supports, through a `const` view or inline:
+
+- integer reads and writes (`setUint8`...`setInt32`, `setBigUint64`/`setBigInt64`);
+- float reads and writes (`getFloat32`/`getFloat64`, `setFloat32`/`setFloat64`; a float32 write rounds to nearest, ties to even).
+
+Returning such a view returns the bytes. Writing NaN through a float setter panics: V8 writes whatever NaN payload its arithmetic produced, which compiled code cannot reproduce.
+
+### Borrowed views
+
+Built-in `DataView` parameters are borrowed byte slices covering only the view's visible bytes. A checked constructor also accepts the exact idiom `new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength)` for one `Uint8Array` binding.
+
+- Signed/unsigned 8-, 16- and 32-bit integer reads support numeric offsets and little-endian flags (default big endian).
+- Out-of-window reads return a typed error. A module with these reads uses a shared `ReadError` for propagated range and strict text decode errors.
+- Arbitrary `ArrayBuffer` construction, `DataView` writes over borrowed bytes, floating-point and BigInt reads of borrowed views, and view identity are not supported.
+
+In a module with a `try` statement, `DataView` range errors are catchable, with JavaScript's names and messages (see [Errors](errors.md#built-in-rangeerrors)).
+
+## Text encoding
+
+### `TextEncoder`
+
+`new TextEncoder().encode(text)` (inline or through a `TextEncoder` constant) returns UTF-8 bytes with lone surrogates replaced by U+FFFD.
+
+### `TextDecoder`
+
+One-shot built-in `TextDecoder.decode(bytes)` supports replacement and fatal UTF-8, UTF-16LE and UTF-16BE with literal constructor options and optional BOM preservation.
+
+- Its input is a `Uint8Array` parameter, window or owned value (such as `Uint8Array.from(...)`).
+- Construct the decoder inline or bind it at module scope with a private `const`.
+- A function that can throw from fatal decoding, directly or through a checked call, returns Rust `Result<T, TextDecodeError>` unless the module also needs the shared `ReadError` for `DataView`. Other signatures remain infallible.
+- In a module that throws its own errors, the error is the shared `Error` (a `TypeError`); with a `try` statement in the module, its message names the encoding as in JavaScript, and fatal decoding errors are catchable.
+- Streaming is unsupported.

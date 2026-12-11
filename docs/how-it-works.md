@@ -48,6 +48,8 @@ The generated module is self-contained: the parts of the runtime a program uses 
 | `__tsr_regex` | A backtracking ECMAScript regex matcher over UTF-16 | `native/src/regex.rs` |
 | `__tsr_data_view`, `__tsr_decode_text` | `DataView` reads, `TextDecoder` | `native/src/data_view.rs`, `text_decode.rs` |
 | `__tsr_async` | Promises, microtasks, timers and the event loop | `native/src/async_runtime.rs` |
+| `__tsr_date` | `Date` objects with V8's UTC semantics and ISO parsing | `native/src/date.rs` |
+| `__tsr_func` | Owned function values (`Func`) and shared cells (`Cell`) | `native/src/emitter.rs` |
 | `__tsr_js` | The QuickJS interop runtime (interop mode only) | `native/src/emitter/interop_runtime.rs` |
 
 Only the runtime parts a program uses are emitted, and within them only the helpers it calls (each runtime file marks its helpers with `@helper` comments).
@@ -71,7 +73,8 @@ TypeScript types decide the Rust representation. The rule throughout: JavaScript
 | `Map<K, V>`, `Set<K>` | `__tsr_map` | Insertion-ordered, SameValueZero keys. |
 | Class instance | `Handle<RootTsrObject>` = `Arc<RwLock<..>>` | JavaScript identity; `===` compares identity. |
 | Function-typed parameter | `&mut dyn FnMut(..) -> R` | Borrowed closure. |
-| Stored or returned function value | `Arc<dyn Fn(..) -> Result<R, Error> + Send + Sync>` | "Owned function value". |
+| Stored or returned function value | `Func<dyn Fn(..) -> Result<R, Error> + Send + Sync>`, a newtype over `Arc` | "Owned function value". |
+| `Date` | `Arc<RwLock<f64>>` handle | Identity and a mutable time value. |
 | `Promise<T>` | `Arc<Mutex<..>>` promise handle | Driven by the embedded event loop. |
 | `throw` | `Result<T, Error>` | Callers propagate with `?`. |
 | Return type `never` | `Result<Infallible, Error>` (`!` when it cannot throw) | A call diverges. |
@@ -85,7 +88,7 @@ Arrays, records, dictionaries, `Map`s and `Set`s are **values**: a parameter bor
 
 ### Shared cells and owned functions
 
-A closure that outlives the call that created it (stored in a field, returned, or used as a value) is an **owned function value**, `Arc<dyn Fn(..) -> Result<R, Error> + Send + Sync>`. A local such a closure changes, or one assigned after the closure is made, becomes a **shared cell** (`Cell<T>`, an `Arc<Mutex<T>>`) that the function and every closure read and write in place, so `let count = 0; return () => ++count;` keeps counting. Mutable module-level state uses the same idea: a private `static` cell (`LazyLock<Handle<T>>`). See [Functions and closures](language/functions.md) and [Module data and state](language/module-data.md).
+A closure that outlives the call that created it (stored in a field, returned, or used as a value) is an **owned function value**, an `Arc<dyn Fn(..) -> Result<R, Error> + Send + Sync>` (wrapped in a `Func` newtype). A local such a closure changes, or one assigned after the closure is made, becomes a **shared cell** (`Cell<T>`, an `Arc<Mutex<T>>`) that the function and every closure read and write in place, so `let count = 0; return () => ++count;` keeps counting. Mutable module-level state uses the same idea: a private `static` cell (`LazyLock<Handle<T>>`). See [Functions and closures](language/functions.md) and [Module data and state](language/module-data.md).
 
 ### Errors as `Result`
 

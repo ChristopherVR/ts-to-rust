@@ -1,0 +1,62 @@
+---
+title: Arrays
+parent: Language support
+nav_order: 4
+---
+
+# Arrays
+{: .no_toc }
+
+1. TOC
+{:toc}
+
+## Ownership
+
+Arrays (`T[]`, `readonly T[]`, `Array<T>`, `ReadonlyArray<T>`) of supported value types, including nested arrays and records, use value ownership instead of a JavaScript heap:
+
+- Parameters borrow a read-only Rust slice (`&[T]`); locals and results own a `Vec<T>`.
+- A function that changes a parameter (with `push`, a keyed write, or by passing it on to such a function) takes `&mut`, found by a fixpoint over the call graph; callers must pass a local.
+- Exported functions copy their inputs in.
+
+JavaScript reference identity must never become observable, so aliasing a local array, keeping a copy of a shared array, changing an array while `for...of` iterates it, reassigning an array and returning a borrowed array fail at conversion. A result `a ?? b` of two fresh arrays (literals, call results, copies) is itself fresh.
+
+- `const view = items` names a collection local (or parameter) a second time: reads through either name see the same array, as in JavaScript; changing, storing or returning it through the alias fails at conversion.
+- `const row = TABLE[i]!` copies an array out of module data into a local that cannot change.
+
+## Supported operations
+
+- Array literals and spreads (`[a, ...xs]`), `.length`, destructuring.
+- Element writes `xs[i] = value` (inside the array or just past its end; other indexes would leave holes or set properties, and panic).
+- `push`, `pop` (on a local, or a parameter the function then changes), `slice`.
+- `join` of string, number and boolean arrays.
+- `includes(x)` (SameValueZero: NaN is found, `-0` equals `0`), `indexOf(x)` and `lastIndexOf(x)` (`===`) over arrays of numbers, strings and booleans (without a start index).
+- `for (const x of xs)` (also over a `Uint8Array`, and over a string by code point, as are `[...text]` and `Array.from(text)`: a surrogate pair is one element, a lone surrogate its own).
+- The callback methods `map`, `filter`, `some`, `every`, `find`, `findIndex`, `reduce`, `flatMap` and `forEach`.
+- `Array.from({ length }, (_, index) => ...)` (the element parameter must go unused) and `new Array(length).fill(value)` of numbers, booleans or strings build arrays, also in module data; invalid lengths panic with JavaScript's RangeError.
+- `[...x]` and `Array.from(x)` of arrays, Sets, Map keys or values, and typed arrays.
+
+## Sorting and reversing
+
+`sort(compare?)` and `reverse()` change the array in place and return it, so they apply to a fresh array (`[...xs].sort(...)`, a literal or a call result), or, as a statement, to a local array the function owns. Sorting a parameter or using the result of sorting a named array fails.
+
+Sorting is stable. A comparator is inlined (it may throw and use other locals, but not the array being sorted) and a NaN result counts as zero; without one, elements compare as strings by UTF-16 code units (string, number and boolean arrays only).
+
+## Element reads
+
+Index reads of number and string arrays follow `noUncheckedIndexedAccess`: `xs[i]` is a Rust `Option`, present only for an integral in-bounds index (negative zero reads index 0; NaN, fractions and infinities read nothing). Optional values support `??`, `=== undefined` / `!== undefined`, truthiness, and TypeScript flow narrowing; a non-null assertion (`xs[i]!`) unwraps and panics where JavaScript would continue with `undefined` (see [non-null assertions](control-flow.md#non-null-assertions)).
+
+With `noUncheckedIndexedAccess` off, an element or key read is typed as defined, but the compiled read still yields `undefined` past the end: it is never unwrapped on the strength of its type. Using it where a defined value is needed fails at conversion, and says so; a destructured array element without a default must then be a required tuple element.
+
+## Arrays of optional elements
+
+Arrays of `T | undefined` and `T | null | undefined` elements (such as `NodeList.filter` results in compiled packages): element reads, `pop` and `find` flatten the missing-element and stored-`undefined` cases, which read the same in JavaScript; `join` writes `null`/`undefined` as empty strings; sorting them and destructuring fail at conversion.
+
+## Arrays in fields and closures
+
+- Reading an array held in a class field copies it; see [Classes](classes.md#collections-in-fields) for when that is allowed.
+- Closures, async callbacks and stored function values have their own rules about the arrays they capture; see [Functions](functions.md) and [Async](async.md#captures).
+- Storing a capturing closure in an array fails at conversion; arrays of module functions and non-capturing arrows are `fn` pointers.
+
+## Typed arrays
+
+`Uint8Array`, `Uint32Array` and `Int32Array` are covered under [Bytes and binary data](bytes.md).

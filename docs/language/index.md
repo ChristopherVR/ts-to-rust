@@ -21,5 +21,6 @@ These pages list every TypeScript construct the compiler supports, how each one 
 | `throw`, `try`/`catch`/`finally`, error classes | [Errors and exceptions](errors.md) |
 | Exported constants, module data computed at compile time, mutable module state | [Module data and state](module-data.md) |
 | `async`/`await`, promises, timers, exact job order | [Async functions and promises](async.md) |
+| `Date` objects, UTC getters and setters, ISO parsing | [Dates](dates.md) |
 
-`Date` is not supported yet: its methods have no lowering and fail at conversion. Imports and packages are covered under [Modules and packages](../modules/index.md).
+Imports and packages are covered under [Modules and packages](../modules/index.md).

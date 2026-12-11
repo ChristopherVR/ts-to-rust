@@ -3,7 +3,15 @@ title: Native frontend and discovery
 nav_order: 8
 ---
 
-# Native TypeScript project discovery
+# Native frontend and discovery
+{: .no_toc }
+
+1. TOC
+{:toc}
+
+`ts-to-rust-graph` is a standalone Rust binary (`native/src/project_graph_main.rs`, `native/src/project_graph/`). It has two modes: project discovery (`--report`) and scalar compilation of a checked entry (`--entry`). Neither needs Node. See the [configuration reference](configuration.md#ts-to-rust-graph) for its flags and exit codes.
+
+## Project discovery
 
 The compiler offers a Rust executable for inspecting a TypeScript project's source
 graph without Node. It uses the bundled native Tree-sitter TypeScript and TSX grammar.
@@ -124,3 +132,20 @@ before writing output.
 The intentionally bounded entry mode is not the whole-project audit or a
 replacement for the full TypeScript checker. Multi-crate linking and Cargo
 package validation remain separate work.
+
+## Entry lowering details
+
+The standalone graph binary accepts a checked TypeScript entry without Node:
+
+```sh
+cargo build --locked --bin ts-to-rust-graph
+target/debug/ts-to-rust-graph --root path/to/project --project tsconfig.json --entry src/entry.ts --output entry.rs
+```
+
+Native entry lowering is still narrower than the Node front end ([Language support](language/index.md)). It includes checked numeric/boolean declarations and cross-module calls, plus private module-constant `TextDecoder` bindings for non-streaming UTF-8 and UTF-16LE/BE with literal BOM and fatal options. Decoding takes a borrowed byte slice and returns UTF-16 units. Fatal decoding and its callers use a typed Rust `Result`; unchecked options, escaping decoder values, streaming and general exceptions fail closed.
+
+The native frontend links supported scalar values through named ESM imports, `export { name as alias } from './module.js'` and unambiguous `export * from './module.js'` chains. Explicit exports take precedence, and two paths to the same original binding count once. Forwarding does not introduce a local binding. Each linked implementation must be within the checked native subset. Conflicting wildcard origins, missing targets, default exports, namespace objects, type-only export clauses, initialization effects, and value cycles fail closed.
+
+Native byte expressions support read-only numeric indexing and contiguous const destructuring, with strict equality and numeric `??` defaults for missing bytes. Read-only `Uint8Array.subarray` uses relative byte windows, including omitted bounds. A `DataView` parameter takes the visible slice only, or construct a view from one byte binding's `buffer`, `byteOffset` and `byteLength`. Integer reads of 8, 16 and 32 bits check the window, match default big-endian behavior, and propagate typed range errors. Views cannot escape through return values; writes, identity and arbitrary backing buffers are unsupported. Numeric radix literals support exact integers through 2^53. A function body can use byte lengths, boolean guards, while loops and scoped unlabeled breaks. Local numeric counters support standalone increment, decrement, addition and subtraction assignments. Native string length, character access, slicing, prefix/suffix checks, substring search and unshadowed `String.fromCharCode()` use JavaScript UTF-16 code units. A local string accumulator supports same-type append. Nested blocks keep their own bindings. Mixed-type coercion, labeled control flow, value-producing updates and general branches remain outside this native boundary.
+
+The native frontend accepts quoted string literals with fixed-width `\uXXXX` escapes; other escapes, implicit string coercion, regex and other string methods are not yet supported there.

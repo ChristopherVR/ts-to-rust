@@ -1,0 +1,57 @@
+---
+title: Semantics and limitations
+nav_order: 10
+---
+
+# Semantics and limitations
+{: .no_toc }
+
+1. TOC
+{:toc}
+
+The compiler's contract is that a converted program behaves as it does in Node.js. This page collects the places where that contract has deliberate edges, and the features that are not supported yet.
+
+## Where compiled code differs from Node
+
+These are known, documented differences. Each is either unobservable to a well-typed program or rejected where a program could observe it.
+
+| Area | Node.js | Compiled code | Details |
+|---|---|---|---|
+| Host globals | `process`, `window`, `fetch`, `crypto`, ... exist | `globalThis` holds only ECMAScript built-ins; feature detection takes the fallback path | [Host feature detection](language/control-flow.md#host-feature-detection) |
+| Failed non-null assertion | Continues with `undefined` (or throws `TypeError` on a property read) | Panics | Rejected inside `try` with `catch`. [Non-null assertions](language/control-flow.md#non-null-assertions) |
+| Trusted field narrowing | A call may reset a narrowed field and the read continues with `undefined` | The read panics | [Classes](language/classes.md#narrowing-of-fields) |
+| Built-in RangeErrors | Throw | Panic, unless the module has a `try` statement | [Errors](language/errors.md#built-in-rangeerrors) |
+| `Math.random` | V8's xorshift128+ with a random seed | The same generator with its own random seed; sequences differ, as between Node runs | [Numbers](language/numbers.md#math) |
+| `**`, `Math.pow` | The C library's `pow` | The C library's `pow`; last-bit results can differ between platforms, in V8 as in compiled code | [Exponentiation](language/numbers.md#exponentiation) |
+| Timers | Real time | A virtual clock: programs never sleep, order is the same | [Async](language/async.md#timers) |
+| Reference cycles | Collected by the GC | Leak until a cycle collector lands | [Classes](language/classes.md#reference-cycles) |
+| Writing NaN with `setFloat32`/`setFloat64` | Writes V8's NaN payload | Panics | [Bytes](language/bytes.md#dataview) |
+| Dates in local time | Use the host time zone | Fail at conversion; parsing a local date-time string panics | [Dates](language/dates.md#local-time) |
+| Unhandled rejections | Print and exit | Panic with `Uncaught (in promise) <error>` | [Async](language/async.md#unhandled-rejections-and-uncaught-errors) |
+| Module load order | Modules initialize at load | Module data is built lazily on first use; code whose result could depend on the difference is rejected | [Module data](language/module-data.md) |
+
+## Not supported yet
+
+Unsupported TypeScript fails at conversion. Among the larger gaps:
+
+- `WeakMap`/`WeakSet`.
+- Async generators and `for await`; `Promise.allSettled`; `setInterval`, `clearTimeout`, `setImmediate`, `process.nextTick`.
+- Labelled loop control.
+- Default imports or exports, namespace re-export objects, dynamic module loading (`import()`), and cycles of modules that read each other while loading.
+- Generic classes, decorators, class expressions, mixins, subclassing built-ins other than `Error`.
+- `Date` local time and string conversions.
+- `Math.cbrt`, `Math.imul`, `Math.fround`, `Math.clz32`.
+- Symbol descriptions, `Symbol.for` and well-known symbols.
+- JavaScript packages beyond the patterns the [JavaScript lane](modules/javascript-packages.md) handles (`@xmldom/xmldom`'s `DOMParser` does not compile yet; it runs through interop mode).
+- DOM and Node APIs and I/O (`fetch`, `fs`, workers, `DecompressionStream`/`CompressionStream`, `crypto.subtle`, streams): these need a host platform layer, which is a later milestone.
+
+Each language page ends with the cases in its area that fail at conversion.
+
+## Trust
+
+- The compiler never runs the program it converts, with two exceptions. Module data computed at compile time runs in a fresh, deterministic Node `vm` context, which is not a security boundary (Node's `vm` module does not isolate untrusted code). The initialization of packages compiled from JavaScript is interpreted by the compiler's own evaluator (`src/js-eval.mjs`), which accepts only a deterministic subset without I/O. Compile only sources you trust, as you would when running their build scripts.
+- The compiler does not run project build scripts, bundler configuration, plugins or package managers.
+
+## Performance
+
+Native performance depends on the workload and has not been benchmarked yet.

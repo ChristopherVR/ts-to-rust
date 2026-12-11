@@ -1,0 +1,171 @@
+---
+title: JavaScript packages
+parent: Modules and packages
+nav_order: 2
+---
+
+# JavaScript packages compiled from source
+{: .no_toc }
+
+1. TOC
+{:toc}
+
+## Selecting a package
+
+`--compile-package NAME` (repeatable) compiles an installed, untyped CommonJS package from its own JavaScript, together with the TypeScript program that imports it by name:
+
+```sh
+node bin/ts-to-rust.mjs --project tsconfig.json --compile-package shapes --input entry.ts --output entry.rs
+```
+
+Nothing in the package is run or ported. The compiler loads the package entry (`exports` with the `require`/`node`/`default` conditions, or `main`) and every module it reaches through static relative `require('./x')` calls; other packages, dynamic `require` and ESM packages fail closed. The package is found in `node_modules` from the input's directory up to the project's directory. Any TypeScript module of the program may import it (not only the input): declarations are kept for the names every importing module imports. It then
+
+The lane runs in four steps (`src/js-lane.mjs`), described below. Nothing in it is a hand-written port: the package's own source is the input.
+
+## Step 1: object model
+
+`src/js-model.mjs` reads each module's object model: `require()` bindings and `exports.x = ...` or `module.exports = { ... }`, functions, and constructor functions. A function becomes a class when its `prototype` is used or it is constructed with `new`: prototype members (`F.prototype = { ... }`, `F.prototype.m = function ...`, a method shared with `F.prototype.m = G.prototype.m`), `Object.defineProperty(F.prototype, 'x', { get, set })` accessors, static members (`F.x = ...`), inheritance through `F.prototype = Object.create(G.prototype)` or the classic surrogate-constructor helper (`function inherit(C, S) { function t() {} t.prototype = S.prototype; ... C.prototype = ... }`), and `G.call(this, ...)` as the base constructor call. `Object.freeze(x)` is `x` (compiled records are immutable). Module constants holding an object or regular expression literal keep the checker's type.
+
+## Step 2: compile-time evaluation
+
+`src/js-eval.mjs` evaluates every module's initialization at compile time, in Node's order (the entry first, each `require` on first use), and reads the final heap: members, accessors and statics added by load-time code (`'a,b'.replace(/\w+/g, fn)` adding methods, `copy(constants, F.prototype)`, `Object.defineProperty` inside a top-level `try`), the prototype chain set up by helpers (`Object.create(Error.prototype, {...})` makes an `Error` subclass), and the final values of module bindings and exports computed at load time, which become literals: strings, numbers, booleans, arrays and plain data objects, and regular expressions assembled from pieces (`new RegExp(a.source + b, flags)`), which lower as regular expression literals.
+
+The evaluator accepts a deterministic subset of JavaScript with exact semantics: functions and closures, `arguments`, `this`, `call`/`apply`, prototypes, `new`, `instanceof`, property attributes (writable, enumerable, configurable, accessors, `Object.freeze`), `for`/`for...in`/`while`/`do`/`switch`/`try`/`throw`, `Object.keys`, `entries`, `create`, `defineProperty`, `defineProperties`, `getOwnPropertyDescriptors`, `assign`, array methods, string and number methods and regular expression matching (on primitives, delegated to the host engine), `Symbol`, `JSON.stringify` and deterministic `Math`.
+
+Everything else fails closed at its JavaScript position: I/O (`console`, `process`), non-determinism (`Math.random`, `Date`), other globals, `Error.captureStackTrace` and `stack` (machine-specific), changes to built-in objects, conversions of objects to primitives, class syntax, generators and async functions, and loops beyond a fixed step budget. A module whose initialization throws cannot load, so it fails too.
+
+The host is the Node.js running the compiler, so feature detection evaluates as on a modern Node (for example, the RegExp `u` flag is supported).
+
+A function written onto a prototype by load-time code keeps its source text, so it must not capture a local of that code. A `[Symbol.iterator]` member is left out (compiled code cannot iterate class instances, so a program that tries fails to type-check); other symbol-keyed members and non-constant values stored at load time fail when their declaration is lowered.
+
+Constant data properties given to a function at load time become module constants (`walkDOM.ENTER` reads `walkDOM_ENTER`; a symbol made by `walkDOM.STOP = Symbol('...')` is created once, as at load time); writing one from function code fails.
+
+## Step 3: type inference
+
+`src/infer.mjs` infers a type for every binding, parameter, property and function result: a whole-program fixpoint over sets of facts (`number`, `string`, `boolean`, `null`, `undefined`, regular expressions, instances of the package's classes, arrays of a unified element slot, records of field slots, and function values).
+
+A slot holding both `null` and `undefined` is typed `T | null | undefined` (JavaScript tells them apart, so neither is folded into the other; the Rust lane keeps them apart too).
+
+### Records and dictionaries
+
+Plain object literals are records: records flowing into one slot merge, and a field some of them lack is optional (`{ name: string; prefix?: string }`); a record read or written with computed string keys is a dictionary, `Record<string, T | undefined>` (a missing key reads `undefined`). A key that may be `null` or `undefined` is the string JavaScript converts it to (`dict[String(key)]`), as is the argument of a regular expression's `test` or `exec`. `Object.create(null)` is a fresh record without a prototype (so no key reads an inherited member); it is kinded by where it is created, so two such dictionaries passed to one helper keep their own value types, and it lowers to an empty dictionary.
+
+### Array-like classes
+
+A class whose instances are indexed with numbers (`this[this.length++] = node`, `list[i]`) is an array-like: its index storage is one slot for the hierarchy, a numeric index signature `[index: number]: T | undefined` (an index never written reads `undefined`), and `Array.prototype.m.call(list, ...)` types like `list.m(...)` over it; an element write whose index may be `undefined` asserts it. In the Rust lane the index storage is a dictionary on the object keyed by the index as JavaScript converts it to a property name (`list[0.5]` and `list[-0]` behave as in JavaScript). A plain object computed at load time is a record of its own properties.
+
+### Function values and specialization
+
+A function value has the function type of its parameter and result slots; functions flowing into one slot share them, and calls through parameters, locals, record fields, `f.call(thisArg, ...)` and expressions such as `(f || g)(x)` reach them (a non-arrow function using `this` is not a value).
+
+Top-level functions are analyzed once per tuple of argument kinds, like a generic instantiated per use: a parameter given arguments of different kinds across the package (a primitive type, an instance of one class hierarchy, an array of a kind, one record or one function value; `null` and `undefined` never split) gets one copy of the function per kind, with its own slots for the parameters, locals, closures and literals inside, so `f(1)` and `f('a')` type `f` twice, a helper given a callback type-checks it per callback, and recursion stays in its copy. The shared copy stands for the function where it is used as a value (calls through function values reach it) or imported by the program, where only the declaration file types it.
+
+### Where facts come from
+
+Facts come from literals, operators, `new`, the checker's own non-`any` types (including JSDoc) and the package's declaration file, matched to the JavaScript by export name (a declared class, or an interface with a same-named constructor variable). They flow through assignments, initializers, call arguments, returns, property writes and reads, and method calls resolved through the receiver's classes (overrides share one signature).
+
+A property not assigned by every run of the constructor chain, and an element read not proved to be in bounds by its `for (i = 0; i < a.length; i++)` loop (with no change to `i` or `a` in the body), include `undefined`, as in JavaScript.
+
+### Fields used through base classes
+
+A field declared only by subclasses (prototype data or a constructor assignment), or written from outside its class (an expando such as `map._owner = el`), and used through a base-typed handle is declared on the lowest base class that needs it, as `T | undefined` with an `undefined` default: reading a property an object lacks gives `undefined`. So is a property a subclass defines as an accessor (`Object.defineProperty(Sub.prototype, 'data', { get, set })`) and that is used through a base handle or also held as data by other classes: the base declares it as an accessor pair over its own storage, which the subclass's accessors override (the getter may return a narrower type; the setter takes what the property stores). A property used through a handle that may be instances of several classes is declared by their lowest common class. A read through a handle whose every possible class assigns the field in its constructor chain is proved defined (`!`). Prototype data of a moved field is assigned by the subclass constructor right after its base constructor, which must not read it.
+
+### Shared collections
+
+Arrays and dictionaries are values in compiled code unless JavaScript's sharing of them can be observed. A collection kind (all arrays whose elements share one slot, or one dictionary kind) is shared when one of its values is changed in place somewhere (`push`, `pop`, an element or key write, `delete`, ...) and one of its values can be held by two live references: a value read through a reference (a property or element read, a parameter, `this`, an assignment's value, or a local used again later) that is stored, returned or bound again (`return this.items`, `b = map[ns] = Object.create(null)`); a local captured by two closures, or by a closure that is not passed straight to a call (the serializer's `buf`, pushed to by its `enter` and `exit` callbacks); or module state read by a function. A local built and then returned, or passed to a function that changes it, is not shared. A shared kind lowers to a handle: a generated class `SharedArrayN`/`SharedDictN` with one field `items` holding the collection, declared by the module that creates its values. Literals, `Object.create(null)` and fresh copies (`slice`, `concat`, `filter`, `map`, `splice`) of the kind are wrapped (`new SharedArray1([])`), every use of the collection itself (`buf.push`, `list.length`, `map[k]`, `for...of`/`for...in`, spreads, `Array.prototype.m.call(list)` and arguments of built-in functions such as `hasOwnProperty.call`) goes through `items`, and the handle is what is stored, passed, returned and compared, so every reference sees every change, as in JavaScript. In Rust, reads of a collection field (`length`, element and key reads, `has`, `Object.keys`/`values`, `join`, `slice`) run under the object's lock on the stored collection instead of copying it out; their other operands are evaluated before the lock is taken, so no code of the program runs while it is held. The analysis is flow-insensitive and per kind: it may make a kind shared whose sharing a finer analysis would prove invisible, which keeps exact semantics at the cost of a handle. `a = d[k] = v;` with a dictionary `d` and a name or literal key becomes `d[k] = v; a = d[k];` (reading the entry back gives the value just written).
+
+### Callback records
+
+A parameter that only ever holds a record of functions (`walkDOM(node, ctx, { enter, exit })`) and is used only to call or test its fields (`callbacks.enter(n)`, `if (callbacks.exit)`) is passed field by field (`callbacks_enter`, `callbacks_exit`): each call passes the literal's function expressions in field order and `undefined` for a field it lacks, so each specialized copy sees function values or `undefined` alone. An exported function keeps the record in its unspecialized copy.
+
+### Array-like helpers
+
+`Array.prototype.filter.call(list, predicate)` and `Array.prototype.indexOf.call(list, item)` on instances of one array-like class (`NodeList`) call a generated helper that runs the built-in's algorithm over the class: its `length` read once, the indexes it has (`index in list`), `===`; the predicate (a parameter) is typed with one parameter, so the index and list JavaScript also passes are unobservable.
+
+### Other values
+
+Regular expression values are `RegExp`; `Symbol()` values are `symbol`.
+
+### Narrowing
+
+Inference is flow-sensitive where TypeScript's narrowing is: a read of a local, parameter or one-level property path (`x`, `this.x`, `o.x`) sees only the facts its guards allow (`typeof`, `==`/`===` against `null` and `undefined`, truthiness, `instanceof`, `!`, `&&`, `||`, conditionals, loop conditions and an earlier `if (guard) return;`, `throw`, `break` or `continue` in the same block), as long as nothing in the guarded region can assign it before the read (an assignment earlier in the region, or one in a loop inside the region that also contains the read; `while (x) { use(x); x = x.next; }` narrows `use(x)`) and no closure changes the local. `a && b` is `b` or a falsy `a`; `a || b` is a truthy `a` (a truthy `x && y` is a truthy `y`) or `b`, and only `a` when `a` is always truthy (an object or function). A `var` read outside its block before an initialized declaration has run includes `undefined`.
+
+A branch whose condition the facts of a reference it tests make impossible (`typeof options === 'function'` when no caller passes a function) is not walked and lowers to an empty block; a conditional expression with such a pure condition is its other arm. `a === b` (or `!==`) of pure operands whose values never share a type (a record and a symbol) is the constant `false` (`true`), and the branch it guards is not walked. A slot holding several primitive kinds (`number | string`, also with `undefined`) is a primitive union.
+
+### Constant-argument evidence and dead code
+
+A call of a top-level function whose body is `return <test>` narrows its argument as the test would (`if (isValidCode(messageOrCode))`), and with constant-argument evidence it narrows further: when every call of a constructor or function passes a parameter a constant or a value of a known kind (`new DOMException(DOMException.NOT_FOUND_ERR, ...)`, `new DOMException('text', name)`), the guard is evaluated at compile time on each constant number, so a branch only constants that fail the guard reach sees no numbers (the else branch of `isValidDomExceptionCode` only sees strings, and `message` stays a `string`). The same evidence proves `NAMES[code]` in bounds when every constant is an index of an unchanged module array.
+
+A parameter no call passes, defaulted at the top of its function to an ECMAScript built-in (`if (ac === undefined) { ac = Array.prototype; }`), is that built-in: `typeof ac.find === 'function'` is a constant, `ac.find.call(list, f)` is `Array.prototype.find.call`, and the statements after an `if` that is always taken and always leaves its block are dead (they lower to nothing and make nothing reachable).
+
+`x || []` whose left side holds instances of one array-like class whose constructor does nothing (or `null` from the prototype, as `doc.childNodes || []` with `childNodes: null`) uses a fresh empty instance for `[]`, when every use of the value behaves alike on both: `length`, truthiness, class methods that forward to a non-mutating `Array.prototype` method, and passing it to a function whose parameter is used only that way or inside `for (var i = 0; i < p.length; ...)`. Nothing compares, stores or changes the value, so the substitution is unobservable.
+
+### When inference fails
+
+A slot whose facts have no single supported type (for example a class or an array, a function value, or no evidence) fails with that reason.
+
+## Step 4: lowering
+
+`src/js-emit.mjs` lowers each reachable declaration to a typed TypeScript module. Declarations are tree-shaken from the names the program imports, and class members by name: a member is kept when the program names it, or reachable package code reads, writes or calls a property of that name on a receiver that may be a package object (receivers inferred to be strings, arrays, records or other values do not count), or uses the name as a string.
+
+Constructor functions become `class` declarations with typed fields and members; a derived constructor function that never calls its base constructor passes a flag (`super(undefined, ..., true)`) that skips the base body, as JavaScript never runs it; a chain of such constructors skips every base.
+
+`var` becomes `let`/`const` where every use is inside its block and no closure captures a loop variable; otherwise every `var` of that function is declared with `let` at the top of its body (with an `undefined` initial value when its type includes it, else relying on the checker's definite assignment analysis) and each declaration becomes an assignment, which is exactly JavaScript's hoisting.
+
+Proved in-bounds reads gain `!`, as do proved field reads that an update (`doc._inc++`) makes. A property or element access whose receiver inference cannot prove present (`null` or `undefined` reach it after narrowing) asserts the receiver (`list.head!.value`): JavaScript throws a `TypeError` there, and the native code panics (inside a `try` with a `catch` it fails closed, as every non-null assertion does).
+
+Every copy of a top-level function that reachable code calls is lowered; copies with the same typed text are one function, and each further distinct copy becomes `name_2`, `name_3`, ... with its call sites (and imports) renamed.
+
+A top-level function using `this` that prototypes hold (`Node.prototype.toString = nodeSerializeToString`) takes the receiver as an explicit first parameter typed by the lowest class holding it, and `f.call(x, ...)` becomes `f(x, ...)`.
+
+A function whose result includes `undefined` and other types and whose body can fall off its end ends with `return undefined;`, and `s.charCodeAt()` (`charAt`, `codePointAt`) of a string passes the position 0 it defaults to.
+
+A package class that only inferred types name (a parameter typed `DocumentType`) is declared as well. The original function bodies are kept verbatim otherwise.
+
+## Checking and diagnostics
+
+The compiler host serves these modules in place of the JavaScript, so the TypeScript checker verifies every inferred type in strict mode and the normal lowering compiles the package like the rest of the program; instances are shared handles like TypeScript classes. Diagnostics and conversion errors point at the JavaScript source. `ts-to-rust infer --package NAME [--from dir]` prints inference coverage for a whole package: slots the checker leaves `any` and how many inference resolves, slots it types, failure kinds with counts, unsupported top-level statements, unresolved expression kinds, and how many declarations lower and type-check.
+
+```sh
+node bin/ts-to-rust.mjs infer --package @xmldom/xmldom --from . --report coverage.json
+```
+
+See [Configuration reference](../configuration.md#ts-to-rust-infer-inference-coverage) for the flags.
+
+## Status: `@xmldom/xmldom`
+
+`@xmldom/xmldom` 0.9.12 compiles from its unmodified source for a program that builds a DOM (`createDocument`, `createElementNS`, `setAttribute(NS)`, `appendChild`, text and comment nodes), navigates it and serializes it with `XMLSerializer`: the Rust builds clippy-clean and prints what Node prints with the real package (`test/js-packages.test.mjs`).
+
+Its whole module initialization evaluates at compile time (a test compares the evaluated exports, prototypes, statics and property attributes with what Node builds). `DOMException`'s `number | string` argument is a primitive union narrowed by constant-argument evidence, and `childNodes || []` an empty `NodeList` (see [Constant-argument evidence and dead code](#constant-argument-evidence-and-dead-code)); the collections xmldom shares by reference (the serializer's `buf` captured by its callbacks, the namespace lists stored in walk contexts, `NamedNodeMap`'s nested buckets and an element's `_nsMap`) are handles.
+
+`DOMParser` does not compile yet. Inference now gets through its constructor: a function value stored in a property (`this.assign = options.assign || conventions.assign`) is called through it (`this.assign(...)` flows the arguments to the functions the property holds); a property that only ever holds one constructor (`this.domHandler = options.domHandler || DOMHandler`) is not stored, and `new this.domHandler(...)` names the class; `f.apply(this, arguments)` in a strict-mode function whose every call passes one argument per parameter, with no parameter assigned before it, is `f(a, b, c)`; and a shared dictionary kind created in several modules is declared once and imported by the others.
+
+The first remaining blocker is the SAX parser's `parseStack`, an array holding both a plain record (`{ currentNSMap }`) and `ElementAttributes` instances; after it, the parser builds regular expressions at run time (`g.reg(...)`, `new RegExp(source, flags)`), which only literal regexes support today.
+
+## Constructs added for xmldom
+
+The constructs the Rust lane gained for xmldom (each covered by `test/package-lowering.test.mjs`):
+
+- A constructor whose `this` escapes before every field is assigned (`Document` stores
+  `this.ownerDocument = this` first) creates the object at that point with placeholder values
+  (`0`, `false`, `''`, empty arrays) in the fields still unassigned. That is exact only when no
+  one can see a placeholder, so the compiler proves it: until each such field is assigned, `this`
+  may only be stored into one of its own fields, read through fields already assigned, or have
+  fields assigned; calls taking `this`, closures over it, reads of unassigned fields and reads of
+  the object back through the field holding it fail at conversion.
+- Arrays of `T | undefined` and `T | null | undefined` elements (`NodeList.filter` results):
+  element reads, `pop` and `find` flatten the missing-element and stored-`undefined` cases, which
+  read the same in JavaScript; `join` writes `null`/`undefined` as empty strings; sorting them
+  and destructuring fail at conversion.
+- `delete dict[k]` on a dictionary local or field, and `delete list[i]` on an array-like class's
+  index storage, removing the key so a later write re-adds it last, as JavaScript orders it;
+  `Object.prototype.hasOwnProperty.call(x, k)` on dictionaries, array-like indexes and records.
+- A property of an ECMAScript built-in global that TypeScript's `lib.es*` files do not
+  declare (`Error.captureStackTrace`, a V8 extension) reads `undefined`: compiled code runs
+  without a JavaScript host. An `if` testing it is `if (false)`.
+- `do...while` (also with an assignment in the condition), chained assignments `a = b = v`
+  (`v` evaluated once), `const x = (o.f = v)`, `(f || g)(args)` as a statement or value,
+  `(test && a) || b`, `a && b` of possibly empty objects, `list[list.length++] = v` through a
+  `length` accessor, increments of optional number fields the checker narrows, `switch` over an
+  optional number, `str[i]` (`undefined` out of range), and a module function as a
+  `replace` callback (called with the arguments it declares).

@@ -1,0 +1,86 @@
+---
+title: Functions and closures
+parent: Language support
+nav_order: 7
+---
+
+# Functions and closures
+{: .no_toc }
+
+1. TOC
+{:toc}
+
+## Functions
+
+- Exported named functions and module-level `const` arrows with explicit parameter and return types.
+- Functions may return nothing (`void`), fall off the end when their result type includes `undefined`, and appear as call statements.
+- A parameter the body assigns (`namespace = namespace || null;`, `count += 1`) is copied into a mutable local, as JavaScript parameters are locals.
+- A local may reuse the name of a module function the current function does not call.
+- `const f = (x: number) => ...` and nested `function f() {}` declarations become local closures.
+
+### `never`
+
+A function typed `never` (it always throws, or loops forever) returns `Result<Infallible, _>` (`!` when it cannot throw). A call of it diverges (`match fail(...)? {}`), so it ends the path it is on, as TypeScript's control flow analysis assumes (`if (!x) fail('missing'); use(x);`), and stands for a value of any type (`values[i] ?? fail('missing')`, `cond ? v : fail('bad')`).
+
+## Rest parameters
+
+Rest parameters (`function add(...values: number[])`) of module functions, methods and constructors take a borrowed slice: each call gathers its remaining arguments, including spread arrays (`add(1, ...xs)`), into a fresh array. A function with a rest parameter cannot be used as a value, and one that changes its rest parameter fails at conversion.
+
+## Generics and branded types
+
+- Generic functions and functions with `unknown` parameters are compiled once per distinct set of argument types used in the module. Calls may give explicit type arguments (`brand<Twips>(n)`).
+- A branded primitive (`number & { readonly [brand]: 'twips' }`, with no methods in the object part) is the primitive itself, and ambient `declare const` statements (such as a `unique symbol` brand key) are skipped: they have no run-time value.
+- `typeof` tests on such parameters, and conditions that fold to constants, remove dead branches.
+- Exported generic functions are not exposed.
+
+## Function values
+
+### Borrowed function parameters
+
+A parameter of a function type `(a: A) => R` takes `&mut dyn FnMut(A') -> R`, where `A'` is how a function parameter of type `A` is passed (slices and references for composites) and the result is owned.
+
+- An optional one (`f?: ...`) takes an `Option` of it and supports `f?.(x)`, `if (f) f(x)` and `f?.(x) ?? d`.
+- A function-typed parameter can have a default (`round: (n: number) => number = Math.round`): a module function that cannot throw, a built-in `Math` function of one number (wrapped in a closure), or an arrow function that uses no parameters or locals. Callers then pass an `Option`, and the parameter cannot also take throwing functions.
+- Arguments can be arrow or anonymous function expressions (lowered to Rust closures that capture locals by reference, `FnMut` when they change them; missing trailing parameters are ignored), module functions with exactly the parameter's signature, or function values in scope (passed on with a reborrow).
+- A closure or function-typed parameter that can throw returns `Result`, found by a fixpoint over the module; a `throw` in a closure leaves the closure.
+- JavaScript sharing stays unobservable: while a closure can still be called (up to its last use, or the end of a loop that calls it), the locals it changes cannot be used elsewhere and the locals it reads cannot change, including through the call's other arguments.
+- A module function that changes an array parameter can be passed as a function value too: the function type's parameter becomes `&mut` (`&mut dyn FnMut(&mut Vec<f64>, &[f64])`) for every function passed as that type (found with the parameter fixpoint), and callers of the value lend a local they own; closures cannot take such parameters.
+
+### Function pointers
+
+- Module data can hold arrays and `Record<string, F>` dictionaries of module functions and non-capturing arrows as Rust `fn` pointers, called as `TABLE[i]!(x)`.
+- A function can return a function value that captures nothing (a module function, a non-capturing arrow, or one read from such a table; optionally `undefined`) as a Rust `fn` pointer, called directly (`pick(flag)(x)`) or with `?.()`.
+
+### Owned function values
+
+Owned function values are `Arc<dyn Fn(..) -> Result<R, Error> + Send + Sync>` (in a `Func` newtype, behind a `__TsrFnN` type alias per signature; calling one may fail, so its callers return `Result`). They are used where a borrowed closure cannot be:
+
+- class fields and record fields of function type (`assign: (a: A) => R`, `onError?: (m: string) => void`);
+- interface members declared as methods (`pair(index: number): FcLcb`): an object literal or a class instance implementing the interface is a record of function values, an instance's members calling its methods on the shared object;
+- function parameters the body stores, returns or captures in a value;
+- functions returning a closure that captures their parameters or locals;
+- local closures used as values.
+
+Arrows, function expressions and module functions become owned values when stored or returned; `a || b` and `c ? f : g` of function values are owned when either side is. An owned value is lent to a function-typed parameter (`twice(q.assign, 1)` wraps it in a closure), called as `this.assign(x)`, `f(x)`, `f?.(x)` or `(f || g)(x)`, and `typeof f === 'function'` tests whether an optional one is set.
+
+### Shared cells
+
+An owned closure holds its captures. A local it changes, or one assigned after it is made, is a shared cell (`Cell<T>`, an `Arc<Mutex<T>>`) that the function and every closure read and write in place (the cell is locked only for one read or write, never across a call), so a returned arrow can keep counting:
+
+```ts
+export function counter(): () => number {
+  let count = 0;
+  return () => ++count;
+}
+```
+
+A local closure that changes a local read between its calls, or reads one changed while it can be called, shares a cell the same way. Numbers, strings, booleans, class instances and optional ones can be cells.
+
+### Not supported
+
+- A shared collection, record or byte array as a cell, and collections or records changed in place after an owned closure captures them.
+- `===` on owned function values (each use of a module function as a value would be a new allocation).
+- Owned function types that take function values or change a parameter in place; owned closures using `this`; capturing a borrowed function value.
+- Storing a capturing closure in an array or map, recursion of local closures, `this` in borrowed closures other than arrows in methods, `arguments`, closure parameters with defaults, rest or destructuring, generic functions as values, and throwing functions in module data.
+
+All of these fail at conversion. Async arrows and promise callbacks have their own capture rules; see [Async](async.md#captures).
