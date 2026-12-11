@@ -10,7 +10,7 @@ The compiler's contract is that a converted program behaves as it does in Node.j
 
 | Area | Status |
 |---|---|
-| Numbers, `bigint`, `Math`, integer operators | Supported (`cbrt`, `imul`, `fround`, `clz32` not yet) |
+| Numbers, `bigint`, `Math`, integer operators | Supported |
 | Strings, template literals, regular expressions | Supported, UTF-16 exact; literal patterns only |
 | Arrays, tuples, records, dictionaries, `Map`, `Set` | Supported as values, and as shared handles where the program aliases a collection it changes; no `WeakMap`/`WeakSet` |
 | `Uint8Array` and the other integer typed arrays, `Float32Array`/`Float64Array`, `DataView`, `TextEncoder`/`TextDecoder` | Supported (no shared `ArrayBuffer`s, no streaming decode) |
@@ -38,12 +38,13 @@ These are known, documented differences. Each is either unobservable to a well-t
 | Trusted field narrowing | A call may reset a narrowed field and the read continues with `undefined` | The read panics | [Classes](language/classes.md#narrowing-of-fields) |
 | Built-in RangeErrors | Throw | Panic, unless the module has a `try` statement | [Errors](language/errors.md#built-in-rangeerrors) |
 | `Math.random` | V8's xorshift128+ with a random seed | The same generator with its own random seed; sequences differ, as between Node runs | [Numbers](language/numbers.md#math) |
-| `**`, `Math.pow` | The C library's `pow` | The C library's `pow`; last-bit results can differ between platforms, in V8 as in compiled code | [Exponentiation](language/numbers.md#exponentiation) |
-| Timers | Real time | A virtual clock: programs never sleep, order is the same | [Async](language/async.md#timers) |
+| `**`, `Math.pow` | The C library's `pow` that Node.js was built with (statically linked on Windows) | The C library's `pow` the program is linked with; on Windows about 2 in 10,000 random operand pairs differ from Node.js in the last bit | [Exponentiation](language/numbers.md#exponentiation) |
 | Reference cycles through promises or generators | Collected by the GC | Leak (cycles through fields, arrays, records, dictionaries, `Map` values and function values are collected) | [Classes](language/classes.md#reference-cycles) |
-| Writing NaN with `setFloat32`/`setFloat64` | Writes V8's NaN payload | Panics | [Bytes](language/bytes.md#dataview) |
+| NaN bits written by `setFloat32`/`setFloat64` | A NaN's own bits; a signaling NaN stored in a number array is quieted; some arithmetic NaNs depend on the JIT tier | The NaN's own bits; arrays keep a signaling NaN | [Bytes](language/bytes.md#over-owned-bytes) |
 | Dates in local time | Use the host time zone | Fail at conversion; parsing a local date-time string panics | [Dates](language/dates.md#local-time) |
-| Unhandled rejections | Print and exit | Panic with `Uncaught (in promise) <error>` | [Async](language/async.md#unhandled-rejections-and-uncaught-errors) |
+| Unhandled rejections, uncaught errors in callbacks | Print the throw site, the stack and the Node.js version; exit code 1 | Print the stack's first line (`Error: message`); exit code 1 | [Async](language/async.md#unhandled-rejections-and-uncaught-errors) |
+| Timer wake-ups | libuv's poll timeout (about 15 ms coarse on Windows) | The thread sleeps until the timer is due. Timers that come due within one coarse wake-up of each other can run in another order (a late wake-up runs a whole list before a list that came due in between), as between Node.js runs | [Async](language/async.md#timers) |
+| Timer delay warnings | `(node:pid) TimeoutOverflowWarning: ...` and a `--trace-warnings` hint | `(program:pid) TimeoutOverflowWarning: ...`, no hint | [Async](language/async.md#timers) |
 | Module load order | Modules initialize at load | Module data is built lazily on first use; code whose result could depend on the difference is rejected | [Module data](language/module-data.md) |
 
 ## Not supported yet

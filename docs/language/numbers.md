@@ -74,9 +74,11 @@ The `**` operator, `**=` on a number local and `Math.pow` follow V8:
 - a NaN exponent, and an infinite exponent of a base of magnitude 1, give NaN;
 - an exponent of 2 multiplies;
 - an exponent of 0.5 is `Math.sqrt(x + 0)` (`Infinity` for `-Infinity`);
-- other exponents call the C library's `pow`, as V8 itself does (its `use_std_math_pow` default).
+- other exponents call the C library's `pow`, as V8 itself does: V8 13.6 (Node.js 24) has its own fdlibm `pow`, but uses it only under `--no-use-std-math-pow`; by default it calls `std::pow`.
 
-Such results can differ between C libraries, and so between platforms, in the last bit, in V8 as in the compiled code.
+So results are those of a C library, and different C libraries differ in the last bit. Node.js on Windows links the C runtime statically, so its `pow` is the one of the runtime Node.js was built with, while compiled code calls the system's (`ucrtbase.dll`): over 2 million random and edge-case operand pairs (subnormals, huge and tiny exponents, negative bases with integer exponents), about 2 in 10,000 results differ from Node.js 24.14 in the last bit (`101 ** 8` is `10828567056280802` in Node.js, the correctly rounded `10828567056280800` in compiled code). Neither V8's fdlibm `pow` nor the static runtime of Visual Studio 2019 matches Node.js's either, so no portable algorithm reproduces it. On Linux and macOS, Node.js and compiled code both call the system's shared `libm`, so they agree on one machine (this was not measured).
+
+The other `Math` functions do not use the C library: they are ports of V8's own code and match Node.js bit for bit (checked over a million random and edge-case arguments each).
 
 ## `Math`
 
