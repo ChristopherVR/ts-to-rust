@@ -314,6 +314,15 @@ impl<'a> Effects<'a> {
                         self.expression(offset);
                     }
                 }
+                Stmt::HostUpdate { op, name, args } => {
+                    self.names.insert(name);
+                    self.assigned.insert(name);
+                    if crate::emitter::host::throws(op, true) {
+                        self.fatal = true;
+                        self.throws = true;
+                    }
+                    self.expressions(args);
+                }
                 Stmt::TypedFill {
                     name,
                     value,
@@ -664,6 +673,13 @@ impl<'a> Effects<'a> {
             Expr::CellSet { cell, value } => {
                 self.expression(cell);
                 self.expression(value);
+            }
+            Expr::Host { op, args } => {
+                if crate::emitter::host::throws(op, false) {
+                    self.fatal = true;
+                    self.throws = true;
+                }
+                self.expressions(args);
             }
             // A call into JavaScript (interop mode) can throw.
             Expr::Js { receiver, args, .. } => {

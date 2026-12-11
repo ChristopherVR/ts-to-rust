@@ -2,7 +2,8 @@
 /// uses them (see the README, "Async functions and promises").
 ///
 /// One event loop per thread, driven by `run`: a microtask queue (promise reaction jobs and
-/// `queueMicrotask`) and timers (`setTimeout`) on a virtual clock. Promise jobs are queued and
+/// `queueMicrotask`), timers (`setTimeout`) on a virtual clock and host tasks (the completions of
+/// host operations such as `crypto.subtle.digest`, possibly from other threads). Promise jobs are queued and
 /// run exactly as ECMAScript specifies them, so the order of `await`, `.then` callbacks,
 /// `queueMicrotask` and timers is the one Node.js produces. Promises are `Send + Sync` handles
 /// (`Arc<Mutex<..>>`), like class instances.
@@ -16,7 +17,7 @@ pub mod __tsr_async {
     use ::std::boxed::Box;
     use ::std::cell::RefCell;
     use ::std::collections::VecDeque;
-    use ::std::sync::{Arc, Mutex, MutexGuard};
+    use ::std::sync::{Arc, Condvar, Mutex, MutexGuard};
     use ::std::task::Wake;
     use ::std::vec::Vec;
 
@@ -45,6 +46,77 @@ pub mod __tsr_async {
         now: f64,
         order: u64,
         rejected: Vec<Arc<dyn Tracked>>,
+        /// Host operations in the order they started, each completed by a job that settles its
+        /// promise (see `host_ready` and `host_thread`).
+        host: VecDeque<Arc<HostSlot>>,
+    }
+
+    /// Where a host operation leaves the job that completes it.
+    #[derive(Default)]
+    struct HostSlot {
+        job: Mutex<Option<Job>>,
+        done: Condvar,
+    }
+
+    impl HostSlot {
+        fn fill(&self, job: Job) {
+            *lock(&self.job) = Some(job);
+            self.done.notify_all();
+        }
+
+        /// Waits until the operation has finished, and takes its job.
+        fn take(&self) -> Job {
+            let mut job = lock(&self.job);
+            loop {
+                if let Some(job) = job.take() {
+                    return job;
+                }
+                job = self
+                    .done
+                    .wait(job)
+                    .unwrap_or_else(::std::sync::PoisonError::into_inner);
+            }
+        }
+    }
+
+    fn host_slot() -> Arc<HostSlot> {
+        let slot = Arc::new(HostSlot::default());
+        with_loop(|state| {
+            assert!(
+                state.running,
+                "a host operation started outside __tsr_async::run"
+            );
+            state.host.push_back(Arc::clone(&slot));
+        });
+        slot
+    }
+
+    /// A host operation that has already finished (its work ran synchronously): the promise
+    /// settles in a host task, as one completed by Node.js's thread pool does.
+    pub fn host_ready<T: Clone + Send + 'static>(outcome: Result<T, Error>) -> Promise<T> {
+        let promise = Promise::pending();
+        let target = promise.clone();
+        host_slot().fill(Box::new(move || target.complete(outcome)));
+        promise
+    }
+
+    /// A host operation whose work runs on a thread of its own (file and network I/O): the
+    /// promise settles in a host task once it finishes. A panic in the work resumes on the
+    /// event loop's thread.
+    pub fn host_thread<T: Clone + Send + 'static>(
+        work: impl FnOnce() -> Result<T, Error> + Send + 'static,
+    ) -> Promise<T> {
+        let promise = Promise::pending();
+        let target = promise.clone();
+        let slot = host_slot();
+        ::std::thread::spawn(move || {
+            let outcome = ::std::panic::catch_unwind(::std::panic::AssertUnwindSafe(work));
+            slot.fill(Box::new(move || match outcome {
+                Ok(outcome) => target.complete(outcome),
+                Err(panic) => ::std::panic::resume_unwind(panic),
+            }));
+        });
+        promise
     }
 
     ::std::thread_local! {
@@ -676,17 +748,27 @@ pub mod __tsr_async {
         }
     }
 
-    /// The next timer to run, advancing the virtual clock to its due time.
-    fn next_timer() -> Option<Job> {
+    /// The next timer to run, advancing the virtual clock to its due time. With `advance`
+    /// false, only a timer already due runs (host operations finish before the clock moves).
+    fn next_timer(advance: bool) -> Option<Job> {
         with_loop(|state| {
             let index = (0..state.timers.len()).min_by(|&a, &b| {
                 let (a, b) = (&state.timers[a], &state.timers[b]);
                 a.due.total_cmp(&b.due).then(a.order.cmp(&b.order))
             })?;
+            if !advance && state.timers[index].due > state.now {
+                return None;
+            }
             let timer = state.timers.swap_remove(index);
             state.now = state.now.max(timer.due);
             Some(timer.job)
         })
+    }
+
+    /// The job completing the oldest host operation, once it has finished.
+    fn next_host_task() -> Option<Job> {
+        let slot = with_loop(|state| state.host.pop_front())?;
+        Some(slot.take())
     }
 
     struct Running;
@@ -719,10 +801,15 @@ pub mod __tsr_async {
         promise.mark_handled();
         loop {
             run_microtasks();
-            let Some(timer) = next_timer() else {
+            // Timers already due run first (Node.js's timers phase), then host tasks in the
+            // order their operations started (its poll phase); only then does the clock move.
+            let Some(job) = next_timer(false)
+                .or_else(next_host_task)
+                .or_else(|| next_timer(true))
+            else {
                 break;
             };
-            timer();
+            job();
         }
         promise
             .outcome()

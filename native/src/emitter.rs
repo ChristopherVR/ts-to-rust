@@ -1,6 +1,7 @@
 mod classes;
 mod errors;
 mod generators;
+pub(crate) mod host;
 pub(crate) mod interop;
 mod promises;
 
@@ -360,8 +361,11 @@ impl<'m> Emitter<'m> {
             let items = emitter.interop_items()?;
             emitter.output.borrow_mut().push_str(&items);
         }
+        let (host_runtimes, host_crates) = emitter.host_runtimes();
+        emitter.output.borrow_mut().push_str(&host_runtimes);
         emitter.function_types()?;
         if emitter.throws
+            || host_runtimes.contains("super::__tsr_error::")
             || emitter.output.borrow().contains("self::__tsr_async::")
             || emitter.output.borrow().contains("self::__tsr_func::")
             || emitter.output.borrow().contains("self::__tsr_gen::")
@@ -444,7 +448,9 @@ impl<'m> Emitter<'m> {
             }
             emitter.output.borrow_mut().push_str(classes::OBJECT_MODULE);
         }
-        if emitter.output.borrow().contains("self::__tsr_async::") {
+        if emitter.output.borrow().contains("self::__tsr_async::")
+            || host_runtimes.contains("super::__tsr_async::")
+        {
             if emitter.uses_global_name("__tsr_async") {
                 return invalid("module binding conflicts with the promise runtime");
             }
@@ -539,16 +545,20 @@ impl<'m> Emitter<'m> {
             }
         }
         let mut output = emitter.output.into_inner();
-        if emitter.interop.is_some() {
-            let header = output.find('\n').map_or(0, |index| index + 1);
-            output.insert_str(
-                header,
-                &format!("// Cargo dependency: {}\n", interop::DEPENDENCY),
-            );
-        }
         if output.contains("__tsr_catch!(") {
             let header = output.find('\n').map_or(0, |index| index + 1);
             output.insert_str(header, errors::CATCH_MACRO);
+        }
+        // The crates the module needs, one `// Cargo dependency:` line each after the first line
+        // (the command line writes them to `<output>.deps.toml`).
+        let mut crates = host_crates;
+        if emitter.interop.is_some() {
+            crates.push(interop::DEPENDENCY);
+        }
+        crates.sort_unstable();
+        let header = output.find('\n').map_or(0, |index| index + 1);
+        for dependency in crates.iter().rev() {
+            output.insert_str(header, &format!("// Cargo dependency: {dependency}\n"));
         }
         Ok(output)
     }
@@ -1897,6 +1907,10 @@ impl<'m> Emitter<'m> {
                         self.typed_module()
                     ),
                 );
+            }
+            Stmt::HostUpdate { op, name, args } => {
+                let line = self.host_update(name, op, args, scope)?;
+                self.line(depth, &line);
             }
             Stmt::TypedFill {
                 name,
@@ -3621,6 +3635,7 @@ impl<'m> Emitter<'m> {
             Expr::Call { name, .. } => self.fallible.contains(name.as_str()),
             Expr::Invoke { callee, .. } => self.callee(callee, scope)?.2,
             Expr::Js { .. } => true,
+            Expr::Host { op, .. } => host::throws(op, false),
             _ => false,
         };
         // Inside a `try` block the failure is caught, so the value cannot be returned as is.
@@ -5345,6 +5360,10 @@ impl<'m> Emitter<'m> {
                 receiver,
                 args,
             } => self.js_call(function, receiver.as_deref(), args, scope, propagate)?,
+            Expr::Host { op, args } => {
+                let (ty, rust) = self.host_expression(op, args, scope, propagate)?;
+                (ty, wrap(rust))
+            }
             Expr::BigIntNumber { value } => {
                 let value = self
                     .render_expression(value, scope, true)?
@@ -6895,6 +6914,7 @@ fn is_fresh(value: &Expr) -> bool {
             | Expr::ArrayConcat { .. }
             | Expr::Call { .. }
             | Expr::Js { .. }
+            | Expr::Host { .. }
             | Expr::RegexCall { .. }
             | Expr::TextOp { .. }
             | Expr::TypedNew { .. }

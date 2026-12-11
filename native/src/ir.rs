@@ -1073,6 +1073,12 @@ pub(crate) enum Expr {
         delta: f64,
         prefix: bool,
     },
+    /// An operation of the host platform layer (`crypto.subtle.digest`, `atob`, ...; see
+    /// native/src/emitter/host.rs for the operations and their arguments).
+    Host {
+        op: String,
+        args: Vec<Expr>,
+    },
     /// An operation on a package kept as JavaScript, by its interop wrapper.
     Js {
         function: String,
@@ -1280,6 +1286,13 @@ pub(crate) enum Stmt {
         source: Expr,
         #[serde(default)]
         offset: Option<Expr>,
+    },
+    /// A host operation that changes the typed array in the local `name` in place
+    /// (`crypto.getRandomValues(bytes)`); `args` are the operation's other arguments.
+    HostUpdate {
+        op: String,
+        name: String,
+        args: Vec<Expr>,
     },
     /// `target.fill(value, start?, end?)`.
     TypedFill {

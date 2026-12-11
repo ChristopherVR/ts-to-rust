@@ -1,0 +1,504 @@
+import assert from 'node:assert/strict';
+import { test } from 'node:test';
+import { rejects } from './support/compare.mjs';
+import { dependencies, matchesNode, workspace, success } from './support/host.mjs';
+
+// A deterministic pseudo-random source for generated inputs (mulberry32).
+function random(seed) {
+  return () => {
+    seed = (seed + 0x6D2B79F5) | 0;
+    let t = Math.imul(seed ^ (seed >>> 15), 1 | seed);
+    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+}
+
+const HEX = `
+function hex(bytes: Uint8Array): string {
+  let out = '';
+  for (const byte of bytes) out += byte.toString(16).padStart(2, '0');
+  return out;
+}
+function fromHex(text: string): Uint8Array<ArrayBuffer> {
+  const out = new Uint8Array(text.length / 2);
+  for (let i = 0; i < out.length; i++) out[i] = parseInt(text.slice(i * 2, i * 2 + 2), 16);
+  return out;
+}
+`;
+
+test('atob and btoa match Node, including every error', async t => {
+  const next = random(7);
+  const alphabet = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/';
+  const odd = ['=', '=', ' ', '\n', '\t', '\r', '\f', '\v', '-', '_', '!', 'é', 'Ā'];
+  const decodeInputs = ['', 'YQ', 'YQ=', 'YQ==', 'YQ===', 'Y', 'YR==', 'Y===', '=YQ', 'YQ==x', ' YW Jj\n', 'Y Q = =', 'YW=J',
+    'YWJjZA', 'YWJjZA==', '////', '++++', 'YWJjY', 'YWJjY='];
+  for (let i = 0; i < 300; i++) {
+    let text = '';
+    const length = Math.floor(next() * 14);
+    for (let j = 0; j < length; j++) text += next() < 0.85 ? alphabet[Math.floor(next() * 64)] : odd[Math.floor(next() * odd.length)];
+    decodeInputs.push(text);
+  }
+  const encodeInputs = ['', 'a', 'ab', 'abc', 'abcd', 'ÿ\u0000\u0080', 'café', 'Ā', 'ok😀'];
+  for (let i = 0; i < 200; i++) {
+    let text = '';
+    const length = Math.floor(next() * 10);
+    for (let j = 0; j < length; j++) text += String.fromCharCode(next() < 0.97 ? Math.floor(next() * 256) : 256 + Math.floor(next() * 1000));
+    encodeInputs.push(text);
+  }
+  const source = `
+const DECODE: readonly string[] = ${JSON.stringify(decodeInputs)};
+const ENCODE: readonly string[] = ${JSON.stringify(encodeInputs)};
+
+function codes(text: string): string {
+  const out: number[] = [];
+  for (let i = 0; i < text.length; i++) out.push(text.charCodeAt(i));
+  return out.join('.');
+}
+
+export function decode(): string {
+  const out: string[] = [];
+  for (const input of DECODE) {
+    try {
+      out.push(codes(atob(input)));
+    } catch (error) {
+      out.push('<' + (error as Error).name + ': ' + (error as Error).message + '>');
+    }
+  }
+  return out.join('|');
+}
+
+export function encode(): string {
+  const out: string[] = [];
+  for (const input of ENCODE) {
+    try {
+      out.push(btoa(input));
+    } catch (error) {
+      out.push('<' + (error as Error).name + ': ' + (error as Error).message + '>');
+    }
+  }
+  return out.join('|');
+}
+
+export function roundTrip(): string {
+  return atob(btoa('any carnal pleasure.')) + ' ' + btoa(atob('YW55IGNhcm5hbCBwbGVhcw'));
+}
+
+export function uncaught(): string {
+  return atob('%');
+}
+`;
+  const { space } = await matchesNode(t, source);
+  // Base64 needs no crate.
+  assert.deepEqual(dependencies(space), []);
+  assert.equal(space.exists('generated.deps.toml'), false);
+});
+
+test('structuredClone copies clonable values exactly', async t => {
+  await matchesNode(t, `
+interface Point { readonly x: number; readonly y: number; readonly tags: readonly string[] }
+interface Shape { readonly name: string; readonly points: readonly Point[]; readonly scale?: number }
+
+function make(): Shape {
+  return { name: 'tri', points: [{ x: 1, y: -0, tags: ['a'] }, { x: NaN, y: 2, tags: [] }] };
+}
+
+export function cloned(): string {
+  const copy = structuredClone(make());
+  const first = copy.points[0];
+  const second = copy.points[1];
+  return \`\${copy.name} \${copy.points.length} \${first ? 1 / first.y === -Infinity : false} \${second ? Number.isNaN(second.x) : false} \${copy.scale === undefined} \${first?.tags.join('+')}\`;
+}
+
+export function clonedMap(): string {
+  const meta = new Map<string, number>([['k', 1]]);
+  const copy = structuredClone(meta);
+  copy.set('k', 2);
+  return \`\${meta.get('k')} \${copy.get('k')} \${copy.size}\`;
+}
+
+export function clonedBytes(): string {
+  const bytes = new Uint8Array([1, 2, 3]);
+  const copy = structuredClone(bytes);
+  copy[0] = 9;
+  return \`\${bytes[0]} \${copy[0]} \${copy.length}\`;
+}
+
+export function clonedArray(): string {
+  const rows = [[1, 2], [3]];
+  const copy = structuredClone(rows);
+  copy.push([9]);
+  return rows.map(row => row.join('+')).join(' ') + ' / ' + copy.map(row => row.join('+')).join(' ');
+}
+
+export function clonedText(): string {
+  return structuredClone('text') + structuredClone(4) + String(structuredClone(true));
+}
+`);
+});
+
+test('crypto.getRandomValues and crypto.randomUUID', async t => {
+  const { space } = await matchesNode(t, `
+function fill(bytes: Uint8Array): void {
+  crypto.getRandomValues(bytes);
+}
+
+export function lengths(): string {
+  const bytes = new Uint8Array(32);
+  globalThis.crypto.getRandomValues(bytes);
+  const words = new Uint32Array(4);
+  crypto.getRandomValues(words);
+  const signed = new Int32Array(3);
+  crypto.getRandomValues(signed);
+  const more = new Uint8Array(65536);
+  fill(more);
+  let nonZero = 0;
+  for (const byte of more) if (byte !== 0) nonZero++;
+  return \`\${bytes.length},\${words.length},\${signed.length},\${more.length},\${nonZero > 60000}\`;
+}
+
+export function fresh(): string {
+  const value = crypto.getRandomValues(new Uint32Array(1))[0] ?? -1;
+  return String(Math.floor(value / 4294967296) === 0 && Number.isInteger(value));
+}
+
+export function quota(): string {
+  const bytes = new Uint8Array(65537);
+  try {
+    crypto.getRandomValues(bytes);
+    return 'filled';
+  } catch (error) {
+    return (error as Error).name + ': ' + (error as Error).message;
+  }
+}
+
+export function quotaWords(): string {
+  const words = new Uint32Array(16385);
+  try {
+    crypto.getRandomValues(words);
+    return 'filled';
+  } catch (error) {
+    return (error as Error).name + ': ' + (error as Error).message;
+  }
+}
+
+export function uuids(): string {
+  const a = crypto.randomUUID();
+  const b = crypto.randomUUID();
+  return \`\${/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.test(a)},\${a !== b}\`;
+}
+
+export function detection(): string {
+  const crypto = globalThis.crypto;
+  const present = typeof globalThis.crypto !== 'undefined' && typeof globalThis.crypto.getRandomValues === 'function';
+  const local = typeof crypto?.getRandomValues === 'function' && typeof crypto.subtle === 'object' ? 'local' : 'none';
+  return String(present) + ' ' + local + ' ' + (typeof atob === 'function') + ' ' + (typeof structuredClone === 'function');
+}
+`);
+  // Only the operating system's random source is needed.
+  assert.deepEqual(dependencies(space), ['getrandom = "=0.3.4"']);
+});
+
+test('crypto.subtle digests match Node byte for byte', async t => {
+  const next = random(11);
+  const messages = ['', 'abc', 'abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq', 'a'.repeat(1000)];
+  for (let i = 0; i < 40; i++) {
+    const length = Math.floor(next() * 300);
+    messages.push(Array.from({ length }, () => Math.floor(next() * 256).toString(16).padStart(2, '0')).join(''));
+  }
+  await matchesNode(t, `${HEX}
+const MESSAGES: readonly string[] = ${JSON.stringify(messages)};
+
+function encode(message: string): Uint8Array<ArrayBuffer> {
+  if (/^[0-9a-f]*$/.test(message) && message.length % 2 === 0 && message !== 'abc') return fromHex(message);
+  return new TextEncoder().encode(message);
+}
+
+export async function digests(): Promise<string> {
+  const out: string[] = [];
+  for (const algorithm of ['SHA-1', 'SHA-256', 'sha-384', 'SHA-512']) {
+    for (const message of MESSAGES) {
+      out.push(hex(new Uint8Array(await crypto.subtle.digest(algorithm, encode(message)))));
+    }
+  }
+  return out.join(',');
+}
+
+function sha1(data: Uint8Array<ArrayBuffer>): Promise<ArrayBuffer> {
+  return crypto.subtle.digest('SHA-1', data);
+}
+
+// A digest copies its input when it is called.
+export async function copiedInput(): Promise<string> {
+  const data = new Uint8Array(3);
+  const pending = crypto.subtle.digest('SHA-256', data);
+  data[0] = 1;
+  const forwarded = sha1(new Uint8Array(2));
+  return hex(new Uint8Array(await pending)) + ' ' + hex(new Uint8Array(await forwarded)) + ' ' + data[0];
+}
+
+export async function objectAlgorithm(): Promise<string> {
+  const digest = await crypto.subtle.digest({ name: 'SHA-256' }, new Uint8Array([1, 2, 3]));
+  return hex(new Uint8Array(digest));
+}
+
+export async function unknownAlgorithm(): Promise<string> {
+  try {
+    await crypto.subtle.digest('MD5', new Uint8Array(1));
+    return 'digested';
+  } catch (error) {
+    return (error as Error).name + ': ' + (error as Error).message;
+  }
+}
+`);
+});
+
+test('AES-CBC and HMAC match Node, with their errors', async t => {
+  const next = random(5);
+  const cases = [];
+  for (let i = 0; i < 24; i++) {
+    const bytes = n => Array.from({ length: n }, () => Math.floor(next() * 256).toString(16).padStart(2, '0')).join('');
+    cases.push({ key: bytes([16, 24, 32][i % 3]), iv: bytes(16), data: bytes(Math.floor(next() * 70)) });
+  }
+  await matchesNode(t, `${HEX}
+interface Case { readonly key: string; readonly iv: string; readonly data: string }
+const CASES: readonly Case[] = ${JSON.stringify(cases)};
+
+async function aesKey(raw: Uint8Array<ArrayBuffer>, usages: 'both' | 'encrypt' | 'decrypt'): Promise<CryptoKey> {
+  if (usages === 'both') return crypto.subtle.importKey('raw', raw, { name: 'AES-CBC' }, false, ['encrypt', 'decrypt']);
+  if (usages === 'encrypt') return crypto.subtle.importKey('raw', raw, { name: 'AES-CBC' }, false, ['encrypt']);
+  return crypto.subtle.importKey('raw', raw, 'aes-cbc', true, ['decrypt']);
+}
+
+export async function cbc(): Promise<string> {
+  const out: string[] = [];
+  for (const item of CASES) {
+    const key = await aesKey(fromHex(item.key), 'both');
+    const iv = fromHex(item.iv);
+    const sealed = new Uint8Array(await crypto.subtle.encrypt({ name: 'AES-CBC', iv }, key, fromHex(item.data)));
+    const opened = new Uint8Array(await crypto.subtle.decrypt({ name: 'AES-CBC', iv }, key, sealed));
+    out.push(hex(sealed) + ':' + String(hex(opened) === item.data));
+  }
+  return out.join(',');
+}
+
+// NIST SP 800-38A F.2.1, without the padding block Web Crypto adds.
+export async function nist(): Promise<string> {
+  const key = await aesKey(fromHex('2b7e151628aed2a6abf7158809cf4f3c'), 'encrypt');
+  const iv = fromHex('000102030405060708090a0b0c0d0e0f');
+  const sealed = await crypto.subtle.encrypt({ name: 'AES-CBC', iv }, key, fromHex('6bc1bee22e409f96e93d7e117393172a'));
+  return hex(new Uint8Array(sealed, 0, 16));
+}
+
+
+export async function errors(): Promise<string> {
+  const key = await aesKey(new Uint8Array(16), 'both');
+  const encryptOnly = await aesKey(new Uint8Array(16), 'encrypt');
+  const hmac = await crypto.subtle.importKey('raw', new Uint8Array(8), { name: 'HMAC', hash: 'SHA-256' }, false, ['sign']);
+  return [
+    await crypto.subtle.importKey('raw', new Uint8Array(15), { name: 'AES-CBC' }, false, ['encrypt']).then(() => 'ok', error => (error as Error).name + ': ' + (error as Error).message),
+    await crypto.subtle.importKey('raw', new Uint8Array(15), { name: 'AES-CBC' }, false, ['sign']).then(() => 'ok', error => (error as Error).name + ': ' + (error as Error).message),
+    await crypto.subtle.importKey('raw', new Uint8Array(15), { name: 'AES-CBC' }, false, []).then(() => 'ok', error => (error as Error).name + ': ' + (error as Error).message),
+    await crypto.subtle.importKey('raw', new Uint8Array(16), { name: 'AES-CBC' }, false, []).then(() => 'ok', error => (error as Error).name + ': ' + (error as Error).message),
+    await crypto.subtle.importKey('raw', new Uint8Array(0), { name: 'HMAC', hash: 'SHA-1' }, false, ['sign']).then(() => 'ok', error => (error as Error).name + ': ' + (error as Error).message),
+    await crypto.subtle.importKey('raw', new Uint8Array(0), { name: 'HMAC', hash: 'SHA-1' }, false, []).then(() => 'ok', error => (error as Error).name + ': ' + (error as Error).message),
+    await crypto.subtle.importKey('raw', new Uint8Array(0), { name: 'HMAC', hash: 'SHA-1' }, false, ['encrypt']).then(() => 'ok', error => (error as Error).name + ': ' + (error as Error).message),
+    await crypto.subtle.importKey('raw', new Uint8Array(4), { name: 'HMAC', hash: 'SHA-3' }, false, ['sign']).then(() => 'ok', error => (error as Error).name + ': ' + (error as Error).message),
+    await crypto.subtle.importKey('raw', new Uint8Array(4), { name: 'HMAC', hash: { name: 'sha-1' } }, false, ['verify']).then(() => 'ok', error => (error as Error).name + ': ' + (error as Error).message),
+    await crypto.subtle.encrypt({ name: 'AES-CBC', iv: new Uint8Array(15) }, key, new Uint8Array(1)).then(() => 'ok', error => (error as Error).name + ': ' + (error as Error).message),
+    await crypto.subtle.decrypt({ name: 'AES-CBC', iv: new Uint8Array(15) }, encryptOnly, new Uint8Array(16)).then(() => 'ok', error => (error as Error).name + ': ' + (error as Error).message),
+    await crypto.subtle.decrypt({ name: 'AES-CBC', iv: new Uint8Array(16) }, encryptOnly, new Uint8Array(16)).then(() => 'ok', error => (error as Error).name + ': ' + (error as Error).message),
+    await crypto.subtle.encrypt({ name: 'AES-CBC', iv: new Uint8Array(16) }, hmac, new Uint8Array(1)).then(() => 'ok', error => (error as Error).name + ': ' + (error as Error).message),
+    await crypto.subtle.decrypt({ name: 'AES-CBC', iv: new Uint8Array(16) }, key, new Uint8Array(16)).then(() => 'ok', error => (error as Error).name + ': ' + (error as Error).message),
+    await crypto.subtle.decrypt({ name: 'AES-CBC', iv: new Uint8Array(16) }, key, new Uint8Array(15)).then(() => 'ok', error => (error as Error).name + ': ' + (error as Error).message),
+    await crypto.subtle.decrypt({ name: 'AES-CBC', iv: new Uint8Array(16) }, key, new Uint8Array(0)).then(() => 'ok', error => (error as Error).name + ': ' + (error as Error).message),
+    await crypto.subtle.sign('HMAC', key, new Uint8Array(1)).then(() => 'ok', error => (error as Error).name + ': ' + (error as Error).message),
+    await crypto.subtle.verify({ name: 'HMAC' }, hmac, new Uint8Array(32), new Uint8Array(1)).then(() => 'ok', error => (error as Error).name + ': ' + (error as Error).message),
+  ].join('\\n');
+}
+
+// RFC 4231 test cases 1, 2 and 6 (HMAC-SHA-224 is not in Web Crypto).
+export async function hmacVectors(): Promise<string> {
+  const out: string[] = [];
+  const vectors: readonly (readonly [string, string])[] = [
+    ['0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b', '4869205468657265'],
+    ['4a656665', '7768617420646f2079612077616e7420666f72206e6f7468696e673f'],
+    ['aa'.repeat(131), '54657374205573696e67204c6172676572205468616e20426c6f636b2d53697a65204b6579202d2048617368204b6579204669727374'],
+  ];
+  for (const hash of ['SHA-1', 'SHA-256', 'SHA-384', 'SHA-512']) {
+    for (const [key, data] of vectors) {
+      const imported = await crypto.subtle.importKey('raw', fromHex(key), { name: 'HMAC', hash }, false, ['sign', 'verify']);
+      const signature = new Uint8Array(await crypto.subtle.sign('HMAC', imported, fromHex(data)));
+      const valid = await crypto.subtle.verify('HMAC', imported, signature, fromHex(data));
+      const tampered = signature.slice();
+      tampered[0] = tampered[0]! ^ 1;
+      const invalid = await crypto.subtle.verify('HMAC', imported, tampered, fromHex(data));
+      const short = await crypto.subtle.verify('HMAC', imported, signature.subarray(1), fromHex(data));
+      out.push(hex(signature) + ':' + valid + ':' + invalid + ':' + short);
+    }
+  }
+  return out.join(',');
+}
+`);
+});
+
+test('host operations settle in Node order: argument errors at once, results as host tasks', async t => {
+  await matchesNode(t, `
+let log = '';
+
+export async function order(): Promise<string> {
+  const key = await crypto.subtle.importKey('raw', new Uint8Array(16), { name: 'AES-CBC' }, false, ['encrypt']);
+  queueMicrotask(() => { log += 'micro 1, '; });
+  crypto.subtle.digest('SHA-256', new Uint8Array(4)).then(() => { log += 'digest, '; });
+  crypto.subtle.digest('SHA-0', new Uint8Array(4)).then(() => { log += 'digest?, '; }, () => { log += 'unknown digest, '; });
+  crypto.subtle.importKey('raw', new Uint8Array(16), { name: 'AES-CBC' }, false, ['decrypt']).then(() => { log += 'import, '; });
+  crypto.subtle.encrypt({ name: 'AES-CBC', iv: new Uint8Array(16) }, key, new Uint8Array(4)).then(() => { log += 'encrypt, '; });
+  crypto.subtle.decrypt({ name: 'AES-CBC', iv: new Uint8Array(16) }, key, new Uint8Array(16)).then(() => { log += 'decrypted?, '; }, () => { log += 'usage, '; });
+  crypto.subtle.encrypt({ name: 'AES-CBC', iv: new Uint8Array(1) }, key, new Uint8Array(4)).then(() => { log += 'encrypted?, '; }, () => { log += 'iv, '; });
+  queueMicrotask(() => { log += 'micro 2, '; });
+  Promise.resolve().then(() => { log += 'then 1, '; }).then(() => { log += 'then 2, '; }).then(() => { log += 'then 3, '; });
+  await new Promise<void>(resolve => setTimeout(() => resolve(), 5));
+  return log;
+}
+`);
+});
+
+test('the Office encryption primitives of @christophervr/ole2 compile and match Node', async t => {
+  // The raw AES-CBC decryption trick, AES-ECB over CBC and HMAC, as upstream writes them.
+  await matchesNode(t, `${HEX}
+function getSubtle(): SubtleCrypto {
+  if (typeof globalThis.crypto !== 'undefined' && globalThis.crypto.subtle) {
+    return globalThis.crypto.subtle;
+  }
+  throw new Error('Web Crypto API (crypto.subtle) is not available in this environment.');
+}
+
+function getCrypto(): Crypto {
+  if (typeof globalThis.crypto !== 'undefined') return globalThis.crypto;
+  throw new Error('crypto API is not available in this environment.');
+}
+
+async function hash(algorithm: string, data: Uint8Array): Promise<Uint8Array> {
+  const subtle = getSubtle();
+  const result = await subtle.digest(algorithm, data as unknown as BufferSource);
+  return new Uint8Array(result);
+}
+
+async function aesCbcDecryptRaw(key: Uint8Array, iv: Uint8Array, input: Uint8Array): Promise<Uint8Array> {
+  const subtle = getSubtle();
+  const blockSize = 16;
+  const data = new Uint8Array(Math.ceil(input.length / blockSize) * blockSize);
+  data.set(input);
+  if (data.length === 0) return new Uint8Array(0);
+  const cryptoKey = await subtle.importKey('raw', key as unknown as BufferSource, { name: 'AES-CBC' }, false, ['encrypt', 'decrypt']);
+  const lastCiphertextBlock = data.slice(data.length - blockSize);
+  const paddingPlaintext = new Uint8Array(blockSize);
+  paddingPlaintext.fill(blockSize);
+  const encryptedPadding = await subtle.encrypt({ name: 'AES-CBC', iv: lastCiphertextBlock as unknown as BufferSource },
+    cryptoKey, paddingPlaintext as unknown as BufferSource);
+  const encPadBlock = new Uint8Array(encryptedPadding).slice(0, blockSize);
+  const paddedData = new Uint8Array(data.length + blockSize);
+  paddedData.set(data);
+  paddedData.set(encPadBlock, data.length);
+  const result = await subtle.decrypt({ name: 'AES-CBC', iv: iv as unknown as BufferSource }, cryptoKey, paddedData);
+  return new Uint8Array(result).slice(0, data.length);
+}
+
+async function aesEcbEncrypt(key: Uint8Array, data: Uint8Array): Promise<Uint8Array> {
+  const padded = new Uint8Array(Math.ceil(data.length / 16) * 16);
+  padded.set(data);
+  const subtle = getSubtle();
+  const cryptoKey = await subtle.importKey('raw', key as BufferSource, { name: 'AES-CBC' }, false, ['encrypt']);
+  const iv = new Uint8Array(16);
+  const out = new Uint8Array(padded.length);
+  for (let at = 0; at < padded.length; at += 16) {
+    const block = padded.slice(at, at + 16);
+    const result = await subtle.encrypt({ name: 'AES-CBC', iv }, cryptoKey, block);
+    out.set(new Uint8Array(result, 0, 16), at);
+  }
+  return out;
+}
+
+async function hmac(algorithm: string, key: Uint8Array, data: Uint8Array): Promise<Uint8Array> {
+  const subtle = getSubtle();
+  const cryptoKey = await subtle.importKey('raw', key as unknown as BufferSource, { name: 'HMAC', hash: algorithm }, false, ['sign']);
+  const result = await subtle.sign('HMAC', cryptoKey, data as unknown as BufferSource);
+  return new Uint8Array(result);
+}
+
+function randomBytes(size: number): Uint8Array {
+  const bytes = new Uint8Array(size);
+  getCrypto().getRandomValues(bytes);
+  return bytes;
+}
+
+export async function office(): Promise<string> {
+  const key = fromHex('000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f');
+  const plain = new TextEncoder().encode('Office documents encrypt with AES in ECB and CBC modes.');
+  const ecb = await aesEcbEncrypt(key, plain);
+  const raw = await aesCbcDecryptRaw(key, new Uint8Array(16), ecb);
+  const salt = randomBytes(16);
+  const mac = await hmac('SHA512', key, plain);
+  return \`\${hex(ecb)} \${hex(raw)} \${hex(await hash('SHA-512', plain))} \${hex(mac).length} \${salt.length}\`;
+}
+`);
+});
+
+test('unsupported host API forms fail closed', async t => {
+  await rejects(t, [
+    ['AES-GCM', `export async function f(k: CryptoKey): Promise<number> {
+  return (await crypto.subtle.encrypt({ name: 'AES-GCM', iv: new Uint8Array(12) }, k, new Uint8Array(1))).byteLength;
+}`, /AES-GCM algorithm is not supported by the host layer/u],
+    ['the jwk format', `export async function f(): Promise<boolean> {
+  const key = await crypto.subtle.importKey('jwk', { kty: 'oct' }, { name: 'AES-CBC' }, false, ['encrypt']);
+  return key.extractable;
+}`, /only the 'raw' format/u],
+    ['a runtime algorithm object for importKey', `export async function f(name: string): Promise<CryptoKey> {
+  return crypto.subtle.importKey('raw', new Uint8Array(16), { name }, false, ['encrypt']);
+}`, /algorithm name must be a string literal/u],
+    ['a float array', `export function f(): number {
+  const values = new Float64Array(2);
+  crypto.getRandomValues(values);
+  return values.length;
+}`, /getRandomValues|Float64Array|unsupported/u],
+    ['a class instance', `class Box { value = 1; }
+export function f(): number { return structuredClone(new Box()).value; }`, /structuredClone cannot copy/u],
+    ['two views of one buffer', `export async function f(): Promise<number> {
+  const buffer = await crypto.subtle.digest('SHA-1', new Uint8Array(1));
+  const a = new Uint8Array(buffer);
+  const b = new Uint8Array(buffer);
+  a[0] = 1;
+  return b[0] ?? 0;
+}`, /read more than once/u],
+    ['a crypto key property', `export async function f(k: CryptoKey): Promise<boolean> { return k.extractable; }`, /./u],
+    ['bytes an async function shares with its caller', `async function first(data: Uint8Array): Promise<number> {
+  await null;
+  return data[0] ?? -1;
+}
+export function f(data: Uint8Array): Promise<number> {
+  return first(data);
+}`, /async call copies this parameter/u],
+  ]);
+});
+
+test('generated modules list exactly the crates their host APIs need', async t => {
+  const space = workspace(t);
+  space.write('entry.ts', `export async function f(): Promise<number> {
+  return (await crypto.subtle.digest('SHA-1', new Uint8Array(1))).byteLength;
+}`);
+  success(space.compile());
+  const header = space.read('generated.rs').split('\n').slice(0, 7);
+  assert.deepEqual(header.slice(1, 6), ['aes = "=0.8.4"', 'cbc = { version = "=0.1.2", features = ["alloc"] }', 'hmac = "=0.12.1"',
+    'sha1 = "=0.10.7"', 'sha2 = "=0.10.9"'].map(line => `// Cargo dependency: ${line}`));
+  assert.equal(space.read('generated.deps.toml'), `# Cargo dependencies of generated.rs.
+[dependencies]
+aes = "=0.8.4"
+cbc = { version = "=0.1.2", features = ["alloc"] }
+hmac = "=0.12.1"
+sha1 = "=0.10.7"
+sha2 = "=0.10.9"
+`);
+  // A later output without host APIs removes the stale file.
+  space.write('entry.ts', 'export function g(): number { return 1; }');
+  success(space.compile());
+  assert.equal(space.exists('generated.deps.toml'), false);
+});

@@ -1,0 +1,113 @@
+// Harness for the host platform layer: generated Rust that uses host APIs needs the crates its
+// header lists, so it builds with Cargo in one shared crate (target/host-tests) whose
+// dependencies build once, and its output is compared with Node running the same program.
+import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { createRequire } from 'node:module';
+import { tmpdir } from 'node:os';
+import { dirname, join } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { build } from 'esbuild';
+
+const repository = fileURLToPath(new URL('../../', import.meta.url));
+const cli = join(repository, 'bin', 'ts-to-rust.mjs');
+const crate = join(repository, 'target', 'host-tests', 'app');
+const targetDir = join(repository, 'target', 'host-tests', 'target');
+const TSCONFIG = JSON.stringify({ compilerOptions: { strict: true, noUncheckedIndexedAccess: true,
+  exactOptionalPropertyTypes: true, target: 'ES2022', module: 'ESNext', moduleResolution: 'Bundler', lib: ['ES2022', 'DOM'] },
+include: ['*.ts'] });
+
+function run(command, args, options = {}) {
+  const result = spawnSync(command, args, { encoding: 'utf8', timeout: 900_000, windowsHide: true, ...options });
+  assert.ifError(result.error);
+  return result;
+}
+
+export function success({ status, stdout, stderr }) {
+  assert.equal(status, 0, stderr || stdout);
+  return stdout;
+}
+
+export function workspace(t) {
+  const root = mkdtempSync(join(tmpdir(), 'ts-rust-host-'));
+  if (!process.env.TS_TO_RUST_KEEP) t.after(() => rmSync(root, { recursive: true, force: true }));
+  const write = (path, text) => {
+    mkdirSync(dirname(join(root, path)), { recursive: true });
+    writeFileSync(join(root, path), text);
+  };
+  write('tsconfig.json', TSCONFIG);
+  const compile = () => run(process.execPath, [cli, '--project', 'tsconfig.json', '--input', 'entry.ts', '--output', 'generated.rs',
+    ...(process.env.TS_TO_RUST_TEST_EMITTER ? ['--emitter', process.env.TS_TO_RUST_TEST_EMITTER] : [])], { cwd: root });
+  const read = path => readFileSync(join(root, path), 'utf8');
+  return { root, write, compile, read, exists: path => existsSync(join(root, path)) };
+}
+
+// Each named export takes no arguments and returns (a promise of) a string, number or boolean;
+// a thrown error or rejection prints as `<name: message>`.
+const SHOW_JS = names => `const app = require('./bundle.cjs');
+(async () => {
+  for (const name of ${JSON.stringify(names)}) {
+    let line;
+    try { line = String(await app[name]()); } catch (error) { line = '<' + error.name + ': ' + error.message + '>'; }
+    console.log(name + ': ' + line);
+  }
+})();
+`;
+
+function mainRust(names) {
+  return [
+    '#![deny(warnings)]',
+    '#[allow(dead_code, unused_imports)]',
+    'mod generated;',
+    'trait Show { fn show(self) -> String; }',
+    'impl Show for Vec<u16> { fn show(self) -> String { String::from_utf16_lossy(&self) } }',
+    'impl Show for f64 { fn show(self) -> String { format!("{self}") } }',
+    'impl Show for bool { fn show(self) -> String { format!("{self}") } }',
+    'impl<T: Show, E: std::fmt::Display> Show for Result<T, E> { fn show(self) -> String { match self { Ok(value) => value.show(), Err(error) => format!("<{error}>") } } }',
+    'fn main() {',
+    ...names.map(name => `    println!("${name}: {}", generated::${name}().show());`),
+    '}',
+    '',
+  ].join('\n');
+}
+
+// The `[dependencies]` lines of the generated module's `.deps.toml` (none when it needs none).
+export function dependencies(space) {
+  if (!space.exists('generated.deps.toml')) return [];
+  const toml = space.read('generated.deps.toml');
+  return toml.split('[dependencies]\n')[1].trim().split('\n').filter(Boolean);
+}
+
+// Builds the generated module with Cargo (warnings are errors, and Clippy must pass) and runs it.
+export function runRust(rust, deps, names) {
+  mkdirSync(join(crate, 'src'), { recursive: true });
+  const manifest = join(crate, 'Cargo.toml');
+  const toml = `[package]\nname = "host-app"\nversion = "0.0.0"\nedition = "2024"\npublish = false\n\n[dependencies]\n${deps.join('\n')}\n\n[workspace]\n`;
+  if (!existsSync(manifest) || readFileSync(manifest, 'utf8') !== toml) writeFileSync(manifest, toml);
+  writeFileSync(join(crate, 'src', 'generated.rs'), rust);
+  writeFileSync(join(crate, 'src', 'main.rs'), mainRust(names));
+  const cargo = (command, ...rest) => success(run('cargo', [command, '--quiet', '--manifest-path', manifest,
+    '--target-dir', targetDir, ...rest]));
+  cargo('clippy', '--', '-D', 'warnings');
+  cargo('build');
+  const executable = join(targetDir, 'debug', process.platform === 'win32' ? 'host-app.exe' : 'host-app');
+  return run(executable, []);
+}
+
+// Compiles `source` and compares the Rust binary's output with Node running the same program
+// (bundled with esbuild). Returns the workspace and the printed lines.
+export async function matchesNode(t, source, expected) {
+  const space = workspace(t);
+  space.write('entry.ts', source);
+  await build({ absWorkingDir: space.root, entryPoints: ['entry.ts'], outfile: 'bundle.cjs', bundle: true,
+    platform: 'node', format: 'cjs', logLevel: 'silent' });
+  const exports = Object.keys(createRequire(join(space.root, 'entry.ts'))('./bundle.cjs'));
+  space.write('show.cjs', SHOW_JS(exports));
+  const node = success(run(process.execPath, ['show.cjs'], { cwd: space.root }));
+  success(space.compile());
+  const rust = success(runRust(space.read('generated.rs'), dependencies(space), exports));
+  assert.equal(rust, node);
+  if (expected) assert.equal(rust.replace(/\r\n/gu, '\n'), expected);
+  return { space, lines: rust.replace(/\r\n/gu, '\n').trim().split('\n') };
+}

@@ -11,7 +11,7 @@ import ts from 'typescript';
 const K = ts.SyntaxKind;
 const promisedOf = type => /^promise<(.*)>$/u.exec(type ?? '')?.[1];
 const ERRORS = ['Error', 'TypeError', 'RangeError', 'SyntaxError', 'ReferenceError', 'EvalError', 'URIError'];
-// Globals that need the host platform layer (a later milestone).
+// Globals the host platform layer (src/host.mjs) does not provide yet.
 const HOST_GLOBALS = new Set(['fetch', 'Worker', 'SharedWorker', 'DecompressionStream', 'CompressionStream',
   'XMLHttpRequest', 'WebSocket', 'OffscreenCanvas', 'createImageBitmap', 'requestAnimationFrame', 'Blob', 'FileReader',
   'Response', 'Request', 'ReadableStream', 'WritableStream', 'TransformStream', 'BroadcastChannel', 'MessageChannel']);
@@ -166,7 +166,8 @@ export function createPromiseLowering(ctx) {
   function checkAsyncArguments(node, locals) {
     for (const arg of node.arguments) {
       const type = ctx.valueType(ctx.typeAt(arg));
-      if (!type || !ctx.isComposite(type)) continue;
+      // An async function owns a copy of its Uint8Array arguments too.
+      if (!type || !ctx.isComposite(type) && type !== 'bytes') continue;
       let base = ctx.stripParens(arg);
       while (ts.isNonNullExpression(base) || ts.isAsExpression(base)) base = ctx.stripParens(base.expression);
       if (ts.isPropertyAccessExpression(base) || ts.isElementAccessExpression(base)) {
@@ -465,12 +466,8 @@ export function createPromiseLowering(ctx) {
     }
     const head = ts.isCallExpression(node) || ts.isNewExpression(node) ? node.expression : node;
     if (ts.isIdentifier(head) && (HOST_GLOBALS.has(head.text) || UNSUPPORTED_SCHEDULING.has(head.text)) && ctx.builtin(head)) {
-      if (HOST_GLOBALS.has(head.text)) fail(head, `${head.text} needs the host platform layer, which is not available yet`);
+      if (HOST_GLOBALS.has(head.text)) fail(head, `${head.text} is not provided by the host platform layer yet`);
       fail(head, `${head.text} is unsupported`);
-    }
-    if (ts.isPropertyAccessExpression(node) && node.name.text === 'subtle' && ts.isIdentifier(node.expression)
-        && node.expression.text === 'crypto') {
-      fail(node, 'crypto.subtle needs the host platform layer, which is not available yet');
     }
     if (ts.isPropertyAccessExpression(node) && node.name.text === 'nextTick' && ts.isIdentifier(node.expression)
         && node.expression.text === 'process') {
@@ -493,7 +490,10 @@ export function createPromiseLowering(ctx) {
       if (isPromiseType(receiver)) return promiseMethod(node, locals);
       if (callee.name.text === 'then' && isThenable(receiver)) fail(node, 'thenables that are not Promises are unsupported');
     }
-    if (isPromiseType(ctx.typeAt(node))) checkAsyncArguments(node, locals);
+    // A host operation (`crypto.subtle.digest(...)`) copies its arguments when called.
+    const declaration = checker.getResolvedSignature(node)?.declaration;
+    const host = declaration && isDefaultLibrary(declaration.getSourceFile());
+    if (isPromiseType(ctx.typeAt(node)) && !host) checkAsyncArguments(node, locals);
     return undefined;
   }
 

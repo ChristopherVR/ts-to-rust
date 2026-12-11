@@ -4,6 +4,7 @@ import vm from 'node:vm';
 import { lowerPackages, originOf, packageHost } from './js-lane.mjs';
 import { JsError } from './js-model.mjs';
 import { discoverModules, typeOnlyStatement } from './modules.mjs';
+import { createHost } from './host.mjs';
 import { checkInteropPackages, createInterop } from './interop.mjs';
 import { loadUnits, unitContext, UnitMap, unitNotes, unitOptions } from './package-units.mjs';
 import { createModuleEvaluator } from './const-eval.mjs';
@@ -277,6 +278,16 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
     valueType: type => valueType(type), typeAt: node => typeAt(node), stripParens: node => stripParens(node),
     q: node => q(node), checkClosureArguments: (node, args, locals) => checkClosureArguments(node, args, locals),
     recordFields: name => recordList.find(record => record.name === name).fields });
+  // Host APIs that are not ECMAScript (src/host.mjs).
+  const host = createHost({ checker, fail, isDefaultLibrary, expression: (node, locals) => expression(node, locals),
+    coerce: (value, target, node) => coerce(value, target, node), stripAssertions: node => stripAssertions(node),
+    isPure: node => isPure(node), insideCaughtBlock: node => insideCaughtBlock(node),
+    shorthandValue: (property, locals) => {
+      const local = locals.get(checker.getShorthandAssignmentValueSymbol(property));
+      if (!local) fail(property, 'a shorthand property of a host API argument must name a local');
+      return { type: local.type, ir: local.cell ? { kind: 'cellget', cell: { kind: 'variable', name: local.name } }
+        : { kind: 'variable', name: local.name } };
+    } });
   const { numbers: modules, namespaceImports, dependencies } = discoverModules(source, program, project, allowPackages, fail,
     compilePackages, units, interop);
   const symbols = keyed();
@@ -670,7 +681,7 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
       }
       return typeSubst.get(type);
     }
-    const handle = interop.valueType(type);
+    const handle = interop.valueType(type) ?? host.valueType(type);
     if (handle) return handle;
     const promised = promises.valueType(type);
     if (promised !== undefined) return promised || undefined;
@@ -2021,7 +2032,7 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
       const chained = optionalChain(node, locals);
       if (chained) return chained;
     }
-    const js = interop.expression(node, locals);
+    const js = interop.expression(node, locals) ?? host.expression(node, locals);
     if (js) return js;
     const date = dateExpression(node, locals);
     if (date) return date;
@@ -4896,16 +4907,21 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
   const constantOf = ir => ir?.kind === 'literal' && ir.type === 'bool' ? ir.value === 'true' : undefined;
   // `typeof value === 'number'` and the like: decided by the value's Rust type, or a test of
   // whether an optional is empty.
-  // The target assumption for host feature detection: compiled code runs without a JavaScript
-  // host, so `globalThis` holds only the ECMAScript built-ins. `typeof globalThis` is 'object';
-  // `typeof globalThis.crypto` (any other global) is 'undefined', as is an optional chain from
-  // it (`typeof globalThis.crypto?.subtle`).
+  // The target assumption for host feature detection: `globalThis` holds the ECMAScript
+  // built-ins and the APIs of the host platform layer (src/host.mjs), nothing else. `typeof
+  // globalThis` is 'object'; `typeof globalThis.crypto.subtle` is 'object' (a host API);
+  // `typeof globalThis.document` (any other global) is 'undefined', as is an optional chain from
+  // it (`typeof globalThis.document?.body`).
   function hostTypeof(subject) {
     subject = stripParens(subject);
     // `globalThis` itself has no declaration; a local of that name would have one.
     const isGlobal = node => ts.isIdentifier(node) && node.text === 'globalThis'
       && !checker.getSymbolAtLocation(node)?.declarations?.length;
     if (isGlobal(subject)) return 'object';
+    // A host API by its own name (`typeof crypto`, `typeof atob`), or a member of a host object.
+    if (ts.isIdentifier(subject) && builtin(subject)) return host.typeofPath([subject.text]);
+    const member = host.memberTypeof(subject);
+    if (member) return member;
     const chain = [];
     let current = subject;
     while (ts.isPropertyAccessExpression(current) || ts.isNonNullExpression(current) || ts.isParenthesizedExpression(current)) {
@@ -4915,6 +4931,8 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
     if (!chain.length || !isGlobal(current)) return undefined;
     const name = chain[0].name.text;
     if (ECMASCRIPT_GLOBALS.has(name)) return undefined;
+    const known = host.typeofPath(chain.map(link => link.name.text));
+    if (known || host.typeofPath([name])) return known;
     // Reading a property of the missing global throws unless every later link is optional.
     return chain.slice(1).every(link => link.questionDotToken) ? 'undefined' : undefined;
   }
@@ -4989,8 +5007,10 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
 
   function condition(node, locals) {
     while (ts.isParenthesizedExpression(node)) node = node.expression;
-    // A global the target does not have (see `hostTypeof`) tests false.
-    if (hostTypeof(node) === 'undefined') return { type: 'bool', ir: FALSE };
+    // A global the target does not have (see `hostTypeof`) tests false; a host API, true.
+    const hosted = hostTypeof(node);
+    if (hosted === 'undefined') return { type: 'bool', ir: FALSE };
+    if (hosted || host.truthy(node)) return { type: 'bool', ir: TRUE };
     const typeofIr = typeofTest(node, locals);
     if (typeofIr) return typeofIr;
     if (ts.isBinaryExpression(node) && logical.has(node.operatorToken.kind)) {
@@ -5098,6 +5118,8 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
 
   // A call that changes a typed array in place (`x.set(...)`, `x.fill(...)`): the receiver.
   function typedMutation(node) {
+    const filled = host.randomFillTarget(node);
+    if (filled) return filled;
     if (!ts.isCallExpression(node) || !ts.isPropertyAccessExpression(node.expression)
         || !['set', 'fill', 'copyWithin', 'reverse', 'sort'].includes(node.expression.name.text)) return undefined;
     const receiver = stripParens(node.expression.expression);
@@ -5836,6 +5858,8 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
 
   // `bytes.set(source, offset?)`, `bytes.fill(value, start?, end?)` and DataView setters.
   function typedChange(update, locals) {
+    const hosted = host.update(update, locals, changeableLocal);
+    if (hosted) return hosted;
     const method = update.expression.name.text;
     const receiver = stripParens(update.expression.expression);
     const args = update.arguments;
@@ -6442,10 +6466,17 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
       });
     }
     // A Uint8Array parameter the function changes is owned bytes the caller lends mutably.
+    // An async function keeps its parameters past its first `await`: its Uint8Array
+    // parameters are owned copies too (an async call copies its array arguments).
     for (const { binding, implementation } of implementations) {
       if (!binding || binding.generic) continue;
       for (const index of mutatedParams.get(implementation)) {
         if (binding.params[index] === 'bytes') binding.params[index] = 'typed<u8>';
+      }
+      if (promises.isAsync(implementation)) {
+        binding.params.forEach((type, index) => {
+          if (type === 'bytes') binding.params[index] = 'typed<u8>';
+        });
       }
     }
     for (const implementation of classImplementations) {

@@ -8,7 +8,8 @@
 //! shared handle to an object of any class in the hierarchy rooted at `Root`; `typed<K>` (an
 //! owned `Uint8Array`, `Uint32Array` or `Int32Array` for `K` = `u8`, `u32`, `i32`, or the bytes
 //! of an owned `DataView` for `view`), `bigint` (`i128`) and `union<A;B>` (a union of two or
-//! three of `f64`, `bool` and `text`, a Rust enum). Equal spellings and shorthands
+//! three of `f64`, `bool` and `text`, a Rust enum), and `host<K>` (a value of the host platform
+//! layer: `crypto`, `subtle` or `cryptokey`). Equal spellings and shorthands
 //! intern to the same id.
 
 use serde::{Deserialize, Deserializer};
@@ -75,6 +76,43 @@ enum Def {
     /// A generator object (or another iterator compiled as one) yielding values of a type: a
     /// shared handle.
     Gen(Scalar),
+    /// A value of the host platform layer (`crypto`, `crypto.subtle`, a `CryptoKey`).
+    Host(Host),
+}
+
+/// The kinds of host platform values (see native/src/host/).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum Host {
+    Crypto,
+    Subtle,
+    CryptoKey,
+}
+
+impl Host {
+    const ALL: [(Self, &'static str, &'static str); 3] = [
+        (Self::Crypto, "crypto", "self::__tsr_host_crypto::Crypto"),
+        (Self::Subtle, "subtle", "self::__tsr_host_crypto::Subtle"),
+        (
+            Self::CryptoKey,
+            "cryptokey",
+            "self::__tsr_host_crypto::CryptoKey",
+        ),
+    ];
+
+    fn named(name: &str) -> Option<Self> {
+        Self::ALL
+            .iter()
+            .find(|(_, known, _)| *known == name)
+            .map(|(host, ..)| *host)
+    }
+
+    fn rust(self) -> &'static str {
+        Self::ALL
+            .iter()
+            .find(|(host, ..)| *host == self)
+            .map(|(.., rust)| *rust)
+            .expect("every host kind is listed")
+    }
 }
 
 /// The element kind of an owned typed array.
@@ -298,6 +336,11 @@ impl Scalar {
     /// A shared handle to a JavaScript `Date`.
     pub(crate) fn date() -> Self {
         Self::intern(Def::Date)
+    }
+
+    /// A value of the host platform layer.
+    pub(crate) fn host(kind: Host) -> Self {
+        Self::intern(Def::Host(kind))
     }
 
     /// A handle to an object of a package kept as JavaScript.
@@ -669,6 +712,8 @@ impl Scalar {
                 } else if let Some(inner) = inner("map<") {
                     let (key, value) = inner.split_once(',')?;
                     Self::map(Self::parse(key)?, Self::parse(value)?)?
+                } else if let Some(name) = inner("host<") {
+                    Self::host(Host::named(name)?)
                 } else if let Some(inner) = inner("promise<") {
                     Self::promise(Self::parse(inner)?)?
                 } else if let Some(inner) = inner("gen<") {
@@ -775,6 +820,7 @@ impl fmt::Display for Scalar {
             Def::Cell(value) => write!(f, "self::__tsr_cell::Cell<{value}>"),
             Def::Date => f.write_str("self::__tsr_date::Date"),
             Def::Gen(value) => write!(f, "self::__tsr_gen::Gen<{value}>"),
+            Def::Host(kind) => f.write_str(kind.rust()),
         }
     }
 }

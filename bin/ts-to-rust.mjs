@@ -88,11 +88,17 @@ try {
         interopPackages: values['interop-package'] });
       const rust = emitNative(ir, values.emitter);
       const output = resolve(values.output);
-      // Interop mode: the Cargo dependencies the generated module needs, beside it.
+      // The Cargo dependencies the generated module needs (interop mode, host APIs), beside it:
+      // the `// Cargo dependency:` lines after its first line.
       const dependencies = output.replace(/\.rs$/u, '.deps.toml');
-      const dependency = /^\/\/ Cargo dependency: (.*)$/mu.exec(rust.split('\n', 3).slice(0, 2).join('\n'))?.[1];
-      if (dependency) {
-        writeAtomically(dependencies, `# Cargo dependencies of ${basename(output)} (interop mode).\n[dependencies]\n${dependency}\n`);
+      const header = [];
+      for (const line of rust.split('\n').slice(1)) {
+        const dependency = /^\/\/ Cargo dependency: (.*)$/u.exec(line)?.[1];
+        if (!dependency) break;
+        header.push(dependency);
+      }
+      if (header.length) {
+        writeAtomically(dependencies, `# Cargo dependencies of ${basename(output)}.\n[dependencies]\n${header.join('\n')}\n`);
       } else if (existsSync(dependencies)) {
         unlinkSync(dependencies);
       }
