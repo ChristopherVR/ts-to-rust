@@ -26,6 +26,7 @@ export const EXAMPLES = {
   checksums: { entry: 'ts/checksums.ts', output: 'generated/checksums.rs', args: [] },
   inventory: { entry: 'ts/inventory.ts', output: 'generated/inventory.rs', args: [] },
   'async-pipeline': { entry: 'ts/pipeline.ts', output: 'generated/pipeline.rs', args: [] },
+  'xml-build': { entry: 'ts/package-parts.ts', output: 'generated/package_parts.rs', flags: ['--compile-package', '@xmldom/xmldom'], args: [] },
 };
 
 function run(command, args, options = {}) {
