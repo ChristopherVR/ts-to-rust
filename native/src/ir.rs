@@ -102,7 +102,8 @@ pub(crate) enum Target {
     Static { name: String },
 }
 
-/// An in-place change of a collection stored in an object field or a static field.
+/// An in-place change of a collection stored in an object field or a static field (a shared
+/// collection handle keeps its collection in a field).
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq)]
 #[serde(rename_all = "lowercase")]
 pub(crate) enum Mutation {
@@ -134,17 +135,24 @@ pub(crate) enum Mutation {
     Shift,
     /// `array.unshift(values...)`: the new length.
     Unshift,
-    /// `array.splice(start, deleteCount?, items...)` as a statement (the arguments are the
-    /// start, whether a delete count is given, the delete count, then the items).
+    /// `array.splice(start, deleteCount?, items...)` (the arguments are the start, whether a
+    /// delete count is given, the delete count, then the items): the removed elements.
     Splice,
-    /// `array.fill(value, start, end)` as a statement (`start` and `end` as JavaScript
-    /// defaults them).
+    /// `array.fill(value, start, end)` (`start` and `end` as JavaScript defaults them).
     Fill,
     /// `array[index] = value`: an index at the end appends; one beyond it, or one that is not
     /// an array index, panics (JavaScript would make a hole or a plain property).
     SetIndex,
     /// `array.length = n`: removes the elements from `n`; a greater length (holes) panics.
     SetLength,
+    /// `typed.set(source, offset?)` of a typed array: the source is copied out first (it may
+    /// be the same array), then written from the offset.
+    TypedCopy,
+    /// `typed.fill(value, start?, end?)` of a typed array.
+    TypedFill,
+    /// `sort`/`reverse` writing a reordered copy back: its elements replace the first
+    /// positions, and elements a comparator appended beyond them stay (as V8 writes back).
+    WriteBack,
 }
 
 /// A compiled regular expression literal (see src/regex.mjs and native/src/regex.rs).
@@ -1138,10 +1146,13 @@ pub(crate) enum Expr {
         name: String,
         then: Box<Expr>,
     },
-    /// `then` with `value`, evaluated once, bound to the local `name`.
+    /// `then` with `value`, evaluated once, bound to the local `name`; `effects` run in order
+    /// before `then` (`xs.sort()` as a value changes the array a handle holds, then is it).
     Bind {
         name: String,
         value: Box<Expr>,
+        #[serde(default)]
+        effects: Vec<Expr>,
         then: Box<Expr>,
     },
     /// The missing value of `return;` in a function returning nothing.

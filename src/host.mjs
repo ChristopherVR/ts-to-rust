@@ -213,8 +213,9 @@ export function createHost(ctx) {
 
   function lower(node, locals, expected, what) {
     // A shorthand property (`{ name: 'AES-CBC', iv }`) names a local.
-    const value = ts.isShorthandPropertyAssignment(node) ? ctx.shorthandValue(node, locals) : ctx.expression(strip(node), locals);
+    let value = ts.isShorthandPropertyAssignment(node) ? ctx.shorthandValue(node, locals) : ctx.expression(strip(node), locals);
     if (expected === 'bytes') {
+      value = ctx.readShared(value, ts.isShorthandPropertyAssignment(node) ? node.name : strip(node));
       if (value.type === 'typed<u8>') return ctx.coerce(value, 'bytes', node);
       if (value.type === 'bytes') return value.ir;
       fail(node, `${what} must be a Uint8Array`);

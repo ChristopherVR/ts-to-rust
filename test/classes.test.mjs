@@ -443,8 +443,7 @@ test('classes fail closed where Rust would differ from JavaScript', t => {
     ['function keep(a: A): number { return 1; }\nclass A { x: number; constructor() { keep(this); this.x = 1; } }\nexport function f(): number { return new A().x; }', /uses `this` before field x is assigned/u],
     ['class A { static x = 1; static make(): number { return this.x; } }\nexport function f(): number { return A.make(); }', /`this` in static methods is unsupported/u],
     [counter + 'export function f(): number { const c = new Counter(); c.add(1); for (const n of c.items) c.add(n); return c.items.length; }', /may change that field in place/u],
-    [counter + 'function grab(c: Counter): number[] { return c.items; }\nexport function f(): number { return grab(new Counter()).length; }', /returning an array, dictionary, Map or Set read from a field/u],
-    [counter + 'export function f(): number { const c = new Counter(); const all = [c.items]; return all.length; }', /would share it in JavaScript/u],
+    // Returning or storing a collection field shares it (test/shared-collections.test.mjs).
     ['class A { k = 1; f = (n: number): number => n + this.k; }\nexport function f(): number { return new A().f(1); }', /function value cannot use `this`/u],
 
     ['let seen = 0;\nclass A { static n = 0; static { seen++; A.n = 1; } }\nexport function f(): number { return A.n + seen; }', /a static initialization block may only use its class/u],

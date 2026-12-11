@@ -156,12 +156,8 @@ test('mutable module state fails closed where sharing or timing would differ', a
       + 'export function f(): number { g(); T.fill(3); return T[0]!; }', /changing module state in place with fill/u],
     ['iterating a collection a call changes', 'const events: string[] = [];\nfunction log(e: string): void { events.push(e); }\n'
       + 'export function f(): number { log("a"); for (const e of events) log(e); return events.length; }', /surrounding statement may change/u],
-    ['returning a module collection', 'const events: string[] = [];\nfunction log(e: string): void { events.push(e); }\n'
-      + 'export function f(): string[] { log("a"); return events; }', /would share it in JavaScript/u],
     ['sorting a module collection', 'const events: string[] = [];\nfunction log(e: string): void { events.push(e); }\n'
       + 'export function f(): number { log("a"); events.sort(); return events.length; }', /changing module state in place with sort/u],
-    ['aliasing a module collection', 'const events: string[] = [];\nfunction log(e: string): void { events.push(e); }\n'
-      + 'export function f(): number { log("a"); const alias = events; log("b"); return alias.length; }', /aliasing is unsupported/u],
     ['an element write into a module array', 'const xs: number[] = [];\nfunction g(): void { xs.push(1); xs[0] = 2; }\n'
       + 'export function f(): number { g(); return xs.length; }', /element writes of module state need a typed array/u],
     ['iterating a module collection across await', 'const events: string[] = [];\nfunction log(e: string): void { events.push(e); }\n'

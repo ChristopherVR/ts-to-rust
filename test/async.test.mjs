@@ -490,3 +490,39 @@ export async function widened(): Promise<string> { const m: string | undefined =
 export async function caught(): Promise<string> { try { return await word(-2); } catch { return 'caught'; } }
 `, ['direct', 'failing', 'widened', 'caught']);
 });
+
+// `await f()` of an async function: the promise is new and only this `await` reads it, so the
+// local may change the value.
+test('a value awaited from a new promise can change', async t => {
+  await compare(t, `
+async function fetchList(n: number): Promise<number[]> {
+  await 0;
+  return [n, n + 1];
+}
+export async function changed(): Promise<string> {
+  const list = await fetchList(3);
+  list.push(9);
+  list[0] = 1;
+  return list.join(',');
+}`, ['changed']);
+});
+
+// A typed array that `then` callbacks write is shared with them (a handle); a `for (let ...)`
+// variable each callback captures is that iteration's own binding.
+test('then callbacks write a shared typed array and capture loop bindings', async t => {
+  await compare(t, `
+export async function filled(): Promise<string> {
+  const out = new Uint8Array(6);
+  const jobs: Promise<number>[] = [];
+  for (let at = 0; at < out.length; at += 2) {
+    const block = out.slice(at, at + 2);
+    jobs.push(Promise.resolve(at).then((v) => {
+      out.set([v + 1, block.length + at], at);
+      return v;
+    }));
+  }
+  const before = out.join();
+  await Promise.all(jobs);
+  return before + ' ' + out.join();
+}`, ['filled']);
+});

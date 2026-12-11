@@ -96,7 +96,6 @@ test('changed parameters fail closed where sharing would be lost', t => {
   const { write, compile } = workspace(t);
   for (const [source, message] of [
     ['function both(a: number[], b: number[]): void { a.push(b.length); }\nexport function f(): number { const xs = [1]; both(xs, xs); return xs.length; }', /another argument/u],
-    ['interface B { items: number[] }\nfunction keep(xs: number[]): B { xs.push(1); return { items: xs }; }\nexport function f(): number { const xs = [1]; return keep(xs).items.length; }', /cannot be stored/u],
     ['function add(xs: number[]): void { xs.push(1); }\nexport function f(): number { add([1, 2]); return 0; }', /needs a local/u],
     ['function add(xs: number[]): void { xs.push(1); }\nexport function f(): number { const xs = [1]; for (const x of xs) { add(xs); } return xs.length; }', /iterates/u],
   ]) {

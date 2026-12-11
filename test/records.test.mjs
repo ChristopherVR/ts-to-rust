@@ -237,12 +237,6 @@ test('records fail closed where object identity or sharing would be observable',
   write('shapes.ts', SHAPES);
   for (const [source, message] of [
     ['import type { Point } from "./shapes"; export function f(a: Point, b: Point): boolean { return a === b; }', /identity/u],
-    ['interface P { points: number[] } export function f(): number { const a: number[] = []; const p: P = { points: a }; a.push(1); return p.points.length; }',
-      /cannot be used afterwards/u],
-    ['interface P { points: number[] } function keep(a: number[]): P { return { points: a }; } export function f(a: number[]): number { return keep(a).points.length; }',
-      /fresh value/u],
-    ['interface P { points: number[] } export function f(): number { const a: number[] = []; let n = 0; for (let i = 0; i < 2; i++) { const p: P = { points: a }; n += p.points.length; } return n; }',
-      /outside a loop|used afterwards/u],
     ['interface M { run(f: () => number): number } export function f(m: M): number { return m.run(() => 1); }', /unsupported parameter type/u],
   ]) {
     write('entry.ts', source);

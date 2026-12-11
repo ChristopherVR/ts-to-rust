@@ -1690,6 +1690,7 @@ impl<'m> Emitter<'m> {
                         | Expr::CallFunc { .. }
                         | Expr::CellSet { .. }
                         | Expr::Mutate { .. }
+                        | Expr::Bind { .. }
                         | Expr::ArrayPop { .. }
                         | Expr::ArraySplice { .. }
                         | Expr::Diverge { .. }
@@ -2090,33 +2091,7 @@ impl<'m> Emitter<'m> {
                 else {
                     return invalid("set requires a typed array");
                 };
-                let source_ty = self.expression_type(source, scope)?;
-                let source_view = if source_ty == Scalar::Bytes {
-                    self.expression(source, scope)?
-                        .expect(Scalar::Bytes, "set source")?
-                } else {
-                    self.array_view(source, scope)?
-                };
-                let same = source_ty == ty
-                    || (source_ty == Scalar::Bytes && kind == crate::types::Typed::U8)
-                    || (source_ty == Scalar::NumberArray && kind == crate::types::Typed::F64);
-                let source = if same {
-                    source_view
-                } else if source_ty == Scalar::NumberArray {
-                    let convert = self.typed_conversion(kind, "value");
-                    format!(
-                        "{source_view}.iter().map(|&value| {convert}).collect::<::std::vec::Vec<{}>>().as_slice()",
-                        kind.rust()
-                    )
-                } else if source_ty.typed().is_some() || source_ty == Scalar::Bytes {
-                    let convert = self.typed_conversion(kind, &number_of(source_ty, "value"));
-                    format!(
-                        "{source_view}.iter().map(|&value| {convert}).collect::<::std::vec::Vec<{}>>().as_slice()",
-                        kind.rust()
-                    )
-                } else {
-                    return invalid(format!("set cannot copy from {source_ty}"));
-                };
+                let source = self.typed_set_source(kind, ty, source, scope)?;
                 let offset = match offset {
                     Some(offset) => self
                         .expression(offset, scope)?
@@ -2628,9 +2603,43 @@ impl<'m> Emitter<'m> {
         Ok((ty, text))
     }
 
-    /// `items.sort(compare?)` on an owned array: a stable binary insertion sort with the
-    /// comparator inlined (so it may throw and use the enclosing locals), or JavaScript's
-    /// default order, which compares the elements' strings by UTF-16 code units.
+    /// The source of `typed.set(source)`, as a slice of the target's element type.
+    fn typed_set_source(
+        &self,
+        kind: crate::types::Typed,
+        ty: Scalar,
+        source: &Expr,
+        scope: &Scopes,
+    ) -> Result<String> {
+        let source_ty = self.expression_type(source, scope)?;
+        let source_view = if source_ty == Scalar::Bytes {
+            self.expression(source, scope)?
+                .expect(Scalar::Bytes, "set source")?
+        } else {
+            self.array_view(source, scope)?
+        };
+        let same = source_ty == ty
+            || (source_ty == Scalar::Bytes && kind == crate::types::Typed::U8)
+            || (source_ty == Scalar::NumberArray && kind == crate::types::Typed::F64);
+        if same {
+            return Ok(source_view);
+        }
+        let convert = if source_ty == Scalar::NumberArray {
+            self.typed_conversion(kind, "value")
+        } else if source_ty.typed().is_some() || source_ty == Scalar::Bytes {
+            self.typed_conversion(kind, &number_of(source_ty, "value"))
+        } else {
+            return invalid(format!("set cannot copy from {source_ty}"));
+        };
+        Ok(format!(
+            "{source_view}.iter().map(|&value| {convert}).collect::<::std::vec::Vec<{}>>().as_slice()",
+            kind.rust()
+        ))
+    }
+
+    /// `items.sort(compare?)` on an owned array: V8's TimSort with the comparator inlined (so it
+    /// may throw and use the enclosing locals, and is called exactly as V8 calls it), or
+    /// JavaScript's default order, which compares the elements' strings by UTF-16 code units.
     fn array_sort(
         &self,
         input: &Expr,
@@ -2703,30 +2712,12 @@ impl<'m> Emitter<'m> {
         inner.enter();
         let items = format!("__tsr_items_{label}");
         let order = format!("__tsr_order_{label}");
-        let item = format!("__tsr_item_{label}");
-        let low = format!("__tsr_low_{label}");
-        let high = format!("__tsr_high_{label}");
-        let middle = format!("__tsr_middle_{label}");
         let left = format!("__tsr_left_{label}");
         let right = format!("__tsr_right_{label}");
         let reference = if element.is_owned() { "&" } else { "" };
-        // The comparator runs in two places: inserting into a sorted run (the new element
-        // against one already placed) and merging runs (the right run's head against the
-        // left's). Either way its first argument is the later element.
-        let mut insertion = Vec::new();
-        let mut merge = Vec::new();
-        for (name, inserted, merged) in [
-            (
-                &callback.element,
-                format!("{items}[{item}]"),
-                format!("{items}[{order}[{right}]]"),
-            ),
-            (
-                &callback.other,
-                format!("{items}[{order}[{middle}]]"),
-                format!("{items}[{order}[{left}]]"),
-            ),
-        ] {
+        // V8's TimSort calls the comparator as `compare(x, y)` on two element positions.
+        let mut prologue = Vec::new();
+        for (name, position) in [(&callback.element, &left), (&callback.other, &right)] {
             let Some(name) = name.as_ref().filter(|name| used.contains(name.as_str())) else {
                 continue;
             };
@@ -2740,8 +2731,7 @@ impl<'m> Emitter<'m> {
                 },
             )?;
             let emitted = self.emitted_name(name, &inner);
-            insertion.push(format!("let {emitted} = {reference}{inserted};"));
-            merge.push(format!("let {emitted} = {reference}{merged};"));
+            prologue.push(format!("let {emitted} = {reference}{items}[{position}];"));
         }
         let saved = self.output.replace(String::new());
         self.callbacks
@@ -2750,9 +2740,9 @@ impl<'m> Emitter<'m> {
         let tail = returns_in_tail(&callback.body);
         let outcome = self.callback_frame(|| {
             if tail {
-                self.tail(&callback.body, &mut inner, Scalar::F64, 4)
+                self.tail(&callback.body, &mut inner, Scalar::F64, 2)
             } else {
-                self.statements(&callback.body, &mut inner, Scalar::F64, 4, Loop::Outside)
+                self.statements(&callback.body, &mut inner, Scalar::F64, 2, Loop::Outside)
             }
         });
         self.callbacks.borrow_mut().pop();
@@ -2766,43 +2756,29 @@ impl<'m> Emitter<'m> {
         } else {
             String::new()
         };
-        let value = format!("__tsr_value_{label}");
-        let count = format!("__tsr_count_{label}");
-        let run = format!("__tsr_run_{label}");
-        let start = format!("__tsr_start_{label}");
-        let end = format!("__tsr_end_{label}");
-        let next = format!("__tsr_next_{label}");
-        let width = format!("__tsr_width_{label}");
-        let buffer = format!("__tsr_buffer_{label}");
-        let at = format!("__tsr_at_{label}");
-        let compare = |prologue: &[String], indent: &str| {
-            let mut text = String::new();
-            for line in prologue {
-                text.push_str(&format!("{indent}{line}\n"));
-            }
-            let body: String = body
-                .lines()
-                .map(|line| format!("{indent}{line}\n"))
-                .collect();
-            text.push_str(&format!(
-                "{indent}let {value}: f64 = {labeled}{{\n{body}{indent}}};\n"
-            ));
-            text
+        // A comparator that may throw stops the sort with its error; the array is unchanged.
+        let fails = crate::effects::body_fails(&callback.body, &self.fallible);
+        let (error, finish) = if fails {
+            (self.error_type(), "?".to_owned())
+        } else {
+            ("::core::convert::Infallible".to_owned(), String::new())
         };
-        // A stable sort: binary insertion sort of runs of 32 elements (of the whole array
-        // below 64, as V8 sorts short arrays), then bottom-up merges of the runs, over the
-        // elements' positions. A NaN result counts as zero: the later element stays after.
-        let mut text = format!(
-            "{{\n    let {items}: {ty} = {values};\n    let {count} = {items}.len();\n    let {run} = if {count} < 64 {{ {count}.max(1) }} else {{ 32 }};\n    let mut {order}: ::std::vec::Vec<usize> = (0..{count}).collect();\n    let mut {start} = 0_usize;\n    while {start} < {count} {{\n        let {end} = ::core::cmp::min({start} + {run}, {count});\n        let mut {next} = {start} + 1;\n        while {next} < {end} {{\n            let {item} = {order}[{next}];\n            let mut {low} = {start};\n            let mut {high} = {next};\n            while {low} < {high} {{\n                let {middle} = {low} + ({high} - {low}) / 2;\n"
+        let sorted = if fails {
+            format!("{order}{finish}")
+        } else {
+            format!(
+                "match {order} {{ ::core::result::Result::Ok(order) => order, ::core::result::Result::Err(never) => match never {{}} }}"
+            )
+        };
+        self.require_helpers(&["array_timsort"]);
+        let module = self.array_module();
+        let prologue: String = prologue
+            .iter()
+            .map(|line| format!("        {line}\n"))
+            .collect();
+        let text = format!(
+            "{{\n    let {items}: {ty} = {values};\n    let {order} = self::{module}::timsort({items}.len(), &mut |{left}: usize, {right}: usize| -> ::core::result::Result<f64, {error}> {{\n{prologue}        ::core::result::Result::Ok({labeled}{{\n{body}        }})\n    }});\n    let {order} = {sorted};\n    let mut {items}: ::std::vec::Vec<::core::option::Option<{element}>> = {items}.into_iter().map(::core::option::Option::Some).collect();\n    {order}.iter().map(|&position| {items}[position].take().expect(\"each position appears once\")).collect::<{ty}>()\n}}"
         );
-        text.push_str(&compare(&insertion, "                "));
-        text.push_str(&format!(
-            "                if {value} < 0.0 {{\n                    {high} = {middle};\n                }} else {{\n                    {low} = {middle} + 1;\n                }}\n            }}\n            {order}.copy_within({low}..{next}, {low} + 1);\n            {order}[{low}] = {item};\n            {next} += 1;\n        }}\n        {start} = {end};\n    }}\n    let mut {buffer} = {order}.clone();\n    let mut {width} = {run};\n    while {width} < {count} {{\n        let mut {start} = 0_usize;\n        while {start} < {count} {{\n            let {middle} = ::core::cmp::min({start} + {width}, {count});\n            let {end} = ::core::cmp::min({start} + 2 * {width}, {count});\n            let (mut {left}, mut {right}, mut {at}) = ({start}, {middle}, {start});\n            while {left} < {middle} && {right} < {end} {{\n"
-        ));
-        text.push_str(&compare(&merge, "                "));
-        text.push_str(&format!(
-            "                if {value} < 0.0 {{\n                    {buffer}[{at}] = {order}[{right}];\n                    {right} += 1;\n                }} else {{\n                    {buffer}[{at}] = {order}[{left}];\n                    {left} += 1;\n                }}\n                {at} += 1;\n            }}\n            {buffer}[{at}..{at} + {middle} - {left}].copy_from_slice(&{order}[{left}..{middle}]);\n            {at} += {middle} - {left};\n            {buffer}[{at}..{at} + {end} - {right}].copy_from_slice(&{order}[{right}..{end}]);\n            {start} = {end};\n        }}\n        ::core::mem::swap(&mut {order}, &mut {buffer});\n        {width} *= 2;\n    }}\n    let mut {sorted}: ::std::vec::Vec<::core::option::Option<{element}>> = {items}.into_iter().map(::core::option::Option::Some).collect();\n    {order}.iter().map(|&{item}| {sorted}[{item}].take().expect(\"each position appears once\")).collect::<{ty}>()\n}}"
-        ));
         Ok((ty, text))
     }
 
@@ -4227,6 +4203,19 @@ impl<'m> Emitter<'m> {
                     );
                 }
             }
+        } else if let Expr::Some { value } = bare
+            && let Expr::Variable { name } = &**value
+            && result.defined().is_some_and(Scalar::is_collection)
+            && scope
+                .get(name)
+                .is_some_and(|local| Some(local.ty) == result.defined() && !local.borrowed)
+            && !self.is_captured(name)
+        {
+            // An owned local returned as a present optional moves into the result.
+            format!(
+                "::core::option::Option::Some({})",
+                self.emitted_name(name, scope)
+            )
         } else if let Expr::Variable { name } = bare
             && result == Scalar::Text
             && scope
@@ -6279,7 +6268,12 @@ impl<'m> Emitter<'m> {
             Expr::OptionalChain { input, name, then } => {
                 self.optional_chain(input, name, then, scope)?
             }
-            Expr::Bind { name, value, then } => {
+            Expr::Bind {
+                name,
+                value,
+                effects,
+                then,
+            } => {
                 let value = self.owned_value(value, scope)?;
                 let mut inner = scope.clone();
                 inner.enter();
@@ -6293,11 +6287,13 @@ impl<'m> Emitter<'m> {
                     },
                 )?;
                 let emitted = self.emitted_name(name, &inner).to_owned();
+                let mut text = format!("{{ let {emitted} = {};", value.rust);
+                for effect in effects {
+                    text.push_str(&format!(" {};", self.expression(effect, &inner)?.rust));
+                }
                 let then = self.expression(then, &inner)?;
-                (
-                    then.ty,
-                    format!("{{ let {emitted} = {}; {} }}", value.rust, then.rust),
-                )
+                text.push_str(&format!(" {} }}", then.rust));
+                (then.ty, text)
             }
             Expr::ObjNew { class, fields } => self.object_new(class, fields, scope)?,
             Expr::Load { target } => self.load(target, scope)?,
@@ -7851,6 +7847,7 @@ fn is_data(ty: Scalar) -> bool {
         || ty == Scalar::symbol()
         || ty == Scalar::regexp()
         || ty == Scalar::bigint()
+        || ty.class_name().is_some()
 }
 
 /// Owned function values: a shared closure, compared by identity (JavaScript's `===`).
@@ -8363,6 +8360,9 @@ fn is_fresh(value: &Expr) -> bool {
             // A Map read clones the stored value; the frontend allows it only where it is
             // set back before anything could observe the difference.
             | Expr::MapGet { .. }
+            // A field read clones the stored collection; likewise allowed only where nothing
+            // can tell the copy from the shared collection.
+            | Expr::Load { .. }
             | Expr::MapKeys { .. }
             | Expr::MapValues { .. }
             | Expr::TypedToArray { .. }

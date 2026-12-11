@@ -567,9 +567,15 @@ impl<'a> Effects<'a> {
                 self.expression(callee);
                 self.expressions(args);
             }
-            Expr::Bind { name, value, then } => {
+            Expr::Bind {
+                name,
+                value,
+                effects,
+                then,
+            } => {
                 self.names.insert(name);
                 self.expression(value);
+                self.expressions(effects);
                 self.expression(then);
             }
             Expr::OptionalChain { input, name, then } => {

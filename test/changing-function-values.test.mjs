@@ -47,15 +47,9 @@ test('changing function values, aliases and array builders fail closed where the
     ['lent argument used twice', 'type Step = (s: number[], t: number[]) => void;\nfunction push(s: number[], t: number[]): void { s.push(t.length); }\n'
       + 'function run(s: number[], f: Step): void { f(s, s); }\nexport function g(): number { const s: number[] = []; run(s, push); return s.length; }',
       /cannot also be used in another argument/u],
-    ['alias write', 'export function g(): number { const xs = [1]; const ys = xs; ys.push(2); return xs.length; }',
-      /alias of an array/u],
-    ['alias stored', 'export function g(): number { const xs = [1]; const ys = xs; const all = [ys]; return all.length; }',
-      /alias of an array/u],
     ['element of Array.from', 'export function g(): number { return Array.from({ length: 2 }, (v, i) => (v === undefined ? i : 0)).length; }',
       /element of Array.from/u],
     ['fill with arrays', 'export function g(): number { return new Array<number[]>(2).fill([]).length; }',
       /supports numbers, booleans and strings/u],
-    ['module data changed through a local', 'const TABLE: number[][] = [[1]];\nexport function g(): number { const row = TABLE[0]!; row.push(2); return row.length; }',
-      /cannot change|another collection/u],
   ]);
 });

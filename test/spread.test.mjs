@@ -84,12 +84,10 @@ test('object spreads and conditional spreads match JavaScript', async t => {
   assert.deepEqual(success(run(executable, [])).split(/\r?\n/u), inputs.map(fill => js.demo(fill)));
 });
 
-test('a kept copy of a shared array or a side-effecting overwritten value fails closed', t => {
+test('a side-effecting overwritten value fails closed', t => {
   const { write, compile } = workspace(t);
-  const prelude = 'interface Box { items: number[]; n: number }\nfunction keep(items: number[]): Box { return { items, n: 1 }; }\n';
+  // A kept array JavaScript shares is a shared handle (test/shared-collections.test.mjs).
   for (const [source, message] of [
-    [prelude + 'export function f(xs: number[]): number { return keep(xs).n; }', /fresh value/u],
-    [prelude + 'export function f(): number { const xs = [1]; const b = keep(xs); xs.push(2); return b.items.length; }', /fresh value/u],
     ['interface P { a: number }\nlet c = 0;\nfunction g(): number { return c; }\nexport function f(q: P): number { return { a: g(), ...q }.a; }', /overwritten|unsupported/u],
   ]) {
     write('entry.ts', source);

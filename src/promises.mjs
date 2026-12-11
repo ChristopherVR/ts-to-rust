@@ -142,6 +142,24 @@ export function createPromiseLowering(ctx) {
     return written;
   }
 
+  // A `for (let i = ...; ...; i++)` variable captured in the loop's body: each iteration has
+  // its own binding (the update changes the next iteration's), so a copy taken in the body is
+  // exact when the body does not change it.
+  function iterationBinding(symbol, local, fnNode) {
+    const declaration = symbol.valueDeclaration;
+    const loop = declaration && ts.isVariableDeclaration(declaration) && ts.isVariableDeclarationList(declaration.parent)
+      && ts.isForStatement(declaration.parent.parent) && declaration.parent.parent.initializer === declaration.parent
+      && declaration.parent.flags & ts.NodeFlags.Let ? declaration.parent.parent : undefined;
+    if (!loop || fnNode.pos < loop.statement.pos || fnNode.end > loop.statement.end) return false;
+    let written = false;
+    (function scan(node) {
+      if (written) return;
+      if (ts.isIdentifier(node) && ctx.referenced(node) === symbol && ctx.isWriteSite(node, local)) written = true;
+      ts.forEachChild(node, scan);
+    })(loop.statement);
+    return !written;
+  }
+
   // A body that runs later reads copies of the outer locals it uses: they must not change.
   function checkCaptures(fnNode, locals, what) {
     (function scan(node) {
@@ -151,8 +169,12 @@ export function createPromiseLowering(ctx) {
         if (local && !local.caught && !local.resolver) {
           if (ctx.hasFn(local.type)) fail(node, `${what} cannot capture the function value ${node.text}`);
           if (local.type === 'bytes' || local.type === 'dataview') fail(node, `${what} cannot capture the borrowed bytes ${node.text}`);
-          if (local.mutable && changes(symbol, local) || ctx.pushedArrays().has(symbol)) {
-            fail(node, `${what} cannot capture ${node.text}, which changes (JavaScript would share the variable)`);
+          const reassigned = local.mutable && changes(symbol, local) && !iterationBinding(symbol, local, fnNode);
+          if (reassigned || ctx.pushedArrays().has(symbol) && !ctx.sharedHandle(local.type)) {
+            // A collection changed in place (not assigned again) is shared by every closure as
+            // a handle; a reassigned variable is not.
+            const kind = !reassigned ? ctx.shareableKind(local.type) : undefined;
+            ctx.failShared(node, kind, `${what} cannot capture ${node.text}, which changes (JavaScript would share the variable)`);
           }
           if (local.parameter && ctx.isComposite(local.type) && !isAsync(ctx.currentFunction())) {
             fail(node, `${what} cannot capture the parameter ${node.text}: its caller may change it later`);
@@ -248,12 +270,22 @@ export function createPromiseLowering(ctx) {
     if (fnNode.parameters.length > params.length) fail(fnNode.parameters[params.length], `${what} takes too many parameters`);
     checkCaptures(fnNode, locals, what);
     const scope = new Map(locals);
+    // A value of a kind the program shares, from a promise of the plain kind (a host result, a
+    // new value): the callback holds it in a new handle.
+    const wrapped = [];
     const declared = fnNode.parameters.map((param, index) => {
       const type = params[index];
       if (type === 'error') {
         return { name: ctx.bindLocal(param.name, { type: 'caught', caught: true }, scope).name, type: 'error' };
       }
       const actual = ctx.valueType(checker.getTypeAtLocation(param.name));
+      if (actual !== type && actual && ctx.sharedHandle(actual) && ctx.unshared(actual) === type) {
+        const name = `__tsr_plain_${index}`;
+        const bound = ctx.bindLocal(param.name, { type: actual, mutable: false }, scope).name;
+        wrapped.push({ kind: 'let', name: bound, type: actual, mutable: false,
+          value: ctx.newHandle({ kind: 'variable', name }, actual) });
+        return { name, type };
+      }
       if (actual !== type) fail(param, `${what} parameter has type ${actual ?? 'unsupported'}, expected ${type}`);
       return { name: ctx.bindLocal(param.name, { type, mutable: false }, scope).name, type };
     });
@@ -262,13 +294,13 @@ export function createPromiseLowering(ctx) {
       const type = valueType(returnTypeOf(fnNode));
       if (!type) fail(fnNode, `unsupported async ${what}`);
       if (adoptAs ? type !== adoptAs : type !== result && result !== 'void') fail(fnNode, `${what} result type does not match`);
-      const ir = ctx.withFunction(fnNode, () => asyncBody(fnNode, scope, type, [], false));
+      const ir = ctx.withFunction(fnNode, () => asyncBody(fnNode, scope, type, wrapped, false));
       // A callback whose result is ignored (a timer's) discards the promise.
       const body = result === 'void' && !adoptAs ? [{ kind: 'expr', value: ir }] : [{ kind: 'return', value: ir }];
       return { kind: 'detached', params: declared, result: adoptAs ? type : result, body };
     }
     if (adoptAs) returns = adoptAs;
-    const body = ctx.withFunction(fnNode, () => bodyStatements(fnNode, scope, returns));
+    const body = [...wrapped, ...ctx.withFunction(fnNode, () => bodyStatements(fnNode, scope, returns))];
     return { kind: 'detached', params: declared, result: returns, body };
   }
 

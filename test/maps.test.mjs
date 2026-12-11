@@ -260,18 +260,12 @@ test('Map and Set fail closed where JavaScript semantics would differ', t => {
     [`export function f(): number { ${map} m.forEach((v, k) => { m.set(k, v + 1); }); return m.size; }`, /cannot change while it is iterated/u],
     [`function g(x: Map<string, number>): void { x.clear(); }\nexport function f(): number { ${map} for (const [k] of m) { if (k) g(m); } return m.size; }`,
       /cannot change while it is iterated/u],
-    [`export function f(): number { ${map} const n = m; n.set("b", 2); return m.size; }`, /aliasing is unsupported|alias of an array/u],
     // A module-level Map that functions change is module state (test/module-state.test.mjs); a
     // read in a statement that may change it fails closed (conservatively, even under a spread).
     ['const CACHE = new Map<string, number>();\nexport function f(k: string): number { CACHE.set(k, 1); return [...CACHE.keys()].map(key => { CACHE.delete(key); return 1; }).length; }',
       /surrounding statement may change/u],
     [`export function f(): number { ${map} const r = m.set("b", 2); return r.size; }`, /Map\.set must be a statement/u],
-    ['export function f(): number { const o = new Map<string, Map<string, number>>(); const i = o.get("a"); if (i) i.set("x", 1); return o.size; }',
-      /copy here/u],
-    ['export function f(): number { const o = new Map<string, Map<string, number>>(); for (const [, i] of o) i.set("x", 1); return o.size; }',
-      /read from another collection cannot change/u],
     [`export function f(): number { ${map} return Array.from(m).length; }`, /\[key, value\] entries/u],
-    ['export function f(m: Map<string, number>): Map<string, number> { return m; }', /owned local/u],
     [`export function f(): number { ${map} const it = m.keys(); m.set("b", 2); return it.next().done ? 0 : 1; }`,
       /a keys\(\) iterator keeps a copy of m, which changes later/u],
     [`function g(x: ReadonlyMap<string, number>, ok: boolean): number { return ok ? x.size : 0; }\nexport function f(): number { ${map} return g(m, m.delete("a")); }`,

@@ -68,7 +68,7 @@ test('sharing that compiled objects cannot reproduce fails closed', async t => {
       'export function f(g: G): string { g.name = "x"; const c = { ...g }; return c.name; }',
       /spreading an object whose fields change/u],
     ['a destructured collection',
-      'export function f(g: G): number { g.name = "x"; const { titles } = g; return titles.length; }',
+      'export function f(g: G): number { g.name = "x"; const { titles } = g; g.titles.push("t"); return titles.length; }',
       /destructuring a collection field of an object whose fields change/u],
     ['iterating a field the loop changes',
       'export function f(g: G): number { for (const t of g.titles) g.titles.push(t); return g.titles.length; }',

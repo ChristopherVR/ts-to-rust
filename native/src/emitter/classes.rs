@@ -1009,11 +1009,9 @@ impl<'m> Emitter<'m> {
                 return Ok((Scalar::F64, wrap_prelude(&place.prelude, change)));
             }
             (Mutation::TypedSet, [index, value]) => {
-                let Some(kind) = ty
-                    .typed()
-                    .filter(|kind| *kind != crate::types::Typed::View && place.accessor.is_none())
+                let Some(kind) = ty.typed().filter(|kind| *kind != crate::types::Typed::View)
                 else {
-                    return invalid("element writes require a typed array in a static cell");
+                    return invalid("element writes require a typed array");
                 };
                 let index = self
                     .expression(index, scope)?
@@ -1026,12 +1024,108 @@ impl<'m> Emitter<'m> {
                 let stored = self.typed_conversion(kind, &value);
                 self.require_helpers(&["typed_set"]);
                 let module = self.typed_module();
+                let (binding, target) = match &place.accessor {
+                    Some(field) => ("o", format!("o.mut_{field}()")),
+                    None => ("v", "v".to_owned()),
+                };
                 return Ok((
                     Scalar::Void,
                     wrap_prelude(
                         &place.prelude,
                         format!(
-                            "{}.with_mut(|v| self::{module}::set(v.as_mut_slice(), {index}, {stored}))",
+                            "{}.with_mut(|{binding}| self::{module}::set({target}.as_mut_slice(), {index}, {stored}))",
+                            place.receiver
+                        ),
+                    ),
+                ));
+            }
+            (Mutation::TypedCopy, [source, offset @ ..]) if offset.len() <= 1 => {
+                let Some(kind) = ty.typed().filter(|kind| *kind != crate::types::Typed::View)
+                else {
+                    return invalid("set requires a typed array");
+                };
+                // The source is copied out before the lock is taken: it may be the same array.
+                let source = self.typed_set_source(kind, ty, source, scope)?;
+                let source = temp(format!("{source}.to_vec()"), &mut place);
+                let offset = match offset.first() {
+                    Some(offset) => self
+                        .expression(offset, scope)?
+                        .expect(Scalar::F64, "set offset")?,
+                    None => "0.0".to_owned(),
+                };
+                let offset = temp(offset, &mut place);
+                self.require_helpers(&["typed_copy"]);
+                let module = self.typed_module();
+                let (binding, target) = match &place.accessor {
+                    Some(field) => ("o", format!("o.mut_{field}()")),
+                    None => ("v", "v".to_owned()),
+                };
+                return Ok((
+                    Scalar::Void,
+                    wrap_prelude(
+                        &place.prelude,
+                        format!(
+                            "{}.with_mut(|{binding}| self::{module}::copy({target}.as_mut_slice(), &{source}, {offset}))",
+                            place.receiver
+                        ),
+                    ),
+                ));
+            }
+            (Mutation::TypedFill, [value, bounds @ ..]) if bounds.len() <= 2 => {
+                let Some(kind) = ty.typed().filter(|kind| *kind != crate::types::Typed::View)
+                else {
+                    return invalid("fill requires a typed array");
+                };
+                let value = self
+                    .expression(value, scope)?
+                    .expect(Scalar::F64, "fill value")?;
+                let value = temp(value, &mut place);
+                let mut limits = Vec::new();
+                for (index, default) in ["0.0", "::core::primitive::f64::INFINITY"]
+                    .iter()
+                    .enumerate()
+                {
+                    let bound = match bounds.get(index) {
+                        Some(bound) => self
+                            .expression(bound, scope)?
+                            .expect(Scalar::F64, "fill bound")?,
+                        None => (*default).to_owned(),
+                    };
+                    limits.push(temp(bound, &mut place));
+                }
+                let converted = self.typed_conversion(kind, &value);
+                self.require_helpers(&["typed_fill"]);
+                let module = self.typed_module();
+                let (binding, target) = match &place.accessor {
+                    Some(field) => ("o", format!("o.mut_{field}()")),
+                    None => ("v", "v".to_owned()),
+                };
+                return Ok((
+                    Scalar::Void,
+                    wrap_prelude(
+                        &place.prelude,
+                        format!(
+                            "{}.with_mut(|{binding}| self::{module}::fill({target}.as_mut_slice(), {converted}, {}, {}))",
+                            place.receiver, limits[0], limits[1]
+                        ),
+                    ),
+                ));
+            }
+            (Mutation::WriteBack, [value]) => {
+                let value = self
+                    .owned_value(value, scope)?
+                    .expect(ty, "reordered copy")?;
+                let value = temp(value, &mut place);
+                let (binding, target) = match &place.accessor {
+                    Some(field) => ("o", format!("o.mut_{field}()")),
+                    None => ("v", "v".to_owned()),
+                };
+                return Ok((
+                    Scalar::Void,
+                    wrap_prelude(
+                        &place.prelude,
+                        format!(
+                            "{}.with_mut(|{binding}| {{ let items = {target}; let rest = items.split_off({value}.len().min(items.len())); *items = {value}; items.extend(rest); }})",
                             place.receiver
                         ),
                     ),
@@ -1088,9 +1182,9 @@ impl<'m> Emitter<'m> {
                         format!("v.splice(0..0, [{}]); v.len() as f64", values.join(", ")),
                     ),
                     (Mutation::Splice, [start, counted, count, items @ ..]) => (
-                        Scalar::Void,
+                        ty,
                         format!(
-                            "let start = {}; let count = if {counted} {{ self::{module}::clamped_count({count}, v.len() - start) }} else {{ v.len() - start }}; v.splice(start..start + count, [{}]);",
+                            "let start = {}; let count = if {counted} {{ self::{module}::clamped_count({count}, v.len() - start) }} else {{ v.len() - start }}; v.splice(start..start + count, [{}]).collect::<{ty}>()",
                             relative(start),
                             items.join(", ")
                         ),

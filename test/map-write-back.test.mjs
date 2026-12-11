@@ -1,7 +1,7 @@
 // `const list = m.get(k) ?? []; list.push(x); m.set(k, list);`: the local is a copy that the set
 // writes back, which is exact when nothing in between can observe the map. Compared with Node.
 import { test } from 'node:test';
-import { compareStrings, rejects } from './support/compare.mjs';
+import { compareStrings } from './support/compare.mjs';
 
 const SOURCE = `
 interface Hit { edge: number; t: number; }
@@ -47,15 +47,6 @@ test('a map entry copied, changed and set back matches JavaScript', async t => {
   await compareStrings(t, SOURCE, ['grouped', 'words']);
 });
 
-const HEAD = 'export function f(): number {\n  const m = new Map<string, number[]>();\n  let k = "a";\n  k += "";\n';
-const ALIAS = /aliasing is unsupported/u;
-test('map entries changed where JavaScript would show the sharing fail closed', async t => {
-  await rejects(t, [
-    ['no set', HEAD + '  const list = m.get("a") ?? [];\n  list.push(1);\n  return (m.get("a")?.length ?? 0) + k.length;\n}\n', ALIAS],
-    ['map read before set', HEAD + '  const list = m.get(k) ?? [];\n  list.push(m.size);\n  m.set(k, list);\n  return list.length;\n}\n', ALIAS],
-    ['early return', HEAD + '  const list = m.get(k) ?? [];\n  list.push(1);\n  if (list.length > 3) return 0;\n  m.set(k, list);\n  return 1;\n}\n', ALIAS],
-    ['changing key', HEAD + '  const list = m.get(k) ?? [];\n  k = "b";\n  m.set(k, list);\n  return 1;\n}\n', ALIAS],
-    ['used after set', HEAD + '  const key = k;\n  const list = m.get(key) ?? [];\n  m.set(key, list);\n  list.push(2);\n  return m.get(key)?.length ?? 0;\n}\n', ALIAS],
-    ['passed on', 'function g(xs: number[]): void { xs.push(1); }\n' + HEAD + '  const key = k;\n  const list = m.get(key) ?? [];\n  g(list);\n  m.set(key, list);\n  return 1;\n}\n', ALIAS],
-  ]);
-});
+// Where JavaScript would show the sharing (no set, a read between, an early return, a changed
+// key, a use after the set, a callee that changes it), the arrays become shared handles:
+// test/shared-collections.test.mjs.

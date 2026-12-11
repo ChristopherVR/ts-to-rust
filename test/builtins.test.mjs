@@ -115,16 +115,11 @@ test('exponentiation, NaN and Infinity, sorting, stacks, key tests, joins and op
 
 test('sorts that would share or change arrays JavaScript shares fail closed', async t => {
   await rejects(t, [
-    ['sort result of a local', 'export function f(): string { const xs = [2, 1]; const ys = xs.sort(); return ys.join(); }',
-      /sort changes the array in place/u],
-    ['sort a parameter', 'function g(xs: number[]): void { xs.sort(); }\nexport function f(): string { const xs = [2, 1]; g(xs); return xs.join(); }',
-      /owns can be sorted in place|changes this array/u],
+    // Sorting a local used no more, or a parameter, is exact (test/shared-collections.test.mjs).
     ['comparator reading the array', 'export function f(): string { const xs = [2, 1]; xs.sort((a, b) => a - b + xs.length); return xs.join(); }',
       /comparator cannot use the array/u],
     ['pop while iterating', 'export function f(): string { const xs = [1, 2]; for (const x of xs) { if (x > 0) xs.pop(); } return xs.join(); }',
       /cannot change while for...of iterates/u],
-    ['reverse result of a local', 'export function f(): string { const xs = [2, 1]; return xs.reverse().join(); }',
-      /reverse changes the array in place/u],
     ['default sort of records', 'interface P { x: number }\nexport function f(): string { const ps: P[] = [{ x: 1 }]; return String([...ps].sort().length); }',
       /sort without a comparator/u],
   ]);
