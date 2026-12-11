@@ -1146,7 +1146,7 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
     if (publicBinding) fail(declaration, 'exporting mutable module state (a live binding) is unsupported');
     const initializer = declaration.initializer && stripAssertions(declaration.initializer);
     if (initializer && (ts.isArrowFunction(initializer) || ts.isFunctionExpression(initializer)
-        || ts.isRegularExpressionLiteral(initializer) || isEncoder(initializer) || isDecoder(initializer))) {
+        || isRegexLiteral(initializer) || isEncoder(initializer) || isDecoder(initializer))) {
       fail(declaration, 'module state holding a function, regular expression, TextEncoder or TextDecoder is unsupported');
     }
     const type = ownedType(checker.getTypeAtLocation(declaration.name));
@@ -1188,7 +1188,7 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
     node = stripAssertions(node);
     if (ts.isNumericLiteral(node) || ts.isStringLiteral(node) || ts.isNoSubstitutionTemplateLiteral(node)
         || node.kind === K.TrueKeyword || node.kind === K.FalseKeyword || ts.isIdentifier(node)
-        || ts.isRegularExpressionLiteral(node)) return;
+        || isRegexLiteral(node)) return;
     if (ts.isPrefixUnaryExpression(node) && node.operator === K.MinusToken) return validateData(node.operand);
     if (ts.isBinaryExpression(node) && (arithmetic.has(node.operatorToken.kind) || bitwise.has(node.operatorToken.kind))) {
       validateData(node.left);
@@ -1653,7 +1653,7 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
           }
           const name = moduleBindingName(declaration.name);
           const binding = { declaration, name, module, exported: publicBinding };
-          if (declaration.initializer && ts.isRegularExpressionLiteral(stripAssertions(declaration.initializer))) {
+          if (declaration.initializer && isRegexLiteral(stripAssertions(declaration.initializer))) {
             // A regex constant has no Rust value; its uses compile to calls on a static program.
             binding.regex = true;
           } else if (isDataInitializer(declaration.initializer) || isComposite(declaration) || isDataReference(declaration)) {
@@ -3529,6 +3529,15 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
     return closureExpression(fnNode, locals, `fn<text${params.map(param => ';' + param).join('')}>`).ir;
   }
 
+  // A regular expression literal, or `new RegExp(pattern, flags?)` of string literals: the
+  // same pattern and flags, a new object at each evaluation like a literal.
+  function isRegexLiteral(node) {
+    if (ts.isRegularExpressionLiteral(node)) return true;
+    const literal = arg => ts.isStringLiteral(arg) || ts.isNoSubstitutionTemplateLiteral(arg);
+    return ts.isNewExpression(node) && ts.isIdentifier(node.expression) && node.expression.text === 'RegExp'
+      && builtin(node.expression) && node.arguments?.length >= 1 && node.arguments.length <= 2 && node.arguments.every(literal);
+  }
+
   function regexOf(node) {
     node = stripAssertions(node);
     let literal = node;
@@ -3544,13 +3553,15 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
       literal = stripAssertions(declaration.initializer);
       fresh = false;
     }
-    if (!ts.isRegularExpressionLiteral(literal)) return undefined;
+    if (!isRegexLiteral(literal)) return undefined;
     if (!regexIds.has(literal)) {
       const text = literal.text;
-      const end = text.lastIndexOf('/');
+      const end = ts.isRegularExpressionLiteral(literal) && text.lastIndexOf('/');
+      const [source, flags] = ts.isRegularExpressionLiteral(literal) ? [text.slice(1, end), text.slice(end + 1)]
+        : [literal.arguments[0].text, literal.arguments[1]?.text ?? ''];
       let program;
       try {
-        program = compileRegex(text.slice(1, end), text.slice(end + 1));
+        program = compileRegex(source, flags);
       } catch (error) {
         if (error instanceof RegexError) fail(literal, error.message);
         throw error;
@@ -5188,7 +5199,7 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
           ...assignMember(stored.left, memberAt(stored.left), '=', read, stored.right, locals),
           { kind: 'let', name: local.name, type: declared, mutable, value: coerce(owned(read, stored.right), declared, decl) }];
       }
-      if (!mutable && ts.isIdentifier(decl.name) && ts.isRegularExpressionLiteral(stripAssertions(decl.initializer))) {
+      if (!mutable && ts.isIdentifier(decl.name) && isRegexLiteral(stripAssertions(decl.initializer))) {
         return [];
       }
       const initializer = stripParens(decl.initializer);
