@@ -4434,6 +4434,79 @@ impl<'m> Emitter<'m> {
                     format!("self::{module}::radix_text({value}, {radix}_f64)"),
                 )
             }
+            Expr::NumberRadixValue { value, radix } => {
+                let value = self
+                    .expression(value, scope)?
+                    .expect(Scalar::F64, "number")?;
+                let radix = self
+                    .expression(radix, scope)?
+                    .expect(Scalar::F64, "radix")?;
+                self.require_helpers(&["radix_text", "text_integer", "text_vec", "number_text"]);
+                let text = self.text_module();
+                let int = self.int_module();
+                let number = self.fresh_pattern_name("__tsr_number");
+                let base = self.fresh_pattern_name("__tsr_radix");
+                (
+                    Scalar::Text,
+                    format!(
+                        "{{ let {number}: f64 = {value}; let {base}: f64 = {radix}; \
+                         if {base}.trunc() == 10.0 {{ self::{int}::number_text({number}) }} \
+                         else {{ self::{text}::radix_text({number}, {base}) }} }}"
+                    ),
+                )
+            }
+            Expr::NumberFormat { op, value, digits } => {
+                use crate::ir::NumberFormat as F;
+                let value = self
+                    .expression(value, scope)?
+                    .expect(Scalar::F64, "number")?;
+                let digits = digits
+                    .as_deref()
+                    .map(|digits| {
+                        self.expression(digits, scope)?
+                            .expect(Scalar::F64, "digits")
+                    })
+                    .transpose()?;
+                let int = self.int_module();
+                let (fragment, call, message) = match (op, digits) {
+                    (F::Precision, None) => {
+                        self.require_helpers(&["number_text"]);
+                        return Ok(Rendered {
+                            ty: Scalar::Text,
+                            rust: wrap(format!("self::{int}::number_text({value})")),
+                        });
+                    }
+                    (F::Precision, Some(digits)) => (
+                        "number_precision",
+                        format!("number_precision({value}, {digits})"),
+                        "toPrecision() argument must be between 1 and 100",
+                    ),
+                    (F::Fixed, digits) => (
+                        "number_fixed",
+                        format!(
+                            "number_fixed({value}, {})",
+                            digits.as_deref().unwrap_or("0.0_f64")
+                        ),
+                        "toFixed() digits argument must be between 0 and 100",
+                    ),
+                    (F::Exponential, digits) => (
+                        "number_exponential",
+                        format!(
+                            "number_exponential({value}, {})",
+                            digits.map_or_else(
+                                || String::from("::core::option::Option::None"),
+                                |digits| format!("::core::option::Option::Some({digits})")
+                            )
+                        ),
+                        "toExponential() argument must be between 0 and 100",
+                    ),
+                };
+                self.require_helpers(&["number_text", "number_digits", fragment]);
+                (
+                    Scalar::Text,
+                    format!("self::{int}::{call}.expect(\"RangeError: {message}\")"),
+                )
+            }
             Expr::NumberTest { op, value } => {
                 use crate::ir::NumberTest as N;
                 let value = self

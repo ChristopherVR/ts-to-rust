@@ -652,9 +652,19 @@ impl<'a> Effects<'a> {
             | Expr::BigIntFrom { value }
             | Expr::BigIntNumber { value }
             | Expr::TextLength { input: value } => self.expression(value),
-            Expr::TypedAt { input, index } => {
+            Expr::TypedAt { input, index }
+            | Expr::NumberRadixValue {
+                value: input,
+                radix: index,
+            } => {
                 self.expression(input);
                 self.expression(index);
+            }
+            Expr::NumberFormat { value, digits, .. } => {
+                self.expression(value);
+                if let Some(digits) = digits {
+                    self.expression(digits);
+                }
             }
             // Owned function values always return `Result` (any JavaScript function can throw).
             Expr::Func { value, .. } | Expr::Lend { value } => {

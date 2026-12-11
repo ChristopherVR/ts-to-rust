@@ -109,6 +109,19 @@ mod __tsr_int_ops {
         }
     }
 
+    /// The shortest round-tripping decimal digits of a finite nonzero `|value|` and the decimal
+    /// exponent of the first digit.
+    fn shortest(value: f64) -> (::std::string::String, i32) {
+        let scientific = ::std::format!("{:e}", value.abs());
+        let (mantissa, exponent) = scientific
+            .split_once('e')
+            .expect("LowerExp always writes an exponent");
+        let mut digits: ::std::string::String = mantissa.chars().filter(|c| *c != '.').collect();
+        let exponent: i32 = exponent.parse().expect("LowerExp writes a decimal exponent");
+        even_tie(value.abs(), &mut digits, exponent);
+        (digits, exponent)
+    }
+
     pub(super) fn number_text(value: f64) -> ::std::vec::Vec<u16> {
         let text = if value.is_nan() {
             ::std::string::String::from("NaN")
@@ -117,14 +130,7 @@ mod __tsr_int_ops {
         } else if value.is_infinite() {
             ::std::string::String::from(if value > 0.0 { "Infinity" } else { "-Infinity" })
         } else {
-            let scientific = ::std::format!("{:e}", value.abs());
-            let (mantissa, exponent) = scientific
-                .split_once('e')
-                .expect("LowerExp always writes an exponent");
-            let mut digits: ::std::string::String =
-                mantissa.chars().filter(|c| *c != '.').collect();
-            let exponent: i32 = exponent.parse().expect("LowerExp writes a decimal exponent");
-            even_tie(value.abs(), &mut digits, exponent);
+            let (digits, exponent) = shortest(value);
             let k = digits.len() as i32;
             let n = exponent + 1;
             let body = if k <= n && n <= 21 {
@@ -157,6 +163,178 @@ mod __tsr_int_ops {
         let old = *place;
         *place = old + delta;
         if prefix { *place } else { old }
+    }
+
+    // @end-helper
+    // @helper number_digits
+    /// ToIntegerOrInfinity of a digits argument.
+    fn digits_argument(digits: f64) -> f64 {
+        if digits.is_nan() { 0.0 } else { digits.trunc() }
+    }
+
+    /// The exact decimal expansion of a finite nonzero `|value|` (at most 767 significant
+    /// digits, as ASCII) and the decimal exponent of its first digit.
+    fn exact_digits(value: f64) -> (::std::vec::Vec<u8>, i32) {
+        let exact = ::std::format!("{:.800e}", value.abs());
+        let (mantissa, exponent) = exact.split_once('e').expect("LowerExp writes an exponent");
+        let exponent: i32 = exponent.parse().expect("LowerExp writes a decimal exponent");
+        (mantissa.bytes().filter(|b| *b != b'.').collect(), exponent)
+    }
+
+    /// The first `count` digits of an exact expansion rounded as toFixed, toExponential and
+    /// toPrecision require: of two equally close results, the larger. Since the expansion is
+    /// exact, the first digit dropped alone decides. A carry out of the first digit gives one
+    /// more digit (a one followed by `count` zeros) and raises the exponent.
+    fn round_digits(all: &[u8], mut exponent: i32, count: i32) -> (::std::vec::Vec<u8>, i32) {
+        if count < 0 {
+            return (::std::vec::Vec::new(), exponent);
+        }
+        let count = count as usize;
+        let mut digits = all[..count.min(all.len())].to_vec();
+        digits.resize(count, b'0');
+        if all.get(count).is_some_and(|next| *next >= b'5') {
+            let mut position = count;
+            loop {
+                if position == 0 {
+                    digits.insert(0, b'1');
+                    exponent += 1;
+                    break;
+                }
+                position -= 1;
+                if digits[position] == b'9' {
+                    digits[position] = b'0';
+                } else {
+                    digits[position] += 1;
+                    break;
+                }
+            }
+        }
+        (digits, exponent)
+    }
+
+    /// `|value|` rounded to `count` significant digits, and the exponent of the first.
+    fn significant_digits(value: f64, count: i32) -> (::std::vec::Vec<u8>, i32) {
+        let (all, exponent) = exact_digits(value);
+        let (mut digits, exponent) = round_digits(&all, exponent, count);
+        digits.truncate(count as usize);
+        (digits, exponent)
+    }
+
+    fn ascii(text: &str) -> ::std::vec::Vec<u16> {
+        text.encode_utf16().collect()
+    }
+
+    // @end-helper
+    // @helper number_fixed
+    /// `Number.prototype.toFixed`; `None` is the RangeError of digits outside 0..=100.
+    pub(super) fn number_fixed(value: f64, digits: f64) -> ::core::option::Option<::std::vec::Vec<u16>> {
+        let digits = digits_argument(digits);
+        if !(0.0..=100.0).contains(&digits) {
+            return ::core::option::Option::None;
+        }
+        if !value.is_finite() || value.abs() >= 1e21 {
+            return ::core::option::Option::Some(number_text(value));
+        }
+        let fraction = digits as i32;
+        let mut text = ::std::string::String::new();
+        if value < 0.0 {
+            text.push('-');
+        }
+        // The integer n closest to |value| * 10^fraction, as decimal digits: the expansion
+        // rounded at the place of 10^-fraction.
+        let mut n = if value == 0.0 {
+            ::std::vec::Vec::new()
+        } else {
+            let (all, exponent) = exact_digits(value);
+            round_digits(&all, exponent, exponent + 1 + fraction).0
+        };
+        while n.len() <= fraction as usize {
+            n.insert(0, b'0');
+        }
+        let point = n.len() - fraction as usize;
+        text.push_str(::core::str::from_utf8(&n[..point]).expect("ASCII digits"));
+        if fraction > 0 {
+            text.push('.');
+            text.push_str(::core::str::from_utf8(&n[point..]).expect("ASCII digits"));
+        }
+        ::core::option::Option::Some(ascii(&text))
+    }
+
+    // @end-helper
+    // @helper number_exponential
+    /// `Number.prototype.toExponential`; `digits` is `None` for an omitted argument (as many
+    /// digits as needed). `None` is the RangeError of digits outside 0..=100.
+    pub(super) fn number_exponential(
+        value: f64,
+        digits: ::core::option::Option<f64>,
+    ) -> ::core::option::Option<::std::vec::Vec<u16>> {
+        let digits = digits.map(digits_argument);
+        if !value.is_finite() {
+            return ::core::option::Option::Some(number_text(value));
+        }
+        if digits.is_some_and(|digits| !(0.0..=100.0).contains(&digits)) {
+            return ::core::option::Option::None;
+        }
+        let (kept, exponent) = match digits {
+            _ if value == 0.0 => (::std::vec![b'0'; digits.map_or(1, |digits| digits as usize + 1)], 0),
+            ::core::option::Option::Some(digits) => significant_digits(value, digits as i32 + 1),
+            ::core::option::Option::None => {
+                let (digits, exponent) = shortest(value);
+                (digits.into_bytes(), exponent)
+            }
+        };
+        let mut text = ::std::string::String::new();
+        if value < 0.0 {
+            text.push('-');
+        }
+        text.push(kept[0] as char);
+        if kept.len() > 1 {
+            text.push('.');
+            text.push_str(::core::str::from_utf8(&kept[1..]).expect("ASCII digits"));
+        }
+        text.push_str(&::std::format!("e{}{}", if exponent < 0 { '-' } else { '+' }, exponent.abs()));
+        ::core::option::Option::Some(ascii(&text))
+    }
+
+    // @end-helper
+    // @helper number_precision
+    /// `Number.prototype.toPrecision` with a precision argument; `None` is the RangeError of a
+    /// precision outside 1..=100.
+    pub(super) fn number_precision(value: f64, precision: f64) -> ::core::option::Option<::std::vec::Vec<u16>> {
+        let precision = digits_argument(precision);
+        if !value.is_finite() {
+            return ::core::option::Option::Some(number_text(value));
+        }
+        if !(1.0..=100.0).contains(&precision) {
+            return ::core::option::Option::None;
+        }
+        let p = precision as i32;
+        let (kept, exponent) = if value == 0.0 {
+            (::std::vec![b'0'; p as usize], 0)
+        } else {
+            significant_digits(value, p)
+        };
+        let digits = ::core::str::from_utf8(&kept).expect("ASCII digits");
+        let mut text = ::std::string::String::new();
+        if value < 0.0 {
+            text.push('-');
+        }
+        if exponent < -6 || exponent >= p {
+            text.push_str(&digits[..1]);
+            if p > 1 {
+                text.push('.');
+                text.push_str(&digits[1..]);
+            }
+            text.push_str(&::std::format!("e{}{}", if exponent < 0 { '-' } else { '+' }, exponent.abs()));
+        } else if exponent == p - 1 {
+            text.push_str(digits);
+        } else if exponent >= 0 {
+            let point = exponent as usize + 1;
+            text.push_str(&::std::format!("{}.{}", &digits[..point], &digits[point..]));
+        } else {
+            text.push_str(&::std::format!("0.{}{digits}", "0".repeat((-(exponent + 1)) as usize)));
+        }
+        ::core::option::Option::Some(ascii(&text))
     }
 
     // @end-helper

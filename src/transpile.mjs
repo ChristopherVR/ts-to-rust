@@ -4570,8 +4570,32 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
         if (node.arguments.length > 1) fail(node, 'too many arguments');
         return { type: 'text', ir: { kind: 'numbertext', value: value.ir } };
       }
-      if (!ts.isNumericLiteral(radix) || node.arguments.length > 1) fail(radix, 'toString radix must be a numeric literal');
-      return { type: 'text', ir: { kind: 'numberradix', value: value.ir, radix: Number(radix.text) } };
+      if (node.arguments.length > 1) fail(node, 'too many arguments');
+      if (ts.isNumericLiteral(radix) && Number.isInteger(Number(radix.text)) && Number(radix.text) >= 2 && Number(radix.text) <= 36) {
+        return { type: 'text', ir: { kind: 'numberradix', value: value.ir, radix: Number(radix.text) } };
+      }
+      // A radix outside 2..36 is a RangeError, which panics (as other built-in RangeErrors).
+      const base = expression(radix, locals);
+      if (base.type !== 'f64') fail(radix, 'toString radix must be a number');
+      if (insideCaughtBlock(node)) fail(node, 'toString with a computed radix inside a try block with a catch clause is unsupported');
+      return { type: 'text', ir: { kind: 'numberradixvalue', value: value.ir, radix: base.ir } };
+    }
+    if (receiverType === 'f64' && ['toFixed', 'toExponential', 'toPrecision'].includes(name)) {
+      const value = expression(target.expression, locals);
+      if (node.arguments.length > 1) fail(node, 'too many arguments');
+      const argument = node.arguments[0];
+      const digits = argument && !isUndefined(argument) ? expression(argument, locals) : undefined;
+      if (digits && digits.type !== 'f64') fail(argument, name + ' requires a numeric argument');
+      // Digits out of range are a RangeError, which panics (as other built-in RangeErrors); a
+      // literal in range cannot throw.
+      const [low, high] = name === 'toPrecision' ? [1, 100] : [0, 100];
+      const literal = argument && ts.isNumericLiteral(argument) ? Math.trunc(Number(argument.text)) : NaN;
+      if (digits && !(literal >= low && literal <= high) && insideCaughtBlock(node)) {
+        fail(node, name + ' with digits not a literal in range inside a try block with a catch clause is unsupported');
+      }
+      const ir = { kind: 'numberformat', op: name.slice(2).toLowerCase(), value: value.ir };
+      if (digits) ir.digits = digits.ir;
+      return { type: 'text', ir };
     }
     if (elementOf(receiverType) && name === 'pop' && !node.arguments.length) {
       if (checker.isTupleType(checker.getNonNullableType(typeAt(target.expression)))) fail(node, 'pop of a tuple is unsupported');

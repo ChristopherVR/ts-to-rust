@@ -13,6 +13,19 @@ TypeScript `number` maps to `f64`, including signed zero, infinities and NaN fro
 - `Number(text)` and `Number(b)` of a boolean are described under [Strings](strings.md#conversions).
 - Number-to-string conversions (`String(n)`, template literals, `+` with a string) follow JavaScript.
 
+## Formatting numbers
+
+| Method | Behaviour |
+|---|---|
+| `n.toString()`, `n.toString(radix)` | The shortest round-tripping decimal form; any other radix from 2 to 36 follows V8's `DoubleToRadixCString` (fraction digits up to the double's own precision). The radix may be computed at run time. |
+| `n.toFixed(digits)` | `digits` from 0 to 100 (omitted is 0); values of magnitude 1e21 and above use `toString`. |
+| `n.toExponential(digits)` | `digits` from 0 to 100; omitted gives as many digits as needed (the shortest round-tripping digits). |
+| `n.toPrecision(precision)` | `precision` from 1 to 100; omitted is `toString`. Exponential form when the exponent is below -6 or at least the precision. |
+
+Rounding is exact: the digits come from the double's exact decimal expansion, and a value exactly halfway between two results takes the larger magnitude (`(2.5).toFixed(0)` is `"3"`, `(1.005).toFixed(2)` is `"1.00"` because 1.005 is slightly below it), as the specification and V8 require. Negative zero formats without a sign; a negative value that rounds to zero keeps it (`(-1e-7).toFixed(2)` is `"-0.00"`). The digits argument goes through ToIntegerOrInfinity (`NaN` is 0, fractions truncate).
+
+Digits outside the allowed range (and a computed radix outside 2 to 36) are a `RangeError`, which panics. Inside a `try` block with a `catch` clause, a call whose digits are not a literal in range (or whose radix is computed) fails at conversion.
+
 ## Integer operators
 
 JavaScript integer operators `&`, `|`, `^`, `<<`, `>>`, `>>>` and `~`, plus their compound assignments, convert operands with ECMAScript ToInt32 (ToUint32 for the left side of `>>>`), mask shift counts to five bits and return a number. NaN, infinities, fractions, negative zero and values beyond 2^53 match JavaScript bit for bit.

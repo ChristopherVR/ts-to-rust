@@ -272,6 +272,14 @@ pub(crate) enum DateOp {
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq)]
 #[serde(rename_all = "lowercase")]
+pub(crate) enum NumberFormat {
+    Fixed,
+    Exponential,
+    Precision,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq)]
+#[serde(rename_all = "lowercase")]
 pub(crate) enum NumberTest {
     Finite,
     Integer,
@@ -614,6 +622,19 @@ pub(crate) enum Expr {
     NumberRadix {
         value: Box<Expr>,
         radix: u32,
+    },
+    /// `value.toString(radix)` for a radix computed at run time (10 is the decimal form).
+    NumberRadixValue {
+        value: Box<Expr>,
+        radix: Box<Expr>,
+    },
+    /// `value.toFixed(digits)`, `toExponential(digits)`, `toPrecision(digits)`; `digits` is
+    /// absent when the argument is omitted.
+    NumberFormat {
+        op: NumberFormat,
+        value: Box<Expr>,
+        #[serde(default)]
+        digits: Option<Box<Expr>>,
     },
     /// `Number.isFinite`, `Number.isInteger`, `Number.isNaN`, `Number.isSafeInteger`.
     NumberTest {
