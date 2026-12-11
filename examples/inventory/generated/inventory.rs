@@ -590,6 +590,19 @@ pub mod __tsr_object {
                 self.found.push(node.clone());
             }
         }
+
+        fn visit_erased(&mut self, node: &Arc<dyn Erased>) {
+            let mark = node.mark();
+            if self.counting {
+                if mark != 0 {
+                    self.edges.push(mark - 1);
+                }
+            } else if mark == 0 {
+                self.next += 1;
+                node.number(self.next);
+                self.found.push(node.clone());
+            }
+        }
     }
 
     struct Node<T> {
@@ -675,6 +688,71 @@ pub mod __tsr_object {
         pub fn trace(&self, tracer: &mut Tracer) {
             tracer.visit(&self.0);
         }
+
+        /// A reference that does not keep the object alive (see `Env`).
+        pub fn downgrade(&self) -> WeakHandle<T> {
+            WeakHandle(Arc::downgrade(&self.0))
+        }
+
+        /// Another handle to this object, of no particular class (see `Env`).
+        pub fn env(&self) -> Env
+        where
+            T: Send + Sync,
+        {
+            Env(Some(self.0.clone()))
+        }
+    }
+
+    /// The handle a closure keeps to its environment (the object holding the values it
+    /// captured): owned function values hold the environment (`Env`), so the collector traces
+    /// it through them, and the closure reads it through this weak reference while called.
+    pub struct WeakHandle<T: Object>(Weak<Node<T>>);
+
+    impl<T: Object> WeakHandle<T> {
+        /// Reads the object under a shared lock released when `read` returns. A function
+        /// value holding the environment is being called, so the environment is alive.
+        #[inline]
+        pub fn with<R>(&self, read: impl FnOnce(&T) -> R) -> R {
+            let node = self.0.upgrade().unwrap_or_else(|| reclaimed());
+            let guard = node.value.read().unwrap_or_else(PoisonError::into_inner);
+            match &*guard {
+                Some(value) => read(value),
+                None => reclaimed(),
+            }
+        }
+    }
+
+    /// The environment an owned function value holds (`None` for a closure capturing no
+    /// object): one handle, of any class.
+    #[derive(Default)]
+    pub struct Env(Option<Arc<dyn Erased + Send + Sync>>);
+
+    impl Env {
+        pub fn trace(&self, tracer: &mut Tracer) {
+            if let Some(node) = &self.0 {
+                let node: Arc<dyn Erased> = node.clone();
+                tracer.visit_erased(&node);
+            }
+        }
+    }
+
+    impl Clone for Env {
+        fn clone(&self) -> Self {
+            Self(self.0.clone())
+        }
+    }
+
+    impl Drop for Env {
+        fn drop(&mut self) {
+            // As for `Handle`: the environment may now only be held by a garbage cycle.
+            if let Some(node) = &self.0
+                && Arc::strong_count(node) > 1
+                && node.buffer_once()
+            {
+                let node: Arc<dyn Erased> = node.clone();
+                buffer(Arc::downgrade(&node));
+            }
+        }
     }
 
     impl<T: Object> Clone for Handle<T> {
@@ -713,6 +791,55 @@ pub mod __tsr_object {
         }
     }
 
+    /// The object a shared cell is (see `Shared`): it holds one value.
+    pub trait Holds: Object + Send + Sync {
+        type Value: Clone;
+        fn wrap(value: Self::Value) -> Self;
+        fn value(&self) -> &Self::Value;
+        fn value_mut(&mut self) -> &mut Self::Value;
+    }
+
+    /// A local shared by a function and the closures capturing it, when its value can hold
+    /// objects on a cycle through function values: an object, so the collector traces it.
+    pub struct Shared<O: Holds>(Handle<O>);
+
+    impl<O: Holds> Shared<O> {
+        pub fn new(value: O::Value) -> Self {
+            Self(Handle::new(O::wrap(value)))
+        }
+
+        pub fn get(&self) -> O::Value {
+            self.0.with(|object| object.value().clone())
+        }
+
+        pub fn set(&self, value: O::Value) {
+            let old = self.0.with_mut(|object| ::core::mem::replace(object.value_mut(), value));
+            drop(old);
+        }
+
+        pub fn trace(&self, tracer: &mut Tracer) {
+            self.0.trace(tracer);
+        }
+    }
+
+    impl<O: Holds> Clone for Shared<O> {
+        fn clone(&self) -> Self {
+            Self(self.0.clone())
+        }
+    }
+
+    impl<O: Holds> PartialEq for Shared<O> {
+        fn eq(&self, other: &Self) -> bool {
+            self.0.same(&other.0)
+        }
+    }
+
+    impl<O: Holds> ::core::fmt::Debug for Shared<O> {
+        fn fmt(&self, f: &mut ::core::fmt::Formatter<'_>) -> ::core::fmt::Result {
+            f.write_str("Cell")
+        }
+    }
+
     /// A static class field: a lazily initialized shared cell.
     pub struct Static<T>(RwLock<T>);
 
@@ -732,6 +859,8 @@ pub mod __tsr_object {
 
     /// An object seen by the collector, whatever its class.
     trait Erased {
+        /// Marks it as buffered unless it is (whether it was not), for a cyclic type.
+        fn buffer_once(&self) -> bool;
         fn unbuffer(&self);
         /// Marks it as buffered for good: it is being reclaimed.
         fn retire(&self);
@@ -750,6 +879,10 @@ pub mod __tsr_object {
     }
 
     impl<T: Object> Erased for Node<T> {
+        fn buffer_once(&self) -> bool {
+            T::CYCLIC && !self.buffered.load(Ordering::Relaxed) && !self.buffered.swap(true, Ordering::Relaxed)
+        }
+
         fn unbuffer(&self) {
             self.buffered.store(false, Ordering::Relaxed);
         }

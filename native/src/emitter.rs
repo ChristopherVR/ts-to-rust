@@ -197,6 +197,8 @@ pub(crate) struct Emitter<'m> {
     try_labels: std::cell::Cell<usize>,
     /// Catch bindings in scope, by emitted name.
     caught: RefCell<HashSet<String>>,
+    /// Closure environments (see `classes::Environments`).
+    environments: classes::Environments,
     /// Promises and async functions.
     promises: promises::PromiseState,
     /// Generators and iteration.
@@ -380,6 +382,7 @@ impl<'m> Emitter<'m> {
             frames: RefCell::default(),
             try_labels: std::cell::Cell::new(0),
             caught: RefCell::default(),
+            environments: classes::Environments::default(),
             promises: promise_state,
             generators: generators::GeneratorState::default(),
             interop: module.interop.as_ref(),
@@ -532,6 +535,10 @@ impl<'m> Emitter<'m> {
             if emitter.uses_global_name("__tsr_object") {
                 return invalid("module binding conflicts with the object helper");
             }
+            let environments = emitter.environment_types();
+            emitter.output.borrow_mut().push_str(&environments);
+            let cells = emitter.cell_types();
+            emitter.output.borrow_mut().push_str(&cells);
             emitter.output.borrow_mut().push('\n');
             emitter.output.borrow_mut().push_str(classes::OBJECT_MODULE);
         }
@@ -707,7 +714,15 @@ impl<'m> Emitter<'m> {
             if self.uses_global_name("__tsr_func") {
                 return invalid("module binding conflicts with the function value helper");
             }
-            self.output.borrow_mut().push_str(FUNC_MODULE);
+            // Without classes no closure captures objects: the environment is empty.
+            let environment = if self.class_order.is_empty() {
+                "()"
+            } else {
+                "super::__tsr_object::Env"
+            };
+            self.output
+                .borrow_mut()
+                .push_str(&FUNC_MODULE.replace("__TSR_ENV", environment));
         }
         if self.output.borrow().contains("self::__tsr_cell::") {
             if self.uses_global_name("__tsr_cell") {
@@ -3389,6 +3404,28 @@ impl<'m> Emitter<'m> {
                 captured.sort_unstable();
                 let mut outside = String::new();
                 let mut inside = String::new();
+                // Captured values holding objects live in an environment object the collector
+                // traces through the function value (see `classes::Environments`).
+                let mut kept = Vec::new();
+                for name in &captured {
+                    let local = scope.get(name).expect("captured local");
+                    if self.traced_capture(local.ty) {
+                        kept.push((
+                            self.emitted_name(name, scope).to_owned(),
+                            local.ty,
+                            local.borrowed,
+                        ));
+                    }
+                }
+                let environment = if kept.is_empty() {
+                    None
+                } else {
+                    Some(self.environment(&kept))
+                };
+                if let Some((setup, read)) = &environment {
+                    outside.push_str(setup);
+                    inside.push_str(read);
+                }
                 for name in captured {
                     let local = scope.get(name).expect("captured local");
                     let emitted = self.emitted_name(name, scope).to_owned();
@@ -3396,6 +3433,9 @@ impl<'m> Emitter<'m> {
                         return invalid(format!(
                             "an owned function value cannot capture the borrowed function value {name}"
                         ));
+                    }
+                    if environment.is_some() && self.traced_capture(local.ty) {
+                        continue;
                     }
                     if local.borrowed {
                         write!(
@@ -3413,8 +3453,13 @@ impl<'m> Emitter<'m> {
                     }
                 }
                 let closure = self.closure_with(value, borrowed, true, scope, inside.trim_end())?;
+                let held = if environment.is_some() {
+                    "__tsr_environment.env()"
+                } else {
+                    "::core::default::Default::default()"
+                };
                 Ok(format!(
-                    "{{ {outside}{ty} {{ 0: ::std::sync::Arc::new(move {closure}) }} }}"
+                    "{{ {outside}{ty} {{ 0: ::std::sync::Arc::new(move {closure}), 1: {held} }} }}"
                 ))
             }
             Expr::FnRef { name } => {
@@ -3442,7 +3487,7 @@ impl<'m> Emitter<'m> {
                     (false, false) => format!("::core::result::Result::Ok({call})"),
                 };
                 Ok(format!(
-                    "{ty} {{ 0: ::std::sync::Arc::new(|{signature}| -> ::core::result::Result<{result}, {error}> {{ {body} }}) }}"
+                    "{ty} {{ 0: ::std::sync::Arc::new(|{signature}| -> ::core::result::Result<{result}, {error}> {{ {body} }}), 1: ::core::default::Default::default() }}"
                 ))
             }
             _ => invalid("an owned function value is made from a closure or a module function"),
@@ -5990,7 +6035,7 @@ impl<'m> Emitter<'m> {
                 let Some(ty) = Scalar::cell(value.ty) else {
                     return invalid(format!("a cell cannot hold {}", value.ty));
                 };
-                (ty, format!("self::__tsr_cell::Cell::new({})", value.rust))
+                (ty, format!("<{ty}>::new({})", value.rust))
             }
             Expr::CellGet { cell } => {
                 let (rust, ty) = self.cell_handle(cell, scope)?;
@@ -7614,11 +7659,12 @@ fn is_data(ty: Scalar) -> bool {
 const FUNC_MODULE: &str = "
 #[allow(dead_code)]
 pub mod __tsr_func {
-    pub struct Func<F: ?Sized>(pub ::std::sync::Arc<F>);
+    /// The closure, and the environment object holding the objects it captured.
+    pub struct Func<F: ?Sized>(pub ::std::sync::Arc<F>, pub __TSR_ENV);
 
     impl<F: ?Sized> Clone for Func<F> {
         fn clone(&self) -> Self {
-            Self(::std::sync::Arc::clone(&self.0))
+            Self(::std::sync::Arc::clone(&self.0), self.1.clone())
         }
     }
 

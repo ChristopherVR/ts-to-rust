@@ -27,6 +27,25 @@ struct Place {
     accessor: Option<String>,
 }
 
+/// Owned function values on reference cycles. A closure captures copies of its locals; when
+/// some class's fields can hold function values (`FUNCTIONS` is then on a cycle with the
+/// hierarchies it reaches), a closure capturing values that can hold objects of those
+/// hierarchies keeps them in an environment object instead: the function value holds a handle
+/// to it (`Func.1`), which the collector traces like a field, and the closure reads the values
+/// through a weak reference each time it is called.
+#[derive(Default)]
+pub(super) struct Environments {
+    /// The hierarchies on a cycle through function values (with `FUNCTIONS`), if any.
+    group: std::cell::RefCell<Option<HashSet<String>>>,
+    /// The environment types: their definitions, and how many there are.
+    text: std::cell::RefCell<String>,
+    count: std::cell::Cell<usize>,
+}
+
+/// The node standing for every function value in the reachability between hierarchies: a
+/// closure can capture any object.
+const FUNCTIONS: &str = "<functions>";
+
 impl<'m> Emitter<'m> {
     /// Validates the class table: unique names, known bases without cycles, field types, and
     /// a Rust name for every field that is unique within its hierarchy.
@@ -219,6 +238,25 @@ impl<'m> Emitter<'m> {
             }
         }
         let cycles = self.cycle_groups(&roots);
+        let group = cycles.get(FUNCTIONS).cloned();
+        let mut traced = crate::types::Traced::default();
+        if let Some(group) = &group {
+            traced.functions = true;
+            traced.roots = group
+                .iter()
+                .filter(|root| *root != FUNCTIONS)
+                .cloned()
+                .collect();
+            for name in self.records.keys() {
+                let mut reached = HashSet::new();
+                self.handle_roots(Scalar::record(name), &mut reached, &mut Vec::new());
+                if reached.iter().any(|root| group.contains(root)) {
+                    traced.records.insert((*name).to_owned());
+                }
+            }
+        }
+        Scalar::set_traced(traced);
+        *self.environments.group.borrow_mut() = group;
         let mut text = String::new();
         for root in roots.iter().copied() {
             let object = format!("{root}TsrObject");
@@ -327,6 +365,13 @@ impl<'m> Emitter<'m> {
                 self.handle_roots(field.ty, reached, &mut Vec::new());
             }
         }
+        // A function value can hold (through its environment) any object, and function values
+        // (which lead back to it only through objects).
+        let every: HashSet<String> = roots.iter().map(|root| (*root).to_owned()).collect();
+        direct.insert(FUNCTIONS, every);
+        let mut roots = roots.to_vec();
+        roots.push(FUNCTIONS);
+        let roots = roots.as_slice();
         let closure = |from: &str| {
             let mut seen: HashSet<String> = HashSet::new();
             let mut pending: Vec<String> = direct
@@ -367,6 +412,10 @@ impl<'m> Emitter<'m> {
     fn handle_roots(&self, ty: Scalar, out: &mut HashSet<String>, records: &mut Vec<String>) {
         if let Some(root) = ty.class_name() {
             out.insert(root);
+        } else if ty.func_signature().is_some() {
+            out.insert(FUNCTIONS.to_owned());
+        } else if let Some(inner) = ty.cell_value() {
+            self.handle_roots(inner, out, records);
         } else if let Some(inner) = ty
             .defined()
             .or_else(|| ty.element())
@@ -406,6 +455,16 @@ impl<'m> Emitter<'m> {
         if let Some(root) = ty.class_name() {
             return group
                 .contains(&root)
+                .then(|| vec![format!("{value}.trace(__tsr_tracer);")]);
+        }
+        if ty.func_signature().is_some() {
+            return group
+                .contains(FUNCTIONS)
+                .then(|| vec![format!("{value}.1.trace(__tsr_tracer);")]);
+        }
+        if ty.cell_value().is_some() {
+            return ty
+                .traced()
                 .then(|| vec![format!("{value}.trace(__tsr_tracer);")]);
         }
         if let Some(mut inner) = ty.defined() {
@@ -454,6 +513,107 @@ impl<'m> Emitter<'m> {
             .collect();
         records.pop();
         (!lines.is_empty()).then_some(lines)
+    }
+
+    /// Whether a closure keeps a captured value of type `ty` in its environment: the value can
+    /// hold objects or function values on a cycle through function values.
+    pub(super) fn traced_capture(&self, ty: Scalar) -> bool {
+        ty.traced()
+    }
+
+    /// The environment of a closure capturing `kept` (emitted name, type, borrowed): the
+    /// statements creating it before the closure, and those reading the values back inside.
+    pub(super) fn environment(&self, kept: &[(String, Scalar, bool)]) -> (String, String) {
+        let index = self.environments.count.get();
+        self.environments.count.set(index + 1);
+        let name = format!("__TsrEnv{index}");
+        let group = self.environments.group.borrow().clone().unwrap_or_default();
+        let mut fields = String::new();
+        let mut values = Vec::new();
+        let mut reads = String::new();
+        let mut trace = Vec::new();
+        for (position, (emitted, ty, borrowed)) in kept.iter().enumerate() {
+            writeln!(fields, "    c{position}: {ty},").expect("writing to a String");
+            values.push(if *borrowed {
+                format!("c{position}: ::std::borrow::ToOwned::to_owned({emitted})")
+            } else {
+                format!("c{position}: {emitted}.clone()")
+            });
+            write!(
+                reads,
+                "let {emitted} = __tsr_environment_weak.with(|__tsr_e| __tsr_e.c{position}.clone()); "
+            )
+            .expect("writing to a String");
+            if *borrowed {
+                let deref = if ty.is_class() { "" } else { "*" };
+                write!(reads, "let {emitted} = &{deref}{emitted}; ").expect("writing to a String");
+            }
+            if let Some(lines) = self.trace_value(
+                *ty,
+                &format!("self.c{position}"),
+                &group,
+                &mut Vec::new(),
+                0,
+            ) {
+                trace.extend(lines);
+            }
+        }
+        let body: String = trace
+            .iter()
+            .map(|line| format!("        {line}\n"))
+            .collect();
+        write!(
+            self.environments.text.borrow_mut(),
+            "\n/// The values a closure captured that can hold objects.\n#[allow(dead_code)]\npub struct {name} {{\n{fields}}}\n\nimpl self::__tsr_object::Object for {name} {{\n    const CYCLIC: bool = true;\n\n    fn trace(&self, __tsr_tracer: &mut self::__tsr_object::Tracer) {{\n{body}    }}\n}}\n"
+        )
+        .expect("writing to a String");
+        let setup = format!(
+            "let __tsr_environment = self::__tsr_object::Handle::new(self::{name} {{ {} }}); let __tsr_environment_weak = __tsr_environment.downgrade(); ",
+            values.join(", ")
+        );
+        (setup, reads)
+    }
+
+    /// The environment types closures use.
+    pub(super) fn environment_types(&self) -> String {
+        self.environments.text.borrow().clone()
+    }
+
+    /// The objects shared cells holding traced values are (`__TsrCellN`, see `Scalar::traced`).
+    pub(super) fn cell_types(&self) -> String {
+        let output = self.output.borrow();
+        let ids: std::collections::BTreeSet<u32> = output
+            .match_indices("self::__TsrCell")
+            .filter_map(|(index, found)| {
+                output[index + found.len()..]
+                    .chars()
+                    .take_while(char::is_ascii_digit)
+                    .collect::<String>()
+                    .parse()
+                    .ok()
+            })
+            .collect();
+        drop(output);
+        let group = self.environments.group.borrow().clone().unwrap_or_default();
+        let mut text = String::new();
+        for id in ids {
+            let Some(cell) = Scalar::cell_by_alias(id) else {
+                continue;
+            };
+            let value = cell.cell_value().expect("a cell type");
+            let body: String = self
+                .trace_value(value, "self.0", &group, &mut Vec::new(), 0)
+                .unwrap_or_default()
+                .iter()
+                .map(|line| format!("        {line}\n"))
+                .collect();
+            write!(
+                text,
+                "\n/// A local shared with closures, holding values that can hold objects.\npub struct __TsrCell{id}({value});\n\nimpl self::__tsr_object::Object for __TsrCell{id} {{\n    const CYCLIC: bool = true;\n\n    fn trace(&self, __tsr_tracer: &mut self::__tsr_object::Tracer) {{\n{body}    }}\n}}\n\nimpl self::__tsr_object::Holds for __TsrCell{id} {{\n    type Value = {value};\n\n    fn wrap(value: {value}) -> Self {{\n        Self(value)\n    }}\n\n    fn value(&self) -> &{value} {{\n        &self.0\n    }}\n\n    fn value_mut(&mut self) -> &mut {value} {{\n        &mut self.0\n    }}\n}}\n"
+            )
+            .expect("writing to a String");
+        }
+        text
     }
 
     /// `impl Object for RootTsrObject`: whether the hierarchy can be part of a cycle, and how a

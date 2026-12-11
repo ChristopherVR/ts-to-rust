@@ -38,7 +38,36 @@ class Peer {
 class Owner { pet: Pet | undefined; constructor(readonly name: string) {} }
 class Pet { owner: Owner; constructor(owner: Owner) { this.owner = owner; owner.pet = this; } }
 class Leaf { n = 1; }
-class Registry { static kept: Tree | undefined; }
+class Registry { static kept: Tree | undefined; static button: Button | undefined; }
+// Cycles through function values: closures capturing the object holding them, directly, through
+// a local shared with the closure (a loop's const), and capturing a loop counter too.
+class Button {
+  onClick: (() => string) | undefined;
+  constructor(readonly label: string) {}
+}
+class Panel { run: (() => number) | undefined; size = 2; }
+function attach(button: Button): void { button.onClick = () => button.label + '!'; }
+export function closures(n: number): number {
+  let total = 0;
+  for (let i = 0; i < n; i++) {
+    const b = new Button('b' + i);
+    b.onClick = () => b.label + '?';
+    const p = new Panel();
+    p.run = () => p.size + i;
+    const click = b.onClick;
+    const action = p.run;
+    total += (click?.() ?? '').length + (action?.() ?? 0);
+    const other = new Button('x');
+    attach(other);
+  }
+  return total;
+}
+export function keepButton(): void { const b = new Button('kept'); attach(b); Registry.button = b; }
+export function clickKept(): string {
+  const b = Registry.button;
+  const click = b ? b.onClick : undefined;
+  return click?.() ?? 'gone';
+}
 
 export function trees(n: number): number {
   let total = 0;
@@ -89,6 +118,7 @@ export function kept(): string {
   return root ? root.children[0]!.children[0]!.path() : 'gone';
 }
 export function forget(): void { Registry.kept = undefined; }
+export function forgetButton(): void { Registry.button = undefined; }
 export function chain(): Tree {
   const root = new Tree('t');
   root.add('u').add('v');
@@ -109,12 +139,14 @@ fn main() {
     println!("{}", generated::peers(5000.0));
     println!("{}", generated::pets(5000.0));
     println!("{}", generated::leaves(5000.0));
+    println!("{}", generated::closures(5000.0).unwrap());
     // Collections ran while the loops allocated: far fewer objects than were created remain.
     assert!(live_objects() - base < 3000, "live {}", live_objects() - base);
     collect();
     assert_eq!(live_objects(), base, "every cycle is reclaimed");
 
     // A cycle held from outside survives, and stays usable.
+    generated::keep_button();
     let held = generated::keep();
     for _ in 0..3 { generated::trees(2000.0); collect(); }
     println!("{}", show(generated::kept()));
@@ -124,9 +156,11 @@ fn main() {
     generated::trees(2000.0);
     collect();
     println!("{}", show(generated::tree_path(&leaf)));
+    println!("{}", show(generated::click_kept().unwrap()));
     drop(leaf);
     drop(held);
     generated::forget();
+    generated::forget_button();
     collect();
     assert_eq!(live_objects(), base, "released cycles are reclaimed");
 
@@ -159,9 +193,10 @@ test('reference cycles between objects are reclaimed without changing results', 
   await build({ absWorkingDir: root, entryPoints: ['entry.ts'], outfile: 'bundle.cjs',
     bundle: true, platform: 'node', format: 'cjs', logLevel: 'silent' });
   const js = require(join(root, 'bundle.cjs'));
-  const expected = [js.trees(5000), js.peers(5000), js.pets(5000), js.leaves(5000)].map(String);
+  const expected = [js.trees(5000), js.peers(5000), js.pets(5000), js.leaves(5000), js.closures(5000)].map(String);
+  js.keepButton();
   const held = js.keep();
-  expected.push(js.kept(), held.path(), js.chain().path(), 'ok');
+  expected.push(js.kept(), held.path(), js.chain().path(), js.clickKept(), 'ok');
   const emitter = process.env.TS_TO_RUST_TEST_EMITTER;
   run(process.execPath, [cli, '--project', 'tsconfig.json', '--input', 'entry.ts', '--output', 'generated.rs',
     ...(emitter ? ['--emitter', emitter] : [])]);

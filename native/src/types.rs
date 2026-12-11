@@ -179,6 +179,20 @@ impl Typed {
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub(crate) struct Scalar(u32);
 
+/// The values of the module being emitted that can be on a reference cycle through function
+/// values (see `emitter::classes::Environments`): handles of these hierarchies, records holding
+/// them, and (when `functions`) function values. Set per emission, on its thread.
+#[derive(Clone, Default)]
+pub(crate) struct Traced {
+    pub roots: std::collections::HashSet<String>,
+    pub records: std::collections::HashSet<String>,
+    pub functions: bool,
+}
+
+thread_local! {
+    static TRACED: std::cell::RefCell<Traced> = std::cell::RefCell::default();
+}
+
 static TABLE: LazyLock<Mutex<Vec<Def>>> = LazyLock::new(|| {
     Mutex::new(vec![
         Def::F64,
@@ -213,6 +227,33 @@ impl Scalar {
 
     fn def(self) -> Def {
         TABLE.lock().expect("type table")[self.0 as usize].clone()
+    }
+
+    /// Sets what can be on a cycle through function values in the module being emitted.
+    pub(crate) fn set_traced(traced: Traced) {
+        TRACED.with(|current| *current.borrow_mut() = traced);
+    }
+
+    /// Whether a value of this type can hold objects or function values on a cycle through
+    /// function values: a closure keeps it in its environment, and a shared cell holding it is
+    /// an object the collector traces (`self::__tsr_object::Shared`).
+    pub(crate) fn traced(self) -> bool {
+        match self.def() {
+            Def::Class(root) => TRACED.with(|traced| traced.borrow().roots.contains(&root)),
+            Def::Record(name) => TRACED.with(|traced| traced.borrow().records.contains(&name)),
+            Def::Func(..) => TRACED.with(|traced| traced.borrow().functions),
+            Def::Optional(inner) | Def::Array(inner) | Def::Dict(inner) | Def::Cell(inner) => {
+                inner.traced()
+            }
+            Def::Map(_, value) => value.traced(),
+            _ => false,
+        }
+    }
+
+    /// The cell type a `__TsrCellN` alias stands for.
+    pub(crate) fn cell_by_alias(id: u32) -> Option<Self> {
+        let table = TABLE.lock().expect("type table");
+        matches!(table.get(id as usize), Some(Def::Cell(..))).then_some(Self(id))
     }
 
     fn intern(def: Def) -> Self {
@@ -968,6 +1009,9 @@ impl fmt::Display for Scalar {
             }
             Def::JsObject => f.write_str("self::__tsr_js::Object"),
             Def::Func(..) => write!(f, "self::__TsrFn{}", self.0),
+            Def::Cell(_) if self.traced() => {
+                write!(f, "self::__tsr_object::Shared<self::__TsrCell{}>", self.0)
+            }
             Def::Cell(value) => write!(f, "self::__tsr_cell::Cell<{value}>"),
             Def::Date => f.write_str("self::__tsr_date::Date"),
             Def::RegExp => f.write_str("self::__tsr_regex::RegExp"),

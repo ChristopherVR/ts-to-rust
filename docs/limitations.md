@@ -40,7 +40,7 @@ These are known, documented differences. Each is either unobservable to a well-t
 | `Math.random` | V8's xorshift128+ with a random seed | The same generator with its own random seed; sequences differ, as between Node runs | [Numbers](language/numbers.md#math) |
 | `**`, `Math.pow` | The C library's `pow` | The C library's `pow`; last-bit results can differ between platforms, in V8 as in compiled code | [Exponentiation](language/numbers.md#exponentiation) |
 | Timers | Real time | A virtual clock: programs never sleep, order is the same | [Async](language/async.md#timers) |
-| Reference cycles through promises, generators or function values | Collected by the GC | Leak (cycles through fields, arrays, records, dictionaries and `Map` values are collected) | [Classes](language/classes.md#reference-cycles) |
+| Reference cycles through promises or generators | Collected by the GC | Leak (cycles through fields, arrays, records, dictionaries, `Map` values and function values are collected) | [Classes](language/classes.md#reference-cycles) |
 | Writing NaN with `setFloat32`/`setFloat64` | Writes V8's NaN payload | Panics | [Bytes](language/bytes.md#dataview) |
 | Dates in local time | Use the host time zone | Fail at conversion; parsing a local date-time string panics | [Dates](language/dates.md#local-time) |
 | Unhandled rejections | Print and exit | Panic with `Uncaught (in promise) <error>` | [Async](language/async.md#unhandled-rejections-and-uncaught-errors) |
