@@ -2867,11 +2867,11 @@ function boundsProver(model) {
     if (cls) targets.push(cls.decl);
     return targets;
   }
-  function changedBy(fn, stack = /* @__PURE__ */ new Set()) {
-    if (changes.has(fn)) return changes.get(fn);
-    if (stack.has(fn)) return /* @__PURE__ */ new Set();
-    stack.add(fn);
+  const direct = /* @__PURE__ */ new Map();
+  function directOf(fn) {
+    if (direct.has(fn)) return direct.get(fn);
     const names = /* @__PURE__ */ new Set();
+    const callees = /* @__PURE__ */ new Set();
     (function visit(node) {
       if (typescript_default.isBinaryExpression(node) && typescript_default.isAssignmentOperator(node.operatorToken.kind)) {
         const left = strip2(node.left);
@@ -2883,12 +2883,29 @@ function boundsProver(model) {
       if (typescript_default.isCallExpression(node) || typescript_default.isNewExpression(node)) {
         const callee = strip2(node.expression);
         if (typescript_default.isPropertyAccessExpression(callee) && MUTATORS.has(callee.name.text) && typescript_default.isPropertyAccessExpression(strip2(callee.expression))) names.add(strip2(callee.expression).name.text);
-        for (const target of targetsOf(node)) for (const name of changedBy(target, stack)) names.add(name);
+        for (const target of targetsOf(node)) callees.add(target);
       }
       typescript_default.forEachChild(node, visit);
     })(fn);
-    stack.delete(fn);
-    if (!stack.size) changes.set(fn, names);
+    const entry = { names, callees };
+    direct.set(fn, entry);
+    return entry;
+  }
+  function changedBy(fn) {
+    if (changes.has(fn)) return changes.get(fn);
+    const names = /* @__PURE__ */ new Set();
+    const seen = /* @__PURE__ */ new Set([fn]);
+    const pending = [fn];
+    while (pending.length) {
+      const { names: own, callees } = directOf(pending.pop());
+      for (const name of own) names.add(name);
+      for (const callee of callees) {
+        if (seen.has(callee)) continue;
+        seen.add(callee);
+        pending.push(callee);
+      }
+    }
+    changes.set(fn, names);
     return names;
   }
   const same = (a, b) => {
@@ -2958,6 +2975,7 @@ function boundsProver(model) {
 }
 
 // src/infer.mjs
+var DEFAULT_BUDGET_MS = 3e5;
 var K3 = typescript_default.SyntaxKind;
 var F = typescript_default.TypeFlags;
 var PRIMITIVES = ["number", "string", "boolean", "false"];
@@ -4585,7 +4603,9 @@ function inferTypes(model, { seeds, imported, recordClasses = /* @__PURE__ */ ne
     return shared2;
   }
   const sharedKindOf = (list) => list && list.map(canonicalFact).find((fact) => sharedKinds().has(fact));
+  let steps = 0;
   function typeOf(node, context) {
+    if (++steps % 4096 === 0 && Date.now() > deadline) overBudget(context.fn ?? node);
     if (!TRACE) return typeOfNode(node, context);
     const outer = tracing;
     tracing = node;
@@ -5344,6 +5364,37 @@ function inferTypes(model, { seeds, imported, recordClasses = /* @__PURE__ */ ne
   }
   const walked = /* @__PURE__ */ new Set();
   function walkFunction(fn, thisClasses, spec, receiver) {
+    const started = Date.now();
+    if (started > deadline) overBudget(fn);
+    walking.push(fn);
+    try {
+      walkFunctionBody(fn, thisClasses, spec, receiver);
+    } finally {
+      walking.pop();
+      const spent = Date.now() - started;
+      const cost = costs.get(fn) ?? { walks: 0, ms: 0 };
+      cost.walks++;
+      cost.ms += spent;
+      costs.set(fn, cost);
+    }
+  }
+  const costs = /* @__PURE__ */ new Map();
+  const walking = [];
+  let rounds = 0;
+  const budget = Number(process.env.TSR_INFER_BUDGET_MS) || DEFAULT_BUDGET_MS;
+  const deadline = Date.now() + budget;
+  const functionName = (fn) => {
+    const name = fn.name && typescript_default.isIdentifier(fn.name) ? fn.name.text : typescript_default.isBinaryExpression(fn.parent) ? fn.parent.left.getText(fn.getSourceFile()) : typescript_default.isPropertyAssignment(fn.parent) || typescript_default.isVariableDeclaration(fn.parent) ? fn.parent.name.getText(fn.getSourceFile()) : "(anonymous)";
+    const source = fn.getSourceFile();
+    const { line } = source.getLineAndCharacterOfPosition(fn.getStart(source));
+    return `${name} (${source.fileName.split(/[\\/]/u).slice(-2).join("/")}:${line + 1})`;
+  };
+  function overBudget(fn) {
+    const top = [...costs].sort((a, b) => b[1].walks - a[1].walks).slice(0, 5).map(([f, cost]) => `${functionName(f)}: ${cost.walks} walks`).join(", ");
+    const stack = walking.slice(-4).map(functionName).join(" < ");
+    jsFail(fn, `type inference exceeds its time budget (${budget} ms, round ${rounds}) in ${fn.parameters ? functionName(fn) : "top-level code"}${stack ? ` (walking ${stack})` : ""}; most walked: ${top || "none finished"}`);
+  }
+  function walkFunctionBody(fn, thisClasses, spec, receiver) {
     const context = { fn, thisClasses, spec, receiver };
     const s = sfx(fn, context);
     if (!fn.body) return;
@@ -5598,8 +5649,11 @@ function inferTypes(model, { seeds, imported, recordClasses = /* @__PURE__ */ ne
   }
   const shared = /* @__PURE__ */ new Map();
   for (const [fn, list] of owners) shared.set(fn, list.map((owner) => owner.info));
-  let rounds = 0;
   for (changed = true; changed && rounds < 200; rounds++) {
+    if (process.env.TSR_INFER_PROGRESS) {
+      process.stderr.write(`inference round ${rounds}: ${Date.now() - (deadline - budget)} ms, ${costs.size} functions, ${[...costs.values()].reduce((sum, cost) => sum + cost.walks, 0)} walks
+`);
+    }
     changed = false;
     failures.clear();
     receivers.clear();

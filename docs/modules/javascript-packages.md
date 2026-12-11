@@ -153,6 +153,10 @@ A parameter no call passes, defaulted at the top of its function to an ECMAScrip
 
 A slot whose facts have no single supported type (for example a class or an array, a function value, or no evidence) fails with that reason.
 
+Inference has a time budget, 300 seconds by default (`TSR_INFER_BUDGET_MS` sets it in milliseconds). A package it cannot settle within the budget fails closed with `type inference exceeds its time budget`, naming the function being walked, the functions it was walked from, and the functions walked most often. `TSR_INFER_PROGRESS=1` prints the time and walk count of each round to standard error.
+
+What a function may change (used to prove an index stays in bounds) is the union of what its own body assigns over every function it may call, found once per function over the call graph. Packages whose methods call each other densely, such as jszip's 80 modules, used to take exponential time here.
+
 ## Step 4: lowering
 
 `src/js-emit.mjs` lowers each reachable declaration to a typed TypeScript module. Declarations are tree-shaken from the names the program imports, and class members by name: a member is kept when the program names it, or reachable package code reads, writes or calls a property of that name on a receiver that may be a package object (receivers inferred to be strings, arrays, records or other values do not count), or uses the name as a string.

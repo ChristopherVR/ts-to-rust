@@ -856,12 +856,14 @@ function boundsProver(model) {
     if (cls) targets.push(cls.decl);
     return targets;
   }
-  // Property names a function may change, found over the calls it makes.
-  function changedBy(fn, stack = new Set()) {
-    if (changes.has(fn)) return changes.get(fn);
-    if (stack.has(fn)) return new Set();
-    stack.add(fn);
+  // Property names a function may change, found over the calls it makes: the names its own
+  // body assigns, joined over every function it may reach (the call graph has cycles, so this
+  // walks the reachable set once per function rather than recursing call by call).
+  const direct = new Map();
+  function directOf(fn) {
+    if (direct.has(fn)) return direct.get(fn);
     const names = new Set();
+    const callees = new Set();
     (function visit(node) {
       if (ts.isBinaryExpression(node) && ts.isAssignmentOperator(node.operatorToken.kind)) {
         const left = strip(node.left);
@@ -874,12 +876,29 @@ function boundsProver(model) {
         const callee = strip(node.expression);
         if (ts.isPropertyAccessExpression(callee) && MUTATORS.has(callee.name.text)
             && ts.isPropertyAccessExpression(strip(callee.expression))) names.add(strip(callee.expression).name.text);
-        for (const target of targetsOf(node)) for (const name of changedBy(target, stack)) names.add(name);
+        for (const target of targetsOf(node)) callees.add(target);
       }
       ts.forEachChild(node, visit);
     })(fn);
-    stack.delete(fn);
-    if (!stack.size) changes.set(fn, names);
+    const entry = { names, callees };
+    direct.set(fn, entry);
+    return entry;
+  }
+  function changedBy(fn) {
+    if (changes.has(fn)) return changes.get(fn);
+    const names = new Set();
+    const seen = new Set([fn]);
+    const pending = [fn];
+    while (pending.length) {
+      const { names: own, callees } = directOf(pending.pop());
+      for (const name of own) names.add(name);
+      for (const callee of callees) {
+        if (seen.has(callee)) continue;
+        seen.add(callee);
+        pending.push(callee);
+      }
+    }
+    changes.set(fn, names);
     return names;
   }
 

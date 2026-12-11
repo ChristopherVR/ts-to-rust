@@ -12,7 +12,12 @@
 // compiler supports; otherwise it has a precise failure kind.
 import ts from 'typescript';
 import { JsFunction, JsObject } from './js-eval.mjs';
-import { ownersOf, strip, SymbolMap } from './js-model.mjs';
+import { jsFail, ownersOf, strip, SymbolMap } from './js-model.mjs';
+
+// Inference runs to a fixpoint; a package it cannot settle in this time fails closed, naming the
+// function it was walking and where the time went (TSR_INFER_BUDGET_MS overrides the budget;
+// TSR_INFER_PROGRESS=1 prints each round to standard error).
+const DEFAULT_BUDGET_MS = 300_000;
 
 const K = ts.SyntaxKind;
 const F = ts.TypeFlags;
@@ -1972,7 +1977,9 @@ export function inferTypes(model, { seeds, imported, recordClasses = new Map(), 
   const sharedKindOf = list => list && list.map(canonicalFact).find(fact => sharedKinds().has(fact));
 
   // ---- Expressions ----
+  let steps = 0;
   function typeOf(node, context) {
+    if (++steps % 4096 === 0 && Date.now() > deadline) overBudget(context.fn ?? node);
     if (!TRACE) return typeOfNode(node, context);
     const outer = tracing;
     tracing = node;
@@ -2812,6 +2819,42 @@ export function inferTypes(model, { seeds, imported, recordClasses = new Map(), 
   // `receiver`: the slot of `this` in a copy of a function no class holds (arrow functions
   // inside it share it).
   function walkFunction(fn, thisClasses, spec, receiver) {
+    const started = Date.now();
+    if (started > deadline) overBudget(fn);
+    walking.push(fn);
+    try {
+      walkFunctionBody(fn, thisClasses, spec, receiver);
+    } finally {
+      walking.pop();
+      const spent = Date.now() - started;
+      const cost = costs.get(fn) ?? { walks: 0, ms: 0 };
+      cost.walks++;
+      cost.ms += spent;
+      costs.set(fn, cost);
+    }
+  }
+  // Time and walks per function (inclusive of the walks it starts), for the budget's report.
+  const costs = new Map();
+  const walking = [];
+  let rounds = 0;
+  const budget = Number(process.env.TSR_INFER_BUDGET_MS) || DEFAULT_BUDGET_MS;
+  const deadline = Date.now() + budget;
+  const functionName = fn => {
+    const name = fn.name && ts.isIdentifier(fn.name) ? fn.name.text
+      : ts.isBinaryExpression(fn.parent) ? fn.parent.left.getText(fn.getSourceFile())
+        : ts.isPropertyAssignment(fn.parent) || ts.isVariableDeclaration(fn.parent) ? fn.parent.name.getText(fn.getSourceFile()) : '(anonymous)';
+    const source = fn.getSourceFile();
+    const { line } = source.getLineAndCharacterOfPosition(fn.getStart(source));
+    return `${name} (${source.fileName.split(/[\\/]/u).slice(-2).join('/')}:${line + 1})`;
+  };
+  function overBudget(fn) {
+    const top = [...costs].sort((a, b) => b[1].walks - a[1].walks).slice(0, 5)
+      .map(([f, cost]) => `${functionName(f)}: ${cost.walks} walks`).join(', ');
+    const stack = walking.slice(-4).map(functionName).join(' < ');
+    jsFail(fn, `type inference exceeds its time budget (${budget} ms, round ${rounds}) in ${fn.parameters ? functionName(fn) : 'top-level code'}`
+      + `${stack ? ` (walking ${stack})` : ''}; most walked: ${top || 'none finished'}`);
+  }
+  function walkFunctionBody(fn, thisClasses, spec, receiver) {
     const context = { fn, thisClasses, spec, receiver };
     const s = sfx(fn, context);
     if (!fn.body) return;
@@ -3078,8 +3121,10 @@ export function inferTypes(model, { seeds, imported, recordClasses = new Map(), 
   // A function shared by several classes sees `this` as any of them.
   const shared = new Map();
   for (const [fn, list] of owners) shared.set(fn, list.map(owner => owner.info));
-  let rounds = 0;
   for (changed = true; changed && rounds < 200; rounds++) {
+    if (process.env.TSR_INFER_PROGRESS) {
+      process.stderr.write(`inference round ${rounds}: ${Date.now() - (deadline - budget)} ms, ${costs.size} functions, ${[...costs.values()].reduce((sum, cost) => sum + cost.walks, 0)} walks\n`);
+    }
     changed = false;
     failures.clear();
     receivers.clear();

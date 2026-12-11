@@ -312,3 +312,31 @@ async function matchesNode(root, source, name) {
   assert.equal(run(executable, []).stdout.trim(), expected);
   return expected;
 }
+
+// Methods that all call each other (by name) from inside a bounds-checked loop: what each may
+// change is found over the call graph once, not once per path through it (which took minutes).
+test('inference over a densely cyclic call graph ends, and a time budget fails closed naming the function', t => {
+  const names = Array.from({ length: 14 }, (_, i) => 'm' + i);
+  const methods = names.map(name => [
+    `Ring.prototype.${name} = function (n) {`,
+    '  if (n <= 0) return 0;',
+    '  var total = 0;',
+    '  for (var i = 0; i < this.items.length; i++) {',
+    `    total += this.items[i] + ${names.map(other => `this.${other}(n - 1)`).join(' + ')};`,
+    '  }',
+    '  return total;',
+    '};',
+  ].join('\n'));
+  const root = project(t, { ring: {
+    'package.json': manifest('ring'),
+    'index.js': ["'use strict';", 'function Ring() { this.items = [1, 2]; }', ...methods, 'exports.Ring = Ring;'].join('\n'),
+  } });
+  const infer = env => spawnSync(process.execPath, [cli, 'infer', '--package', 'ring', '--from', root],
+    { cwd: root, encoding: 'utf8', timeout: 120_000, windowsHide: true, env: { ...process.env, ...env } });
+  const done = infer({});
+  assert.ifError(done.error);
+  assert.equal(done.status, 0, done.stderr);
+  const stuck = infer({ TSR_INFER_BUDGET_MS: '1' });
+  assert.notEqual(stuck.status, 0);
+  assert.match(stuck.stderr, /type inference exceeds its time budget \(1 ms, round \d+\) in [\w$.]+ \(ring\/index\.js:\d+\)/u);
+});
