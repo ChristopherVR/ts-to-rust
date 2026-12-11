@@ -7029,7 +7029,8 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
     const isTimerCall = value => {
       value = value && stripAssertions(stripParens(value));
       return Boolean(value) && ts.isCallExpression(value) && ts.isIdentifier(value.expression)
-        && (value.expression.text === 'setTimeout' || value.expression.text === 'setInterval') && builtin(value.expression);
+        && ['setTimeout', 'setInterval', 'setImmediate'].includes(value.expression.text)
+        && (builtin(value.expression) || host.isGlobalFunction(value.expression));
     };
     if (isTimerCall(node)) return true;
     if (typeAt(node).getSymbol()?.name === 'Timeout' || typeAt(node).aliasSymbol?.name === 'Timeout') return true;

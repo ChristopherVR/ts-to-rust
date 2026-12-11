@@ -74,7 +74,11 @@ Node.js decodes the multi-byte legacy encodings (Shift_JIS, EUC-JP, ISO-2022-JP,
 
 `performance.now()` is the milliseconds since the program first read it, from the monotonic clock, plus the virtual time the event loop's timers skipped: waiting 100 ms on a timer advances it by at least 100 ms, as in Node.js. Its value is never folded at compile time.
 
-Not supported (failing at conversion): extra timer arguments, `setImmediate`, `timer.unref()` and other `Timeout` methods, a resolve function passed directly as the callback (`setTimeout(resolve, ms)`; write `() => resolve()`), and `typeof` of a timer id (`'object'` in Node.js; compiled code types it as the declared `number`).
+`setImmediate(callback)` runs the callback in the event loop's check phase: after the current job's microtasks and the timers and host tasks already due, and before the clock moves on, so an immediate set from a timer callback runs before a `setTimeout(..., 0)` set there, as in Node.js. Immediates set while immediates run wait for the next turn. It returns an id that `clearImmediate` takes (`undefined` does nothing). Node.js races an immediate against a timer set from the main script (which runs first depends on how long the process took to start); compiled code always runs the immediate first, one of Node.js's two orders.
+
+A resolve function can be passed directly as a timer or immediate callback (`new Promise<void>(resolve => setTimeout(resolve, ms))`, see [Promises](async.md)). `typeof` of a timer or immediate id is `'object'`, Node.js's `Timeout` and `Immediate` objects, where the id is a call of `setTimeout`, `setInterval` or `setImmediate` or a variable or property that an assignment in its file stores one in; `typeof` of such a variable that may be `undefined` fails at conversion, and arithmetic on ids gives numbers other than Node.js's.
+
+Not supported (failing at conversion): extra timer arguments, and `timer.unref()` and other `Timeout` methods.
 
 ## `AbortController` and `AbortSignal`
 
@@ -169,7 +173,7 @@ On Windows the strings are the operating system's UTF-16 exactly; elsewhere they
 
 A program that returns normally ends with `process.exitCode` in Node.js. Compiled code runs inside a Rust program whose `main` decides how it ends, so the generated module offers that status: end `main` with `std::process::exit(generated::__tsr_host_process::exit_status())` to end as Node.js would.
 
-`typeof` of a host global or member (`typeof process`, `typeof process.cwd`) is known when the program is compiled, also outside comparisons. A timer id is a number in compiled code, but Node.js returns a `Timeout` object, so `typeof` of a timer id is `'object'` as in Node.js (and fails at conversion when the variable may be `undefined`); arithmetic on timer ids differs.
+`typeof` of a host global or member (`typeof process`, `typeof process.cwd`) is known when the program is compiled, also outside comparisons.
 
 ## `structuredClone`
 
@@ -218,7 +222,7 @@ Everything not listed above fails at conversion, among them:
 - `getRandomValues` of float arrays, `BigInt64Array`s or arrays that are neither fresh nor a changeable local;
 - `structuredClone` with options, and of the values listed above;
 - `TextDecoder` for the multi-byte legacy encodings and streaming decode (see [`TextDecoder`](#textdecoder));
-- `fetch`, `Request`/`Response`, `Blob`, streams (`ReadableStream`, `DecompressionStream`, `CompressionStream`), workers, `OffscreenCanvas`, `setImmediate`, other `performance` members, the DOM, and Node.js built-in modules other than the `node:fs`, `node:path` and `node:url` functions above (`node:zlib`, `node:crypto`, `Buffer`, ...).
+- `fetch`, `Request`/`Response`, `Blob`, streams (`ReadableStream`, `DecompressionStream`, `CompressionStream`), workers, `OffscreenCanvas`, other `performance` members, the DOM, and Node.js built-in modules other than the `node:fs`, `node:path` and `node:url` functions above (`node:zlib`, `node:crypto`, `Buffer`, ...).
 
 ### Compression
 

@@ -848,6 +848,15 @@ const OPS: &[Op] = &[
         false
     ),
     op!(
+        "clearOptionalImmediate",
+        ASYNC,
+        "clear_optional_immediate",
+        None,
+        [Value(optional_number)],
+        Returns::Type(void),
+        false
+    ),
+    op!(
         "clearOptionalTimer",
         ASYNC,
         "clear_optional_timer",

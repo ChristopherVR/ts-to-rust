@@ -1139,6 +1139,26 @@ pub mod __tsr_async {
         with_loop(|state| state.immediates.retain(|(other, _)| *other != id));
     }
 
+    /// `setImmediate(callback)` in compiled code: its id. An error the callback throws is
+    /// uncaught, as in a timer.
+    pub fn set_immediate_callback(
+        callback: impl FnOnce() -> Result<(), Error> + Send + 'static,
+    ) -> f64 {
+        set_immediate(Box::new(move || {
+            if let Err(error) = callback() {
+                uncaught(&error);
+            }
+        })) as f64
+    }
+
+    /// `clearImmediate(handle)` in compiled code, of a handle that may be `undefined`; an id of
+    /// no pending immediate (or of a timer) does nothing.
+    pub fn clear_optional_immediate(id: Option<f64>) {
+        if let Some(id) = id {
+            with_loop(|state| state.immediates.retain(|(other, _)| *other as f64 != id));
+        }
+    }
+
     /// A timer for another engine's callback: `job` runs after `delay` (already coerced as
     /// Node.js does) virtual milliseconds; a `background` timer does not keep the loop
     /// running. Returns its id (`clear_timer` removes it).

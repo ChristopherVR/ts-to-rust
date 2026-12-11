@@ -7,6 +7,7 @@
 // of what they capture, which is exact only when nothing changes those locals, so captures of
 // locals that change anywhere in the enclosing function fail closed.
 import ts from 'typescript';
+import { isNodeDeclarationFile } from './host.mjs';
 
 const K = ts.SyntaxKind;
 const promisedOf = type => /^promise<(.*)>$/u.exec(type ?? '')?.[1];
@@ -16,9 +17,9 @@ const HOST_GLOBALS = new Set(['fetch', 'Worker', 'SharedWorker', 'DecompressionS
   'XMLHttpRequest', 'WebSocket', 'OffscreenCanvas', 'createImageBitmap', 'requestAnimationFrame', 'Blob', 'FileReader',
   'Response', 'Request', 'ReadableStream', 'WritableStream', 'TransformStream', 'BroadcastChannel', 'MessageChannel']);
 // Timer and job APIs whose scheduling is not modelled yet.
-const UNSUPPORTED_SCHEDULING = new Set(['setImmediate', 'clearImmediate', 'requestIdleCallback']);
+const UNSUPPORTED_SCHEDULING = new Set(['requestIdleCallback']);
 // Timers: their calls return the timer's id.
-const TIMERS = new Set(['setTimeout', 'setInterval']);
+const TIMERS = new Set(['setTimeout', 'setInterval', 'setImmediate']);
 
 export { promisedOf };
 
@@ -330,7 +331,8 @@ export function createPromiseLowering(ctx) {
         if (ts.isIdentifier(child) && child !== param.name && ctx.referenced(child) === symbol
             && !(ts.isCallExpression(child.parent) && child.parent.expression === child)
             && !(ts.isCallExpression(child.parent) && child.parent.arguments[0] === child
-              && (isGlobalCall(child.parent, 'setTimeout') || isGlobalCall(child.parent, 'queueMicrotask')))) {
+              && (isGlobalCall(child.parent, 'setTimeout') || isGlobalCall(child.parent, 'setImmediate')
+                || isGlobalCall(child.parent, 'queueMicrotask')))) {
           fail(child, 'resolve and reject can only be called, or passed as a timer or microtask callback');
         }
         ts.forEachChild(child, scan);
@@ -478,6 +480,11 @@ export function createPromiseLowering(ctx) {
       if (node.arguments.length !== 1) fail(node, 'queueMicrotask takes one callback');
       return { kind: 'queuemicrotask', callback: detached(node.arguments[0], locals, [], 'void', 'a queueMicrotask callback') };
     }
+    if (callee.text === 'setImmediate') {
+      if (node.arguments.length !== 1) fail(node, 'setImmediate takes one callback (extra arguments are unsupported)');
+      return { kind: 'settimeout', immediate: true, delay: { kind: 'literal', type: 'f64', value: '0' },
+        callback: detached(node.arguments[0], locals, [], 'void', 'a setImmediate callback') };
+    }
     const [callback, delay, ...rest] = node.arguments;
     const name = callee.text;
     if (!callback || rest.length) fail(node, `${name} takes a callback and a delay (extra arguments are unsupported)`);
@@ -496,17 +503,28 @@ export function createPromiseLowering(ctx) {
     const name = node.expression.text;
     if (node.arguments.length > 1 || node.arguments.some(ts.isSpreadElement)) fail(node, `${name} takes one timer`);
     const handle = node.arguments[0];
-    const nothing = { type: 'void', ir: { kind: 'host', op: 'clearOptionalTimer', args: [{ kind: 'undefined', type: 'optionalnumber' }] } };
+    const optional = name === 'clearImmediate' ? 'clearOptionalImmediate' : 'clearOptionalTimer';
+    const nothing = { type: 'void', ir: { kind: 'host', op: optional, args: [{ kind: 'undefined', type: 'optionalnumber' }] } };
     if (!handle || ts.isIdentifier(handle) && handle.text === 'undefined' || handle.kind === K.NullKeyword) return nothing;
     const value = ctx.expression(handle, locals);
-    if (value.type === 'f64') return { type: 'void', ir: { kind: 'host', op: 'clearTimer', args: [value.ir] } };
-    if (value.type === 'optionalnumber') return { type: 'void', ir: { kind: 'host', op: 'clearOptionalTimer', args: [value.ir] } };
+    if (value.type === 'f64') {
+      if (name === 'clearImmediate') return { type: 'void', ir: { kind: 'host', op: optional, args: [ctx.coerce(value, 'optionalnumber', handle)] } };
+      return { type: 'void', ir: { kind: 'host', op: 'clearTimer', args: [value.ir] } };
+    }
+    if (value.type === 'optionalnumber') return { type: 'void', ir: { kind: 'host', op: optional, args: [value.ir] } };
     fail(handle, `${name} takes a timer handle (or undefined), got ${value.type}`);
+  }
+
+  // A global of the default library, or of Node.js's declarations (`setImmediate`).
+  function scheduler(identifier) {
+    if (ctx.builtin(identifier)) return true;
+    const declarations = checker.getSymbolAtLocation(identifier)?.declarations;
+    return Boolean(declarations?.length) && declarations.every(decl => isNodeDeclarationFile(decl.getSourceFile()));
   }
 
   function isGlobalCall(node, name) {
     return ts.isCallExpression(node) && ts.isIdentifier(node.expression) && node.expression.text === name
-      && ctx.builtin(node.expression);
+      && scheduler(node.expression);
   }
 
   // Promise expressions; undefined for anything else.
@@ -550,8 +568,8 @@ export function createPromiseLowering(ctx) {
       const local = locals.get(checker.getSymbolAtLocation(callee));
       if (local?.resolver) return settle(node, local, locals);
       if (callee.text === 'queueMicrotask' && ctx.builtin(callee)) fail(node, 'queueMicrotask can only be called as a statement');
-      if (TIMERS.has(callee.text) && ctx.builtin(callee)) return { type: 'f64', ir: scheduling(node, locals) };
-      if ((callee.text === 'clearTimeout' || callee.text === 'clearInterval') && ctx.builtin(callee)) return clearTimer(node, locals);
+      if (TIMERS.has(callee.text) && scheduler(callee)) return { type: 'f64', ir: scheduling(node, locals) };
+      if (['clearTimeout', 'clearInterval', 'clearImmediate'].includes(callee.text) && scheduler(callee)) return clearTimer(node, locals);
     }
     if (ts.isPropertyAccessExpression(callee) && isPromiseGlobal(callee.expression)) return promiseStatic(node, locals);
     if (ts.isPropertyAccessExpression(callee) && ['then', 'catch', 'finally'].includes(callee.name.text)
@@ -577,7 +595,8 @@ export function createPromiseLowering(ctx) {
       }
       return [{ kind: 'expr', value: value.ir }];
     }
-    if (isGlobalCall(node, 'queueMicrotask') || isGlobalCall(node, 'setTimeout') || isGlobalCall(node, 'setInterval')) {
+    if (isGlobalCall(node, 'queueMicrotask') || isGlobalCall(node, 'setTimeout') || isGlobalCall(node, 'setInterval')
+        || isGlobalCall(node, 'setImmediate')) {
       return [{ kind: 'expr', value: scheduling(node, locals) }];
     }
     if (ts.isAwaitExpression(node) || ts.isCallExpression(node) || ts.isNewExpression(node)) {

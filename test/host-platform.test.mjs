@@ -1,7 +1,8 @@
 // The host platform layer, second part: URI coding, text encodings, timers, abort signals, the
 // file system and compression, each compared with Node byte for byte.
+import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { matchesNode } from './support/host.mjs';
+import { matchesNode, workspace } from './support/host.mjs';
 
 // A deterministic pseudo-random source for generated inputs (mulberry32).
 function random(seed) {
@@ -418,4 +419,49 @@ export async function rejection(): Promise<string> {
 }
 `;
   await matchesNode(t, source);
+});
+
+test('setImmediate runs in the check phase, after microtasks and before later timers, as in Node', async t => {
+  // Only orders Node.js fixes: a timer set from the main script races an immediate there.
+  const source = `
+class Log {
+  text = '';
+  put(entry: string): void { this.text += entry + ' '; }
+}
+
+export async function phases(): Promise<string> {
+  const log = new Log();
+  setImmediate(() => {
+    log.put('i1');
+    Promise.resolve().then(() => log.put('i1-micro'));
+    setImmediate(() => log.put('i3'));
+  });
+  const dropped = setImmediate(() => log.put('never'));
+  setImmediate(() => log.put('i2'));
+  clearImmediate(dropped);
+  clearImmediate(undefined);
+  Promise.resolve().then(() => log.put('micro'));
+  queueMicrotask(() => log.put('queued'));
+  log.put('sync ' + typeof dropped);
+  await new Promise<void>(resolve => setTimeout(() => {
+    setTimeout(() => {
+      log.put('t0');
+      resolve();
+    }, 0);
+    setImmediate(() => log.put('from-timer'));
+  }, 20));
+  await new Promise<void>(resolve => setImmediate(resolve));
+  log.put('resolved');
+  return log.text;
+}
+`;
+  await matchesNode(t, source);
+});
+
+test('setImmediate forms the layer cannot make exact fail at conversion', t => {
+  const space = workspace(t);
+  space.write('entry.ts', 'export function f(): void { setImmediate((x: number) => {}, 1); }\n');
+  const result = space.compile();
+  assert.notEqual(result.status, 0);
+  assert.match(result.stderr, /setImmediate takes one callback|TS2554|TS2345/u);
 });

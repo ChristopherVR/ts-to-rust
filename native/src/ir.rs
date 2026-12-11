@@ -1456,6 +1456,9 @@ pub(crate) enum Expr {
         delay: Box<Expr>,
         #[serde(default)]
         repeat: bool,
+        /// `setImmediate(callback)` (no delay): the loop's check phase.
+        #[serde(default)]
+        immediate: bool,
     },
     // Generators and iteration (see native/src/emitter/generators.rs).
     /// A generator function's body: a generator object of `type` (`gen<..>`) that runs it

@@ -104,7 +104,7 @@ export function hostRoots(input, options) {
 
 const normalized = path => path.replace(/\\/gu, '/');
 // A declaration of a Node.js built-in module: the layer's own, or `@types/node`'s.
-const isNodeDeclarationFile = file => normalized(file.fileName) === normalized(NODE_DECLARATIONS)
+export const isNodeDeclarationFile = file => normalized(file.fileName) === normalized(NODE_DECLARATIONS)
   || normalized(file.fileName) === normalized(URL_DECLARATIONS)
   || normalized(file.fileName).includes('/node_modules/@types/node/');
 const isOwnDeclarationFile = file => normalized(file.fileName) === normalized(URL_DECLARATIONS);
@@ -1129,5 +1129,11 @@ export function createHost(ctx) {
   // Whether an identifier names a host global (`process`, `crypto`) by its declarations.
   const isGlobal = node => ts.isIdentifier(node) && HOST_GLOBALS.has(node.text) && Boolean(hostValue(node));
 
-  return { assignment, moduleBinding, isGlobal, domException, optionalCall, typeofPath, memberTypeof, truthy, valueType, expression, update, statement, randomFillTarget, literalEncoding, decodeSingleByte };
+  // Whether an identifier names a global function of Node.js's declarations (`setImmediate`).
+  const isGlobalFunction = node => {
+    const declarations = checker.getSymbolAtLocation(node)?.declarations;
+    return Boolean(declarations?.length) && declarations.every(decl => isNodeDeclarationFile(decl.getSourceFile()));
+  };
+
+  return { assignment, moduleBinding, isGlobal, isGlobalFunction, domException, optionalCall, typeofPath, memberTypeof, truthy, valueType, expression, update, statement, randomFillTarget, literalEncoding, decodeSingleByte };
 }

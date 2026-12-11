@@ -429,8 +429,20 @@ impl Emitter<'_> {
             }
             Expr::SetTimeout {
                 callback,
+                immediate: true,
+                ..
+            } => {
+                let callback = self.detached(callback, scope, &[], Scalar::Void)?;
+                (
+                    Scalar::F64,
+                    format!("{ASYNC}::set_immediate_callback({callback})"),
+                )
+            }
+            Expr::SetTimeout {
+                callback,
                 delay,
                 repeat,
+                ..
             } => {
                 let delay = self
                     .expression(delay, scope)?

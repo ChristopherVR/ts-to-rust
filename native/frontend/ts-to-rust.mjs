@@ -9873,7 +9873,11 @@ function createHost(ctx) {
     return { name: "DOMException:" + (name ? name.text : "Error"), message };
   }
   const isGlobal = (node) => typescript_default.isIdentifier(node) && HOST_GLOBALS.has(node.text) && Boolean(hostValue(node));
-  return { assignment: assignment2, moduleBinding, isGlobal, domException, optionalCall, typeofPath, memberTypeof, truthy, valueType, expression, update, statement, randomFillTarget, literalEncoding, decodeSingleByte };
+  const isGlobalFunction = (node) => {
+    const declarations2 = checker.getSymbolAtLocation(node)?.declarations;
+    return Boolean(declarations2?.length) && declarations2.every((decl) => isNodeDeclarationFile(decl.getSourceFile()));
+  };
+  return { assignment: assignment2, moduleBinding, isGlobal, isGlobalFunction, domException, optionalCall, typeofPath, memberTypeof, truthy, valueType, expression, update, statement, randomFillTarget, literalEncoding, decodeSingleByte };
 }
 
 // src/modules.mjs
@@ -13581,8 +13585,8 @@ var HOST_GLOBALS2 = /* @__PURE__ */ new Set([
   "BroadcastChannel",
   "MessageChannel"
 ]);
-var UNSUPPORTED_SCHEDULING = /* @__PURE__ */ new Set(["setImmediate", "clearImmediate", "requestIdleCallback"]);
-var TIMERS = /* @__PURE__ */ new Set(["setTimeout", "setInterval"]);
+var UNSUPPORTED_SCHEDULING = /* @__PURE__ */ new Set(["requestIdleCallback"]);
+var TIMERS = /* @__PURE__ */ new Set(["setTimeout", "setInterval", "setImmediate"]);
 function createPromiseLowering(ctx) {
   const { checker, fail: fail3, isDefaultLibrary } = ctx;
   const isAsync = (node) => Boolean(node?.modifiers?.some((modifier) => modifier.kind === K12.AsyncKeyword));
@@ -13831,7 +13835,7 @@ function createPromiseLowering(ctx) {
     for (const param of fnNode.parameters) {
       const symbol = checker.getSymbolAtLocation(param.name);
       (function scan(child) {
-        if (typescript_default.isIdentifier(child) && child !== param.name && ctx.referenced(child) === symbol && !(typescript_default.isCallExpression(child.parent) && child.parent.expression === child) && !(typescript_default.isCallExpression(child.parent) && child.parent.arguments[0] === child && (isGlobalCall(child.parent, "setTimeout") || isGlobalCall(child.parent, "queueMicrotask")))) {
+        if (typescript_default.isIdentifier(child) && child !== param.name && ctx.referenced(child) === symbol && !(typescript_default.isCallExpression(child.parent) && child.parent.expression === child) && !(typescript_default.isCallExpression(child.parent) && child.parent.arguments[0] === child && (isGlobalCall(child.parent, "setTimeout") || isGlobalCall(child.parent, "setImmediate") || isGlobalCall(child.parent, "queueMicrotask")))) {
           fail3(child, "resolve and reject can only be called, or passed as a timer or microtask callback");
         }
         typescript_default.forEachChild(child, scan);
@@ -13967,6 +13971,15 @@ function createPromiseLowering(ctx) {
       if (node.arguments.length !== 1) fail3(node, "queueMicrotask takes one callback");
       return { kind: "queuemicrotask", callback: detached(node.arguments[0], locals, [], "void", "a queueMicrotask callback") };
     }
+    if (callee.text === "setImmediate") {
+      if (node.arguments.length !== 1) fail3(node, "setImmediate takes one callback (extra arguments are unsupported)");
+      return {
+        kind: "settimeout",
+        immediate: true,
+        delay: { kind: "literal", type: "f64", value: "0" },
+        callback: detached(node.arguments[0], locals, [], "void", "a setImmediate callback")
+      };
+    }
     const [callback, delay, ...rest] = node.arguments;
     const name = callee.text;
     if (!callback || rest.length) fail3(node, `${name} takes a callback and a delay (extra arguments are unsupported)`);
@@ -13987,15 +14000,24 @@ function createPromiseLowering(ctx) {
     const name = node.expression.text;
     if (node.arguments.length > 1 || node.arguments.some(typescript_default.isSpreadElement)) fail3(node, `${name} takes one timer`);
     const handle = node.arguments[0];
-    const nothing = { type: "void", ir: { kind: "host", op: "clearOptionalTimer", args: [{ kind: "undefined", type: "optionalnumber" }] } };
+    const optional = name === "clearImmediate" ? "clearOptionalImmediate" : "clearOptionalTimer";
+    const nothing = { type: "void", ir: { kind: "host", op: optional, args: [{ kind: "undefined", type: "optionalnumber" }] } };
     if (!handle || typescript_default.isIdentifier(handle) && handle.text === "undefined" || handle.kind === K12.NullKeyword) return nothing;
     const value = ctx.expression(handle, locals);
-    if (value.type === "f64") return { type: "void", ir: { kind: "host", op: "clearTimer", args: [value.ir] } };
-    if (value.type === "optionalnumber") return { type: "void", ir: { kind: "host", op: "clearOptionalTimer", args: [value.ir] } };
+    if (value.type === "f64") {
+      if (name === "clearImmediate") return { type: "void", ir: { kind: "host", op: optional, args: [ctx.coerce(value, "optionalnumber", handle)] } };
+      return { type: "void", ir: { kind: "host", op: "clearTimer", args: [value.ir] } };
+    }
+    if (value.type === "optionalnumber") return { type: "void", ir: { kind: "host", op: optional, args: [value.ir] } };
     fail3(handle, `${name} takes a timer handle (or undefined), got ${value.type}`);
   }
+  function scheduler(identifier) {
+    if (ctx.builtin(identifier)) return true;
+    const declarations2 = checker.getSymbolAtLocation(identifier)?.declarations;
+    return Boolean(declarations2?.length) && declarations2.every((decl) => isNodeDeclarationFile(decl.getSourceFile()));
+  }
   function isGlobalCall(node, name) {
-    return typescript_default.isCallExpression(node) && typescript_default.isIdentifier(node.expression) && node.expression.text === name && ctx.builtin(node.expression);
+    return typescript_default.isCallExpression(node) && typescript_default.isIdentifier(node.expression) && node.expression.text === name && scheduler(node.expression);
   }
   function expression(node, locals) {
     if (typescript_default.isAwaitExpression(node)) {
@@ -14034,8 +14056,8 @@ function createPromiseLowering(ctx) {
       const local = locals.get(checker.getSymbolAtLocation(callee));
       if (local?.resolver) return settle(node, local, locals);
       if (callee.text === "queueMicrotask" && ctx.builtin(callee)) fail3(node, "queueMicrotask can only be called as a statement");
-      if (TIMERS.has(callee.text) && ctx.builtin(callee)) return { type: "f64", ir: scheduling(node, locals) };
-      if ((callee.text === "clearTimeout" || callee.text === "clearInterval") && ctx.builtin(callee)) return clearTimer(node, locals);
+      if (TIMERS.has(callee.text) && scheduler(callee)) return { type: "f64", ir: scheduling(node, locals) };
+      if (["clearTimeout", "clearInterval", "clearImmediate"].includes(callee.text) && scheduler(callee)) return clearTimer(node, locals);
     }
     if (typescript_default.isPropertyAccessExpression(callee) && isPromiseGlobal(callee.expression)) return promiseStatic(node, locals);
     if (typescript_default.isPropertyAccessExpression(callee) && ["then", "catch", "finally"].includes(callee.name.text) && !callee.questionDotToken) {
@@ -14056,7 +14078,7 @@ function createPromiseLowering(ctx) {
       }
       return [{ kind: "expr", value: value.ir }];
     }
-    if (isGlobalCall(node, "queueMicrotask") || isGlobalCall(node, "setTimeout") || isGlobalCall(node, "setInterval")) {
+    if (isGlobalCall(node, "queueMicrotask") || isGlobalCall(node, "setTimeout") || isGlobalCall(node, "setInterval") || isGlobalCall(node, "setImmediate")) {
       return [{ kind: "expr", value: scheduling(node, locals) }];
     }
     if (typescript_default.isAwaitExpression(node) || typescript_default.isCallExpression(node) || typescript_default.isNewExpression(node)) {
@@ -22484,7 +22506,7 @@ function analyzeSource(source, program, project, { allowPackages = [], compilePa
     node = stripParens3(node);
     const isTimerCall = (value) => {
       value = value && stripAssertions(stripParens3(value));
-      return Boolean(value) && typescript_default.isCallExpression(value) && typescript_default.isIdentifier(value.expression) && (value.expression.text === "setTimeout" || value.expression.text === "setInterval") && builtin(value.expression);
+      return Boolean(value) && typescript_default.isCallExpression(value) && typescript_default.isIdentifier(value.expression) && ["setTimeout", "setInterval", "setImmediate"].includes(value.expression.text) && (builtin(value.expression) || host.isGlobalFunction(value.expression));
     };
     if (isTimerCall(node)) return true;
     if (typeAt(node).getSymbol()?.name === "Timeout" || typeAt(node).aliasSymbol?.name === "Timeout") return true;

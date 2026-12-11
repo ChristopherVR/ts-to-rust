@@ -26,6 +26,10 @@ interface NodeProcess {
 }
 declare var process: NodeProcess;
 
+/** Runs the callback in the event loop's check phase (see docs/language/async.md); returns its id. */
+declare function setImmediate(callback: () => void): number;
+declare function clearImmediate(id: number | undefined): void;
+
 declare module 'node:fs' {
   /** The file's bytes. */
   export function readFileSync(path: string | URL): Uint8Array<ArrayBuffer>;
