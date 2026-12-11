@@ -5094,6 +5094,19 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
       }
       const field = fields.find(candidate => candidate.name === key.text);
       if (!field) fail(item, 'unknown record field ' + key.text);
+      const read = { kind: 'field', input: source, name: field.name };
+      const copy = !mutable && (elementOf(field.type) ? { kind: 'arrayconcat', type: field.type, parts: [read] }
+        : numericTyped(field.type) ? { kind: 'typednew', type: field.type, source: read } : undefined);
+      if (copy) {
+        // An array or typed array of the record: neither the record nor this const local can
+        // change it, so a copy is indistinguishable from the shared value.
+        const symbol = checker.getSymbolAtLocation(item.name);
+        if (pushedArrays.has(symbol)) fail(item, 'an array read from a record cannot change (JavaScript would change the record\'s array); copy it explicitly');
+        loopBorrowed.add(symbol);
+        const local = bindLocal(item.name, { type: field.type, mutable: false, loopBorrow: true }, locals);
+        statements.push({ kind: 'let', name: local.name, type: local.type, mutable: false, value: copy });
+        continue;
+      }
       if (isCollection(definedOf(field.type) ?? field.type) || hasFn(field.type)) {
         fail(item, 'destructuring a collection field is unsupported (JavaScript shares it with the record); read the field');
       }
@@ -5284,6 +5297,16 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
           const local = bindLocal(decl.name, { type: expr.type, mutable: false, loopBorrow: true }, locals);
           return { kind: 'let', name: local.name, type: local.type, mutable: false,
             value: { kind: 'arrayconcat', type: expr.type, parts: [expr.ir] } };
+        }
+        const copy = !mutable && ts.isIdentifier(decl.name) && recordFieldCopy(init, expr);
+        if (copy) {
+          // A collection held by a record: records never change, and neither can this local, so
+          // a copy is indistinguishable from the shared value.
+          const symbol = checker.getSymbolAtLocation(decl.name);
+          if (pushedArrays.has(symbol)) fail(decl, 'an array read from a record cannot change (JavaScript would change the record\'s array); copy it explicitly');
+          loopBorrowed.add(symbol);
+          const local = bindLocal(decl.name, { type: expr.type, mutable: false, loopBorrow: true }, locals);
+          return { kind: 'let', name: local.name, type: local.type, mutable: false, value: copy };
         }
         if (ts.isAwaitExpression(init) && expr.ir.kind === 'await' && pushedArrays.has(checker.getSymbolAtLocation(decl.name))) {
           fail(decl, 'an awaited array, dictionary, Map or Set cannot change (every await of the promise shares it in JavaScript); copy it');
@@ -7141,6 +7164,17 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
 
   // A collection read from a field, about to be kept by another value or returned.
   // Whether `node` reads (through elements, properties and `!`) from module data.
+  // The copy of an array or typed array read from a field of a record (records and the
+  // collections they hold never change in place), or undefined for another initializer.
+  function recordFieldCopy(init, expr) {
+    let node = stripAssertions(init);
+    while (ts.isNonNullExpression(node) || ts.isParenthesizedExpression(node)) node = node.expression;
+    if (!ts.isPropertyAccessExpression(node) || q(node) || !recordOf(valueType(typeAt(node.expression)))) return undefined;
+    if (elementOf(expr.type)) return { kind: 'arrayconcat', type: expr.type, parts: [expr.ir] };
+    if (numericTyped(expr.type)) return { kind: 'typednew', type: expr.type, source: expr.ir };
+    return undefined;
+  }
+
   function dataRoot(node) {
     node = stripAssertions(node);
     while (ts.isNonNullExpression(node) || ts.isParenthesizedExpression(node)

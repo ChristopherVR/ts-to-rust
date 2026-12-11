@@ -43,6 +43,6 @@ test('record destructuring and Math extrema over spreads match JavaScript', asyn
 test('destructuring a collection field fails closed', async t => {
   await rejects(t, [
     ['changing a destructured array', 'interface R { xs: number[] }\n'
-      + 'export function f(r: R): number { const { xs } = r; xs.push(1); return xs.length; }', /destructuring a collection field is unsupported/u],
+      + 'export function f(r: R): number { const { xs } = r; xs.push(1); return xs.length; }', /array read from a record cannot change/u],
   ]);
 });
