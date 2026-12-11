@@ -5700,7 +5700,7 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
     const prologueValues = [];
     const params = signature.params.map((paramType, index) => {
       if (paramType.startsWith('mut<')) {
-        const param = gathers && index >= restIndex ? undefined : fnNode.parameters[index];
+        const param = fnNode.parameters[index];
         if (!param || !ts.isIdentifier(param.name) || param.initializer || param.dotDotDotToken || param.questionToken) {
           fail(param ?? fnNode, 'a parameter a nested function changes must be a plain name');
         }
@@ -5708,7 +5708,7 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
         changingParams.add(checker.getSymbolAtLocation(param.name));
         return { name: binding.name };
       }
-      const param = fnNode.parameters[index];
+      const param = gathers && index >= restIndex ? undefined : fnNode.parameters[index];
       if (!param) return { name: '__tsr_arg' + index };
       if (param.dotDotDotToken) {
         // `(...xs: T[]) =>`: the last parameter of a function type with a rest parameter.
