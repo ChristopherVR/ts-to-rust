@@ -103,3 +103,48 @@ export function collectionIterators(): string {
   for (const i of indexes) parts.push('i' + i);
   return parts.join(',');
 }
+
+// entries() iterator objects: [index, element], [key, value] and [value, value] tuples.
+export function arrayEntries(): string {
+  const xs = ['a', 'b', 'c'];
+  const it = xs.entries();
+  const first = it.next();
+  const out: string[] = [];
+  if (!first.done) out.push(first.value[0] + '=' + first.value[1]);
+  for (const [i, x] of it) out.push(i + ':' + x);
+  const again = it.next();
+  out.push(String(again.done));
+  return out.join(' ');
+}
+
+export function mapEntries(): string {
+  const m = new Map<string, number>([['x', 1], ['y', 2]]);
+  const it = m.entries();
+  const out: string[] = [];
+  const step = it.next();
+  if (!step.done) {
+    const [k, v] = step.value;
+    out.push(k + v);
+  }
+  for (const [k, v] of it) out.push(k + '-' + v);
+  const all = [...m.entries()].map(([k, v]) => k + v);
+  out.push(all.join(','));
+  const s = new Set<string>(['p', 'q']);
+  for (const [a, b] of s.entries()) out.push(a + b);
+  const fromArray = Array.from(['z'].entries()).map(([i, z]) => z + i);
+  out.push(fromArray.join(''));
+  return out.join(' ');
+}
+
+export function homogeneousEntries(): string {
+  const out: string[] = [];
+  const ns = [5, 6];
+  const it = ns.entries();
+  const a = it.next();
+  if (!a.done) out.push(String(a.value[0] + a.value[1]));
+  const m = new Map<string, string>([['k', 'v']]);
+  for (const [k, v] of m.entries()) out.push(k + v);
+  const e = m.entries().next();
+  if (!e.done) out.push(e.value.join('/'));
+  return out.join(' ');
+}

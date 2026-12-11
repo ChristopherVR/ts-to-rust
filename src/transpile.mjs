@@ -389,7 +389,7 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
     isWriteSite: (node, local) => isWriteSite(node, local), dataRoot: node => dataRoot(node),
     currentFunction: () => currentFunction, pushedArrays: () => pushedArrays,
     collectionType: node => collectionType(node), iterableArray: (node, locals) => iterableArray(node, locals),
-    recordFields: type => recordFields(type), errorValue: (node, locals) => promises.errorValue(node, locals),
+    recordFields: type => recordFields(type), tupleOf: type => tupleOf(type), errorValue: (node, locals) => promises.errorValue(node, locals),
     withFunction: (fnNode, lower) => {
       const savedTruthy = truthyReturn;
       truthyReturn = false;
@@ -651,7 +651,8 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
     let record = recordsByShape.get(shape);
     if (!record) {
       let name = 'Tuple' + fields.length;
-      for (let n = 2; recordNames.has(name); n++) name = 'Tuple' + fields.length + '_' + n;
+      // (A record name is alphanumeric: `Tuple2N2` for the second pair shape.)
+      for (let n = 2; recordNames.has(name); n++) name = 'Tuple' + fields.length + 'N' + n;
       recordNames.add(name);
       record = { name, fields };
       recordsByShape.set(shape, record);
@@ -3788,7 +3789,10 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
         && collectionType(node.expression.expression)) {
       const type = collectionType(node.expression.expression);
       const method = node.expression.name.text;
-      if (method === 'entries') fail(node, '[key, value] entries are unsupported; iterate with for...of instead');
+      if (method === 'entries') {
+        const iterator = generators.entries(node, locals);
+        return { type: arrayOf(yieldedOf(iterator.type)), ir: { kind: 'gendrain', input: iterator.ir } };
+      }
       const input = expression(node.expression.expression, locals).ir;
       if (setOf(type) || method === 'keys') return { type: arrayOf(keyOf(type)), ir: { kind: 'mapkeys', input } };
       const value = mapOf(type)[1];
@@ -4009,7 +4013,8 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
     const type = collectionType(source);
     if (!type) return undefined;
     if (setOf(type)) {
-      if (part === 'entries' && source !== stripParens(node.expression)) fail(node.expression, 'Set entries are unsupported; iterate the Set');
+      // `set.entries()`: `[value, value]` tuples, through an entries() iterator.
+      if (part === 'entries' && source !== stripParens(node.expression)) return undefined;
       part = 'keys';
     }
     const list = node.initializer;
@@ -6963,7 +6968,9 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
           const entry = { type: element, ir: { kind: 'variable', name } };
           if (fields && recordOf(element)) unpacked.push(...objectPattern(fields, entry, false, bodyScope));
           else if (pattern && tupleOf(element)) unpacked.push(...tuplePattern(pattern, entry, false, bodyScope));
-          else fail(pattern ?? fields, 'for...of destructuring requires record or tuple values');
+          else if (pattern && elementOf(element)) {
+            unpacked.push(...arrayPattern({ name: pattern, initializer: ts.factory.createIdentifier(name) }, entry, false, bodyScope));
+          } else fail(pattern ?? fields, 'for...of destructuring requires record or tuple values');
         } else {
           name = bindLocal(list.declarations[0].name, { type: element, mutable }, bodyScope).name;
         }

@@ -43,6 +43,9 @@ fn any_parts(ty: Scalar) -> Result<(Scalar, Scalar, Scalar, bool)> {
 }
 
 const ASYNC: &str = "self::__tsr_async";
+
+/// Makes an entry (a tuple record or a two-element array) from its key and value.
+type MakeEntry = dyn Fn(&str, &str) -> String;
 const AGEN: &str = "self::__tsr_agen";
 
 impl Emitter<'_> {
@@ -158,6 +161,73 @@ impl Emitter<'_> {
                 (
                     generator_of(element)?,
                     format!("{GEN}::Gen::<{element}>::from_vec({items})"),
+                )
+            }
+            Expr::GenEntries { input, entry } => {
+                let ty = self.expression_type(input, scope)?;
+                // A tuple record, or an array of two values of one type.
+                let (types, make): ((Scalar, Scalar), Box<MakeEntry>) =
+                    if let Some(element) = entry.element() {
+                        (
+                            (element, element),
+                            Box::new(|key, value| format!("::std::vec![{key}, {value}]")),
+                        )
+                    } else {
+                        let fields = entry
+                            .record_name()
+                            .and_then(|name| self.records.get(name.as_str()).map(|d| (name, d)))
+                            .filter(|(_, declared)| declared.len() == 2);
+                        let Some((name, declared)) = fields else {
+                            return invalid(format!("entries as {entry}"));
+                        };
+                        let (first, second) = (declared[0].1.clone(), declared[1].1.clone());
+                        (
+                            (declared[0].0.ty, declared[1].0.ty),
+                            Box::new(move |key, value| {
+                                format!("{name} {{ {first}: {key}, {second}: {value} }}")
+                            }),
+                        )
+                    };
+                let (actual, entries) = if let Some(element) = ty.element() {
+                    let items = if super::is_fresh(input) {
+                        self.expression(input, scope)?.rust
+                    } else {
+                        format!("{}.to_vec()", self.array_view(input, scope)?)
+                    };
+                    (
+                        (Scalar::F64, element),
+                        format!(
+                            "{items}.into_iter().enumerate().map(|(__tsr_index, __tsr_value)| {})",
+                            make("__tsr_index as f64", "__tsr_value")
+                        ),
+                    )
+                } else if let Some(map_key) = ty.map_key() {
+                    let (map, _) = self.receiver(input, scope)?;
+                    match ty.map_value() {
+                        Some(map_value) => (
+                            (map_key, map_value),
+                            format!(
+                                "{{ let __tsr_map = &{map}; __tsr_map.key_list().into_iter().zip(__tsr_map.value_list()) }}.map(|(__tsr_key, __tsr_value)| {})",
+                                make("__tsr_key", "__tsr_value")
+                            ),
+                        ),
+                        None => (
+                            (map_key, map_key),
+                            format!(
+                                "{map}.value_list().into_iter().map(|__tsr_value| {})",
+                                make("::core::clone::Clone::clone(&__tsr_value)", "__tsr_value")
+                            ),
+                        ),
+                    }
+                } else {
+                    return invalid(format!("entries() of {ty}"));
+                };
+                if actual != types {
+                    return invalid(format!("entries() of {ty} as {entry}"));
+                }
+                (
+                    generator_of(*entry)?,
+                    format!("{GEN}::Gen::<{entry}>::from_vec({entries}.collect())"),
                 )
             }
             Expr::GenErase { input } => {

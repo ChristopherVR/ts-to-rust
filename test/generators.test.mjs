@@ -26,7 +26,8 @@ test('the generator protocol matches Node', async t => {
 // Iterator objects written by hand, and collection iterators used outside for...of.
 test('hand-written iterators match Node', async t => {
   const source = readFileSync(new URL('./fixtures/iterators.ts', import.meta.url), 'utf8');
-  await compareStrings(t, source, ['forOfHandWritten', 'spreadHandWritten', 'iterableObjects', 'manualNext', 'collectionIterators']);
+  await compareStrings(t, source, ['forOfHandWritten', 'spreadHandWritten', 'iterableObjects', 'manualNext', 'collectionIterators', 'arrayEntries',
+    'mapEntries', 'homogeneousEntries']);
 });
 
 // A generator object is a Send + Sync handle: it can move to another thread and resume there.
@@ -94,8 +95,8 @@ export async function f(): Promise<number> { let n = 0; for await (const x of h(
     /an iterator result value must be a name or a literal/u],
     ['an iterator over an array changed later', 'export function f(): number { const xs = [1]; const it = xs.values(); xs.push(2); return [...it].length; }',
       /a values\(\) iterator keeps a copy of xs, which changes later/u],
-    ['entries() as an iterator object', 'export function f(): number { const it = [1].entries(); return [...it].length; }',
-      /entry iterators of an array are unsupported/u],
+    ['entries() of an array changed later', 'export function f(): number { const xs = [1]; const it = xs.entries(); xs.push(2); return [...it].length; }',
+      /an entries\(\) iterator keeps a copy of xs, which changes later/u],
     ['an immediately called generator with arguments', 'export function f(): number { return [...(function* (n: number) { yield n; })(1)].length; }',
       /must be anonymous and take no arguments/u],
   ]);

@@ -456,6 +456,7 @@ impl<'a> Effects<'a> {
                 }
             }
             Expr::GenFromArray { input }
+            | Expr::GenEntries { input, .. }
             | Expr::StepDone { input }
             | Expr::StepValue { input, .. }
             | Expr::GenAsyncFrom { input }
@@ -1091,6 +1092,7 @@ pub(crate) fn is_generator_expression(expr: &Expr) -> bool {
             | Expr::GenReturn { .. }
             | Expr::GenDrain { .. }
             | Expr::GenFromArray { .. }
+            | Expr::GenEntries { .. }
             | Expr::Yield { .. }
             | Expr::YieldFrom { .. }
             | Expr::GenResume { .. }

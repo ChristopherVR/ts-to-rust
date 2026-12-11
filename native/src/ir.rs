@@ -1210,6 +1210,12 @@ pub(crate) enum Expr {
     GenFromArray {
         input: Box<Expr>,
     },
+    /// `entries()` of an array, Map or Set as an iterator over (copied) `[key, value]` tuple
+    /// records of type `entry` (`[index, element]`, `[key, value]`, `[value, value]`).
+    GenEntries {
+        input: Box<Expr>,
+        entry: Scalar,
+    },
     /// An owned function value (`func<..>`) made from a closure (which owns copies of what it
     /// captures; locals it shares with its function are cells) or a module function.
     Func {

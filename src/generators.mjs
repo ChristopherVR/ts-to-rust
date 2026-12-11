@@ -626,18 +626,36 @@ export function createGeneratorLowering(ctx) {
   // objects (outside for...of and spread, which read them directly): an iterator over a copy
   // of the values, exact only while nothing can change the collection (JavaScript's iterators
   // see changes made while they are alive). Undefined for other calls.
+  // `entries()` of an array, Map or Set: an iterator over copies of its `[key, value]` tuples
+  // (`[index, element]`, `[value, value]` of a Set), taken when it is made (exact only while
+  // nothing can change the collection).
+  function entries(node, locals) {
+    const receiverNode = node.expression.expression;
+    const receiver = ctx.collectionType(receiverNode) || ctx.valueType(ctx.typeAt(receiverNode));
+    if (!ctx.collectionType(receiverNode) && !ctx.elementOf(receiver)) return undefined;
+    const type = ctx.valueType(ctx.typeAt(node));
+    const entry = type && yieldedOf(type);
+    // A tuple record, or an array when both are of one type.
+    const fields = entry && (ctx.tupleOf(entry) ?? (ctx.elementOf(entry) && [0, 1]));
+    if (!fields || fields.length !== 2 || type !== generatorType({ yields: entry })) {
+      fail(node, `unsupported entries() iterator type: ${checker.typeToString(ctx.typeAt(node))}`);
+    }
+    checkCopied(receiverNode, 'an entries() iterator');
+    const input = ctx.expression(receiverNode, locals);
+    return { type, ir: { kind: 'genentries', input: input.ir, entry } };
+  }
+
   function collectionIterator(node, locals) {
     const callee = node.expression;
     if (!ts.isPropertyAccessExpression(callee) || callee.questionDotToken || node.questionDotToken || node.arguments.length
         || !['keys', 'values', 'entries'].includes(callee.name.text)) return undefined;
     const method = callee.name.text;
     const receiver = ctx.valueType(ctx.typeAt(callee.expression));
+    if (method === 'entries') return entries(node, locals);
     let array;
     if (ctx.collectionType(callee.expression)) {
-      if (method === 'entries') fail(node, '[key, value] entry iterators of a Map or Set are unsupported; iterate with for...of instead');
       array = ctx.iterableArray(node, locals);
     } else if (ctx.elementOf(receiver)) {
-      if (method === 'entries') fail(node, '[index, value] entry iterators of an array are unsupported; iterate with for...of instead');
       const input = ctx.expression(callee.expression, locals);
       array = method === 'values' ? input
         : { type: 'array<f64>', ir: { kind: 'arrayrange', length: { kind: 'arraylength', input: input.ir } } };
@@ -688,7 +706,7 @@ export function createGeneratorLowering(ctx) {
     ];
   }
 
-  return { valueType, body, statement, expression, fromArray, forOf, adapter, asyncReturn, asyncIterable, checkArguments, checkCaptures,
+  return { valueType, body, statement, expression, fromArray, forOf, adapter, asyncReturn, asyncIterable, entries, checkArguments, checkCaptures,
     isGenerator, resultOf, containsIterator,
     checkSuspendedLoop };
 }

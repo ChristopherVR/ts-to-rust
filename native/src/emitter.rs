@@ -4382,6 +4382,7 @@ impl<'m> Emitter<'m> {
             | Expr::GenReturn { .. }
             | Expr::GenDrain { .. }
             | Expr::GenFromArray { .. }
+            | Expr::GenEntries { .. }
             | Expr::Yield { .. }
             | Expr::YieldFrom { .. }
             | Expr::GenResume { .. }
