@@ -380,10 +380,20 @@ impl Emitter<'_> {
         let interop = self.interop()?;
         let mut out = String::new();
         out.push('\n');
-        out.push_str(&include_str!("interop_runtime.rs").replace(
-            "\"__TSR_NODE_SHIMS__\"",
-            &raw_string(include_str!("interop_node.js")),
-        ));
+        out.push_str(
+            &include_str!("interop_runtime.rs").replace(
+                "\"__TSR_NODE_SHIMS__\"",
+                &raw_string(
+                    &include_str!("interop_node.js")
+                        .replace(
+                            "/*__TSR_NODE_PRIMORDIALS__*/",
+                            include_str!("node/primordials.js"),
+                        )
+                        .replace("/*__TSR_NODE_INSPECT__*/", include_str!("node/inspect.js"))
+                        .replace("/*__TSR_NODE_STREAMS__*/", include_str!("node/streams.js")),
+                ),
+            ),
+        );
         out.push_str(&self.bundle(interop)?);
         for index in 0..interop.types.len() {
             self.js_scalar(index)?;

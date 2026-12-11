@@ -861,6 +861,8 @@ pub mod __tsr_js {
     unhandled() {
       for (const [promise, reason] of rejections) {
         rejections.delete(promise);
+        // A process 'unhandledRejection' listener handles it, as in Node.js.
+        if (host.unhandledRejection(reason, promise)) continue;
         return [reason];
       }
       return undefined;

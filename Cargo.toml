@@ -23,7 +23,7 @@ include = [
     "/LICENSE-EXCEPTION.md",
     "/package.json",
     "/native/src/**/*.rs",
-    "/native/src/emitter/interop_node.js",
+    "/native/src/**/*.js",
     "/native/frontend/ts-to-rust.mjs",
 ]
 

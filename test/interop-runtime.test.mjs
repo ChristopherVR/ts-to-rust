@@ -72,6 +72,128 @@ export function typedArrays(): string {
 `);
 });
 
+// null and undefined kept apart for unknown parameters, numeric enums, symbols, thenables,
+// spreads, Date/Map/Set and regular expression literals, discriminated unions.
+test('boundary types: null, numeric enums, symbols, thenables, spreads, Date, Map, Set, discriminated unions', async t => {
+  await matchesNode(t, ['types-kit'], ['types-kit'], `
+import { kind, show, anything, Level, level, describeLevel, makeSymbol, sameSymbol, symbolText, thenable, failingThenable,
+  restCall, join, nextDay, invert, unique, sizes, matches, area, shape } from 'types-kit';
+
+export function nulls(): string {
+  return kind(null) + ' ' + kind(undefined) + ' ' + show(null) + ' ' + kind(anything('null')) + ' ' + kind(anything('number'));
+}
+
+export function numericEnums(): string {
+  const high = level(9);
+  return String(high) + ' ' + describeLevel(Level.Mid) + ' ' + describeLevel(high) + ' ' + String(high === Level.High);
+}
+
+export function symbols(): string {
+  const a = makeSymbol('a');
+  const mine = Symbol();
+  return String(sameSymbol(a, a)) + ' ' + String(sameSymbol(a, makeSymbol('a'))) + ' ' + String(sameSymbol(mine, mine))
+    + ' ' + String(sameSymbol(mine, a)) + ' ' + symbolText(a) + ' ' + symbolText(mine);
+}
+
+export async function thenables(): Promise<string> {
+  const value = await thenable(21);
+  let caught = '';
+  try {
+    await failingThenable('no');
+  } catch (error) {
+    if (error instanceof Error) caught = error.name + ' ' + error.message;
+  }
+  return String(value) + ' ' + caught;
+}
+
+export function spreads(): string {
+  const a = ['x', 'y'];
+  const b = ['z'];
+  return String(restCall((first: number) => first * 2)) + ' ' + join('-', ...a, 'm', ...b) + ' ' + join('.', ...b, ...a);
+}
+
+export function builtins(): string {
+  const day = nextDay(new Date(Date.UTC(2024, 1, 28)));
+  const map = new Map<string, number>([['one', 1], ['two', 2]]);
+  const inverted = invert(map);
+  const set = unique(['b', 'a', 'b']);
+  return day.toISOString() + ' ' + String(inverted.get(2)) + ' ' + String(inverted.size) + ' ' + Array.from(set).join(',')
+    + ' ' + String(sizes(set)) + ' ' + String(matches(/\\d+/g, 'ab12')) + ' ' + String(matches(/^x$/, 'y'));
+}
+
+export function shapes(): string {
+  const a = shape(3);
+  const b = shape(4);
+  return String(area(a)) + ' ' + String(area(b)) + ' ' + a.kind + ' ' + String(b.kind === 'square' ? b.side : 0)
+    + ' ' + String(area({ kind: 'square', side: 5 }));
+}
+`);
+});
+
+// A callback the package keeps shares the locals it changes with the program (cells); callbacks
+// for a rest parameter.
+test('kept callbacks that change captured locals, and rest-parameter callbacks', async t => {
+  await matchesNode(t, ['counter-kit', 'types-kit'], ['counter-kit', 'types-kit'], `
+import { hold, callHeld } from 'counter-kit';
+import { restCall } from 'types-kit';
+
+// A callback the package keeps, changing a captured local: the local is shared with it.
+export function keptCells(): string {
+  let calls = 0;
+  let text = '';
+  hold(() => {
+    calls += 1;
+    text += 'x';
+    return calls;
+  });
+  const first = callHeld();
+  const second = callHeld();
+  calls += 10;
+  const third = callHeld();
+  return String(first) + ' ' + String(second) + ' ' + String(third) + ' ' + String(calls) + ' ' + text;
+}
+
+export function restCallbacks(): string {
+  return String(restCall((first: number, second?: number) => first + (second ?? 0)))
+    + ' ' + String(restCall(() => 7));
+}
+`);
+});
+
+// Node's own util.inspect and stream code inside QuickJS, TextDecoder in other encodings and
+// streaming, process events, and timers set by a synchronous export (the loop starts lazily).
+test('Node built-ins: util.inspect, stream, string_decoder, TextDecoder, process events', async t => {
+  await matchesNode(t, ['node-kit'], ['node-kit'], `
+import { inspected, formatted, logObjects, decoded, processEvents, later, trace, streamed } from 'node-kit';
+
+export function inspect(): string {
+  return inspected();
+}
+export function format(): string {
+  return formatted();
+}
+export function log(): string {
+  logObjects();
+  return 'logged';
+}
+export function decode(): string {
+  return decoded();
+}
+export async function events(): Promise<string> {
+  return await processEvents();
+}
+export function schedule(): string {
+  return later();
+}
+export function traced(): string {
+  return trace().join(', ');
+}
+export async function streams(): Promise<string> {
+  return await streamed();
+}
+`);
+});
+
 // The order of next ticks, promise jobs of the package and of the program, immediates and
 // timers is Node's; promises cross both ways while pending; callbacks the package keeps
 // (EventEmitter listeners) and async callbacks run later; Buffer, util and events are shims.
