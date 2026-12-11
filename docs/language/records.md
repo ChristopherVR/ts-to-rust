@@ -43,7 +43,7 @@ Spreading such an object copies its fields when every field is required and none
 
 ## Dictionaries
 
-`Record<string, T>` dictionaries keep JavaScript property order (array-index keys ascending, then insertion order).
+`Record<string, T>` dictionaries keep JavaScript property order (array-index keys ascending, then insertion order). Array-index keys (`"0"` to `"4294967294"`) are kept apart, ordered by number, so writing or reading one by a number (`list[i] = node`) formats no string.
 
 - `Record<number, T>` (and `{ [key: number]: T }`) is the same dictionary, read and written with the number converted to a property name as JavaScript does (`d[-0]` is `d['0']`, `d[0.1 + 0.2]` is `d['0.30000000000000004']`, numeric literal keys such as `0x10` are `'16'`).
 - Reading an inherited `Object.prototype` name panics.

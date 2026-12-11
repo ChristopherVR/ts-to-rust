@@ -11,6 +11,17 @@ mod __tsr_array_ops {
     }
 
     // @end-helper
+    // @helper array_at_ref
+    /// `at` without the copy: the element read in place.
+    pub(super) fn at_ref<T>(items: &[T], index: f64) -> Option<&T> {
+        if index >= 0.0 && index.fract() == 0.0 && index < items.len() as f64 {
+            items.get(index as usize)
+        } else {
+            None
+        }
+    }
+
+    // @end-helper
     // @helper array_at_relative
     /// `items.at(index)`: ToIntegerOrInfinity of the index, counted from the end when negative.
     pub(super) fn at_relative<T: ::core::clone::Clone>(items: &[T], index: f64) -> Option<T> {

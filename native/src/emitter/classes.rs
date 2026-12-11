@@ -988,15 +988,25 @@ impl<'m> Emitter<'m> {
                 let Some(value_ty) = ty.dict_value() else {
                     return invalid("keyed assignment requires a dictionary field");
                 };
-                let key = self
-                    .expression(key, scope)?
-                    .expect(Scalar::Text, "dictionary key")?;
+                let number = self.number_key(key, scope)?;
+                let key = match &number {
+                    Some((number, _)) => number.clone(),
+                    None => self
+                        .expression(key, scope)?
+                        .expect(Scalar::Text, "dictionary key")?,
+                };
                 let key = temp(key, &mut place);
                 let value = self
                     .owned_value(value, scope)?
                     .expect(value_ty, "dictionary value")?;
                 let value = temp(value, &mut place);
-                (Scalar::Void, format!("set({key}, {value})"))
+                match number {
+                    // `this[i] = value`: an array index is stored as an integer.
+                    Some((_, text)) => {
+                        (Scalar::Void, format!("set_number({key}, {value}, {text})"))
+                    }
+                    None => (Scalar::Void, format!("set({key}, {value})")),
+                }
             }
             (Mutation::DictDelete, [key]) => {
                 if ty.dict_value().is_none() {

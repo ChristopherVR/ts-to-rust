@@ -1,3 +1,4 @@
+mod aliases;
 mod appends;
 mod bigints;
 mod classes;
@@ -226,7 +227,12 @@ pub(crate) struct Emitter<'m> {
     /// A loop element given away by one statement (by address): `(statement, emitted name)`.
     moving: RefCell<Vec<(usize, String)>>,
     /// The emitted local the statement being emitted moves instead of cloning.
-    move_now: RefCell<Option<String>>,
+    move_now: RefCell<Vec<String>>,
+    /// A field read (`Load`, by address) rendered in place under its object's held lock, and
+    /// the place it reads (see `views::under_lock`).
+    in_place: RefCell<Option<(usize, String, Scalar)>>,
+    /// Array elements read in place while bound (see `aliases`), innermost last.
+    aliases: RefCell<Vec<(String, aliases::Alias)>>,
     /// `const word = match[0]` statements (by address) of loops over regex matches, with the
     /// buffer the loop reuses for the capture.
     capture_buffers: RefCell<Vec<(usize, String)>>,
@@ -261,6 +267,17 @@ struct CallbackFrame {
     label: usize,
     /// forEach: `return;` ends this element's call and yields nothing.
     void: bool,
+}
+
+/// What comes after a statement list in the same block, able to see its bindings.
+#[derive(Clone, Copy)]
+enum Following<'a> {
+    /// Nothing: the list is the rest of its block.
+    Nothing,
+    /// The statement that ends a block written with a tail expression.
+    Tail(&'a [Stmt]),
+    /// Code that is not a statement list (a `for` loop's condition, update and body).
+    Unknown,
 }
 
 /// Where loop control statements jump. A C-style `for` body with a `continue` is wrapped in a
@@ -439,7 +456,9 @@ impl<'m> Emitter<'m> {
             interop: module.interop.as_ref(),
             held: RefCell::new(None),
             moving: RefCell::default(),
-            move_now: RefCell::new(None),
+            move_now: RefCell::new(Vec::new()),
+            in_place: RefCell::new(None),
+            aliases: RefCell::new(Vec::new()),
             capture_buffers: RefCell::default(),
             entry_read: std::cell::Cell::new(None),
         };
@@ -1384,8 +1403,21 @@ impl<'m> Emitter<'m> {
         depth: usize,
         in_loop: Loop,
     ) -> Result<()> {
+        self.statements_in(items, Following::Nothing, scope, result, depth, in_loop)
+    }
+
+    /// `statements`, for a list that `following` comes after in the same block.
+    fn statements_in(
+        &self,
+        items: &[Stmt],
+        following: Following<'_>,
+        scope: &mut Scopes,
+        result: Scalar,
+        depth: usize,
+        in_loop: Loop,
+    ) -> Result<()> {
         self.enter_body(items, scope);
-        let emitted = self.statement_list(items, scope, result, depth, in_loop);
+        let emitted = self.statement_list(items, following, scope, result, depth, in_loop);
         self.body_depth.set(self.body_depth.get() - 1);
         emitted
     }
@@ -1406,6 +1438,25 @@ impl<'m> Emitter<'m> {
     fn statement_list(
         &self,
         items: &[Stmt],
+        following: Following<'_>,
+        scope: &mut Scopes,
+        result: Scalar,
+        depth: usize,
+        in_loop: Loop,
+    ) -> Result<()> {
+        let aliases = self.aliases.borrow().len();
+        let emitted = self.statement_items(items, following, scope, result, depth, in_loop);
+        // A tail's aliases stay bound for the statement that ends the block.
+        if !matches!(following, Following::Tail(_)) {
+            self.aliases.borrow_mut().truncate(aliases);
+        }
+        emitted
+    }
+
+    fn statement_items(
+        &self,
+        items: &[Stmt],
+        following: Following<'_>,
         scope: &mut Scopes,
         result: Scalar,
         depth: usize,
@@ -1466,6 +1517,17 @@ impl<'m> Emitter<'m> {
                     continue;
                 }
             }
+            let after = match following {
+                Following::Nothing => Some(&[][..]),
+                Following::Tail(after) => Some(after),
+                Following::Unknown => None,
+            };
+            if let Some(after) = after
+                && self.element_alias(&items[index], &items[index + 1..], after, scope, depth)?
+            {
+                index += 1;
+                continue;
+            }
             let held = self.held_writes(&items[index..], scope, depth)?;
             if held > 0 {
                 index += held;
@@ -1502,14 +1564,37 @@ impl<'m> Emitter<'m> {
         let Some((last, prefix)) = body.split_last() else {
             return invalid("empty tail block");
         };
-        self.statements(prefix, scope, result, depth, Loop::Outside)?;
+        let aliases = self.aliases.borrow().len();
+        let emitted = self.tail_statements(prefix, last, scope, result, depth);
+        self.aliases.borrow_mut().truncate(aliases);
+        emitted
+    }
+
+    fn tail_statements(
+        &self,
+        prefix: &[Stmt],
+        last: &Stmt,
+        scope: &mut Scopes,
+        result: Scalar,
+        depth: usize,
+    ) -> Result<()> {
+        self.statements_in(
+            prefix,
+            Following::Tail(std::slice::from_ref(last)),
+            scope,
+            result,
+            depth,
+            Loop::Outside,
+        )?;
         let in_callback = !self.callbacks.borrow().is_empty();
         match last {
             Stmt::Return { value } => {
                 let tail = if in_callback {
                     self.callback_value(value, scope, result)?
                 } else {
-                    self.return_expression(value, scope, result)?
+                    self.moving_out(value, scope, || {
+                        self.return_expression(value, scope, result)
+                    })?
                 };
                 self.line(depth, &tail);
             }
@@ -1626,8 +1711,8 @@ impl<'m> Emitter<'m> {
             .iter()
             .find(|(statement, _)| *statement == address)
             .map(|(_, name)| name.clone());
-        if moved.is_some() {
-            let previous = self.move_now.replace(moved);
+        if let Some(moved) = moved {
+            let previous = self.move_now.replace(vec![moved]);
             let outcome = self.statement_body(node, scope, result, depth, in_loop);
             *self.move_now.borrow_mut() = previous;
             return outcome;
@@ -1845,7 +1930,9 @@ impl<'m> Emitter<'m> {
                         Some(self.return_value(value, scope, result)?)
                     }
                     None => {
-                        let expr = self.return_expression(value, scope, result)?;
+                        let expr = self.moving_out(value, scope, || {
+                            self.return_expression(value, scope, result)
+                        })?;
                         self.line(depth, &format!("return {expr};"));
                         return Ok(());
                     }
@@ -2041,14 +2128,22 @@ impl<'m> Emitter<'m> {
                 if !binding.mutable {
                     return invalid("keyed assignment requires a mutable owned dictionary local");
                 }
-                let key = self
-                    .expression(key, scope)?
-                    .expect(Scalar::Text, "dictionary key")?;
+                let number = self.number_key(key, scope)?;
+                let key = match &number {
+                    Some((number, _)) => number.clone(),
+                    None => self
+                        .expression(key, scope)?
+                        .expect(Scalar::Text, "dictionary key")?,
+                };
                 let value = self
                     .owned_value(value, scope)?
                     .expect(element, "dictionary value")?;
                 let name = self.emitted_name(name, scope);
-                self.line(depth, &format!("{name}.set({key}, {value});"));
+                let line = match number {
+                    Some((_, text)) => format!("{name}.set_number({key}, {value}, {text});"),
+                    None => format!("{name}.set({key}, {value});"),
+                };
+                self.line(depth, &line);
             }
             Stmt::DictDelete { name, key } => {
                 let Some(binding) = scope.get(name) else {
@@ -2556,7 +2651,14 @@ impl<'m> Emitter<'m> {
         self.line(depth, "{");
         scope.enter();
         let outcome = (|| {
-            self.statements(init, scope, result, depth + 1, Loop::Outside)?;
+            self.statements_in(
+                init,
+                Following::Unknown,
+                scope,
+                result,
+                depth + 1,
+                Loop::Outside,
+            )?;
             let condition = match test {
                 Some(test) => self
                     .expression(test, scope)?
@@ -3101,7 +3203,8 @@ impl<'m> Emitter<'m> {
                     && place.is_none()
                     && callable.is_none()
                     && defined.is_owned()
-                    && views::inert(then) =>
+                    && views::inert(then)
+                    && !self.mentions_alias(then) =>
             {
                 Some(target)
             }
@@ -3137,7 +3240,7 @@ impl<'m> Emitter<'m> {
             && callable.is_none()
             && crate::effects::expression_reads(then).get(name) == Some(&1)
             && !crate::effects::expression_nested(then).contains(name);
-        let previous = moves.then(|| self.move_now.replace(Some(emitted.clone())));
+        let previous = moves.then(|| self.move_now.replace(vec![emitted.clone()]));
         let value = self.expression(then, &inner);
         if let Some(previous) = previous {
             *self.move_now.borrow_mut() = previous;
@@ -4477,6 +4580,40 @@ impl<'m> Emitter<'m> {
         format!("self::{module}::{method}({left}, {right})")
     }
 
+    /// Renders a returned value with its owned locals moved out instead of copied: each local
+    /// read once in it, outside closures, when no `try` or enclosing closure can still use it.
+    fn moving_out(
+        &self,
+        value: &Expr,
+        scope: &Scopes,
+        render: impl FnOnce() -> Result<String>,
+    ) -> Result<String> {
+        if self.catching()
+            || self.completion_region().is_some()
+            || !self.captured.borrow().is_empty()
+        {
+            return render();
+        }
+        let nested = crate::effects::expression_nested(value);
+        let moved: Vec<String> = crate::effects::expression_reads(value)
+            .into_iter()
+            .filter(|(name, count)| *count == 1 && !nested.contains(name))
+            .filter(|(name, _)| {
+                scope
+                    .get(name)
+                    .is_some_and(|local| !local.borrowed && local.ty.is_owned())
+            })
+            .map(|(name, _)| self.emitted_name(name, scope).to_owned())
+            .collect();
+        if moved.is_empty() {
+            return render();
+        }
+        let previous = self.move_now.replace(moved);
+        let rendered = render();
+        *self.move_now.borrow_mut() = previous;
+        rendered
+    }
+
     fn return_expression(
         &self,
         expression: &Expr,
@@ -4611,6 +4748,8 @@ impl<'m> Emitter<'m> {
                 .get(name)
                 .is_some_and(|local| local.ty == Scalar::Text && !local.borrowed)
             && !self.is_captured(name)
+            // A `finally` block run before the return may still read the string.
+            && self.completion_region().is_none()
         {
             self.emitted_name(name, scope).to_owned()
         } else {
@@ -4659,7 +4798,14 @@ impl<'m> Emitter<'m> {
 
     /// A local or a chain of record field reads that can be borrowed without copying.
     fn place(&self, expression: &Expr, scope: &Scopes) -> Result<Option<(String, Scalar)>> {
+        if let Some((address, place, ty)) = self.in_place.borrow().as_ref()
+            && *address == std::ptr::from_ref(expression) as usize
+        {
+            return Ok(Some((place.clone(), *ty)));
+        }
         match expression {
+            // An array element read in place has no place of its own outside its lock.
+            Expr::Variable { .. } if self.alias_of(expression).is_some() => Ok(None),
             // A number held as an integer is read through `expression`, which converts it.
             Expr::Variable { name } if scope.int(name).is_some() => Ok(None),
             Expr::Variable { name } => Ok(match scope.get(name) {
@@ -5019,6 +5165,22 @@ impl<'m> Emitter<'m> {
         })
     }
 
+    /// A dictionary key written `String(n)` of a number (`this[i]`): the number, rendered, and
+    /// the function that formats it when it is not an array index. None for other keys.
+    fn number_key(&self, key: &Expr, scope: &Scopes) -> Result<Option<(String, String)>> {
+        let Expr::NumberText { value } = key else {
+            return Ok(None);
+        };
+        let number = self
+            .expression(value, scope)?
+            .expect(Scalar::F64, "number key")?;
+        self.require_helpers(&["number_text", "dict_number"]);
+        Ok(Some((
+            number,
+            format!("self::{}::number_text", self.int_module()),
+        )))
+    }
+
     fn require_helpers(&self, fragments: &[&'static str]) {
         self.helper_fragments.borrow_mut().extend(fragments);
     }
@@ -5101,6 +5263,16 @@ impl<'m> Emitter<'m> {
                 "self::{}::trimmed({input}, {start}, {end})",
                 self.text_module()
             ));
+        }
+        // `text ?? 'fallback'` of a local or field read in place; the fallback is a literal or
+        // local, which has no effect to defer.
+        if let Expr::ByteFallback { left, right } = expression
+            && matches!(&**right, Expr::TextLiteral { .. } | Expr::Variable { .. })
+            && self.expression_type(right, scope)? == Scalar::Text
+            && let Some((place, Scalar::OptionalText)) = self.place(left, scope)?
+        {
+            let fallback = self.text_view(right, scope)?;
+            return Ok(format!("{place}.as_deref().unwrap_or({fallback})"));
         }
         // A narrowed optional string read in place, without copying it.
         if let Expr::Unwrap { value } = expression
@@ -5255,6 +5427,9 @@ impl<'m> Emitter<'m> {
                     ));
                 }
                 let global_text = ty == Scalar::Text && scope.get(name).is_none();
+                // A parameter the body reassigns is read once, into the local that replaces it.
+                let rebound = name.starts_with("__tsr_in_")
+                    && scope.get(name).is_some_and(|local| !local.borrowed);
                 let name = self.emitted_name(name, scope);
                 let global_data = scope.get(name).is_none() && is_data(ty) && !ty.is_owned();
                 let value = if global_text {
@@ -5262,7 +5437,10 @@ impl<'m> Emitter<'m> {
                 } else if global_data {
                     // A copied value read out of its `LazyLock`.
                     format!("*{name}")
-                } else if ty.is_owned() && self.move_now.borrow().as_deref() != Some(name) {
+                } else if ty.is_owned()
+                    && !rebound
+                    && !self.move_now.borrow().iter().any(|moved| moved == name)
+                {
                     format!("{name}.clone()")
                 } else {
                     name.to_owned()
@@ -5913,10 +6091,19 @@ impl<'m> Emitter<'m> {
                 let Expr::Load { target } = &**input else {
                     unreachable!("matched a field read")
                 };
-                let (operands, key) = self.locked_text(key, "__tsr_key", scope)?;
                 let flatten = std::cell::Cell::new(false);
-                let (ty, rust) =
-                    self.load_view(target, operands, |dict| format!("{dict}.get({key})"), scope)?;
+                let (ty, rust) = if let Some((number, text)) = self.number_key(key, scope)? {
+                    // `this[i]`: the number is evaluated first, then looked up under the lock.
+                    self.load_view(
+                        target,
+                        vec![("__tsr_key".to_owned(), number)],
+                        |dict| format!("{dict}.get_number(__tsr_key, {text})"),
+                        scope,
+                    )?
+                } else {
+                    let (operands, key) = self.locked_text(key, "__tsr_key", scope)?;
+                    self.load_view(target, operands, |dict| format!("{dict}.get({key})"), scope)?
+                };
                 let Some(value) = ty.dict_value() else {
                     return invalid("keyed read requires a dictionary");
                 };
@@ -5936,15 +6123,18 @@ impl<'m> Emitter<'m> {
                 let Some(value) = ty.dict_value() else {
                     return invalid("keyed read requires a dictionary");
                 };
-                let key = self.text_view(key, scope)?;
+                let read = match self.number_key(key, scope)? {
+                    Some((number, text)) => format!("{dict}.get_number({number}, {text})"),
+                    None => format!("{dict}.get({})", self.text_view(key, scope)?),
+                };
                 // A missing key and a stored `undefined` read the same in JavaScript.
                 if value.defined().is_some() {
-                    (value, format!("{dict}.get({key}).flatten()"))
+                    (value, format!("{read}.flatten()"))
                 } else {
                     let Some(optional) = Scalar::optional(value) else {
                         return invalid(format!("{value} cannot be optional"));
                     };
-                    (optional, format!("{dict}.get({key})"))
+                    (optional, read)
                 }
             }
             Expr::DictKeys { input } | Expr::DictValues { input }
@@ -5954,10 +6144,10 @@ impl<'m> Emitter<'m> {
                     unreachable!("matched a field read")
                 };
                 let method = if matches!(expr, Expr::DictKeys { .. }) {
-                    self.require_helpers(&["dict_order", "dict_keys"]);
+                    self.require_helpers(&["dict_keys"]);
                     "keys"
                 } else {
-                    self.require_helpers(&["dict_order", "dict_values"]);
+                    self.require_helpers(&["dict_values"]);
                     "values"
                 };
                 let (ty, rust) = self.load_view(
@@ -6020,13 +6210,13 @@ impl<'m> Emitter<'m> {
                     return invalid("Object.keys and Object.values require a dictionary");
                 };
                 if matches!(expr, Expr::DictKeys { .. }) {
-                    self.require_helpers(&["dict_order", "dict_keys"]);
+                    self.require_helpers(&["dict_keys"]);
                     (Scalar::TextArray, format!("{dict}.keys()"))
                 } else {
                     let Some(array) = Scalar::array(value) else {
                         return invalid("Object.values of optional values is unsupported");
                     };
-                    self.require_helpers(&["dict_order", "dict_values"]);
+                    self.require_helpers(&["dict_values"]);
                     (array, format!("{dict}.values()"))
                 }
             }
@@ -6790,6 +6980,27 @@ impl<'m> Emitter<'m> {
                 (then.ty, text)
             }
             Expr::ObjNew { class, fields } => self.object_new(class, fields, scope)?,
+            Expr::Load { .. }
+                if self
+                    .in_place
+                    .borrow()
+                    .as_ref()
+                    .is_some_and(|(address, ..)| *address == std::ptr::from_ref(expr) as usize) =>
+            {
+                // Read in place under the lock the enclosing code holds.
+                let (place, ty) = self
+                    .in_place
+                    .borrow()
+                    .as_ref()
+                    .map(|(_, place, ty)| (place.clone(), *ty))
+                    .expect("checked in-place read");
+                let rust = if ty.is_owned() {
+                    format!("{place}.clone()")
+                } else {
+                    place
+                };
+                (ty, rust)
+            }
             Expr::Load { target } => {
                 let (ty, rust) = self.load(target, scope)?;
                 // `*o.ref_x()` under a held lock: an operand needs the dereference grouped.
@@ -7143,6 +7354,16 @@ impl<'m> Emitter<'m> {
                     .collect::<Result<Vec<_>>>()?;
                 (*ty, format!("{name} {{ {} }}", values.join(", ")))
             }
+            Expr::Field { input, name } if self.alias_of(input).is_some() => {
+                let alias = self.alias_of(input).expect("matched an alias");
+                let (ty, rust) = self.alias_field(&alias, name)?;
+                if ty.is_collection() {
+                    return invalid(format!(
+                        "collection field {name} can only be read, iterated, passed or returned"
+                    ));
+                }
+                (ty, rust)
+            }
             Expr::Field { input, name } => {
                 if let Some((place, ty)) = self.place(expr, scope)? {
                     if ty.is_collection() {
@@ -7431,11 +7652,15 @@ impl<'m> Emitter<'m> {
                 if self.expression_type(value, scope)? == Scalar::OptionalText =>
             {
                 // Tested in place: a non-empty string is truthy.
-                let view = self.optional_text_view(value, 1, scope)?;
-                (
-                    Scalar::Bool,
-                    format!("{view}.is_some_and(|text| !text.is_empty())"),
-                )
+                let render = || -> Result<String> {
+                    let view = self.optional_text_view(value, 1, scope)?;
+                    Ok(format!("{view}.is_some_and(|text| !text.is_empty())"))
+                };
+                let rust = match self.under_lock(&[value], scope, render)? {
+                    Some(rust) => rust,
+                    None => render()?,
+                };
+                (Scalar::Bool, rust)
             }
             Expr::Truthy { value } => {
                 if let Some((place, ty)) = self.place(value, scope)?

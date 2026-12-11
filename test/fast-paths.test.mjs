@@ -446,3 +446,241 @@ export function fields(): string {
 }
 `, ['fields']);
 });
+
+// Array-index keys of a dictionary or an array-like class are held as integers (no text
+// formatting), while property order stays ECMAScript's: indexes ascending, then other keys in
+// insertion order.
+test('integer-keyed properties keep JavaScript key order and values', async t => {
+  await compareStrings(t, `
+class List {
+  [index: number]: string | undefined;
+  length = 0;
+  put(i: number, value: string): void {
+    this[i] = value;
+    if (i >= this.length) this.length = i + 1;
+  }
+  read(i: number): string {
+    return this[i] ?? '-';
+  }
+}
+
+export function arrayLike(): string {
+  const list = new List();
+  list.put(2, 'two');
+  list.put(0, 'zero');
+  list.put(-0, 'negzero');
+  list.put(4294967294, 'max');
+  list.put(4294967295, 'over');
+  list.put(1.5, 'half');
+  list.put(-1, 'neg');
+  list.put(NaN, 'nan');
+  list.put(1e21, 'big');
+  return [0, -0, 2, 1, 4294967294, 4294967295, 1.5, -1, NaN, 1e21, 0.1 + 0.2].map(i => list.read(i)).join(',');
+}
+
+export function recordOrder(): string {
+  const record: Record<string, number> = {};
+  const keys = ['10', 'b', '2', '01', 'a', '4294967295', '4294967294', '-1', '0', '1.5', '2'];
+  keys.forEach((key, i) => { record[key] = i; });
+  delete record['10'];
+  record['10'] = 99;
+  delete record['b'];
+  record['b'] = 98;
+  return Object.keys(record).join(',') + ' ' + Object.values(record).join(',') + ' ' + String(record['01']) + String(record['1']);
+}
+`, ['arrayLike', 'recordOrder']);
+});
+
+// A `while` loop's counter is an integer when the loop's test bounds it and one top-level
+// update is its only change; the values JavaScript sees stay the same.
+test('while-loop counters stay exact', async t => {
+  await compareStrings(t, `
+export function counters(): string {
+  const items = [5, 3, 8, 1];
+  const out: number[] = [];
+  let i = items.length - 1;
+  while (i >= 0) {
+    out.push(items[i]! * i);
+    i--;
+  }
+  out.push(i);
+  let j = 0;
+  while (j < items.length) {
+    j += 2;
+    if (j === 2) continue;
+    out.push(j);
+  }
+  let k = 10;
+  while (k > 0.5) {
+    out.push(k);
+    k -= 3;
+  }
+  let m = -5;
+  while (m <= 2) {
+    m += 1;
+    if (m === 0) break;
+  }
+  out.push(k, m, 1 / (m - m));
+  // Locals of a callback are planned in the callback; one shared with an inner closure is not.
+  const sums = items.map(value => {
+    let n = value;
+    let total = 0;
+    while (n > 0) {
+      total += n;
+      n -= 2;
+    }
+    let shared = 0;
+    [1, 2].forEach(step => { shared += step * n; });
+    return total * 1000 + shared + n;
+  });
+  return out.join(',') + ' ' + sums.join(',');
+}
+`, ['counters']);
+});
+
+// Comparisons and fallbacks that read one object field together with locals and literals run
+// under the object's lock, reading the field in place; returned locals are moved out.
+test('in-place field comparisons, ?? views and returned moves match JavaScript', async t => {
+  await compareStrings(t, `
+interface Entry { prefix: string | null; namespace: string | null }
+
+class Element {
+  prefix: string | null = null;
+  namespaceURI: string | null = null;
+  name?: string;
+  constructor(prefix: string | null, namespaceURI: string | null) {
+    this.prefix = prefix;
+    this.namespaceURI = namespaceURI;
+  }
+}
+
+function matches(element: Element | null, entry: Entry, label: string | undefined): string {
+  const out: string[] = [];
+  out.push(String(entry.namespace === element!.namespaceURI));
+  out.push(String(entry.prefix === '' && entry.namespace === element!.namespaceURI));
+  out.push(String(element!.prefix !== entry.prefix));
+  out.push(String(!!element!.name), String(element!.name === label));
+  const text = label ?? 'fallback';
+  out.push(text, String((label ?? 'x').length), /^[a-z]+$/.test(label ?? 'undefined') ? 'word' : 'other');
+  return out.join(',');
+}
+
+function pair(a: string, b: string | undefined): string[] {
+  let first = a;
+  first = first + '!';
+  const second = b ?? '';
+  const both = first + second;
+  if (both.length > 100) {
+    return [both, both];
+  }
+  return [first, second, both];
+}
+
+function kept(value: string): string {
+  const copies: string[] = [];
+  const result = value + '?';
+  copies.push(result);
+  try {
+    return result;
+  } finally {
+    copies.push(result);
+  }
+}
+
+export function run(): string {
+  const element = new Element('w', 'urn:x');
+  const entries: Entry[] = [
+    { prefix: '', namespace: 'urn:x' },
+    { prefix: 'w', namespace: null },
+    { prefix: null, namespace: 'urn:y' },
+  ];
+  const out: string[] = [];
+  for (const entry of entries) {
+    out.push(matches(element, entry, undefined), matches(element, entry, 'word'));
+  }
+  element.name = '';
+  out.push(matches(element, entries[0]!, ''));
+  element.name = 'w\\ud83d\\ude00';
+  out.push(matches(new Element(null, null), entries[2]!, 'w\\ud83d\\ude00'));
+  out.push(pair('a', undefined).join('|'), pair('b', 'c').join('|'), kept('k'));
+  return out.join(' ');
+}
+`, ['run']);
+});
+
+// An array element bound and then only read for its fields, by statements that run no code
+// and write nothing, is read in place under the array's lock; anything else copies it out.
+test('array elements read in place match JavaScript', async t => {
+  await compareStrings(t, `
+interface Ns { prefix: string | null; namespace: string | null; depth: number }
+
+class Scope {
+  items: Ns[] = [];
+  label = 'scope';
+  add(prefix: string | null, namespace: string | null, depth: number): void {
+    this.items.push({ prefix, namespace, depth });
+  }
+  reset(): void {
+    this.items = [{ prefix: 'replaced', namespace: 'x', depth: 9 }];
+  }
+  touch(): string {
+    this.items.push({ prefix: 'late', namespace: null, depth: -0 });
+    return this.label;
+  }
+}
+
+function lookup(scope: Scope, prefix: string): string | null {
+  let i = scope.items.length;
+  while (i--) {
+    const ns = scope.items[i];
+    if (ns!.prefix === prefix) {
+      return ns!.namespace;
+    }
+  }
+  return 'none';
+}
+
+function describe(scope: Scope, at: number): string {
+  const ns = scope.items[at];
+  let text = ns!.prefix ? ns!.prefix + ':' + (ns!.namespace ?? 'null') : '(default)';
+  if (ns!.depth === 0 && 1 / ns!.depth < 0) {
+    text = text + ' -0';
+  }
+  if (ns!.namespace === scope.label || ns!.depth > 1) {
+    text = text + ' deep';
+  }
+  return text + ' ' + String(ns!.depth) + ' ' + String((ns!.prefix ?? '').length);
+}
+
+function counted(scope: Scope): string {
+  let total = '';
+  for (let ns = scope.items[0], n = 0; n < 2; n++) {
+    total = total + String(ns!.prefix) + String(ns!.depth);
+  }
+  return total;
+}
+
+function changed(scope: Scope): string {
+  const ns = scope.items[0];
+  const before = ns!.prefix;
+  const label = scope.touch();
+  scope.reset();
+  return String(before) + ' ' + label + ' ' + String(ns!.prefix) + ' ' + String(ns!.depth) + ' ' + String(scope.items.length);
+}
+
+export function run(): string {
+  const scope = new Scope();
+  scope.add('', 'urn:default', 0);
+  scope.add('w', 'urn:w', 1);
+  scope.add('w', 'urn:w2', 2);
+  scope.add(null, null, -0);
+  scope.add('\\ud83d\\ude00', 'scope', NaN);
+  const out: string[] = [];
+  for (const prefix of ['', 'w', 'x', '\\ud83d\\ude00']) out.push(String(lookup(scope, prefix)));
+  for (let at = 0; at < 5; at++) out.push(describe(scope, at));
+  out.push(scope.touch(), describe(scope, 5), String(lookup(scope, 'late')), counted(scope));
+  out.push(changed(scope), describe(scope, 0), String(lookup(scope, 'replaced')));
+  return out.join(' | ');
+}
+`, ['run']);
+});

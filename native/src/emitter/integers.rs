@@ -363,7 +363,7 @@ fn range(expr: &Expr, env: &dyn Env) -> Eval {
             combine(range(yes, env), range(no, env), |a, b| Some(a.join(b)))
         }
         Expr::ArrayLength { input } | Expr::TextLength { input }
-            if matches!(&**input, Expr::Variable { .. }) =>
+            if matches!(&**input, Expr::Variable { .. } | Expr::Load { .. }) =>
         {
             Eval::Int(Range {
                 lo: 0,
@@ -430,6 +430,11 @@ struct Collected<'a> {
     opaque: HashSet<Binding>,
     /// The scopes the emitter opens (blocks, loops, branches), as frames of bindings.
     frames: Vec<Visible<'a>>,
+    /// Updates of `while` counters found before their loop body is walked, by address.
+    pending: HashMap<usize, (&'a str, Write<'a>)>,
+    /// For the function body and each closure body being walked, innermost last: the names
+    /// used inside closures nested in it. A binding of such a name is shared with a closure.
+    nested: Vec<HashSet<&'a str>>,
 }
 
 impl<'a> Collected<'a> {
@@ -445,7 +450,11 @@ impl<'a> Collected<'a> {
     }
 
     fn bind(&mut self, name: &'a str, binding: Binding, number: bool) {
-        self.bindings.insert(binding, (name, number));
+        let shared = self
+            .nested
+            .last()
+            .is_some_and(|nested| nested.contains(name));
+        self.bindings.insert(binding, (name, number && !shared));
         if self.frames.is_empty() {
             self.frames.push(Vec::new());
         }
@@ -472,6 +481,25 @@ impl<'a> Collected<'a> {
 
     fn expression(&mut self, expr: &'a Expr) {
         self.changed(crate::effects::expression_assigned(expr));
+        // The own locals of a closure or callback are planned too, in its scope.
+        for (params, body) in crate::effects::expression_bodies(expr) {
+            self.nested_body(&params, body);
+        }
+    }
+
+    fn nested_body(&mut self, params: &[&'a str], body: &'a [Stmt]) {
+        self.frames.push(Vec::new());
+        for &param in params {
+            self.bind(
+                param,
+                std::ptr::from_ref(param).cast::<u8>() as usize,
+                false,
+            );
+        }
+        self.nested.push(crate::effects::nested_names(body));
+        self.block(body);
+        self.nested.pop();
+        self.frames.pop();
     }
 
     fn block(&mut self, body: &'a [Stmt]) {
@@ -488,6 +516,11 @@ impl<'a> Collected<'a> {
 
     fn statement(&mut self, statement: &'a Stmt) {
         let address = std::ptr::from_ref(statement) as usize;
+        if let Some((name, write)) = self.pending.remove(&address) {
+            self.write(name, write);
+            self.counters.insert(address);
+            return;
+        }
         match statement {
             Stmt::Let {
                 name, ty, value, ..
@@ -522,6 +555,21 @@ impl<'a> Collected<'a> {
             }
             Stmt::While { test, body, .. } => {
                 self.expression(test);
+                // `while (i >= 0) { ...; i--; }`: a counter the loop's test bounds, changed by
+                // one top-level update and nowhere else in the loop, is a bounded counter.
+                for (index, update) in body.iter().enumerate() {
+                    if let Stmt::Assign { name, op, value } = update
+                        && let Some(write) = counter(name, *op, value, test)
+                        && !crate::effects::assigned_names(&body[..index]).contains(name.as_str())
+                        && !crate::effects::assigned_names(&body[index + 1..])
+                            .contains(name.as_str())
+                        && !crate::effects::expression_assigned(test).contains(name.as_str())
+                    {
+                        self.pending
+                            .insert(std::ptr::from_ref(update) as usize, (name.as_str(), write));
+                        break;
+                    }
+                }
                 self.block(body);
             }
             Stmt::For {
@@ -594,6 +642,20 @@ impl<'a> Collected<'a> {
                 }
             }
             Stmt::Return { value } | Stmt::Expr { value } => self.expression(value),
+            Stmt::ForEach { input, callback } => {
+                self.expression(input);
+                let params: Vec<&str> = [
+                    &callback.accumulator,
+                    &callback.element,
+                    &callback.index,
+                    &callback.other,
+                ]
+                .into_iter()
+                .flatten()
+                .map(String::as_str)
+                .collect();
+                self.nested_body(&params, &callback.body);
+            }
             Stmt::Labeled { body, .. } => self.statements(body),
             Stmt::Break
             | Stmt::Continue
@@ -789,17 +851,16 @@ pub(super) struct Plan {
 }
 
 pub(super) fn plan(body: &[Stmt], outer: impl Fn(&str) -> bool) -> Plan {
-    let mut collected = Collected::default();
+    let mut collected = Collected {
+        nested: vec![crate::effects::nested_names(body)],
+        ..Collected::default()
+    };
     collected.block(body);
-    let nested = crate::effects::nested_names(body);
     let mut states: HashMap<Binding, State> = collected
         .bindings
         .iter()
         .filter(|(binding, (name, number))| {
-            *number
-                && !nested.contains(*name)
-                && !collected.opaque.contains(*binding)
-                && !outer(name)
+            *number && !collected.opaque.contains(*binding) && !outer(name)
         })
         .map(|(binding, _)| (*binding, State::Unknown))
         .collect();
@@ -1178,6 +1239,28 @@ impl Emitter<'_> {
                         no.as_ty(ty)
                     ),
                     false,
+                )
+            }
+            // A field's length, read under the object's lock.
+            Expr::ArrayLength { input } | Expr::TextLength { input }
+                if matches!(&**input, Expr::Load { .. }) =>
+            {
+                let Expr::Load { target } = &**input else {
+                    unreachable!("matched a field read")
+                };
+                let ty = self.expression_type(input, scope)?;
+                let fits = match expr {
+                    Expr::ArrayLength { .. } => ty.is_sequence(),
+                    _ => ty == Scalar::Text,
+                };
+                if !fits {
+                    return invalid(format!("length of {ty} is unsupported"));
+                }
+                Int::new(
+                    IntTy::I64,
+                    range,
+                    self.load_len(target, "len() as i64", scope)?,
+                    true,
                 )
             }
             Expr::ArrayLength { input } => {

@@ -349,7 +349,7 @@ impl Emitter<'_> {
                 let Some(value) = ty.dict_value() else {
                     return invalid("JSON dictionary shape over a non-dictionary");
                 };
-                self.require_helpers(&["dict_order", "dict_keys", "dict_values", "json_quote"]);
+                self.require_helpers(&["dict_keys", "dict_values", "json_quote"]);
                 code.push_str(&format!(
                     "out.push(123); for (key, {next}) in {var}.keys().iter().zip({var}.values().iter()) {{ let {next}: &{} = {next}; ",
                     Self::json_view(value)

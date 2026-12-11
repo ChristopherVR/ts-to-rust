@@ -58,6 +58,10 @@ struct Effects<'a> {
     reads: HashMap<&'a str, usize>,
     /// How many of those reads are the regex match of a capture, `index` or `length` read.
     match_reads: HashMap<&'a str, usize>,
+    /// Array-method callbacks in this body, not nested in other callbacks or closures.
+    callbacks: Vec<&'a crate::ir::Callback>,
+    /// How many callback bodies enclose the walk.
+    callback_depth: usize,
 }
 
 /// How many times a body reads each local as a value, and how many of those reads only take
@@ -67,6 +71,37 @@ pub(crate) fn read_counts(body: &[Stmt]) -> (HashMap<&str, usize>, HashMap<&str,
     let mut effects = Effects::default();
     effects.statements(body);
     (effects.reads, effects.match_reads)
+}
+
+/// The closure and array-method callback bodies an expression contains (outside other such
+/// bodies), each with the names its parameters bind.
+pub(crate) fn expression_bodies(expr: &Expr) -> Vec<(Vec<&str>, &[Stmt])> {
+    let mut effects = Effects::default();
+    effects.expression(expr);
+    let closures = effects
+        .closures
+        .into_iter()
+        .filter_map(|(_, closure)| match closure {
+            Expr::Closure { params, body, .. } => Some((
+                params.iter().map(|param| param.name.as_str()).collect(),
+                body.as_slice(),
+            )),
+            _ => None,
+        });
+    let callbacks = effects.callbacks.into_iter().map(|callback| {
+        let names = [
+            &callback.accumulator,
+            &callback.element,
+            &callback.index,
+            &callback.other,
+        ]
+        .into_iter()
+        .flatten()
+        .map(String::as_str)
+        .collect();
+        (names, callback.body.as_slice())
+    });
+    closures.chain(callbacks).collect()
 }
 
 /// Every name used inside an expression's closures, callbacks and other nested bodies.
@@ -487,7 +522,12 @@ impl<'a> Effects<'a> {
             self.names.insert(name);
             self.nested.insert(name);
         }
+        if self.callback_depth == 0 {
+            self.callbacks.push(callback);
+        }
+        self.callback_depth += 1;
         self.statements(&callback.body);
+        self.callback_depth -= 1;
         let mut inner = self.nested();
         inner.statements(&callback.body);
         self.nested.extend(inner.names);
