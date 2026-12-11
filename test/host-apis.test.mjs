@@ -93,6 +93,30 @@ export function uncaught(): string {
   assert.equal(space.exists('generated.deps.toml'), false);
 });
 
+// console.log and console.error write what Node's util.format makes of strings and undefined.
+test('console output formats strings and undefined like Node', async t => {
+  await matchesNode(t, `
+function maybe(flag: boolean): string | undefined {
+  return flag ? 'set' : undefined;
+}
+export function main(): string {
+  const long = 'x'.repeat(90) + '\\n' + 'y'.repeat(10);
+  console.log('plain %s text');
+  console.log('%s and %s', 'one', maybe(false), 'extra', maybe(true));
+  console.log('%d|%i|%f|%j|%c|%%|%z', '-0', '12.5px', '1e3x', 'q"\\u0001', 'css');
+  console.log('%o %O', "it's", 'both \\' and "');
+  console.log('%O', long);
+  console.log('%O', 'a\\'b"c\`\\ud800\\u007f');
+  console.info('no specifiers', 'here', undefined);
+  console.debug('100%% %s', 'sure', 'and %s left');
+  console.log('%s');
+  console.error('to stderr %s', 'only');
+  console.warn('also stderr');
+  return 'done';
+}
+`);
+});
+
 test('structuredClone copies clonable values exactly', async t => {
   await matchesNode(t, `
 interface Point { readonly x: number; readonly y: number; readonly tags: readonly string[] }

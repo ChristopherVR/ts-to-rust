@@ -1471,6 +1471,7 @@ impl<'m> Emitter<'m> {
                 ty,
                 mutable,
                 value,
+                ..
             } if ty.signature().is_some() => {
                 self.function_let(name, *ty, *mutable, value, scope, depth)?
             }
@@ -1479,6 +1480,7 @@ impl<'m> Emitter<'m> {
                 ty,
                 mutable,
                 value,
+                placeholder,
             } => {
                 let unread = self.unread_let.replace(false);
                 if *ty == Scalar::F64
@@ -1526,14 +1528,15 @@ impl<'m> Emitter<'m> {
                 let value_assigned = self.value_assigned.contains(name.as_str());
                 let name = self.emitted_name(name, scope);
                 // A JavaScript binding starts as `undefined`, which an assignment may replace
-                // before anything reads it (a hoisted `var`); so may an assignment used as a
-                // value.
-                let allow =
-                    if *mutable && (matches!(value, Expr::Undefined { .. }) || value_assigned) {
-                        "#[allow(unused_assignments)] "
-                    } else {
-                        ""
-                    };
+                // before anything reads it (a hoisted `var`, or a placeholder); so may an
+                // assignment used as a value.
+                let allow = if *mutable
+                    && (matches!(value, Expr::Undefined { .. }) || value_assigned || *placeholder)
+                {
+                    "#[allow(unused_assignments)] "
+                } else {
+                    ""
+                };
                 self.line(
                     depth,
                     &format!("{allow}let {qualifier}{name}: {ty} = {expr};"),
@@ -4790,6 +4793,7 @@ impl<'m> Emitter<'m> {
                     T::Upper | T::Lower => &["change_case", "text_vec"],
                     T::LocaleUpper | T::LocaleLower => &["locale_case", "change_case", "text_vec"],
                     T::Substring => &["substring", "text_clamped", "text_integer", "text_vec"],
+                    T::Substr => &["substr", "text_integer", "text_vec"],
                     T::PadStart | T::PadEnd => &["pad", "text_integer", "text_vec"],
                     T::Repeat => &["repeat", "text_integer", "text_vec"],
                     T::LastIndexOf => &["last_index_of", "text_clamped", "text_integer"],
@@ -4848,6 +4852,14 @@ impl<'m> Emitter<'m> {
                     T::Lower => (Scalar::Text, format!("change_case({view}, false)")),
                     T::LocaleUpper => (Scalar::Text, format!("locale_case({view}, true)")),
                     T::LocaleLower => (Scalar::Text, format!("locale_case({view}, false)")),
+                    T::Substr => (
+                        Scalar::Text,
+                        format!(
+                            "substr({view}, {}, {})",
+                            number(0, "0.0_f64")?,
+                            number(1, "::core::primitive::f64::INFINITY")?
+                        ),
+                    ),
                     T::Substring => (
                         Scalar::Text,
                         format!(
@@ -6002,6 +6014,26 @@ impl<'m> Emitter<'m> {
             }
             Expr::OptionalChain { input, name, then } => {
                 self.optional_chain(input, name, then, scope)?
+            }
+            Expr::Bind { name, value, then } => {
+                let value = self.owned_value(value, scope)?;
+                let mut inner = scope.clone();
+                inner.enter();
+                self.bind_local(
+                    &mut inner,
+                    name,
+                    Local {
+                        ty: value.ty,
+                        mutable: false,
+                        borrowed: false,
+                    },
+                )?;
+                let emitted = self.emitted_name(name, &inner).to_owned();
+                let then = self.expression(then, &inner)?;
+                (
+                    then.ty,
+                    format!("{{ let {emitted} = {}; {} }}", value.rust, then.rust),
+                )
             }
             Expr::ObjNew { class, fields } => self.object_new(class, fields, scope)?,
             Expr::Load { target } => self.load(target, scope)?,

@@ -401,6 +401,20 @@ mod __tsr_text_ops {
     }
 
     // @end-helper
+    // @helper substr
+    /// `substr(start, length)` (Annex B): a negative start counts from the end.
+    pub(super) fn substr(text: &[u16], start: f64, length: f64) -> Vec<u16> {
+        let size = text.len() as f64;
+        let start = integer(start);
+        let start = if start < 0.0 { (size + start).max(0.0) } else { start.min(size) };
+        let end = (start + integer(length).clamp(0.0, size)).min(size);
+        if start >= end {
+            return Vec::new();
+        }
+        text[start as usize..end as usize].to_vec()
+    }
+
+    // @end-helper
     // @helper pad
     /// `padStart` / `padEnd`: the fill repeats and is cut to the missing length.
     pub(super) fn pad(text: &[u16], length: f64, fill: &[u16], start: bool) -> Vec<u16> {

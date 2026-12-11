@@ -572,6 +572,33 @@ export function createHost(ctx) {
     return [{ kind: 'hostupdate', op: 'getRandomValues', name: target.local.name, args: [crypto] }];
   }
 
+  // `console.log(...)` (also `info` and `debug`) or `console.error(...)` (also `warn`) as a
+  // statement, of a first string and further strings or `undefined`: one line, as Node.js's
+  // `util.format` writes it (see native/src/host/console.rs).
+  const CONSOLE = { log: 'log', info: 'log', debug: 'log', error: 'error', warn: 'error' };
+  function statement(node, locals) {
+    node = strip(node);
+    if (!ts.isCallExpression(node) || node.questionDotToken || !ts.isPropertyAccessExpression(node.expression)) return undefined;
+    const target = node.expression;
+    const owner = strip(target.expression);
+    if (target.questionDotToken || !ts.isIdentifier(owner) || owner.text !== 'console'
+        || !libraryDeclared(checker.getSymbolAtLocation(owner))) return undefined;
+    const function_ = Object.hasOwn(CONSOLE, target.name.text) && CONSOLE[target.name.text];
+    if (!function_) fail(target, `console.${target.name.text} is unsupported; use console.log or console.error`);
+    if (!node.arguments.length || node.arguments.some(ts.isSpreadElement)) fail(node, 'console output takes a first string and no spread arguments');
+    const args = node.arguments.map((arg, index) => {
+      const value = ctx.expression(strip(arg), locals);
+      if (index === 0) {
+        if (value.type !== 'text') fail(arg, 'console output needs a string first argument');
+        return value.ir;
+      }
+      if (value.type === 'text' || value.type === 'optionaltext') return value.ir;
+      if (value.type === 'undefined') return ctx.coerce(value, 'optionaltext', arg);
+      fail(arg, 'console output supports strings and undefined; convert other values with String()');
+    });
+    return [{ kind: 'expr', value: { kind: 'host', op: 'console.' + function_, args } }];
+  }
+
   // `new DOMException(message?, name?)` with a literal name: the error's name and message, or
   // undefined for another expression.
   function domException(node, locals) {
@@ -587,5 +614,5 @@ export function createHost(ctx) {
     return { name: 'DOMException:' + (name ? name.text : 'Error'), message };
   }
 
-  return { domException, optionalCall, typeofPath, memberTypeof, truthy, valueType, expression, update, randomFillTarget, literalEncoding, decodeSingleByte };
+  return { domException, optionalCall, typeofPath, memberTypeof, truthy, valueType, expression, update, statement, randomFillTarget, literalEncoding, decodeSingleByte };
 }

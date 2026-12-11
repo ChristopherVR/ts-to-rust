@@ -40,8 +40,10 @@ function workspace(t, packages) {
     }
   }
   writeFileSync(join(root, 'tsconfig.json'), TSCONFIG);
+  // Compiling xmldom (inference of the whole package, then lowering most of its parser) takes
+  // over two minutes on slower machines.
   const run = (command, args) => {
-    const result = spawnSync(command, args, { cwd: root, encoding: 'utf8', timeout: 120_000, windowsHide: true });
+    const result = spawnSync(command, args, { cwd: root, encoding: 'utf8', timeout: 300_000, windowsHide: true });
     assert.ifError(result.error);
     return result;
   };
@@ -1833,6 +1835,83 @@ test('locals reassigned between module tables match JavaScript', async t => {
   } }], "import { decode } from 'tables';\nexport function main(): string { return decode(false, ['amp', 'nbsp', 'lt']) + '|' + decode(true, ['amp', 'nbsp', 'copy', 'x']); }\n", ['--compile-package', 'tables']);
 });
 
+// What xmldom's DOMParser needs around its parse loop: a local given one module table or
+// another through a namespace, `||` of a method call, `(x = value)` as an argument, `{}` or
+// undefined by context, a method as a truth value, nested functions used before they are
+// declared, hoisted and redeclared vars, a parameter shadowing an outer name, substr, and a
+// string pattern replaced by a string with `$` patterns.
+test('constructs around xmldom\'s parse loop match JavaScript', async t => {
+  await matchesNode(t, [{ blk: {
+    'package.json': JSON.stringify({ name: 'blk', version: '1.0.0', main: 'index.js', types: 'index.d.ts' }),
+    'index.d.ts': "export function run(text: string, rich: boolean, withPlace: boolean): string;",
+    'tables.js': [
+      "'use strict';",
+      "exports.PLAIN = { amp: '&', lt: '<' };",
+      "exports.RICH = { amp: '&', lt: '<', copy: 'C' };",
+    ].join('\n'),
+    'index.js': [
+      "'use strict';",
+      "var tables = require('./tables');",
+      "",
+      "function Store() {",
+      "\tthis.items = Object.create(null);",
+      "}",
+      "Store.prototype.get = function (key) {",
+      "\treturn this.items[key];",
+      "};",
+      "Store.prototype.describe = function () {",
+      "\treturn 'store';",
+      "};",
+      "function copyInto(from, to) {",
+      "\tto.items.first = from.items.first || 'none';",
+      "\treturn to;",
+      "}",
+      "function run(text, rich, withPlace) {",
+      "\tvar store = new Store();",
+      "\tstore.items.first = text.substr(1, 3);",
+      "\tvar table = tables.PLAIN;",
+      "\tif (rich) {",
+      "\t\ttable = tables.RICH;",
+      "\t}",
+      "\tvar out = [];",
+      "\tvar place = withPlace ? {} : undefined;",
+      "\tif (place) {",
+      "\t\tplace.seen = 1;",
+      "\t}",
+      "\tvar fallback = store.get('missing') || null;",
+      "\tvar named = store.get('first') || null;",
+      "\tvar moved = copyInto(store, (store = new Store()));",
+      "\tout.push(String(fallback), String(named), moved.items.first, String(store.items.first));",
+      "\tfunction note(end) {",
+      "\t\tif (end > count) {",
+      "\t\t\tout.push(read(end) + ':' + table.copy);",
+      "\t\t\tcount = end;",
+      "\t\t}",
+      "\t}",
+      "\tfunction read(at) {",
+      "\t\tat -= 1;",
+      "\t\treturn text.substr(-at) + '|' + text.substr(at, 2);",
+      "\t}",
+      "\tvar count = 0;",
+      "\tif (store && store.describe) {",
+      "\t\tout.push(store.describe());",
+      "\t\tnote(3);",
+      "\t}",
+      "\tplace && note(5);",
+      "\tnote(text.length);",
+      "\tfor (var i = 0; i < 2; i++) {",
+      "\t\tout.push(String(i));",
+      "\t}",
+      "\tvar i = i * 10;",
+      "\tvar replaced = text.replace('b', '$&$$').replace('x', '0x');",
+      "\tout.push(replaced, String(count), String(i));",
+      "\treturn out.join(',');",
+      "}",
+      "exports.run = run;",
+    ].join('\n'),
+  } }], "import { run } from 'blk';\nexport function main(): string { return run('abcxdef', true, false) + ' ' + run('xbz', false, true); }\n", ['--compile-package', 'blk']);
+});
+
 // A property every class sets to its own constant tells the classes apart: comparing it
 // narrows to the matching classes (`item.kind === LEAF` also tests `instanceof`, and a guard
 // function testing it is a type predicate). Calls of function values drop arguments no
@@ -1907,16 +1986,16 @@ test('properties telling classes apart and calls of function values match JavaSc
 // The goal: a program building a DOM with @xmldom/xmldom, compiled together with the
 // unmodified package source as installed, prints what Node prints with the real package.
 // The goal: DOMParser, compiled from xmldom's own source, parses OOXML parts exactly like Node.
-// Until every construct it needs compiles, it fails closed (now at the type check of the
-// lowered package: values inference leaves possibly undefined); once it compiles, the Rust
-// must print what Node prints.
+// Until every construct it needs compiles, it fails closed (now at the line pattern of the SAX
+// parser's locator, a global regular expression whose exec depends on lastIndex); once it
+// compiles, the Rust must print what Node prints.
 test('xmldom DOMParser parses and serializes OOXML parts like Node', async t => {
   const source = readFileSync(join(fixtures, '..', 'xmldom-parts', 'entry.ts'), 'utf8');
   const { write, compile } = workspace(t, [{ installed: '@xmldom/xmldom' }]);
   write('entry.ts', source);
   const result = compile('--compile-package', '@xmldom/xmldom');
   if (result.status !== 0) {
-    assert.match(result.stderr, /xmldom[\\/]lib[\\/]dom-parser\.js:228:\d+: an array, dictionary, Map or Set local must own a fresh literal/u);
+    assert.match(result.stderr, /xmldom[\\/]lib[\\/]sax\.js:107:\d+: exec on a shared global or sticky regex depends on its lastIndex state/u);
     return;
   }
   await matchesNode(t, [{ installed: '@xmldom/xmldom' }], source, ['--compile-package', '@xmldom/xmldom']);

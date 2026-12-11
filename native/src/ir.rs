@@ -202,6 +202,8 @@ pub(crate) enum TextOp {
     LocaleUpper,
     LocaleLower,
     Substring,
+    /// `substr(start, length)` (Annex B).
+    Substr,
     PadStart,
     PadEnd,
     Repeat,
@@ -1090,6 +1092,12 @@ pub(crate) enum Expr {
         name: String,
         then: Box<Expr>,
     },
+    /// `then` with `value`, evaluated once, bound to the local `name`.
+    Bind {
+        name: String,
+        value: Box<Expr>,
+        then: Box<Expr>,
+    },
     /// The missing value of `return;` in a function returning nothing.
     Void,
     /// `Symbol()`: a new symbol, unequal to every other.
@@ -1601,6 +1609,10 @@ pub(crate) enum Stmt {
         ty: Scalar,
         mutable: bool,
         value: Expr,
+        /// The value is a placeholder no read observes (`let x!: T`): an assignment always
+        /// replaces it first.
+        #[serde(default)]
+        placeholder: bool,
     },
     Assign {
         name: String,

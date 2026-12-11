@@ -481,14 +481,15 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
   function bindLocal(node, value, locals) {
     const symbol = checker.getSymbolAtLocation(node);
     // Locals are not public API, so a Rust keyword (`box`, `type`, ...) gains a trailing `_`.
-    const name = (ts.isIdentifier(node) && RESERVED.has(node.text) && node.text !== '_' ? node.text + '_' : nameOf(node))
+    const base = (ts.isIdentifier(node) && RESERVED.has(node.text) && node.text !== '_' ? node.text + '_' : nameOf(node))
       + inlineSuffix;
-    if (!symbol || locals.has(symbol)) fail(node, 'duplicate or unresolved binding: ' + name);
-    // Rust can interpret a local binding as a same-named module constant pattern.
-    if ([...symbols.values(), ...locals.values()].some(candidate => candidate.name === name)
-        || [...funcs.values()].some(candidate => candidate.name === name && usesFunction(candidate))) {
-      fail(node, 'shadowed binding: ' + name);
-    }
+    if (!symbol || locals.has(symbol)) fail(node, 'duplicate or unresolved binding: ' + base);
+    // A name another local, a module constant (which Rust can read as a pattern) or a function
+    // the code uses already has: the local takes a numbered name.
+    const taken = candidate => [...symbols.values(), ...locals.values()].some(other => other.name === candidate)
+      || [...funcs.values()].some(other => other.name === candidate && usesFunction(other));
+    let name = base;
+    for (let index = 1; taken(name); index++) name = `${base}_${index}`;
     const binding = { name, ...value };
     locals.set(symbol, binding);
     if (value.type === DYN) dynamic.mark(symbol);
@@ -1065,6 +1066,8 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
       const copy = { kind: 'typednew', type: 'typed<u8>', source: value.ir };
       return target === 'typed<u8>' ? copy : { kind: 'some', value: copy };
     }
+    // A value set into an optional `T | null | undefined` (`x?: T | null`): it is set.
+    if (nullishOf(definedOf(target) ?? '')) return { kind: 'some', value: toNullish(value, definedOf(target), node) };
     fail(node, `expected ${target}, got ${value.type === 'undefined' ? 'undefined' : value.type}`
       + uncheckedHint(node, definedOf(value.type) === target));
   }
@@ -1525,7 +1528,7 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
     if (ts.isCallExpression(node) && !q(node) && ts.isPropertyAccessExpression(node.expression) && !q(node.expression)
         && ['map', 'filter', 'flatMap', 'slice', 'join', 'some', 'every', 'find', 'findIndex', 'reduce', 'toLowerCase',
           'toUpperCase', 'trim', 'split', 'concat', 'replace', 'replaceAll', 'trimStart', 'trimEnd', 'padStart', 'padEnd',
-          'repeat', 'substring'].includes(node.expression.name.text)) {
+          'repeat', 'substring', 'substr'].includes(node.expression.name.text)) {
       validateData(node.expression.expression);
       return node.arguments.forEach(validateData);
     }
@@ -1608,6 +1611,7 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
 
   // Syntactically side-effect free: literals, reads, and operators over them.
   function isPure(node) {
+    if (chainValues.has(node)) return true;
     node = stripAssertions(node);
     if (ts.isIdentifier(node) || ts.isLiteralExpression(node) || node.kind === K.TrueKeyword
         || node.kind === K.FalseKeyword || node.kind === K.NullKeyword) return true;
@@ -3220,6 +3224,17 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
           return { type, ir: { kind: 'choose', and: false, left: left.ir, right: coerce(right, type, node.right) } };
         }
       }
+      // `a || b` of any other possibly empty `a`: `a` evaluated once, then as below.
+      if (operator === K.BarBarToken && !isPure(node.left) && (definedOf(left.type) || nullishOf(left.type))) {
+        const name = '__tsr_or' + chainCount++;
+        chainValues.set(node.left, { type: left.type, ir: { kind: 'variable', name } });
+        try {
+          const then = expression(node, locals);
+          return { type: then.type, ir: { kind: 'bind', name, value: left.ir, then: then.ir } };
+        } finally {
+          chainValues.delete(node.left);
+        }
+      }
       // `a || b` of a pure, possibly empty `a`: `a` when it is truthy (then defined), else `b`.
       if (operator === K.BarBarToken && isPure(node.left) && (definedOf(left.type) || nullishOf(left.type))) {
         let type = valueType(checker.getTypeAtLocation(node));
@@ -3961,6 +3976,17 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
       return coerce(args[index], type, argument);
     });
     checkClosureArguments(node, args, locals);
+    // `f(x, (x = value))`: the earlier argument passes the old value, as a copy (a borrow of the
+    // local could not outlive the assignment).
+    ir.forEach((value, index) => {
+      if (value?.kind !== 'assignvalue') return;
+      for (let earlier = 0; earlier < index; earlier++) {
+        if (ir[earlier]?.kind === 'variable' && ir[earlier].name === value.name) {
+          const name = '__tsr_old' + chainCount++;
+          ir[earlier] = { kind: 'bind', name, value: ir[earlier], then: { kind: 'variable', name } };
+        }
+      }
+    });
     return ir;
   }
 
@@ -5341,6 +5367,7 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
       fail(fnNode, 'a closure for a function type whose functions change a parameter is unsupported; use a module function');
     }
     const scope = new Map(locals);
+    const rebound = [];
     const params = signature.params.map((paramType, index) => {
       if (paramType.startsWith('mut<')) {
         const param = fnNode.parameters[index];
@@ -5359,7 +5386,14 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
       }
       const declared = valueType(checker.getTypeAtLocation(param.name));
       if (declared !== paramType) fail(param, `closure parameter has type ${declared ?? 'unsupported'}, expected ${paramType}`);
-      const binding = bindLocal(param.name, { type: paramType, mutable: false, parameter: true }, scope);
+      // A parameter the body assigns (`code -= 0x10000`) is a mutable local copy of the argument.
+      const assigned = !isCollection(paramType) && !hasFn(paramType) && ts.isBlock(fnNode.body)
+        && parameterAssigned(fnNode.body, checker.getSymbolAtLocation(param.name));
+      const binding = bindLocal(param.name, { type: paramType, mutable: assigned, ...(assigned ? {} : { parameter: true }) }, scope);
+      if (assigned) {
+        rebound.push({ kind: 'let', name: binding.name, type: paramType, mutable: true, value: { kind: 'variable', name: `__tsr_in_${binding.name}` } });
+        return { name: `__tsr_in_${binding.name}` };
+      }
       return { name: binding.name };
     });
     const captures = closureCaptures(fnNode, locals);
@@ -5379,7 +5413,7 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
         // copies of what it captures).
         body = promises.asyncCallback(fnNode, scope, locals, result);
       } else if (ts.isBlock(fnNode.body)) {
-        body = lowerList(fnNode.body.statements, scope, result);
+        body = [...rebound, ...lowerList(fnNode.body.statements, scope, result)];
         if (result === 'void' && body.at(-1)?.kind === 'return') body.pop();
       } else if (result === 'void') {
         body = updateIr(fnNode.body, scope);
@@ -5416,9 +5450,12 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
       if (ts.isIdentifier(node) && node !== nameNode && referenced(node) === symbol) references.push(node);
       ts.forEachChild(node, scan);
     })(currentFunction);
+    // Declarations lowered after this one although they come first (see hoistDeclarations).
+    const earlier = [...(usedEarlier.get(fnNode) ?? [])];
+    const inEarlier = node => earlier.some(user => node.pos >= user.pos && node.end <= user.end);
     for (const reference of references) {
       if (reference.pos >= fnNode.pos && reference.end <= fnNode.end) fail(reference, 'a closure cannot call itself (recursion is unsupported)');
-      if (reference.pos < fnNode.pos) fail(reference, 'a nested function must be declared before it is used');
+      if (reference.pos < fnNode.pos && !inEarlier(reference)) fail(reference, 'a nested function must be declared before it is used');
     }
     const type = valueType(checker.getTypeAtLocation(nameNode));
     if (!fnOf(type)) fail(nameNode, 'unsupported function type: ' + typeName(checker.getTypeAtLocation(nameNode)));
@@ -5440,7 +5477,7 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
     const name = nameOf(nameNode);
     (function scan(node) {
       if (node === fnNode) return;
-      if (ts.isIdentifier(node) && node.pos >= fnNode.end && node.end <= end) {
+      if (ts.isIdentifier(node) && (node.pos >= fnNode.end && node.end <= end || inEarlier(node))) {
         const captured = referenced(node);
         const local = captured && locals.get(captured);
         if (local && captures.writes.has(captured)) {
@@ -5453,6 +5490,7 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
       ts.forEachChild(node, scan);
     })(currentFunction);
     closureRegions.push({ start: fnNode.end, end, reads: captures.reads });
+    for (const user of earlier) closureRegions.push({ start: user.pos, end: user.end, reads: captures.reads });
     const passed = references.some(reference => {
       let node = reference;
       while (ts.isParenthesizedExpression(node.parent)) node = node.parent;
@@ -5747,7 +5785,7 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
     const search = { includes: 'includes', startsWith: 'startswith', endsWith: 'endswith', indexOf: 'indexof' };
     const ops = { trim: ['trim', []], trimStart: ['trimstart', []], trimEnd: ['trimend', []],
       toUpperCase: ['upper', []], toLowerCase: ['lower', []], substring: ['substring', ['f64', 'f64']],
-      padStart: ['padstart', ['f64', 'text']], padEnd: ['padend', ['f64', 'text']], repeat: ['repeat', ['f64']],
+      substr: ['substr', ['f64', 'f64']], padStart: ['padstart', ['f64', 'text']], padEnd: ['padend', ['f64', 'text']], repeat: ['repeat', ['f64']],
       lastIndexOf: ['lastindexof', ['text', 'f64']], split: ['split', ['text', 'f64']],
       localeCompare: ['localecompare', ['text']], at: ['at', ['f64']] };
     if (search[name]) {
@@ -6552,6 +6590,9 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
     // A pure read of a function value (always truthy) or of a value only ever `undefined` or
     // `null` (always falsy) is a constant.
     if (isPure(node)) {
+      // A method of a compiled class always exists (`impl.createDocumentType` as a test).
+      if (ts.isPropertyAccessExpression(node) && !q(node) && node.expression.kind !== K.SuperKeyword
+          && memberAt(node)?.kind === 'method') return { type: 'bool', ir: TRUE };
       const type = valueType(checker.getTypeAtLocation(node));
       if (type && hasFn(type) && !definedOf(type)) return { type: 'bool', ir: TRUE };
       // Objects (class instances, records and collections) are always truthy.
@@ -7009,6 +7050,19 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
         if (!type || isCollection(definedOf(type) ?? type) || hasFn(type) || type === 'bytes' || type === 'dataview') {
           fail(decl, 'a local without an initializer must have a supported value type: ' + typeName(checked));
         }
+        // `let x!: T` of a number, string or boolean in a lowered JavaScript package: assigned
+        // before every read (the package lowering proved it), so it starts with a placeholder no
+        // read observes. (Written in TypeScript, the assertion is not trusted.)
+        const placeholder = decl.exclamationToken && originOf(decl.getSourceFile(), decl.getStart()) && { f64: { kind: 'literal', type: 'f64', value: '0' },
+          text: { kind: 'textliteral', units: [] }, bool: { kind: 'literal', type: 'bool', value: 'false' } }[type];
+        if (isCell(checker.getSymbolAtLocation(decl.name)) && placeholder && cellable(type)) {
+          const local = bindLocal(decl.name, { type, mutable: false, cell: true }, locals);
+          return [{ kind: 'let', name: local.name, type: `cell<${type}>`, mutable: false, value: { kind: 'cellnew', value: placeholder } }];
+        }
+        if (placeholder) {
+          const local = bindLocal(decl.name, { type, mutable: true }, locals);
+          return [{ kind: 'let', name: local.name, type, mutable: true, value: placeholder, placeholder: true }];
+        }
         if (isCell(checker.getSymbolAtLocation(decl.name))) {
           if (!definedOf(type) || !cellable(type)) fail(decl, 'a local shared with a closure needs an initial value and a plain type');
           const local = bindLocal(decl.name, { type, mutable: false, cell: true }, locals);
@@ -7433,6 +7487,8 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
       return [{ kind: 'if', test: { kind: 'isundefined', value: callee.ir, negate: true },
         yes: [{ kind: 'expr', value: { kind: owned ? 'callfunc' : 'invoke', callee: { kind: 'unwrap', value: callee.ir }, args } }] }];
     }
+    const output = ts.isCallExpression(update) && host.statement(update, locals);
+    if (output) return output;
     if (ts.isCallExpression(update)) {
       // A call for its effect: a function returning nothing, or a result left unused.
       const call = expression(update, locals);
@@ -7485,6 +7541,15 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
     if (local?.reassignable && operatorToken.kind === K.EqualsToken) return collectionAssignment(left, local, right, locals);
     const op = assignment.get(operatorToken.kind);
     if (!op || !local?.mutable) fail(left, 'assignment requires a mutable scalar let binding in this function');
+    // `n = n * k` of a number and a pure `k` is `n *= k` (as Rust's lints want it).
+    const operand = stripParens(right);
+    const compound = op === '=' && local.type === 'f64' && ts.isBinaryExpression(operand)
+      && { [K.PlusToken]: '+=', [K.MinusToken]: '-=', [K.AsteriskToken]: '*=', [K.SlashToken]: '/=' }[operand.operatorToken.kind];
+    if (compound && ts.isIdentifier(stripParens(operand.left)) && checker.getSymbolAtLocation(stripParens(operand.left)) === checker.getSymbolAtLocation(left)
+        && isPure(operand.right)) {
+      const by = expression(operand.right, locals);
+      if (by.type === 'f64') return [{ kind: 'assign', name: local.name, op: compound, value: by.ir }];
+    }
     const expr = expression(right, locals);
     if (op === '=') return [{ kind: 'assign', name: local.name, op, value: coerce(expr, local.type, right) }];
     if (expr.type !== local.type || local.type !== 'f64' && !(op === '+=' && local.type === 'text')) {
@@ -7778,8 +7843,56 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
 
   // Lower a statement list, stopping after a statement that always leaves it: what follows
   // is unreachable (a decided typeof test can make it so) and may be mistyped for this instance.
+  // A nested function declaration used before it is declared only inside earlier function
+  // declarations of the same block (JavaScript hoists them) is lowered first: moved before the
+  // earliest of them when only function declarations lie between, or else those declarations
+  // move after it when nothing between refers to them. `usedEarlier` maps it to them.
+  const usedEarlier = new Map();
+  function hoistDeclarations(statements) {
+    const order = [...statements];
+    const declared = order.filter(statement => ts.isFunctionDeclaration(statement) && statement.name && statement.body);
+    for (const fn of declared) {
+      const symbol = checker.getSymbolAtLocation(fn.name);
+      const users = new Set();
+      let plain = false;
+      (function scan(node) {
+        if (ts.isIdentifier(node) && node !== fn.name && node.pos < fn.pos && referenced(node) === symbol) {
+          const user = declared.find(other => other !== fn && node.pos >= other.pos && node.end <= other.end);
+          if (user) users.add(user);
+          else plain = true;
+        }
+        ts.forEachChild(node, scan);
+      })(currentFunction);
+      if (plain || !users.size) continue;
+      const first = Math.min(...[...users].map(user => order.indexOf(user)));
+      if (first < 0 || first > order.indexOf(fn)) continue;
+      if (!order.slice(first, order.indexOf(fn)).some(statement => !ts.isFunctionDeclaration(statement))) {
+        order.splice(order.indexOf(fn), 1);
+        order.splice(first, 0, fn);
+        usedEarlier.set(fn, users);
+        continue;
+      }
+      // The users move after it: nothing before it may refer to them (besides themselves).
+      const userSymbols = new Set([...users].map(user => checker.getSymbolAtLocation(user.name)));
+      let blocked = false;
+      (function scan(node) {
+        if (blocked || [...users].some(user => node === user)) return;
+        if (ts.isIdentifier(node) && node.pos < fn.pos && userSymbols.has(referenced(node))
+            && ![...users].some(user => node === user.name)) blocked = true;
+        ts.forEachChild(node, scan);
+      })(currentFunction);
+      if (blocked) continue;
+      const moved = order.filter(statement => users.has(statement));
+      for (const user of moved) order.splice(order.indexOf(user), 1);
+      order.splice(order.indexOf(fn) + 1, 0, ...moved);
+      usedEarlier.set(fn, users);
+    }
+    return order;
+  }
+
   function lowerList(statements, locals, result, inLoop) {
     const lowered = [];
+    if (currentFunction && statements.some(ts.isFunctionDeclaration)) statements = hoistDeclarations(statements);
     // Writable windows open in this list: the copy each writes back after its last use.
     const windows = [];
     for (const [index, statement] of statements.entries()) {
@@ -9956,13 +10069,16 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
 
   function dataRoot(node) {
     node = stripAssertions(node);
-    while (ts.isNonNullExpression(node) || ts.isParenthesizedExpression(node)
-        || (ts.isElementAccessExpression(node) || ts.isPropertyAccessExpression(node)) && !q(node)) {
+    for (;;) {
+      // A name, or a member of a namespace import (`entities.XML_ENTITIES`).
+      const symbol = (ts.isIdentifier(node) || ts.isPropertyAccessExpression(node)) && targetSymbol(node);
+      const binding = symbol && symbols.get(symbol);
+      // Module state changes: it is not data a copy can stand for.
+      if (binding || ts.isIdentifier(node)) return Boolean(binding?.data && !binding.state);
+      if (!(ts.isNonNullExpression(node) || ts.isParenthesizedExpression(node)
+          || (ts.isElementAccessExpression(node) || ts.isPropertyAccessExpression(node)) && !q(node))) return false;
       node = node.expression;
     }
-    const binding = ts.isIdentifier(node) && symbols.get(canonical(checker.getSymbolAtLocation(node)));
-    // Module state changes: it is not data a copy can stand for.
-    return Boolean(binding?.data && !binding.state);
   }
 
   function sharedRead(value) {

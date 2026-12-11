@@ -138,6 +138,7 @@ const ENCODING: &str = "__tsr_host_encoding";
 const TIME: &str = "__tsr_host_time";
 const FS: &str = "__tsr_host_fs";
 const ABORT: &str = "__tsr_host_abort";
+const CONSOLE: &str = "__tsr_host_console";
 /// The event loop (native/src/async_runtime.rs), embedded with promises.
 const ASYNC: &str = "__tsr_async";
 
@@ -153,6 +154,7 @@ const MODULES: &[(&str, &str, &[FragmentCrates])] = &[
     (TIME, include_str!("../host/time.rs"), &[]),
     (FS, include_str!("../host/fs.rs"), &[]),
     (ABORT, include_str!("../host/abort.rs"), &[]),
+    (CONSOLE, include_str!("../host/console.rs"), &[]),
     (
         CRYPTO,
         include_str!("../host/crypto.rs"),
@@ -770,6 +772,9 @@ impl Emitter<'_> {
         if name == "structuredClone" {
             return self.structured_clone(args, scope);
         }
+        if let Some(function) = name.strip_prefix("console.") {
+            return self.console(function, args, scope);
+        }
         let Some(op) = op(name) else {
             return invalid(format!("unknown host operation {name}"));
         };
@@ -823,6 +828,52 @@ impl Emitter<'_> {
             } else {
                 call
             },
+        ))
+    }
+
+    /// `console.log` or `console.error` of a string and further strings or `undefined`.
+    fn console(&self, function: &str, args: &[Expr], scope: &Scopes) -> Result<(Scalar, String)> {
+        if !matches!(function, "log" | "error") {
+            return invalid(format!("unknown console function {function}"));
+        }
+        let Some((first, rest)) = args.split_first() else {
+            return invalid("console output takes a first string");
+        };
+        self.host_module(CONSOLE)?;
+        // The runtime formats with the program's own number and JSON conversions.
+        let text = self.text_module().to_owned();
+        let int = self.int_module().to_owned();
+        if text != "__tsr_text_ops" || int != "__tsr_int_ops" {
+            return invalid(
+                "console output needs the text and number runtimes under their own names",
+            );
+        }
+        self.require_helpers(&[
+            "to_number",
+            "parse_int",
+            "parse_float",
+            "text_space",
+            "text_vec",
+            "json_quote",
+            "number_text",
+        ]);
+        let first = self.host_argument(Param::Text, first, scope)?;
+        let optional = Scalar::optional(Scalar::Text).expect("an optional string");
+        let mut values = Vec::new();
+        for arg in rest {
+            let value = self.owned_value(arg, scope)?;
+            values.push(if value.ty == Scalar::Text {
+                format!("::core::option::Option::Some({})", value.rust)
+            } else {
+                value.expect(optional, "console argument")?
+            });
+        }
+        Ok((
+            Scalar::Void,
+            format!(
+                "self::{CONSOLE}::{function}({first}, &[{}])",
+                values.join(", ")
+            ),
         ))
     }
 

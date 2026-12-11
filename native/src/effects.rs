@@ -535,6 +535,11 @@ impl<'a> Effects<'a> {
                 self.expression(callee);
                 self.expressions(args);
             }
+            Expr::Bind { name, value, then } => {
+                self.names.insert(name);
+                self.expression(value);
+                self.expression(then);
+            }
             Expr::OptionalChain { input, name, then } => {
                 if let Expr::Variable { name: input } = &**input {
                     self.chains.push((name, input));

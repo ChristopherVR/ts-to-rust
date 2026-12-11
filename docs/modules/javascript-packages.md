@@ -276,13 +276,33 @@ Class discriminants and calls (the DOM's `nodeType`):
   a mutable copy of it, as functions do; and `a || b` of an `a` that is always `undefined` (an
   option no caller passes, `options.assign || conventions.assign`) is `b`.
 
-The first remaining blocker is in `DOMParser.prototype.parseFromString` (`dom-parser.js:228`):
-the local `entityMap`, which holds the module's entity tables (`entities.XML_ENTITIES`, then
-`entities.HTML_ENTITIES` for HTML). After it come the grammar's `reg` reading `arguments`
-(`Array.prototype.slice.call(arguments)`; its `this` lowers, see [Step 4](#step-4-lowering))
-for calls that do not fold, the `parseHtmlSpecialContent` raw-text `closeTag` regular
-expression built at run time from a tag name and `console.error` in the default error
-reporter.
+- A `let` collection local given only module data (`var entityMap = entities.XML_ENTITIES`,
+  later `entities.HTML_ENTITIES`; through a namespace import too) that nothing changes holds a
+  copy: the tables never change, so no one can tell.
+- `a || b` of an `a` with effects (`defaultNSMap.get('') || null`) evaluates `a` once into a
+  temporary; a value set into an optional `T | null` field is set; `c ? {} : undefined` takes
+  the type its context declares; a method of a compiled class read as a truth value
+  (`impl && impl.createDocumentType`) is true.
+- `console.log` (`info`, `debug`) and `console.error` (`warn`) of a first string and further
+  strings or `undefined` write the line Node.js's `util.format` makes: the `%s %d %i %f %j %o %O
+  %c %%` specifiers of the first string, and `util.inspect`'s quoting of strings for `%o`/`%O`.
+- `s.substr(start, length)` (Annex B); `s.replace('literal', 'replacement')`, whose `$`
+  patterns mean what they mean for a string pattern.
+- `(x = value)` as a value, of a local that is not a number, collection or function (`_copy(map,
+  (map = Object.create(null)))`): an earlier argument reading `x` passes a copy of the old value.
+- Only the `var`s of a function that cannot be block-scoped (and those declared in the same
+  list, or whose declarations would nest) are hoisted to its top; the others stay `let`s where
+  they are declared. A hoisted primitive a closure reads starts with a placeholder, as inference
+  already types closure reads as seeing assigned values. A nested function used before its
+  declaration only by earlier nested function declarations is lowered before them (JavaScript
+  hoists function declarations). A closure assigning its parameter works on a copy, and a local
+  whose name another binding has takes a numbered Rust name.
+
+The first remaining blocker is in the SAX parser (`sax.js:107`): `position` runs
+`linePattern.exec(source)` on a global regular expression, whose results depend on its
+`lastIndex` state across calls. After it come the `parseHtmlSpecialContent` raw-text `closeTag`
+regular expression built at run time from a tag name, and the grammar's `reg` reading
+`arguments` for calls that do not fold. These need regular expressions as run-time values.
 
 ## Constructs added for xmldom
 

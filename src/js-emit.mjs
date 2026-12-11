@@ -1429,9 +1429,12 @@ export function emitPackage(model, types, rootNames, { errors, memberNames, extr
           const empty = inferred.nullable === 'undefined' || inferred.nullable === 'both';
           // A var proved assigned before every read (where the checker's analysis, which takes
           // any statement of a `try` block to throw, may not see it) starts with a placeholder
-          // no read observes.
-          const placeholder = !empty && types.isProvedAssigned(declaration) ? { number: ' = 0', string: " = ''", boolean: ' = false' }[type] ?? '' : '';
-          return `${declaration.name.text}: ${type}${empty ? ' = undefined' : placeholder}`;
+          // no read observes. So does one a closure reads: inference types its reads as seeing
+          // assigned values (the checker does not analyze closures either).
+          // (`x!: T`, a definite assignment assertion, which the Rust lane gives a placeholder.)
+          const placeholder = !empty && ['number', 'string', 'boolean'].includes(type)
+            && (types.isProvedAssigned(declaration) || closureRead(declaration, node.parent));
+          return `${declaration.name.text}${placeholder ? '!' : ''}: ${type}${empty ? ' = undefined' : ''}`;
         });
         const at = node.getStart(source) + 1;
         edits.push({ pos: at, end: at, text: ` let ${declared.join(', ')};`, after: true });
@@ -1948,6 +1951,22 @@ export function emitPackage(model, types, rootNames, { errors, memberNames, extr
   // Why a `var` cannot become a block-scoped `let`/`const` in place: a use outside the block
   // that declares it, or a loop variable captured by a closure (each iteration would get its
   // own binding).
+  // The block a `var` declaration list would be scoped to as `let`.
+  function varScope(declarationList) {
+    const parent = declarationList.parent;
+    if (ts.isForStatement(parent) || ts.isForInStatement(parent) || ts.isForOfStatement(parent)) return parent;
+    if (ts.isCaseClause(parent.parent) || ts.isDefaultClause(parent.parent)) return parent.parent.parent;
+    return parent.parent;
+  }
+
+  // Whether two declarations of a `var` would be block-scoped to the same or nested blocks
+  // (one `let` would shadow or redeclare the other).
+  function overlappingVar(symbol) {
+    const scopes = symbol.declarations.filter(ts.isVariableDeclaration).map(decl => varScope(decl.parent));
+    return scopes.some((scope, index) => scopes.some((other, at) => at !== index
+      && other.pos <= scope.pos && scope.end <= other.end));
+  }
+
   function varProblem(symbol, fn) {
     const source = fn.getSourceFile();
     const scopeOf = declarationList => {
@@ -1980,28 +1999,65 @@ export function emitPackage(model, types, rootNames, { errors, memberNames, extr
     return problem;
   }
 
-  // The `var`s of a function, when one of them cannot become block-scoped: then every `var`
-  // of the function is declared with `let` at the top of its body, as JavaScript hoists it,
-  // and each declaration becomes an assignment.
+  // The `var`s of a function that cannot become block-scoped: each is declared with `let` at
+  // the top of its body, as JavaScript hoists it, and its declarations become assignments. A
+  // declaration list naming one of them is hoisted whole; the other `var`s stay in place, where
+  // a block-scoped `let` behaves as the `var` does.
   function hoistedVars(fn) {
     if (hoistedCache.has(fn)) return hoistedCache.get(fn);
     const found = new Map();
+    const lists = [];
     (function visit(node) {
       if (node !== fn && isFunctionNode(node)) return;
       if (ts.isVariableDeclarationList(node) && !(node.flags & ts.NodeFlags.BlockScoped)) {
+        const symbols = [];
         for (const declaration of node.declarations) {
           if (!ts.isIdentifier(declaration.name)) continue;
           const symbol = checker.getSymbolAtLocation(declaration.name);
           // `var x` redeclaring a parameter is the parameter.
           if (symbol?.declarations?.some(ts.isParameter)) continue;
           if (!found.has(symbol)) found.set(symbol, declaration);
+          symbols.push(symbol);
         }
+        lists.push(symbols);
       }
       ts.forEachChild(node, visit);
     })(fn);
-    const hoist = [...found.keys()].some(symbol => varProblem(symbol, fn)) ? [...found.values()] : [];
+    const hoisted = new Set([...found.keys()].filter(symbol => varProblem(symbol, fn) || overlappingVar(symbol)));
+    for (let changed = hoisted.size > 0; changed;) {
+      changed = false;
+      for (const symbols of lists) {
+        if (!symbols.some(symbol => hoisted.has(symbol))) continue;
+        for (const symbol of symbols) {
+          if (!hoisted.has(symbol)) {
+            hoisted.add(symbol);
+            changed = true;
+          }
+        }
+      }
+    }
+    const hoist = [...found].filter(([symbol]) => hoisted.has(symbol)).map(([, declaration]) => declaration);
     hoistedCache.set(fn, hoist);
     return hoist;
+  }
+
+  // Whether a function nested in `fn` reads the variable `declaration` declares.
+  function closureRead(declaration, fn) {
+    const symbol = checker.getSymbolAtLocation(declaration.name);
+    let found = false;
+    (function visit(node, nested) {
+      if (found) return;
+      if (nested && ts.isIdentifier(node) && checker.getSymbolAtLocation(node) === symbol) found = true;
+      ts.forEachChild(node, child => visit(child, nested || node !== fn && isFunctionNode(node)));
+    })(fn, false);
+    return found;
+  }
+
+  // Whether a `var` declaration list is hoisted (see hoistedVars).
+  function hoistedList(list, fn) {
+    const hoisted = new Set(hoistedVars(fn).map(declaration => checker.getSymbolAtLocation(declaration.name)));
+    return list.declarations.some(declaration => ts.isIdentifier(declaration.name)
+      && hoisted.has(checker.getSymbolAtLocation(declaration.name)));
   }
 
   function varList(list, edits, classRef, typed) {
@@ -2011,7 +2067,7 @@ export function emitPackage(model, types, rootNames, { errors, memberNames, extr
     // `var x` redeclaring a parameter `x` is the parameter.
     const redeclares = declaration => ts.isIdentifier(declaration.name)
       && checker.getSymbolAtLocation(declaration.name)?.declarations?.some(ts.isParameter);
-    if (flags === 0 && fn !== source && (hoistedVars(fn).length || list.declarations.every(redeclares))) {
+    if (flags === 0 && fn !== source && (hoistedList(list, fn) || list.declarations.every(redeclares))) {
       // Declared at the top of the function: the declaration list becomes assignments.
       const keyword = list.getFirstToken(source);
       const kept = list.declarations.filter(declaration => declaration.initializer

@@ -21,6 +21,7 @@ Packages are not part of this layer: they are compiled from source (see [Modules
 | `__tsr_host_time` | `performance.now()` | none (std) |
 | `__tsr_host_abort` | `AbortController`, `AbortSignal` | none (std) |
 | `__tsr_host_fs` | `node:fs`, `node:fs/promises` | none (std) |
+| `__tsr_host_console` | `console.log`, `console.error` (and `info`, `debug`, `warn`) | none (std) |
 | `__tsr_async` (the event loop) | timer ids, `setInterval`, `clearTimeout`, `clearInterval` | none (std) |
 | `__tsr_host_buffer` | `new Uint8Array(buffer, offset, length)` of an `ArrayBuffer` result | none (std) |
 | `__tsr_host_crypto`, random part | `crypto.getRandomValues`, `crypto.randomUUID` | `getrandom = "=0.3.4"` |
@@ -98,6 +99,12 @@ A program without `@types/node` sees the compiler's own declarations of exactly 
 Errors are Node.js's `Error`s with its messages: `ENOENT: no such file or directory, open '<path>'`, `EISDIR: illegal operation on a directory, read`, `ENOTDIR: not a directory, scandir '<path>'`, `EEXIST: file already exists, mkdir '<path>'`, and the `EACCES`, `EPERM`, `ENOTEMPTY`, `EBUSY` and `ENAMETOOLONG` ones. On Windows the message names the absolute path, as Node.js's does. An operating-system error without a libuv code here panics rather than report differently; `error.code`, `errno` and `syscall` are not available.
 
 The `node:fs/promises` functions run their work on a thread of their own and settle in a [host task](#async-operations-and-the-event-loop), after the current job's microtasks, in the order they started. (In Node.js, concurrent operations can finish in either order, and a long one can race a timer that is already due.)
+
+## `console`
+
+`console.log(...)`, `console.info(...)` and `console.debug(...)` write a line to standard output; `console.error(...)` and `console.warn(...)` to standard error. The first argument is a string and the others are strings or `undefined`. The line is what Node.js's `util.format` makes of them: with more than one argument, the first string's `%s`, `%d`, `%i`, `%f`, `%j`, `%o`, `%O`, `%c` and `%%` take the next arguments (`%o`/`%O` quote and escape a string as `util.inspect` does, splitting a long one after line breaks), and the remaining arguments follow, separated by spaces.
+
+Fails at conversion: other `console` functions, spread arguments, and arguments of other types (convert them with `String(...)`, which for `-0` and objects differs from what `console` shows).
 
 ## `structuredClone`
 
