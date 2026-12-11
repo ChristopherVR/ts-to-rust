@@ -99,7 +99,7 @@ test('unsupported typed array semantics fail closed and preserve existing Rust o
   ]) await t.test(label, child => {
     const { root, write, compile } = workspace(child);
     write('entry.ts', label === 'shadowing'
-      ? 'interface Uint8Array { length(): number; } export function f(bytes: Uint8Array): number { return bytes.length(); }'
+      ? 'interface Uint8Array { length(f: () => number): number; } export function f(bytes: Uint8Array): number { return bytes.length(() => 1); }'
       : 'export function f(bytes: Uint8Array): number { ' + body + ' }');
     write('generated.rs', 'previous output');
     const result = compile();

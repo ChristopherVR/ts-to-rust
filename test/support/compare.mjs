@@ -51,7 +51,11 @@ export async function compareStrings(t, source, names) {
   write('main.rs', [
     '#[allow(dead_code, unused_imports)]',
     'mod generated;',
-    'fn show(units: Vec<u16>) -> String { format!("{:?}", String::from_utf16_lossy(&units)) }',
+    // A function calling owned function values is fallible: it returns a Result.
+    'trait Show { fn show(self) -> String; }',
+    'impl Show for Vec<u16> { fn show(self) -> String { format!("{:?}", String::from_utf16_lossy(&self)) } }',
+    'impl<E> Show for Result<Vec<u16>, E> { fn show(self) -> String { match self { Ok(units) => units.show(), Err(_) => String::from("<error>") } } }',
+    'fn show(value: impl Show) -> String { value.show() }',
     'fn main() {',
     ...names.map(name => `    println!("{}", show(generated::${name}()));`),
     '}',

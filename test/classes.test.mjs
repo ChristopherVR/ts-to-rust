@@ -361,7 +361,7 @@ test('classes fail closed where Rust would differ from JavaScript', t => {
     [counter + 'export function f(): number { const c = new Counter(); c.add(1); for (const n of c.items) c.add(n); return c.items.length; }', /may change that field in place/u],
     [counter + 'function grab(c: Counter): number[] { return c.items; }\nexport function f(): number { return grab(new Counter()).length; }', /returning an array, dictionary, Map or Set read from a field/u],
     [counter + 'export function f(): number { const c = new Counter(); const all = [c.items]; return all.length; }', /would share it in JavaScript/u],
-    ['class A { f = (n: number): number => n; }\nexport function f(): number { return new A().f(1); }', /fields holding functions are unsupported/u],
+    ['class A { k = 1; f = (n: number): number => n + this.k; }\nexport function f(): number { return new A().f(1); }', /function value cannot use `this`/u],
     ['class G<T> { constructor(readonly v: T) {} }\nexport function f(): number { return new G(1).v; }', /generic classes are unsupported/u],
     ['class A { static n = 0; static { A.n = 1; } }\nexport function f(): number { return A.n; }', /static initialization blocks are unsupported/u],
     ['class Oops { x = 1; }\nexport function f(): number { if (Math.abs(1) > 0) throw new Oops(); return 1; }', /only objects of classes extending Error can be thrown/u],

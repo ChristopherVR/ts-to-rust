@@ -953,6 +953,41 @@ pub(crate) enum Expr {
         callback: Box<Expr>,
         delay: Box<Expr>,
     },
+    /// An owned function value (`func<..>`) made from a closure (which owns copies of what it
+    /// captures; locals it shares with its function are cells) or a module function.
+    Func {
+        #[serde(rename = "type")]
+        ty: Scalar,
+        value: Box<Expr>,
+    },
+    /// A call of an owned function value. It can fail like any JavaScript function.
+    CallFunc {
+        callee: Box<Expr>,
+        args: Vec<Expr>,
+    },
+    /// An owned function value lent to a function-typed parameter for one call.
+    Lend {
+        value: Box<Expr>,
+    },
+    /// A new shared cell holding `value` (a local captured by closures that change it).
+    CellNew {
+        value: Box<Expr>,
+    },
+    /// A copy of the value a shared cell holds.
+    CellGet {
+        cell: Box<Expr>,
+    },
+    /// Replaces the value a shared cell holds (a statement).
+    CellSet {
+        cell: Box<Expr>,
+        value: Box<Expr>,
+    },
+    /// `x++` / `--x` of a number cell: its value before (postfix) or after (prefix) the change.
+    CellIncrement {
+        cell: Box<Expr>,
+        delta: f64,
+        prefix: bool,
+    },
     /// An operation on a package kept as JavaScript, by its interop wrapper.
     Js {
         function: String,

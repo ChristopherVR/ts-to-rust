@@ -63,7 +63,7 @@ test('async, generic, curried and rest arrow shapes cannot replace existing outp
     ['export const f = async (ns: number[]): Promise<number> => { for await (const n of ns) return n; return 0; };',
       /for await is unsupported/u],
     ['export const f = <T>(n: T): T => n;', /non-generic|at least one supported export/u],
-    ['export const f = (n: number) => () => n;', /captures locals cannot be stored in an array, record or map, or returned/u],
+    ['export const f = (n: number) => (g: (x: number) => number) => g(n);', /unsupported result type/u],
     ['export const f = (...[n]: number[]): number => n ?? 0;', /without rest/u],
     ['export const singular = 1 / 0;', /must produce a finite number/u],
     ['export const atLoad = Math.random();', /module initializer only supports/u],

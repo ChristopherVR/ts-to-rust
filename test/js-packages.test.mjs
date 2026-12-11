@@ -1138,6 +1138,22 @@ test('defaulted built-in parameters and empty array-like fallbacks match JavaScr
 
 // The goal: a program building a DOM with @xmldom/xmldom, compiled together with the
 // unmodified package source as installed, prints what Node prints with the real package.
+// The goal: DOMParser, compiled from xmldom's own source, parses OOXML parts exactly like Node.
+// Until every construct it needs compiles, it fails closed at the first one (the SAX parser's
+// `parseStack` holds both a plain record and ElementAttributes instances); once it compiles, the
+// Rust must print what Node prints.
+test('xmldom DOMParser parses and serializes OOXML parts like Node', async t => {
+  const source = readFileSync(join(fixtures, '..', 'xmldom-parts', 'entry.ts'), 'utf8');
+  const { write, compile } = workspace(t, [{ installed: '@xmldom/xmldom' }]);
+  write('entry.ts', source);
+  const result = compile('--compile-package', '@xmldom/xmldom');
+  if (result.status !== 0) {
+    assert.match(result.stderr, /xmldom[\\/]lib[\\/]sax\.js:\d+:\d+: cannot infer the type of variable parseStack: array element: conflicting types: class \| record/u);
+    return;
+  }
+  await matchesNode(t, [{ installed: '@xmldom/xmldom' }], source, ['--compile-package', '@xmldom/xmldom']);
+});
+
 test('xmldom builds, navigates and serializes a DOM like Node', async t => {
   await matchesNode(t, [{ installed: '@xmldom/xmldom' }], `
 import { DOMImplementation, XMLSerializer } from '@xmldom/xmldom';

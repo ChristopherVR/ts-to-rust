@@ -86,6 +86,30 @@ const fnOf = type => {
   return { result: parts[0], params: parts.slice(1) };
 };
 const hasFn = type => Boolean(type?.includes('fn<'));
+// `func<R;P1;P2>`: an owned function value (a shared closure that values can hold); its
+// signature reads like `fn<...>`'s.
+const funcOf = type => type?.startsWith('func<') ? fnOf('fn<' + type.slice(5)) : undefined;
+const fnFromFunc = type => funcOf(type) ? 'fn<' + type.slice(5) : undefined;
+// The owned form of a function type held by a value (a field or record field), also when
+// optional; undefined when its functions cannot be owned (they take functions or change a
+// parameter in place).
+function toFunc(type) {
+  const owned = fn => {
+    const signature = fnOf(fn);
+    if (!signature || [signature.result, ...signature.params].some(part => hasFn(part) || part.startsWith('mut<'))) return undefined;
+    return 'func<' + fn.slice(3);
+  };
+  if (fnOf(type)) return owned(type);
+  if (fnOf(definedOf(type))) {
+    const inner = owned(definedOf(type));
+    return inner && optionalOf(inner);
+  }
+  if (fnOf(nullishOf(type))) {
+    const inner = owned(nullishOf(type));
+    return inner && `nullish<${inner}>`;
+  }
+  return type;
+}
 
 // A number literal's IR; NaN and the infinities have their own spelling.
 function numberIr(type, value) {
@@ -409,14 +433,19 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
     const pending = { name: undefined };
     recordsByType.set(type, undefined);
     const fields = [];
+    // A mapped type of function values (`Record<'a' | 'b', F>`) is a table of `fn` pointers (a
+    // dictionary), not a record.
+    const tableOfFunctions = ts.getObjectFlags(type) & ts.ObjectFlags.Mapped;
     for (const property of properties) {
-      if (property.flags & (ts.SymbolFlags.Method | ts.SymbolFlags.Accessor)
+      if (property.flags & ts.SymbolFlags.Accessor || property.flags & ts.SymbolFlags.Method && tableOfFunctions
           || !/^[A-Za-z_][A-Za-z0-9_]*$/u.test(property.name) || RESERVED.has(property.name)) {
         recordsByType.delete(type);
         return undefined;
       }
       let field = ownedType(checker.getTypeOfSymbol(property));
       if (field && property.flags & ts.SymbolFlags.Optional && !definedOf(field)) field = optionalOf(field);
+      // A function-valued field (or a method member) holds an owned function value.
+      if (field && !tableOfFunctions) field = toFunc(field);
       if (!field || field === 'bytes' || field === 'dataview' || hasFn(field)) {
         recordsByType.delete(type);
         return undefined;
@@ -762,8 +791,22 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
   // optional, or `undefined` into an optional.
   function coerce(value, target, node) {
     if (value.type === target) return value.ir;
+    const owned = funcOf(target) ? target : funcOf(definedOf(target)) ? definedOf(target) : undefined;
+    if (owned && value.type === fnFromFunc(owned)) {
+      // A closure or module function becomes an owned function value.
+      const made = ownedFunction(value, owned, node);
+      return owned === target ? made : { kind: 'some', value: made };
+    }
+    if (fnOf(target) && fnFromFunc(value.type) === target) {
+      // An owned function value lent to a function-typed parameter for the call.
+      return { kind: 'lend', value: value.ir };
+    }
+    if (fnOf(definedOf(target)) && fnFromFunc(value.type) === definedOf(target)) {
+      return { kind: 'some', value: { kind: 'lend', value: value.ir } };
+    }
     // A call that never returns has every type (Rust's `!`).
     if (value.type === 'never') return { kind: 'diverge', value: value.ir, type: target };
+    if (classOf(value.type) && recordOf(target)) return methodRecord(value, target, node);
     const adopted = promises.coerce(value, target, node);
     if (adopted) return adopted;
     const union = unionAt(target);
@@ -1251,10 +1294,15 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
         fail(parameter, 'only named parameters without rest or modifiers are supported');
       }
       const declared = checker.getTypeAtLocation(parameter);
-      const type = declared.flags & ts.TypeFlags.Unknown ? unknownTypes[index] : valueType(declared);
+      let type = declared.flags & ts.TypeFlags.Unknown ? unknownTypes[index] : valueType(declared);
       if (!type) fail(parameter, 'unsupported parameter type: ' + unsupportedType(declared));
       if (parameter.dotDotDotToken && (!elementOf(type) || tupleOf(type))) fail(parameter, 'a rest parameter must be an array');
       if (hasFn(type) && !fnOf(definedOf(type) ?? type)) fail(parameter, 'function values inside parameter types are unsupported');
+      if (fnOf(definedOf(type) ?? type) && !parameter.initializer && parameterEscapes(parameter, implementation)) {
+        // A function parameter the body stores, returns or captures in a value: owned.
+        type = toFunc(type);
+        if (!type) fail(parameter, 'a stored function parameter cannot take functions or change a parameter in place');
+      }
       defaults.push(Boolean(parameter.initializer));
       if (parameter.initializer) {
         const external = definedOf(type) ? type : optionalOf(type);
@@ -1267,8 +1315,14 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
     const returned = signature && checker.getReturnTypeOfSignature(signature);
     // A function that never returns (`never`: it always throws or loops forever) has an
     // uninhabited result, `Infallible`.
-    const result = returned && (returned.flags & ts.TypeFlags.Void ? 'void' : returned.flags & ts.TypeFlags.Never ? 'never'
+    let result = returned && (returned.flags & ts.TypeFlags.Void ? 'void' : returned.flags & ts.TypeFlags.Never ? 'never'
       : ownedType(returned));
+    if (fnOf(definedOf(result) ?? result) && returnsOwnedFunction(implementation)) {
+      // A function returning a closure that captures its locals (or a stored function value):
+      // an owned function value.
+      result = toFunc(result);
+      if (!result) fail(implementation.type ?? implementation, 'a returned function value cannot take functions or change a parameter in place');
+    }
     if (hasFn(result) && !fnOf(definedOf(result) ?? result)) fail(implementation.type ?? implementation, 'returning a function value (closure) is unsupported');
     if (!result || result === 'bytes' || result === 'dataview') {
       fail(implementation.type ?? implementation, 'unsupported result type: ' + (returned ? unsupportedType(returned) : 'unknown'));
@@ -1278,6 +1332,84 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
     const optional = params.map((type, index) => defaults[index] || rest && index === params.length - 1
       || params.slice(index).every(later => definedOf(later) || nullishOf(later) || later === 'unit'));
     return { params, defaults, result, optional, rest };
+  }
+
+  // Whether a function parameter is used as a value: anything but calling it, passing it to a
+  // call, or testing it (`if (f)`, `!f`, `typeof f`, `f === g`, `f && ...`). A closure that
+  // captures it and is not passed straight to a call uses it as a value too.
+  function parameterEscapes(parameter, implementation) {
+    if (!ts.isIdentifier(parameter.name) || !implementation.body) return false;
+    const symbol = checker.getSymbolAtLocation(parameter.name);
+    let escapes = false;
+    (function scan(node) {
+      if (escapes) return;
+      if (ts.isIdentifier(node) && node !== parameter.name && referenced(node) === symbol) {
+        for (let outer = node.parent; outer && outer !== implementation; outer = outer.parent) {
+          if ((ts.isArrowFunction(outer) || ts.isFunctionExpression(outer) || ts.isFunctionDeclaration(outer))) {
+            let held = outer;
+            while (ts.isParenthesizedExpression(held.parent)) held = held.parent;
+            if (!((ts.isCallExpression(held.parent) || ts.isNewExpression(held.parent)) && held.parent.arguments?.includes(held))) escapes = true;
+          }
+        }
+        let use = node;
+        while (ts.isParenthesizedExpression(use.parent) || ts.isNonNullExpression(use.parent)) use = use.parent;
+        const parent = use.parent;
+        const tested = ts.isIfStatement(parent) && parent.expression === use
+          || ts.isConditionalExpression(parent) && parent.condition === use
+          || ts.isPrefixUnaryExpression(parent) && parent.operator === K.ExclamationToken
+          || ts.isTypeOfExpression(parent)
+          || ts.isBinaryExpression(parent) && [K.EqualsEqualsEqualsToken, K.ExclamationEqualsEqualsToken, K.EqualsEqualsToken,
+            K.ExclamationEqualsToken].includes(parent.operatorToken.kind)
+          || ts.isBinaryExpression(parent) && parent.operatorToken.kind === K.AmpersandAmpersandToken && parent.left === use;
+        let callee = parent;
+        while (ts.isBinaryExpression(callee) && callee.operatorToken.kind === K.BarBarToken || ts.isParenthesizedExpression(callee)) {
+          callee = callee.parent;
+        }
+        // `(f || g)(x)` calls `f` too.
+        const fallback = ts.isBinaryExpression(parent) && parent.operatorToken.kind === K.BarBarToken && parent.left === use
+          && ts.isCallExpression(callee) && stripParens(callee.expression) === parent;
+        const called = fallback || (ts.isCallExpression(parent) || ts.isNewExpression(parent)) && (parent.expression === use || parent.arguments?.includes(use));
+        if (!tested && !called) escapes = true;
+      }
+      ts.forEachChild(node, scan);
+    })(implementation.body);
+    return escapes;
+  }
+
+  // Whether a function returns a function value it cannot return as a plain `fn` pointer: a
+  // closure capturing its parameters or locals, or a function value held by a local, a
+  // parameter or a property.
+  function returnsOwnedFunction(implementation) {
+    if (!implementation.body) return false;
+    const values = [];
+    if (!ts.isBlock(implementation.body)) values.push(implementation.body);
+    (function scan(node) {
+      if (node !== implementation && (ts.isArrowFunction(node) || ts.isFunctionExpression(node) || ts.isFunctionDeclaration(node))) return;
+      if (ts.isReturnStatement(node) && node.expression) values.push(node.expression);
+      ts.forEachChild(node, scan);
+    })(implementation.body);
+    const declaredInside = symbol => {
+      const decl = symbol?.valueDeclaration;
+      return Boolean(decl) && decl.getSourceFile() === implementation.getSourceFile()
+        && decl.pos >= implementation.pos && decl.end <= implementation.end;
+    };
+    return values.some(value => {
+      value = stripAssertions(value);
+      if (ts.isArrowFunction(value) || ts.isFunctionExpression(value)) {
+        let captures = false;
+        (function scan(node) {
+          if (ts.isIdentifier(node)) {
+            const symbol = referenced(node);
+            const decl = symbol?.valueDeclaration;
+            if (declaredInside(symbol) && !(decl.pos >= value.pos && decl.end <= value.end)) captures = true;
+          }
+          ts.forEachChild(node, scan);
+        })(value.body);
+        return captures;
+      }
+      if (ts.isIdentifier(value)) return declaredInside(referenced(value));
+      return ts.isPropertyAccessExpression(value) && !funcs.get(targetSymbol(value));
+    });
   }
 
   function declareCallable(owner, nameNode, implementation, moduleIndex, exported) {
@@ -1896,7 +2028,7 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
       const value = expression(node.expression, locals);
       const word = text => ({ kind: 'textliteral', units: Array.from(text, char => char.charCodeAt(0)) });
       const kindOf = type => type === 'f64' ? 'number' : type === 'bool' ? 'boolean' : type === 'text' ? 'string'
-        : type === 'bigint' ? 'bigint' : type === 'symbol' ? 'symbol' : fnOf(type) ? 'function' : 'object';
+        : type === 'bigint' ? 'bigint' : type === 'symbol' ? 'symbol' : fnOf(type) || funcOf(type) ? 'function' : 'object';
       const union = unionAt(value.type);
       if (union && !nullishOf(value.type)) {
         // The word of the member held (or "undefined" for an optional union that is empty).
@@ -2158,7 +2290,8 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
       const local = locals.get(symbol);
       if (local?.viewOf) return viewValue(local);
       if (local) {
-        const read = { type: local.type, ir: { kind: 'variable', name: local.name } };
+        const read = { type: local.type, ir: local.cell ? { kind: 'cellget', cell: { kind: 'variable', name: local.name } }
+          : { kind: 'variable', name: local.name } };
         if (local.type === 'unit') return { type: 'undefined', ir: null };
         if (local.type === 'nullunit') return { type: 'undefined', ir: null, null: true };
         if (nullishOf(local.type) && ts.isIdentifier(node)) return narrowNullish(read, node);
@@ -2235,6 +2368,10 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
         return { type: 'f64', ir: { kind: 'mutate', target: fieldTarget(operand, member, locals, true), op: 'increment',
           args: [{ kind: 'literal', type: 'f64', value: node.operator === K.PlusPlusToken ? '1' : '-1' },
             { kind: 'literal', type: 'bool', value: String(ts.isPrefixUnaryExpression(node)) }] } };
+      }
+      if (local?.cell && local.type === 'f64') {
+        return { type: 'f64', ir: { kind: 'cellincrement', cell: { kind: 'variable', name: local.name },
+          delta: node.operator === K.PlusPlusToken ? 1 : -1, prefix: ts.isPrefixUnaryExpression(node) } };
       }
       if (!local || local.type !== 'f64' || !local.mutable || local.parameter) {
         fail(node, 'increment and decrement need a mutable number local');
@@ -2406,6 +2543,10 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
         const defined = definedOf(left.type);
         return { type: defined, ir: { kind: 'bytefallback', left: left.ir, right: coerce(right, defined, node.right) } };
       }
+      if (strictEquality.has(operator) && [left.type, right.type].some(type => funcOf(definedOf(type) ?? nullishOf(type) ?? type))) {
+        // Each use of a module function as a value makes a new owned value, so identity is not exact.
+        fail(node, 'comparing function values is unsupported');
+      }
       if (strictEquality.has(operator) && (unionAt(left.type) || unionAt(right.type))) {
         // Both sides as the union (optional when either side may be undefined): `===` compares
         // the member held and its value.
@@ -2453,8 +2594,9 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
       }
       // `a || b` of a pure, possibly empty `a`: `a` when it is truthy (then defined), else `b`.
       if (operator === K.BarBarToken && isPure(node.left) && (definedOf(left.type) || nullishOf(left.type))) {
-        const type = valueType(checker.getTypeAtLocation(node));
+        let type = valueType(checker.getTypeAtLocation(node));
         const inner = nullishOf(left.type) ?? definedOf(left.type);
+        if (funcOf(inner) || funcOf(right.type)) type = toFunc(type) ?? type;
         const unwrapped = nullishOf(left.type) ? { kind: 'unwrap', value: { kind: 'unwrap', value: left.ir } } : { kind: 'unwrap', value: left.ir };
         if (type && !['bytes', 'dataview'].includes(inner)) {
           const test = condition(node.left, locals);
@@ -2509,8 +2651,10 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
       if (yes.type === no.type && yes.type !== 'undefined') {
         return { type: yes.type, ir: { kind: 'conditional', test: test.ir, yes: yes.ir, no: no.ir } };
       }
-      const type = valueType(checker.getTypeAtLocation(node));
+      let type = valueType(checker.getTypeAtLocation(node));
       if (!type) fail(node, 'conditional branches need a common supported type');
+      // An owned function value in one arm: the other is made one too.
+      if ([yes.type, no.type].some(arm => funcOf(definedOf(arm) ?? arm))) type = toFunc(type) ?? type;
       return { type, ir: { kind: 'conditional', test: test.ir, yes: coerce(yes, type, node.whenTrue), no: coerce(no, type, node.whenFalse) } };
     }
     if (ts.isCallExpression(node)) {
@@ -2584,6 +2728,14 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
       }
       const calleeNode = stripParens(target);
       const callable = fnOf(valueType(typeAt(target)) ?? '');
+      if (!fn && callable && ts.isPropertyAccessExpression(calleeNode) && !q(calleeNode) && !q(node)) {
+        // A function value held by a field of an object or a record: an owned function value.
+        const member = memberAt(calleeNode);
+        const holder = !member && valueType(checker.getNonNullableType(typeAt(calleeNode.expression)));
+        if (member?.kind === 'field' || member?.kind === 'static' || recordOf(holder ?? '')) {
+          return invokeIr(expression(target, locals), args, node, locals);
+        }
+      }
       if (!fn && callable && (ts.isIdentifier(calleeNode) ? Boolean(locals.get(targetSymbol(calleeNode))) || chainValues.has(calleeNode)
           : ts.isPropertyAccessExpression(calleeNode) ? !q(calleeNode) && Boolean(dictOf(valueType(typeAt(calleeNode.expression)) ?? ''))
           : ts.isElementAccessExpression(calleeNode) || ts.isNonNullExpression(calleeNode) || chainValues.has(calleeNode)
@@ -2715,6 +2867,12 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
   }
 
   function invokeIr(callee, args, node, locals) {
+    const owned = funcOf(callee.type);
+    if (owned) {
+      if (args.length !== owned.params.length) fail(node, 'a function value must be called with exactly its declared parameters');
+      return { type: owned.result, ir: { kind: 'callfunc', callee: callee.ir,
+        args: args.map((arg, index) => coerce(arg, owned.params[index], node.arguments[index])) } };
+    }
     const signature = fnOf(callee.type);
     if (!signature) fail(node.expression, 'expected a function value');
     if (args.length !== signature.params.length) fail(node, 'a function value must be called with exactly its declared parameters');
@@ -2734,7 +2892,7 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
     const fallback = ts.isIdentifier(stripParens(callee.right)) && funcs.get(targetSymbol(stripParens(callee.right)));
     const value = expression(callee.left, locals);
     const defined = definedOf(value.type);
-    if (!fallback || fallback.generic || fallback.rest || !fnOf(defined ?? '')) return undefined;
+    if (!fallback || fallback.generic || fallback.rest || !fnOf(defined ?? '') && !funcOf(defined ?? '')) return undefined;
     const yes = invokeIr({ type: defined, ir: { kind: 'unwrap', value: value.ir } }, node.arguments.map(arg => expression(arg, locals)), node, locals);
     const args = node.arguments.map(arg => expression(arg, locals));
     if (args.length > fallback.params.length || fallback.params.some((_, index) => index >= args.length && !fallback.optional[index])) {
@@ -3557,6 +3715,8 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
   // exclusively while it can still be called, so any other use of that local in that time,
   // and changing a local a living closure reads, fail closed instead of relying on rustc.
   const closureInfo = new Map();
+  // Closure IR -> its function node.
+  const closureNodes = new WeakMap();
   const closureStack = [];
   // Local closures still callable at a source range: [{ start, end, reads }] of the current function.
   let closureRegions = [];
@@ -3598,6 +3758,250 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
     const value = expression(node, locals);
     if (value.ir.kind !== 'fnref') fail(node, 'a function parameter defaults to a module function, a Math function or an arrow function');
     return coerce(value, type, node);
+  }
+
+  // A closure or module function stored as an owned function value (`func<...>`). A closure
+  // owns copies of the locals it captures: a local it changes, or one changed after it is
+  // made, must be shared instead (a cell); a borrowed parameter it captures is copied, which
+  // callers make unobservable by passing fresh values.
+  function ownedFunction(value, type, node) {
+    if (value.ir.kind === 'fnref') return { kind: 'func', type, value: value.ir };
+    if (value.ir.kind !== 'closure') {
+      fail(node, 'only an arrow function, a function expression or a module function can be stored as a function value'
+        + ' (a function-typed parameter or local closure is borrowed)');
+    }
+    const fnNode = closureNodes.get(value.ir);
+    const captures = fnNode && closureInfo.get(fnNode);
+    if (fnNode) {
+      (function scan(child) {
+        if (child.kind === K.ThisKeyword || child.kind === K.SuperKeyword) fail(child, 'a stored or returned function value cannot use `this`');
+        if (!ts.isFunctionExpression(child) && !ts.isFunctionDeclaration(child)) ts.forEachChild(child, scan);
+      })(fnNode.body);
+    }
+    if (captures) checkOwnedCaptures(fnNode, captures, node);
+    return { kind: 'func', type, value: value.ir };
+  }
+
+  // What an owned closure captures must not change while it lives (it holds copies): a local
+  // the closure changes, or one assigned or changed in place after the closure is made, must
+  // be a cell. Borrowed parameters it captures are copied.
+  function checkOwnedCaptures(fnNode, captures, node) {
+    for (const symbol of captures.writes) {
+      const local = captures.locals?.get(symbol);
+      if (local && !local.cell) fail(node, `the function value changes ${local.name}, which it captures; this is unsupported`);
+    }
+    for (const symbol of captures.reads) {
+      const local = captures.locals?.get(symbol);
+      if (!local || local.cell) continue;
+      if (fnOf(definedOf(local.type) ?? local.type)) {
+        fail(node, `the function value captures the borrowed function value ${local.name}`);
+      }
+      if (changedOutside(symbol, fnNode)) {
+        fail(node, `${local.name} changes after the function value that captures it is made; this is unsupported`);
+      }
+      const declaration = symbol.valueDeclaration;
+      if (local.parameter && declaration && ts.isParameter(declaration) && declaration.parent === currentFunction
+          && (isCollection(local.type) || local.type === 'bytes')) {
+        const index = currentFunction.parameters.indexOf(declaration);
+        if (!escaping.has(currentFunction)) escaping.set(currentFunction, new Set());
+        escaping.get(currentFunction).add(index);
+      }
+    }
+  }
+
+  // Whether a local is assigned, updated or changed in place outside `fnNode` after it starts
+  // (or anywhere in a loop that contains it).
+  function changedOutside(symbol, fnNode) {
+    let found = false;
+    const loops = [];
+    for (let parent = fnNode.parent; parent && parent !== currentFunction; parent = parent.parent) {
+      if (ts.isIterationStatement(parent, false)) loops.push(parent);
+    }
+    (function scan(node) {
+      if (found || node === fnNode) return;
+      if (ts.isIdentifier(node) && referenced(node) === symbol && isChange(node)
+          && (node.pos >= fnNode.end || loops.some(loop => node.pos >= loop.pos && node.end <= loop.end))) found = true;
+      ts.forEachChild(node, scan);
+    })(currentFunction);
+    return found;
+  }
+
+  // Whether this reference assigns, updates or changes a local in place.
+  function isChange(id) {
+    let node = id;
+    while (ts.isParenthesizedExpression(node.parent) || ts.isNonNullExpression(node.parent)) node = node.parent;
+    const parent = node.parent;
+    if (ts.isBinaryExpression(parent) && ts.isAssignmentOperator(parent.operatorToken.kind) && parent.left === node) return true;
+    if ((ts.isPrefixUnaryExpression(parent) || ts.isPostfixUnaryExpression(parent))
+        && (parent.operator === K.PlusPlusToken || parent.operator === K.MinusMinusToken)) return true;
+    if ((ts.isPropertyAccessExpression(parent) || ts.isElementAccessExpression(parent)) && parent.expression === node) {
+      const grand = parent.parent;
+      if (ts.isBinaryExpression(grand) && ts.isAssignmentOperator(grand.operatorToken.kind) && grand.left === parent) return true;
+      if (ts.isDeleteExpression(grand)) return true;
+      if (ts.isPropertyAccessExpression(parent) && ts.isCallExpression(grand) && grand.expression === parent
+          && ['push', 'pop', 'shift', 'unshift', 'splice', 'set', 'add', 'delete', 'clear', 'sort', 'reverse', 'fill', 'copyWithin']
+            .includes(parent.name.text)) return true;
+    }
+    return false;
+  }
+
+  // A class instance passed where an interface of methods is expected: a record whose function
+  // values call the instance's methods (sharing the instance, as JavaScript does). Only a name
+  // is captured, and only methods with exactly the interface's parameter and result types.
+  function methodRecord(value, target, node) {
+    const info = node && classAtValue(stripParens(node));
+    if (!info || value.ir?.kind !== 'variable') {
+      fail(node, `expected ${target}, got ${value.type}; pass a class instance held by a name`);
+    }
+    const fields = recordFields(target).map(field => {
+      const owned = funcOf(field.type);
+      const member = info.members.get(field.name) ?? inheritedMember(info, field.name);
+      if (!owned || member?.kind !== 'method' || member.static) {
+        fail(node, `${info.tsName} does not provide ${field.name} as a method of the expected interface`);
+      }
+      const fn = dispatch(member, 'method');
+      if (fn.params.length !== owned.params.length || fn.params.some((param, index) => param !== owned.params[index])
+          || fn.result !== owned.result || fn.defaults.some(Boolean) || fn.rest) {
+        fail(node, `method ${field.name} of ${info.tsName} does not match the interface's function type`);
+      }
+      const params = owned.params.map((_, index) => ({ name: '__tsr_arg' + index }));
+      const call = { kind: 'call', name: fn.name, args: [value.ir, ...params.map(param => ({ kind: 'variable', name: param.name }))] };
+      const body = owned.result === 'void' ? [{ kind: 'expr', value: call }] : [{ kind: 'return', value: call }];
+      return { kind: 'func', type: field.type, value: { kind: 'closure', type: fnFromFunc(field.type), params, body } };
+    });
+    return { kind: 'recordliteral', type: target, fields };
+  }
+
+  // Types a shared cell can hold: read by copying, written whole.
+  function cellable(type) {
+    const inner = definedOf(type) ?? nullishOf(type) ?? type;
+    return ['f64', 'text', 'bool', 'bigint'].includes(inner) || Boolean(classOf(inner)) || Boolean(funcOf(inner));
+  }
+
+  // `x = v`, `x += v`, ... of a cell local.
+  function cellAssignment(local, op, right, left, locals) {
+    if (!op) fail(left, 'unsupported assignment of a local shared with a closure');
+    const cell = { kind: 'variable', name: local.name };
+    const expr = expression(right, locals);
+    let value;
+    if (op === '=') value = coerce(expr, local.type, right);
+    else if (op === '+=' && local.type === 'text') {
+      value = { kind: 'textconcat', left: { kind: 'cellget', cell }, right: toText(expr, right) };
+    } else if (local.type === 'f64' && expr.type === 'f64' && ['+=', '-=', '*=', '/=', '%='].includes(op)) {
+      value = { kind: 'binary', op: op.slice(0, -1), left: { kind: 'cellget', cell }, right: expr.ir };
+    } else fail(left, 'unsupported compound assignment of a local shared with a closure');
+    return [{ kind: 'expr', value: { kind: 'cellset', cell, value } }];
+  }
+
+  // How a nested function of the current function lives: `argument` (passed straight to a
+  // call, borrowed for it), `local` (a `const f = ...` or nested declaration only called or
+  // passed to calls, borrowed while it can be called) or `owned` (stored, returned or otherwise
+  // used as a value: it owns what it captures).
+  function closureKind(fnNode) {
+    let node = fnNode;
+    while (ts.isParenthesizedExpression(node.parent)) node = node.parent;
+    const parent = node.parent;
+    if ((ts.isCallExpression(parent) || ts.isNewExpression(parent)) && parent.arguments?.includes(node)) return 'argument';
+    const name = ts.isFunctionDeclaration(fnNode) ? fnNode.name
+      : ts.isVariableDeclaration(parent) && parent.initializer === node && ts.isIdentifier(parent.name) ? parent.name : undefined;
+    if (!name) return 'owned';
+    const symbol = checker.getSymbolAtLocation(name);
+    let owned = false;
+    (function scan(child) {
+      if (owned) return;
+      if (ts.isIdentifier(child) && child !== name && referenced(child) === symbol) {
+        let use = child;
+        while (ts.isParenthesizedExpression(use.parent) || ts.isNonNullExpression(use.parent)) use = use.parent;
+        const outer = use.parent;
+        if (!((ts.isCallExpression(outer) || ts.isNewExpression(outer)) && (outer.expression === use || outer.arguments?.includes(use)))) {
+          owned = true;
+        }
+      }
+      ts.forEachChild(child, scan);
+    })(currentFunction);
+    return owned ? 'owned' : 'local';
+  }
+
+  // The source range in which a local closure can still be called: from its declaration to
+  // its last reference, or the end of a loop that contains a reference but not the closure.
+  function closureLifetime(fnNode) {
+    let node = fnNode;
+    while (ts.isParenthesizedExpression(node.parent)) node = node.parent;
+    const name = ts.isFunctionDeclaration(fnNode) ? fnNode.name : node.parent.name;
+    const symbol = checker.getSymbolAtLocation(name);
+    let end = fnNode.end;
+    (function scan(child) {
+      if (ts.isIdentifier(child) && child !== name && referenced(child) === symbol) {
+        end = Math.max(end, child.end);
+        for (let parent = child.parent; parent && parent !== currentFunction; parent = parent.parent) {
+          if (ts.isIterationStatement(parent, false) && !(fnNode.pos >= parent.pos && fnNode.end <= parent.end)) end = Math.max(end, parent.end);
+        }
+      }
+      ts.forEachChild(child, scan);
+    })(currentFunction);
+    return end;
+  }
+
+  // Locals and parameters of the current function that closures share with it (cells): one a
+  // closure changes while the function can still use it, or reads while the function (or the
+  // closure) changes it, beyond what borrowing allows. A closure passed straight to a call
+  // borrows its captures for the call (no cell); a local closure borrows them while it can be
+  // called; an owned closure keeps copies, so a local it changes, or one assigned after it is
+  // made, is a cell.
+  const cellCache = new WeakMap();
+  function isCell(symbol) {
+    if (!symbol || !currentFunction) return false;
+    if (!cellCache.has(currentFunction)) cellCache.set(currentFunction, cellsOf(currentFunction));
+    return cellCache.get(currentFunction).has(symbol);
+  }
+  function cellsOf(fn) {
+    const cells = new Set();
+    const nested = [];
+    (function visit(node) {
+      if (node !== fn && (ts.isArrowFunction(node) || ts.isFunctionExpression(node) || ts.isFunctionDeclaration(node)) && node.body) {
+        nested.push(node);
+      }
+      ts.forEachChild(node, visit);
+    })(fn);
+    const inside = (outer, node) => node.pos >= outer.pos && node.end <= outer.end;
+    for (const fnNode of nested) {
+      const kind = closureKind(fnNode);
+      if (kind === 'argument') continue;
+      const captured = new Map();
+      (function visit(node) {
+        if (ts.isIdentifier(node)) {
+          const symbol = referenced(node);
+          const decl = symbol?.valueDeclaration;
+          if (decl && (ts.isVariableDeclaration(decl) || ts.isParameter(decl)) && inside(fn, decl) && !inside(fnNode, decl)
+              && decl.getSourceFile() === fn.getSourceFile()) {
+            const entry = captured.get(symbol) ?? { write: false };
+            entry.write ||= isChange(node);
+            captured.set(symbol, entry);
+          }
+        }
+        ts.forEachChild(node, visit);
+      })(fnNode.body);
+      const end = kind === 'local' ? closureLifetime(fnNode) : Infinity;
+      for (const [symbol, { write }] of captured) {
+        let usedOutside = false;
+        let changedOutside = false;
+        const loops = [];
+        for (let parent = fnNode.parent; parent && parent !== fn; parent = parent.parent) {
+          if (ts.isIterationStatement(parent, false)) loops.push(parent);
+        }
+        (function visit(node) {
+          if (node === fnNode) return;
+          if (ts.isIdentifier(node) && referenced(node) === symbol && node !== symbol.valueDeclaration.name) {
+            const during = node.pos >= fnNode.end && node.pos <= end || loops.some(loop => inside(loop, node));
+            if (during) usedOutside = true;
+            if (during && isChange(node)) changedOutside = true;
+          }
+          ts.forEachChild(node, visit);
+        })(fn);
+        if (kind === 'owned' ? write || changedOutside : write && usedOutside || changedOutside) cells.add(symbol);
+      }
+    }
+    return cells;
   }
 
   // A module function used as a value.
@@ -3725,7 +4129,7 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
         const local = symbol && locals.get(symbol);
         if (local) {
           reads.add(symbol);
-          if (isWriteSite(node, local)) writes.add(symbol);
+          if (isWriteSite(node, local) && !local.cell) writes.add(symbol);
           const inner = closureInfo.get(local.closure);
           if (inner) {
             inner.reads.forEach(symbol => reads.add(symbol));
@@ -3735,7 +4139,7 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
       }
       ts.forEachChild(node, scan);
     })(fnNode.body);
-    return { reads, writes };
+    return { reads, writes, locals };
   }
 
   // An arrow function or function expression, lowered with the function type it is used as.
@@ -3799,7 +4203,9 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
       closureStack.pop();
       truthyReturn = savedTruthy;
     }
-    return { type, ir: { kind: 'closure', type, params, body } };
+    const ir = { kind: 'closure', type, params, body };
+    closureNodes.set(ir, fnNode);
+    return { type, ir };
   }
 
   // `const f = (x) => ...` or a nested `function f(x) {...}`: a local closure. It cannot call
@@ -3807,6 +4213,16 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
   // calls it) the locals it changes are not used elsewhere and the locals it reads do not change.
   function localClosure(nameNode, fnNode, locals) {
     rejectThis(fnNode);
+    if (closureKind(fnNode) === 'owned') {
+      // Used as a value (stored, returned, copied): an owned function value.
+      const declared = valueType(checker.getTypeAtLocation(nameNode));
+      const type = declared && fnOf(declared) && toFunc(declared);
+      if (!type) fail(nameNode, 'unsupported function type: ' + typeName(checker.getTypeAtLocation(nameNode)));
+      const value = closureExpression(fnNode, locals, declared);
+      const ir = ownedFunction(value, type, fnNode);
+      const binding = bindLocal(nameNode, { type, mutable: false }, locals);
+      return { kind: 'let', name: binding.name, type, mutable: false, value: ir };
+    }
     const symbol = checker.getSymbolAtLocation(nameNode);
     const references = [];
     (function scan(node) {
@@ -3839,7 +4255,7 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
         if (local && captures.writes.has(captured)) {
           fail(node, `${local.name} is changed by closure ${name} and cannot be used while ${name} can still be called`);
         }
-        if (local && captures.reads.has(captured) && isWriteSite(node, local)) {
+        if (local && !local.cell && captures.reads.has(captured) && isWriteSite(node, local)) {
           fail(node, `${local.name} is captured by closure ${name} and cannot change while ${name} can still be called`);
         }
       }
@@ -3888,7 +4304,7 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
             }
             if (captures.reads.has(symbol)) {
               const local = locals.get(symbol);
-              if (local && isWriteSite(child, local)) {
+              if (local && !local.cell && isWriteSite(child, local)) {
                 fail(other, 'a closure argument reads a local that another argument changes');
               }
             }
@@ -4277,7 +4693,7 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
     }
     if (nullishOf(value.type)) {
       const kindOf = type => type === 'f64' ? 'number' : type === 'bool' ? 'boolean' : type === 'text' ? 'string'
-        : type === 'symbol' ? 'symbol' : 'object';
+        : type === 'symbol' ? 'symbol' : fnOf(type) || funcOf(type) ? 'function' : 'object';
       const inner = kindOf(nullishOf(value.type));
       let ir = literal.text === 'undefined' ? { kind: 'isundefined', value: value.ir, negate: false }
         : literal.text === 'object' && inner === 'object' ? { kind: 'isundefined', value: value.ir, negate: true }
@@ -4289,7 +4705,7 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
     }
     const defined = definedOf(value.type);
     const kind = type => type === 'f64' ? 'number' : type === 'bool' ? 'boolean' : type === 'text' ? 'string'
-      : type === 'symbol' ? 'symbol' : 'object';
+      : type === 'symbol' ? 'symbol' : fnOf(type) || funcOf(type) ? 'function' : 'object';
     const nullable = local?.nullable ?? Boolean(checker.getTypeAtLocation(subject).flags & ts.TypeFlags.Unknown
       ? false : (checker.getTypeAtLocation(subject).isUnion?.() && checker.getTypeAtLocation(subject).types
         .some(part => part.flags & ts.TypeFlags.Null)));
@@ -4640,6 +5056,12 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
         if (!type || isCollection(definedOf(type) ?? type) || hasFn(type) || type === 'bytes' || type === 'dataview') {
           fail(decl, 'a local without an initializer must have a supported value type: ' + typeName(checked));
         }
+        if (isCell(checker.getSymbolAtLocation(decl.name))) {
+          if (!definedOf(type) || !cellable(type)) fail(decl, 'a local shared with a closure needs an initial value and a plain type');
+          const local = bindLocal(decl.name, { type, mutable: false, cell: true }, locals);
+          return [{ kind: 'let', name: local.name, type: `cell<${type}>`, mutable: false,
+            value: { kind: 'cellnew', value: { kind: 'undefined', type } } }];
+        }
         const local = bindLocal(decl.name, { type, mutable: true }, locals);
         if (definedOf(type)) return [{ kind: 'let', name: local.name, type, mutable: true, value: { kind: 'undefined', type } }];
         if (mayBeEmpty(checked)) fail(decl, 'a local without an initializer must have a supported value type: ' + typeName(checked));
@@ -4778,6 +5200,13 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
         const local = bindLocal(decl.name, { type, mutable: false }, locals);
         return { kind: 'let', name: local.name, type, mutable: passed && !definedOf(type), value: coerce(expr, type, decl.initializer) };
       }
+      if (ts.isIdentifier(decl.name) && isCell(checker.getSymbolAtLocation(decl.name))) {
+        // Shared with closures that change it, or that read it while it changes: a cell.
+        if (!cellable(type)) fail(decl, 'a local shared with a closure that changes it must hold a number, string, boolean, class instance or optional of one');
+        const local = bindLocal(decl.name, { type, mutable: false, cell: true }, locals);
+        return { kind: 'let', name: local.name, type: `cell<${type}>`, mutable: false,
+          value: { kind: 'cellnew', value: coerce(expr, type, decl.initializer) } };
+      }
       // A `let` that nothing assigns again (a hoisted `var` assigned once) is immutable.
       const changes = mutable && (!ts.isIdentifier(decl.name) || reassigned(decl.name));
       const local = bindLocal(decl.name, { type, mutable: changes }, locals);
@@ -4912,6 +5341,11 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
       let operand = update.operand;
       while (ts.isParenthesizedExpression(operand)) operand = operand.expression;
       const local = ts.isIdentifier(operand) && locals.get(checker.getSymbolAtLocation(operand));
+      if (local?.cell && local.type === 'f64') {
+        const cell = { kind: 'variable', name: local.name };
+        return [{ kind: 'expr', value: { kind: 'cellset', cell, value: { kind: 'binary', op: update.operator === K.PlusPlusToken ? '+' : '-',
+          left: { kind: 'cellget', cell }, right: { kind: 'literal', type: 'f64', value: '1' } } } }];
+      }
       if (!local?.mutable || local.type !== 'f64') fail(operand, 'update requires a mutable numeric let binding');
       return [{ kind: 'assign', name: local.name, op: update.operator === K.PlusPlusToken ? '+=' : '-=',
         value: { kind: 'literal', type: 'f64', value: '1' } }];
@@ -4948,21 +5382,24 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
       const { prefix, ir } = mapChange(update, locals);
       return [...prefix, ir].map(value => ({ kind: 'expr', value }));
     }
-    if (ts.isCallExpression(update) && q(update) && isPure(update.expression)
+    if (ts.isCallExpression(update) && q(update) && (isPure(update.expression) || ts.isPropertyAccessExpression(update.expression)
+          && stripParens(update.expression.expression).kind === K.ThisKeyword)
         && fnOf(definedOf(valueType(typeAt(update.expression)) ?? '') ?? '')) {
       // `f?.(x)` for its effect: call the function value when it is defined.
       const callee = expression(update.expression, locals);
-      const signature = fnOf(definedOf(callee.type) ?? '');
+      const owned = funcOf(definedOf(callee.type) ?? '');
+      const signature = owned ?? fnOf(definedOf(callee.type) ?? '');
       if (!signature) fail(update.expression, 'expected an optional function value');
       if (update.arguments.length !== signature.params.length) fail(update, 'a function value must be called with exactly its declared parameters');
       const args = update.arguments.map((arg, index) => coerce(expression(arg, locals), signature.params[index], arg));
       return [{ kind: 'if', test: { kind: 'isundefined', value: callee.ir, negate: true },
-        yes: [{ kind: 'expr', value: { kind: 'invoke', callee: { kind: 'unwrap', value: callee.ir }, args } }] }];
+        yes: [{ kind: 'expr', value: { kind: owned ? 'callfunc' : 'invoke', callee: { kind: 'unwrap', value: callee.ir }, args } }] }];
     }
     if (ts.isCallExpression(update)) {
       // A call for its effect: a function returning nothing, or a result left unused.
       const call = expression(update, locals);
-      if (call.ir.kind !== 'call' && call.ir.kind !== 'invoke' && call.ir.kind !== 'mutate' && call.ir.kind !== 'arraypop') {
+      if (call.ir.kind !== 'call' && call.ir.kind !== 'invoke' && call.ir.kind !== 'callfunc' && call.ir.kind !== 'mutate'
+          && call.ir.kind !== 'arraypop') {
         fail(update, 'only calls to module functions can be statements');
       }
       // A call that never returns (it always throws): control does not continue.
@@ -4996,6 +5433,7 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
       return [{ kind: 'assign', name: local.name, op: '=',
         value: { kind: 'pow', left: { kind: 'variable', name: local.name }, right: exponent.ir } }];
     }
+    if (local?.cell) return cellAssignment(local, assignment.get(operatorToken.kind), right, left, locals);
     const op = assignment.get(operatorToken.kind);
     if (!op || !local?.mutable) fail(left, 'assignment requires a mutable scalar let binding in this function');
     const expr = expression(right, locals);
@@ -5787,7 +6225,8 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
         let type = ownedType(declared);
         if (type && member.questionToken && !definedOf(type)) type = optionalOf(type);
         if (!type) fail(member, 'unsupported field type: ' + unsupportedType(declared));
-        if (hasFn(type)) fail(member, 'fields holding functions are unsupported; declare a method instead');
+        type = toFunc(type);
+        if (!type || hasFn(type)) fail(member, 'fields holding functions that take functions or change a parameter are unsupported');
         if (type === 'bytes' || type === 'dataview') fail(member, 'fields holding a Uint8Array or DataView are unsupported');
         if (isStatic) {
           const field = { kind: 'static', key, type, class: info, decl: member,
@@ -5865,7 +6304,8 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
       let type = property && ownedType(checker.getTypeOfSymbol(property));
       if (type && param.questionToken && !definedOf(type)) type = optionalOf(type);
       if (!type) fail(param, 'unsupported field type: ' + unsupportedType(checker.getTypeAtLocation(param)));
-      if (hasFn(type)) fail(param, 'fields holding functions are unsupported; declare a method instead');
+      type = toFunc(type);
+      if (!type || hasFn(type)) fail(param, 'fields holding functions that take functions or change a parameter are unsupported');
       if (type === 'bytes' || type === 'dataview') fail(param, 'fields holding a Uint8Array or DataView are unsupported');
       const field = { kind: 'field', key, ir: fieldIrName(info, key), type, class: info, decl: param, paramProperty: param };
       info.fields.push(field);
@@ -6057,6 +6497,7 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
     const isSuper = callee.expression.kind === K.SuperKeyword;
     const member = memberAt(callee);
     if (!member) return undefined;
+    if ((member.kind === 'field' || member.kind === 'static') && funcOf(definedOf(member.type) ?? member.type)) return undefined;
     if (member.kind !== 'method') fail(node, 'calling a field or accessor value is unsupported; declare a method');
     if (node.typeArguments) fail(node, 'explicit type arguments are unsupported');
     const args = argumentValues(member.binding, node, locals);
@@ -7186,6 +7627,20 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
     implementation.parameters.forEach((param, index) => {
       const symbol = ts.isIdentifier(param.name) && checker.getSymbolAtLocation(param.name);
       const local = symbol && locals.get(symbol);
+      if (local && isCell(symbol)) {
+        // A parameter shared with closures that change it: a cell holding its value.
+        if (!cellable(local.type)) {
+          fail(param, 'a parameter shared with a closure that changes it must hold a number, string, boolean or optional of one');
+        }
+        const entry = params[index + (fn.thisType ? 1 : 0)];
+        entry.name = `__tsr_in_${local.name}`;
+        delete local.parameter;
+        local.cell = true;
+        local.mutable = false;
+        rebound.push({ kind: 'let', name: local.name, type: `cell<${local.type}>`, mutable: false,
+          value: { kind: 'cellnew', value: { kind: 'variable', name: entry.name } } });
+        return;
+      }
       if (!local || fn.defaults[index] || isCollection(local.type) || hasFn(local.type)) return;
       let assigned = false;
       (function scan(node) {

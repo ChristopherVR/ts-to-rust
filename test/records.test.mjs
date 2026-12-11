@@ -243,7 +243,7 @@ test('records fail closed where object identity or sharing would be observable',
       /fresh value/u],
     ['interface P { points: number[] } export function f(): number { const a: number[] = []; let n = 0; for (let i = 0; i < 2; i++) { const p: P = { points: a }; n += p.points.length; } return n; }',
       /outside a loop|used afterwards/u],
-    ['interface M { run(): number } export function f(m: M): number { return m.run(); }', /unsupported parameter type/u],
+    ['interface M { run(f: () => number): number } export function f(m: M): number { return m.run(() => 1); }', /unsupported parameter type/u],
   ]) {
     write('entry.ts', source);
     const result = compile();

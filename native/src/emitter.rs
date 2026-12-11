@@ -353,7 +353,11 @@ impl<'m> Emitter<'m> {
             let items = emitter.interop_items()?;
             emitter.output.borrow_mut().push_str(&items);
         }
-        if emitter.throws || emitter.output.borrow().contains("self::__tsr_async::") {
+        emitter.function_types()?;
+        if emitter.throws
+            || emitter.output.borrow().contains("self::__tsr_async::")
+            || emitter.output.borrow().contains("self::__tsr_func::")
+        {
             if emitter.uses_global_name("__tsr_error") {
                 return invalid("module binding conflicts with the error helper");
             }
@@ -520,6 +524,59 @@ impl<'m> Emitter<'m> {
             output.insert_str(header, errors::CATCH_MACRO);
         }
         Ok(output)
+    }
+
+    /// The aliases of the owned function value types the output names (`__TsrFnN`), and the
+    /// function value and cell runtimes when used.
+    fn function_types(&self) -> Result<()> {
+        let mut defined = std::collections::BTreeSet::new();
+        loop {
+            let pending: std::collections::BTreeSet<u32> = {
+                let output = self.output.borrow();
+                output
+                    .match_indices("self::__TsrFn")
+                    .filter_map(|(index, found)| {
+                        let digits: String = output[index + found.len()..]
+                            .chars()
+                            .take_while(char::is_ascii_digit)
+                            .collect();
+                        digits.parse().ok()
+                    })
+                    .filter(|id| !defined.contains(id))
+                    .collect()
+            };
+            if pending.is_empty() {
+                break;
+            }
+            for id in pending {
+                defined.insert(id);
+                let Some(ty) = Scalar::func_by_alias(id) else {
+                    return invalid(format!("unknown function value type {id}"));
+                };
+                if self.uses_global_name(&format!("__TsrFn{id}")) {
+                    return invalid("module binding conflicts with a function value type");
+                }
+                let definition = ty.func_definition().expect("owned function type");
+                writeln!(
+                    self.output.borrow_mut(),
+                    "\npub type __TsrFn{id} = {definition};"
+                )
+                .expect("writing to a String cannot fail");
+            }
+        }
+        if self.output.borrow().contains("self::__tsr_func::") {
+            if self.uses_global_name("__tsr_func") {
+                return invalid("module binding conflicts with the function value helper");
+            }
+            self.output.borrow_mut().push_str(FUNC_MODULE);
+        }
+        if self.output.borrow().contains("self::__tsr_cell::") {
+            if self.uses_global_name("__tsr_cell") {
+                return invalid("module binding conflicts with the cell helper");
+            }
+            self.output.borrow_mut().push_str(CELL_MODULE);
+        }
+        Ok(())
     }
 
     /// Checks that every record a type mentions exists, and that a record does not contain
@@ -1389,6 +1446,8 @@ impl<'m> Emitter<'m> {
                     Expr::Call { .. }
                         | Expr::MapChange { .. }
                         | Expr::Invoke { .. }
+                        | Expr::CallFunc { .. }
+                        | Expr::CellSet { .. }
                         | Expr::Mutate { .. }
                         | Expr::ArrayPop { .. }
                         | Expr::Diverge { .. }
@@ -2585,6 +2644,18 @@ impl<'m> Emitter<'m> {
         fallible: bool,
         scope: &Scopes,
     ) -> Result<String> {
+        self.closure_with(closure, ty, fallible, scope, "")
+    }
+
+    /// A closure whose body starts with `prelude` (rebinding what an owned closure captured).
+    fn closure_with(
+        &self,
+        closure: &Expr,
+        ty: Scalar,
+        fallible: bool,
+        scope: &Scopes,
+        prelude: &str,
+    ) -> Result<String> {
         let Expr::Closure {
             ty: own,
             params,
@@ -2649,6 +2720,9 @@ impl<'m> Emitter<'m> {
         let saved_callbacks = self.callbacks.replace(Vec::new());
         let saved_frames = self.frames.replace(Vec::new());
         let saved_fallible = self.current_fallible.replace(fallible);
+        if !prelude.is_empty() {
+            self.line(1, prelude);
+        }
         let outcome = (|| {
             if void {
                 self.statements(body, &mut inner, result, 1, Loop::Outside)?;
@@ -2804,6 +2878,9 @@ impl<'m> Emitter<'m> {
         if ty.signature().is_none() {
             return invalid(format!("expected a function type, got {ty}"));
         }
+        if let Expr::Lend { value } = bare {
+            return self.lent_function(value, ty, fallible, scope);
+        }
         match bare {
             Expr::Closure { ty: own, .. } => {
                 if *own != ty {
@@ -2873,6 +2950,139 @@ impl<'m> Emitter<'m> {
                 }
             }
         }
+    }
+
+    /// An owned function value (`func<..>`) made from a closure or a module function. A closure
+    /// owns copies of the locals it captures (cells share theirs; borrowed parameters are
+    /// copied and borrowed again inside) and always returns `Result`.
+    fn func_value(&self, ty: Scalar, value: &Expr, scope: &Scopes) -> Result<String> {
+        let Some((params, result)) = ty.func_signature() else {
+            return invalid("expected an owned function type");
+        };
+        let Some(borrowed) = Scalar::function(params.clone(), result) else {
+            return invalid("an owned function type must have a plain signature");
+        };
+        self.check_type(ty, &mut Vec::new())?;
+        let error = self.error_type();
+        match value {
+            Expr::Closure { ty: own, body, .. } => {
+                if *own != borrowed {
+                    return invalid(format!("closure of type {own} stored as {ty}"));
+                }
+                let mut captured: Vec<&str> = crate::effects::used_names(body)
+                    .into_iter()
+                    .filter(|name| scope.get(name).is_some())
+                    .collect();
+                captured.sort_unstable();
+                let mut outside = String::new();
+                let mut inside = String::new();
+                for name in captured {
+                    let local = scope.get(name).expect("captured local");
+                    let emitted = self.emitted_name(name, scope).to_owned();
+                    if self.function_locals.borrow().contains_key(&emitted) {
+                        return invalid(format!(
+                            "an owned function value cannot capture the borrowed function value {name}"
+                        ));
+                    }
+                    if local.borrowed {
+                        write!(
+                            outside,
+                            "let {emitted} = ::std::borrow::ToOwned::to_owned({emitted}); "
+                        )
+                        .expect("writing to a String cannot fail");
+                        write!(inside, "let {emitted} = &*{emitted}; ")
+                            .expect("writing to a String cannot fail");
+                    } else if local.ty.is_owned() {
+                        write!(outside, "let {emitted} = {emitted}.clone(); ")
+                            .expect("writing to a String cannot fail");
+                    }
+                }
+                let closure = self.closure_with(value, borrowed, true, scope, inside.trim_end())?;
+                Ok(format!(
+                    "{{ {outside}{ty} {{ 0: ::std::sync::Arc::new(move {closure}) }} }}"
+                ))
+            }
+            Expr::FnRef { name } => {
+                let own = self.function_reference_type(name)?;
+                if own != borrowed {
+                    return invalid(format!("function {name} stored as {ty}"));
+                }
+                let emitted = &self.emitted_globals[name.as_str()];
+                let names = (0..params.len())
+                    .map(|index| format!("__tsr_arg{index}"))
+                    .collect::<Vec<_>>();
+                let signature = names
+                    .iter()
+                    .zip(&params)
+                    .map(|(name, param)| format!("{name}: {}", param.parameter()))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                let call = format!("{emitted}({})", names.join(", "));
+                let body = match (
+                    self.fallible.contains(name.as_str()),
+                    result == Scalar::Void,
+                ) {
+                    (true, _) => call,
+                    (false, true) => format!("{{ {call}; ::core::result::Result::Ok(()) }}"),
+                    (false, false) => format!("::core::result::Result::Ok({call})"),
+                };
+                Ok(format!(
+                    "{ty} {{ 0: ::std::sync::Arc::new(|{signature}| -> ::core::result::Result<{result}, {error}> {{ {body} }}) }}"
+                ))
+            }
+            _ => invalid("an owned function value is made from a closure or a module function"),
+        }
+    }
+
+    /// An owned function value lent to a function-typed parameter (`&mut dyn FnMut`) for one
+    /// call: a closure calling it, which can fail.
+    fn lent_function(
+        &self,
+        value: &Expr,
+        ty: Scalar,
+        fallible: bool,
+        scope: &Scopes,
+    ) -> Result<String> {
+        let rendered = self.expression(value, scope)?;
+        let Some((params, result)) = rendered.ty.func_signature() else {
+            return invalid("only an owned function value can be lent");
+        };
+        if Scalar::function(params.clone(), result) != Some(ty) {
+            return invalid(format!("{} lent where {ty} is expected", rendered.ty));
+        }
+        if !fallible {
+            return invalid("an owned function value is lent where errors cannot propagate");
+        }
+        let held = self.fresh_local_name("__tsr_function", scope);
+        let names = (0..params.len())
+            .map(|index| self.fresh_local_name(&format!("__tsr_arg{index}"), scope))
+            .collect::<Vec<_>>();
+        let signature = names
+            .iter()
+            .zip(&params)
+            .map(|(name, param)| format!("{name}: {}", param.parameter()))
+            .collect::<Vec<_>>()
+            .join(", ");
+        Ok(format!(
+            "&mut {{ let {held} = {}; move |{signature}| ({held}.0)({}) }}",
+            rendered.rust,
+            names.join(", ")
+        ))
+    }
+
+    /// The Rust of a shared cell (a local, without copying the handle) and the type it holds.
+    fn cell_handle(&self, cell: &Expr, scope: &Scopes) -> Result<(String, Scalar)> {
+        if let Expr::Variable { name } = cell
+            && let Some(local) = scope.get(name)
+            && let Some(value) = local.ty.cell_value()
+        {
+            return Ok((self.emitted_name(name, scope).to_owned(), value));
+        }
+        let rendered = self.render_expression(cell, scope, true)?;
+        let Some(value) = rendered.ty.cell_value() else {
+            return invalid(format!("{} is not a cell", rendered.ty));
+        };
+        Ok((rendered.rust, value))
     }
 
     /// A function value being called: its Rust, its function type, and whether it can fail.
@@ -4692,6 +4902,87 @@ impl<'m> Emitter<'m> {
                     (result, format!("{{ {lets}{call} }}"))
                 }
             }
+            Expr::Func { ty, value } => (*ty, self.func_value(*ty, value, scope)?),
+            Expr::CallFunc { callee, args } => {
+                let target = self.expression(callee, scope)?;
+                let Some((params, result)) = target.ty.func_signature() else {
+                    return invalid("only owned function values can be called with callfunc");
+                };
+                if params.len() != args.len() {
+                    return invalid(format!(
+                        "function value expects {} arguments; got {}",
+                        params.len(),
+                        args.len()
+                    ));
+                }
+                let args = args
+                    .iter()
+                    .zip(&params)
+                    .map(|(arg, param)| self.value_argument(arg, *param, scope))
+                    .collect::<Result<Vec<_>>>()?;
+                // The callee is read first (and any lock it takes released), then the arguments.
+                let held = self.fresh_local_name("__tsr_callee", scope);
+                let call = format!("({held}.0)({})", args.join(", "));
+                let call = if propagate {
+                    self.propagated(&call).ok_or_else(|| {
+                        CompileError::InvalidIr(
+                            "a function value is called where errors cannot propagate".into(),
+                        )
+                    })?
+                } else {
+                    call
+                };
+                (
+                    result,
+                    format!("{{ let {held} = {}; {call} }}", target.rust),
+                )
+            }
+            Expr::Lend { .. } => {
+                return invalid("an owned function value is lent only to a function parameter");
+            }
+            Expr::CellNew { value } => {
+                let value = self.owned_value(value, scope)?;
+                let Some(ty) = Scalar::cell(value.ty) else {
+                    return invalid(format!("a cell cannot hold {}", value.ty));
+                };
+                (ty, format!("self::__tsr_cell::Cell::new({})", value.rust))
+            }
+            Expr::CellGet { cell } => {
+                let (rust, ty) = self.cell_handle(cell, scope)?;
+                (ty, format!("{rust}.get()"))
+            }
+            Expr::CellSet { cell, value } => {
+                let (rust, ty) = self.cell_handle(cell, scope)?;
+                let value = self.owned_value(value, scope)?.expect(ty, "cell value")?;
+                // The value is computed (and any cell it reads released) before the write.
+                let held = self.fresh_local_name("__tsr_value", scope);
+                (
+                    Scalar::Void,
+                    format!("{{ let {held} = {value}; {rust}.set({held}) }}"),
+                )
+            }
+            Expr::CellIncrement {
+                cell,
+                delta,
+                prefix,
+            } => {
+                let (rust, ty) = self.cell_handle(cell, scope)?;
+                if ty != Scalar::F64 {
+                    return invalid("only a number cell can be incremented");
+                }
+                let held = self.fresh_local_name("__tsr_value", scope);
+                let result = if *prefix {
+                    format!("{held} + {delta:?}_f64")
+                } else {
+                    held.clone()
+                };
+                (
+                    Scalar::F64,
+                    format!(
+                        "{{ let {held} = {rust}.get(); {rust}.set({held} + {delta:?}_f64); {result} }}"
+                    ),
+                )
+            }
             Expr::OptionalChain { input, name, then } => {
                 self.optional_chain(input, name, then, scope)?
             }
@@ -6003,6 +6294,73 @@ impl<'m> Emitter<'m> {
 fn is_data(ty: Scalar) -> bool {
     ty.is_composite() || ty.defined().is_some() || ty == Scalar::symbol()
 }
+
+/// Owned function values: a shared closure, compared by identity (JavaScript's `===`).
+const FUNC_MODULE: &str = "
+#[allow(dead_code)]
+pub mod __tsr_func {
+    pub struct Func<F: ?Sized>(pub ::std::sync::Arc<F>);
+
+    impl<F: ?Sized> Clone for Func<F> {
+        fn clone(&self) -> Self {
+            Self(::std::sync::Arc::clone(&self.0))
+        }
+    }
+
+    impl<F: ?Sized> PartialEq for Func<F> {
+        fn eq(&self, other: &Self) -> bool {
+            ::std::sync::Arc::ptr_eq(&self.0, &other.0)
+        }
+    }
+
+    impl<F: ?Sized> ::core::fmt::Debug for Func<F> {
+        fn fmt(&self, f: &mut ::core::fmt::Formatter<'_>) -> ::core::fmt::Result {
+            f.write_str(\"[Function]\")
+        }
+    }
+}
+";
+
+/// Locals shared by a function and the closures that capture them: every holder reads and
+/// writes one value. A lock is held only inside `get` and `set`.
+const CELL_MODULE: &str = "
+#[allow(dead_code)]
+pub mod __tsr_cell {
+    pub struct Cell<T>(::std::sync::Arc<::std::sync::Mutex<T>>);
+
+    impl<T> Clone for Cell<T> {
+        fn clone(&self) -> Self {
+            Self(::std::sync::Arc::clone(&self.0))
+        }
+    }
+
+    impl<T> PartialEq for Cell<T> {
+        fn eq(&self, other: &Self) -> bool {
+            ::std::sync::Arc::ptr_eq(&self.0, &other.0)
+        }
+    }
+
+    impl<T> ::core::fmt::Debug for Cell<T> {
+        fn fmt(&self, f: &mut ::core::fmt::Formatter<'_>) -> ::core::fmt::Result {
+            f.write_str(\"Cell\")
+        }
+    }
+
+    impl<T: Clone> Cell<T> {
+        pub fn new(value: T) -> Self {
+            Self(::std::sync::Arc::new(::std::sync::Mutex::new(value)))
+        }
+
+        pub fn get(&self) -> T {
+            self.0.lock().unwrap_or_else(::std::sync::PoisonError::into_inner).clone()
+        }
+
+        pub fn set(&self, value: T) {
+            *self.0.lock().unwrap_or_else(::std::sync::PoisonError::into_inner) = value;
+        }
+    }
+}
+";
 
 /// JavaScript symbols: ids from a counter, so each `Symbol()` differs from every other.
 const SYMBOL_MODULE: &str = "

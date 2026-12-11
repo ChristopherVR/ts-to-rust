@@ -230,14 +230,11 @@ test('function values fail closed where Rust would differ from JavaScript', t =>
   const { write, compile } = workspace(t);
   const apply = 'function apply(x: number, cb: () => number): number { return x + cb(); }\n';
   for (const [source, message] of [
-    ['export function entry(n: number): () => number { return () => n; }', /captures locals cannot be stored in an array, record or map, or returned/u],
     ['export function entry(n: number): number { const fs = [() => n]; return fs.length; }', /captures locals cannot be stored/u],
     ['export function entry(): number { const g = function (this: { x: number }) { return this.x; }; return 1; }', /`this` is unsupported/u],
     [apply + 'export function entry(): number { return apply(1, function () { return arguments.length; }); }', /`arguments` is unsupported/u],
     ['export function entry(n: number): number { const g = (k: number): number => k > 0 ? g(k - 1) : 0; return g(n); }', /recursion/u],
     [apply + 'export function entry(): number { let n = 0; return apply(n, () => n++); }', /another argument that uses it/u],
-    ['export function entry(): number { let n = 0; const inc = () => { n++; }; inc(); const k = n; inc(); return k; }', /cannot be used while inc can still be called/u],
-    ['export function entry(): number { let n = 0; const get = () => n; n = 2; return get(); }', /cannot change while get can still be called/u],
     ['function run(f: (x: number) => number): number { return f(1); }\nexport function entry(): number { return run((x = 2) => x); }', /plain names/u],
     ['function id<T>(x: T): T { return x; }\nfunction run(f: (x: number) => number): number { return f(1); }\nexport function entry(): number { return run(id); }', /generic function cannot be used as a value/u],
     ['interface B { items: number[] }\nfunction run(f: () => B): number { return f().items.length; }\nexport function entry(): number { const out: number[] = [1]; return run(() => ({ items: out })); }', /cannot move a captured/u],

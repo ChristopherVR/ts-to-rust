@@ -184,6 +184,9 @@ export function emitPackage(model, types, rootNames, { errors, memberNames, extr
     let node = identifier;
     if (ts.isPropertyAccessExpression(node.parent) && node.parent.name === node) node = node.parent;
     while (ts.isParenthesizedExpression(node.parent)) node = node.parent;
+    // `f.apply(this, arguments)` lowered as `f(a, b, c)`.
+    if (ts.isPropertyAccessExpression(node.parent) && node.parent.expression === node && ts.isCallExpression(node.parent.parent)
+        && node.parent.parent.expression === node.parent && types.forwardedArguments(node.parent.parent)) return node.parent.parent;
     return ts.isCallExpression(node.parent) && node.parent.expression === node ? node.parent : undefined;
   }
   // `F.key` read of a constant property of a top-level function: its function's info.
@@ -308,6 +311,12 @@ export function emitPackage(model, types, rootNames, { errors, memberNames, extr
   function moduleEnv(module, imports) {
     return {
       s: '',
+      // A shared collection's handle class created in another module than the one declaring it
+      // is imported.
+      wrapper(info) {
+        if (info.module !== module) imports.add(JSON.stringify([info.module.file, info.name, info.name]));
+        return info.name;
+      },
       // A constant property of a function declared in another module is imported.
       constant(info, key, base) {
         const name = constantName(info, key);
@@ -344,10 +353,6 @@ export function emitPackage(model, types, rootNames, { errors, memberNames, extr
       if (declaredWrappers.has(wrapper)) continue;
       declaredWrappers.add(wrapper);
       added = true;
-      if (wrapper.modules.size > 1) {
-        const other = [...wrapper.modules].find(module => module !== wrapper.module);
-        jsFail(other.source.statements[0] ?? other.source, `a shared ${wrapper.array ? 'array' : 'dictionary'} is created in two modules`);
-      }
       const file = files.get(wrapper.module.file);
       const classRef = classRefIn(wrapper.module);
       const items = types.wrapperItems(wrapper, classRef);
@@ -680,7 +685,7 @@ export function emitPackage(model, types, rootNames, { errors, memberNames, extr
       + `  set ${key}(value: ${typed(types.stored(info, key, classRef), info.decl, `property ${info.name}.${key}`)}) `
       + `{ this.__tsr_${key} = value; }\n`;
     for (const key of types.ownProperties(info)) {
-      if (info.members.get(key)?.kind === 'data') continue;
+      if (info.members.get(key)?.kind === 'data' || types.isConstructorProperty(info, key)) continue;
       const inferred = types.property(info, key, classRef);
       const type = typed(inferred, info.decl, `property ${info.name}.${key}`);
       if (!assigned.has(key) && overridden(key)) {
@@ -884,6 +889,14 @@ export function emitPackage(model, types, rootNames, { errors, memberNames, extr
     return arrayLikeHelpers.get(key).name;
   }
 
+  // Names, `this`, property reads and `||` / `&&` of them: evaluating it has no effect.
+  function isPureRead(node) {
+    node = strip(node);
+    if (ts.isIdentifier(node) || node.kind === K.ThisKeyword) return true;
+    if (ts.isPropertyAccessExpression(node)) return isPureRead(node.expression);
+    return ts.isBinaryExpression(node) && [K.BarBarToken, K.AmpersandAmpersandToken].includes(node.operatorToken.kind)
+      && isPureRead(node.left) && isPureRead(node.right);
+  }
   function collectEdits(root, edits, classRef, typed) {
     const source = root.getSourceFile();
     const chained = [];
@@ -932,6 +945,28 @@ export function emitPackage(model, types, rootNames, { errors, memberNames, extr
         while (ts.isParenthesizedExpression(outer.parent)) outer = outer.parent;
         const tested = ts.isIfStatement(outer.parent) && outer.parent.expression === outer;
         edits.push({ pos: node.getStart(source), end: node.end, text: tested ? 'false' : 'undefined' });
+        return;
+      }
+      // A property that only ever holds one constructor is not stored: `this.p = a || C;` of a
+      // pure value is left out, and a read names the class.
+      if (ts.isExpressionStatement(node) && ts.isBinaryExpression(strip(node.expression))
+          && strip(node.expression).operatorToken.kind === K.EqualsToken && ts.isPropertyAccessExpression(strip(strip(node.expression).left))
+          && types.constructorProperty(strip(strip(node.expression).left))) {
+        if (!isPureRead(strip(node.expression).right)) jsFail(node, 'a constructor stored in a property must be a plain read');
+        edits.push({ pos: node.getStart(source), end: node.end, text: '' });
+        return;
+      }
+      if (ts.isPropertyAccessExpression(node) && !isWriteTarget(node) && types.constructorProperty(node)) {
+        if (!isPureRead(node.expression)) jsFail(node, 'a constructor read from a property needs a plain receiver');
+        edits.push({ pos: node.getStart(source), end: node.end, text: classRef(types.constructorProperty(node)) });
+        return;
+      }
+      // `f.apply(this, arguments)` forwarding exactly the parameters: `f(a, b, c)`.
+      if (ts.isCallExpression(node) && types.forwardedArguments(node)) {
+        const callee = strip(node.expression);
+        const names = types.forwardedArguments(node).parameters.map(parameter => parameter.name.text);
+        edits.push({ pos: callee.expression.end, end: node.end, text: `(${names.join(', ')})` });
+        visit(callee.expression);
         return;
       }
       // A branch inference proves unreachable is an empty block.
@@ -1077,7 +1112,8 @@ export function emitPackage(model, types, rootNames, { errors, memberNames, extr
       if (ts.isArrayLiteralExpression(node) || ts.isObjectLiteralExpression(node) || ts.isCallExpression(node)) {
         const wrapper = types.sharedAllocation(node, env.s);
         if (wrapper) {
-          edits.push({ pos: node.getStart(source), end: node.getStart(source), text: `new ${classRef(wrapper)}(` });
+          classRef(wrapper);
+          edits.push({ pos: node.getStart(source), end: node.getStart(source), text: `new ${env.wrapper ? env.wrapper(wrapper) : classRef(wrapper)}(` });
           edits.push({ pos: node.end, end: node.end, text: ')', after: true });
         }
       }

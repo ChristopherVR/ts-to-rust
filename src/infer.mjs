@@ -728,6 +728,58 @@ export function inferTypes(model, { seeds, imported } = {}) {
     return undefined;
   }
 
+  // The class a property read always yields as a constructor value (every class the receiver
+  // may be stores only that one constructor there), or undefined.
+  function constructorRead(node, context) {
+    const facts = typeOf(node, context);
+    return facts.length === 1 && facts[0].startsWith('ctor:') ? classByOrder.get(Number(facts[0].slice(5))) : undefined;
+  }
+  function constructorProperty(node) {
+    const key = node.name.text;
+    const instances = classesOf(receivers.get(node) ?? []);
+    if (!instances.length || instances.length !== (receivers.get(node) ?? []).length) return undefined;
+    const found = new Set(instances.map(info => {
+      const owner = declaringClass(info, key);
+      const facts = owner && !isHoisted(owner, key) ? read(propertySlot(owner, key)) : [];
+      return facts.length === 1 && facts[0].startsWith('ctor:') ? facts[0] : undefined;
+    }));
+    const [fact] = found;
+    return found.size === 1 && fact ? classByOrder.get(Number(fact.slice(5))) : undefined;
+  }
+
+  const forwardedCalls = new WeakMap();
+  // Argument counts each function is called with (-1: a spread), in every copy.
+  const argumentCounts = new Map();
+  // `f.apply(this, arguments)` in a strict-mode function whose parameters are plain names: the
+  // enclosing function, when no parameter is assigned before the call. (`arguments` is then
+  // exactly the parameters when every call passes one argument per parameter; see
+  // `forwardsExactly`.) `f` must not use `this`.
+  function forwardedArguments(node) {
+    const callee = strip(node.expression);
+    if (!ts.isPropertyAccessExpression(callee) || callee.name.text !== 'apply' || node.arguments.length !== 2
+        || strip(node.arguments[0]).kind !== K.ThisKeyword || !ts.isIdentifier(strip(node.arguments[1]))
+        || strip(node.arguments[1]).text !== 'arguments') return undefined;
+    const enclosing = ts.findAncestor(node.parent, parent => isFunctionNode(parent) && !ts.isArrowFunction(parent));
+    const module = enclosing && [...model.modules.values()].find(item => item.source === enclosing.getSourceFile());
+    if (!enclosing || !module?.strict || enclosing.parameters.some(p => !ts.isIdentifier(p.name) || p.dotDotDotToken || p.initializer)) return undefined;
+    const target = strip(callee.expression);
+    const fn = ts.isIdentifier(target) ? functionAt(target) : undefined;
+    if (!fn || usesThis(fn)) return undefined;
+    const names = new Set(enclosing.parameters.map(p => checker.getSymbolAtLocation(p.name)));
+    let written = false;
+    (function visit(child) {
+      if (written || child.pos >= node.pos) return;
+      if (ts.isBinaryExpression(child) && ts.isAssignmentOperator(child.operatorToken.kind) && ts.isIdentifier(strip(child.left))
+          && names.has(checker.getSymbolAtLocation(strip(child.left))) && child.end <= node.pos) written = true;
+      if ((ts.isPrefixUnaryExpression(child) || ts.isPostfixUnaryExpression(child)) && ts.isIdentifier(strip(child.operand))
+          && names.has(checker.getSymbolAtLocation(strip(child.operand)))) written = true;
+      ts.forEachChild(child, visit);
+    })(enclosing.body);
+    if (written || ts.findAncestor(node, parent => parent !== enclosing && ts.isIterationStatement(parent, false)
+        && parent.pos >= enclosing.pos)) return undefined;
+    return enclosing;
+  }
+
   function classesOf(list) {
     return list.filter(fact => fact.startsWith('class:')).map(fact => classByOrder.get(Number(fact.slice(6))));
   }
@@ -746,6 +798,8 @@ export function inferTypes(model, { seeds, imported } = {}) {
 
   // `suffixes`: the copies of `fn` that receive the arguments.
   function flowArguments(fn, args, context, suffixes = ['']) {
+    if (!argumentCounts.has(fn)) argumentCounts.set(fn, new Set());
+    argumentCounts.get(fn).add(args.some(ts.isSpreadElement) ? -1 : args.length);
     args.forEach((argument, index) => {
       const value = typeOf(argument, context);
       const parameter = fn.parameters[index];
@@ -1827,8 +1881,10 @@ export function inferTypes(model, { seeds, imported } = {}) {
       case K.BinaryExpression: return binary(node, context);
       case K.CallExpression: return call(node, context);
       case K.NewExpression: {
-        const info = ts.isIdentifier(node.expression) || ts.isPropertyAccessExpression(node.expression)
+        let info = ts.isIdentifier(node.expression) || ts.isPropertyAccessExpression(node.expression)
           ? model.classOfIdentifier(node.expression) : undefined;
+        // `new this.domHandler(...)`: a property that only ever holds one constructor.
+        if (!info && ts.isPropertyAccessExpression(strip(node.expression))) info = constructorRead(strip(node.expression), context);
         if (info) {
           flowArguments(info.decl, node.arguments ?? [], context);
           return ['class:' + info.order];
@@ -2152,6 +2208,19 @@ export function inferTypes(model, { seeds, imported } = {}) {
 
   function call(node, context) {
     const callee = strip(node.expression);
+    // `f.apply(this, arguments)` forwarding exactly the enclosing function's parameters: the
+    // call `f(a, b, c)` (see forwardedArguments).
+    const forwarded = forwardedArguments(node);
+    if (forwarded) {
+      const target = strip(callee.expression);
+      if (!forwardedCalls.has(node)) {
+        // The same call, as `f(a, b, c)`: it shares the node's identity (its copies and variants).
+        const direct = Object.create(node, { expression: { value: target }, arguments: { value: forwarded.parameters.map(p => p.name) } });
+        ids.set(direct, nodeId(node));
+        forwardedCalls.set(node, direct);
+      }
+      return call(forwardedCalls.get(node), context);
+    }
     // Base.call(this, ...) inside a constructor: the base constructor.
     if (ts.isPropertyAccessExpression(callee) && callee.name.text === 'call' && node.arguments[0]?.kind === K.ThisKeyword) {
       const info = model.classOfIdentifier(strip(callee.expression));
@@ -2211,6 +2280,13 @@ export function inferTypes(model, { seeds, imported } = {}) {
         const result = [];
         for (const info of instances) {
           const methods = methodsOf(info, key).filter(member => member.kind === 'method');
+          // A function value held by a property (`this.assign = options.assign || assign`).
+          const owner = !methods.length && declaringClass(info, key);
+          const held = owner ? functionsOf(read(propertySlot(owner, key))) : [];
+          if (held.length) {
+            result.push(...callFunctions(held, node.arguments, context));
+            continue;
+          }
           if (!methods.length) note(callee, `class ${info.name} has no method ${key}`);
           for (const method of methods) {
             flowArguments(method.fn, node.arguments, context);
@@ -2574,8 +2650,9 @@ export function inferTypes(model, { seeds, imported } = {}) {
     if (!wrappers.has(kind)) {
       const array = kind.startsWith('array:');
       const count = [...wrappers.values()].filter(wrapper => wrapper.array === array).length + 1;
-      const taken = new Set(module.source.statements.flatMap(statement => statement.name ? [statement.name.text]
-        : ts.isVariableStatement(statement) ? statement.declarationList.declarations.map(item => item.name.getText()) : []));
+      // Other modules creating the same kind import the class, so no module may use the name.
+      const taken = new Set([...model.modules.values()].flatMap(other => other.source.statements.flatMap(statement => statement.name ? [statement.name.text]
+        : ts.isVariableStatement(statement) ? statement.declarationList.declarations.map(item => item.name.getText()) : [])));
       let name = `${array ? 'SharedArray' : 'SharedDict'}${count}`;
       while (taken.has(name) || [...classes.values()].some(info => info.name === name)) name += '_';
       wrappers.set(kind, { name, kind, array, module, wrapper: true, modules: new Set() });
@@ -2705,6 +2782,22 @@ export function inferTypes(model, { seeds, imported } = {}) {
     calleeVariant: (call, s = '') => {
       const key = nodeId(call) + s;
       return callVariants.has(key) ? callVariants.get(key) : undefined;
+    },
+    // The class a property access reads when the property only ever holds that one
+    // constructor (it is then not stored: reads name the class).
+    constructorProperty,
+    isConstructorProperty: (info, key) => {
+      const owner = declaringClass(info, key);
+      const facts = owner && !isHoisted(owner, key) ? read(propertySlot(owner, key)) : [];
+      return facts.length === 1 && facts[0].startsWith('ctor:');
+    },
+    // `f.apply(this, arguments)` that is exactly `f(p1, ..., pn)`: the enclosing function, when
+    // every call of it the program can make passes one argument per parameter (calls from the
+    // typed program follow the lowered signature, whose parameters are all required).
+    forwardedArguments: node => {
+      const enclosing = forwardedArguments(node);
+      const counts = enclosing && argumentCounts.get(enclosing);
+      return counts && [...counts].every(count => count === enclosing.parameters.length) ? enclosing : undefined;
     },
     // A hoisted field holds `undefined` until a subclass assigns it.
     property: (info, key, classRef) => isHoisted(info, key) ? typeOfSlot(propertySlot(info, key), classRef, new Set(), ['undefined'])

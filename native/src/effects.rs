@@ -113,7 +113,9 @@ fn function_value(arg: &Expr) -> Option<&Expr> {
         Expr::Some { value } | Expr::Group { value } | Expr::Unwrap { value } => {
             function_value(value)
         }
-        Expr::Closure { .. } | Expr::FnRef { .. } | Expr::Variable { .. } => Some(arg),
+        Expr::Closure { .. } | Expr::FnRef { .. } | Expr::Variable { .. } | Expr::Lend { .. } => {
+            Some(arg)
+        }
         _ => None,
     }
 }
@@ -615,6 +617,24 @@ impl<'a> Effects<'a> {
                 self.expression(input);
                 self.expression(index);
             }
+            // Owned function values always return `Result` (any JavaScript function can throw).
+            Expr::Func { value, .. } | Expr::Lend { value } => {
+                self.throws = true;
+                self.expression(value);
+            }
+            Expr::CallFunc { callee, args } => {
+                self.fatal = true;
+                self.throws = true;
+                self.expression(callee);
+                self.expressions(args);
+            }
+            Expr::CellNew { value }
+            | Expr::CellGet { cell: value }
+            | Expr::CellIncrement { cell: value, .. } => self.expression(value),
+            Expr::CellSet { cell, value } => {
+                self.expression(cell);
+                self.expression(value);
+            }
             // A call into JavaScript (interop mode) can throw.
             Expr::Js { receiver, args, .. } => {
                 self.fatal = true;
@@ -880,6 +900,8 @@ pub(crate) fn fallible_functions(module: &Module) -> (Fallible<'_>, bool, bool) 
                         .contains(&(std::ptr::from_ref(*arg) as usize)),
                     Expr::FnRef { name } => fallible.functions.contains(name.as_str()),
                     Expr::Variable { name } => value_fails(&fallible, node.owner, name),
+                    // An owned function value can always fail.
+                    Expr::Lend { .. } => true,
                     _ => false,
                 };
                 if fails {

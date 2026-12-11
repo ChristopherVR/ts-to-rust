@@ -63,6 +63,13 @@ enum Def {
     Union(Vec<Scalar>),
     /// An object of a package kept as JavaScript (interop mode): a handle into the engine.
     JsObject,
+    /// An owned function value (`func<R;P1;P2>`): a shared, thread-safe closure that can be
+    /// stored, copied and returned. Calls always return `Result` (JavaScript functions may
+    /// throw). Parameters are passed as a function's are.
+    Func(Vec<Scalar>, Scalar),
+    /// A local shared between a function and the closures capturing it (`cell<T>`): reads
+    /// and writes go through the shared cell, so every holder sees every change.
+    Cell(Scalar),
 }
 
 /// The element kind of an owned typed array.
@@ -379,6 +386,72 @@ impl Scalar {
         }
     }
 
+    /// An owned function value with these parameters and result. Its parameters are plain
+    /// (no function types, nothing changed in place); its result is not a borrowed view.
+    pub(crate) fn func(params: Vec<Self>, result: Self) -> Option<Self> {
+        let plain =
+            |ty: Self| ty.signature().is_none() && ty.defined().and_then(Self::signature).is_none();
+        if !params
+            .iter()
+            .all(|param| plain(*param) && *param != Self::Void && param.lent().is_none())
+            || !plain(result)
+            || matches!(result, Self::Bytes | Self::DataView)
+        {
+            return None;
+        }
+        Some(Self::intern(Def::Func(params, result)))
+    }
+
+    /// The parameters and result of an owned function value type.
+    pub(crate) fn func_signature(self) -> Option<(Vec<Self>, Self)> {
+        match self.def() {
+            Def::Func(params, result) => Some((params, result)),
+            _ => None,
+        }
+    }
+
+    /// The Rust type an owned function value type names (its alias, `self::__TsrFnN`), as
+    /// `Func<dyn Fn(A, B) -> Result<R, Error> + Send + Sync>`.
+    pub(crate) fn func_definition(self) -> Option<String> {
+        let (params, result) = self.func_signature()?;
+        let params = params
+            .iter()
+            .map(|param| param.parameter())
+            .collect::<Vec<_>>()
+            .join(", ");
+        Some(format!(
+            "self::__tsr_func::Func<dyn Fn({params}) -> ::core::result::Result<{result}, self::__tsr_error::Error> + Send + Sync>"
+        ))
+    }
+
+    /// The owned function value type named by the alias `__TsrFn{id}`.
+    pub(crate) fn func_by_alias(id: u32) -> Option<Self> {
+        let table = TABLE.lock().expect("type table");
+        matches!(table.get(id as usize), Some(Def::Func(..))).then_some(Self(id))
+    }
+
+    /// A shared cell holding a local of type `value`.
+    pub(crate) fn cell(value: Self) -> Option<Self> {
+        match value.def() {
+            Def::Bytes
+            | Def::DataView
+            | Def::Void
+            | Def::Never
+            | Def::Fn(..)
+            | Def::Mut(_)
+            | Def::Cell(_) => None,
+            _ => Some(Self::intern(Def::Cell(value))),
+        }
+    }
+
+    /// The value a shared cell holds.
+    pub(crate) fn cell_value(self) -> Option<Self> {
+        match self.def() {
+            Def::Cell(value) => Some(value),
+            _ => None,
+        }
+    }
+
     /// Whether a type contains a function type anywhere inside it.
     pub(crate) fn has_function(self) -> bool {
         match self.def() {
@@ -578,6 +651,13 @@ impl Scalar {
                         return None;
                     }
                     union
+                } else if let Some(inner) = inner("func<") {
+                    let mut parts = split_top_level(inner).into_iter();
+                    let result = Self::parse(parts.next()?)?;
+                    let params = parts.map(Self::parse).collect::<Option<Vec<_>>>()?;
+                    Self::func(params, result)?
+                } else if let Some(inner) = inner("cell<") {
+                    Self::cell(Self::parse(inner)?)?
                 } else if let Some(inner) = inner("fn<") {
                     let mut parts = split_top_level(inner).into_iter();
                     let result = Self::parse(parts.next()?)?;
@@ -646,6 +726,8 @@ impl fmt::Display for Scalar {
                 write!(f, "self::__tsr_union::{}", names.join("Or"))
             }
             Def::JsObject => f.write_str("self::__tsr_js::Object"),
+            Def::Func(..) => write!(f, "self::__TsrFn{}", self.0),
+            Def::Cell(value) => write!(f, "self::__tsr_cell::Cell<{value}>"),
         }
     }
 }
