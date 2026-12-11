@@ -313,6 +313,7 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
     coerce: (value, target, node) => coerce(value, target, node), stripAssertions: node => stripAssertions(node),
     isPure: node => isPure(node), insideCaughtBlock: node => insideCaughtBlock(node),
     staticDecoder: node => staticDecoder(node),
+    staticDecoderFacts: node => decoderFacts.get(staticDecoder(node)),
     shorthandValue: (property, locals) => {
       const local = locals.get(checker.getShorthandAssignmentValueSymbol(property));
       if (!local) fail(property, 'a shorthand property of a host API argument must name a local');
@@ -341,6 +342,8 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
   const NO_CHANGES = new Set();
   const changingParams = new Set();
   const decoders = keyed();
+  // What a decoder configured at compile time reports: its encoding's name, fatal, ignoreBOM.
+  const decoderFacts = new WeakMap();
   // Top-level statements other than declarations (run at compile time).
   const topLevelCode = [];
   // `TextEncoder` bindings (module constants and locals): they have no Rust value.
@@ -3919,7 +3922,39 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
         const callback = lowerCallback(node.arguments[1], locals, { element: 'f64', result: elementOf(type), skipElement: true });
         return { type, ir: { kind: 'arraycallback', op: 'map', input: { kind: 'arrayrange', length: length.ir }, callback } };
       }
-      if (node.arguments.length !== 1) fail(node, 'Array.from with a mapping function is unsupported');
+      if (node.arguments.length === 2 && !node.arguments.some(ts.isSpreadElement)) {
+        // `Array.from(iterable, (value, index) => ...)`: as `map` over the iterated values. An
+        // array is iterated in place (a callback that changes it fails, as for `map`); a string's
+        // code points cannot change; a Set, Map keys or values, or a typed array are read from a
+        // copy, exact only while the callback cannot reach the source, so it may not name it. A
+        // generator would interleave its steps with the callback's, so it is unsupported.
+        const sourceNode = stripParens(node.arguments[0]);
+        const collectionCall = ts.isCallExpression(sourceNode) && ts.isPropertyAccessExpression(sourceNode.expression)
+          && ['keys', 'values'].includes(sourceNode.expression.name.text) && collectionType(sourceNode.expression.expression);
+        const sourceType = collectionCall ? collectionCall : valueType(typeAt(node.arguments[0]));
+        if (classOf(sourceType) || yieldedOf(sourceType)) fail(node.arguments[0], 'Array.from of an iterator with a mapping function is unsupported');
+        const part = iterableArray(node.arguments[0], locals);
+        if (!elementOf(sourceType) && sourceType !== 'text') {
+          let root = stripParens(node.arguments[0]);
+          while (ts.isCallExpression(root) && ts.isPropertyAccessExpression(root.expression)) root = stripParens(root.expression.expression);
+          while (ts.isPropertyAccessExpression(root) || ts.isElementAccessExpression(root)) root = stripParens(root.expression);
+          const symbol = ts.isIdentifier(root) && checker.getSymbolAtLocation(root);
+          if (!symbol) fail(node.arguments[0], 'Array.from with a mapping function needs its source held by a name');
+          (function scan(child) {
+            if (ts.isIdentifier(child) && checker.getSymbolAtLocation(child) === symbol) {
+              fail(child, 'an Array.from mapping function cannot use the collection it reads');
+            }
+            ts.forEachChild(child, scan);
+          })(node.arguments[1]);
+        }
+        const type = valueType(checker.getTypeAtLocation(node));
+        if (!elementOf(type)) fail(node, 'unsupported result type: ' + typeName(checker.getTypeAtLocation(node)));
+        const element = elementOf(part.type);
+        if (!element) fail(node.arguments[0], 'Array.from needs an iterable of supported values');
+        const callback = lowerCallback(node.arguments[1], locals, { element, result: elementOf(type) });
+        return { type, ir: { kind: 'arraycallback', op: 'map', input: part.ir, callback } };
+      }
+      if (node.arguments.length !== 1) fail(node, 'Array.from takes an iterable and an optional mapping function (no thisArg)');
       const part = iterableArray(node.arguments[0], locals);
       return { type: part.type, ir: { kind: 'arrayconcat', type: part.type, parts: [part.ir] } };
     }
@@ -5967,8 +6002,9 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
         if (key === 'ignoreBOM') keepBom = enabled;
       }
     }
-    if (encoding === 'single') return { single: resolved.single, fatal };
-    return { encoding, keep_bom: keepBom, fatal };
+    const config = encoding === 'single' ? { single: resolved.single, fatal } : { encoding, keep_bom: keepBom, fatal };
+    decoderFacts.set(config, { encoding: resolved.utf ?? resolved.name, fatal, ignoreBOM: keepBom });
+    return config;
   }
 
   // `const [a, , b = x, ...rest] = items`: element reads (undefined past the end, as the

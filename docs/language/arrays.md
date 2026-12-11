@@ -32,6 +32,7 @@ JavaScript reference identity must never become observable, so aliasing a local 
 - The callback methods `map`, `filter`, `some`, `every`, `find`, `findIndex`, `reduce`, `flatMap` and `forEach`. A callback parameter (other than `reduce`'s accumulator) may be a destructuring pattern, unpacked at the start of the body as a `const` declaration would be: `forEach(([key, value], i) => ...)` over tuples or arrays, `map(({ x, y: why }) => ...)` over records; the same holds for `sort` comparators. Nested patterns and defaults fail at conversion, as in declarations, and so do patterns in async callbacks.
 - `Array.from({ length }, (_, index) => ...)` (the element parameter must go unused) and `new Array(length).fill(value)` of numbers, booleans or strings build arrays, also in module data; invalid lengths panic with JavaScript's RangeError.
 - `[...x]` and `Array.from(x)` of arrays, Sets, Map keys or values, and typed arrays.
+- `Array.from(x, (value, index) => ...)` of an array, a string (by code point), a Set, Map keys or values, or a typed array, as `map` over the iterated values. A mapping function that changes the array it reads, or that names a Set, Map or typed array it reads (those are read from a copy), fails at conversion, as does one over an iterator (whose steps would interleave with it) or a `thisArg`.
 
 ## Sorting and reversing
 

@@ -483,6 +483,14 @@ export function createHost(ctx) {
       fail(node, `AbortSignal.${method} is not supported by the host layer`);
     }
     if (ts.isPropertyAccessExpression(node) && interfaceAt(node.expression) === 'TextDecoder'
+        && ['encoding', 'fatal', 'ignoreBOM'].includes(node.name.text) && ctx.staticDecoderFacts(node.expression)) {
+      // A decoder configured at compile time (a literal label and options): its properties are
+      // known; making the decoder has no other effect.
+      const value = ctx.staticDecoderFacts(node.expression)[node.name.text];
+      if (node.name.text === 'encoding') return { type: 'text', ir: { kind: 'textliteral', units: Array.from(value, char => char.charCodeAt(0)) } };
+      return { type: 'bool', ir: { kind: 'literal', type: 'bool', value: String(value) } };
+    }
+    if (ts.isPropertyAccessExpression(node) && interfaceAt(node.expression) === 'TextDecoder'
         && ['encoding', 'fatal', 'ignoreBOM'].includes(node.name.text) && !ctx.staticDecoder(node.expression)) {
       const op = { encoding: 'textDecoderEncoding', fatal: 'textDecoderFatal', ignoreBOM: 'textDecoderIgnoreBom' }[node.name.text];
       return host(op, [lower(node.expression, locals, 'host<textdecoder>', 'the decoder')], node.name.text === 'encoding' ? 'text' : 'bool');

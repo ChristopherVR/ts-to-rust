@@ -7969,6 +7969,11 @@ function createHost(ctx) {
       }
       fail3(node, `AbortSignal.${method2} is not supported by the host layer`);
     }
+    if (typescript_default.isPropertyAccessExpression(node) && interfaceAt(node.expression) === "TextDecoder" && ["encoding", "fatal", "ignoreBOM"].includes(node.name.text) && ctx.staticDecoderFacts(node.expression)) {
+      const value = ctx.staticDecoderFacts(node.expression)[node.name.text];
+      if (node.name.text === "encoding") return { type: "text", ir: { kind: "textliteral", units: Array.from(value, (char) => char.charCodeAt(0)) } };
+      return { type: "bool", ir: { kind: "literal", type: "bool", value: String(value) } };
+    }
     if (typescript_default.isPropertyAccessExpression(node) && interfaceAt(node.expression) === "TextDecoder" && ["encoding", "fatal", "ignoreBOM"].includes(node.name.text) && !ctx.staticDecoder(node.expression)) {
       const op = { encoding: "textDecoderEncoding", fatal: "textDecoderFatal", ignoreBOM: "textDecoderIgnoreBom" }[node.name.text];
       return host(op, [lower(node.expression, locals, "host<textdecoder>", "the decoder")], node.name.text === "encoding" ? "text" : "bool");
@@ -11938,6 +11943,7 @@ function analyzeSource(source, program, project, { allowPackages = [], compilePa
     isPure: (node) => isPure(node),
     insideCaughtBlock: (node) => insideCaughtBlock(node),
     staticDecoder: (node) => staticDecoder(node),
+    staticDecoderFacts: (node) => decoderFacts.get(staticDecoder(node)),
     shorthandValue: (property2, locals) => {
       const local = locals.get(checker.getShorthandAssignmentValueSymbol(property2));
       if (!local) fail2(property2, "a shorthand property of a host API argument must name a local");
@@ -11970,6 +11976,7 @@ function analyzeSource(source, program, project, { allowPackages = [], compilePa
   const NO_CHANGES = /* @__PURE__ */ new Set();
   const changingParams = /* @__PURE__ */ new Set();
   const decoders = keyed();
+  const decoderFacts = /* @__PURE__ */ new WeakMap();
   const topLevelCode = [];
   const encoders = /* @__PURE__ */ new Set();
   const classBySymbol = keyed();
@@ -15137,7 +15144,33 @@ function analyzeSource(source, program, project, { allowPackages = [], compilePa
         const callback = lowerCallback(node.arguments[1], locals, { element: "f64", result: elementOf(type2), skipElement: true });
         return { type: type2, ir: { kind: "arraycallback", op: "map", input: { kind: "arrayrange", length: length.ir }, callback } };
       }
-      if (node.arguments.length !== 1) fail2(node, "Array.from with a mapping function is unsupported");
+      if (node.arguments.length === 2 && !node.arguments.some(typescript_default.isSpreadElement)) {
+        const sourceNode = stripParens2(node.arguments[0]);
+        const collectionCall = typescript_default.isCallExpression(sourceNode) && typescript_default.isPropertyAccessExpression(sourceNode.expression) && ["keys", "values"].includes(sourceNode.expression.name.text) && collectionType(sourceNode.expression.expression);
+        const sourceType = collectionCall ? collectionCall : valueType(typeAt(node.arguments[0]));
+        if (classOf(sourceType) || yieldedOf(sourceType)) fail2(node.arguments[0], "Array.from of an iterator with a mapping function is unsupported");
+        const part2 = iterableArray(node.arguments[0], locals);
+        if (!elementOf(sourceType) && sourceType !== "text") {
+          let root2 = stripParens2(node.arguments[0]);
+          while (typescript_default.isCallExpression(root2) && typescript_default.isPropertyAccessExpression(root2.expression)) root2 = stripParens2(root2.expression.expression);
+          while (typescript_default.isPropertyAccessExpression(root2) || typescript_default.isElementAccessExpression(root2)) root2 = stripParens2(root2.expression);
+          const symbol = typescript_default.isIdentifier(root2) && checker.getSymbolAtLocation(root2);
+          if (!symbol) fail2(node.arguments[0], "Array.from with a mapping function needs its source held by a name");
+          (function scan(child) {
+            if (typescript_default.isIdentifier(child) && checker.getSymbolAtLocation(child) === symbol) {
+              fail2(child, "an Array.from mapping function cannot use the collection it reads");
+            }
+            typescript_default.forEachChild(child, scan);
+          })(node.arguments[1]);
+        }
+        const type2 = valueType(checker.getTypeAtLocation(node));
+        if (!elementOf(type2)) fail2(node, "unsupported result type: " + typeName(checker.getTypeAtLocation(node)));
+        const element = elementOf(part2.type);
+        if (!element) fail2(node.arguments[0], "Array.from needs an iterable of supported values");
+        const callback = lowerCallback(node.arguments[1], locals, { element, result: elementOf(type2) });
+        return { type: type2, ir: { kind: "arraycallback", op: "map", input: part2.ir, callback } };
+      }
+      if (node.arguments.length !== 1) fail2(node, "Array.from takes an iterable and an optional mapping function (no thisArg)");
       const part = iterableArray(node.arguments[0], locals);
       return { type: part.type, ir: { kind: "arrayconcat", type: part.type, parts: [part.ir] } };
     }
@@ -16947,8 +16980,9 @@ function analyzeSource(source, program, project, { allowPackages = [], compilePa
         if (key === "ignoreBOM") keepBom = enabled;
       }
     }
-    if (encoding === "single") return { single: resolved.single, fatal };
-    return { encoding, keep_bom: keepBom, fatal };
+    const config = encoding === "single" ? { single: resolved.single, fatal } : { encoding, keep_bom: keepBom, fatal };
+    decoderFacts.set(config, { encoding: resolved.utf ?? resolved.name, fatal, ignoreBOM: keepBom });
+    return config;
   }
   function tuplePattern(pattern, expr, mutable, locals) {
     const fields = tupleOf(expr.type);

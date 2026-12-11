@@ -238,6 +238,7 @@ test('string primitives and looped append match the executable JavaScript refere
 test('TextDecoder values in maps and results match JavaScript', async t => {
   await compareStrings(t, `const LABELS: Readonly<Record<number, string>> = { 1251: 'windows-1251', 1252: 'windows-1252', 1200: 'utf-16le', 65001: ' UTF-8 ', 9: 'no-such-label' };
 const decoders = new Map<number, TextDecoder | null>();
+const LATIN = new TextDecoder('iso-8859-2', { ignoreBOM: true });
 function decoderFor(codePage: number): TextDecoder | null {
   if (decoders.has(codePage)) return decoders.get(codePage)!;
   let decoder: TextDecoder | null = null;
@@ -257,15 +258,15 @@ function decodeText(bytes: Uint8Array, codePage: number): string {
   return decoder ? decoder.decode(bytes) : 'none';
 }
 function codes(text: string): string {
-  const out: number[] = [];
-  for (let i = 0; i < text.length; i++) out.push(text.charCodeAt(i));
-  return out.join(',');
+  return Array.from(text, ch => ch.charCodeAt(0)).join(',');
 }
 export function main(): string {
   const bytes = Uint8Array.of(0xc0, 0x80, 0x41, 0xe9);
   const parts = [1251, 1252, 1200, 65001, 9, 7].map(page => codes(decodeText(bytes, page)));
   const same = decoderFor(1252) === decoderFor(1252);
   const fresh = new TextDecoder() === new TextDecoder();
-  return parts.join(' ') + '|' + String(same) + String(fresh) + '|' + (decoderFor(1251)?.encoding ?? '') + '|' + String(decoders.size);
+  const known = [new TextDecoder().encoding, new TextDecoder('latin1').encoding, new TextDecoder('UTF-16', { ignoreBOM: true }).encoding,
+    String(new TextDecoder('utf-16be').ignoreBOM), String(new TextDecoder('utf8', { fatal: true }).fatal), LATIN.encoding].join(',');
+  return parts.join(' ') + '|' + String(same) + String(fresh) + '|' + (decoderFor(1251)?.encoding ?? '') + '|' + String(decoders.size) + '|' + known;
 }`, ['main']);
 });
