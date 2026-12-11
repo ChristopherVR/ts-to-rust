@@ -207,6 +207,13 @@ pub(crate) enum TextOp {
     ParseFloat,
     /// `text[index]`: the code unit as a string, or `undefined`.
     Index,
+    /// `text.at(index)`: the code unit at a relative index as a string, or `undefined`.
+    At,
+    /// `text.normalize(form)` for each normalization form.
+    Nfc,
+    Nfd,
+    Nfkc,
+    Nfkd,
     /// `Number(text)`: StringToNumber.
     ToNumber,
     /// The string's iteration (`for...of`, spread, `Array.from`): its code points, each a

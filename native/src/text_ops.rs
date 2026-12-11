@@ -50,6 +50,19 @@ mod __tsr_text_ops {
     }
 
     // @end-helper
+    // @helper relative_at
+    /// `text.at(index)`: the code unit at an index counted from the end when negative, as a
+    /// string, or `undefined` outside the string.
+    pub(super) fn relative_at(text: &[u16], index: f64) -> Option<Vec<u16>> {
+        let index = integer(index);
+        let index = if index < 0.0 { index + text.len() as f64 } else { index };
+        if index < 0.0 || index >= text.len() as f64 {
+            return None;
+        }
+        Some(::std::vec![text[index as usize]])
+    }
+
+    // @end-helper
     // @helper text_clamped
     fn clamped(text: &[u16], position: f64) -> usize {
         (integer(position) as usize).min(text.len())

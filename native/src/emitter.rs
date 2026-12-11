@@ -556,6 +556,18 @@ impl<'m> Emitter<'m> {
                 .borrow_mut()
                 .push_str(include_str!("generator_runtime.rs"));
         }
+        if emitter.output.borrow().contains("self::__tsr_normalize::") {
+            if emitter.uses_global_name("__tsr_normalize")
+                || emitter.uses_global_name("__tsr_normalize_unicode")
+            {
+                return invalid("module binding conflicts with the normalization helper");
+            }
+            let mut output = emitter.output.borrow_mut();
+            output.push('\n');
+            output.push_str(include_str!("normalize.rs"));
+            output.push('\n');
+            output.push_str(include_str!("normalize_unicode.rs"));
+        }
         if emitter.output.borrow().contains("self::__tsr_date::") {
             if emitter.uses_global_name("__tsr_date") {
                 return invalid("module binding conflicts with the Date helper");
@@ -4619,8 +4631,12 @@ impl<'m> Emitter<'m> {
                     | T::LocaleLower
                     | T::ParseFloat
                     | T::ToNumber
-                    | T::CodePoints => 0,
-                    T::Repeat | T::Index | T::LocaleCompare => 1,
+                    | T::CodePoints
+                    | T::Nfc
+                    | T::Nfd
+                    | T::Nfkc
+                    | T::Nfkd => 0,
+                    T::Repeat | T::Index | T::LocaleCompare | T::At => 1,
                     _ => 2,
                 };
                 if args.len() > arity {
@@ -4638,6 +4654,20 @@ impl<'m> Emitter<'m> {
                         rust: format!("{read}.map(|unit| ::std::vec![unit])"),
                     });
                 }
+                if let Some((compose, compatibility)) = match op {
+                    T::Nfc => Some((true, false)),
+                    T::Nfd => Some((false, false)),
+                    T::Nfkc => Some((true, true)),
+                    T::Nfkd => Some((false, true)),
+                    _ => None,
+                } {
+                    return Ok(Rendered {
+                        ty: Scalar::Text,
+                        rust: format!(
+                            "self::__tsr_normalize::normalize({view}, {compose}, {compatibility})"
+                        ),
+                    });
+                }
                 let helpers: &[&'static str] = match op {
                     T::Trim | T::TrimStart | T::TrimEnd => &["trim", "text_space", "text_vec"],
                     T::Upper | T::Lower => &["change_case", "text_vec"],
@@ -4650,7 +4680,9 @@ impl<'m> Emitter<'m> {
                     T::ParseInt => &["parse_int", "text_space", "text_vec"],
                     T::ParseFloat => &["parse_float", "text_space"],
                     T::Index => &["text_index", "text_vec"],
+                    T::At => &["relative_at", "text_integer", "text_vec"],
                     T::CodePoints => &["code_points"],
+                    T::Nfc | T::Nfd | T::Nfkc | T::Nfkd => &[],
                     T::ToNumber => &["to_number", "text_space"],
                     T::LocaleCompare => &["locale_compare", "text_vec"],
                 };
@@ -4758,8 +4790,15 @@ impl<'m> Emitter<'m> {
                         Scalar::OptionalText,
                         format!("index_at({view}, {})", number(0, "0.0_f64")?),
                     ),
+                    T::At => (
+                        Scalar::OptionalText,
+                        format!("relative_at({view}, {})", number(0, "0.0_f64")?),
+                    ),
                     T::ToNumber => (Scalar::F64, format!("to_number({view})")),
                     T::CodePoints => (Scalar::TextArray, format!("code_points({view})")),
+                    T::Nfc | T::Nfd | T::Nfkc | T::Nfkd => {
+                        unreachable!("normalization is rendered above")
+                    }
                 };
                 (ty, format!("self::{module}::{call}"))
             }

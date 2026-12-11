@@ -144,3 +144,56 @@ test('RegExp values match JavaScript', async t => {
   await compareStrings(t, VALUES, ['execLoop', 'testAdvances', 'sticky', 'shared', 'passed', 'properties', 'computed',
     'stringMethods', 'unicodeAdvance']);
 });
+
+const HELD = String.raw`
+interface Rule { name: string; re: RegExp }
+class Lexer {
+  private re: RegExp;
+  constructor(source: string) { this.re = new RegExp(source, 'y'); }
+  next(s: string, at: number): string {
+    this.re.lastIndex = at;
+    const m = this.re.exec(s);
+    return m ? m[0] : '';
+  }
+}
+const RULES: Rule[] = [{ name: 'num', re: /\d+/y }, { name: 'id', re: /[a-z]+/y }];
+
+export function rules(): string {
+  const s = 'ab12cd';
+  let at = 0;
+  const out: string[] = [];
+  while (at < s.length) {
+    let matched = false;
+    for (const rule of RULES) {
+      rule.re.lastIndex = at;
+      const m = rule.re.exec(s);
+      if (m) { out.push(rule.name + ':' + m[0]); at = rule.re.lastIndex; matched = true; break; }
+    }
+    if (!matched) break;
+  }
+  const lexer = new Lexer('[a-z]+');
+  out.push(lexer.next('xy12ab', 0), lexer.next('xy12ab', 4), lexer.next('xy12ab', 2) || '-');
+  return out.join(' ');
+}
+
+export function typeErrors(): string {
+  const out: string[] = [];
+  const plain = new RegExp('a');
+  try { out.push('aa'.replaceAll(plain, 'b')); } catch (e) { out.push(e instanceof TypeError ? 'TypeError: ' + e.message : 'x'); }
+  try { let n = 0; for (const m of 'aa'.matchAll(plain)) n += m.length; out.push(String(n)); } catch (e) { out.push(e instanceof Error ? e.name + ': ' + e.message : 'x'); }
+  try { out.push('aa'.replaceAll(plain, (m: string) => m + m)); } catch (e) { out.push(e instanceof Error ? e.name + ': ' + e.message : 'x'); }
+  try { out.push(String(new RegExp('(', 'g').test('a'))); } catch (e) { out.push(e instanceof SyntaxError ? 'SE ' + e.message : 'x'); }
+  return out.join(' | ');
+}
+
+function same(a: RegExp, b: RegExp): boolean { return a === b; }
+export function identity(): string {
+  const r = /q/;
+  const o = { r };
+  return [same(r, r), same(r, /q/), same(o.r, r), r !== new RegExp(r)].join(',');
+}
+`;
+
+test('RegExp values held in records, classes and module data, and their TypeErrors, match JavaScript', async t => {
+  await compareStrings(t, HELD, ['rules', 'typeErrors', 'identity']);
+});

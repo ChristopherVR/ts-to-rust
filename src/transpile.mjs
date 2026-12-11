@@ -2919,6 +2919,24 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
       }
       return { type: 'text', ir };
     }
+    if (ts.isTaggedTemplateExpression(node) && ts.isPropertyAccessExpression(node.tag) && !q(node.tag)
+        && ts.isIdentifier(node.tag.expression) && node.tag.expression.text === 'String' && builtin(node.tag.expression)
+        && node.tag.name.text === 'raw') {
+      // String.raw: the raw text of the template (line terminators read as \n) and the
+      // substitutions as strings (converting the values supported here has no side effects).
+      const raw = literal => {
+        const text = literal.rawText.replace(/\r\n?/gu, '\n');
+        return { kind: 'textliteral', units: Array.from({ length: text.length }, (_, i) => text.charCodeAt(i)) };
+      };
+      const template = node.template;
+      if (ts.isNoSubstitutionTemplateLiteral(template)) return { type: 'text', ir: raw(template) };
+      let ir = raw(template.head);
+      for (const span of template.templateSpans) {
+        ir = { kind: 'textconcat', left: ir, right: toText(expression(span.expression, locals), span.expression) };
+        if (span.literal.rawText) ir = { kind: 'textconcat', left: ir, right: raw(span.literal) };
+      }
+      return { type: 'text', ir };
+    }
     if (ts.isCallExpression(node) && ts.isIdentifier(node.expression) && node.expression.text === 'String'
         && builtin(node.expression) && node.arguments.length === 1) {
       return { type: 'text', ir: toText(expression(node.arguments[0], locals), node.arguments[0]) };
@@ -4395,7 +4413,17 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
     if (ts.isRegularExpressionLiteral(node)) return true;
     const literal = arg => ts.isStringLiteral(arg) || ts.isNoSubstitutionTemplateLiteral(arg);
     return ts.isNewExpression(node) && ts.isIdentifier(node.expression) && node.expression.text === 'RegExp'
-      && builtin(node.expression) && node.arguments?.length >= 1 && node.arguments.length <= 2 && node.arguments.every(literal);
+      && builtin(node.expression) && node.arguments?.length >= 1 && node.arguments.length <= 2 && node.arguments.every(literal)
+      // An invalid pattern throws its SyntaxError when evaluated: a RegExp compiled at run time.
+      && validPattern(node.arguments[0].text, node.arguments[1]?.text ?? '');
+  }
+  function validPattern(pattern, flags) {
+    try {
+      new RegExp(pattern, flags);
+      return true;
+    } catch {
+      return false;
+    }
   }
 
   function regexOf(node) {
@@ -5534,11 +5562,8 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
       if (node.arguments.length > 1) fail(node, name + ' takes at most a locale');
       const locale = node.arguments[0] && stripParens(node.arguments[0]);
       if (locale) {
-        if (!ts.isStringLiteralLike(locale)) fail(locale, name + ' needs a string literal locale');
-        const language = locale.text.split(/[-_]/u)[0].toLowerCase();
-        if (!/^[a-z]{2,8}$/u.test(language) || ['tr', 'az', 'lt'].includes(language)) {
-          fail(locale, name + ' with the ' + JSON.stringify(locale.text) + ' locale is unsupported');
-        }
+        // Literal locales, checked with Node to map case as the plain methods do.
+        caseLocale(node, upper);
         return { type: 'text', ir: { kind: 'textop', op: upper ? 'upper' : 'lower', input: input.ir, args: [] } };
       }
       if (insideCaughtBlock(node)) fail(node, name + ' without a locale (which panics on locale-dependent text) inside a try block with a catch clause is unsupported');
@@ -5549,7 +5574,7 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
       toUpperCase: ['upper', []], toLowerCase: ['lower', []], substring: ['substring', ['f64', 'f64']],
       padStart: ['padstart', ['f64', 'text']], padEnd: ['padend', ['f64', 'text']], repeat: ['repeat', ['f64']],
       lastIndexOf: ['lastindexof', ['text', 'f64']], split: ['split', ['text', 'f64']],
-      localeCompare: ['localecompare', ['text']] };
+      localeCompare: ['localecompare', ['text']], at: ['at', ['f64']] };
     if (search[name]) {
       const input = expression(target.expression, locals);
       const [needle, position] = expectTypes(args(), ['text', 'f64']);
@@ -5557,6 +5582,17 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
       const ir = { kind: 'textsearch', op: search[name], input: input.ir, needle };
       if (position) ir.position = position;
       return { type: name === 'indexOf' ? 'f64' : 'bool', ir };
+    }
+    if (name === 'normalize' && node.arguments.length <= 1) {
+      // The form must be a literal (an invalid one is a RangeError in JavaScript).
+      const arg = node.arguments[0] && stripParens(node.arguments[0]);
+      const form = !arg || arg.kind === K.UndefinedKeyword || ts.isIdentifier(arg) && arg.text === 'undefined' ? 'NFC'
+        : ts.isStringLiteral(arg) || ts.isNoSubstitutionTemplateLiteral(arg) ? arg.text : undefined;
+      if (!['NFC', 'NFD', 'NFKC', 'NFKD'].includes(form)) {
+        fail(arg, form === undefined ? 'normalize needs a literal form' : 'normalize of an invalid form throws a RangeError; unsupported');
+      }
+      const input = expression(target.expression, locals);
+      return { type: 'text', ir: { kind: 'textop', op: form.toLowerCase(), input: input.ir, args: [] } };
     }
     if (ops[name]) {
       if (name === 'split' && (!node.arguments.length || regexOf(node.arguments[0]))) return undefined;
@@ -5568,10 +5604,45 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
       const input = expression(target.expression, locals);
       const values = expectTypes(args(), types);
       if ((name === 'lastIndexOf' || name === 'repeat') && !values.length) fail(node, name + ' requires an argument');
-      const type = name === 'lastIndexOf' || name === 'localeCompare' ? 'f64' : name === 'split' ? arrayOf('text') : 'text';
+      const type = name === 'lastIndexOf' || name === 'localeCompare' ? 'f64' : name === 'split' ? arrayOf('text')
+        : name === 'at' ? 'optionaltext' : 'text';
       return { type, ir: { kind: 'textop', op, input: input.ir, args: values } };
     }
     return undefined;
+  }
+
+  // `toLocaleLowerCase(locales)` / `toLocaleUpperCase(locales)` with literal locales whose case
+  // mapping is the default one (Node's, checked on every code point): language-sensitive
+  // mappings (Turkish, Azerbaijani, Lithuanian, Greek uppercase) fail.
+  const localeCases = new Map();
+  let caseSample;
+  function caseLocale(node, upper) {
+    const name = upper ? 'toLocaleUpperCase' : 'toLocaleLowerCase';
+    const plain = upper ? 'toUpperCase' : 'toLowerCase';
+    const arg = node.arguments[0] && stripParens(node.arguments[0]);
+    const literal = item => item && (ts.isStringLiteral(item) || ts.isNoSubstitutionTemplateLiteral(item));
+    let requested;
+    if (literal(arg)) requested = [arg.text];
+    else if (arg && ts.isArrayLiteralExpression(arg) && arg.elements.every(literal)) requested = arg.elements.map(item => item.text);
+    else if (arg) fail(arg, `${name} needs a string literal locale (or an array of them)`);
+    let locales;
+    try {
+      locales = Intl.getCanonicalLocales(requested);
+    } catch {
+      fail(arg, `${name} of an invalid locale throws a RangeError; unsupported`);
+    }
+    if (!locales.length) fail(node, `${name} of an empty locale list uses the host's default locale; use ${plain}`);
+    const key = (upper ? 'U:' : 'L:') + locales[0];
+    if (!localeCases.has(key)) {
+      if (!caseSample) {
+        const parts = [];
+        for (let point = 0; point < 0x110000; point++) if (point < 0xD800 || point > 0xDFFF) parts.push(String.fromCodePoint(point));
+        caseSample = parts.join(' ') + ' I\u0307 i\u0307 J\u0301 j\u0307\u0301 \u012e\u0301 I\u0300 \u03ac\u0301 \u03a3 a\u03a3 a\u03a3b';
+      }
+      localeCases.set(key, upper ? caseSample.toLocaleUpperCase(locales[0]) === caseSample.toUpperCase()
+        : caseSample.toLocaleLowerCase(locales[0]) === caseSample.toLowerCase());
+    }
+    if (!localeCases.get(key)) fail(node, `${name} with the ${JSON.stringify(locales[0])} locale is unsupported: its case mapping is language-sensitive`);
   }
 
   // `Date` objects, in UTC only: local-time operations need the host time zone and fail.
@@ -5778,14 +5849,18 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
         : { type: optionalOf('match'), ir: call('exec', [re.ir, input]) };
     }
     const methods = ['match', 'matchAll', 'search', 'replace', 'replaceAll', 'split'];
-    if (!methods.includes(name) || !args.length || valueType(typeAt(receiver)) !== 'text' || regexOf(args[0])) return undefined;
+    if (!methods.includes(name) || !args.length || valueType(typeAt(receiver)) !== 'text') return undefined;
+    // A static program, unless replaceAll or matchAll throws its TypeError for it.
+    const fixed = regexOf(args[0]);
+    if (fixed && !(['replaceAll', 'matchAll'].includes(name) && !fixed.program.global)) return undefined;
     const patternType = valueType(typeAt(args[0]));
     // `match`, `matchAll` and `search` of a string pattern compile it (a global one for
     // matchAll); `replace` and `split` of a string are plain string methods.
     if (patternType !== 'regexp' && !(patternType === 'text' && ['match', 'matchAll', 'search'].includes(name))) return undefined;
     const input = text(receiver);
     let re;
-    if (patternType === 'regexp') re = expression(args[0], locals).ir;
+    if (fixed) re = { kind: 'regexpliteral', regex: fixed.id };
+    else if (patternType === 'regexp') re = expression(args[0], locals).ir;
     else {
       const flags = name === 'matchAll' ? { kind: 'textliteral', units: [103] } : undefined;
       re = { kind: 'regexpnew', pattern: text(args[0]), flags };
