@@ -2063,9 +2063,16 @@ pub mod __tsr_object {
             tracer.visit(&self.0);
         }
 
-        /// A reference that does not keep the object alive (see `Env`).
+        /// A reference that does not keep the object alive (see `Env`; `WeakMap` keys and
+        /// `WeakRef` targets).
         pub fn downgrade(&self) -> WeakHandle<T> {
             WeakHandle(Arc::downgrade(&self.0))
+        }
+
+        /// The object's identity: its address, which no other object takes while a handle or
+        /// a weak handle to it exists (a reclaimed object's node stays allocated until then).
+        pub fn address(&self) -> usize {
+            Arc::as_ptr(&self.0).addr()
         }
 
         /// Another handle to this object, of no particular class (see `Env`).
@@ -2074,30 +2081,6 @@ pub mod __tsr_object {
             T: Send + Sync,
         {
             Env(Some(self.0.clone()))
-        }
-
-        /// A reference that does not keep the object alive (`WeakMap` keys, `WeakRef`s).
-        pub fn weak(&self) -> WeakHandle<T> {
-            WeakHandle(::std::sync::Arc::downgrade(&self.0))
-        }
-
-        /// The object's identity: its address, which no other object takes while a handle or
-        /// a weak handle to it exists.
-        pub fn address(&self) -> usize {
-            ::std::sync::Arc::as_ptr(&self.0).addr()
-        }
-    }
-
-    /// A weak handle: reaches the object while it is alive, without keeping it alive.
-    pub struct WeakHandle<T>(::std::sync::Weak<::std::sync::RwLock<T>>);
-
-    impl<T> WeakHandle<T> {
-        pub fn upgrade(&self) -> ::core::option::Option<Handle<T>> {
-            self.0.upgrade().map(Handle)
-        }
-
-        pub fn alive(&self) -> bool {
-            self.0.strong_count() > 0
         }
     }
 
@@ -2116,6 +2099,29 @@ pub mod __tsr_object {
             match &*guard {
                 Some(value) => read(value),
                 None => reclaimed(),
+            }
+        }
+
+        /// The object while it is alive: neither freed with its last handle nor reclaimed by a
+        /// collection. A collection reclaiming it holds its lock, so this waits for the
+        /// collection to finish and then finds it gone; a handle made before a collection
+        /// counts as one held from outside, which keeps the object alive.
+        pub fn upgrade(&self) -> Option<Handle<T>> {
+            let node = self.0.upgrade()?;
+            let reclaimed = node.value.read().unwrap_or_else(PoisonError::into_inner).is_none();
+            if reclaimed { None } else { Some(Handle(node)) }
+        }
+
+        /// Whether the object is still alive, without making a handle (an object a collection
+        /// has locked counts as alive until the collection decides).
+        pub fn alive(&self) -> bool {
+            let Some(node) = self.0.upgrade() else {
+                return false;
+            };
+            match node.value.try_read() {
+                Ok(guard) => guard.is_some(),
+                Err(TryLockError::Poisoned(guard)) => guard.into_inner().is_some(),
+                Err(TryLockError::WouldBlock) => true,
             }
         }
     }

@@ -1855,7 +1855,7 @@ fn named_node_map_new() -> NamedNodeMap {
     #[allow(unused_assignments)] let mut __tsr_field_u_owner_element: ::core::option::Option<Node> = ::core::option::Option::None;
     let mut __tsr_field_length: f64;
     __tsr_field_u_u_tsru_index = self::__tsr_dict::Dict::<::core::option::Option<Node>>::from_entries(::std::vec::Vec::new());
-    __tsr_field_u_owner_element = ::core::option::Option::None;
+    __tsr_field_u_owner_element.take();
     __tsr_field_length = 0_f64;
     __tsr_field_u_ns_index = self::__tsr_dict::Dict::<::core::option::Option<SharedDict2>>::from_entries(::std::vec::Vec::new());
     __tsr_field_u_no_ns_index = shared_dict2_new(&self::__tsr_dict::Dict::<::core::option::Option<Node>>::from_entries(::std::vec::Vec::new()));
@@ -2024,28 +2024,28 @@ fn node_new(_symbol: (), __tsr_skip_body: ::core::option::Option<bool>) -> ::cor
     let mut __tsr_field_documen_tu_fragmen_tu_node: f64;
     __tsr_field_u_u_tsru_data = ::core::option::Option::None;
     __tsr_field_value = ::core::option::Option::None;
-    __tsr_field_node_type = ::core::option::Option::None;
+    __tsr_field_node_type.take();
     __tsr_field_attributes = ::core::option::Option::None;
-    __tsr_field_node_name = ::core::option::Option::None;
-    __tsr_field_u_inc = ::core::option::Option::None;
-    __tsr_field_name = ::core::option::Option::None;
-    __tsr_field_public_id = ::core::option::Option::None;
-    __tsr_field_system_id = ::core::option::Option::None;
-    __tsr_field_u_ns_map = ::core::option::Option::None;
-    __tsr_field_fieldu_type = ::core::option::Option::None;
+    __tsr_field_node_name.take();
+    __tsr_field_u_inc.take();
+    __tsr_field_name.take();
+    __tsr_field_public_id.take();
+    __tsr_field_system_id.take();
+    __tsr_field_u_ns_map.take();
+    __tsr_field_fieldu_type.take();
     __tsr_field_document_element = ::core::option::Option::None;
-    __tsr_field_tag_name = ::core::option::Option::None;
-    __tsr_field_internal_subset = ::core::option::Option::None;
-    __tsr_field_target = ::core::option::Option::None;
-    __tsr_field_line_number = ::core::option::Option::None;
-    __tsr_field_column_number = ::core::option::Option::None;
-    __tsr_field_first_child = ::core::option::Option::None;
-    __tsr_field_last_child = ::core::option::Option::None;
-    __tsr_field_previous_sibling = ::core::option::Option::None;
-    __tsr_field_next_sibling = ::core::option::Option::None;
-    __tsr_field_parent_node = ::core::option::Option::None;
-    __tsr_field_child_nodes = ::core::option::Option::None;
-    __tsr_field_owner_document = ::core::option::Option::None;
+    __tsr_field_tag_name.take();
+    __tsr_field_internal_subset.take();
+    __tsr_field_target.take();
+    __tsr_field_line_number.take();
+    __tsr_field_column_number.take();
+    __tsr_field_first_child.take();
+    __tsr_field_last_child.take();
+    __tsr_field_previous_sibling.take();
+    __tsr_field_next_sibling.take();
+    __tsr_field_parent_node.take();
+    __tsr_field_child_nodes.take();
+    __tsr_field_owner_document.take();
     __tsr_field_u_u_tsru_node_value = ::core::option::Option::Some(::core::option::Option::None);
     __tsr_field_namespace_uri = ::core::option::Option::Some(::core::option::Option::None);
     __tsr_field_prefix = ::core::option::Option::Some(::core::option::Option::None);
@@ -2200,28 +2200,28 @@ fn document_new(symbol: self::__tsr_symbol::Symbol, options: ::core::option::Opt
     let __tsr_skip_body_1: ::core::option::Option<bool> = ::core::option::Option::Some(true);
     __tsr_field_u_u_tsru_data = ::core::option::Option::None;
     __tsr_field_value = ::core::option::Option::None;
-    __tsr_field_node_type = ::core::option::Option::None;
+    __tsr_field_node_type.take();
     __tsr_field_attributes = ::core::option::Option::None;
-    __tsr_field_node_name = ::core::option::Option::None;
-    __tsr_field_u_inc = ::core::option::Option::None;
-    __tsr_field_name = ::core::option::Option::None;
-    __tsr_field_public_id = ::core::option::Option::None;
-    __tsr_field_system_id = ::core::option::Option::None;
-    __tsr_field_u_ns_map = ::core::option::Option::None;
-    __tsr_field_fieldu_type = ::core::option::Option::None;
+    __tsr_field_node_name.take();
+    __tsr_field_u_inc.take();
+    __tsr_field_name.take();
+    __tsr_field_public_id.take();
+    __tsr_field_system_id.take();
+    __tsr_field_u_ns_map.take();
+    __tsr_field_fieldu_type.take();
     __tsr_field_document_element = ::core::option::Option::None;
-    __tsr_field_tag_name = ::core::option::Option::None;
-    __tsr_field_internal_subset = ::core::option::Option::None;
-    __tsr_field_target = ::core::option::Option::None;
-    __tsr_field_line_number = ::core::option::Option::None;
-    __tsr_field_column_number = ::core::option::Option::None;
-    __tsr_field_first_child = ::core::option::Option::None;
-    __tsr_field_last_child = ::core::option::Option::None;
-    __tsr_field_previous_sibling = ::core::option::Option::None;
-    __tsr_field_next_sibling = ::core::option::Option::None;
-    __tsr_field_parent_node = ::core::option::Option::None;
-    __tsr_field_child_nodes = ::core::option::Option::None;
-    __tsr_field_owner_document = ::core::option::Option::None;
+    __tsr_field_tag_name.take();
+    __tsr_field_internal_subset.take();
+    __tsr_field_target.take();
+    __tsr_field_line_number.take();
+    __tsr_field_column_number.take();
+    __tsr_field_first_child.take();
+    __tsr_field_last_child.take();
+    __tsr_field_previous_sibling.take();
+    __tsr_field_next_sibling.take();
+    __tsr_field_parent_node.take();
+    __tsr_field_child_nodes.take();
+    __tsr_field_owner_document.take();
     __tsr_field_u_u_tsru_node_value = ::core::option::Option::Some(::core::option::Option::None);
     __tsr_field_namespace_uri = ::core::option::Option::Some(::core::option::Option::None);
     __tsr_field_prefix = ::core::option::Option::Some(::core::option::Option::None);
@@ -2237,9 +2237,9 @@ fn document_new(symbol: self::__tsr_symbol::Symbol, options: ::core::option::Opt
     if __tsr_skip_body_1.is_none() {
         __tsr_m2_check_symbol(::core::option::Option::None)?;
     }
-    __tsr_field_guid = ::core::option::Option::None;
-    __tsr_field_implementation = ::core::option::Option::None;
-    __tsr_field_doctype = ::core::option::Option::None;
+    __tsr_field_guid.take();
+    __tsr_field_implementation.take();
+    __tsr_field_doctype.take();
     __tsr_field_node_name = ::core::option::Option::Some(::std::vec![35, 100, 111, 99, 117, 109, 101, 110, 116]);
     __tsr_field_node_type = ::core::option::Option::Some(9_f64);
     __tsr_field_document_element = ::core::option::Option::Some(::core::option::Option::None);
@@ -2564,28 +2564,28 @@ fn element_new(symbol: self::__tsr_symbol::Symbol) -> ::core::result::Result<Nod
     let __tsr_skip_body_2: ::core::option::Option<bool> = ::core::option::Option::Some(true);
     __tsr_field_u_u_tsru_data = ::core::option::Option::None;
     __tsr_field_value = ::core::option::Option::None;
-    __tsr_field_node_type = ::core::option::Option::None;
+    __tsr_field_node_type.take();
     __tsr_field_attributes = ::core::option::Option::None;
-    __tsr_field_node_name = ::core::option::Option::None;
-    __tsr_field_u_inc = ::core::option::Option::None;
-    __tsr_field_name = ::core::option::Option::None;
-    __tsr_field_public_id = ::core::option::Option::None;
-    __tsr_field_system_id = ::core::option::Option::None;
-    __tsr_field_u_ns_map = ::core::option::Option::None;
-    __tsr_field_fieldu_type = ::core::option::Option::None;
+    __tsr_field_node_name.take();
+    __tsr_field_u_inc.take();
+    __tsr_field_name.take();
+    __tsr_field_public_id.take();
+    __tsr_field_system_id.take();
+    __tsr_field_u_ns_map.take();
+    __tsr_field_fieldu_type.take();
     __tsr_field_document_element = ::core::option::Option::None;
-    __tsr_field_tag_name = ::core::option::Option::None;
-    __tsr_field_internal_subset = ::core::option::Option::None;
-    __tsr_field_target = ::core::option::Option::None;
-    __tsr_field_line_number = ::core::option::Option::None;
-    __tsr_field_column_number = ::core::option::Option::None;
-    __tsr_field_first_child = ::core::option::Option::None;
-    __tsr_field_last_child = ::core::option::Option::None;
-    __tsr_field_previous_sibling = ::core::option::Option::None;
-    __tsr_field_next_sibling = ::core::option::Option::None;
-    __tsr_field_parent_node = ::core::option::Option::None;
-    __tsr_field_child_nodes = ::core::option::Option::None;
-    __tsr_field_owner_document = ::core::option::Option::None;
+    __tsr_field_tag_name.take();
+    __tsr_field_internal_subset.take();
+    __tsr_field_target.take();
+    __tsr_field_line_number.take();
+    __tsr_field_column_number.take();
+    __tsr_field_first_child.take();
+    __tsr_field_last_child.take();
+    __tsr_field_previous_sibling.take();
+    __tsr_field_next_sibling.take();
+    __tsr_field_parent_node.take();
+    __tsr_field_child_nodes.take();
+    __tsr_field_owner_document.take();
     __tsr_field_u_u_tsru_node_value = ::core::option::Option::Some(::core::option::Option::None);
     __tsr_field_namespace_uri = ::core::option::Option::Some(::core::option::Option::None);
     __tsr_field_prefix = ::core::option::Option::Some(::core::option::Option::None);
@@ -2692,28 +2692,28 @@ fn attr_new(symbol: self::__tsr_symbol::Symbol) -> ::core::result::Result<Node, 
     let __tsr_skip_body_3: ::core::option::Option<bool> = ::core::option::Option::Some(true);
     __tsr_field_u_u_tsru_data = ::core::option::Option::None;
     __tsr_field_value = ::core::option::Option::None;
-    __tsr_field_node_type = ::core::option::Option::None;
+    __tsr_field_node_type.take();
     __tsr_field_attributes = ::core::option::Option::None;
-    __tsr_field_node_name = ::core::option::Option::None;
-    __tsr_field_u_inc = ::core::option::Option::None;
-    __tsr_field_name = ::core::option::Option::None;
-    __tsr_field_public_id = ::core::option::Option::None;
-    __tsr_field_system_id = ::core::option::Option::None;
-    __tsr_field_u_ns_map = ::core::option::Option::None;
-    __tsr_field_fieldu_type = ::core::option::Option::None;
+    __tsr_field_node_name.take();
+    __tsr_field_u_inc.take();
+    __tsr_field_name.take();
+    __tsr_field_public_id.take();
+    __tsr_field_system_id.take();
+    __tsr_field_u_ns_map.take();
+    __tsr_field_fieldu_type.take();
     __tsr_field_document_element = ::core::option::Option::None;
-    __tsr_field_tag_name = ::core::option::Option::None;
-    __tsr_field_internal_subset = ::core::option::Option::None;
-    __tsr_field_target = ::core::option::Option::None;
-    __tsr_field_line_number = ::core::option::Option::None;
-    __tsr_field_column_number = ::core::option::Option::None;
-    __tsr_field_first_child = ::core::option::Option::None;
-    __tsr_field_last_child = ::core::option::Option::None;
-    __tsr_field_previous_sibling = ::core::option::Option::None;
-    __tsr_field_next_sibling = ::core::option::Option::None;
-    __tsr_field_parent_node = ::core::option::Option::None;
-    __tsr_field_child_nodes = ::core::option::Option::None;
-    __tsr_field_owner_document = ::core::option::Option::None;
+    __tsr_field_tag_name.take();
+    __tsr_field_internal_subset.take();
+    __tsr_field_target.take();
+    __tsr_field_line_number.take();
+    __tsr_field_column_number.take();
+    __tsr_field_first_child.take();
+    __tsr_field_last_child.take();
+    __tsr_field_previous_sibling.take();
+    __tsr_field_next_sibling.take();
+    __tsr_field_parent_node.take();
+    __tsr_field_child_nodes.take();
+    __tsr_field_owner_document.take();
     __tsr_field_u_u_tsru_node_value = ::core::option::Option::Some(::core::option::Option::None);
     __tsr_field_namespace_uri = ::core::option::Option::Some(::core::option::Option::None);
     __tsr_field_prefix = ::core::option::Option::Some(::core::option::Option::None);
@@ -2729,12 +2729,12 @@ fn attr_new(symbol: self::__tsr_symbol::Symbol) -> ::core::result::Result<Node, 
     if __tsr_skip_body_3.is_none() {
         __tsr_m2_check_symbol(::core::option::Option::None)?;
     }
-    __tsr_field_specified = ::core::option::Option::None;
+    __tsr_field_specified.take();
     __tsr_field_node_type = ::core::option::Option::Some(2_f64);
     __tsr_m2_check_symbol(::core::option::Option::Some(symbol))?;
     __tsr_field_namespace_uri = ::core::option::Option::Some(::core::option::Option::None);
     __tsr_field_prefix = ::core::option::Option::Some(::core::option::Option::None);
-    __tsr_field_owner_element = ::core::option::Option::None;
+    __tsr_field_owner_element.take();
     let this: Node = self::__tsr_object::Handle::new(NodeTsrObject::Attr { tsr_data: __tsr_field_u_u_tsru_data, value: __tsr_field_value, node_type: __tsr_field_node_type, attributes: __tsr_field_attributes, node_name: __tsr_field_node_name, inc: __tsr_field_u_inc, name: __tsr_field_name, public_id: __tsr_field_public_id, system_id: __tsr_field_system_id, ns_map: __tsr_field_u_ns_map, field_type: __tsr_field_fieldu_type, document_element: __tsr_field_document_element, tag_name: __tsr_field_tag_name, internal_subset: __tsr_field_internal_subset, target: __tsr_field_target, line_number: __tsr_field_line_number, column_number: __tsr_field_column_number, first_child: __tsr_field_first_child, last_child: __tsr_field_last_child, previous_sibling: __tsr_field_previous_sibling, next_sibling: __tsr_field_next_sibling, parent_node: __tsr_field_parent_node, child_nodes: __tsr_field_child_nodes, owner_document: __tsr_field_owner_document, tsr_node_value: __tsr_field_u_u_tsru_node_value, namespace_uri: __tsr_field_namespace_uri, prefix: __tsr_field_prefix, local_name: __tsr_field_local_name, element_node: __tsr_field_elemen_tu_node, text_node: __tsr_field_tex_tu_node, cdata_section_node: __tsr_field_cdat_au_sectio_nu_node, processing_instruction_node: __tsr_field_processin_gu_instructio_nu_node, comment_node: __tsr_field_commen_tu_node, document_node: __tsr_field_documen_tu_node, document_type_node: __tsr_field_documen_tu_typ_eu_node, document_fragment_node: __tsr_field_documen_tu_fragmen_tu_node, owner_element: __tsr_field_owner_element, specified: __tsr_field_specified });
     ::core::result::Result::Ok(this.clone())
 }
@@ -2782,28 +2782,28 @@ fn character_data_new(_symbol: (), __tsr_skip_body: ::core::option::Option<bool>
     let __tsr_skip_body_4: ::core::option::Option<bool> = ::core::option::Option::Some(true);
     __tsr_field_u_u_tsru_data = ::core::option::Option::None;
     __tsr_field_value = ::core::option::Option::None;
-    __tsr_field_node_type = ::core::option::Option::None;
+    __tsr_field_node_type.take();
     __tsr_field_attributes = ::core::option::Option::None;
-    __tsr_field_node_name = ::core::option::Option::None;
-    __tsr_field_u_inc = ::core::option::Option::None;
-    __tsr_field_name = ::core::option::Option::None;
-    __tsr_field_public_id = ::core::option::Option::None;
-    __tsr_field_system_id = ::core::option::Option::None;
-    __tsr_field_u_ns_map = ::core::option::Option::None;
-    __tsr_field_fieldu_type = ::core::option::Option::None;
+    __tsr_field_node_name.take();
+    __tsr_field_u_inc.take();
+    __tsr_field_name.take();
+    __tsr_field_public_id.take();
+    __tsr_field_system_id.take();
+    __tsr_field_u_ns_map.take();
+    __tsr_field_fieldu_type.take();
     __tsr_field_document_element = ::core::option::Option::None;
-    __tsr_field_tag_name = ::core::option::Option::None;
-    __tsr_field_internal_subset = ::core::option::Option::None;
-    __tsr_field_target = ::core::option::Option::None;
-    __tsr_field_line_number = ::core::option::Option::None;
-    __tsr_field_column_number = ::core::option::Option::None;
-    __tsr_field_first_child = ::core::option::Option::None;
-    __tsr_field_last_child = ::core::option::Option::None;
-    __tsr_field_previous_sibling = ::core::option::Option::None;
-    __tsr_field_next_sibling = ::core::option::Option::None;
-    __tsr_field_parent_node = ::core::option::Option::None;
-    __tsr_field_child_nodes = ::core::option::Option::None;
-    __tsr_field_owner_document = ::core::option::Option::None;
+    __tsr_field_tag_name.take();
+    __tsr_field_internal_subset.take();
+    __tsr_field_target.take();
+    __tsr_field_line_number.take();
+    __tsr_field_column_number.take();
+    __tsr_field_first_child.take();
+    __tsr_field_last_child.take();
+    __tsr_field_previous_sibling.take();
+    __tsr_field_next_sibling.take();
+    __tsr_field_parent_node.take();
+    __tsr_field_child_nodes.take();
+    __tsr_field_owner_document.take();
     __tsr_field_u_u_tsru_node_value = ::core::option::Option::Some(::core::option::Option::None);
     __tsr_field_namespace_uri = ::core::option::Option::Some(::core::option::Option::None);
     __tsr_field_prefix = ::core::option::Option::Some(::core::option::Option::None);
@@ -2901,28 +2901,28 @@ fn text_new(symbol: ::core::option::Option<self::__tsr_symbol::Symbol>, __tsr_sk
     let __tsr_skip_body_6: ::core::option::Option<bool> = ::core::option::Option::Some(true);
     __tsr_field_u_u_tsru_data = ::core::option::Option::None;
     __tsr_field_value = ::core::option::Option::None;
-    __tsr_field_node_type = ::core::option::Option::None;
+    __tsr_field_node_type.take();
     __tsr_field_attributes = ::core::option::Option::None;
-    __tsr_field_node_name = ::core::option::Option::None;
-    __tsr_field_u_inc = ::core::option::Option::None;
-    __tsr_field_name = ::core::option::Option::None;
-    __tsr_field_public_id = ::core::option::Option::None;
-    __tsr_field_system_id = ::core::option::Option::None;
-    __tsr_field_u_ns_map = ::core::option::Option::None;
-    __tsr_field_fieldu_type = ::core::option::Option::None;
+    __tsr_field_node_name.take();
+    __tsr_field_u_inc.take();
+    __tsr_field_name.take();
+    __tsr_field_public_id.take();
+    __tsr_field_system_id.take();
+    __tsr_field_u_ns_map.take();
+    __tsr_field_fieldu_type.take();
     __tsr_field_document_element = ::core::option::Option::None;
-    __tsr_field_tag_name = ::core::option::Option::None;
-    __tsr_field_internal_subset = ::core::option::Option::None;
-    __tsr_field_target = ::core::option::Option::None;
-    __tsr_field_line_number = ::core::option::Option::None;
-    __tsr_field_column_number = ::core::option::Option::None;
-    __tsr_field_first_child = ::core::option::Option::None;
-    __tsr_field_last_child = ::core::option::Option::None;
-    __tsr_field_previous_sibling = ::core::option::Option::None;
-    __tsr_field_next_sibling = ::core::option::Option::None;
-    __tsr_field_parent_node = ::core::option::Option::None;
-    __tsr_field_child_nodes = ::core::option::Option::None;
-    __tsr_field_owner_document = ::core::option::Option::None;
+    __tsr_field_tag_name.take();
+    __tsr_field_internal_subset.take();
+    __tsr_field_target.take();
+    __tsr_field_line_number.take();
+    __tsr_field_column_number.take();
+    __tsr_field_first_child.take();
+    __tsr_field_last_child.take();
+    __tsr_field_previous_sibling.take();
+    __tsr_field_next_sibling.take();
+    __tsr_field_parent_node.take();
+    __tsr_field_child_nodes.take();
+    __tsr_field_owner_document.take();
     __tsr_field_u_u_tsru_node_value = ::core::option::Option::Some(::core::option::Option::None);
     __tsr_field_namespace_uri = ::core::option::Option::Some(::core::option::Option::None);
     __tsr_field_prefix = ::core::option::Option::Some(::core::option::Option::None);
@@ -2996,28 +2996,28 @@ fn comment_new(symbol: self::__tsr_symbol::Symbol) -> ::core::result::Result<Nod
     let __tsr_skip_body_8: ::core::option::Option<bool> = ::core::option::Option::Some(true);
     __tsr_field_u_u_tsru_data = ::core::option::Option::None;
     __tsr_field_value = ::core::option::Option::None;
-    __tsr_field_node_type = ::core::option::Option::None;
+    __tsr_field_node_type.take();
     __tsr_field_attributes = ::core::option::Option::None;
-    __tsr_field_node_name = ::core::option::Option::None;
-    __tsr_field_u_inc = ::core::option::Option::None;
-    __tsr_field_name = ::core::option::Option::None;
-    __tsr_field_public_id = ::core::option::Option::None;
-    __tsr_field_system_id = ::core::option::Option::None;
-    __tsr_field_u_ns_map = ::core::option::Option::None;
-    __tsr_field_fieldu_type = ::core::option::Option::None;
+    __tsr_field_node_name.take();
+    __tsr_field_u_inc.take();
+    __tsr_field_name.take();
+    __tsr_field_public_id.take();
+    __tsr_field_system_id.take();
+    __tsr_field_u_ns_map.take();
+    __tsr_field_fieldu_type.take();
     __tsr_field_document_element = ::core::option::Option::None;
-    __tsr_field_tag_name = ::core::option::Option::None;
-    __tsr_field_internal_subset = ::core::option::Option::None;
-    __tsr_field_target = ::core::option::Option::None;
-    __tsr_field_line_number = ::core::option::Option::None;
-    __tsr_field_column_number = ::core::option::Option::None;
-    __tsr_field_first_child = ::core::option::Option::None;
-    __tsr_field_last_child = ::core::option::Option::None;
-    __tsr_field_previous_sibling = ::core::option::Option::None;
-    __tsr_field_next_sibling = ::core::option::Option::None;
-    __tsr_field_parent_node = ::core::option::Option::None;
-    __tsr_field_child_nodes = ::core::option::Option::None;
-    __tsr_field_owner_document = ::core::option::Option::None;
+    __tsr_field_tag_name.take();
+    __tsr_field_internal_subset.take();
+    __tsr_field_target.take();
+    __tsr_field_line_number.take();
+    __tsr_field_column_number.take();
+    __tsr_field_first_child.take();
+    __tsr_field_last_child.take();
+    __tsr_field_previous_sibling.take();
+    __tsr_field_next_sibling.take();
+    __tsr_field_parent_node.take();
+    __tsr_field_child_nodes.take();
+    __tsr_field_owner_document.take();
     __tsr_field_u_u_tsru_node_value = ::core::option::Option::Some(::core::option::Option::None);
     __tsr_field_namespace_uri = ::core::option::Option::Some(::core::option::Option::None);
     __tsr_field_prefix = ::core::option::Option::Some(::core::option::Option::None);
@@ -3091,28 +3091,28 @@ fn cdata_section_new(symbol: self::__tsr_symbol::Symbol) -> ::core::result::Resu
     let __tsr_skip_body_11: ::core::option::Option<bool> = ::core::option::Option::Some(true);
     __tsr_field_u_u_tsru_data = ::core::option::Option::None;
     __tsr_field_value = ::core::option::Option::None;
-    __tsr_field_node_type = ::core::option::Option::None;
+    __tsr_field_node_type.take();
     __tsr_field_attributes = ::core::option::Option::None;
-    __tsr_field_node_name = ::core::option::Option::None;
-    __tsr_field_u_inc = ::core::option::Option::None;
-    __tsr_field_name = ::core::option::Option::None;
-    __tsr_field_public_id = ::core::option::Option::None;
-    __tsr_field_system_id = ::core::option::Option::None;
-    __tsr_field_u_ns_map = ::core::option::Option::None;
-    __tsr_field_fieldu_type = ::core::option::Option::None;
+    __tsr_field_node_name.take();
+    __tsr_field_u_inc.take();
+    __tsr_field_name.take();
+    __tsr_field_public_id.take();
+    __tsr_field_system_id.take();
+    __tsr_field_u_ns_map.take();
+    __tsr_field_fieldu_type.take();
     __tsr_field_document_element = ::core::option::Option::None;
-    __tsr_field_tag_name = ::core::option::Option::None;
-    __tsr_field_internal_subset = ::core::option::Option::None;
-    __tsr_field_target = ::core::option::Option::None;
-    __tsr_field_line_number = ::core::option::Option::None;
-    __tsr_field_column_number = ::core::option::Option::None;
-    __tsr_field_first_child = ::core::option::Option::None;
-    __tsr_field_last_child = ::core::option::Option::None;
-    __tsr_field_previous_sibling = ::core::option::Option::None;
-    __tsr_field_next_sibling = ::core::option::Option::None;
-    __tsr_field_parent_node = ::core::option::Option::None;
-    __tsr_field_child_nodes = ::core::option::Option::None;
-    __tsr_field_owner_document = ::core::option::Option::None;
+    __tsr_field_tag_name.take();
+    __tsr_field_internal_subset.take();
+    __tsr_field_target.take();
+    __tsr_field_line_number.take();
+    __tsr_field_column_number.take();
+    __tsr_field_first_child.take();
+    __tsr_field_last_child.take();
+    __tsr_field_previous_sibling.take();
+    __tsr_field_next_sibling.take();
+    __tsr_field_parent_node.take();
+    __tsr_field_child_nodes.take();
+    __tsr_field_owner_document.take();
     __tsr_field_u_u_tsru_node_value = ::core::option::Option::Some(::core::option::Option::None);
     __tsr_field_namespace_uri = ::core::option::Option::Some(::core::option::Option::None);
     __tsr_field_prefix = ::core::option::Option::Some(::core::option::Option::None);
@@ -3186,28 +3186,28 @@ fn document_type_new(symbol: self::__tsr_symbol::Symbol) -> ::core::result::Resu
     let __tsr_skip_body_12: ::core::option::Option<bool> = ::core::option::Option::Some(true);
     __tsr_field_u_u_tsru_data = ::core::option::Option::None;
     __tsr_field_value = ::core::option::Option::None;
-    __tsr_field_node_type = ::core::option::Option::None;
+    __tsr_field_node_type.take();
     __tsr_field_attributes = ::core::option::Option::None;
-    __tsr_field_node_name = ::core::option::Option::None;
-    __tsr_field_u_inc = ::core::option::Option::None;
-    __tsr_field_name = ::core::option::Option::None;
-    __tsr_field_public_id = ::core::option::Option::None;
-    __tsr_field_system_id = ::core::option::Option::None;
-    __tsr_field_u_ns_map = ::core::option::Option::None;
-    __tsr_field_fieldu_type = ::core::option::Option::None;
+    __tsr_field_node_name.take();
+    __tsr_field_u_inc.take();
+    __tsr_field_name.take();
+    __tsr_field_public_id.take();
+    __tsr_field_system_id.take();
+    __tsr_field_u_ns_map.take();
+    __tsr_field_fieldu_type.take();
     __tsr_field_document_element = ::core::option::Option::None;
-    __tsr_field_tag_name = ::core::option::Option::None;
-    __tsr_field_internal_subset = ::core::option::Option::None;
-    __tsr_field_target = ::core::option::Option::None;
-    __tsr_field_line_number = ::core::option::Option::None;
-    __tsr_field_column_number = ::core::option::Option::None;
-    __tsr_field_first_child = ::core::option::Option::None;
-    __tsr_field_last_child = ::core::option::Option::None;
-    __tsr_field_previous_sibling = ::core::option::Option::None;
-    __tsr_field_next_sibling = ::core::option::Option::None;
-    __tsr_field_parent_node = ::core::option::Option::None;
-    __tsr_field_child_nodes = ::core::option::Option::None;
-    __tsr_field_owner_document = ::core::option::Option::None;
+    __tsr_field_tag_name.take();
+    __tsr_field_internal_subset.take();
+    __tsr_field_target.take();
+    __tsr_field_line_number.take();
+    __tsr_field_column_number.take();
+    __tsr_field_first_child.take();
+    __tsr_field_last_child.take();
+    __tsr_field_previous_sibling.take();
+    __tsr_field_next_sibling.take();
+    __tsr_field_parent_node.take();
+    __tsr_field_child_nodes.take();
+    __tsr_field_owner_document.take();
     __tsr_field_u_u_tsru_node_value = ::core::option::Option::Some(::core::option::Option::None);
     __tsr_field_namespace_uri = ::core::option::Option::Some(::core::option::Option::None);
     __tsr_field_prefix = ::core::option::Option::Some(::core::option::Option::None);
@@ -3270,28 +3270,28 @@ fn document_fragment_new(symbol: self::__tsr_symbol::Symbol) -> ::core::result::
     let __tsr_skip_body_13: ::core::option::Option<bool> = ::core::option::Option::Some(true);
     __tsr_field_u_u_tsru_data = ::core::option::Option::None;
     __tsr_field_value = ::core::option::Option::None;
-    __tsr_field_node_type = ::core::option::Option::None;
+    __tsr_field_node_type.take();
     __tsr_field_attributes = ::core::option::Option::None;
-    __tsr_field_node_name = ::core::option::Option::None;
-    __tsr_field_u_inc = ::core::option::Option::None;
-    __tsr_field_name = ::core::option::Option::None;
-    __tsr_field_public_id = ::core::option::Option::None;
-    __tsr_field_system_id = ::core::option::Option::None;
-    __tsr_field_u_ns_map = ::core::option::Option::None;
-    __tsr_field_fieldu_type = ::core::option::Option::None;
+    __tsr_field_node_name.take();
+    __tsr_field_u_inc.take();
+    __tsr_field_name.take();
+    __tsr_field_public_id.take();
+    __tsr_field_system_id.take();
+    __tsr_field_u_ns_map.take();
+    __tsr_field_fieldu_type.take();
     __tsr_field_document_element = ::core::option::Option::None;
-    __tsr_field_tag_name = ::core::option::Option::None;
-    __tsr_field_internal_subset = ::core::option::Option::None;
-    __tsr_field_target = ::core::option::Option::None;
-    __tsr_field_line_number = ::core::option::Option::None;
-    __tsr_field_column_number = ::core::option::Option::None;
-    __tsr_field_first_child = ::core::option::Option::None;
-    __tsr_field_last_child = ::core::option::Option::None;
-    __tsr_field_previous_sibling = ::core::option::Option::None;
-    __tsr_field_next_sibling = ::core::option::Option::None;
-    __tsr_field_parent_node = ::core::option::Option::None;
-    __tsr_field_child_nodes = ::core::option::Option::None;
-    __tsr_field_owner_document = ::core::option::Option::None;
+    __tsr_field_tag_name.take();
+    __tsr_field_internal_subset.take();
+    __tsr_field_target.take();
+    __tsr_field_line_number.take();
+    __tsr_field_column_number.take();
+    __tsr_field_first_child.take();
+    __tsr_field_last_child.take();
+    __tsr_field_previous_sibling.take();
+    __tsr_field_next_sibling.take();
+    __tsr_field_parent_node.take();
+    __tsr_field_child_nodes.take();
+    __tsr_field_owner_document.take();
     __tsr_field_u_u_tsru_node_value = ::core::option::Option::Some(::core::option::Option::None);
     __tsr_field_namespace_uri = ::core::option::Option::Some(::core::option::Option::None);
     __tsr_field_prefix = ::core::option::Option::Some(::core::option::Option::None);
@@ -3358,28 +3358,28 @@ fn processing_instruction_new(symbol: self::__tsr_symbol::Symbol) -> ::core::res
     let __tsr_skip_body_15: ::core::option::Option<bool> = ::core::option::Option::Some(true);
     __tsr_field_u_u_tsru_data = ::core::option::Option::None;
     __tsr_field_value = ::core::option::Option::None;
-    __tsr_field_node_type = ::core::option::Option::None;
+    __tsr_field_node_type.take();
     __tsr_field_attributes = ::core::option::Option::None;
-    __tsr_field_node_name = ::core::option::Option::None;
-    __tsr_field_u_inc = ::core::option::Option::None;
-    __tsr_field_name = ::core::option::Option::None;
-    __tsr_field_public_id = ::core::option::Option::None;
-    __tsr_field_system_id = ::core::option::Option::None;
-    __tsr_field_u_ns_map = ::core::option::Option::None;
-    __tsr_field_fieldu_type = ::core::option::Option::None;
+    __tsr_field_node_name.take();
+    __tsr_field_u_inc.take();
+    __tsr_field_name.take();
+    __tsr_field_public_id.take();
+    __tsr_field_system_id.take();
+    __tsr_field_u_ns_map.take();
+    __tsr_field_fieldu_type.take();
     __tsr_field_document_element = ::core::option::Option::None;
-    __tsr_field_tag_name = ::core::option::Option::None;
-    __tsr_field_internal_subset = ::core::option::Option::None;
-    __tsr_field_target = ::core::option::Option::None;
-    __tsr_field_line_number = ::core::option::Option::None;
-    __tsr_field_column_number = ::core::option::Option::None;
-    __tsr_field_first_child = ::core::option::Option::None;
-    __tsr_field_last_child = ::core::option::Option::None;
-    __tsr_field_previous_sibling = ::core::option::Option::None;
-    __tsr_field_next_sibling = ::core::option::Option::None;
-    __tsr_field_parent_node = ::core::option::Option::None;
-    __tsr_field_child_nodes = ::core::option::Option::None;
-    __tsr_field_owner_document = ::core::option::Option::None;
+    __tsr_field_tag_name.take();
+    __tsr_field_internal_subset.take();
+    __tsr_field_target.take();
+    __tsr_field_line_number.take();
+    __tsr_field_column_number.take();
+    __tsr_field_first_child.take();
+    __tsr_field_last_child.take();
+    __tsr_field_previous_sibling.take();
+    __tsr_field_next_sibling.take();
+    __tsr_field_parent_node.take();
+    __tsr_field_child_nodes.take();
+    __tsr_field_owner_document.take();
     __tsr_field_u_u_tsru_node_value = ::core::option::Option::Some(::core::option::Option::None);
     __tsr_field_namespace_uri = ::core::option::Option::Some(::core::option::Option::None);
     __tsr_field_prefix = ::core::option::Option::Some(::core::option::Option::None);
@@ -5726,7 +5726,26 @@ pub mod __tsr_regex {
 
 #[allow(dead_code)]
 pub mod __tsr_symbol {
+    use ::std::collections::HashMap;
+    use ::std::sync::{LazyLock, Mutex, PoisonError};
+    use ::std::vec::Vec;
+
     static NEXT: ::std::sync::atomic::AtomicU64 = ::std::sync::atomic::AtomicU64::new(0);
+
+    #[derive(Default)]
+    struct Tables {
+        /// Descriptions by symbol id.
+        descriptions: HashMap<u64, Vec<u16>>,
+        /// `Symbol.for` keys and their symbols, both ways.
+        registered: HashMap<Vec<u16>, u64>,
+        keys: HashMap<u64, Vec<u16>>,
+    }
+
+    static TABLES: LazyLock<Mutex<Tables>> = LazyLock::new(Mutex::default);
+
+    fn tables() -> ::std::sync::MutexGuard<'static, Tables> {
+        TABLES.lock().unwrap_or_else(PoisonError::into_inner)
+    }
 
     #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
     pub struct Symbol(u64);
@@ -5744,6 +5763,44 @@ pub mod __tsr_symbol {
         /// The symbol with an id, made by `fresh` or by JavaScript (ids from 2^52 up).
         pub fn from_id(id: u64) -> Self {
             Self(id)
+        }
+
+        /// `Symbol(description)`.
+        pub fn described(description: &[u16]) -> Self {
+            let symbol = Self::fresh();
+            tables().descriptions.insert(symbol.0, description.to_vec());
+            symbol
+        }
+
+        /// `Symbol.for(key)`: one symbol per key, for the whole program.
+        pub fn registered(key: &[u16]) -> Self {
+            let mut tables = tables();
+            if let Some(id) = tables.registered.get(key) {
+                return Self(*id);
+            }
+            let symbol = Self::fresh();
+            tables.registered.insert(key.to_vec(), symbol.0);
+            tables.keys.insert(symbol.0, key.to_vec());
+            tables.descriptions.insert(symbol.0, key.to_vec());
+            symbol
+        }
+
+        /// `symbol.description`.
+        pub fn description(self) -> Option<Vec<u16>> {
+            tables().descriptions.get(&self.0).cloned()
+        }
+
+        /// `Symbol.keyFor(symbol)`.
+        pub fn key(self) -> Option<Vec<u16>> {
+            tables().keys.get(&self.0).cloned()
+        }
+
+        /// `symbol.toString()`: `Symbol(description)`.
+        pub fn text(self) -> Vec<u16> {
+            let mut text: Vec<u16> = "Symbol(".encode_utf16().collect();
+            text.extend(self.description().unwrap_or_default());
+            text.push(u16::from(b')'));
+            text
         }
     }
 }
@@ -6063,9 +6120,16 @@ pub mod __tsr_object {
             tracer.visit(&self.0);
         }
 
-        /// A reference that does not keep the object alive (see `Env`).
+        /// A reference that does not keep the object alive (see `Env`; `WeakMap` keys and
+        /// `WeakRef` targets).
         pub fn downgrade(&self) -> WeakHandle<T> {
             WeakHandle(Arc::downgrade(&self.0))
+        }
+
+        /// The object's identity: its address, which no other object takes while a handle or
+        /// a weak handle to it exists (a reclaimed object's node stays allocated until then).
+        pub fn address(&self) -> usize {
+            Arc::as_ptr(&self.0).addr()
         }
 
         /// Another handle to this object, of no particular class (see `Env`).
@@ -6092,6 +6156,29 @@ pub mod __tsr_object {
             match &*guard {
                 Some(value) => read(value),
                 None => reclaimed(),
+            }
+        }
+
+        /// The object while it is alive: neither freed with its last handle nor reclaimed by a
+        /// collection. A collection reclaiming it holds its lock, so this waits for the
+        /// collection to finish and then finds it gone; a handle made before a collection
+        /// counts as one held from outside, which keeps the object alive.
+        pub fn upgrade(&self) -> Option<Handle<T>> {
+            let node = self.0.upgrade()?;
+            let reclaimed = node.value.read().unwrap_or_else(PoisonError::into_inner).is_none();
+            if reclaimed { None } else { Some(Handle(node)) }
+        }
+
+        /// Whether the object is still alive, without making a handle (an object a collection
+        /// has locked counts as alive until the collection decides).
+        pub fn alive(&self) -> bool {
+            let Some(node) = self.0.upgrade() else {
+                return false;
+            };
+            match node.value.try_read() {
+                Ok(guard) => guard.is_some(),
+                Err(TryLockError::Poisoned(guard)) => guard.into_inner().is_some(),
+                Err(TryLockError::WouldBlock) => true,
             }
         }
     }
