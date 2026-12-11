@@ -109,7 +109,19 @@ pub mod __tsr_data_view {
         }
         let bits = u64::from_be_bytes(raw);
         Ok(if N == 4 {
-            f64::from(f32::from_bits(bits as u32))
+            let single = f32::from_bits(bits as u32);
+            if single.is_nan() {
+                // A float32 NaN widens as the hardware widens it (and V8 with it): the sign,
+                // the payload in the top bits, quieted.
+                let bits = bits as u32;
+                f64::from_bits(
+                    (u64::from(bits >> 31) << 63)
+                        | 0x7FF8_0000_0000_0000
+                        | (u64::from(bits & 0x003F_FFFF) << 29),
+                )
+            } else {
+                f64::from(single)
+            }
         } else {
             f64::from_bits(bits)
         })
@@ -117,17 +129,17 @@ pub mod __tsr_data_view {
     // @end-helper
     // @helper data_view_float_bits
     /// The IEEE 754 bits a DataView `setFloat32` (rounded to nearest, ties to even) or
-    /// `setFloat64` writes. The bits of a NaN are implementation-defined: V8 writes whatever
-    /// payload its arithmetic produced, which compiled code cannot reproduce, so writing NaN panics.
+    /// `setFloat64` writes. V8 writes a NaN's own bits (it does not canonicalize them), so a
+    /// NaN keeps its sign and payload: `setFloat64` writes them as they are, and `setFloat32`
+    /// narrows them as the hardware does (the sign, the top 22 payload bits, quieted).
     pub(super) fn float_bits<const N: usize>(value: f64) -> u64 {
-        assert!(
-            !value.is_nan(),
-            "unsupported: a DataView float write of NaN (its bit pattern is implementation-defined)"
-        );
-        if N == 4 {
-            u64::from((value as f32).to_bits())
+        let bits = value.to_bits();
+        if N == 8 {
+            bits
+        } else if value.is_nan() {
+            ((bits >> 32) & 0x8000_0000) | 0x7FC0_0000 | ((bits >> 29) & 0x003F_FFFF)
         } else {
-            value.to_bits()
+            u64::from((value as f32).to_bits())
         }
     }
     // @end-helper

@@ -85,7 +85,15 @@ Typed arrays over part of a buffer (`new Uint8Array(buffer, offset)`), other typ
 - integer reads and writes (`setUint8`...`setInt32`, `setBigUint64`/`setBigInt64`);
 - float reads and writes (`getFloat32`/`getFloat64`, `setFloat32`/`setFloat64`; a float32 write rounds to nearest, ties to even).
 
-Returning such a view returns the bytes. Writing NaN through a float setter panics: V8 writes whatever NaN payload its arithmetic produced, which compiled code cannot reproduce.
+Returning such a view returns the bytes.
+
+**NaN.** V8 writes a NaN's own bits; it does not canonicalize them. Compiled code does the same:
+
+- a NaN constant (`NaN`, a failed `Number(..)` parse and the like) is the quiet NaN `7FF8000000000000`, which `setFloat32` writes as `7FC00000`;
+- a NaN read with `getFloat64` keeps its sign and payload, even a signaling one, when written back with `setFloat64`. (V8 sets the quiet bit of a NaN it stores in a number array, so a signaling NaN, which only a read produces, that passes through an array is written quieted in Node.js and unchanged by compiled code.)
+- `getFloat32` widens a NaN, and `setFloat32` narrows one, as the hardware does and V8 with it: the sign and the payload's top bits, with the quiet bit set (`FF812345` reads as `FFF82468A0000000`; `7FF01234DEADBEEF` writes as `7FC091A6`).
+
+A NaN that arithmetic produced (`0 / 0`, `Infinity - Infinity`, `Math.sqrt(-1)`) has the bits the hardware gives it, in V8's interpreter as in compiled code (on x86-64 `FFF8000000000000`, with the sign bit set). V8's optimizing compiler folds some such operations to `7FF8000000000000`, so Node.js itself can write either for the same expression, depending on how hot the code is; Rust's optimizer can likewise fold a NaN whose operands are constants.
 
 ### Borrowed views
 

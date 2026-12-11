@@ -54,3 +54,34 @@ export function nanReads(): string {
     return 'range ' + String(error instanceof RangeError);
   }
 }
+
+// NaN writes: V8 writes a NaN's own bits. NaN constants are the canonical quiet NaN; a NaN read
+// from bytes keeps its sign and payload (even a signaling one) through getFloat64/setFloat64,
+// and float32 conversions widen and narrow the payload as the hardware does. (A signaling NaN
+// goes straight from the read to the write: V8 quiets one that it stores in a number array.)
+function put(value: number): string {
+  const bytes = new Uint8Array(24);
+  const out = new DataView(bytes.buffer);
+  out.setFloat64(0, value);
+  out.setFloat64(8, value, true);
+  out.setFloat32(16, value);
+  out.setFloat32(20, value, true);
+  return hex(bytes);
+}
+
+function nanWritesRun(): string {
+  const source = new Uint8Array([0x7f, 0xf0, 0x12, 0x34, 0xde, 0xad, 0xbe, 0xef, 0xff, 0xf4, 0, 0, 0, 0, 0, 1,
+    0xff, 0x81, 0x23, 0x45, 0x7f, 0xc0, 0, 0, 0xff, 0xf8, 0xab, 0xcd, 0, 0, 0, 7]);
+  const view = new DataView(source.buffer);
+  return [put(NaN), put(Number('x')), put(view.getFloat64(0)), put(view.getFloat64(8)), put(view.getFloat64(0, true)),
+    put(view.getFloat32(16)), put(view.getFloat32(20)), put(view.getFloat32(16, true)), put(view.getFloat64(24)),
+    put(-view.getFloat64(24))].join('\n');
+}
+
+export function nanWrites(): string {
+  try {
+    return nanWritesRun();
+  } catch {
+    return 'range';
+  }
+}
