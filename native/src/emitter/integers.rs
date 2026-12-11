@@ -1443,7 +1443,7 @@ impl Emitter<'_> {
             format!("{value_name} as {element}")
         };
         Ok(Some(format!(
-            "{{ let {slot} = {position}; let {value_name} = {}; if let Some({slot}) = {items}.as_mut_slice().get_mut({slot}) {{ *{slot} = {converted}; }} }}",
+            "{{ let {slot} = {position}; let {value_name} = {}; if let Some({slot}) = {items}[..].get_mut({slot}) {{ *{slot} = {converted}; }} }}",
             unparen(&stored.rust)
         )))
     }
