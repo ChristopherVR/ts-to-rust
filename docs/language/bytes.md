@@ -38,6 +38,17 @@ Required parameters typed as the built-in `Uint8Array` (also `Uint8Array | Uint8
 - An optional `Uint8Array` (`data?: Uint8Array`, `Uint8Array | undefined`) is owned and passed by value, like other optional collections.
 - A `const` local bound to a typed array read from a record owns a copy; see [Records](records.md#records).
 
+### Stored views
+
+A view (`bytes.subarray(...)`, or one of a whole `ArrayBuffer`) shares its source's bytes in JavaScript. Storing a view as owned bytes copies it: returning it, keeping it in a record or class field, or pushing it into an array. The copy is exact when no code writes those bytes while both can be read, because reading the copy and reading the source then see the same bytes. A whole-program analysis proves this (`src/byte-aliases.mjs`):
+
+- **Memories:** every byte value gets the set of places that may have made its bytes. Those places are a `new`, a `slice`, a host result, or a parameter of a function called from outside the program. A view has the same set as its source.
+- **Flows it follows:** locals, parameters (calls to the program's own functions and methods), returns, record fields (one per field name), and containers (array, Map and Set elements, and values passed to or returned from function values, which share one summary).
+- **Writes it looks for:** element writes and increments; `set`, `fill`, `copyWithin`, `sort` and `reverse`; DataView setters; `crypto.getRandomValues` and `encodeInto`; and host functions given the bytes.
+- **Fills that do not count:** writes that fill a fresh local typed array (`const out = new Uint8Array(n)`) before anything else can see it. That means before it is returned, stored, passed or viewed, and not in a loop that also does one of those.
+
+If a write may reach a stored view's bytes, conversion fails with "the program may write them". Store a `slice` (a copy in JavaScript as well) instead.
+
 ### `ArrayBuffer`
 
 An `ArrayBuffer` is its bytes: owned bytes (`Vec<u8>`) where a value keeps it (locals, results, fields), a borrowed read-only slice as a parameter, like a `Uint8Array`. Fixed-length buffers only: resizing, `transfer` and detaching are not supported.

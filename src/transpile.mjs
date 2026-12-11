@@ -11,6 +11,7 @@ import { createModuleEvaluator } from './const-eval.mjs';
 import { createPromiseLowering, promisedOf } from './promises.mjs';
 import { createGeneratorLowering, generatorParts, stepOf, yieldedOf } from './generators.mjs';
 import { alwaysCaptured, compileRegex, RegexError } from './regex.mjs';
+import { createByteAliases } from './byte-aliases.mjs';
 
 const K = ts.SyntaxKind;
 const NAME = /^[A-Za-z_][A-Za-z0-9_]*$/u;
@@ -318,6 +319,8 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
     } });
   const { numbers: modules, namespaceImports, dependencies } = discoverModules(source, program, project, allowPackages, fail,
     compilePackages, units, interop, isHostModule);
+  let aliasAnalysis;
+  const byteAliases = () => aliasAnalysis ??= createByteAliases({ checker, files: new Set(modules.keys()), isDefaultLibrary, identity });
   const symbols = keyed();
   const funcs = keyed();
   const constants = keyed();
@@ -987,6 +990,16 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
     }
     if (value.type === 'undefined' && definedOf(target)) return { kind: 'undefined', type: target };
     if (definedOf(target) === value.type) return { kind: 'some', value: value.ir };
+    // A borrowed view stored as owned bytes is copied, which is exact when nothing writes the
+    // bytes it views (see src/byte-aliases.mjs).
+    const valueNode = node && (ts.isShorthandPropertyAssignment(node) ? node.name : ts.isPropertyAssignment(node) ? node.initializer : node);
+    if (value.type === 'bytes' && (target === 'typed<u8>' || definedOf(target) === 'typed<u8>') && valueNode && ts.isExpression(valueNode)) {
+      if (!byteAliases().copyExact(valueNode)) {
+        fail(node, 'storing this Uint8Array view copies its bytes, but the program may write them (or the bytes it views) while both are in use, which JavaScript would show through both; store a copy (slice) instead');
+      }
+      const copy = { kind: 'typednew', type: 'typed<u8>', source: value.ir };
+      return target === 'typed<u8>' ? copy : { kind: 'some', value: copy };
+    }
     fail(node, `expected ${target}, got ${value.type === 'undefined' ? 'undefined' : value.type}`
       + uncheckedHint(node, definedOf(value.type) === target));
   }
