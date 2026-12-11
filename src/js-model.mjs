@@ -688,19 +688,28 @@ export function buildModel(program, pkg, { errors } = {}) {
       const state = heap.modules.get(module.file);
       if (state?.status !== 'done') continue;
       const exportsObject = state.module.props.get('exports')?.value;
-      if (!(exportsObject instanceof JsObject) || exportsObject instanceof JsFunction || exportsObject.builtin) continue;
-      if (module.exports.size && exportsObject === state.exports) continue;
       const site = module.source.statements.find(statement => ts.isExpressionStatement(statement)
         && ts.isBinaryExpression(strip(statement.expression)) && isModuleExports(strip(strip(statement.expression).left)))
         ?? module.source.statements[0];
+      const declaredFunction = value => value instanceof JsFunction && ts.isFunctionDeclaration(value.node) && value.node.name
+        && value.node.parent === value.node.getSourceFile() && fileOf.has(value.node.getSourceFile());
+      // `module.exports = F`: the module is the function (TypeScript's `export =`), which an ES
+      // module sees as its default export (`import F from '...'`); F's own properties are its
+      // statics.
+      if (exportsObject instanceof JsFunction) {
+        if (declaredFunction(exportsObject) && !module.exports.size) {
+          module.exports.set('default', { name: 'default', value: exportsObject.node.name, node: site, derived: true });
+        }
+        continue;
+      }
+      if (!(exportsObject instanceof JsObject) || exportsObject.builtin) continue;
+      if (module.exports.size && exportsObject === state.exports) continue;
       for (const key of ownKeys(exportsObject)) {
         if (typeof key === 'symbol' || module.exports.has(key)) continue;
         const prop = exportsObject.props.get(key);
         if (!prop.enumerable) continue;
         const value = prop.value;
-        const declared = value instanceof JsFunction && ts.isFunctionDeclaration(value.node) && value.node.name
-          && value.node.parent === value.node.getSourceFile() && fileOf.has(value.node.getSourceFile());
-        module.exports.set(key, { name: key, value: declared ? value.node.name : site, node: site, derived: true });
+        module.exports.set(key, { name: key, value: declaredFunction(value) ? value.node.name : site, node: site, derived: true });
       }
     }
     // Exports of values that are not declarations: constants computed at load time.

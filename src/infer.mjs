@@ -667,9 +667,12 @@ export function inferTypes(model, { seeds, imported, recordClasses = new Map(), 
       moduleSymbol = checker.getAmbientModules().find(symbol => symbol.name === JSON.stringify(packageName));
     }
     const declared = moduleSymbol ? checker.getExportsOfModule(moduleSymbol) : [];
+    // `export = Counter` describes the module itself: the runtime's default export.
+    const exportEquals = moduleSymbol && checker.resolveExternalModuleSymbol(moduleSymbol);
+    const named = exportEquals && exportEquals !== moduleSymbol ? [[exportEquals, 'default']] : declared.map(symbol => [symbol, symbol.name]);
     const pairs = [];
-    for (const symbol of declared) {
-      const runtime = runtimeExports(symbol.name);
+    for (const [symbol, name] of named) {
+      const runtime = runtimeExports(name);
       if (!runtime) continue;
       const target = symbol.flags & ts.SymbolFlags.Alias ? checker.getAliasedSymbol(symbol) : symbol;
       pairs.push({ runtime, target });
@@ -691,6 +694,16 @@ export function inferTypes(model, { seeds, imported, recordClasses = new Map(), 
         const info = runtime.info;
         if (target.flags & ts.SymbolFlags.Value) {
           for (const signature of checker.getTypeOfSymbol(target).getConstructSignatures()) seedSignature(signature, info.decl, info);
+        }
+        // Static methods (`static make(start: number): Counter`).
+        if (target.flags & ts.SymbolFlags.Class) {
+          for (const property of checker.getPropertiesOfType(checker.getTypeOfSymbol(target))) {
+            const member = info.statics.get(property.name);
+            const signature = member?.kind === 'method' && checker.getTypeOfSymbol(property).getCallSignatures()[0];
+            if (!signature) continue;
+            seedSignature(signature, member.fn, info);
+            add(returnSlot(member.fn), fromType(signature.getReturnType(), info));
+          }
         }
         const instance = checker.getDeclaredTypeOfSymbol(target);
         for (const property of checker.getPropertiesOfType(instance)) {

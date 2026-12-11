@@ -50,7 +50,11 @@ function importedNames(input, name) {
   for (const statement of source.statements) {
     if (!(ts.isImportDeclaration(statement) || ts.isExportDeclaration(statement)) || !statement.moduleSpecifier
         || !ts.isStringLiteral(statement.moduleSpecifier) || statement.moduleSpecifier.text !== name) continue;
-    const bindings = ts.isImportDeclaration(statement) ? statement.importClause?.namedBindings : statement.exportClause;
+    const clause = ts.isImportDeclaration(statement) ? statement.importClause : undefined;
+    // A default import (`import F from 'pkg'`) names the default export.
+    if (clause?.name) names.add('default');
+    const bindings = ts.isImportDeclaration(statement) ? clause?.namedBindings : statement.exportClause;
+    if (clause?.name && !bindings) continue;
     if (!bindings || ts.isNamespaceImport(bindings) || ts.isNamespaceExport(bindings)) all = true;
     else for (const element of bindings.elements) names.add((element.propertyName ?? element.name).text);
   }

@@ -80,6 +80,8 @@ A function written onto a prototype by load-time code keeps its source text, so 
 
 Exports assembled at load time (`assign(pako, deflate, inflate, constants)` then `module.exports = pako`) are read from the evaluated heap: each own enumerable property of the module's final exports object that no static pattern names is an export, a top-level function declaration by its name and any other value as a constant computed at load time (which must be a literal when the program imports it).
 
+A module whose final `module.exports` is one function declaration of the package (`module.exports = JSZip`, TypeScript's `export =`) is that function: an ES module sees it as the module's default export, and its own properties are its statics. A declaration file's `export = Counter` seeds the default export (the constructor, the methods and the static methods). The program imports it as `import { default as Counter } from 'counter'` (or `import type Counter from 'counter'` for the type); the default import syntax `import Counter from 'counter'` is not supported by the TypeScript lane yet.
+
 A constructor function whose first statement is the guard for calls without `new` (`if (!(this instanceof F)) return new F(a, b);`, passing its own parameters) is a class: a construction of `F` or of a subclass never takes the guard, which is left out.
 
 Constant data properties given to a function at load time become module constants (`walkDOM.ENTER` reads `walkDOM_ENTER`; a symbol made by `walkDOM.STOP = Symbol('...')` is created once, as at load time); writing one from function code fails.

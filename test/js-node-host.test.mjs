@@ -236,18 +236,63 @@ test('exports assembled at load time and constructors callable without new match
       'module.exports = kit;',
     ].join('\n'),
   } });
-  writeFileSync(join(root, 'entry.ts'), "import { twice, LIMIT } from 'kit';\nexport function main(): string { return twice(21) + ' ' + LIMIT; }\n");
+  assert.equal(await matchesNode(root, "import { twice, LIMIT } from 'kit';\nexport function main(): string { return twice(21) + ' ' + LIMIT; }\n",
+    'kit'), '42 7');
+});
+
+test('a module that is one constructor function (module.exports = F) is its default export and matches JavaScript', async t => {
+  const root = project(t, { counter: {
+    'package.json': JSON.stringify({ name: 'counter', version: '1.0.0', main: 'index.js', types: 'index.d.ts' }),
+    'index.d.ts': [
+      'declare class Counter {',
+      '	constructor(start?: number);',
+      '	add(n: number): Counter;',
+      '	value(): number;',
+      '	static make(start: number): Counter;',
+      '	static version: string;',
+      '}',
+      'export = Counter;',
+    ].join('\n'),
+    'index.js': [
+      "'use strict';",
+      'function Counter(start) {',
+      '	if (!(this instanceof Counter)) return new Counter(start);',
+      '	this.count = start || 0;',
+      '}',
+      'Counter.prototype.add = function (n) { this.count += n; return this; };',
+      'Counter.prototype.value = function () { return this.count; };',
+      'Counter.make = function (start) { return new Counter(start); };',
+      "Counter.version = '1.2.3';",
+      'module.exports = Counter;',
+    ].join('\n'),
+  } });
+  // The `export =` declarations seed the default export (constructor, methods and statics).
+  assert.equal(await matchesNode(root, [
+    "import { default as Counter } from 'counter';",
+    "import type CounterType from 'counter';",
+    'function read(c: CounterType): number { return c.value(); }',
+    'export function main(): string {',
+    '\tconst c = new Counter(2).add(3);',
+    "\treturn read(c) + ' ' + Counter.make(5).add(1).value() + ' ' + Counter.version + ' ' + new Counter().value();",
+    '}',
+  ].join('\n'), 'counter'), '5 6 1.2.3 0');
+});
+
+// Compile entry.ts (with the package compiled from source), run it in Rust and in Node (bundled
+// with the real package); both print `main()`. Returns what Node printed.
+async function matchesNode(root, source, name) {
+  writeFileSync(join(root, 'entry.ts'), source);
   await build({ absWorkingDir: root, entryPoints: ['entry.ts'], outfile: 'bundle.cjs', bundle: true, platform: 'node', format: 'cjs', logLevel: 'silent' });
-  const expected = require(join(root, 'bundle.cjs')).main();
+  const expected = String(require(join(root, 'bundle.cjs')).main());
   const run = (command, args) => spawnSync(command, args, { cwd: root, encoding: 'utf8', timeout: 120_000, windowsHide: true });
   const emitter = process.env.TS_TO_RUST_TEST_EMITTER;
   const compiled = run(process.execPath, [cli, '--project', 'tsconfig.json', '--input', 'entry.ts', '--output', 'generated.rs',
-    '--compile-package', 'kit', ...(emitter ? ['--emitter', emitter] : [])]);
+    '--compile-package', name, ...(emitter ? ['--emitter', emitter] : [])]);
   assert.equal(compiled.status, 0, compiled.stderr);
   writeFileSync(join(root, 'main.rs'), '#[allow(dead_code)]\nmod generated;\nfn main() { println!("{}", String::from_utf16(&generated::main()).unwrap()); }\n');
   const executable = join(root, process.platform === 'win32' ? 'main.exe' : 'main');
   const built = run('clippy-driver', ['--edition=2024', '-Dwarnings', 'main.rs', '-o', executable]);
   assert.equal(built.status, 0, built.stderr);
   assert.equal(run(executable, []).stdout.trim(), expected);
-  assert.equal(expected, '42 7');
-});
+  return expected;
+}

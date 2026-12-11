@@ -59,7 +59,7 @@ Unsupported TypeScript fails at conversion; an unsupported type names the part t
 - `Date` local time and string conversions.
 - `Math.cbrt`, `Math.imul`, `Math.fround`, `Math.clz32`.
 - Symbol-keyed properties of records and classes, and well-known symbols other than `iterator`, `asyncIterator`, `toPrimitive`, `toStringTag` and `hasInstance` class members.
-- JavaScript packages beyond the patterns the [JavaScript lane](modules/javascript-packages.md) handles (`@xmldom/xmldom`'s `DOMParser` does not compile yet; it runs through interop mode).
+- JavaScript packages beyond the patterns the [JavaScript lane](modules/javascript-packages.md) handles (`@xmldom/xmldom`'s `DOMParser` does not compile yet; it runs through interop mode). Package initialization that reads state of the machine the program runs on (`process.env`) is not run at run time yet, so it fails closed: `jszip` stops there (through `readable-stream`).
 - DOM and Node APIs and I/O (`fetch`, `fs`, workers, `DecompressionStream`/`CompressionStream`, `crypto.subtle`, streams): these need a host platform layer, which is a later milestone.
 
 Each language page ends with the cases in its area that fail at conversion.
