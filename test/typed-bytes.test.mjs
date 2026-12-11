@@ -7,6 +7,7 @@ import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { test } from 'node:test';
 import { build } from 'esbuild';
+import { compareStrings } from './support/compare.mjs';
 
 const cli = fileURLToPath(new URL('../bin/ts-to-rust.mjs', import.meta.url));
 const require = createRequire(import.meta.url);
@@ -176,10 +177,9 @@ test('standalone prefix and postfix numeric updates preserve JS arithmetic in na
   assert.deepEqual(success(run(executable, [])).split(/\r?\n/u), expected);
 });
 
-test('numeric updates do not erase used results or allow typed-array writes', async t => {
+test('numeric updates do not erase used results', async t => {
   for (const [body, expected] of [
     ['let value = 0; return (value += 1);', /unsupported/u],
-    ['bytes[0]++; return 0;', /mutable numeric let/u],
   ]) await t.test(body, child => {
     const { root, write, compile } = workspace(child);
     write('entry.ts', 'export function change(bytes: Uint8Array): number { ' + body + ' }');
@@ -339,4 +339,10 @@ test('generated libraries only include helpers needed by the source and build wi
       success(run('rustc', ['--edition=2024', '--crate-type=lib', '-Dwarnings', 'generated.rs']));
     });
   }
+});
+
+// `bytes[i]++` of a parameter changes the caller's bytes, which the parameter then borrows `&mut`.
+test('typed-array element increments of a parameter change the caller\'s bytes', async t => {
+  await compareStrings(t, `function bump(bytes: Uint8Array): void { bytes[0]!++; bytes[1]!--; }
+export function main(): string { const b = new Uint8Array([1, 0]); bump(b); bump(b); return b[0] + ',' + b[1]; }`, ['main']);
 });

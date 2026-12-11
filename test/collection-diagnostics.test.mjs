@@ -15,9 +15,9 @@ test('unsupported Map and Set types name their key or value', async t => {
 // result of a method.
 test('unsupported object types name the failing member', async t => {
   await rejects(t, [
-    ['a method parameter', 'export interface Store { size: number; find(path: string | readonly string[]): number }\n'
+    ['a method parameter', 'export interface Store { size: number; find(path: Set<object>): number }\n'
       + 'export function f(s: Store): number { return s.size; }',
-      /Store \(method find: \(path: string \| readonly string\[\]\) => number \(parameter path: string \| readonly string\[\]\)\)/u],
+      /Store \(method find: \(path: Set<object>\) => number \(parameter path: Set<object>/u],
     ['a method result', 'export interface Store { size: number; open(): WeakMap<object, number> }\n'
       + 'export function f(s: Store): number { return s.size; }',
       /Store \(method open: \(\) => WeakMap<object, number> \(result WeakMap<object, number>/u],

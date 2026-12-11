@@ -7080,9 +7080,12 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
             mark(paramIndex(implementation, node.left.expression));
           }
           if ((ts.isPrefixUnaryExpression(node) || ts.isPostfixUnaryExpression(node))
-              && (node.operator === K.PlusPlusToken || node.operator === K.MinusMinusToken)
-              && (ts.isElementAccessExpression(stripParens(node.operand)) || ts.isPropertyAccessExpression(stripParens(node.operand)))) {
-            mark(paramIndex(implementation, stripParens(stripParens(node.operand).expression)));
+              && (node.operator === K.PlusPlusToken || node.operator === K.MinusMinusToken)) {
+            let operand = node.operand;
+            while (ts.isParenthesizedExpression(operand) || ts.isNonNullExpression(operand)) operand = operand.expression;
+            if (ts.isElementAccessExpression(operand) || ts.isPropertyAccessExpression(operand)) {
+              mark(paramIndex(implementation, stripParens(operand.expression)));
+            }
           }
           if (ts.isCallExpression(node)) {
             const calleeMutated = changedArguments(node);
