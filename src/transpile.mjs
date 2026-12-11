@@ -694,6 +694,11 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
       if (defined.some(part => libraryType(part, 'Uint8Array')) && defined.some(part => libraryType(part, 'ArrayBuffer'))) {
         defined = defined.filter(part => !libraryType(part, 'ArrayBuffer'));
       }
+      // `Uint8Array | Uint8ClampedArray`: likewise compiled code only makes Uint8Arrays (a
+      // Uint8ClampedArray has no lowering), so the value is the Uint8Array.
+      if (defined.some(part => libraryType(part, 'Uint8Array')) && defined.some(part => libraryType(part, 'Uint8ClampedArray'))) {
+        defined = defined.filter(part => !libraryType(part, 'Uint8ClampedArray'));
+      }
       const instances = defined.map(classInstance);
       if (defined.length > 1 && instances.every(Boolean)) {
         // Classes of one hierarchy share its handle type.
