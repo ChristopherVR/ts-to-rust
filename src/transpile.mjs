@@ -389,7 +389,7 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
     isWriteSite: (node, local) => isWriteSite(node, local), dataRoot: node => dataRoot(node),
     currentFunction: () => currentFunction, pushedArrays: () => pushedArrays,
     collectionType: node => collectionType(node), iterableArray: (node, locals) => iterableArray(node, locals),
-    recordFields: type => recordFields(type),
+    recordFields: type => recordFields(type), errorValue: (node, locals) => promises.errorValue(node, locals),
   });
   let ctorState;
   const FIELD_MUTATORS = new Set(['push', 'set', 'add', 'delete', 'clear', 'pop', 'shift', 'unshift', 'splice', 'sort',

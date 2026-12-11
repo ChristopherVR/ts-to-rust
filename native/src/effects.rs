@@ -289,7 +289,11 @@ impl<'a> Effects<'a> {
                     self.callback(callback);
                 }
                 Stmt::Break | Stmt::Continue | Stmt::Declare { .. } | Stmt::Unreachable => {}
-                Stmt::Yield { value } => self.expression(value),
+                Stmt::Yield { value } => {
+                    self.fatal = true;
+                    self.throws = true;
+                    self.expression(value);
+                }
                 Stmt::YieldFrom { input } => {
                     self.fatal = true;
                     self.throws = true;
@@ -425,6 +429,12 @@ impl<'a> Effects<'a> {
             | Expr::PromiseNew { .. }
             | Expr::Generator { .. } => {
                 self.throws = true;
+                if let Expr::Generator {
+                    bind: Some(bound), ..
+                } = expr
+                {
+                    self.expression(&bound.value);
+                }
                 self.closure(None, expr);
             }
             // The first entry of a Map or Set is read in place.
@@ -440,7 +450,25 @@ impl<'a> Effects<'a> {
                 self.throws = true;
                 self.expression(input);
             }
-            Expr::GenFromArray { input } => self.expression(input),
+            Expr::GenFromArray { input }
+            | Expr::StepDone { input }
+            | Expr::StepValue { input, .. }
+            | Expr::GenErase { input } => self.expression(input),
+            // A `yield` is resumed by `throw()`, a `yield*` and resuming a generator run code
+            // that may throw.
+            Expr::Yield { value: input } | Expr::YieldFrom { input } => {
+                self.fatal = true;
+                self.throws = true;
+                self.expression(input);
+            }
+            Expr::GenResume { input, value, .. } => {
+                self.fatal = true;
+                self.throws = true;
+                self.expression(input);
+                if let Some(value) = value {
+                    self.expression(value);
+                }
+            }
             Expr::FnRef { .. } => {}
             Expr::ObjNew { fields, .. } => self.expressions(fields),
             Expr::Load { target } => self.target(target),
@@ -1057,5 +1085,11 @@ pub(crate) fn is_generator_expression(expr: &Expr) -> bool {
             | Expr::GenReturn { .. }
             | Expr::GenDrain { .. }
             | Expr::GenFromArray { .. }
+            | Expr::Yield { .. }
+            | Expr::YieldFrom { .. }
+            | Expr::GenResume { .. }
+            | Expr::StepDone { .. }
+            | Expr::StepValue { .. }
+            | Expr::GenErase { .. }
     )
 }

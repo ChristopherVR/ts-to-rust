@@ -1,9 +1,12 @@
 //! Generators and iteration. A generator function's body is a Rust `async` block driven by the
 //! embedded generator runtime (native/src/generator_runtime.rs, `__tsr_gen`): `yield value` is
 //! `__tsr_co.suspend(value).await`, and each `next()` polls the block once, so the body runs
-//! lazily from one `yield` to the next exactly as JavaScript runs it. Like an async body, it
-//! owns copies of what it captures (see `captures` in promises.rs); the frontend rejects
-//! captures that could change while the generator is alive.
+//! lazily from one `yield` to the next exactly as JavaScript runs it. A suspended `yield`
+//! resolves to how the body is resumed: with the value `next(value)` sends, or with a return or
+//! throw completion (`return(value)`, `throw(error)`), which the body carries out from the
+//! `yield` through its `finally` blocks. Like an async body, it owns copies of what it captures
+//! (see `captures` in promises.rs); the frontend rejects captures that could change while the
+//! generator is alive.
 //!
 //! A `for...of` over an iterator is lowered by the frontend into a loop of `GenStep`s inside a
 //! `try` statement that calls `return()` on an early exit (`break`, `return`, a throw), as
@@ -20,9 +23,17 @@ const CO: &str = "__tsr_co";
 /// Emitter state for generators.
 #[derive(Default)]
 pub(super) struct GeneratorState {
-    /// The value types of the generator bodies being emitted, innermost last (`yield` is valid
-    /// when it is not empty).
-    yields: RefCell<Vec<Scalar>>,
+    /// The types of the generator bodies being emitted, innermost last (`yield` is valid when
+    /// it is not empty).
+    bodies: RefCell<Vec<Scalar>>,
+}
+
+/// The parts of a generator type: yielded, returned and sent value types.
+fn parts(ty: Scalar) -> Result<(Scalar, Scalar, Scalar)> {
+    match ty.generator_parts() {
+        Some((yields, returns, sent, false)) => Ok((yields, returns, sent)),
+        _ => invalid(format!("expected a generator, got {ty}")),
+    }
 }
 
 impl Emitter<'_> {
@@ -41,21 +52,41 @@ impl Emitter<'_> {
             }
         };
         let (ty, rust) = match expr {
-            Expr::Generator { yields, body, owns } => {
-                let ty = generator_of(*yields)?;
-                let (prelude, mut inner, opening) = self.captures(body, scope, *owns, true)?;
-                self.generators.yields.borrow_mut().push(*yields);
-                let text = self.body_text(body, &mut inner, Scalar::Void, false, &opening);
-                self.generators.yields.borrow_mut().pop();
+            Expr::Generator {
+                ty,
+                body,
+                owns,
+                bind,
+            } => {
+                let (_, returns, _) = parts(*ty)?;
+                let (mut prelude, mut inner, opening) = self.captures(body, scope, *owns, true)?;
+                if let Some(bound) = bind {
+                    let value = self
+                        .owned_value(&bound.value, scope)?
+                        .expect(bound.ty, "bound value")?;
+                    let name = format!("__tsr_bound_{}", bound.name);
+                    prelude.push(format!("let {name} = {value};"));
+                    inner.bind(
+                        &bound.name,
+                        Local {
+                            ty: bound.ty,
+                            mutable: false,
+                            borrowed: false,
+                        },
+                        name,
+                    )?;
+                }
+                self.generators.bodies.borrow_mut().push(*ty);
+                let text = self.body_text(body, &mut inner, returns, false, &opening);
+                self.generators.bodies.borrow_mut().pop();
                 let text = text?;
-                let made =
-                    format!("{GEN}::Gen::<{yields}>::new(move |{CO}| async move {{\n{text}}})");
+                let made = format!("<{ty}>::new(move |{CO}| async move {{\n{text}}})");
                 let rust = if prelude.is_empty() {
                     made
                 } else {
                     format!("{{ {} {made} }}", prelude.join(" "))
                 };
-                (ty, rust)
+                (*ty, rust)
             }
             Expr::GenNext { input } => {
                 if let Some(first) = self.first_entry(input, scope)? {
@@ -71,6 +102,21 @@ impl Emitter<'_> {
                 let (receiver, _) = self.generator_receiver(input, scope)?;
                 let call = resume(format!("{receiver}.finish()"))?;
                 (Scalar::Void, format!("{{ {call}; }}"))
+            }
+            Expr::GenResume {
+                input,
+                method,
+                value,
+                ty,
+            } => {
+                return self.generator_resume(
+                    input,
+                    method,
+                    value.as_deref(),
+                    *ty,
+                    scope,
+                    propagate,
+                );
             }
             Expr::GenDrain { input } => {
                 let (receiver, ty) = self.generator_receiver(input, scope)?;
@@ -94,7 +140,114 @@ impl Emitter<'_> {
                     format!("{GEN}::Gen::<{element}>::from_vec({items})"),
                 )
             }
+            Expr::GenErase { input } => {
+                let (receiver, ty) = self.generator_receiver(input, scope)?;
+                let (yields, ..) = parts(ty)?;
+                (generator_of(yields)?, format!("{receiver}.erased()"))
+            }
+            Expr::Yield { value } => {
+                let (yields, returns, sent) = parts(self.body_type()?)?;
+                if sent == Scalar::unit() {
+                    return invalid("the value of a yield in a generator sent nothing");
+                }
+                let value = self
+                    .owned_value(value, scope)?
+                    .expect(yields, "yielded value")?;
+                (sent, self.resumed(&value, returns, true)?)
+            }
+            Expr::YieldFrom { input } => {
+                let (returned, text) = self.delegation(input, scope)?;
+                if returned == Scalar::Void {
+                    return invalid("the value of yield* of an iterator returning nothing");
+                }
+                (returned, text)
+            }
+            Expr::StepDone { input } => {
+                let (receiver, ty) = self.receiver(input, scope)?;
+                if ty.step_parts().is_none() {
+                    return invalid(format!("done of {ty}"));
+                }
+                (Scalar::Bool, format!("{receiver}.done()"))
+            }
+            Expr::StepValue { input, part } => {
+                let value = self.owned_value(input, scope)?;
+                let Some((yields, returns)) = value.ty.step_parts() else {
+                    return invalid(format!("value of {}", value.ty));
+                };
+                let step = value.rust;
+                match part.as_str() {
+                    "yield" => (yields, format!("{step}.into_yielded()")),
+                    "return" if returns != Scalar::Void => {
+                        (returns, format!("{step}.into_returned()"))
+                    }
+                    "value" if yields == returns => (yields, format!("{step}.into_value()")),
+                    "either" if Scalar::optional(yields) == Some(returns) => {
+                        (returns, format!("{step}.into_either()"))
+                    }
+                    "option" if returns == Scalar::Void => {
+                        let Some(ty) =
+                            Scalar::optional(yields).filter(|_| yields.defined().is_none())
+                        else {
+                            return invalid(format!("value of {}", value.ty));
+                        };
+                        (ty, format!("{step}.into_option()"))
+                    }
+                    _ => return invalid(format!("{part} value of {}", value.ty)),
+                }
+            }
             _ => return invalid("expected a generator expression"),
+        };
+        Ok(Rendered { ty, rust })
+    }
+
+    /// `iterator.next(value)`, `.return(value)`, `.throw(error)`.
+    fn generator_resume(
+        &self,
+        input: &Expr,
+        method: &str,
+        value: Option<&Expr>,
+        ty: Scalar,
+        scope: &Scopes,
+        propagate: bool,
+    ) -> Result<Rendered> {
+        let (receiver, input_ty) = self.generator_receiver(input, scope)?;
+        let (yields, returns, sent) = parts(input_ty)?;
+        let step = Scalar::step(yields, returns);
+        let option = Scalar::optional(yields).filter(|_| yields.defined().is_none());
+        if Some(ty) != step && Some(ty) != option {
+            return invalid(format!("{method}() of {input_ty} as {ty}"));
+        }
+        let argument = |target: Scalar| -> Result<String> {
+            match value {
+                Some(value) if target != Scalar::Void && target != Scalar::unit() => {
+                    self.owned_value(value, scope)?.expect(target, "sent value")
+                }
+                Some(_) => invalid(format!("{method}() of {input_ty} takes no value")),
+                None => Ok(undefined(target)),
+            }
+        };
+        let call = match method {
+            "next" => format!("{receiver}.step({})", argument(sent)?),
+            "return" => format!("{receiver}.ret({})", argument(returns)?),
+            "throw" => {
+                let Some(error) = value else {
+                    return invalid("throw() needs an error");
+                };
+                format!("{receiver}.throw({})", self.error_value(error, scope)?)
+            }
+            _ => return invalid(format!("unknown iterator method {method}")),
+        };
+        let call = if propagate {
+            self.must_propagate(&call)?
+        } else {
+            call
+        };
+        let rust = if Some(ty) == step {
+            call
+        } else if propagate {
+            format!("{call}.into_option()")
+        } else {
+            format!("{call}.map({GEN}::Step::into_option)")
         };
         Ok(Rendered { ty, rust })
     }
@@ -134,21 +287,113 @@ impl Emitter<'_> {
         Ok((receiver, ty))
     }
 
-    /// The type a `yield` in the generator body being emitted gives out.
-    fn yield_type(&self) -> Result<Scalar> {
+    /// The type of the generator body being emitted.
+    fn body_type(&self) -> Result<Scalar> {
         self.generators
-            .yields
+            .bodies
             .borrow()
             .last()
             .copied()
             .map_or_else(|| invalid("yield outside a generator"), Ok)
     }
 
-    /// `return` out of the generator body from a `yield` resumed by `return()`: through the
-    /// enclosing `finally` blocks, if any.
-    fn generator_return(&self) -> String {
-        self.return_jump(None)
-            .unwrap_or_else(|| self.direct_return(None))
+    /// `return` out of the generator body with the rendered value (none for a generator
+    /// returning nothing), through the enclosing `finally` blocks, if any.
+    fn generator_return(&self, value: Option<&str>) -> String {
+        self.return_jump(value)
+            .unwrap_or_else(|| self.direct_return(value))
+    }
+
+    /// Suspends the body at a `yield` of the rendered value: a block evaluating to the value
+    /// `next(value)` sends (with `used`; otherwise a statement), or returning or throwing from
+    /// the body when it is resumed by `return()` or `throw()`.
+    fn resumed(&self, value: &str, returns: Scalar, used: bool) -> Result<String> {
+        let (returned, leave) = if returns == Scalar::Void {
+            ("()", self.generator_return(None))
+        } else {
+            (
+                "__tsr_returned",
+                self.generator_return(Some("__tsr_returned")),
+            )
+        };
+        let thrown = self.throw_statement("::core::result::Result::Err(__tsr_thrown)");
+        let next = if used {
+            format!("{GEN}::Resume::Next(__tsr_sent) => __tsr_sent,")
+        } else {
+            format!("{GEN}::Resume::Next(_) => {{}}")
+        };
+        Ok(format!(
+            "match {CO}.suspend({value}).await {{ {next} {GEN}::Resume::Return({returned}) => {{ {leave} }} {GEN}::Resume::Throw(__tsr_thrown) => {{ {thrown} }} }}"
+        ))
+    }
+
+    /// A value sent to the body being emitted, as the sent value of an inner iterator of type
+    /// `inner`: dropped when the inner iterator is sent nothing.
+    fn forwarded(outer: Scalar, inner: Scalar, value: &str) -> Result<String> {
+        if inner == Scalar::unit() {
+            return Ok("()".to_owned());
+        }
+        if outer == inner {
+            return Ok(value.to_owned());
+        }
+        if outer == Scalar::unit() {
+            return Ok(undefined(inner));
+        }
+        invalid(format!("yield* sends {outer} to an iterator sent {inner}"))
+    }
+
+    /// `yield* input` of an iterator: a block delegating `next(value)`, `return(value)` and
+    /// `throw(error)` to it, evaluating to what it returns; and the type of that value.
+    fn delegation(&self, input: &Expr, scope: &Scopes) -> Result<(Scalar, String)> {
+        let (yields, returns, sent) = parts(self.body_type()?)?;
+        let input_ty = self.expression_type(input, scope)?;
+        let (inner_yields, inner_returns, inner_sent) = parts(input_ty)?;
+        if inner_yields != yields {
+            return invalid(format!("yield* of {input_ty} in a generator of {yields}"));
+        }
+        // `return(value)` is forwarded to the inner iterator, whose result is the outer one's.
+        if returns != inner_returns && returns != Scalar::Void {
+            return invalid(format!(
+                "yield* of {input_ty} in a generator returning {returns}"
+            ));
+        }
+        let inner = self.expression(input, scope)?.rust;
+        let first = self.must_propagate(&format!(
+            "__tsr_inner.step({})",
+            Self::forwarded(Scalar::unit(), inner_sent, "()")?
+        ))?;
+        let next = self.must_propagate(&format!(
+            "__tsr_inner.step({})",
+            Self::forwarded(sent, inner_sent, "__tsr_sent")?
+        ))?;
+        let throw = self.must_propagate("__tsr_inner.throw(__tsr_thrown)")?;
+        let (returned, close, leave) = if returns == Scalar::Void {
+            (
+                "()",
+                self.must_propagate(&format!("__tsr_inner.ret({})", undefined(inner_returns)))?,
+                self.generator_return(None),
+            )
+        } else {
+            (
+                "__tsr_returned",
+                self.must_propagate("__tsr_inner.ret(__tsr_returned)")?,
+                self.generator_return(Some("__tsr_returned")),
+            )
+        };
+        let sent_pattern = if inner_sent == Scalar::unit() || sent == Scalar::unit() {
+            "_"
+        } else {
+            "__tsr_sent"
+        };
+        let done = if returns == Scalar::Void {
+            "_"
+        } else {
+            "__tsr_returned"
+        };
+        let text = format!(
+            "{{ let __tsr_inner = {inner}; let mut __tsr_step = {first}; loop {{ match __tsr_step {{ {GEN}::Step::Done(__tsr_done) => break __tsr_done, {GEN}::Step::Yield(__tsr_value) => {{ __tsr_step = match {CO}.suspend(__tsr_value).await {{ {GEN}::Resume::Next({sent_pattern}) => {next}, {GEN}::Resume::Throw(__tsr_thrown) => {throw}, {GEN}::Resume::Return({returned}) => match {close} {{ {GEN}::Step::Done({done}) => {{ {leave} }} __tsr_left => __tsr_left }} }}; }} }} }} }}"
+        );
+        Ok((inner_returns, text))
     }
 
     /// `yield`, `yield*` and the step of a `for...of` over an iterator.
@@ -160,64 +405,45 @@ impl Emitter<'_> {
     ) -> Result<()> {
         match node {
             Stmt::Yield { value } => {
-                let ty = self.yield_type()?;
+                let (ty, returns, _) = parts(self.body_type()?)?;
                 let value = if ty == Scalar::unit() {
                     "()".to_owned()
                 } else {
                     self.owned_value(value, scope)?
                         .expect(ty, "yielded value")?
                 };
-                // A separate `let` keeps the `if` from collapsing into an enclosing one.
-                self.line(
-                    depth,
-                    &format!("let __tsr_returning = {CO}.suspend({value}).await;"),
-                );
-                self.line(depth, "if __tsr_returning {");
-                self.line(depth + 1, &self.generator_return());
-                self.line(depth, "}");
+                self.line(depth, &self.resumed(&value, returns, false)?);
             }
             Stmt::YieldFrom { input } => {
-                let ty = self.yield_type()?;
+                let (ty, returns, _) = parts(self.body_type()?)?;
                 let input_ty = self.expression_type(input, scope)?;
                 if input_ty.element() == Some(ty) {
-                    // An array's values (an array iterator has no `return()`).
+                    // An array's values: an array iterator has no `return()` (a return
+                    // completion leaves at once) and no `throw()`.
                     let items = format!("{}.to_vec()", self.array_view(input, scope)?);
+                    let (returned, leave) = if returns == Scalar::Void {
+                        ("()", self.generator_return(None))
+                    } else {
+                        (
+                            "__tsr_returned",
+                            self.generator_return(Some("__tsr_returned")),
+                        )
+                    };
+                    let thrown = self.throw_statement(
+                        "::core::result::Result::Err(self::__tsr_error::Error::new(\"TypeError\", \"The iterator does not provide a 'throw' method.\".encode_utf16().collect()))",
+                    );
                     self.line(depth, &format!("for __tsr_value in {items} {{"));
-                    self.line(depth + 1, &format!("if {CO}.suspend(__tsr_value).await {{"));
-                    self.line(depth + 2, &self.generator_return());
-                    self.line(depth + 1, "}");
+                    self.line(
+                        depth + 1,
+                        &format!(
+                            "match {CO}.suspend(__tsr_value).await {{ {GEN}::Resume::Next(_) => {{}} {GEN}::Resume::Return({returned}) => {{ {leave} }} {GEN}::Resume::Throw(_) => {{ {thrown} }} }}"
+                        ),
+                    );
                     self.line(depth, "}");
                     return Ok(());
                 }
-                if input_ty.yielded() != Some(ty) {
-                    return invalid(format!("yield* of {input_ty} in a generator of {ty}"));
-                }
-                // Delegation: `return()` of the outer generator is forwarded to the inner one,
-                // which may still yield from a `finally` block.
-                let inner = self.expression(input, scope)?.rust;
-                let next = self.must_propagate("__tsr_inner.next()")?;
-                let finish = self.must_propagate("__tsr_inner.finish()")?;
-                self.line(depth, "{");
-                self.line(depth + 1, &format!("let __tsr_inner = {inner};"));
-                self.line(depth + 1, &format!("let mut __tsr_step = {next};"));
-                self.line(
-                    depth + 1,
-                    "while let ::core::option::Option::Some(__tsr_value) = __tsr_step {",
-                );
-                self.line(
-                    depth + 2,
-                    &format!("__tsr_step = if {CO}.suspend(__tsr_value).await {{"),
-                );
-                self.line(depth + 3, &format!("let __tsr_left = {finish};"));
-                self.line(depth + 3, "if __tsr_left.is_none() {");
-                self.line(depth + 4, &self.generator_return());
-                self.line(depth + 3, "}");
-                self.line(depth + 3, "__tsr_left");
-                self.line(depth + 2, "} else {");
-                self.line(depth + 3, &next);
-                self.line(depth + 2, "};");
-                self.line(depth + 1, "}");
-                self.line(depth, "}");
+                let (_, text) = self.delegation(input, scope)?;
+                self.line(depth, &format!("{text};"));
             }
             Stmt::GenStep {
                 iter,
@@ -250,6 +476,15 @@ impl Emitter<'_> {
             _ => return invalid("expected a generator statement"),
         }
         Ok(())
+    }
+}
+
+/// `undefined` as a value returned or sent (`()`, or `None` of an optional).
+fn undefined(ty: Scalar) -> String {
+    if ty == Scalar::Void || ty == Scalar::unit() {
+        "()".to_owned()
+    } else {
+        "::core::option::Option::None".to_owned()
     }
 }
 

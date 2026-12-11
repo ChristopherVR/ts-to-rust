@@ -9,15 +9,25 @@ Generator functions, generator methods and the iteration protocol compile to Rus
 
 ## Generator objects
 
-A generator object, and any other iterator or iterable the program uses (`Generator<T>`, `Iterable<T>`, `IterableIterator<T>`, `Iterator<T>`), is `__tsr_gen::Gen<T>`: a shared `Arc<Mutex<..>>` handle, so copies alias one generator as in JavaScript, and it is `Send + Sync`.
+A generator object, and any other iterator or iterable the program uses (`Generator<T, TReturn, TNext>`, `Iterable<T>`, `IterableIterator<T>`, `Iterator<T>`), is `__tsr_gen::Gen<T, R, N>`: a shared `Arc<Mutex<..>>` handle, so copies alias one generator as in JavaScript, and it is `Send + Sync`. `R` is what the generator returns and `N` what `next(value)` sends it; both default to nothing (`()`), and otherwise are optional values, since a done generator gives `undefined` and `next()` without an argument sends it.
 
-The generator's body is a Rust `async` block, whose state machine is the generator's: `yield value` suspends it, and `next()` polls it once with a no-op waker (no thread and no event loop are involved). The runtime is embedded as `__tsr_gen` (`native/src/generator_runtime.rs`) when a program uses generators.
+The generator's body is a Rust `async` block, whose state machine is the generator's: `yield value` suspends it, and `next()` polls it once with a no-op waker (no thread and no event loop are involved). A suspended `yield` resumes with how the generator was resumed: the value `next(value)` sends, or a return or throw completion from `return(value)` or `throw(error)`, which the body carries out from the `yield` through its `finally` blocks. The runtime is embedded as `__tsr_gen` (`native/src/generator_runtime.rs`) when a program uses generators.
 
-- `function*` declarations at module level, and generator methods of classes (`*walk()`, `*[Symbol.iterator]()`), returning `Generator<T>`, `Iterable<T>` or `IterableIterator<T>`.
-- `yield value;` as a statement, `yield;`, `yield* iterator` (delegation: the outer generator's `return()` is forwarded to the inner one) and `yield* array`.
-- `return;` ends the generator.
+- `function*` declarations at module level, and generator methods of classes (`*walk()`, `*[Symbol.iterator]()`).
+- `yield value` and `yield`, as statements or as values: with `Generator<T, TReturn, TNext>`, `const sent = yield value` is the value `next(value)` sends.
+- `yield* iterator` (delegation: the outer generator's `next(value)`, `return(value)` and `throw(error)` are forwarded to the inner one, and `yield*` evaluates to what it returns) and `yield* array` (an array iterator has neither `return()` nor `throw()`: a return completion leaves at once, and a throw fails with JavaScript's `TypeError`).
+- `return value;` and `return;`: the generator's last result is `{ value, done: true }`, and later results are `{ value: undefined, done: true }`.
 - A generator that throws fails the `next()` call that ran it and is done afterwards. Calling `next()` on a generator from inside its own body throws `TypeError: Generator is already running`.
 - Since resuming a generator runs code that may throw, every function that calls `next()` (or iterates a generator) returns `Result`.
+
+## The iteration protocol
+
+- `iterator.next()` and `iterator.next(value)` give an iterator result. Where the iterator returns nothing and its values are defined, the result is an optional value in Rust (`None` once done); otherwise it is a `__tsr_gen::Step<T, R>` (`Yield(value)` or `Done(value)`).
+- `result.done` reads as in JavaScript. `result.value` needs one type: once TypeScript narrows the result by `done` (`if (step.done) ...`), or when the yielded and returned values have one type, or the iterator returns nothing (`value` is then the yielded value or `undefined`).
+- `iterator.return(value)` completes a suspended generator through its `finally` blocks (a `finally` block may yield, which leaves it suspended and gives `{ value, done: false }`, or return, which overrides the value); before the generator starts, or once it is done, it gives `{ value, done: true }` without running anything.
+- `iterator.throw(error)` throws `error` at the `yield` the generator is suspended at, where a `catch` may handle it; before the generator starts or once it is done, it throws `error` to the caller.
+- TypeScript types the value `yield` receives as `TNext`, and a done result's value as `TReturn`, but `next()` without an argument sends `undefined`, and a generator that already finished gives `undefined`. Where the type has no `undefined`, reading such a value panics (as a failed non-null assertion does) rather than continuing with a value of the wrong type.
+- Passing a generator that returns or is sent values where an iterator of the same values returning nothing is expected (`Iterable<T>`) wraps it in an adapter that forwards every call to it; the adapter is another object to `===`.
 
 ## for...of
 
@@ -31,8 +41,7 @@ A class whose `[Symbol.iterator]()` method returns an iterator (typically a gene
 
 ## Other uses of iterators
 
-- `[...iterator]`, `Array.from(iterator)` and `new Set(iterator)` run the iterator to its end.
-- `iterator.next()` gives a result whose `done` and `value` read as in JavaScript; once TypeScript narrows the result (`if (step.done) continue;`), `value` is the yielded value. A result is an optional value in Rust (`None` once done), so `next()` of an iterator of optional values is unsupported.
+- `[...iterator]`, `Array.from(iterator)` and `new Set(iterator)` run the iterator to its end (they ignore what it returns).
 - An `Iterable<T>` parameter accepts generators, arrays (an iterator over a copy of the elements, see below), and objects with a `[Symbol.iterator]()` method.
 - `map.keys().next()`, `map.values().next()` and `set.values().next()` read the first entry (the eviction idiom `cache.delete(cache.keys().next().value!)`).
 - `for (const [index, item] of array.entries())`, `for (const index of array.keys())` and `for (const item of array.values())` iterate arrays with their indices.
@@ -48,4 +57,4 @@ A generator's body runs later, from `next()`, so it owns copies of what it captu
 
 ## Not supported
 
-Failing at conversion: async generators and `for await`; `yield` used as a value (the value `next(value)` sends); generators returning a value (`return value;`, `Generator<T, R>`); `next(value)`, `iterator.throw()` and explicit `iterator.return()`; local generator functions and generator function expressions; iterator objects written by hand (a class with its own `next()` method used as an iterator); `entries()`, `keys()` and `values()` iterator objects outside `for...of`, other than reading a Map's or Set's first entry; and the copies described above when the original could change.
+Failing at conversion: async generators and `for await`; `yield` used as a value, and `next(value)`, where the generator type sends nothing (`TNext` is `undefined`, `unknown` or `any`: declare `Generator<T, TReturn, TNext>`); `result.value` of a result that may be either a yielded or a returned value of different types; `yield*` of an iterator returning or sent other types than the delegating generator; local generator functions and generator function expressions; iterator objects written by hand (a class with its own `next()` method used as an iterator); `entries()`, `keys()` and `values()` iterator objects outside `for...of`, other than reading a Map's or Set's first entry; and the copies described above when the original could change.

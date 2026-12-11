@@ -14,6 +14,15 @@ test('generators and iteration match Node', async t => {
     'firstTag', 'ranges', 'trees', 'liveMembers', 'entries', 'keysValues', 'records']);
 });
 
+// next(value), return values, throw() and return(): each case returns a trace of the events,
+// including the finally blocks run by return() and throw() and yields from them.
+test('the generator protocol matches Node', async t => {
+  const source = readFileSync(new URL('./fixtures/generator-protocol.ts', import.meta.url), 'utf8');
+  await compareStrings(t, source, ['sentValues', 'returnValues', 'throwIn', 'throwBeforeStart', 'explicitReturn',
+    'returnIntoFinally', 'finallyOverrides', 'delegation', 'arrayDelegation', 'valueOfEither', 'spreadIgnoresReturn',
+    'optionalValues']);
+});
+
 // A generator object is a Send + Sync handle: it can move to another thread and resume there.
 test('generator objects are Send and Sync', t => {
   const { root, run, write, compile } = workspace(t, 'ts-rust-generators-');
@@ -45,15 +54,15 @@ test('generator features outside the supported subset fail at conversion', async
   const gen = 'function* g(): Generator<number> { yield 1; }\n';
   await rejects(t, [
     ['async generator', 'export async function* f(): AsyncGenerator<number> { yield 1; }', /async generators are unsupported/u],
-    ['yield as a value', 'function* g(): Generator<number, void, undefined> { const x = yield 1; }\n'
-      + 'export function f(): number { return [...g()].length; }', /yield is only supported as a statement/u],
-    ['returning a value', 'function* g(): Generator<number, void> { yield 1; return; }\n'
-      + 'function* h(): Generator<number, number> { yield 1; return 5; }\n'
-      + 'export function f(): number { return [...h()].length; }', /unsupported result type: Generator<number, number/u],
-    ['throw()', gen + 'export function f(): number { g().throw(new Error("x")); return 1; }', /iterator.throw\(\) is unsupported/u],
-    ['explicit return()', gen + 'export function f(): number { g().return(undefined); return 1; }',
-      /iterator.return\(\) is only supported where for...of calls it/u],
-    ['next(value)', gen + 'export function f(): boolean { return g().next(1).done === true; }', /next\(\) with an argument/u],
+    ['yield as a value where nothing is sent', 'function* g(): Generator<number, void, undefined> { const x = yield 1; }\n'
+      + 'export function f(): number { return [...g()].length; }', /the value of yield is unsupported where the generator type sends nothing/u],
+    ['next(value) where nothing is sent', gen + 'export function f(): boolean { return g().next(1).done === true; }',
+      /next\(value\) of an iterator whose type sends nothing/u],
+    ['value of a yielded or returned result', 'function* g(): Generator<number, string> { yield 1; return "x"; }\n'
+      + 'export function f(): string { return String(g().next().value); }', /may be either a yielded or a returned value/u],
+    ['yield* returning another type', 'function* g(): Generator<number, string> { yield 1; return "x"; }\n'
+      + 'function* h(): Generator<number, number> { yield* g(); return 1; }\n'
+      + 'export function f(): number { return [...h()].length; }', /yield\* of an iterator returning optionaltext in a generator returning optionalnumber/u],
     ['an argument changed later', 'function* g(xs: number[]): Generator<number> { yield* xs; }\n'
       + 'export function f(): number { const xs = [1]; const it = g(xs); xs.push(2); return [...it].length; }',
     /a generator keeps a copy of xs, which changes later/u],
@@ -64,8 +73,6 @@ test('generator features outside the supported subset fail at conversion', async
     ['a field holding an iterator', gen + 'export class C { it: Generator<number> = g(); }', /fields holding iterators/u],
     ['a field iterated across a yield', 'export class C { xs: number[] = []; *g(): Generator<number> { for (const x of this.xs) yield x; } }',
       /iterating a field or module state across a yield/u],
-    ['next() of optional values', 'function* g(): Generator<number | undefined> { yield 1; }\n'
-      + 'export function f(): boolean { return g().next().done === true; }', /next\(\) of an iterator of optional values/u],
     ['a local generator function', 'export function f(): number { function* inner(): Generator<number> { yield 1; } return [...inner()].length; }',
       /generator function values are unsupported/u],
   ]);

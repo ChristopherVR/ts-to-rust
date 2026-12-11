@@ -423,7 +423,7 @@ impl Emitter<'_> {
     }
 
     /// An error value: `new Error(message)`, a caught error or an error object.
-    fn error_value(&self, expr: &Expr, scope: &Scopes) -> Result<String> {
+    pub(super) fn error_value(&self, expr: &Expr, scope: &Scopes) -> Result<String> {
         match expr {
             Expr::NewError { name, message } => {
                 const ERRORS: [&str; 7] = [

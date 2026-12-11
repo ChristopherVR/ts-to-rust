@@ -8,9 +8,12 @@
 /// that finishes polling has returned (or thrown). No thread and no event loop is involved, and
 /// a generator object is a `Send + Sync` handle (`Arc<Mutex<..>>`) with JavaScript's identity.
 ///
-/// `return()` (`finish`) resumes a suspended body with a return completion: the suspended
-/// `yield` resolves to `true`, and the body returns from that point, running its `finally`
-/// blocks (which may yield again, as in JavaScript).
+/// `Gen<T, R, N>` yields `T`, returns `R` and is sent `N` by `next(value)`. `R` and `N` hold
+/// `undefined` (`()`, or `None` of an `Option`): their `Default` is the value a done generator
+/// gives and the value `next()` without an argument sends. A suspended `yield` resolves to how
+/// the body is resumed (`Resume`): with a sent value, or with a return or throw completion, from
+/// which the body returns or throws through its `finally` blocks (which may yield again, as in
+/// JavaScript).
 pub mod __tsr_gen {
     #![allow(dead_code)]
 
@@ -22,26 +25,90 @@ pub mod __tsr_gen {
     use ::std::sync::{Arc, Mutex, MutexGuard, PoisonError, TryLockError};
     use ::std::vec::Vec;
 
-    type Body = Pin<Box<dyn Future<Output = Result<(), Error>> + Send>>;
+    type Body<R> = Pin<Box<dyn Future<Output = Result<R, Error>> + Send>>;
 
     fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
         mutex.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
+    /// How a suspended body is resumed: `next(value)`, `return(value)` or `throw(error)`.
+    pub enum Resume<N, R> {
+        Next(N),
+        Return(R),
+        Throw(Error),
+    }
+
+    /// An iterator result: `{ value, done: false }` (`Yield`) or `{ value, done: true }`.
+    #[derive(Clone, Debug, PartialEq)]
+    pub enum Step<T, R> {
+        Yield(T),
+        Done(R),
+    }
+
+    impl<T, R> Step<T, R> {
+        /// `result.done`.
+        pub fn done(&self) -> bool {
+            matches!(self, Self::Done(_))
+        }
+
+        /// `result.value` of a result TypeScript narrowed to `done: false`.
+        pub fn into_yielded(self) -> T {
+            match self {
+                Self::Yield(value) => value,
+                Self::Done(_) => ::core::panic!("the iterator result is done"),
+            }
+        }
+
+        /// `result.value` of a result TypeScript narrowed to `done: true`.
+        pub fn into_returned(self) -> R {
+            match self {
+                Self::Done(value) => value,
+                Self::Yield(_) => ::core::panic!("the iterator result is not done"),
+            }
+        }
+
+        /// The yielded value, `None` once done.
+        pub fn into_option(self) -> Option<T> {
+            match self {
+                Self::Yield(value) => Some(value),
+                Self::Done(_) => None,
+            }
+        }
+    }
+
+    impl<T> Step<T, Option<T>> {
+        /// `result.value` of a generator returning values of the type it yields (or
+        /// `undefined` once done).
+        pub fn into_either(self) -> Option<T> {
+            match self {
+                Self::Yield(value) => Some(value),
+                Self::Done(value) => value,
+            }
+        }
+    }
+
+    impl<T> Step<T, T> {
+        /// `result.value` when the yielded and returned values have one type.
+        pub fn into_value(self) -> T {
+            match self {
+                Self::Yield(value) | Self::Done(value) => value,
+            }
+        }
+    }
+
     /// What passes between a generator object and its suspended body: the value a `yield`
-    /// gives out, and whether the body is resumed to return.
-    struct Channel<T> {
+    /// gives out, and how the body is resumed.
+    struct Channel<T, R, N> {
         yielded: Option<T>,
-        returning: bool,
+        resume: Option<Resume<N, R>>,
     }
 
     /// The body's end of its channel.
-    pub struct Co<T>(Arc<Mutex<Channel<T>>>);
+    pub struct Co<T, R = (), N = ()>(Arc<Mutex<Channel<T, R, N>>>);
 
-    impl<T> Co<T> {
-        /// `yield value`: suspends the body. Resolves to `true` when the generator is resumed by
-        /// `return()`, and the body must then return.
-        pub fn suspend(&self, value: T) -> Suspend<T> {
+    impl<T, R, N> Co<T, R, N> {
+        /// `yield value`: suspends the body, and resolves to how it is resumed.
+        pub fn suspend(&self, value: T) -> Suspend<T, R, N> {
             Suspend {
                 channel: self.0.clone(),
                 value: Some(value),
@@ -50,104 +117,113 @@ pub mod __tsr_gen {
     }
 
     /// The future of one `yield`: pending once (holding the yielded value), then resumed.
-    pub struct Suspend<T> {
-        channel: Arc<Mutex<Channel<T>>>,
+    pub struct Suspend<T, R, N> {
+        channel: Arc<Mutex<Channel<T, R, N>>>,
         value: Option<T>,
     }
 
-    impl<T> Unpin for Suspend<T> {}
+    impl<T, R, N> Unpin for Suspend<T, R, N> {}
 
-    impl<T> Future for Suspend<T> {
-        type Output = bool;
+    impl<T, R, N> Future for Suspend<T, R, N> {
+        type Output = Resume<N, R>;
 
-        fn poll(mut self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<bool> {
+        fn poll(mut self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<Resume<N, R>> {
             match self.value.take() {
                 Some(value) => {
                     lock(&self.channel).yielded = Some(value);
                     Poll::Pending
                 }
-                None => Poll::Ready(lock(&self.channel).returning),
+                None => Poll::Ready(
+                    lock(&self.channel)
+                        .resume
+                        .take()
+                        .expect("a generator body resumes with a completion"),
+                ),
             }
         }
     }
 
-    enum State {
+    enum State<R> {
         /// Created; the body has not started (`suspendedStart`).
-        Start(Body),
+        Start(Body<R>),
         /// Suspended at a `yield` (`suspendedYield`).
-        Suspended(Body),
+        Suspended(Body<R>),
         /// Returned or threw (`completed`).
         Done,
     }
 
-    struct Inner<T> {
-        state: State,
-        channel: Arc<Mutex<Channel<T>>>,
+    struct Inner<T, R, N> {
+        state: State<R>,
+        channel: Arc<Mutex<Channel<T, R, N>>>,
     }
 
     /// A generator object: a shared handle, so copies alias one generator.
-    pub struct Gen<T>(Arc<Mutex<Inner<T>>>);
+    pub struct Gen<T, R = (), N = ()>(Arc<Mutex<Inner<T, R, N>>>);
 
-    impl<T> Clone for Gen<T> {
+    impl<T, R, N> Clone for Gen<T, R, N> {
         fn clone(&self) -> Self {
             Self(self.0.clone())
         }
     }
 
     /// Generator objects compare by identity.
-    impl<T> PartialEq for Gen<T> {
+    impl<T, R, N> PartialEq for Gen<T, R, N> {
         fn eq(&self, other: &Self) -> bool {
             Arc::ptr_eq(&self.0, &other.0)
         }
     }
 
-    impl<T> ::core::fmt::Debug for Gen<T> {
+    impl<T, R, N> ::core::fmt::Debug for Gen<T, R, N> {
         fn fmt(&self, f: &mut ::core::fmt::Formatter<'_>) -> ::core::fmt::Result {
             f.write_str("[object Generator]")
         }
     }
 
-    impl<T: Send + 'static> Gen<T> {
+    impl<T: Send + 'static, R: Default + Send + 'static, N: Default + Send + 'static> Gen<T, R, N> {
         /// A generator whose body `start` makes from its end of the channel.
         pub fn new<B, F>(start: B) -> Self
         where
-            B: FnOnce(Co<T>) -> F,
-            F: Future<Output = Result<(), Error>> + Send + 'static,
+            B: FnOnce(Co<T, R, N>) -> F,
+            F: Future<Output = Result<R, Error>> + Send + 'static,
         {
             let channel = Arc::new(Mutex::new(Channel {
                 yielded: None,
-                returning: false,
+                resume: None,
             }));
-            let body: Body = Box::pin(start(Co(channel.clone())));
+            let body: Body<R> = Box::pin(start(Co(channel.clone())));
             Self(Arc::new(Mutex::new(Inner {
                 state: State::Start(body),
                 channel,
             })))
         }
 
-        /// An iterator over a copy of an array's elements.
-        pub fn from_vec(items: Vec<T>) -> Self {
-            Self::new(|co| async move {
-                for item in items {
-                    if co.suspend(item).await {
-                        break;
-                    }
-                }
-                Ok(())
-            })
-        }
-
         /// `next()`: the next value, or `None` once the generator is done. A body that throws
         /// fails the call and completes the generator.
         pub fn next(&self) -> Result<Option<T>, Error> {
-            self.resume(false)
+            self.resume(Resume::Next(N::default())).map(Step::into_option)
         }
 
-        /// `return()`: completes the generator, running the `finally` blocks around the `yield`
-        /// it is suspended at. `Some` when a `finally` block yields instead (the generator
-        /// stays suspended).
+        /// `next(value)`: the iterator result.
+        pub fn step(&self, sent: N) -> Result<Step<T, R>, Error> {
+            self.resume(Resume::Next(sent))
+        }
+
+        /// `return()` (as `for...of` calls it): completes the generator, running the `finally`
+        /// blocks around the `yield` it is suspended at. `Some` when a `finally` block yields
+        /// instead (the generator stays suspended).
         pub fn finish(&self) -> Result<Option<T>, Error> {
-            self.resume(true)
+            self.resume(Resume::Return(R::default()))
+                .map(Step::into_option)
+        }
+
+        /// `return(value)`: the iterator result.
+        pub fn ret(&self, value: R) -> Result<Step<T, R>, Error> {
+            self.resume(Resume::Return(value))
+        }
+
+        /// `throw(error)`: resumes the body with a throw at its `yield`; the iterator result.
+        pub fn throw(&self, error: Error) -> Result<Step<T, R>, Error> {
+            self.resume(Resume::Throw(error))
         }
 
         /// Every value left (spread, `Array.from`).
@@ -159,7 +235,27 @@ pub mod __tsr_gen {
             Ok(items)
         }
 
-        fn resume(&self, returning: bool) -> Result<Option<T>, Error> {
+        /// This generator as an iterator returning and sent nothing (where an `Iterable<T>`
+        /// is expected): an adapter forwarding `next()`, `return()` and `throw()` to it.
+        pub fn erased(&self) -> Gen<T> {
+            let inner = self.clone();
+            Gen::new(move |co| async move {
+                let mut step = inner.next()?;
+                while let Some(value) = step {
+                    step = match co.suspend(value).await {
+                        Resume::Next(()) => inner.next()?,
+                        Resume::Return(()) => match inner.finish()? {
+                            None => return Ok(()),
+                            left => left,
+                        },
+                        Resume::Throw(error) => inner.throw(error)?.into_option(),
+                    };
+                }
+                Ok(())
+            })
+        }
+
+        fn resume(&self, how: Resume<N, R>) -> Result<Step<T, R>, Error> {
             let mut inner = match self.0.try_lock() {
                 Ok(inner) => inner,
                 Err(TryLockError::Poisoned(poisoned)) => poisoned.into_inner(),
@@ -170,13 +266,20 @@ pub mod __tsr_gen {
                     ));
                 }
             };
-            let mut body = match ::core::mem::replace(&mut inner.state, State::Done) {
-                State::Done => return Ok(None),
-                // `return()` before the body starts completes it without running it.
-                State::Start(_) if returning => return Ok(None),
-                State::Start(body) | State::Suspended(body) => body,
+            let mut body = match (::core::mem::replace(&mut inner.state, State::Done), how) {
+                (State::Done | State::Start(_), Resume::Return(value)) => {
+                    // `return()` before the body starts completes it without running it.
+                    return Ok(Step::Done(value));
+                }
+                (State::Done | State::Start(_), Resume::Throw(error)) => return Err(error),
+                (State::Done, Resume::Next(_)) => return Ok(Step::Done(R::default())),
+                // The value sent to a body that has not started is dropped.
+                (State::Start(body), Resume::Next(_)) => body,
+                (State::Suspended(body), how) => {
+                    lock(&inner.channel).resume = Some(how);
+                    body
+                }
             };
-            lock(&inner.channel).returning = returning;
             match body.as_mut().poll(&mut Context::from_waker(Waker::noop())) {
                 Poll::Pending => {
                     let value = lock(&inner.channel)
@@ -184,10 +287,34 @@ pub mod __tsr_gen {
                         .take()
                         .expect("a generator body suspends only at yield");
                     inner.state = State::Suspended(body);
-                    Ok(Some(value))
+                    Ok(Step::Yield(value))
                 }
-                Poll::Ready(outcome) => outcome.map(|()| None),
+                Poll::Ready(outcome) => outcome.map(Step::Done),
             }
+        }
+    }
+
+    impl<T: Send + 'static> Gen<T> {
+        /// An iterator over a copy of an array's elements.
+        pub fn from_vec(items: Vec<T>) -> Self {
+            Self::new(|co| async move {
+                for item in items {
+                    match co.suspend(item).await {
+                        Resume::Next(()) => {}
+                        Resume::Return(()) => break,
+                        // An array iterator has no `throw()` (`yield*` over one fails so).
+                        Resume::Throw(_) => {
+                            return Err(Error::new(
+                                "TypeError",
+                                "The iterator does not provide a 'throw' method."
+                                    .encode_utf16()
+                                    .collect(),
+                            ));
+                        }
+                    }
+                }
+                Ok(())
+            })
         }
     }
 }

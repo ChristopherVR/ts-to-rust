@@ -1575,7 +1575,10 @@ impl<'m> Emitter<'m> {
                             ..
                         }
                 ) && !crate::effects::is_promise_expression(value)
-                    && !matches!(value, Expr::GenReturn { .. })
+                    && !matches!(
+                        value,
+                        Expr::GenReturn { .. } | Expr::GenNext { .. } | Expr::GenResume { .. }
+                    )
                 {
                     return invalid("only calls can be statements");
                 }
@@ -4364,7 +4367,13 @@ impl<'m> Emitter<'m> {
             | Expr::GenNext { .. }
             | Expr::GenReturn { .. }
             | Expr::GenDrain { .. }
-            | Expr::GenFromArray { .. } => {
+            | Expr::GenFromArray { .. }
+            | Expr::Yield { .. }
+            | Expr::YieldFrom { .. }
+            | Expr::GenResume { .. }
+            | Expr::StepDone { .. }
+            | Expr::StepValue { .. }
+            | Expr::GenErase { .. } => {
                 unreachable!("generator expressions are rendered above")
             }
             Expr::Literal { ty, value } => (*ty, literal(*ty, value)?),

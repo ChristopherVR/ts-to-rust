@@ -73,9 +73,18 @@ enum Def {
     Cell(Scalar),
     /// A JavaScript `Date`: a shared handle to a mutable time value, compared by identity.
     Date,
-    /// A generator object (or another iterator compiled as one) yielding values of a type: a
-    /// shared handle.
-    Gen(Scalar),
+    /// A generator object (or another iterator compiled as one) yielding values of a type,
+    /// returning a value (`void`, or an optional: a done generator gives `undefined`) and sent
+    /// values by `next(value)` (`unit`, or an optional): a shared handle. `async` for an
+    /// async generator, whose `next()` returns a promise.
+    Gen {
+        yields: Scalar,
+        returns: Scalar,
+        sent: Scalar,
+        is_async: bool,
+    },
+    /// An iterator result (`IteratorResult<T, R>`): a yielded or a returned value.
+    Step(Scalar, Scalar),
     /// A value of the host platform layer (`crypto`, `crypto.subtle`, a `CryptoKey`).
     Host(Host),
 }
@@ -271,25 +280,85 @@ impl Scalar {
         }
     }
 
-    /// A generator object yielding `value`.
+    /// A generator object yielding `value` (returning nothing, sent nothing).
     pub(crate) fn generator(value: Self) -> Option<Self> {
-        match value.def() {
-            Def::Bytes
-            | Def::DataView
-            | Def::Void
-            | Def::Never
-            | Def::Fn(..)
-            | Def::Mut(_)
-            | Def::Resolver(_)
-            | Def::Cell(_) => None,
-            _ => Some(Self::intern(Def::Gen(value))),
+        Self::generator_of(value, Self::Void, Self::unit(), false)
+    }
+
+    /// A generator object yielding `yields`, returning `returns` (`void` or an optional) and
+    /// sent `sent` (`unit` or an optional); `is_async` for an async generator.
+    pub(crate) fn generator_of(
+        yields: Self,
+        returns: Self,
+        sent: Self,
+        is_async: bool,
+    ) -> Option<Self> {
+        let storable = |value: Self| {
+            !matches!(
+                value.def(),
+                Def::Bytes
+                    | Def::DataView
+                    | Def::Void
+                    | Def::Never
+                    | Def::Fn(..)
+                    | Def::Mut(_)
+                    | Def::Resolver(_)
+                    | Def::Cell(_)
+            )
+        };
+        let completion = |value: Self, empty: Self| value == empty || value.defined().is_some();
+        if !storable(yields)
+            || !completion(returns, Self::Void)
+            || returns != Self::Void && !storable(returns)
+            || !completion(sent, Self::unit())
+            || sent != Self::unit() && !storable(sent)
+        {
+            return None;
+        }
+        Some(Self::intern(Def::Gen {
+            yields,
+            returns,
+            sent,
+            is_async,
+        }))
+    }
+
+    /// The parts of a generator type: yielded, returned and sent value types, and whether it
+    /// is an async generator.
+    pub(crate) fn generator_parts(self) -> Option<(Self, Self, Self, bool)> {
+        match self.def() {
+            Def::Gen {
+                yields,
+                returns,
+                sent,
+                is_async,
+            } => Some((yields, returns, sent, is_async)),
+            _ => None,
         }
     }
 
-    /// The type a generator object yields.
+    /// The type a (synchronous) generator object yields.
     pub(crate) fn yielded(self) -> Option<Self> {
         match self.def() {
-            Def::Gen(value) => Some(value),
+            Def::Gen {
+                yields,
+                is_async: false,
+                ..
+            } => Some(yields),
+            _ => None,
+        }
+    }
+
+    /// An iterator result of `yields` and `returns` (`void` or an optional).
+    pub(crate) fn step(yields: Self, returns: Self) -> Option<Self> {
+        Self::generator_of(yields, returns, Self::unit(), false)?;
+        Some(Self::intern(Def::Step(yields, returns)))
+    }
+
+    /// The yielded and returned value types of an iterator result.
+    pub(crate) fn step_parts(self) -> Option<(Self, Self)> {
+        match self.def() {
+            Def::Step(yields, returns) => Some((yields, returns)),
             _ => None,
         }
     }
@@ -754,8 +823,28 @@ impl Scalar {
                     Self::host(Host::named(name)?)
                 } else if let Some(inner) = inner("promise<") {
                     Self::promise(Self::parse(inner)?)?
-                } else if let Some(inner) = inner("gen<") {
-                    Self::generator(Self::parse(inner)?)?
+                } else if let Some(inner) = inner("gen<").or_else(|| inner("agen<")) {
+                    let parts = split_top_level(inner)
+                        .into_iter()
+                        .map(Self::parse)
+                        .collect::<Option<Vec<_>>>()?;
+                    let is_async = text.starts_with("agen<");
+                    match parts[..] {
+                        [yields] => Self::generator_of(yields, Self::Void, Self::unit(), is_async)?,
+                        [yields, returns, sent] => {
+                            Self::generator_of(yields, returns, sent, is_async)?
+                        }
+                        _ => return None,
+                    }
+                } else if let Some(inner) = inner("step<") {
+                    let parts = split_top_level(inner)
+                        .into_iter()
+                        .map(Self::parse)
+                        .collect::<Option<Vec<_>>>()?;
+                    let [yields, returns] = parts[..] else {
+                        return None;
+                    };
+                    Self::step(yields, returns)?
                 } else if let Some(inner) = inner("resolver<") {
                     let value = Self::promise(Self::parse(inner)?)?.promised()?;
                     Self::intern(Def::Resolver(value))
@@ -862,7 +951,26 @@ impl fmt::Display for Scalar {
             Def::Func(..) => write!(f, "self::__TsrFn{}", self.0),
             Def::Cell(value) => write!(f, "self::__tsr_cell::Cell<{value}>"),
             Def::Date => f.write_str("self::__tsr_date::Date"),
-            Def::Gen(value) => write!(f, "self::__tsr_gen::Gen<{value}>"),
+            Def::Gen {
+                yields,
+                returns,
+                sent,
+                is_async,
+            } => {
+                let path = if is_async {
+                    "self::__tsr_agen::AsyncGen"
+                } else {
+                    "self::__tsr_gen::Gen"
+                };
+                if returns == Self::Void && sent == Self::unit() {
+                    write!(f, "{path}<{yields}>")
+                } else {
+                    write!(f, "{path}<{yields}, {returns}, {sent}>")
+                }
+            }
+            Def::Step(yields, returns) => {
+                write!(f, "self::__tsr_gen::Step<{yields}, {returns}>")
+            }
             Def::Host(kind) => f.write_str(kind.rust()),
         }
     }

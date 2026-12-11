@@ -1131,14 +1131,53 @@ pub(crate) enum Expr {
         repeat: bool,
     },
     // Generators and iteration (see native/src/emitter/generators.rs).
-    /// A generator function's body: a `gen<yields>` that runs it lazily, one `yield` per
-    /// `next()`. With `owns`, it is a whole function's body and takes over the function's
-    /// parameters.
+    /// A generator function's body: a generator object of `type` (`gen<..>`) that runs it
+    /// lazily, one `yield` per `next()`. With `owns`, it is a whole function's body and takes
+    /// over the function's parameters. `bind` is evaluated at once and moved into the body
+    /// under its name (an object a hand-written iterator's adapter calls).
     Generator {
-        yields: Scalar,
+        #[serde(rename = "type")]
+        ty: Scalar,
         body: Vec<Stmt>,
         #[serde(default)]
         owns: bool,
+        #[serde(default)]
+        bind: Option<Box<Bound>>,
+    },
+    /// `yield value` whose value (what `next(value)` sends) is used.
+    Yield {
+        value: Box<Expr>,
+    },
+    /// `yield* input` whose value (what the inner iterator returns) is used.
+    YieldFrom {
+        input: Box<Expr>,
+    },
+    /// `iterator.next(value)`, `iterator.return(value)` or `iterator.throw(error)`: the
+    /// iterator result, of `type` (`step<T;R>`, or `optional<T>`: the value, `undefined` once
+    /// done).
+    GenResume {
+        input: Box<Expr>,
+        method: String,
+        #[serde(default)]
+        value: Option<Box<Expr>>,
+        #[serde(rename = "type")]
+        ty: Scalar,
+    },
+    /// `result.done` of an iterator result (`step<T;R>`).
+    StepDone {
+        input: Box<Expr>,
+    },
+    /// `result.value` of an iterator result: `yield` once narrowed to `done: false`, `return`
+    /// once narrowed to `done: true`, `value` when both have one type, `option` (the value or
+    /// `undefined`) for a generator returning nothing.
+    StepValue {
+        input: Box<Expr>,
+        part: String,
+    },
+    /// A generator object as an iterator returning and sent nothing (`gen<T>`): an adapter
+    /// that forwards `next()`, `return()` and `throw()` to it.
+    GenErase {
+        input: Box<Expr>,
     },
     /// `iterator.next()`: the next value (`optional<T>`), `undefined` once done.
     GenNext {
@@ -1214,6 +1253,16 @@ pub(crate) enum Combinator {
     All,
     Race,
     Any,
+}
+
+/// A value a generator body is given at once (see `Expr::Generator`).
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Bound {
+    pub name: String,
+    #[serde(rename = "type")]
+    pub ty: Scalar,
+    pub value: Expr,
 }
 
 /// A parameter of a `Detached` callback (`error` for a rejection's error).

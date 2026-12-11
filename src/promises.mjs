@@ -592,5 +592,5 @@ export function createPromiseLowering(ctx) {
     return [{ kind: 'return', value: ctx.withFunction(fnNode, () => asyncBody(fnNode, scope, result, [], false)) }];
   }
 
-  return { isAsync, valueType, coerce, asyncBody, asyncCallback, expression, statement, isPromiseType };
+  return { isAsync, valueType, coerce, asyncBody, asyncCallback, expression, statement, isPromiseType, errorValue };
 }
