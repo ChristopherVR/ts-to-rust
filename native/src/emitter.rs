@@ -2921,9 +2921,6 @@ impl<'m> Emitter<'m> {
         if *own != ty || params.len() != types.len() {
             return invalid("closure parameters do not match its function type");
         }
-        if types.iter().any(|param| param.lent().is_some()) {
-            return invalid("closures cannot take parameters they change in place");
-        }
         self.check_type(ty, &mut Vec::new())?;
         let void = result == Scalar::Void;
         let falls_through = !void && !self.leaves(body);
@@ -2935,13 +2932,16 @@ impl<'m> Emitter<'m> {
         inner.enter();
         let mut signature = Vec::with_capacity(params.len());
         for (ClosureParam { name }, param_ty) in params.iter().zip(&types) {
+            // A parameter the closure changes in place is lent mutably (`&mut`), as a module
+            // function's changed parameter is.
+            let lent = param_ty.lent();
             self.bind_local(
                 &mut inner,
                 name,
                 Local {
-                    ty: *param_ty,
-                    mutable: false,
-                    borrowed: param_ty.is_composite() || param_ty.is_class(),
+                    ty: lent.unwrap_or(*param_ty),
+                    mutable: lent.is_some(),
+                    borrowed: lent.is_some() || param_ty.is_composite() || param_ty.is_class(),
                 },
             )?;
             let emitted = self.emitted_name(name, &inner);

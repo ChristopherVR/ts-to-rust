@@ -498,10 +498,9 @@ impl Emitter<'_> {
             }
             if copy_bytes && matches!(local.ty, Scalar::Bytes | Scalar::DataView) {
                 // A private copy, read through a borrow as the original was.
-                prelude.push(format!("let __tsr_own_{emitted} = {emitted}.to_vec();"));
-                opening.push(format!(
-                    "let {emitted}: &[::core::primitive::u8] = &__tsr_own_{emitted};"
-                ));
+                let own = owned_copy_name(&emitted);
+                prelude.push(format!("let {own} = {emitted}.to_vec();"));
+                opening.push(format!("let {emitted}: &[::core::primitive::u8] = &{own};"));
                 continue;
             }
             if matches!(local.ty, Scalar::Bytes | Scalar::DataView) || local.ty.lent().is_some() {
@@ -525,8 +524,9 @@ impl Emitter<'_> {
                 } else {
                     format!("{emitted}.clone()")
                 };
-                prelude.push(format!("let __tsr_own_{emitted} = {copy};"));
-                opening.push(format!("let {emitted} = &__tsr_own_{emitted};"));
+                let own = owned_copy_name(&emitted);
+                prelude.push(format!("let {own} = {copy};"));
+                opening.push(format!("let {emitted} = &{own};"));
                 inner.bind(
                     name,
                     Local {
@@ -773,5 +773,18 @@ fn wrap(prelude: &[String], value: String) -> String {
         value
     } else {
         format!("{{\n{}\n{value}\n}}", prelude.join("\n"))
+    }
+}
+
+/// The local holding an async body's private copy of `emitted`: `__tsr_own_{emitted}`, or for a
+/// name with `n` leading underscores (such as a generated `__tsr_in_data`, which would give a
+/// non-snake-case `__tsr_own___tsr_in_data`) `__tsr_ownu{n}_` and the rest of the name. The two
+/// prefixes differ, and `n` is read up to its `_`, so distinct names get distinct copies.
+fn owned_copy_name(emitted: &str) -> String {
+    let rest = emitted.trim_start_matches('_');
+    if rest.len() == emitted.len() {
+        format!("__tsr_own_{emitted}")
+    } else {
+        format!("__tsr_ownu{}_{rest}", emitted.len() - rest.len())
     }
 }

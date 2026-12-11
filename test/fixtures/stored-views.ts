@@ -39,6 +39,38 @@ function tail(rec: Rec): Uint8Array {
   const data = joined(rec.data, rec.continues);
   return data.subarray(1);
 }
+function concatBytes(parts: Uint8Array[]): Uint8Array {
+  let total = 0;
+  for (const p of parts) total += p.length;
+  const out = new Uint8Array(total);
+  let at = 0;
+  for (const p of parts) {
+    out.set(p, at);
+    at += p.length;
+  }
+  return out;
+}
+function checksum(bytes: Uint8Array): number {
+  let c = 0;
+  for (const b of bytes) c = (c * 31 + b) >>> 0;
+  return c;
+}
+// Owned bytes kept in an array and used again (png-encoder's buildChunk): stored as a copy.
+function chunk(type: string, data: Uint8Array): Uint8Array {
+  const typeBytes = new Uint8Array(4);
+  for (let i = 0; i < 4; i++) typeBytes[i] = type.charCodeAt(i);
+  const length = new Uint8Array(4);
+  new DataView(length.buffer).setUint32(0, data.length, false);
+  const sum = new Uint8Array(4);
+  new DataView(sum.buffer).setUint32(0, checksum(concatBytes([typeBytes, data])), false);
+  return concatBytes([length, typeBytes, data, sum]);
+}
+function repeated(): Uint8Array[] {
+  const mark = Uint8Array.of(7, 7);
+  const out: Uint8Array[] = [];
+  for (let i = 0; i < 3; i++) out.push(mark);
+  return out;
+}
 export function main(): string {
   const input = Uint8Array.of(1, 2, 7, 8, 0, 1, 9, 3, 3, 4, 5, 6);
   const list = records(input);
@@ -46,5 +78,6 @@ export function main(): string {
   const s = sector(input, 1);
   const b = blocks(Uint8Array.of(10, 11, 12, 13, 14));
   const tails = list.map(r => Array.from(tail(r)).join(',')).join(' ');
-  return tails + ' | ' + parts.join(' ') + ' | ' + Array.from(s).join(',') + ' | ' + b.map(x => Array.from(x).join(',')).join(' ');
+  const png = Array.from(chunk('IHDR', Uint8Array.of(1, 2, 3))).join(',') + ' ' + repeated().map(x => x.join(',')).join(';');
+  return png + ' | ' + tails + ' | ' + parts.join(' ') + ' | ' + Array.from(s).join(',') + ' | ' + b.map(x => Array.from(x).join(',')).join(' ');
 }

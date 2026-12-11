@@ -423,3 +423,28 @@ export async function f(): Promise<string> {
 declare const t: Thenable;
 export async function f(): Promise<number> { return await t; }`, /thenable|unsupported/u);
 });
+
+// An async function owns a copy of a Uint8Array argument; assigning the parameter again
+// (ole2's `aesCbcDecryptRaw` padding `data = padded`) rebinds that copy, and the caller's bytes
+// stay as they were.
+test('an async function assigns its Uint8Array parameter again', async t => {
+  await compare(t, `
+async function pad(data: Uint8Array): Promise<Uint8Array> {
+  const blockSize = 4;
+  if (data.length % blockSize !== 0) {
+    const padded = new Uint8Array(Math.ceil(data.length / blockSize) * blockSize);
+    padded.set(data);
+    data = padded;
+  }
+  await 0;
+  if (data.length === 0) return new Uint8Array(0);
+  return data.slice(1);
+}
+export async function padding(): Promise<string> {
+  const input = Uint8Array.of(1, 2, 3, 4, 5);
+  const a = await pad(input);
+  const b = await pad(Uint8Array.of(9, 8, 7, 6));
+  const c = await pad(new Uint8Array(0));
+  return a.join(',') + '|' + b.join(',') + '|' + c.length + '|' + input.join(',');
+}`, ['padding']);
+});

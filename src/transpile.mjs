@@ -1184,9 +1184,17 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
       if (ts.isIdentifier(child) && child.pos > node.pos && referenced === symbol) later = true;
       else ts.forEachChild(child, scan);
     })(currentFunction);
-    if (later) fail(node, 'an array stored in a value cannot be used afterwards (JavaScript would share it)');
+    // Typed arrays whose bytes nothing writes (src/byte-aliases.mjs) are stored as a copy where
+    // a move would be seen: reading the copy and the local gives the same bytes sharing would.
+    const copies = () => value.type === 'typed<u8>' && byteAliases().copyExact(node);
+    const copy = () => ({ type: 'typed<u8>', ir: { kind: 'typednew', type: 'typed<u8>', source: coerce(value, 'bytes', node) } });
+    if (later) {
+      if (copies()) return copy();
+      fail(node, 'an array stored in a value cannot be used afterwards (JavaScript would share it)');
+    }
     for (let parent = node.parent; parent && parent !== currentFunction; parent = parent.parent) {
       if (ts.isIterationStatement(parent, false) && !(declaration.pos >= parent.pos && declaration.end <= parent.end)) {
+        if (copies()) return copy();
         fail(node, 'an array declared outside a loop cannot be stored in a value inside it');
       }
     }
@@ -4501,7 +4509,7 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
       if (!value || value === 'void' || hasFn(value)) return undefined;
       // `name?: T`: the parameter is `T | undefined`, which a call leaving it out passes.
       if (declaration && ts.isParameter(declaration) && declaration.questionToken && !definedOf(value)) return undefined;
-      params.push(slots?.has(index) && isCollection(value) ? `mut<${value === 'bytes' ? 'typed<u8>' : value}>` : value);
+      params.push(slots?.has(index) && (isCollection(value) || value === 'bytes') ? `mut<${value === 'bytes' ? 'typed<u8>' : value}>` : value);
     }
     const returned = checker.getReturnTypeOfSignature(signature);
     const result = returned.flags & ts.TypeFlags.Void ? 'void' : ownedType(returned);
@@ -4943,11 +4951,23 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
     if (fnNode.parameters.length > signature.params.length) {
       fail(fnNode.parameters[signature.params.length], 'closure takes more parameters than its function type');
     }
-    if (signature.params.some(param => param.startsWith('mut<'))) {
+    // A nested function declaration that is only called may change its collection parameters
+    // in place: they are lent to it (see `mutSlots`).
+    const lends = ts.isFunctionDeclaration(fnNode) && closureKind(fnNode) !== 'owned';
+    if (!lends && signature.params.some(param => param.startsWith('mut<'))) {
       fail(fnNode, 'a closure for a function type whose functions change a parameter is unsupported; use a module function');
     }
     const scope = new Map(locals);
     const params = signature.params.map((paramType, index) => {
+      if (paramType.startsWith('mut<')) {
+        const param = fnNode.parameters[index];
+        if (!param || !ts.isIdentifier(param.name) || param.initializer || param.dotDotDotToken || param.questionToken) {
+          fail(param ?? fnNode, 'a parameter a nested function changes must be a plain name');
+        }
+        const binding = bindLocal(param.name, { type: paramType.slice(4, -1), mutable: false, parameter: true, changes: true }, scope);
+        changingParams.add(checker.getSymbolAtLocation(param.name));
+        return { name: binding.name };
+      }
       const param = fnNode.parameters[index];
       if (!param) return { name: '__tsr_arg' + index };
       // `b?: T` is `T | undefined`, as the function type's parameter is.
@@ -5023,7 +5043,11 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
     const captures = closureInfo.get(fnNode);
     let end = fnNode.end;
     for (const reference of references) {
-      end = Math.max(end, reference.end);
+      // A call's arguments are evaluated before it runs, but used by it (lent, or read while
+      // the closure reads what they change): the region covers the whole call.
+      let use = reference;
+      while (ts.isParenthesizedExpression(use.parent) || ts.isNonNullExpression(use.parent)) use = use.parent;
+      end = Math.max(end, ts.isCallExpression(use.parent) && use.parent.expression === use ? use.parent.end : reference.end);
       for (let parent = reference.parent; parent && parent !== currentFunction; parent = parent.parent) {
         if (ts.isIterationStatement(parent, false) && !(fnNode.pos >= parent.pos && fnNode.end <= parent.end)) {
           end = Math.max(end, parent.end);
@@ -7425,7 +7449,21 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
       ...info.methods.flatMap(member => member.kind === 'method' ? [member.decl] : [member.get, member.set])])
       .filter(decl => decl?.body);
     implementations.push(...classImplementations.map(implementation => ({ implementation })));
+    // Nested function declarations: the parameters one changes are lent to it (`mut<T>` in its
+    // function type, as for a function value), so calls to it change their arguments in place.
+    const nested = [];
+    for (const { implementation } of [...implementations]) {
+      (function find(node) {
+        if (node !== implementation && ts.isFunctionDeclaration(node) && node.name && node.body
+            && !node.asteriskToken && !node.modifiers?.some(modifier => modifier.kind === K.AsyncKeyword)) {
+          nested.push({ implementation: node });
+        }
+        ts.forEachChild(node, find);
+      })(implementation);
+    }
+    implementations.push(...nested);
     for (const { implementation } of implementations) mutatedParams.set(implementation, new Set());
+    for (const { implementation } of nested) mutSlots.set(implementation, mutatedParams.get(implementation));
     let changed = true;
     while (changed) {
       changed = false;
@@ -9666,7 +9704,11 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
           value: { kind: 'cellnew', value: { kind: 'variable', name: entry.name } } });
         return;
       }
-      if (!local || isCollection(local.type) || hasFn(local.type)) return;
+      // A Uint8Array parameter the function owns (an async function's copy) and assigns again
+      // (`data = padded`): a mutable local that holds whichever bytes were assigned last. One
+      // the caller lends (changed in place) is the caller's, so it cannot be assigned.
+      const ownedBytes = local?.type === 'typed<u8>' && !local.changes;
+      if (!local || isCollection(local.type) && !ownedBytes || hasFn(local.type)) return;
       let assigned = false;
       (function scan(node) {
         if (ts.isBinaryExpression(node) && ts.isAssignmentOperator(node.operatorToken.kind) && ts.isIdentifier(stripParens(node.left))
@@ -9678,10 +9720,13 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
       })(implementation.body);
       if (!assigned) return;
       local.mutable = true;
+      if (ownedBytes) local.reassignable = true;
       delete local.parameter;
       const entry = params[index + (fn.thisType ? 1 : 0)];
       entry.name = `__tsr_in_${local.name}`;
-      rebound.push({ kind: 'let', name: local.name, type: local.type, mutable: true, value: { kind: 'variable', name: entry.name } });
+      rebound.push({ kind: 'let', name: local.name, type: local.type, mutable: true,
+        value: ownedBytes ? { kind: 'typednew', type: 'typed<u8>', source: { kind: 'variable', name: entry.name } }
+          : { kind: 'variable', name: entry.name } });
     });
     const body = implementation.body;
     if (implementation.asteriskToken) {

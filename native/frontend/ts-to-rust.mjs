@@ -12688,9 +12688,15 @@ function analyzeSource(source, program, project, { allowPackages = [], compilePa
       if (typescript_default.isIdentifier(child) && child.pos > node.pos && referenced2 === symbol) later = true;
       else typescript_default.forEachChild(child, scan);
     })(currentFunction);
-    if (later) fail2(node, "an array stored in a value cannot be used afterwards (JavaScript would share it)");
+    const copies = () => value.type === "typed<u8>" && byteAliases().copyExact(node);
+    const copy = () => ({ type: "typed<u8>", ir: { kind: "typednew", type: "typed<u8>", source: coerce(value, "bytes", node) } });
+    if (later) {
+      if (copies()) return copy();
+      fail2(node, "an array stored in a value cannot be used afterwards (JavaScript would share it)");
+    }
     for (let parent = node.parent; parent && parent !== currentFunction; parent = parent.parent) {
       if (typescript_default.isIterationStatement(parent, false) && !(declaration.pos >= parent.pos && declaration.end <= parent.end)) {
+        if (copies()) return copy();
         fail2(node, "an array declared outside a loop cannot be stored in a value inside it");
       }
     }
@@ -15678,7 +15684,7 @@ function analyzeSource(source, program, project, { allowPackages = [], compilePa
       const value = valueType(checker.getTypeOfSymbol(param));
       if (!value || value === "void" || hasFn(value)) return void 0;
       if (declaration && typescript_default.isParameter(declaration) && declaration.questionToken && !definedOf(value)) return void 0;
-      params.push(slots?.has(index) && isCollection(value) ? `mut<${value === "bytes" ? "typed<u8>" : value}>` : value);
+      params.push(slots?.has(index) && (isCollection(value) || value === "bytes") ? `mut<${value === "bytes" ? "typed<u8>" : value}>` : value);
     }
     const returned2 = checker.getReturnTypeOfSignature(signature2);
     const result = returned2.flags & typescript_default.TypeFlags.Void ? "void" : ownedType(returned2);
@@ -16034,11 +16040,21 @@ function analyzeSource(source, program, project, { allowPackages = [], compilePa
     if (fnNode.parameters.length > signature2.params.length) {
       fail2(fnNode.parameters[signature2.params.length], "closure takes more parameters than its function type");
     }
-    if (signature2.params.some((param) => param.startsWith("mut<"))) {
+    const lends = typescript_default.isFunctionDeclaration(fnNode) && closureKind(fnNode) !== "owned";
+    if (!lends && signature2.params.some((param) => param.startsWith("mut<"))) {
       fail2(fnNode, "a closure for a function type whose functions change a parameter is unsupported; use a module function");
     }
     const scope = new Map(locals);
     const params = signature2.params.map((paramType, index) => {
+      if (paramType.startsWith("mut<")) {
+        const param2 = fnNode.parameters[index];
+        if (!param2 || !typescript_default.isIdentifier(param2.name) || param2.initializer || param2.dotDotDotToken || param2.questionToken) {
+          fail2(param2 ?? fnNode, "a parameter a nested function changes must be a plain name");
+        }
+        const binding2 = bindLocal(param2.name, { type: paramType.slice(4, -1), mutable: false, parameter: true, changes: true }, scope);
+        changingParams.add(checker.getSymbolAtLocation(param2.name));
+        return { name: binding2.name };
+      }
       const param = fnNode.parameters[index];
       if (!param) return { name: "__tsr_arg" + index };
       if (!typescript_default.isIdentifier(param.name) || param.initializer || param.dotDotDotToken || param.questionToken && !definedOf(paramType)) {
@@ -16105,7 +16121,9 @@ function analyzeSource(source, program, project, { allowPackages = [], compilePa
     const captures = closureInfo.get(fnNode);
     let end = fnNode.end;
     for (const reference of references) {
-      end = Math.max(end, reference.end);
+      let use = reference;
+      while (typescript_default.isParenthesizedExpression(use.parent) || typescript_default.isNonNullExpression(use.parent)) use = use.parent;
+      end = Math.max(end, typescript_default.isCallExpression(use.parent) && use.parent.expression === use ? use.parent.end : reference.end);
       for (let parent = reference.parent; parent && parent !== currentFunction; parent = parent.parent) {
         if (typescript_default.isIterationStatement(parent, false) && !(fnNode.pos >= parent.pos && fnNode.end <= parent.end)) {
           end = Math.max(end, parent.end);
@@ -18284,7 +18302,18 @@ function analyzeSource(source, program, project, { allowPackages = [], compilePa
       ...info.methods.flatMap((member) => member.kind === "method" ? [member.decl] : [member.get, member.set])
     ]).filter((decl) => decl?.body);
     implementations.push(...classImplementations.map((implementation) => ({ implementation })));
+    const nested = [];
+    for (const { implementation } of [...implementations]) {
+      (function find(node) {
+        if (node !== implementation && typescript_default.isFunctionDeclaration(node) && node.name && node.body && !node.asteriskToken && !node.modifiers?.some((modifier) => modifier.kind === K11.AsyncKeyword)) {
+          nested.push({ implementation: node });
+        }
+        typescript_default.forEachChild(node, find);
+      })(implementation);
+    }
+    implementations.push(...nested);
     for (const { implementation } of implementations) mutatedParams.set(implementation, /* @__PURE__ */ new Set());
+    for (const { implementation } of nested) mutSlots.set(implementation, mutatedParams.get(implementation));
     let changed = true;
     while (changed) {
       changed = false;
@@ -20366,7 +20395,8 @@ function analyzeSource(source, program, project, { allowPackages = [], compilePa
         });
         return;
       }
-      if (!local || isCollection(local.type) || hasFn(local.type)) return;
+      const ownedBytes2 = local?.type === "typed<u8>" && !local.changes;
+      if (!local || isCollection(local.type) && !ownedBytes2 || hasFn(local.type)) return;
       let assigned = false;
       (function scan(node) {
         if (typescript_default.isBinaryExpression(node) && typescript_default.isAssignmentOperator(node.operatorToken.kind) && typescript_default.isIdentifier(stripParens2(node.left)) && checker.getSymbolAtLocation(stripParens2(node.left)) === symbol) assigned = true;
@@ -20375,10 +20405,17 @@ function analyzeSource(source, program, project, { allowPackages = [], compilePa
       })(implementation.body);
       if (!assigned) return;
       local.mutable = true;
+      if (ownedBytes2) local.reassignable = true;
       delete local.parameter;
       const entry = params[index + (fn.thisType ? 1 : 0)];
       entry.name = `__tsr_in_${local.name}`;
-      rebound.push({ kind: "let", name: local.name, type: local.type, mutable: true, value: { kind: "variable", name: entry.name } });
+      rebound.push({
+        kind: "let",
+        name: local.name,
+        type: local.type,
+        mutable: true,
+        value: ownedBytes2 ? { kind: "typednew", type: "typed<u8>", source: { kind: "variable", name: entry.name } } : { kind: "variable", name: entry.name }
+      });
     });
     const body = implementation.body;
     if (implementation.asteriskToken) {

@@ -8,10 +8,10 @@ title: Functions and closures
 
 - Exported named functions and module-level `const` arrows with explicit parameter and return types.
 - Functions may return nothing (`void`), fall off the end when their result type includes `undefined`, and appear as call statements.
-- A parameter the body assigns (`namespace = namespace || null;`, `count += 1`), also one with a default (`if (n < 1) n = 16;`), is copied into a mutable local, as JavaScript parameters are locals.
+- A parameter the body assigns (`namespace = namespace || null;`, `count += 1`), also one with a default (`if (n < 1) n = 16;`), is copied into a mutable local, as JavaScript parameters are locals. So is a `Uint8Array` parameter of an async function (which owns a copy of its argument) assigned other bytes (`data = padded`).
 - A local may reuse the name of a module function the current function does not call.
 - A collection local owns its initializer when it is fresh: a literal, `new` collection or call result, or a conditional or `??`/`||` whose operands are all fresh (`packed ? group(n) : new Uint8Array()`, `pick(xs) ?? fail('empty')`).
-- `const f = (x: number) => ...` and nested `function f() {}` declarations become local closures.
+- `const f = (x: number) => ...` and nested `function f() {}` declarations become local closures. A nested function declaration that is only called (not used as a value) may change an array, Map, Set or `Uint8Array` parameter in place (`target.set(bytes, at)`, `list.push(x)`): the argument is lent to it (`&mut`), as to a module function, so the caller's collection changes. Lending a local the function itself reads or changes fails at conversion.
 
 ### `never`
 
