@@ -261,8 +261,10 @@ test('Map and Set fail closed where JavaScript semantics would differ', t => {
     [`function g(x: Map<string, number>): void { x.clear(); }\nexport function f(): number { ${map} for (const [k] of m) { if (k) g(m); } return m.size; }`,
       /cannot change while it is iterated/u],
     [`export function f(): number { ${map} const n = m; n.set("b", 2); return m.size; }`, /aliasing is unsupported|alias of an array/u],
-    ['const CACHE = new Map<string, number>();\nexport function f(k: string): number { CACHE.set(k, 1); return CACHE.size; }',
-      /module-level Map is shared module data/u],
+    // A module-level Map that functions change is module state (test/module-state.test.mjs); a
+    // read in a statement that may change it fails closed (conservatively, even under a spread).
+    ['const CACHE = new Map<string, number>();\nexport function f(k: string): number { CACHE.set(k, 1); return [...CACHE.keys()].map(key => { CACHE.delete(key); return 1; }).length; }',
+      /surrounding statement may change/u],
     [`export function f(): number { ${map} const r = m.set("b", 2); return r.size; }`, /Map\.set must be a statement/u],
     ['export function f(): number { const o = new Map<string, Map<string, number>>(); const i = o.get("a"); if (i) i.set("x", 1); return o.size; }',
       /copy here/u],

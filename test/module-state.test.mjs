@@ -7,6 +7,56 @@ import { compareStrings, rejects, success, workspace } from './support/compare.m
 
 // Module-level `let` bindings and typed array constants that functions write are one shared
 // global in JavaScript: they lower to static cells, locked only while one value is read or written.
+// Module-level collections that functions change in place are module state too.
+const COLLECTIONS = `
+const events: string[] = [];
+const cache = new Map<string, number>();
+const seen = new Set<number>();
+const dict: Record<string, number> = { start: 0 };
+const PRESET = new Map<number, string>([[1, 'one']]);
+
+function log(e: string): void { events.push(e); }
+function compute(k: string): number {
+  log('compute ' + k);
+  if (k.length > 3) cached(k.slice(1));
+  return k.length * 2;
+}
+function cached(k: string): number {
+  const hit = cache.get(k);
+  if (hit !== undefined) return hit;
+  // compute may itself fill the cache: its result is stored after it returns, as in JavaScript.
+  cache.set(k, compute(k));
+  return cache.get(k)!;
+}
+function count(xs: readonly string[]): number { return xs.length; }
+
+export function collections(): string {
+  log('a');
+  log('b');
+  const n = cached('wxyz') + cached('xyz') + cached('wxyz');
+  seen.add(3); seen.add(3); seen.add(4);
+  dict['q'] = 1;
+  dict.r = 2;
+  delete dict['q'];
+  dict['q'] = 3;
+  const removed = cache.delete('xyz');
+  const again = cache.delete('xyz');
+  const copy = [...events];
+  for (const e of events.slice()) log(e + '!');
+  for (const k of [...cache.keys()]) log(k + '=' + String(cache.get(k)));
+  PRESET.set(2, 'two');
+  const parts = [events.join(' '), String(n), String(cache.size), String(events.length), String(seen.size), Object.keys(dict).join(),
+    String(removed), String(again), String(copy.length), String(seen.has(4)), events[1] ?? '-', String(events.includes('a')),
+    String(count(events)), String(events.indexOf('b')), [...PRESET.values()].join(), String(cache.has('wxyz'))];
+  seen.clear();
+  return parts.join(' | ') + ' ' + seen.size;
+}
+`;
+
+test('module-level collections changed by functions are shared state', async t => {
+  await compareStrings(t, COLLECTIONS, ['collections']);
+});
+
 const STATE = `
 let count = 0;
 let label = 'n';
@@ -108,6 +158,18 @@ test('mutable module state fails closed where sharing or timing would differ', a
       + 'const A = [next()];\nexport function f(): number { return A[0]! + n; }', /module initializer that uses mutable module state/u],
     ['in-place methods', 'const T = new Uint32Array(2);\nfunction g(): void { T[0] = 1; }\n'
       + 'export function f(): number { g(); T.fill(3); return T[0]!; }', /changing module state in place with fill/u],
+    ['iterating a collection a call changes', 'const events: string[] = [];\nfunction log(e: string): void { events.push(e); }\n'
+      + 'export function f(): number { log("a"); for (const e of events) log(e); return events.length; }', /surrounding statement may change/u],
+    ['returning a module collection', 'const events: string[] = [];\nfunction log(e: string): void { events.push(e); }\n'
+      + 'export function f(): string[] { log("a"); return events; }', /would share it in JavaScript/u],
+    ['sorting a module collection', 'const events: string[] = [];\nfunction log(e: string): void { events.push(e); }\n'
+      + 'export function f(): number { log("a"); events.sort(); return events.length; }', /changing module state in place with sort/u],
+    ['aliasing a module collection', 'const events: string[] = [];\nfunction log(e: string): void { events.push(e); }\n'
+      + 'export function f(): number { log("a"); const alias = events; log("b"); return alias.length; }', /aliasing is unsupported/u],
+    ['an element write into a module array', 'const xs: number[] = [];\nfunction g(): void { xs.push(1); xs[0] = 2; }\n'
+      + 'export function f(): number { g(); return xs.length; }', /element writes of module state need a typed array/u],
+    ['iterating a module collection across await', 'const events: string[] = [];\nfunction log(e: string): void { events.push(e); }\n'
+      + 'export async function f(): Promise<number> { log("a"); let n = 0; for (const e of events) { n += e.length; await 0; } return n; }', /surrounding statement awaits/u],
     ['reassigning a typed array', 'let T = new Uint32Array(2);\nexport function f(): number { T = new Uint32Array(1); return T.length; }',
       /a typed array constant cannot be reassigned/u],
   ]);

@@ -44,6 +44,14 @@ Supported:
 
 TypeScript's narrowing of such a binding is not trusted (a call may change it).
 
+### Module-level collections
+
+A module-level `const` array, `Map`, `Set` or dictionary (`Record<string, T>`) initialized with a literal or `new Map(...)`/`new Set(...)` that function code changes in place (`const events: string[] = []` that functions push to, a `Map` cache) is module state too: a private static cell shared by every function, as JavaScript shares the one object.
+
+- Changes: `push`, `Map.set`, `Set.add`, `delete` (also as a value), `clear`, `dict[key] = value` and `delete dict[key]`. Each takes the lock once, after its arguments are evaluated, so `cache.set(k, compute(k))` may itself fill the cache (as in JavaScript, the outer write lands last).
+- Reads take the lock briefly: `length`, `size`, `get`, `has`, element reads, `join`, `includes`/`indexOf`, `Object.keys` read in place; other reads (`for...of`, `map`, `filter`, spreading, passing it to a function) copy it. As with collections in class fields, a copy is only exact while nothing changes the state, so a read fails at conversion when the surrounding statement may change it, directly or through any function it calls (`for (const e of events) log(e)` where `log` pushes), or when the statement awaits (other code may run meanwhile).
+- Fail at conversion: other in-place methods (`sort`, `reverse`, `splice`, `pop`, ...), element writes into an array, reassigning the binding, returning it or storing it in another value (JavaScript would share it; return or store a copy such as `[...events]`), aliasing it in a local, exporting it, and elements that are function values.
+
 Fail at conversion: exported `let` bindings (live bindings), collections held in a `let` (a copy would not be shared), reading a typed array state other than by element or length, in-place methods (`fill`, `set`) and compound element assignments on it, and module initializers that read the state or call a function that may reach it (module data is built lazily, JavaScript builds it at load).
 
 Static class fields are lazily initialized shared cells too (see [Classes](classes.md)).

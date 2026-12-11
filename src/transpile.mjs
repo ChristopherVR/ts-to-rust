@@ -455,8 +455,6 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
   const recordsByShape = new Map();
   const recordNames = new Set();
   const recordList = [];
-  // Records that code changes (see `findSharedRecords`): name -> the synthetic class that
-  // holds them as shared objects.
   const sharedRecords = new Map();
   const unionRecordNames = new Set();
   // The name of a record whose objects are shared (a `record<N>` or optional one), if any.
@@ -1128,6 +1126,21 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
     if (!function_) fail(node, 'module initializers cannot read mutable module state');
     usedData.add(binding);
     const ir = { kind: 'load', target: { kind: 'static', name: binding.irName } };
+    if (isCollection(binding.type) && !numericTyped(binding.type)) {
+      staleCheck(node, binding);
+      // While a statement awaits, other code (another async call) may change the state.
+      const context = readContext(node);
+      let awaits = false;
+      (function scan(child) {
+        if (ts.isAwaitExpression(child) || ts.isForOfStatement(child) && child.awaitModifier) awaits = true;
+        if (!ts.isFunctionLike(child)) ts.forEachChild(child, scan);
+      })(context);
+      const consumed = ts.isPropertyAccessExpression(node.parent) && node.parent.expression === node
+        && ['length', 'size'].includes(node.parent.name.text);
+      if (awaits && !consumed) {
+        fail(node, `reading module state ${binding.key} copies it, but the surrounding statement awaits, and other code may change it meanwhile (JavaScript would share it); read it in a separate statement`);
+      }
+    }
     if (numericTyped(binding.type)) {
       let use = node;
       while (ts.isParenthesizedExpression(use.parent) || ts.isNonNullExpression(use.parent)) use = use.parent;
@@ -1161,15 +1174,29 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
     }
     if (ts.isCallExpression(update) && ts.isPropertyAccessExpression(update.expression)
         && stateOf(update.expression.expression)) {
+      const binding = stateOf(update.expression.expression);
+      if (!q(update.expression) && isCollection(binding.type) && !numericTyped(binding.type)) return stateMutation(update, binding, locals);
       fail(update, `changing module state in place with ${update.expression.name.text} is unsupported`);
     }
     if (!ts.isBinaryExpression(update) || !assignment.has(update.operatorToken.kind)) return undefined;
     const left = stripParens(update.left);
     const op = assignment.get(update.operatorToken.kind);
+    if ((ts.isElementAccessExpression(left) || ts.isPropertyAccessExpression(left)) && !q(left) && stateOf(left.expression)
+        && dictOf(stateOf(left.expression).type)) {
+      // `cache[key] = value` of a dictionary in module state.
+      const binding = stateOf(left.expression);
+      if (op !== '=') fail(left, 'compound assignment to a key of module state is unsupported; compute the value first');
+      const key = ts.isPropertyAccessExpression(left)
+        ? { type: 'text', ir: { kind: 'textliteral', units: Array.from(left.name.text, char => char.charCodeAt(0)) } }
+        : expression(left.argumentExpression, locals);
+      if (key.type !== 'text') fail(left, 'dictionary keys must be strings');
+      const value = coerce(owned(expression(update.right, locals), update.right), dictOf(binding.type), update.right);
+      return [{ kind: 'expr', value: { kind: 'mutate', target: { kind: 'static', name: binding.irName }, op: 'dictset', args: [key.ir, value] } }];
+    }
     if (ts.isElementAccessExpression(left) && !q(left)) {
       const binding = stateOf(left.expression);
       if (!binding) return undefined;
-      if (!numericTyped(binding.type)) fail(left, 'element writes of module state need a typed array');
+      if (!numericTyped(binding.type)) fail(left, 'element writes of module state need a typed array (or a dictionary)');
       if (op !== '=') fail(left, 'compound assignment to an element of module state is unsupported; compute the value first');
       const index = expression(left.argumentExpression, locals);
       const value = expression(update.right, locals);
@@ -1180,6 +1207,7 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
     const binding = stateOf(left);
     if (!binding) return undefined;
     if (numericTyped(binding.type)) fail(left, 'a typed array constant cannot be reassigned');
+    if (isCollection(binding.type)) fail(left, 'a collection constant cannot be reassigned');
     const target = { kind: 'static', name: binding.irName };
     const value = owned(expression(update.right, locals), update.right);
     if (op === '=') return [{ kind: 'store', target, value: coerce(value, binding.type, update.right) }];
@@ -1189,6 +1217,30 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
     }
     if (binding.type !== 'f64' || value.type !== 'f64') fail(update.right, 'arithmetic assignment requires numbers (or += on a string)');
     return [{ kind: 'store', target, value: { kind: 'binary', op: op.slice(0, -1), left: read, right: value.ir } }];
+  }
+
+  // `events.push(x)`, `cache.set(k, v)`, `seen.add(v)`, `.delete(k)`, `.clear()` of a module
+  // state collection: one locked change, its arguments evaluated first.
+  function stateMutation(update, binding, locals) {
+    const op = update.expression.name.text;
+    const type = binding.type;
+    const key = keyOf(type);
+    const value = mapOf(type)?.[1];
+    const args = update.arguments;
+    if (args.some(ts.isSpreadElement)) fail(update, 'spread arguments are unsupported');
+    const target = { kind: 'static', name: binding.irName };
+    if (op === 'push' && elementOf(type)) {
+      if (!args.length) return [];
+      const items = args.map(arg => coerce(owned(expression(arg, locals), arg), elementOf(type), arg));
+      return [{ kind: 'expr', value: { kind: 'mutate', target, op: 'push', args: items } }];
+    }
+    if (!['set', 'add', 'delete', 'clear'].includes(op) || !key) fail(update, `changing module state in place with ${op} is unsupported`);
+    const arity = { set: 2, add: 1, delete: 1, clear: 0 }[op];
+    if (args.length !== arity || op === 'set' && !value || op === 'add' && value) fail(update, `unsupported ${value ? 'Map' : 'Set'}.${op} call`);
+    const lowered = op === 'set'
+      ? [coerce(expression(args[0], locals), key, args[0]), coerce(owned(expression(args[1], locals), args[1]), value, args[1])]
+      : args.map(arg => coerce(expression(arg, locals), key, arg));
+    return [{ kind: 'expr', value: { kind: 'mutate', target, op, args: lowered } }];
   }
 
   // Mutable module state: a module-level `let`, or a typed array constant that functions write
@@ -1204,15 +1256,36 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
       fail(declaration, 'module state holding a function, regular expression, TextEncoder or TextDecoder is unsupported');
     }
     const type = ownedType(checker.getTypeAtLocation(declaration.name));
+    const constant = (declaration.parent.flags & ts.NodeFlags.BlockScoped) === ts.NodeFlags.Const;
     if (!type || ['bytes', 'dataview'].includes(type) || hasFn(type) || typedOf(type) === 'view'
-        || isCollection(definedOf(type) ?? type) && !numericTyped(type)) {
+        || isCollection(definedOf(type) ?? type) && !numericTyped(type) && !(constant && stateCollection(declaration))) {
       fail(declaration, 'unsupported module state type: ' + typeName(checker.getTypeAtLocation(declaration.name)));
     }
     if (generators.containsIterator(type)) fail(declaration, 'module state holding an iterator is unsupported');
     if (!initializer && !definedOf(type)) fail(declaration, 'module state without an initializer must admit undefined');
     const name = moduleBindingName(declaration.name);
-    return { declaration, name, module, exported: false, data: true, state: true, type,
+    return { declaration, name, module, exported: false, data: true, state: true, type, key: name,
       irName: module === source ? name : joinName('__tsr_m' + index, name) };
+  }
+
+  // A module-level `const` array, Map, Set or dictionary that function code changes in place
+  // (`const events: string[] = []` that functions push to, a Map cache): JavaScript shares
+  // the one object, so it is module state (a static cell) like a typed array that functions
+  // write into. Its changes take the lock once each, with operands evaluated first; reads copy
+  // it out (or read it in place under the lock), checked like reads of a collection field.
+  function stateCollection(declaration) {
+    const initializer = declaration.initializer && stripAssertions(declaration.initializer);
+    if (!initializer || !(ts.isArrayLiteralExpression(initializer) || ts.isObjectLiteralExpression(initializer)
+        || isCollectionConstructor(initializer))) return false;
+    const type = ownedType(checker.getTypeAtLocation(declaration.name));
+    return Boolean(type && (elementOf(type) || mapOf(type) || setOf(type) || dictOf(type)) && !hasFn(type));
+  }
+  // The module state collection an identifier names, if any.
+  function stateCollectionAt(node) {
+    node = stripParens(node);
+    if (!ts.isIdentifier(node)) return undefined;
+    const binding = symbols.get(targetSymbol(node));
+    return binding?.state && isCollection(binding.type) && !numericTyped(binding.type) ? binding : undefined;
   }
 
   // `const LOCAL = table.TABLE` or `const LOCAL = OTHER` of a composite type: another name for data.
@@ -1665,7 +1738,8 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
             && (node.operator === K.PlusPlusToken || node.operator === K.MinusMinusToken) ? node.operand
             : ts.isCallExpression(node) && ts.isPropertyAccessExpression(node.expression)
               && (FIELD_MUTATORS.has(node.expression.name.text) || node.expression.name.text === 'set') ? node.expression.expression
-              : undefined;
+              : ts.isDeleteExpression(node) ? node.expression
+                : undefined;
         if (target) {
           target = stripParens(target);
           if (ts.isElementAccessExpression(target)) target = stripParens(target.expression);
@@ -1716,7 +1790,7 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
         for (const declaration of state ? list.declarations : declarations(list)) {
           const publicBinding = exported || root && exportedBinding === checker.getSymbolAtLocation(declaration.name);
           if (state || changedByFunctions.has(declaration) && declaration.initializer
-              && isTypedConstructor(stripAssertions(declaration.initializer))) {
+              && (isTypedConstructor(stripAssertions(declaration.initializer)) || stateCollection(declaration))) {
             const binding = stateBinding(declaration, module, index, publicBinding, hasExport);
             declare(declaration.name, binding, symbols);
             constants.set(declaration, binding);
@@ -2215,6 +2289,7 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
             const binding = symbol && symbols.get(canonical(symbol));
             let read;
             if (local) read = owned({ type: local.type, ir: { kind: 'variable', name: local.name } }, property.name, symbol);
+            else if (binding?.state) read = owned(stateRead(property.name, binding), property.name);
             else if (binding?.data) {
               usedData.add(binding);
               read = { type: binding.type, ir: { kind: 'variable', name: binding.irName } };
@@ -7385,6 +7460,11 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
         if (local.parameter && !local.changes) fail(receiver, 'dictionary parameters are borrowed read-only; copy into a local first');
         return [{ kind: 'dictdelete', name: local.name, key: key.ir }];
       }
+      const state = !local && stateCollectionAt(receiver);
+      if (state) {
+        usedData.add(state);
+        return [{ kind: 'expr', value: { kind: 'mutate', target: { kind: 'static', name: state.irName }, op: 'dictdelete', args: [key.ir] } }];
+      }
       const member = ts.isPropertyAccessExpression(receiver) && !q(receiver) && memberAt(receiver, true);
       if (member && (member.kind === 'field' || member.kind === 'static')) {
         if (ctorFieldLocal(receiver.expression, member)) fail(node, 'delete of a field under construction is unsupported');
@@ -7490,6 +7570,13 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
   // `this.map.delete(k)` used as a value.
   function fieldDelete(node, locals) {
     const receiver = stripParens(node.expression.expression);
+    const state = ts.isIdentifier(receiver) && !locals.has(checker.getSymbolAtLocation(receiver)) && stateCollectionAt(receiver);
+    if (state && keyOf(state.type)) {
+      if (node.arguments.length !== 1) fail(node, 'delete takes one key');
+      usedData.add(state);
+      const k = coerce(expression(node.arguments[0], locals), keyOf(state.type), node.arguments[0]);
+      return { type: 'bool', ir: { kind: 'mutate', target: { kind: 'static', name: state.irName }, op: 'delete', args: [k] } };
+    }
     if (!ts.isPropertyAccessExpression(receiver) || q(receiver)) return undefined;
     const member = memberAt(receiver, true);
     if (!member || (member.kind !== 'field' && member.kind !== 'static')) return undefined;
@@ -7530,11 +7617,12 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
     const top = ts.isExpressionStatement(context) ? stripParens(context.expression) : undefined;
     if (top && ownMutation(top, member)) {
       // The statement's own change happens after its operands are read.
+      // (A module state receiver is a name: nothing to evaluate.)
       if (ts.isCallExpression(top)) {
-        scanEffects(stripParens(top.expression.expression).expression, into);
+        if (!member.state) scanEffects(stripParens(top.expression.expression).expression, into);
         top.arguments.forEach(arg => scanEffects(arg, into));
       } else {
-        scanEffects(stripParens(top.left.expression).expression, into);
+        if (!member.state) scanEffects(stripParens(top.left.expression).expression, into);
         if (ts.isElementAccessExpression(top.left)) scanEffects(top.left.argumentExpression, into);
         scanEffects(top.right, into);
       }
@@ -7543,22 +7631,22 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
     }
     const effects = effectsOf(into);
     if (effects.has(member) || effects.has(ALL_FIELDS)) {
-      fail(node, `reading field ${member.key} copies its ${elementOf(member.type) ? 'array' : 'collection'}, but the surrounding `
+      fail(node, `reading ${member.state ? 'module state' : 'field'} ${member.key} copies its ${elementOf(member.type) ? 'array' : 'collection'}, but the surrounding `
         + 'statement may change that field in place while the copy is in use (JavaScript would share it); '
         + 'read it in a separate statement, or copy it explicitly');
     }
   }
 
   function ownMutation(top, member) {
+    const changes = receiver => member.state ? stateCollectionAt(receiver) === member
+      : ts.isPropertyAccessExpression(receiver) && memberAt(receiver, true) === member;
     if (ts.isCallExpression(top) && ts.isPropertyAccessExpression(top.expression)
         && FIELD_MUTATORS.has(top.expression.name.text)) {
-      const receiver = stripParens(top.expression.expression);
-      return ts.isPropertyAccessExpression(receiver) && memberAt(receiver, true) === member;
+      return changes(stripParens(top.expression.expression));
     }
     if (ts.isBinaryExpression(top) && top.operatorToken.kind === K.EqualsToken
         && (ts.isElementAccessExpression(top.left) || ts.isPropertyAccessExpression(top.left))) {
-      const receiver = stripParens(top.left.expression);
-      return ts.isPropertyAccessExpression(receiver) && memberAt(receiver, true) === member;
+      return changes(stripParens(top.left.expression));
     }
     return false;
   }
@@ -7603,6 +7691,8 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
             const member = memberAt(receiver, true);
             if (member && (member.kind === 'field' || member.kind === 'static')) into.direct.add(member);
           }
+          const state = FIELD_MUTATORS.has(callee.name.text) && stateCollectionAt(receiver);
+          if (state) into.direct.add(state);
           const member = memberAt(callee, true);
           if (member?.kind === 'method') {
             familyUnits(member, 'method').forEach(unit => into.callees.add(unit));
@@ -7631,6 +7721,12 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
         const inner = stripParens(node.left.expression);
         const member = ts.isPropertyAccessExpression(inner) && memberAt(inner, true);
         if (member && (member.kind === 'field' || member.kind === 'static')) into.direct.add(member);
+        const state = stateCollectionAt(inner);
+        if (state) into.direct.add(state);
+      }
+      if (ts.isDeleteExpression(node) && ts.isElementAccessExpression(stripParens(node.expression))) {
+        const state = stateCollectionAt(stripParens(node.expression).expression);
+        if (state) into.direct.add(state);
       }
       if (ts.isPropertyAccessExpression(node)) {
         const member = memberAt(node, true);
@@ -7706,7 +7802,9 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
         || (ts.isElementAccessExpression(node) || ts.isPropertyAccessExpression(node)) && !q(node)) {
       node = node.expression;
     }
-    return ts.isIdentifier(node) && Boolean(symbols.get(canonical(checker.getSymbolAtLocation(node)))?.data);
+    const binding = ts.isIdentifier(node) && symbols.get(canonical(checker.getSymbolAtLocation(node)));
+    // Module state changes: it is not data a copy can stand for.
+    return Boolean(binding?.data && !binding.state);
   }
 
   function sharedRead(value) {
@@ -8567,7 +8665,8 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
   for (const check of escapingChecks) {
     if (!escaping.get(check.declaration)?.has(check.index) || check.forward) continue;
     let argument = stripAssertions(check.node);
-    const data = ts.isIdentifier(argument) && symbols.get(canonical(checker.getSymbolAtLocation(argument)))?.data;
+    const binding = ts.isIdentifier(argument) && symbols.get(canonical(checker.getSymbolAtLocation(argument)));
+    const data = binding?.data && !binding.state;
     // A typed array method that returns a view of its receiver or the receiver itself is not fresh.
     const view = ts.isCallExpression(argument) && ts.isPropertyAccessExpression(argument.expression)
       && ['subarray', 'fill', 'set', 'sort', 'reverse', 'copyWithin'].includes(argument.expression.name.text)
