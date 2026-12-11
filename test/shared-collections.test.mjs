@@ -567,3 +567,25 @@ export function typedAlias(): string {
 test('module collections and typed arrays changed through another name match JavaScript', async t => {
   await compareStrings(t, MODULE_ALIASES, ['tableRow', 'moduleAliases', 'typedAlias']);
 });
+
+// A parameter's array changed in place is the caller's array, and an array wrapped in a union
+// argument is still the caller's to use: the kind is shared.
+const PASSED_ON = `
+function removeFirst(items: readonly number[]): number { return (items as number[]).splice(0, 1).length; }
+function g(x: string | string[]): number { return typeof x === 'string' ? 1 : 2; }
+
+export function spliced(): string {
+  const xs = [4, 5, 6];
+  const removed = removeFirst(xs);
+  return removed + ' ' + xs.join(',');
+}
+
+export function wrapped(): string {
+  const xs = ['a'];
+  return String(g(xs) + xs.length);
+}
+`;
+
+test('arrays changed by a callee or wrapped in a union argument match JavaScript', async t => {
+  await compareStrings(t, PASSED_ON, ['spliced', 'wrapped']);
+});

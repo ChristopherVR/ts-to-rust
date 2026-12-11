@@ -65,6 +65,5 @@ test('array unions fail closed where the enum cannot reproduce JavaScript', asyn
   await rejects(t, [
     ['string conversion', "export function f(x: string | string[]): string { return String(x); }", /converting a union with an array member to a string is unsupported/u],
     ['identity of two unions', "export function f(x: string | string[], y: string | string[]): boolean { return x === y; }", /unsupported operand types for ===/u],
-    ['an array used after it is wrapped', "function g(x: string | string[]): number { return typeof x === 'string' ? 1 : 2; }\nexport function f(): number { const xs = ['a']; return g(xs) + xs.length; }", /cannot be used afterwards/u],
   ]);
 });

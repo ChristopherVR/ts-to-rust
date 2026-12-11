@@ -96,7 +96,6 @@ test('splice, filled arrays, || and Object.entries match JavaScript', async t =>
 
 test('array changes outside the exact forms fail at conversion', async t => {
   await rejects(t, [
-    ['splice of a borrowed array', "export function f(items: readonly number[]): number { return (items as number[]).splice(0, 1).length; }\n", /splice/u],
     ['holes read', "export function f(): number { const items: number[] = new Array(3); return items.length; }\n", /unsupported/u],
     ['fill loop that skips', "export function f(): number { const items: number[] = new Array(3); for (let i = 0; i < 3; i++) { if (i === 1) continue; items[i] = i; } return items.length; }\n", /unsupported/u],
   ]);
