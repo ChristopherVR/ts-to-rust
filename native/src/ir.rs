@@ -1354,8 +1354,9 @@ printable!(Math {
     Sin => "sin", Cos => "cos", Tan => "tan", Asin => "asin", Acos => "acos", Atan => "atan",
     Sinh => "sinh", Cosh => "cosh", Tanh => "tanh", Asinh => "asinh", Acosh => "acosh", Atanh => "atanh",
     Exp => "exp", Expm1 => "expm1", Log => "log", Log1p => "log1p", Log2 => "log2", Log10 => "log10",
+    Cbrt => "cbrt", Clz32 => "clz32", Fround => "fround",
 });
-printable!(MathCall { Atan2 => "atan2", Hypot => "hypot", Random => "random" });
+printable!(MathCall { Atan2 => "atan2", Hypot => "hypot", Random => "random", Imul => "imul" });
 
 impl Math {
     /// The helper fragments (`native/src/math_ops.rs`) of a function computed as V8 does, or
@@ -1386,6 +1387,9 @@ impl Math {
             Self::Log1p => &["math_words", "math_log1p"],
             Self::Log2 => &["math_words", "math_log2"],
             Self::Log10 => &["math_words", "math_log", "math_log10"],
+            Self::Cbrt => &["math_words", "math_cbrt"],
+            Self::Clz32 => &["math_uint32", "math_clz32"],
+            Self::Fround => &["math_fround"],
         })
     }
 }
@@ -1396,6 +1400,7 @@ impl MathCall {
             Self::Atan2 => &["math_words", "math_atan", "math_atan2"],
             Self::Hypot => &["math_hypot"],
             Self::Random => &["math_random"],
+            Self::Imul => &["math_uint32", "math_imul"],
         }
     }
 }

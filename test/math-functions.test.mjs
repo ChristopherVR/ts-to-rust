@@ -70,18 +70,30 @@ export function powers(): string {
 // A Math function as a function-typed parameter's default.
 function apply(x: number, f: (value: number) => number = Math.sin): number { return f(x); }
 
+// Math.cbrt is V8's FreeBSD port; imul, clz32 and fround are exact integer and float32 conversions.
+export function integers(): string {
+  const xs = [...args(), 4294967295, 4294967296, 2147483648, -2147483649, 1e10, -1e10, 2 ** 53, -(2 ** 53), 3.4028235677973366e38,
+    3.4028234663852886e38, 1.401298464324817e-45, 7e-46, 0.1, 16777217, 1e-40, 27, -8, 1000];
+  const out: number[] = [];
+  for (let i = 0; i < xs.length; i++) {
+    const x = xs[i]!;
+    out.push(Math.cbrt(x), Math.clz32(x), Math.fround(x), Math.imul(x, xs[(i * 13 + 5) % xs.length]!), Math.imul(x, 0x7fffffff));
+  }
+  return show(out);
+}
+
 export function defaults(): string {
   return show([apply(1), apply(2, (v: number) => Math.cos(v)), apply(0.5, (v: number) => Math.log2(v))]);
 }
 `;
 
 test('Math functions match V8 bit for bit', async t => {
-  await compareStrings(t, SOURCE, ['trigonometry', 'hyperbolic', 'exponentials', 'pairs', 'powers', 'defaults']);
+  await compareStrings(t, SOURCE, ['trigonometry', 'hyperbolic', 'exponentials', 'pairs', 'powers', 'integers', 'defaults']);
 });
 
 test('Math functions outside the supported set fail at conversion', async t => {
   await rejects(t, [
-    ['cube root', 'export function f(x: number): number { return Math.cbrt(x); }\n', /unsupported call/u],
+    ['imul of one argument', '// @ts-expect-error\nexport function f(x: number): number { return Math.imul(x); }\n', /unsupported call/u],
     ['atan2 of one argument', '// @ts-expect-error\nexport function f(x: number): number { return Math.atan2(x); }\n', /unsupported call/u],
     ['hypot of a spread', 'export function f(xs: number[]): number { return Math.hypot(...xs); }\n', /unsupported expression: SpreadElement/u],
     ['sin of a string', '// @ts-expect-error\nexport function f(x: string): number { return Math.sin(x); }\n', /unsupported call/u],

@@ -6444,6 +6444,8 @@ impl<'m> Emitter<'m> {
                 let args = match name {
                     MathCall::Atan2 if args.len() == 2 => args.join(", "),
                     MathCall::Atan2 => return invalid("Math.atan2 takes two numbers"),
+                    MathCall::Imul if args.len() == 2 => args.join(", "),
+                    MathCall::Imul => return invalid("Math.imul takes two numbers"),
                     // The array evaluates each argument once, left to right.
                     MathCall::Hypot => format!("&[{}]", args.join(", ")),
                     MathCall::Random if args.is_empty() => String::new(),

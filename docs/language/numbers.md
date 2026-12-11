@@ -35,11 +35,11 @@ Such results can differ between C libraries, and so between platforms, in the la
 | Constants | `Math.PI`, `Math.E` and the other `Math` constants | Literals. |
 | Exact | `abs`, `ceil`, `floor`, `sqrt`, `trunc`, `round`, `sign` | JavaScript-compatible `round`; `sign` keeps the sign of zero. |
 | Extrema | `min`, `max` (variadic) | JavaScript NaN and signed-zero behaviour, also over a spread number array (`Math.min(...xs)`, `Infinity` when it is empty). |
-| Transcendental | `sin`, `cos`, `tan`, `asin`, `acos`, `atan`, `atan2`, `sinh`, `cosh`, `tanh`, `asinh`, `acosh`, `atanh`, `exp`, `expm1`, `log`, `log1p`, `log2`, `log10`, `hypot` (variadic) | V8's results bit for bit (see below). |
+| Transcendental | `sin`, `cos`, `tan`, `asin`, `acos`, `atan`, `atan2`, `sinh`, `cosh`, `tanh`, `asinh`, `acosh`, `atanh`, `exp`, `expm1`, `log`, `log1p`, `log2`, `log10`, `cbrt`, `hypot` (variadic) | V8's results bit for bit (see below). |
+| Integer and float32 | `imul`, `clz32`, `fround` | ToUint32 operands (`imul` multiplies modulo 2^32 as a signed 32-bit integer); `fround` rounds to the nearest single-precision value, ties to even. |
 | Random | `random` | V8's xorshift128+ generator (see below). |
-| Not yet supported | `cbrt`, `imul`, `fround`, `clz32` | Fail at conversion. |
 
-**Transcendental functions.** The embedded `__tsr_math_ops` runtime ports V8 13.6's fdlibm code (`src/base/ieee754.cc`, including its `exp(1) === Math.E` special case) and its `Math.hypot` builtin (infinities before NaN, then a compensated sum of squares scaled by the largest magnitude). Only the functions a program calls are emitted.
+**Transcendental functions.** The embedded `__tsr_math_ops` runtime ports V8 13.6's fdlibm code (`src/base/ieee754.cc`, including its `exp(1) === Math.E` special case, and FreeBSD's `cbrt` that V8 uses) and its `Math.hypot` builtin (infinities before NaN, then a compensated sum of squares scaled by the largest magnitude). Only the functions a program calls are emitted.
 
 **`Math.random()`** is V8's xorshift128+ generator with its 53-bit conversion to a double in [0, 1). Its seed comes from the standard library's randomly keyed hasher and the clock, once per thread, so the sequence differs from Node's as it does between Node runs. Module data that calls it at load time still fails at conversion.
 

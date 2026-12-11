@@ -1418,6 +1418,75 @@ mod __tsr_math_ops {
     }
     // @end-helper
 
+    // @helper math_cbrt
+    /// `Math.cbrt`: V8's port of FreeBSD's s_cbrt.c (src/base/ieee754.cc).
+    pub(super) fn cbrt(x: f64) -> f64 {
+        const B1: u32 = 715094163;
+        const B2: u32 = 696219795;
+        let p0 = f64::from_bits(0x3ffe03e60f61e692);
+        let p1 = f64::from_bits(0xbffe28e092f02420);
+        let p2 = f64::from_bits(0x3ff9f1604a49d6c2);
+        let p3 = f64::from_bits(0xbfe844cbbee751d9);
+        let p4 = f64::from_bits(0x3fc2b000d4e4edd7);
+        let mut hx = high(x) as u32;
+        let lx = low(x);
+        let sign = hx & 0x80000000;
+        hx ^= sign;
+        if hx >= 0x7ff00000 {
+            return x + x;
+        }
+        let mut t: f64;
+        if hx < 0x00100000 {
+            if (hx | lx) == 0 {
+                return x;
+            }
+            t = words(0x43500000, 0);
+            t *= x;
+            let high_t = high(t) as u32;
+            t = words((sign | ((high_t & 0x7fffffff) / 3 + B2)) as i32, 0);
+        } else {
+            t = words((sign | (hx / 3 + B1)) as i32, 0);
+        }
+        let mut r = (t * t) * (t / x);
+        t = t * ((p0 + r * (p1 + r * p2)) + ((r * r) * r) * (p3 + r * p4));
+        t = f64::from_bits((t.to_bits().wrapping_add(0x80000000)) & 0xffffffffc0000000);
+        let s = t * t;
+        r = x / s;
+        let w = t + t;
+        r = (r - t) / (w + r);
+        t + t * r
+    }
+    // @end-helper
+
+    // @helper math_uint32
+    /// ECMAScript ToUint32.
+    fn uint32(x: f64) -> u32 {
+        if !x.is_finite() {
+            return 0;
+        }
+        x.trunc().rem_euclid(4294967296.0) as u32
+    }
+    // @end-helper
+
+    // @helper math_clz32
+    pub(super) fn clz32(x: f64) -> f64 {
+        f64::from(uint32(x).leading_zeros())
+    }
+    // @end-helper
+
+    // @helper math_imul
+    pub(super) fn imul(a: f64, b: f64) -> f64 {
+        f64::from((uint32(a) as i32).wrapping_mul(uint32(b) as i32))
+    }
+    // @end-helper
+
+    // @helper math_fround
+    /// `Math.fround`: the nearest single-precision value (ties to even), as a double.
+    pub(super) fn fround(x: f64) -> f64 {
+        f64::from(x as f32)
+    }
+    // @end-helper
+
     // @helper math_random
     // Math.random as V8 13.6 computes it (src/numbers/math-random.cc): xorshift128+, whose
     // new first state word's high 53 bits divided by 2**53 give a double in [0, 1). V8 seeds
