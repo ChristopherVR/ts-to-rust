@@ -227,7 +227,7 @@ impl<'a> Effects<'a> {
                     self.fatal = true;
                     self.throws = true;
                 }
-                Stmt::Assign { name, value, .. } | Stmt::FieldSet { name, value, .. } => {
+                Stmt::Assign { name, value, .. } => {
                     self.names.insert(name);
                     self.assigned.insert(name);
                     self.expression(value);

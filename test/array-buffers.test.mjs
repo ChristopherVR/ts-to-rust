@@ -15,6 +15,6 @@ test('ArrayBuffer sharing the compiled code cannot reproduce fails closed', asyn
     ['a view of a buffer used again', 'export function f(): number { const b = new ArrayBuffer(2); const u = [new Uint8Array(b)]; return b.byteLength + u.length; }', /cannot be used afterwards/u],
     ['a DataView write through a window', 'export function f(): number { const b = new Uint8Array(4); new DataView(b.buffer, 1, 2).setUint8(0, 1); return b[1] ?? 0; }', /writes through a window of the bytes are unsupported/u],
     ['a window of a borrowed array without its byteOffset', 'export function f(b: Uint8Array): number { return new DataView(b.buffer, 1, 2).getUint8(0); }', /must add its byteOffset/u],
-    ['a view with an offset', 'export function f(): number { const b = new ArrayBuffer(4); return new Uint8Array(b, 1, 2).length; }', /offset and length arguments/u],
+    ['a view with an offset of a buffer used twice', 'export function f(): number { const b = new ArrayBuffer(4); const v = new DataView(b); v.setUint8(1, 7); return new Uint8Array(b, 1, 2)[0] ?? 0; }', /read more than once/u],
   ]);
 });

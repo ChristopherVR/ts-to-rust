@@ -468,7 +468,7 @@ export function f(): number { return structuredClone(new Box()).value; }`, /stru
   const b = new Uint8Array(buffer);
   a[0] = 1;
   return b[0] ?? 0;
-}`, /read more than once/u],
+}`, /cannot change/u],
     ['a crypto key property', `export async function f(k: CryptoKey): Promise<boolean> { return k.extractable; }`, /./u],
     ['bytes an async function shares with its caller', `async function first(data: Uint8Array): Promise<number> {
   await null;

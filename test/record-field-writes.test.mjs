@@ -1,8 +1,9 @@
 import { test } from 'node:test';
 import { compareStrings, rejects } from './support/compare.mjs';
 
-// A record local holding a fresh object literal changes its fields in place (`=`, `op=`, `++`,
-// a literal key or a key typed as a union of field names) before any other use of it.
+// Records whose fields change are objects with identity: `=`, `op=`, `++`, a literal key or a key
+// typed as a union of field names change the one object every reference sees, including a
+// nested record field passed to a function and a fresh literal whose changes are then lost.
 const SOURCE = `
 interface Info { row: number; hidden: boolean; name: string; xf?: number; bold?: boolean; italic?: boolean }
 type Flag = 'bold' | 'italic';
@@ -68,15 +69,37 @@ test('record field writes on fresh record locals match JavaScript', async t => {
   await compareStrings(t, SOURCE, ['main', 'params', 'lent']);
 });
 
-const PREFIX = 'interface P { x: number }\n';
-test('record field writes JavaScript would share fail closed', async t => {
+// Records whose fields change are objects with identity (see shared-records.test.mjs): these
+// share the changed object exactly as JavaScript does.
+const SHARED = `
+interface P { x: number }
+function g(p: P): void { p.x = 1; }
+function stored(p: P): P[] { p.x = 1; return [p]; }
+export class C { m(p: P): number { p.x = 5; return p.x; } }
+export function main(): string {
+  const ps: P[] = [{ x: 0 }];
+  g(ps[0]!);
+  const p: P = { x: 1 };
+  const all = [p];
+  p.x = 2;
+  const h = () => p.x;
+  p.x = 3;
+  const kept = stored(p);
+  const loop: P[] = [];
+  for (let i = 0; i < 2; i++) { p.x = i; loop.push(p); }
+  const q: P = { x: 9 };
+  new C().m(q);
+  return [ps[0]!.x, all[0]!.x, h(), kept[0]!.x, loop[0]!.x, loop[1]!.x, q.x].join(',');
+}
+`;
+
+test('changed records are shared like JavaScript objects', async t => {
+  await compareStrings(t, SHARED, ['main']);
+});
+
+// A discriminated union flattened into one record cannot change (see records.md).
+test('union record field writes fail closed', async t => {
   await rejects(t, [
-    ['a changed parameter stored', 'export function f(p: P): P[] { p.x = 1; return [p]; }', /can only have its fields read and written/u],
-    ['a changed parameter of a method', 'export class C { m(p: P): number { p.x = 1; return p.x; } }', /a record parameter cannot change/u],
-    ['a record element passed to be changed', 'function g(p: P): void { p.x = 1; }\nexport function f(ps: P[]): number { g(ps[0]!); return ps[0]!.x; }', /needs a record local/u],
-    ['a used copy before a write', 'export function f(): number { const p: P = { x: 1 }; const all = [p]; p.x = 2; return all.length; }', /before its last change/u],
-    ['a closure', 'export function f(): number { const p: P = { x: 1 }; const g = () => p.x; p.x = 2; return g(); }', /closure/u],
-    ['a non-literal record', 'function g(): P { return { x: 1 }; }\nexport function f(): number { const p = g(); p.x = 2; return p.x; }', /fresh object literal/u],
-    ['a use in a loop that writes', 'export function f(): number { const p: P = { x: 1 }; const all: P[] = []; for (let i = 0; i < 2; i++) { p.x = i; all.push(p); } return all.length; }', /in a loop/u],
-  ], PREFIX);
+    ['a narrowed variant write', "type U = { kind: 'a'; x: number } | { kind: 'b'; y: number };\nexport function f(): number { const p: U = { kind: 'a', x: 1 }; if (p.kind === 'a') p.x = 2; return p.kind === 'a' ? p.x : 0; }", /./u],
+  ]);
 });

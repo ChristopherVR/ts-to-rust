@@ -847,13 +847,8 @@ impl<'m> Emitter<'m> {
                 for (index, parameter) in params.iter().enumerate() {
                     let borrowed = (parameter.ty.is_composite() || parameter.ty.is_class())
                         && parameter.default.is_none();
-                    if parameter.mutable
-                        && (!(parameter.ty.is_collection() || parameter.ty.record_name().is_some())
-                            || !borrowed)
-                    {
-                        return invalid(
-                            "only array, dictionary and record parameters can be changed",
-                        );
+                    if parameter.mutable && (!parameter.ty.is_collection() || !borrowed) {
+                        return invalid("only array and dictionary parameters can be changed");
                     }
                     self.bind_local(
                         &mut scope,
@@ -1506,43 +1501,6 @@ impl<'m> Emitter<'m> {
                     self.line(depth, &format!("{name} = {call};"));
                 } else {
                     self.line(depth, &format!("{name} {op} {expr};"));
-                }
-            }
-            Stmt::FieldSet {
-                name,
-                field,
-                op,
-                value,
-            } => {
-                let Some(binding) = scope
-                    .get(name)
-                    .filter(|binding| binding.mutable && binding.ty.record_name().is_some())
-                else {
-                    return invalid(format!(
-                        "a field write requires a mutable record local: {name}"
-                    ));
-                };
-                let (ty, emitted) = self.field(binding.ty, field)?;
-                let emitted = emitted.to_owned();
-                let place = format!("{}.{emitted}", self.emitted_name(name, scope));
-                if *op == Assign::Add && ty == Scalar::Text {
-                    let expr = self
-                        .expression(value, scope)?
-                        .expect(Scalar::Text, "string append")?;
-                    self.line(depth, &format!("{place}.extend({expr});"));
-                    return Ok(());
-                }
-                if *op != Assign::Set && ty != Scalar::F64 {
-                    return invalid("compound arithmetic assignment requires a number");
-                }
-                let expr = self.owned_value(value, scope)?.expect(ty, "field value")?;
-                if let Some(binary) = op.binary().filter(|binary| binary.is_bitwise()) {
-                    let temp = self.fresh_local_name("__tsr_value", scope);
-                    let call = self.integer_call(binary, &place, &temp);
-                    self.line(depth, &format!("let {temp} = {expr};"));
-                    self.line(depth, &format!("{place} = {call};"));
-                } else {
-                    self.line(depth, &format!("{place} {op} {expr};"));
                 }
             }
             Stmt::Return { value } => {
@@ -3419,45 +3377,6 @@ impl<'m> Emitter<'m> {
                 fallible: false,
             },
         ))
-    }
-
-    /// A record lent to a function that changes it, other than a local: a fresh record literal
-    /// (the changes are lost with it, as in JavaScript), or a record field `r.a.b` of a mutable
-    /// record local, changed in place.
-    fn lent_record(&self, arg: &Expr, ty: Scalar, scope: &Scopes) -> Result<Option<String>> {
-        match arg {
-            Expr::RecordLiteral { ty: literal, .. } if *literal == ty => {
-                Ok(Some(format!("&mut {}", self.expression(arg, scope)?.rust)))
-            }
-            Expr::Field { .. } => {
-                let mut path = Vec::new();
-                let mut at = arg;
-                while let Expr::Field { input, name } = at {
-                    path.push(name);
-                    at = input;
-                }
-                let Expr::Variable { name } = at else {
-                    return invalid("a changed record field must be read from a local");
-                };
-                let Some(local) = scope.get(name).filter(|local| local.mutable) else {
-                    return invalid(
-                        "a changed record field must be read from a mutable record local",
-                    );
-                };
-                let mut place = self.emitted_name(name, scope).to_owned();
-                let mut current = local.ty;
-                for field in path.iter().rev() {
-                    let (field_ty, emitted) = self.field(current, field)?;
-                    place = format!("{place}.{emitted}");
-                    current = field_ty;
-                }
-                if current != ty {
-                    return invalid(format!("a changed record field must have type {ty}"));
-                }
-                Ok(Some(format!("&mut {place}")))
-            }
-            _ => Ok(None),
-        }
     }
 
     /// An argument for a parameter of a function value, passed as a function parameter is.
@@ -6038,36 +5957,22 @@ impl<'m> Emitter<'m> {
                 name,
                 delta,
                 prefix,
-                field,
             } => {
                 let Some(local) = scope.get(name) else {
                     return invalid(format!("unknown local {name:?}"));
                 };
-                let name = match field {
-                    Some(field) => {
-                        let (ty, emitted) = self.field(local.ty, field)?;
-                        if ty != Scalar::F64 || !local.mutable {
-                            return invalid(
-                                "increment requires a number field of a mutable record",
-                            );
-                        }
-                        format!("{}.{emitted}", self.emitted_name(name, scope))
-                    }
-                    None => {
-                        if local.ty != Scalar::F64
-                            || !local.mutable
-                            || local.borrowed
-                            || scope.int(name).is_some()
-                        {
-                            return invalid("increment requires a mutable number local");
-                        }
-                        self.emitted_name(name, scope).to_owned()
-                    }
-                };
+                if local.ty != Scalar::F64
+                    || !local.mutable
+                    || local.borrowed
+                    || scope.int(name).is_some()
+                {
+                    return invalid("increment requires a mutable number local");
+                }
                 if delta.abs() != 1.0 {
                     return invalid("increment step must be 1 or -1");
                 }
                 self.require_helpers(&["increment"]);
+                let name = self.emitted_name(name, scope);
                 (
                     Scalar::F64,
                     format!(
@@ -6458,12 +6363,6 @@ impl<'m> Emitter<'m> {
                                 None => param.ty,
                             };
                             return self.function_argument(arg, ty, fallible, scope);
-                        }
-                        if param.mutable
-                            && param.ty.record_name().is_some()
-                            && let Some(lent) = self.lent_record(arg, param.ty, scope)?
-                        {
-                            return Ok(lent);
                         }
                         if param.mutable {
                             // Shared with the callee, which changes it in place.
@@ -7560,11 +7459,7 @@ fn loop_control(body: &[Stmt], target: fn(&Stmt) -> bool) -> bool {
 /// loop control or return (a do...while condition that assigns lowers to such an update).
 fn plain_update(statement: &Stmt) -> bool {
     match statement {
-        Stmt::Assign { .. }
-        | Stmt::FieldSet { .. }
-        | Stmt::Let { .. }
-        | Stmt::Expr { .. }
-        | Stmt::Store { .. } => true,
+        Stmt::Assign { .. } | Stmt::Let { .. } | Stmt::Expr { .. } | Stmt::Store { .. } => true,
         Stmt::If { yes, no, .. } => {
             yes.iter().all(plain_update) && no.iter().flatten().all(plain_update)
         }

@@ -716,14 +716,11 @@ pub(crate) enum Expr {
         op: NumberTest,
         value: Box<Expr>,
     },
-    /// `i++`, `i--`, `++i`, `--i` used as a value, on a mutable number local, or on a number
-    /// `field` of a record local that changes in place.
+    /// `i++`, `i--`, `++i`, `--i` used as a value, on a mutable number local.
     Increment {
         name: String,
         delta: f64,
         prefix: bool,
-        #[serde(default)]
-        field: Option<String>,
     },
     /// `items.slice(start, end)`: a fresh array.
     ArraySlice {
@@ -1340,14 +1337,6 @@ pub(crate) enum Stmt {
     },
     /// `throw value` of an instance of a class extending `Error`.
     ThrowObject {
-        value: Expr,
-    },
-    /// `record.field = value` (or a compound assignment) of a record local the function owns
-    /// and changes in place.
-    FieldSet {
-        name: String,
-        field: String,
-        op: Assign,
         value: Expr,
     },
     /// `target = value` for an object field or a static field.
