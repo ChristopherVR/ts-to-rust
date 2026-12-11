@@ -252,7 +252,7 @@ roundTrip: <?xml version="1.0"?><catalog xmlns:x="urn:x"><book id="b1" x:lang="e
 `);
 });
 
-test('fails closed: Node built-ins, boundary mismatches and late callbacks at run time', async t => {
+test('fails closed: Node built-ins and boundary mismatches at run time; kept callbacks run later', async t => {
   const space = workspace(t, ['counter-kit']);
   space.write('entry.ts', `
 import { readConfig, lie, hold, callHeld } from 'counter-kit';
@@ -265,8 +265,8 @@ export function mismatch(): number {
   return lie() + 1;
 }
 
-// A callback that reassigns a captured local that cannot be a cell (a record) is borrowed for
-// the call only.
+// A callback that reassigns a captured record: the record is shared, so the callback is owned
+// and the package may call it after hold returns, as in Node.
 interface Calls { count: number }
 export function late(): number {
   let calls: Calls = { count: 0 };
@@ -289,7 +289,7 @@ export function kept(): number {
   assert.equal(output, [
     "builtin: <Error: Node.js built-in module 'fs' is not available in interop mode (fs.readFileSync)>",
     'mismatch: <TypeError: interop boundary: the result of counter-kit.lie must be a number, got a string>',
-    'late: <TypeError: a Rust callback passed to counter-kit.hold was called after that call returned>',
+    'late: 1',
     'kept: 7',
     '',
   ].join('\n'));
