@@ -56,6 +56,6 @@ test('nested functions that change their parameters fail closed', t => {
   const xs: number[] = [];
   fns[0]!(xs);
   return xs.length;
-}`, /unsupported function type: \(list: number\[\]\) => void/u],
+}`, /a closure for a function type whose functions change a parameter is unsupported/u],
   ]);
 });
