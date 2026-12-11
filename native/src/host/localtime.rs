@@ -15,8 +15,8 @@ pub mod __tsr_host_localtime {
     #![allow(dead_code)]
 
     use super::__tsr_date::{
-        days_from_civil, integer, make_date, make_day, make_time, time_clip, time_within_day,
-        year_month_day,
+        MONTHS, WEEKDAYS, days_from_civil, format_year, integer, make_date, make_day, make_time,
+        time_clip, time_within_day, year_month_day,
     };
     use ::std::string::String;
     use ::std::sync::OnceLock;
@@ -215,7 +215,7 @@ pub mod __tsr_host_localtime {
     }
 
     /// V8's SetLocalDateValue: UTC(t) of a local time value, clipped.
-    fn utc(time: f64) -> f64 {
+    pub fn utc(time: f64) -> f64 {
         if time.is_nan() || !(-MAX_LOCAL..=MAX_LOCAL).contains(&time) {
             return f64::NAN;
         }
@@ -247,6 +247,9 @@ pub mod __tsr_host_localtime {
 
     pub fn full_year(time: f64) -> f64 {
         fields(time)[0]
+    }
+    pub fn year(time: f64) -> f64 {
+        full_year(time) - 1900.0
     }
     pub fn month(time: f64) -> f64 {
         fields(time)[1]
@@ -283,16 +286,24 @@ pub mod __tsr_host_localtime {
     /// 1900 to 1999.
     pub fn make_local(args: &[f64]) -> f64 {
         let arg = |index: usize, default: f64| args.get(index).copied().unwrap_or(default);
-        let mut year = arg(0, f64::NAN);
-        if !year.is_nan() {
-            let y = integer(year);
-            if (0.0..=99.0).contains(&y) {
-                year = 1900.0 + y;
-            }
-        }
+        let year = legacy_year(arg(0, f64::NAN));
         let day = make_day(year, arg(1, 0.0), arg(2, 1.0));
         let time = make_time(arg(3, 0.0), arg(4, 0.0), arg(5, 0.0), arg(6, 0.0));
         utc(make_date(day, time))
+    }
+
+    fn legacy_year(year: f64) -> f64 {
+        if !year.is_nan() {
+            let y = integer(year);
+            if (0.0..=99.0).contains(&y) {
+                return 1900.0 + y;
+            }
+        }
+        year
+    }
+
+    pub fn set_year(time: f64, year: f64) -> f64 {
+        set_full_year(time, &[legacy_year(year)])
     }
 
     /// `setFullYear(year, month?, date?)`: an invalid date counts as +0.
@@ -369,23 +380,13 @@ pub mod __tsr_host_localtime {
         set_clock(time, 3, args)
     }
 
-    const WEEKDAYS: [&str; 7] = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
-    const MONTHS: [&str; 12] = [
-        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
-    ];
-
     /// `toDateString()`: `Mon Jul 01 2024`, or `Invalid Date`.
     pub fn to_date_string(time: f64) -> Vec<u16> {
         let [year, month, date, .., weekday] = fields(time);
         if year.is_nan() {
             return "Invalid Date".encode_utf16().collect();
         }
-        let year = year as i64;
-        let year = if year < 0 {
-            ::std::format!("{year:05}")
-        } else {
-            ::std::format!("{year:04}")
-        };
+        let year = format_year(year as i64);
         ::std::format!(
             "{} {} {:02} {year}",
             WEEKDAYS[weekday as usize],

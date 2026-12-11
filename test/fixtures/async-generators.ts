@@ -39,6 +39,26 @@ export async function forAwaitGenerator(): Promise<string> {
   return log.lines.join('|');
 }
 
+async function* characters(text: string): AsyncGenerator<string> {
+  yield* text;
+}
+
+export async function forAwaitStrings(): Promise<string> {
+  const log = new Log();
+  tick(log, 'other', 12);
+  for await (const ch of 'a🚀b') log.write(ch + ch.length);
+  for await (const ch of characters('x🚀y')) log.write(ch + ch.length);
+  return log.lines.join('|');
+}
+
+export async function forAwaitEntries(): Promise<string> {
+  const log = new Log();
+  tick(log, 'other', 6);
+  const xs = ['a', 'b'];
+  for await (const [index, value] of xs.entries()) log.write(index + value);
+  return log.lines.join('|');
+}
+
 export async function forAwaitBreak(): Promise<string> {
   const log = new Log();
   tick(log, 'other', 10);

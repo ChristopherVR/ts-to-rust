@@ -87,8 +87,8 @@ The other `Math` functions do not use the C library: they are ports of V8's own 
 | Constants | `Math.PI`, `Math.E` and the other `Math` constants | Literals. |
 | Exact | `abs`, `ceil`, `floor`, `sqrt`, `trunc`, `round`, `sign` | JavaScript-compatible `round`; `sign` keeps the sign of zero. |
 | Extrema | `min`, `max` (variadic) | JavaScript NaN and signed-zero behaviour, also over a spread number array (`Math.min(...xs)`, `Infinity` when it is empty). |
-| Transcendental | `sin`, `cos`, `tan`, `asin`, `acos`, `atan`, `atan2`, `sinh`, `cosh`, `tanh`, `asinh`, `acosh`, `atanh`, `exp`, `expm1`, `log`, `log1p`, `log2`, `log10`, `cbrt`, `hypot` (variadic) | V8's results bit for bit (see below). |
-| Integer and float32 | `imul`, `clz32`, `fround` | ToUint32 operands (`imul` multiplies modulo 2^32 as a signed 32-bit integer); `fround` rounds to the nearest single-precision value, ties to even. |
+| Transcendental | `sin`, `cos`, `tan`, `asin`, `acos`, `atan`, `atan2`, `sinh`, `cosh`, `tanh`, `asinh`, `acosh`, `atanh`, `exp`, `expm1`, `log`, `log1p`, `log2`, `log10`, `cbrt`, `hypot` (variadic or a single spread number array, `Math.hypot(...xs)`) | V8's results bit for bit (see below). |
+| Integer and floating-point conversions | `imul`, `clz32`, `fround`, `f16round` | `imul` and `clz32` use ToUint32 operands. `imul` multiplies modulo 2^32 and returns a signed 32-bit integer. `fround` and `f16round` round to binary32 and binary16 respectively, ties to even. TypeScript must include the `esnext.float16` library for `f16round`. |
 | Random | `random` | V8's xorshift128+ generator (see below). |
 
 **Transcendental functions.** The embedded `__tsr_math_ops` runtime ports V8 13.6's fdlibm code (`src/base/ieee754.cc`, including its `exp(1) === Math.E` special case, and FreeBSD's `cbrt` that V8 uses) and its `Math.hypot` builtin (infinities before NaN, then a compensated sum of squares scaled by the largest magnitude). Only the functions a program calls are emitted.

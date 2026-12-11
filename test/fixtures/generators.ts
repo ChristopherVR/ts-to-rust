@@ -254,6 +254,14 @@ export function sets(): string {
   return [...unique].join(',');
 }
 
+function* characters(text: string): Generator<string> {
+  yield* text;
+}
+
+export function stringDelegation(): string {
+  return [...characters('a🚀b')].join('|');
+}
+
 function* strings(text: string): Generator<string> {
   for (const part of text.split(',')) {
     if (part) yield part.toUpperCase();

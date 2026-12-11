@@ -215,10 +215,19 @@ export function createGeneratorLowering(ctx) {
     return ctx.coerce(awaited, result, node.expression);
   }
 
+  // String iterators advance by code point. Strings are immutable, so the same array
+  // adapter can represent them across suspension points without observing a stale copy.
+  function stringIteratorInput(value) {
+    return value.type === 'text'
+      ? { type: 'array<text>', ir: { kind: 'textop', op: 'codepoints', input: value.ir, args: [] } }
+      : value;
+  }
+
   // What `for await` iterates, as an async iterator: an async iterator itself, or an array or
   // sync iterator of values or promises (an async-from-sync iterator, whose values are
   // awaited). An array is copied when the loop starts, exact only while nothing can change it.
   function asyncIterable(value, node) {
+    value = stringIteratorInput(value);
     const parts = generatorParts(value.type);
     if (parts?.async) return value;
     const element = ctx.elementOf(value.type) ?? parts?.yields;
@@ -231,7 +240,7 @@ export function createGeneratorLowering(ctx) {
   // The iterator (or array) a `yield*` delegates to.
   function delegated(node, locals) {
     const { yields, returns, sent, async } = bodyType(node);
-    const input = ctx.owned(ctx.expression(node.expression, locals), node.expression);
+    const input = stringIteratorInput(ctx.owned(ctx.expression(node.expression, locals), node.expression));
     // In an async generator, an array or sync iterator goes through an async-from-sync
     // iterator, which awaits each value: of values or of promises of them.
     const awaited = type => async && promisedOf(type ?? '') || type;

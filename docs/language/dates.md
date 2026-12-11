@@ -16,13 +16,15 @@ title: Dates
 - `getTime()`/`valueOf()` and the `getUTC*` getters.
 - `setTime` and the `setUTC*` setters, with their optional arguments and NaN rules.
 - `toISOString()`: extended `±YYYYYY` years; an invalid date is a RangeError, a panic here.
+- `toUTCString()` and its legacy alias `toGMTString()` produce strings such as `Mon, 01 Jul 2024 00:00:00 GMT`, or `Invalid Date`.
+- A `Date` in a condition is always truthy, including an invalid date. The condition still evaluates its receiver.
 - `<`, `<=`, `>`, `>=` of Dates. The right operand must be free of side effects, since JavaScript reads both time values after evaluating both sides.
 
 ## Parsing
 
 `Date.parse` and `new Date(text)` read the ISO Date Time String Format exactly as V8's ES5 parser does: `YYYY`, `YYYY-MM`, `YYYY-MM-DD`, `±YYYYYY`, `T` or `t`, `HH:mm`, seconds, any number of fraction digits of which V8 keeps the first three significant ones, `24:00`, `Z`, `±HH:mm` and `±HHmm`. A malformed time or offset is NaN.
 
-A date-time without an offset is local time, and other strings go to V8's legacy parser, so both panic at run time rather than guess.
+Date-only strings such as `2024-03-10` refer to midnight UTC. A date-time without an offset, such as `2024-03-10T02:30`, uses the host time zone and the same daylight saving rules as the local constructor. A year like `0001` stays year 1. Parsing a string includes the time zone dependencies listed below in the generated Cargo dependencies. Inputs that would require V8's legacy parser still panic at run time.
 
 ## Local time
 
@@ -32,6 +34,7 @@ The local-time operations read the host's time zone when the program runs, as No
 - the getters `getFullYear`, `getMonth`, `getDate`, `getDay`, `getHours`, `getMinutes`, `getSeconds`, `getMilliseconds` and `getTimezoneOffset` (whole minutes, truncated, as V8 gives them for offsets with seconds);
 - the setters `setFullYear`, `setMonth`, `setDate`, `setHours`, `setMinutes`, `setSeconds` and `setMilliseconds`, with their optional arguments and NaN rules;
 - `toDateString()` (`Mon Jul 01 2024`, or `Invalid Date`).
+- The legacy methods `getYear()` (local year minus 1900) and `setYear(year)` (years 0 through 99 mean 1900 through 1999). TypeScript's standard library omits these methods and `toGMTString()`, so typed callers need declarations for them.
 
 A UTC time becomes local time with the zone's offset at that instant. A local time becomes UTC with the offset in effect before a transition, as V8 asks ICU for: a time in a gap that daylight saving time skips moves forward (2:30 on the day New York springs forward is 3:30 EDT), and a time that repeats is the first of the two (1:30 on the day it falls back is EDT).
 
@@ -51,8 +54,8 @@ Remaining sources of difference, all in the data rather than the computation:
 - **The system zone on Windows.** ICU picks the IANA zone for a Windows zone by the user's region (Europe/Amsterdam rather than Europe/Berlin for "W. Europe Standard Time" in the Netherlands), `jiff` by CLDR's default territory; the two agree for today's rules but can differ in history.
 - **The system zone on Unix** is found by the name `/etc/localtime` links to; a copied (not linked) file is read as it is.
 
-Not supported (failing at conversion): `Date()`, `toString`, `toTimeString`, `toUTCString`, `toJSON`, the locale methods (they name the zone in the locale's language, or depend on the locale), `getYear`/`setYear`. `Date.parse` and `new Date(text)` of a date-time without an offset (local time) panic.
-
 ## Not supported yet
 
-Dates as module constants, string conversions and truthiness tests of a `Date` (always true). Compile-time evaluation of module data and of [JavaScript packages](../modules/javascript-packages.md#step-2-compile-time-evaluation) rejects `Date`, because it is not deterministic.
+`Date()`, `toString`, `toTimeString`, implicit string conversions and the locale methods rely on localized formatting or time zone names. These and direct `toJSON` calls fail at conversion.
+
+Dates as module constants are unsupported. Compile-time evaluation of module data and of [JavaScript packages](../modules/javascript-packages.md#step-2-compile-time-evaluation) rejects `Date`, because it is not deterministic.

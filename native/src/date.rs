@@ -2,8 +2,8 @@
 #[allow(dead_code, clippy::all, clippy::pedantic)]
 pub mod __tsr_date {
     //! JavaScript `Date` objects as V8 implements them: a shared, mutable time value (ms since
-    //! the epoch, or NaN) behind an `Arc<RwLock<f64>>` handle, compared by identity. Only UTC
-    //! is supported; local-time operations need the host time zone and fail at conversion.
+    //! the epoch, or NaN) behind an `Arc<RwLock<f64>>` handle, compared by identity.
+    //! Local operations use the host time zone in `__tsr_host_localtime`.
 
     pub struct Date(::std::sync::Arc<::std::sync::RwLock<f64>>);
 
@@ -26,9 +26,9 @@ pub mod __tsr_date {
             Self::new(self.time())
         }
 
-        /// `new Date(text)`: the time `Date.parse` gives.
-        pub fn parsed(text: &[u16]) -> Self {
-            Self::new(parse(text))
+        /// Even an invalid Date is an object. Calling this method evaluates the receiver.
+        pub fn is_truthy(&self) -> bool {
+            true
         }
 
         /// `getTime()` and `valueOf()`.
@@ -167,6 +167,20 @@ pub mod __tsr_date {
             self.set_clock(3, &[ms])
         }
 
+        pub fn to_utc_string(&self) -> ::std::vec::Vec<u16> {
+            let [year, month, date, hours, minutes, seconds, _, weekday] = self.fields();
+            if year.is_nan() {
+                return "Invalid Date".encode_utf16().collect();
+            }
+            format!(
+                "{}, {:02} {} {} {:02}:{:02}:{:02} GMT",
+                WEEKDAYS[weekday as usize], date as i64, MONTHS[month as usize],
+                format_year(year as i64), hours as i64, minutes as i64, seconds as i64
+            )
+            .encode_utf16()
+            .collect()
+        }
+
         /// `toISOString()`: a RangeError (a panic here) for an invalid date.
         pub fn to_iso_string(&self) -> ::std::vec::Vec<u16> {
             let [year, month, date, hours, minutes, seconds, ms, _] = self.fields();
@@ -193,6 +207,15 @@ pub mod __tsr_date {
             .encode_utf16()
             .collect()
         }
+    }
+
+    pub const WEEKDAYS: [&str; 7] = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
+    pub const MONTHS: [&str; 12] = [
+        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+    ];
+
+    pub fn format_year(year: i64) -> String {
+        if year < 0 { format!("{year:05}") } else { format!("{year:04}") }
     }
 
     impl ::core::clone::Clone for Date {
@@ -533,25 +556,20 @@ pub mod __tsr_date {
     }
 
     /// `Date.parse(text)` of the ISO formats of the Date Time String Format, as V8 reads them.
-    /// A date-time without an offset is local time and other formats go to V8's legacy
-    /// parser: both are unsupported (a panic here).
-    pub fn parse(text: &[u16]) -> f64 {
+    /// Only date-times without offsets require the host's time zone.
+    pub fn parse(text: &[u16], local_to_utc: fn(f64) -> f64) -> f64 {
         match parse_iso(text) {
-            Ok((fields, Some(offset))) => {
+            Ok((fields, offset)) => {
                 let [year, month, day, hours, minutes, seconds, ms] = fields.map(|field| field as f64);
                 let date = make_date(
                     make_day(year, month - 1.0, day),
                     make_time(hours, minutes, seconds, ms),
-                ) - offset as f64 * 1000.0;
-                if !(-MAX_TIME..=MAX_TIME).contains(&date) {
-                    return f64::NAN;
+                );
+                match offset {
+                    Some(seconds) => time_clip(date - seconds as f64 * 1000.0),
+                    None => local_to_utc(date),
                 }
-                time_clip(date)
             }
-            Ok((_, None)) => ::core::panic!(
-                "unsupported Date string {:?}: a date-time without an offset is local time",
-                String::from_utf16_lossy(text)
-            ),
             Err(Failure::Invalid) => f64::NAN,
             Err(Failure::Legacy) => ::core::panic!(
                 "unsupported Date string {:?}: only the ISO date-time format is supported",

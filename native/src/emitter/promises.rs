@@ -425,8 +425,35 @@ impl Emitter<'_> {
             }
             Expr::PromiseAllTuple { ty, items } => (*ty, self.all_tuple(*ty, items, scope)?),
             Expr::Detached { .. } => return invalid("a callback outside a promise operation"),
-            Expr::QueueMicrotask { callback, tick } => {
-                let callback = self.detached(callback, scope, &[], Scalar::Void)?;
+            Expr::QueueMicrotask {
+                callback,
+                tick,
+                args,
+            } => {
+                let callback = if args.is_empty() {
+                    self.detached(callback, scope, &[], Scalar::Void)?
+                } else {
+                    if !tick {
+                        return invalid("queueMicrotask takes no callback arguments");
+                    }
+                    let mut types = Vec::new();
+                    let mut values = Vec::new();
+                    let mut passed = Vec::new();
+                    let tuple = self.fresh_local_name("__tsr_tick_args", scope);
+                    let call = self.fresh_local_name("__tsr_tick_callback", scope);
+                    for (index, arg) in args.iter().enumerate() {
+                        let ty = self.expression_type(arg, scope)?;
+                        types.push(ty);
+                        values.push(self.owned_result(arg, scope, ty)?);
+                        passed.push(format!("{tuple}.{index}"));
+                    }
+                    let callback = self.detached(callback, scope, &types, Scalar::Void)?;
+                    format!(
+                        "{{ let {call} = {callback}; let {tuple} = ({},); move || {call}({}) }}",
+                        values.join(", "),
+                        passed.join(", ")
+                    )
+                };
                 let name = if *tick {
                     "next_tick"
                 } else {

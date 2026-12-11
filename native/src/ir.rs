@@ -538,8 +538,11 @@ pub(crate) enum DateOp {
     SetUtcSeconds,
     SetUtcMilliseconds,
     ToIsoString,
+    ToUtcString,
     /// `new Date(year, month, ...)` in local time.
     NewLocal,
+    GetYear,
+    SetYear,
     GetFullYear,
     GetMonth,
     GetDate,
@@ -1556,9 +1559,11 @@ pub(crate) enum Expr {
         result: Scalar,
         body: Vec<Stmt>,
     },
-    /// `queueMicrotask(callback)`, or with `tick` `process.nextTick(callback)`.
+    /// `queueMicrotask(callback)`, or with `tick` `process.nextTick(callback, ...args)`.
     QueueMicrotask {
         callback: Box<Expr>,
+        #[serde(default)]
+        args: Vec<Expr>,
         #[serde(default)]
         tick: bool,
     },
@@ -2025,9 +2030,11 @@ printable!(Math {
     Sin => "sin", Cos => "cos", Tan => "tan", Asin => "asin", Acos => "acos", Atan => "atan",
     Sinh => "sinh", Cosh => "cosh", Tanh => "tanh", Asinh => "asinh", Acosh => "acosh", Atanh => "atanh",
     Exp => "exp", Expm1 => "expm1", Log => "log", Log1p => "log1p", Log2 => "log2", Log10 => "log10",
-    Cbrt => "cbrt", Clz32 => "clz32", Fround => "fround",
+    Cbrt => "cbrt", Clz32 => "clz32", Fround => "fround", F16round => "f16round",
 });
-printable!(MathCall { Atan2 => "atan2", Hypot => "hypot", Random => "random", Imul => "imul" });
+printable!(MathCall {
+    Atan2 => "atan2", Hypot => "hypot", HypotSpread => "hypotSpread" as "hypot", Random => "random", Imul => "imul",
+});
 printable!(BigIntOp {
     Text => "text", AsUintN => "asuintn", AsIntN => "asintn", Div => "div", Rem => "rem", Pow => "pow",
     Shl => "shl", Shr => "shr", UnsignedShr => "ushr", FromNumber => "fromnumber", FromText => "fromtext",
@@ -2065,6 +2072,7 @@ impl Math {
             Self::Cbrt => &["math_words", "math_cbrt"],
             Self::Clz32 => &["math_uint32", "math_clz32"],
             Self::Fround => &["math_fround"],
+            Self::F16round => &["math_f16round"],
         })
     }
 }
@@ -2073,7 +2081,7 @@ impl MathCall {
     pub(crate) fn fragments(self) -> &'static [&'static str] {
         match self {
             Self::Atan2 => &["math_words", "math_atan", "math_atan2"],
-            Self::Hypot => &["math_hypot"],
+            Self::Hypot | Self::HypotSpread => &["math_hypot"],
             Self::Random => &["math_random"],
             Self::Imul => &["math_uint32", "math_imul"],
         }

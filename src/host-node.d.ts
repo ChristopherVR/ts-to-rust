@@ -24,7 +24,7 @@ interface NodeProcess {
   getBuiltinModule(id: 'node:url' | 'url'): typeof import('node:url');
   getBuiltinModule(id: string): unknown;
   /** Runs the callback when the current job ends, before promise jobs (see docs/language/async.md). */
-  nextTick(callback: () => void): void;
+  nextTick<Args extends unknown[]>(callback: (...args: NoInfer<Args>) => void, ...args: Args): void;
 }
 declare var process: NodeProcess;
 

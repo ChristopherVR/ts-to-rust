@@ -1179,7 +1179,10 @@ impl<'a> Effects<'a> {
             Expr::DynamicImport {
                 value: Some(value), ..
             } => self.expression(value),
-            Expr::QueueMicrotask { callback, .. } => self.expression(callback),
+            Expr::QueueMicrotask { callback, args, .. } => {
+                self.expression(callback);
+                self.expressions(args);
+            }
             Expr::SetTimeout {
                 callback, delay, ..
             } => {

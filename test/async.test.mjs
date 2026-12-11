@@ -472,7 +472,7 @@ test('async generators and for await match Node', async t => {
   const source = readFileSync(new URL('./fixtures/async-generators.ts', import.meta.url), 'utf8');
   await compare(t, source, ['forAwaitGenerator', 'forAwaitBreak', 'forAwaitArrays', 'manualAsyncNext', 'awaitInside',
     'errorsPropagate', 'rejectedElement', 'syncIteratorOfPromises', 'sendAndReturn', 'returnBeforeStart', 'localAsyncGenerators', 'delegation', 'delegatedReturn', 'delegatedForAwait', 'throwInLoopBody', 'syncDelegation', 'syncDelegationThrow',
-    'forAwaitReturningGenerator', 'handWrittenAsync']);
+    'forAwaitReturningGenerator', 'handWrittenAsync', 'forAwaitStrings', 'forAwaitEntries']);
 });
 
 test('unsupported async forms fail closed', t => {

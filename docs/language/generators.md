@@ -15,7 +15,8 @@ The generator's body is a Rust `async` block, whose state machine is the generat
 
 - `function*` declarations at module level, generator methods of classes (`*walk()`, `*[Symbol.iterator]()`), and generator functions written inside functions: declarations (`function* selected() { ... }`), function expressions (`const g = function* () { ... }`) and anonymous ones called where they are written (`(function* () { ... })()`). See [Copies and sharing](#copies-and-sharing) for what they capture.
 - `yield value` and `yield`, as statements or as values: with `Generator<T, TReturn, TNext>`, `const sent = yield value` is the value `next(value)` sends.
-- `yield* iterator` (delegation: the outer generator's `next(value)`, `return(value)` and `throw(error)` are forwarded to the inner one, and `yield*` evaluates to what it returns) and `yield* array` (an array iterator has neither `return()` nor `throw()`: a return completion leaves at once, and a throw fails with JavaScript's `TypeError`).
+- `yield* iterator` forwards the outer generator's `next(value)`, `return(value)` and `throw(error)` to the inner iterator and evaluates to what it returns.
+- `yield* array` delegates to an array iterator. `yield* text` iterates a string by Unicode code point. Neither iterator has `return()` or `throw()`, so a return completion leaves at once and a throw fails with JavaScript's `TypeError`.
 - `return value;` and `return;`: the generator's last result is `{ value, done: true }`, and later results are `{ value: undefined, done: true }`.
 - A generator that throws fails the `next()` call that ran it and is done afterwards. Calling `next()` on a generator from inside its own body throws `TypeError: Generator is already running`.
 - Since resuming a generator runs code that may throw, every function that calls `next()` (or iterates a generator) returns `Result`.

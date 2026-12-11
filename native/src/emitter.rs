@@ -2009,6 +2009,7 @@ impl<'m> Emitter<'m> {
                                 | DateOp::SetUtcSeconds
                                 | DateOp::SetUtcMilliseconds
                                 | DateOp::SetFullYear
+                                | DateOp::SetYear
                                 | DateOp::SetMonth
                                 | DateOp::SetDate
                                 | DateOp::SetHours
@@ -4366,7 +4367,8 @@ impl<'m> Emitter<'m> {
             D::Now | D::New => 0..=0,
             D::Utc => 0..=7,
             D::NewLocal => 2..=7,
-            D::GetFullYear
+            D::GetYear
+            | D::GetFullYear
             | D::GetMonth
             | D::GetDate
             | D::GetDay
@@ -4376,7 +4378,7 @@ impl<'m> Emitter<'m> {
             | D::GetMilliseconds
             | D::GetTimezoneOffset
             | D::ToDateString => 1..=1,
-            D::SetDate => 2..=2,
+            D::SetDate | D::SetYear => 2..=2,
             D::SetFullYear | D::SetMinutes => 2..=4,
             D::SetMonth | D::SetSeconds => 2..=3,
             D::SetHours => 2..=5,
@@ -4391,7 +4393,8 @@ impl<'m> Emitter<'m> {
             | D::GetUtcMinutes
             | D::GetUtcSeconds
             | D::GetUtcMilliseconds
-            | D::ToIsoString => 1..=1,
+            | D::ToIsoString
+            | D::ToUtcString => 1..=1,
             D::SetTime | D::SetUtcDate | D::SetUtcMilliseconds => 2..=2,
             D::SetUtcFullYear | D::SetUtcMinutes => 2..=4,
             D::SetUtcMonth | D::SetUtcSeconds => 2..=3,
@@ -4407,10 +4410,15 @@ impl<'m> Emitter<'m> {
         Ok(match op {
             D::Now => (Scalar::F64, format!("{module}::now()")),
             D::Utc => (Scalar::F64, format!("{module}::utc(&[{}])", numbers(args)?)),
-            D::Parse => (
-                Scalar::F64,
-                format!("{module}::parse({})", self.text_view(&args[0], scope)?),
-            ),
+            D::Parse | D::NewParse => {
+                let text = self.text_view(&args[0], scope)?;
+                let parsed = format!("{module}::parse({text}, {LOCAL}::utc)");
+                if op == D::NewParse {
+                    (Scalar::date(), format!("{module}::Date::new({parsed})"))
+                } else {
+                    (Scalar::F64, parsed)
+                }
+            }
             D::New => (Scalar::date(), format!("{module}::Date::current()")),
             D::NewLocal => (
                 Scalar::date(),
@@ -4419,7 +4427,8 @@ impl<'m> Emitter<'m> {
                     numbers(args)?
                 ),
             ),
-            D::GetFullYear
+            D::GetYear
+            | D::GetFullYear
             | D::GetMonth
             | D::GetDate
             | D::GetDay
@@ -4434,6 +4443,7 @@ impl<'m> Emitter<'m> {
                     return invalid(format!("Date operation {op:?} needs a Date, got {ty}"));
                 }
                 let (result, function) = match op {
+                    D::GetYear => (Scalar::F64, "year"),
                     D::GetFullYear => (Scalar::F64, "full_year"),
                     D::GetMonth => (Scalar::F64, "month"),
                     D::GetDate => (Scalar::F64, "date"),
@@ -4450,7 +4460,8 @@ impl<'m> Emitter<'m> {
                     format!("{LOCAL}::{function}({module}::Date::time(&{receiver}))"),
                 )
             }
-            D::SetFullYear
+            D::SetYear
+            | D::SetFullYear
             | D::SetMonth
             | D::SetDate
             | D::SetHours
@@ -4462,6 +4473,7 @@ impl<'m> Emitter<'m> {
                     return invalid(format!("Date operation {op:?} needs a Date, got {ty}"));
                 }
                 let function = match op {
+                    D::SetYear => "set_year",
                     D::SetFullYear => "set_full_year",
                     D::SetMonth => "set_month",
                     D::SetDate => "set_date",
@@ -4471,7 +4483,7 @@ impl<'m> Emitter<'m> {
                     _ => "set_milliseconds",
                 };
                 let rest = numbers(&args[1..])?;
-                let rest = if op == D::SetDate {
+                let rest = if matches!(op, D::SetDate | D::SetYear) {
                     rest
                 } else {
                     format!("&[{rest}]")
@@ -4491,13 +4503,6 @@ impl<'m> Emitter<'m> {
                 Scalar::date(),
                 format!("{module}::Date::new({})", numbers(args)?),
             ),
-            D::NewParse => (
-                Scalar::date(),
-                format!(
-                    "{module}::Date::parsed({})",
-                    self.text_view(&args[0], scope)?
-                ),
-            ),
             _ => {
                 let (receiver, ty) = self.receiver(&args[0], scope)?;
                 if ty != Scalar::date() {
@@ -4515,6 +4520,7 @@ impl<'m> Emitter<'m> {
                     D::GetUtcSeconds => (Scalar::F64, "utc_seconds"),
                     D::GetUtcMilliseconds => (Scalar::F64, "utc_milliseconds"),
                     D::ToIsoString => (Scalar::Text, "to_iso_string"),
+                    D::ToUtcString => (Scalar::Text, "to_utc_string"),
                     D::SetTime => (Scalar::F64, "set_time"),
                     D::SetUtcDate => (Scalar::F64, "set_utc_date"),
                     D::SetUtcFullYear => (Scalar::F64, "set_utc_full_year"),
@@ -7715,6 +7721,7 @@ impl<'m> Emitter<'m> {
                 let value = self.expression(value, scope)?;
                 let rust = match value.ty {
                     Scalar::Bool => value.rust,
+                    ty if ty == Scalar::date() => format!("{}.is_truthy()", value.rust),
                     Scalar::F64 => {
                         self.require_helpers(&["truthy"]);
                         format!("self::{}::truthy({})", self.int_module(), value.rust)
@@ -8512,20 +8519,30 @@ impl<'m> Emitter<'m> {
             }
             Expr::WeakCall { op, args, ty } => self.weak_call(*op, args, *ty, scope)?,
             Expr::MathCall { name, args } => {
-                let args = args
-                    .iter()
-                    .map(|arg| {
-                        self.expression(arg, scope)?
-                            .expect(Scalar::F64, "Math argument")
-                    })
-                    .collect::<Result<Vec<_>>>()?;
+                let numbers = || {
+                    args.iter()
+                        .map(|arg| {
+                            self.expression(arg, scope)?
+                                .expect(Scalar::F64, "Math argument")
+                        })
+                        .collect::<Result<Vec<_>>>()
+                };
                 let args = match name {
-                    MathCall::Atan2 if args.len() == 2 => args.join(", "),
+                    MathCall::Atan2 if args.len() == 2 => numbers()?.join(", "),
                     MathCall::Atan2 => return invalid("Math.atan2 takes two numbers"),
-                    MathCall::Imul if args.len() == 2 => args.join(", "),
+                    MathCall::Imul if args.len() == 2 => numbers()?.join(", "),
                     MathCall::Imul => return invalid("Math.imul takes two numbers"),
                     // The array evaluates each argument once, left to right.
-                    MathCall::Hypot => format!("&[{}]", args.join(", ")),
+                    MathCall::Hypot => format!("&[{}]", numbers()?.join(", ")),
+                    MathCall::HypotSpread => {
+                        let [input] = args.as_slice() else {
+                            return invalid("Math.hypot spread takes one number array");
+                        };
+                        if self.expression_type(input, scope)? != Scalar::NumberArray {
+                            return invalid("Math.hypot spread needs a number array");
+                        }
+                        self.array_view(input, scope)?
+                    }
                     MathCall::Random if args.is_empty() => String::new(),
                     MathCall::Random => return invalid("Math.random takes no arguments"),
                 };

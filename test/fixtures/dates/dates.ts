@@ -76,7 +76,9 @@ export function setters(): string {
 }
 
 export function parse(): string {
-  const texts = ['2020', '2020-02', '2020-02-30', '2020-02-31', '2020-01-01T24:00Z',
+  const texts = ['2024-03-10T02:30', '2024-11-03T01:30', '2024-10-06T02:15', '2024-04-07T01:45',
+    '0001-01-01T00:00', '2020-02-29T24:00', '2020-01-02T03:04:05.6789', '+275760-09-13T00:00',
+    '-271821-04-20T00:00', '2020', '2020-02', '2020-02-30', '2020-02-31', '2020-01-01T24:00Z',
     '2020-01-01T24:00:00.001Z', '2020-01-01T10:00Z', '2020-01-01T10:00:00.1Z', '2020-01-01T10:00:00.12345Z',
     '2020-01-01t10:00z', '2020-01-01T10:00:00+05:30', '+002020-01-01', '-000001-01-01T00:00Z',
     '2020-01-01T10:00:60Z', '2020-01-01T10:00:00.Z', '2020-01-01T10:00:00,5Z', '2020-01-01T10Z',
@@ -111,4 +113,14 @@ export function objects(): string {
   const list = [held, new Date(held)];
   list[1]!.setUTCFullYear(2001);
   return `${stamp.bump()},${held.getTime()},${held === stamp.at},${list[0] === held},${list[1]!.getTime()}`;
+}
+
+export function legacy(): string {
+  const out: number[] = [];
+  const d = new Date(NaN);
+  for (const y of [99.5, 0, -0.5, 100, NaN, 2024, -1]) {
+    // @ts-expect-error TypeScript omits the legacy year methods.
+    out.push(d.setYear(y), d.getYear(), d.getTime());
+  }
+  return out.join(',');
 }

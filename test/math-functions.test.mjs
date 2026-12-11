@@ -82,20 +82,38 @@ export function integers(): string {
   return show(out);
 }
 
+function norm(xs: readonly number[]): number { return Math.hypot(...xs); }
+export function spreads(): string {
+  const xs = [3, 4];
+  return show([norm([]), norm(xs), Math.hypot(...xs), norm(SPECIAL), norm([NaN]), norm([1e308, 1e308]),
+    norm([1e-320, 1e-320]), Math.hypot(...args())]);
+}
+
 export function defaults(): string {
   return show([apply(1), apply(2, (v: number) => Math.cos(v)), apply(0.5, (v: number) => Math.log2(v))]);
 }
 `;
 
 test('Math functions match V8 bit for bit', async t => {
-  await compareStrings(t, SOURCE, ['trigonometry', 'hyperbolic', 'exponentials', 'pairs', 'powers', 'integers', 'defaults']);
+  await compareStrings(t, SOURCE, ['trigonometry', 'hyperbolic', 'exponentials', 'pairs', 'powers', 'integers', 'spreads', 'defaults']);
+});
+
+test('Math.f16round matches Node at half-precision boundaries', { skip: !Math.f16round }, async t => {
+  await compareStrings(t, `/// <reference lib="esnext.float16" />
+${SOURCE}
+export function halves(): string {
+  const xs = [...args(), 65504, 65519, 65520, -65520, 2 ** -25, -(2 ** -25), 3 * 2 ** -25,
+    2 ** -14 - 2 ** -25, 1 + 2 ** -11, 1 + 2 ** -11 + 2 ** -52, 1 + 3 * 2 ** -11 - 2 ** -52];
+  return xs.map(x => Object.is(Math.f16round(x), -0) ? '-0' : String(Math.f16round(x))).join(' ');
+}
+`, ['halves']);
 });
 
 test('Math functions outside the supported set fail at conversion', async t => {
   await rejects(t, [
     ['imul of one argument', '// @ts-expect-error\nexport function f(x: number): number { return Math.imul(x); }\n', /unsupported call/u],
     ['atan2 of one argument', '// @ts-expect-error\nexport function f(x: number): number { return Math.atan2(x); }\n', /unsupported call/u],
-    ['hypot of a spread', 'export function f(xs: number[]): number { return Math.hypot(...xs); }\n', /unsupported expression: SpreadElement/u],
+    ['hypot of a nonnumeric spread', '// @ts-expect-error\nexport function f(xs: string[]): number { return Math.hypot(...xs); }\n', /spreads need a number array/u],
     ['sin of a string', '// @ts-expect-error\nexport function f(x: string): number { return Math.sin(x); }\n', /unsupported call/u],
   ]);
 });

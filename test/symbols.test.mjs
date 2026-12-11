@@ -34,6 +34,40 @@ test('symbols match JavaScript', async t => {
   await compareStrings(t, SOURCE, ['descriptions', 'identity', 'registry']);
 });
 
+const KEYS = `
+import { EDGE } from './keys';
+const OTHER = Symbol('edge');
+type Tagged = { label: string } & { [EDGE]?: string, [OTHER]: number };
+export function records(): string {
+  const a: Tagged = { label: 'a', [OTHER]: 7 };
+  const b: Tagged = { ...a, [EDGE]: 'b' };
+  return [a[EDGE] ?? '-', b[EDGE] ?? '-', String(b[OTHER]), JSON.stringify(b)].join('|');
+}
+export function updates(): string {
+  const a = { [EDGE]: 1, [OTHER]: 2, __tsr_symbol_0: 'plain' };
+  const alias = a;
+  alias[EDGE]++;
+  a[OTHER] += 4;
+  return [String(a[EDGE]), String(alias[OTHER]), a.__tsr_symbol_0,
+    String(Object.prototype.hasOwnProperty.call(a, OTHER))].join(':');
+}
+class Box {
+  [EDGE]: number;
+  constructor(n: number) { this[EDGE] = n; }
+  static [EDGE](): number { return 1; }
+  [OTHER](n: number): number { this[EDGE] += n; return this[EDGE]; }
+}
+export function classes(): string {
+  const box = new Box(Box[EDGE]());
+  box[EDGE]++;
+  return String(box[OTHER](3)) + ':' + box[EDGE];
+}
+`;
+
+test('unique symbol properties match JavaScript', async t => {
+  await compareStrings(t, KEYS, ['records', 'updates', 'classes'], { 'keys.ts': "export const EDGE = Symbol('edge');" });
+});
+
 // Well-known symbol members of classes: `[Symbol.toPrimitive]`, `[Symbol.toStringTag]` (a getter or
 // readonly field) and `static [Symbol.hasInstance]`, with JavaScript's ToPrimitive order (hints,
 // `toString`/`valueOf` fallbacks, `[object Tag]`).
@@ -85,6 +119,8 @@ test('well-known symbol members of classes match JavaScript', async t => {
 
 test('symbol features outside the supported subset fail at conversion', async t => {
   await rejects(t, [
+    ['a registry symbol as a computed key', "const KEY = Symbol.for('key'); class A { [KEY] = 1; } export function f(): number { return new A()[KEY]; }",
+      /computed member names are unsupported/u],
     ['a well-known symbol as a value', 'export function f(): string { return String(Symbol.asyncIterator); }',
       /well-known symbol Symbol.asyncIterator is only supported as a class member name/u],
     ['another well-known symbol as a member name', 'class A { static get [Symbol.species]() { return A; } }\nexport function f(): number { return 1; }',

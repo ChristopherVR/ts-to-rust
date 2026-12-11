@@ -11,7 +11,7 @@ test('generators and iteration match Node', async t => {
   await compareStrings(t, source, ['complete', 'breakEarly', 'returnEarly', 'throwInBody', 'continueInBody',
     'throwInGenerator', 'returnThrows', 'bodyThrowWins', 'yieldInFinally', 'delegation', 'delegationBreak', 'manualNext',
     'lazy', 'spread', 'iterables', 'sets', 'earlyReturn', 'probe', 'fields', 'fieldsTooDeep', 'signs', 'evict', 'tags',
-    'firstTag', 'ranges', 'trees', 'liveMembers', 'entries', 'keysValues', 'records']);
+    'firstTag', 'ranges', 'trees', 'liveMembers', 'entries', 'keysValues', 'records', 'stringDelegation']);
 });
 
 // next(value), return values, throw() and return(): each case returns a trace of the events,

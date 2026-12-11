@@ -187,8 +187,8 @@ export function createPromiseLowering(ctx) {
 
   // A composite argument to an async call is copied into its promise: it must be a fresh value
   // or a local nothing changes (JavaScript would share it).
-  function checkAsyncArguments(node, locals) {
-    for (const arg of node.arguments) {
+  function checkAsyncArguments(args, locals) {
+    for (const arg of args) {
       const type = ctx.valueType(ctx.typeAt(arg));
       // An async function owns a copy of its Uint8Array arguments too.
       if (!type || !ctx.isComposite(type) && type !== 'bytes') continue;
@@ -304,17 +304,25 @@ export function createPromiseLowering(ctx) {
     return { kind: 'detached', params: declared, result: returns, body };
   }
 
-  // A resolving function passed as a timer or microtask callback (`setTimeout(resolve, ms)`):
-  // JavaScript calls it with no arguments, which is `resolve()`, so only a promise of `void`
-  // can be resolved this way (TypeScript accepts any function as a timer handler, whatever
-  // value the promise promises). Undefined when the callback is not a resolver.
+  // Timers and microtasks call a resolver without arguments. nextTick can pass a value.
   function resolverValue(node, locals, params, result, adoptAs) {
     const bare = ctx.stripParens(node);
     const local = ts.isIdentifier(bare) && locals.get(checker.getSymbolAtLocation(bare));
     if (!local?.resolver) return undefined;
-    if (params.length || result !== 'void' || adoptAs) fail(bare, 'resolve and reject can only be called, or passed as a timer or microtask callback');
+    if (result !== 'void' || adoptAs) {
+      fail(bare, 'resolve and reject can only be called, or passed as a timer or microtask callback');
+    }
+    const promised = promisedOf(local.type.replace(/^resolver</u, 'promise<'));
+    if (params.length) {
+      if (local.resolver === 'reject' || params.length !== 1 || params[0] !== promised && promisedOf(params[0]) !== promised) {
+        fail(bare, 'process.nextTick needs resolve and a matching value or promise');
+      }
+      const name = '__tsr_tick_value';
+      return { kind: 'detached', params: [{ name, type: params[0] }], result: 'void',
+        body: [{ kind: 'expr', value: { kind: 'settle', name: local.name, reject: false, value: { kind: 'variable', name } } }] };
+    }
     if (local.resolver === 'reject') fail(bare, 'reject passed as a callback rejects with undefined, which is unsupported');
-    if (promisedOf(local.type.replace(/^resolver</u, 'promise<')) !== 'void') {
+    if (promised !== 'void') {
       fail(bare, 'a resolve function passed as a callback resolves with undefined; this needs a Promise<void>');
     }
     return { kind: 'detached', params: [], result: 'void',
@@ -364,7 +372,7 @@ export function createPromiseLowering(ctx) {
             && !(ts.isCallExpression(child.parent) && child.parent.expression === child)
             && !(ts.isCallExpression(child.parent) && child.parent.arguments[0] === child
               && (isGlobalCall(child.parent, 'setTimeout') || isGlobalCall(child.parent, 'setImmediate')
-                || isGlobalCall(child.parent, 'queueMicrotask')))) {
+                || isGlobalCall(child.parent, 'queueMicrotask') || isNextTick(child.parent.expression)))) {
           fail(child, 'resolve and reject can only be called, or passed as a timer or microtask callback');
         }
         ts.forEachChild(child, scan);
@@ -616,7 +624,7 @@ export function createPromiseLowering(ctx) {
     // A host operation (`crypto.subtle.digest(...)`) copies its arguments when called.
     const declaration = checker.getResolvedSignature(node)?.declaration;
     const host = declaration && isDefaultLibrary(declaration.getSourceFile());
-    if (isPromiseType(ctx.typeAt(node)) && !host) checkAsyncArguments(node, locals);
+    if (isPromiseType(ctx.typeAt(node)) && !host) checkAsyncArguments(node.arguments, locals);
     return undefined;
   }
 
@@ -634,12 +642,20 @@ export function createPromiseLowering(ctx) {
         || isGlobalCall(node, 'setImmediate')) {
       return [{ kind: 'expr', value: scheduling(node, locals) }];
     }
-    // `process.nextTick(callback)`: Node.js runs it when the current job ends, before promise
-    // jobs. Extra arguments for the callback are not supported.
+    // Evaluate arguments now, even those ignored by the callback, and deliver them next tick.
     if (ts.isCallExpression(node) && isNextTick(node.expression)) {
-      if (node.arguments.length !== 1) fail(node, 'process.nextTick takes one callback here (pass extra values through a closure)');
-      return [{ kind: 'expr', value: { kind: 'queuemicrotask', tick: true,
-        callback: detached(node.arguments[0], locals, [], 'void', 'a process.nextTick callback') } }];
+      const [fn, ...args] = node.arguments;
+      if (!fn || node.arguments.some(ts.isSpreadElement)) fail(node, 'process.nextTick needs a callback and explicit arguments');
+      checkAsyncArguments(args, locals);
+      const values = args.map(arg => {
+        const value = ctx.owned(ctx.expression(arg, locals), arg);
+        if (!value.ir || ['bytes', 'dataview', 'void'].includes(value.type) || ctx.hasFn(value.type)) {
+          fail(arg, 'unsupported process.nextTick argument');
+        }
+        return value;
+      });
+      const callback = detached(fn, locals, values.map(value => value.type), 'void', 'a process.nextTick callback');
+      return [{ kind: 'expr', value: { kind: 'queuemicrotask', tick: true, callback, args: values.map(value => value.ir) } }];
     }
     if (ts.isAwaitExpression(node) || ts.isCallExpression(node) || ts.isNewExpression(node)) {
       const value = expression(node, locals);

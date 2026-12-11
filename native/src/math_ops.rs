@@ -1487,6 +1487,22 @@ mod __tsr_math_ops {
     }
     // @end-helper
 
+    // @helper math_f16round
+    /// Round directly to binary16. Going through f32 can round twice near a midpoint.
+    pub(super) fn f16round(x: f64) -> f64 {
+        if x.abs() >= 65520.0 {
+            return f64::INFINITY.copysign(x);
+        }
+        if x.is_nan() {
+            return x;
+        }
+        // Ten fraction bits, with a fixed 2^-24 spacing below the first normal (2^-14).
+        let exponent = (x.abs().to_bits() >> 52).max(1023 - 14);
+        let step = f64::from_bits((exponent - 10) << 52);
+        (x / step).round_ties_even() * step
+    }
+    // @end-helper
+
     // @helper math_random
     // Math.random as V8 13.6 computes it (src/numbers/math-random.cc): xorshift128+, whose
     // new first state word's high 53 bits divided by 2**53 give a double in [0, 1). V8 seeds

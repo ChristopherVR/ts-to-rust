@@ -35,7 +35,7 @@ const logical = new Map([[K.AmpersandAmpersandToken, '&&'], [K.BarBarToken, '||'
 const mathMethods = new Set(['floor', 'ceil', 'abs', 'sqrt', 'trunc', 'round', 'sign',
   // Computed as V8 does (native/src/math_ops.rs).
   'sin', 'cos', 'tan', 'asin', 'acos', 'atan', 'sinh', 'cosh', 'tanh', 'asinh', 'acosh', 'atanh',
-  'exp', 'expm1', 'log', 'log1p', 'log2', 'log10', 'cbrt', 'clz32', 'fround']);
+  'exp', 'expm1', 'log', 'log1p', 'log2', 'log10', 'cbrt', 'clz32', 'fround', 'f16round']);
 const decoderLabels = new Map([['utf-8', 'utf8'], ['utf-16le', 'utf16le'], ['utf-16be', 'utf16be']]);
 const extrema = new Set(['min', 'max']);
 // The global properties of a realm with only ECMAScript built-ins (see `hostTypeof`).
@@ -715,6 +715,55 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     const name = recordOf(definedOf(type) ?? type);
     return name && sharedRecords.has(name) ? name : undefined;
   };
+  // Only a reference to a fresh module constant can be erased here. A local Symbol()
+  // may run repeatedly, and two Symbol.for calls can produce the same key.
+  const symbolFields = new Map();
+  const symbolNames = new Map();
+  const occupiedSymbolNames = new Set();
+  let nextSymbolField = 0;
+  function symbolField(key) {
+    if (!ts.isIdentifier(key)) return undefined;
+    const type = checker.getTypeAtLocation(key);
+    if (!(type.flags & ts.TypeFlags.UniqueESSymbol) || canonical(checker.getSymbolAtLocation(key)) !== type.symbol) return undefined;
+    const decl = type.symbol?.valueDeclaration;
+    if (!decl || !ts.isVariableDeclaration(decl) || !ts.isSourceFile(decl.parent.parent.parent)
+        || !(decl.parent.flags & ts.NodeFlags.Const) || !decl.initializer) return undefined;
+    const init = stripParens(decl.initializer);
+    if (!ts.isCallExpression(init) || !ts.isIdentifier(init.expression)
+        || init.expression.text !== 'Symbol' || !builtin(init.expression)) return undefined;
+    if (!symbolFields.has(type.escapedName)) {
+      // The IR needs an identifier. Keep its spelling disjoint from source properties.
+      if (!symbolFields.size) {
+        function scan(node) {
+          if ((ts.isIdentifier(node) || ts.isStringLiteralLike(node)) && node.text.startsWith('__tsr_symbol_')) {
+            occupiedSymbolNames.add(node.text);
+          }
+          ts.forEachChild(node, scan);
+        }
+        for (const source of modules.keys()) scan(source);
+      }
+      let field;
+      do { field = '__tsr_symbol_' + nextSymbolField++; } while (occupiedSymbolNames.has(field));
+      symbolFields.set(type.escapedName, field);
+      symbolNames.set(field, type.escapedName);
+    }
+    return symbolFields.get(type.escapedName);
+  }
+
+  function symbolAccess(node) {
+    return ts.isElementAccessExpression(node) && symbolField(stripParens(node.argumentExpression));
+  }
+
+  function namedAccess(node) {
+    return ts.isPropertyAccessExpression(node) || Boolean(symbolAccess(node));
+  }
+
+  function recordProperty(type, name) {
+    return symbolNames.has(name)
+      ? checker.getPropertiesOfType(type).find(property => property.escapedName === symbolNames.get(name))
+      : checker.getPropertyOfType(type, name);
+  }
+
   function recordType(type) {
     if (recordsByType.has(type)) return recordsByType.get(type);
     const F = ts.TypeFlags;
@@ -743,8 +792,10 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     // dictionary), not a record.
     const tableOfFunctions = ts.getObjectFlags(type) & ts.ObjectFlags.Mapped;
     for (const property of properties) {
+      const key = property.declarations?.[0]?.name;
+      const symbol = key && ts.isComputedPropertyName(key) && symbolField(key.expression);
       if (property.flags & ts.SymbolFlags.Accessor || property.flags & ts.SymbolFlags.Method && tableOfFunctions
-          || !/^[A-Za-z_][A-Za-z0-9_]*$/u.test(property.name)) {
+          || !symbol && !/^[A-Za-z_][A-Za-z0-9_]*$/u.test(property.name)) {
         recordsByType.delete(type);
         return undefined;
       }
@@ -756,7 +807,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
         recordsByType.delete(type);
         return undefined;
       }
-      fields.push({ name: property.name, type: field });
+      fields.push({ name: symbol || property.name, type: field });
     }
     const shape = JSON.stringify(fields.map(f => [f.name, f.type]).sort());
     let record = recordsByShape.get(shape);
@@ -3147,9 +3198,16 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       const lowered = classCall(node, locals);
       if (lowered) return lowered;
     }
-    if (ts.isPropertyAccessExpression(node) && !q(node)) {
+    if (namedAccess(node) && !q(node)) {
       const lowered = memberRead(node, locals);
       if (lowered) return lowered;
+      const key = symbolAccess(node);
+      if (key) {
+        const input = expression(node.expression, locals);
+        const field = recordFields(input.type)?.find(candidate => candidate.name === key);
+        if (!field) fail(node, 'unknown symbol property');
+        return narrowRead({ type: field.type, ir: { kind: 'field', input: input.ir, name: key } }, node);
+      }
     }
     if (ts.isNewExpression(node)) {
       const lowered = newObject(node, locals);
@@ -3440,6 +3498,10 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
         return { value: owned(expression(property.initializer, locals), property.initializer), pure: isPure(property.initializer) };
       };
       const plainName = property => {
+        if (property.name && ts.isComputedPropertyName(property.name)) {
+          const key = symbolField(property.name.expression);
+          if (key && (ts.isPropertyAssignment(property) || ts.isMethodDeclaration(property))) return key;
+        }
         if (!(ts.isPropertyAssignment(property) || ts.isShorthandPropertyAssignment(property) || ts.isMethodDeclaration(property))
             || !(ts.isIdentifier(property.name) || ts.isStringLiteral(property.name))) {
           fail(property, 'object literals support plain, shorthand, method and spread properties only');
@@ -3507,7 +3569,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
             const key = presenceKey(input.type, sourceField.name);
             const copied = { facts: [], edges: mayBeUndefined(sourceField.type) ? [key] : [] };
             // A required property is always present: the spread copies it, `undefined` or not.
-            const optional = Boolean(checker.getPropertyOfType(sourceType, sourceField.name)?.flags & ts.SymbolFlags.Optional);
+            const optional = Boolean(recordProperty(sourceType, sourceField.name)?.flags & ts.SymbolFlags.Optional);
             if (definedOf(sourceField.type) && previous && optional) {
               // An absent optional source field leaves the earlier value in place (decided with
               // the program's presence facts once lowering ends; see `decideSpreads`).
@@ -4717,6 +4779,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       jsonTable.push(entry.shape);
       jsonRecords.set(key, entry);
       for (const field of recordFields(irType)) {
+        if (symbolNames.has(field.name)) continue;
         if (hasFn(field.type)) fail(node, `JSON.stringify of a record with the function field ${field.name} is unsupported`);
         const property = checker.getPropertyOfType(defined, field.name);
         if (!property) unsupported('this record');
@@ -4758,11 +4821,15 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
         key: { kind: 'numbertext', value: key.ir }, inherited: false } };
     }
     const fields = recordOf(object.type) && recordFields(object.type);
-    if (fields && key.type === 'text' && isPure(objectNode)) {
+    if (fields && isPure(objectNode) && (key.type === 'text' || symbolField(keyNode))) {
       if (fields.some(field => definedOf(field.type) || nullishOf(field.type))) {
         fail(objectNode, 'hasOwnProperty.call of a record with optional fields is unsupported');
       }
-      const tests = fields.map(field => ({ kind: 'binary', op: '===', left: key.ir,
+      if (key.type === 'symbol') {
+        const name = symbolField(keyNode);
+        return { type: 'bool', ir: fields.some(field => field.name === name) ? TRUE : FALSE };
+      }
+      const tests = fields.filter(field => !symbolNames.has(field.name)).map(field => ({ kind: 'binary', op: '===', left: key.ir,
         right: { kind: 'textliteral', units: Array.from(field.name, char => char.charCodeAt(0)) } }));
       return { type: 'bool', ir: tests.reduce((left, right) => ({ kind: 'binary', op: '||', left, right }), FALSE) };
     }
@@ -6735,13 +6802,15 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
   function builtinCall(node, locals) {
     const target = node.expression;
     if (ts.isPropertyAccessExpression(target) && !q(target) && ts.isIdentifier(target.expression)
-        && target.expression.text === 'Math' && builtin(target.expression) && extrema.has(target.name.text)
+        && target.expression.text === 'Math' && builtin(target.expression)
+        && (extrema.has(target.name.text) || target.name.text === 'hypot')
         && node.arguments.length === 1 && ts.isSpreadElement(node.arguments[0])) {
+      const input = expression(node.arguments[0].expression, locals);
+      const name = target.name.text;
+      if (input.type !== arrayOf('f64')) fail(node.arguments[0], `Math.${name} spreads need a number array`);
+      if (name === 'hypot') return { type: 'f64', ir: { kind: 'mathcall', name: 'hypotSpread', args: [input.ir] } };
       // `Math.min(...xs)`: a fold from the identity (`Infinity` for min) with the same pairwise
       // JavaScript min/max (NaN wins, -0 is below +0), which is associative.
-      const input = expression(node.arguments[0].expression, locals);
-      if (input.type !== arrayOf('f64')) fail(node.arguments[0], 'Math.min/max spreads need a number array');
-      const name = target.name.text;
       const variable = name => ({ kind: 'variable', name });
       const callback = { type: 'f64', accumulator: '__tsr_extremum', element: '__tsr_item',
         body: [{ kind: 'return', value: { kind: 'extremum', op: name, args: [variable('__tsr_extremum'), variable('__tsr_item')] } }] };
@@ -7251,14 +7320,14 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     getTimezoneOffset: 'gettimezoneoffset', toDateString: 'todatestring', getTime: 'gettime', valueOf: 'gettime', getUTCFullYear: 'getutcfullyear',
     getUTCMonth: 'getutcmonth', getUTCDate: 'getutcdate', getUTCDay: 'getutcday', getUTCHours: 'getutchours',
     getUTCMinutes: 'getutcminutes', getUTCSeconds: 'getutcseconds', getUTCMilliseconds: 'getutcmilliseconds',
-    toISOString: 'toisostring' };
+    getYear: 'getyear', toISOString: 'toisostring', toUTCString: 'toutcstring', toGMTString: 'toutcstring' };
   // Setters with their most arguments.
   const DATE_SETTERS = { setTime: ['settime', 1], setUTCFullYear: ['setutcfullyear', 3],
     setUTCMonth: ['setutcmonth', 2], setUTCDate: ['setutcdate', 1], setUTCHours: ['setutchours', 4],
     setUTCMinutes: ['setutcminutes', 3], setUTCSeconds: ['setutcseconds', 2],
     setUTCMilliseconds: ['setutcmilliseconds', 1], setFullYear: ['setfullyear', 3], setMonth: ['setmonth', 2],
     setDate: ['setdate', 1], setHours: ['sethours', 4], setMinutes: ['setminutes', 3], setSeconds: ['setseconds', 2],
-    setMilliseconds: ['setmilliseconds', 1] };
+    setMilliseconds: ['setmilliseconds', 1], setYear: ['setyear', 1] };
   const LOCAL_DATE = /^(get|set)(FullYear|Month|Date|Day|Hours|Minutes|Seconds|Milliseconds|Year)$|^getTimezoneOffset$|^to(String|DateString|TimeString|Locale\w*|UTCString|GMTString|JSON)$|^setYear$/u;
   function dateExpression(node, locals) {
     const isDateGlobal = target => ts.isIdentifier(target) && target.text === 'Date' && builtin(target);
@@ -7298,7 +7367,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       const name = node.expression.name.text;
       if (Object.hasOwn(DATE_GETTERS, name) && !node.arguments.length) {
         const receiver = expression(node.expression.expression, locals);
-        return { type: name === 'toISOString' || name === 'toDateString' ? 'text' : 'f64', ir: dateCall(DATE_GETTERS[name], [receiver.ir]) };
+        return { type: name.startsWith('to') ? 'text' : 'f64', ir: dateCall(DATE_GETTERS[name], [receiver.ir]) };
       }
       if (Object.hasOwn(DATE_SETTERS, name) && node.arguments.length >= 1 && node.arguments.length <= DATE_SETTERS[name][1]) {
         const receiver = expression(node.expression.expression, locals);
@@ -8135,7 +8204,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       return { type: 'bool', ir: { kind: 'bytefallback', left: { kind: 'optionalchain', input: value.ir, name,
         then: { kind: 'truthy', value: { kind: 'variable', name } } }, right: FALSE } };
     }
-    if (value.type === 'f64' || value.type === 'text' || value.type === 'bigint' || definedOf(value.type)) {
+    if (value.type === 'f64' || value.type === 'text' || value.type === 'bigint' || value.type === 'date' || definedOf(value.type)) {
       return { type: 'bool', ir: { kind: 'truthy', value: value.ir } };
     }
     fail(node, 'condition requires a boolean, number, bigint or string');
@@ -10927,6 +10996,8 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     const record = safeValueType(checker.getNonNullableType(checker.getTypeAtLocation(access.expression)));
     if (!recordOf(record) || tupleOf(record)) return undefined;
     if (ts.isStringLiteralLike(key)) return [key.text];
+    const symbol = symbolField(key);
+    if (symbol) return [symbol];
     const type = checker.getTypeAtLocation(key);
     const parts = type.isUnion() ? type.types : [type];
     return parts.every(part => part.isStringLiteral()) ? parts.map(part => part.value) : undefined;
@@ -11072,7 +11143,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
   // The field of a shared record that a property access reads, if it is one.
   function sharedMember(node) {
     const name = sharedRecordOf(safeValueType(checker.getNonNullableType(typeAt(node.expression))));
-    return name && sharedRecords.get(name).members.get(node.name.text);
+    return name && sharedRecords.get(name).members.get(node.name?.text ?? symbolAccess(node));
   }
 
   // The synthetic root of every class extending Error: `name` ("Error" unless a class changes
@@ -11271,7 +11342,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     const parts = type.types.map(part => classInstance(part) ?? unionRecordMembers.get(part.symbol));
     if (parts.length < 2 || !parts.every(Boolean) || new Set(parts.map(info => info.root)).size !== 1
         || !parts[0].root.unionRoot) return undefined;
-    const key = node.name.text;
+    const key = node.name?.text ?? symbolAccess(node);
     const members = parts.map(info => {
       for (let current = info; current; current = current.base) {
         const member = current.members.get(key);
@@ -11492,7 +11563,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
           && member.modifiers?.some(modifier => modifier.kind === K.ReadonlyKeyword)))) {
         fail(member, '[Symbol.toStringTag] must be an instance getter or readonly field');
       }
-      const symbolKey = WELL_KNOWN_KEYS.get(wellKnown);
+      const symbolKey = WELL_KNOWN_KEYS.get(wellKnown) ?? (name && ts.isComputedPropertyName(name) ? symbolField(name.expression) : undefined);
       if (wellKnown && !symbolKey) fail(member, `the well-known symbol Symbol.${wellKnown} is unsupported as a member name`);
       if (!name || ts.isComputedPropertyName(name) && !symbolKey) fail(member, 'computed member names are unsupported');
       if (!symbolKey && !ts.isIdentifier(name) && !ts.isPrivateIdentifier(name)) fail(name, 'member names must be identifiers or #private names');
@@ -11733,7 +11804,8 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
   // The class member a property access names: a field, static field, method or accessor.
   function memberAt(node, quiet = false) {
     if (forcedMember?.node === node) return forcedMember.member;
-    const symbol = checker.getSymbolAtLocation(node.name);
+    const symbol = node.name ? checker.getSymbolAtLocation(node.name)
+      : recordProperty(checker.getNonNullableType(typeAt(node.expression)), symbolAccess(node));
     const declarations = symbol?.declarations ?? [];
     const found = new Set(declarations.map(decl => memberByDecl.get(decl)).filter(Boolean));
     const templateDecl = declarations.find(decl => genericDecls.has(decl));
@@ -11745,7 +11817,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       const member = owner?.memberByDecl.get(templateDecl);
       if (member) found.add(member);
       else if (quiet) return genericMember(templateDecl);
-      else fail(node, `unsupported member ${node.name.text} of generic class ${template.tsName}`);
+      else fail(node, `unsupported member ${node.name?.text ?? node.argumentExpression.getText()} of generic class ${template.tsName}`);
     }
     if (found.size > 1) {
       if (quiet) return [...found][0];
@@ -11760,11 +11832,11 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     if (owner.items && declarations.length && declarations.every(decl => isDefaultLibrary(decl.getSourceFile()))) return undefined;
     if (owner.root === errorRoot && declarations.length
         && declarations.every(decl => isDefaultLibrary(decl.getSourceFile()))) {
-      const field = errorRoot.members.get(node.name.text);
+      const field = errorRoot.members.get(node.name?.text);
       if (field) return field;
     }
     if (quiet) return undefined;
-    fail(node, `unsupported member ${node.name.text} of class ${owner.tsName}`);
+    fail(node, `unsupported member ${node.name?.text ?? node.argumentExpression.getText()} of class ${owner.tsName}`);
   }
 
   // The compiled class of an expression's type, if it has one.
@@ -11878,7 +11950,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     if (callee.kind === K.SuperKeyword) {
       fail(node, 'super(...) is only supported as a top-level statement of a derived class constructor');
     }
-    if (!ts.isPropertyAccessExpression(callee) || q(callee) || q(node)) return undefined;
+    if (!namedAccess(callee) || q(callee) || q(node)) return undefined;
     const isSuper = callee.expression.kind === K.SuperKeyword;
     if (!isSuper && forcedMember?.node !== callee) {
       const union = unionDispatch(node, callee, locals, () => classCall(node, locals));
@@ -12089,7 +12161,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       const keyed = sharedKeyedWrite(operand, update.operator === K.PlusPlusToken ? '+=' : '-=',
         { type: 'f64', ir: { kind: 'literal', type: 'f64', value: '1' } }, locals);
       if (keyed) return keyed;
-      if (!ts.isPropertyAccessExpression(operand) || q(operand)) return undefined;
+      if (!namedAccess(operand) || q(operand)) return undefined;
       const member = memberAt(operand);
       if (!member) return undefined;
       // A read the checker narrows to a number, as `memberRead` unwraps it.
@@ -12156,7 +12228,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
         return [{ kind: 'expr', value: { kind: 'mutate', target: fieldTarget(inner, member, locals), op: 'dictset', args: [key.ir, value] } }];
       }
     }
-    if (ts.isPropertyAccessExpression(left) && !q(left)) {
+    if (namedAccess(left) && !q(left)) {
       if (left.expression.kind === K.SuperKeyword) {
         if (update.operatorToken.kind !== K.EqualsToken) fail(left, 'compound assignment of super.property is unsupported');
         const set = superAccessor(left, 'set');
@@ -12713,16 +12785,16 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
           const info = owner && classByNode.get(owner);
           if (info?.base ?? info?.baseUnit) into.callees.add(info.base ?? info.baseUnit);
           known = true;
-        } else if (ts.isPropertyAccessExpression(callee)) {
+        } else if (namedAccess(callee)) {
           const receiver = stripParens(callee.expression);
-          if (FIELD_MUTATORS.has(callee.name.text) && ts.isPropertyAccessExpression(receiver)) {
+          if (FIELD_MUTATORS.has(callee.name?.text) && namedAccess(receiver)) {
             const member = memberAt(receiver, true);
             if (member && (member.kind === 'field' || member.kind === 'static')) into.direct.add(effectKey(member));
           }
-          if (callee.name.text === 'push' && arrayClassAt(receiver)) into.direct.add(arrayClassAt(receiver).items);
-          const state = FIELD_MUTATORS.has(callee.name.text) && stateCollectionAt(receiver);
+          if (callee.name?.text === 'push' && arrayClassAt(receiver)) into.direct.add(arrayClassAt(receiver).items);
+          const state = FIELD_MUTATORS.has(callee.name?.text) && stateCollectionAt(receiver);
           if (state) into.direct.add(state);
-          const shared = CHANGING_METHODS.has(callee.name.text) && sharedCollectionAt(receiver);
+          const shared = CHANGING_METHODS.has(callee.name?.text) && sharedCollectionAt(receiver);
           if (shared) into.direct.add(shared.items);
           const member = memberAt(callee, true);
           if (member?.kind === 'method') {
@@ -12780,7 +12852,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
         const shared = sharedCollectionAt(stripParens(node.expression).expression);
         if (shared) into.direct.add(shared.items);
       }
-      if (ts.isPropertyAccessExpression(node)) {
+      if (namedAccess(node)) {
         const member = memberAt(node, true);
         if (member?.kind === 'accessor') {
           for (const which of ['get', 'set']) familyUnits(member, which).forEach(unit => into.callees.add(unit));
@@ -13181,7 +13253,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
         let use = node;
         while (ts.isParenthesizedExpression(use.parent)) use = use.parent;
         const access = use.parent;
-        const member = ts.isPropertyAccessExpression(access) && access.expression === use && !q(access) && memberAt(access, true);
+        const member = namedAccess(access) && access.expression === use && !q(access) && memberAt(access, true);
         if (!member || member.kind !== 'field') escapes = true;
         return;
       }
@@ -13201,7 +13273,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       body.push(...statementsIr(statement, scope, 'void'));
       if (!ctorState.allocated && ts.isExpressionStatement(statement)) {
         const expr = stripParens(statement.expression);
-        if (ts.isBinaryExpression(expr) && expr.operatorToken.kind === K.EqualsToken && ts.isPropertyAccessExpression(expr.left)
+        if (ts.isBinaryExpression(expr) && expr.operatorToken.kind === K.EqualsToken && namedAccess(expr.left)
             && stripParens(expr.left.expression).kind === K.ThisKeyword) {
           const member = memberAt(expr.left, true);
           if (member) ctorState.assigned.add(member);
@@ -13230,7 +13302,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     const open = new Set(pending);
     // Fields holding the object itself: reading one reaches the unfinished object.
     const holders = new Set();
-    const fieldOf = access => ts.isPropertyAccessExpression(access) && !q(access)
+    const fieldOf = access => namedAccess(access) && !q(access)
       && stripParens(access.expression).kind === K.ThisKeyword ? memberAt(access, true) : undefined;
     for (const statement of statements) {
       if (!open.size) return;
@@ -13883,7 +13955,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     for (const owner of chain) {
       if (owner.index) return undefined;
       for (const field of owner.fields) {
-        if (field.key.startsWith('#')) return undefined;
+        if (field.key.startsWith('#') || symbolNames.has(field.key)) return undefined;
         const item = field === owner.items
           ? materialize(Array.from(value), field.type, node, depth + 1)
           : materialize(value[field.key], field.type, node, depth + 1);
@@ -13952,6 +14024,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
         noteChain(name, Object.keys(value));
       }
       for (const [index, field] of fields.entries()) {
+        if (symbolNames.has(field.name)) return undefined;
         const item = materialize(tupleOf(type) ? value[index] : value[field.name], field.type, node, depth + 1);
         if (!item) return undefined;
         if (!tupleOf(type) && mayBeUndefined(field.type)) {
