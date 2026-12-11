@@ -3840,6 +3840,12 @@ impl<'m> Emitter<'m> {
             Expr::Dyn { op, null, .. } => {
                 self.catches && !*null && crate::emitter::dynamic::throws(*op)
             }
+            // `return await promise`: the settled promise's result is the function's result.
+            Expr::Await { value, .. } => {
+                self.current_fallible.get()
+                    && !matches!(**value, Expr::Void)
+                    && self.expression_type(value, scope)?.promised() == Some(result)
+            }
             _ => false,
         };
         // Inside a `try` block the failure is caught, so the value cannot be returned as is.
