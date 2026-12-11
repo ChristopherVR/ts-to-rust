@@ -1188,6 +1188,8 @@ export function emitPackage(model, types, rootNames, { errors, memberNames, extr
     const ctor = info.decl;
     const { params } = signature(ctor, classRef, typed, { result: false });
     const edits = [];
+    // The guard for calls without `new`, which no construction takes (see js-model).
+    if (info.factoryGuard) edits.push({ pos: info.factoryGuard.getStart(source), end: info.factoryGuard.end, text: '' });
     if (info.extendsError && !info.base) {
       edits.push({ pos: ctor.body.getStart(source) + 1, end: ctor.body.getStart(source) + 1, text: ' super();' });
     }

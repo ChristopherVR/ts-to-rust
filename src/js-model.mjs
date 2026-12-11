@@ -679,6 +679,30 @@ export function buildModel(program, pkg, { errors } = {}) {
         info.failure = `the value of ${info.name} is computed at load time and holds ${constant.error}`;
       }
     }
+    // Exports the evaluated heap holds that no static pattern names (`assign(pako, deflate,
+    // inflate)` then `module.exports = pako`): the own enumerable properties of the final
+    // exports object, when no static pattern describes the module's exports (it has none, or
+    // replaces `module.exports` with an object built at load time). A top-level function
+    // declaration is exported by name; other values are constants computed at load time (below).
+    for (const module of modules.values()) {
+      const state = heap.modules.get(module.file);
+      if (state?.status !== 'done') continue;
+      const exportsObject = state.module.props.get('exports')?.value;
+      if (!(exportsObject instanceof JsObject) || exportsObject instanceof JsFunction || exportsObject.builtin) continue;
+      if (module.exports.size && exportsObject === state.exports) continue;
+      const site = module.source.statements.find(statement => ts.isExpressionStatement(statement)
+        && ts.isBinaryExpression(strip(statement.expression)) && isModuleExports(strip(strip(statement.expression).left)))
+        ?? module.source.statements[0];
+      for (const key of ownKeys(exportsObject)) {
+        if (typeof key === 'symbol' || module.exports.has(key)) continue;
+        const prop = exportsObject.props.get(key);
+        if (!prop.enumerable) continue;
+        const value = prop.value;
+        const declared = value instanceof JsFunction && ts.isFunctionDeclaration(value.node) && value.node.name
+          && value.node.parent === value.node.getSourceFile() && fileOf.has(value.node.getSourceFile());
+        module.exports.set(key, { name: key, value: declared ? value.node.name : site, node: site, derived: true });
+      }
+    }
     // Exports of values that are not declarations: constants computed at load time.
     for (const module of modules.values()) {
       const state = heap.modules.get(module.file);
@@ -718,7 +742,12 @@ export function buildModel(program, pkg, { errors } = {}) {
         }
       }
     }
+    // `if (!(this instanceof F)) return new F(a, b);` first in F (the guard that lets F be called
+    // without `new`): a construction of F or of a subclass never takes it, so it is left out.
+    const [first] = body.statements;
+    if (first && factoryGuard(first, info)) info.factoryGuard = first;
     (function visit(node) {
+      if (node === info.factoryGuard) return;
       if (node !== info.decl && isFunctionLike(node) && !ts.isArrowFunction(node)) return;
       if (ts.isReturnStatement(node) && node.expression) jsFail(node, 'a constructor function that returns a value is unsupported');
       ts.forEachChild(node, visit);
@@ -734,6 +763,27 @@ export function buildModel(program, pkg, { errors } = {}) {
   model.exportsOf = file => heap.exportsOf(file);
   model.isBuiltin = object => heap.isBuiltin(object);
   return model;
+}
+
+// `if (!(this instanceof F)) return new F(<F's parameters>);` (or the return in a block).
+function factoryGuard(statement, info) {
+  if (!ts.isIfStatement(statement) || statement.elseStatement) return false;
+  const test = strip(statement.expression);
+  if (!ts.isPrefixUnaryExpression(test) || test.operator !== ts.SyntaxKind.ExclamationToken) return false;
+  const check = strip(test.operand);
+  if (!ts.isBinaryExpression(check) || check.operatorToken.kind !== ts.SyntaxKind.InstanceOfKeyword
+      || check.left.kind !== ts.SyntaxKind.ThisKeyword || !ts.isIdentifier(check.right) || check.right.text !== info.name) return false;
+  let then = statement.thenStatement;
+  if (ts.isBlock(then)) {
+    if (then.statements.length !== 1) return false;
+    [then] = then.statements;
+  }
+  const made = ts.isReturnStatement(then) && then.expression && strip(then.expression);
+  if (!made || !ts.isNewExpression(made) || !ts.isIdentifier(made.expression) || made.expression.text !== info.name) return false;
+  const params = info.decl.parameters;
+  const args = made.arguments ?? [];
+  return args.length === params.length && args.every((arg, index) => ts.isIdentifier(arg) && ts.isIdentifier(params[index].name)
+    && arg.text === params[index].name.text);
 }
 
 // The class that owns a function node: a constructor, method or accessor of a class.

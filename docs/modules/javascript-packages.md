@@ -19,7 +19,28 @@ Nothing in the package is run or ported. The compiler loads the package entry (`
 - A relative `require('./x')` loads a file of the same package (`x`, `x.js`, `x.cjs`, `x/index.js`).
 - A bare `require('other')` or `require('other/sub')` loads another installed package, found from the requiring module as Node's `require` finds it (each ancestor's `node_modules`, nested ones first) and entered through its `exports` (the same conditions) or `main`. The dependency is compiled from its own source together with the package: one module graph, one inference, so a value flows across the packages as within one. Packages selected together cannot yet share a dependency, or be one another's (`--compile-package kit --compile-package kit-core`): that fails closed. A dependency that is not installed fails (`package dependency other cannot be compiled: --compile-package other: package is not installed`), as do ESM dependencies and wildcard or array `exports`.
 - The target is Node.js, not a browser: an `exports` map's `node` branch is chosen over the default (fflate's `lib/node.cjs` rather than `lib/browser.cjs`), and a legacy `browser` field, which only bundlers apply, is ignored as Node ignores it. The declarations of the chosen branch (its `types` condition) seed inference.
-- A Node.js built-in module (`require('worker_threads')`, `node:` names included) is not compiled. At load time its exports object exists, with what the Node.js running the compiler has, so feature tests evaluate as on Node: a function member is truthy and `typeof` gives `'function'`, a missing member reads `undefined`. Calling a member or reading a non-function member at load time fails closed. A module variable that ends up holding a built-in (`Worker = require('worker_threads').Worker` inside a `try`) is fine as long as the program does not reach code using it; when it does, conversion fails with `Worker holds the Node.js built-in worker_threads.Worker, which compiled code does not provide`. So a package's synchronous API compiles while its worker-based API fails closed.
+- A Node.js built-in module that the built-in map names compiles from an npm package (see [Node.js built-in modules](#node-js-built-in-modules)).
+- Any other Node.js built-in module (`require('worker_threads')`, `node:` names included) is not compiled. At load time its exports object exists, with what the Node.js running the compiler has, so feature tests evaluate as on Node: a function member is truthy and `typeof` gives `'function'`, a missing member reads `undefined`. Calling a member or reading a non-function member at load time fails closed. A module variable that ends up holding a built-in (`Worker = require('worker_threads').Worker` inside a `try`) is fine as long as the program does not reach code using it; when it does, conversion fails with `Worker holds the Node.js built-in worker_threads.Worker, which compiled code does not provide`. So a package's synchronous API compiles while its worker-based API fails closed.
+
+### Node.js built-in modules
+
+The compiled program is a Node.js host, but Node.js's built-in modules are part of Node.js, not JavaScript the compiler can read. Where an npm package implements one in JavaScript (the packages browserify uses for browser builds), a compiled package's `require` of that built-in loads the npm package instead, compiled from its own source like any dependency. The default map:
+
+| Built-in | npm package |
+|---|---|
+| `events` | `events` (3.3.0) |
+| `util` | `util` (0.10.4) |
+| `stream` | `readable-stream` |
+| `buffer` | `buffer` (5.7.1) |
+| `string_decoder` | `string_decoder` (1.3.0) |
+
+The package is the copy pinned with the compiler (its `devDependencies`) when the compiler runs from its repository, otherwise the one the project installs (found from the requiring module, as Node.js would find a dependency). `--builtin-package NAME=PACKAGE` changes an entry and `--builtin-package NAME=` removes one, so the module stays Node.js's own (opaque at load time, as below). A built-in the map does not name is never compiled.
+
+A mapped package stands in for the built-in only where it behaves the same for what the program uses; where it cannot, compilation fails and names the module:
+
+- A mapped package that requires the built-in it stands for (`readable-stream` 2 requires `stream` for its base class) would load itself: `require('stream') is the Node.js built-in stream, which compiles from the package readable-stream (see --builtin-package); readable-stream requires it itself, so no compiled module provides it`.
+- `buffer` 5 tests at load time whether a `Uint8Array` can be given another prototype (its `Buffer` is a `Uint8Array` subclass made that way), which load-time evaluation does not model: its initialization fails closed. `--builtin-package buffer=` keeps Node.js's `buffer` module, whose members load-time feature tests see (`Buffer.from && Buffer.alloc` in `safe-buffer`).
+- `util` 0.10's `debuglog` reads `process.env.NODE_DEBUG`, state of the machine the program runs on: a package calling it at load time (`readable-stream`) fails closed (see [Step 2](#step-2-compile-time-evaluation)).
 
 Dynamic `require`, ESM packages and JSON modules fail closed. An export the program imports whose value cannot be lowered (a function value assigned at load time, such as `exports.select = function () {...}`) fails right after the object model is read, before inference. It then
 
@@ -39,11 +60,27 @@ The evaluator accepts a deterministic subset of JavaScript with exact semantics:
 
 `Object()`/`new Object()` (of nothing, `null`, `undefined` or an object) and the `Boolean(x)` conversion work as in JavaScript. A global that Node.js does not define at all (`document`, `window`) is missing as on Node: `typeof document` is `'undefined'` and reading it throws a `ReferenceError` that a load-time `try` can catch (xpath's DOM 3 install test). `typeof` of a global Node.js defines but the evaluator does not model gives its Node result (`typeof ArrayBuffer` is `'function'`), so feature tests evaluate as on Node; using its value still fails closed. Arrays may have holes (`table[3] = f` on an empty array): a hole reads `undefined` and is not a key, as in JavaScript; a load-time value with holes cannot become a literal, so it fails if compiled code needs it.
 
-Everything else fails closed at its JavaScript position: I/O (`console`, `process`), non-determinism (`Math.random`, `Date`), other globals Node.js defines, `Error.captureStackTrace` and `stack` (machine-specific), changes to built-in objects, conversions of objects to primitives, class syntax, generators and async functions, and loops beyond a fixed step budget. A module whose initialization throws cannot load, so it fails too.
+A `require` cycle gives the requiring module the exports the required module has so far, as Node.js does (`utils` requiring `base64`, which requires `utils` back, sees its partial exports object, which later statements fill).
+
+`Array(n)` and `new Array(n)` make `n` holes (a `RangeError` for an invalid length); `Symbol.for(key)` is the registered symbol and the well-known symbols (`Symbol.hasInstance`, `Symbol.toStringTag`, ...) are the host's; a `Symbol.hasInstance` method defined on a constructor decides `instanceof`; `Function.prototype` is readable (`Function(...)`, which compiles source text, fails closed).
+
+### The Node.js host at load time
+
+The compiled program is a Node.js host, so load-time code sees one:
+
+- `typeof process` is `'object'`, `process.version` is the Node.js version compiled programs are verified against (`v24.14.1`, `NODE_VERSION` in `src/js-eval.mjs`), `process.versions.node` the same without the `v`, and `process.nextTick` a host function. A member Node.js lacks reads `undefined` (`process.browser`). The other members (`process.env`, `argv`, `platform`, ...) are state of the machine the program runs on, not the one compiling it: initialization that reads them would have to run when the program starts, which compiled packages do not support yet, so it fails closed (`process.env is state of the machine the program runs on: ...`).
+- `global` and `globalThis` are the global object: its properties are the global bindings, and one Node.js lacks reads `undefined` (`global.setImmediate` is truthy, as on Node.js, so the `setimmediate` polyfill installs nothing). Writing to it fails closed.
+- Other host functions and constructors (`Promise`, `setImmediate`, `Buffer`, typed arrays, `Reflect`) and the methods of built-in prototypes the evaluator does not model (`{}.toString`) are opaque values: load-time code may test them (`typeof`, truthiness, `===`), read their members (a function member is opaque too, a primitive one such as `Uint8Array.BYTES_PER_ELEMENT` is its value) and store them (`ES6Promise = Promise`). Each host function is one value, however it is reached (`require('buffer').Buffer === Buffer`). Calling one fails closed (`the host function Promise.resolve cannot run at load time`), except constructing the deterministic host objects: `ArrayBuffer`, the typed arrays, `DataView` and `Blob`, built by the host engine from primitive arguments, arrays and plain objects of those and other host objects (`new Blob([new ArrayBuffer(0)], { type: 'application/zip' }).size`). Their primitive members read as on the host, and typed array elements may be written at load time (a table filled by a loop); other members fail closed.
+
+Everything else fails closed at its JavaScript position: I/O (`console`), non-determinism (`Math.random`, `Date`), other globals Node.js defines, `Error.captureStackTrace` and `stack` (machine-specific), changes to built-in objects, conversions of objects to primitives, class syntax, generators and async functions, and loops beyond a fixed step budget. A module whose initialization throws cannot load, so it fails too.
 
 The host is the Node.js running the compiler, so feature detection evaluates as on a modern Node (for example, the RegExp `u` flag is supported).
 
 A function written onto a prototype by load-time code keeps its source text, so it must not capture a local of that code. A `[Symbol.iterator]` member is left out (compiled code cannot iterate class instances, so a program that tries fails to type-check); other symbol-keyed members and non-constant values stored at load time fail when their declaration is lowered.
+
+Exports assembled at load time (`assign(pako, deflate, inflate, constants)` then `module.exports = pako`) are read from the evaluated heap: each own enumerable property of the module's final exports object that no static pattern names is an export, a top-level function declaration by its name and any other value as a constant computed at load time (which must be a literal when the program imports it).
+
+A constructor function whose first statement is the guard for calls without `new` (`if (!(this instanceof F)) return new F(a, b);`, passing its own parameters) is a class: a construction of `F` or of a subclass never takes the guard, which is left out.
 
 Constant data properties given to a function at load time become module constants (`walkDOM.ENTER` reads `walkDOM_ENTER`; a symbol made by `walkDOM.STOP = Symbol('...')` is created once, as at load time); writing one from function code fails.
 
