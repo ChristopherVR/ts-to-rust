@@ -142,6 +142,37 @@ export async function timers(): Promise<string> {
 `, ['ordering', 'timers']);
 });
 
+test('resolving functions passed as timer and microtask callbacks', async t => {
+  await compare(t, LOG + `
+function sleep(ms: number): Promise<void> {
+  return new Promise(resolve => setTimeout(resolve, ms));
+}
+export async function sleeping(): Promise<string> {
+  const log = new Log();
+  const late = sleep(80).then(() => log.put('late'));
+  setTimeout(() => log.put('t5'), 5);
+  const micro = new Promise<void>(resolve => { queueMicrotask(resolve); log.put('executor'); }).then(() => log.put('micro'));
+  await sleep(10);
+  log.put('slept');
+  await new Promise(resolve => setTimeout(resolve, 1));
+  log.put('unknown');
+  await new Promise(resolve => { setTimeout(resolve); });
+  await late;
+  await micro;
+  return log.text;
+}
+`, ['sleeping']);
+  rejects(t, `export async function f(): Promise<number> {
+  return new Promise<number>(resolve => setTimeout(resolve, 1));
+}`, /needs a Promise<void>/u);
+  rejects(t, `export async function f(): Promise<void> {
+  return new Promise<void>((resolve, reject) => setTimeout(reject, 1));
+}`, /rejects with undefined/u);
+  rejects(t, `export async function f(): Promise<void> {
+  return new Promise<void>(resolve => { const r = resolve; r(); });
+}`, /can only be called, or passed as a timer/u);
+});
+
 test('adoption takes as many ticks as the specification says', async t => {
   await compare(t, LOG + `
 async function value(): Promise<number> {

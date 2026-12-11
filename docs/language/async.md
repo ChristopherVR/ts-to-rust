@@ -50,7 +50,7 @@ These end the program as Node.js's default does:
 
 ## Built-ins
 
-- `new Promise((resolve, reject) => ..)`: the executor runs at once; a throw in it rejects.
+- `new Promise((resolve, reject) => ..)`: the executor runs at once; a throw in it rejects. `resolve` and `reject` are called, or `resolve` is passed as the callback of `setTimeout` or `queueMicrotask` (`new Promise<void>(resolve => setTimeout(resolve, ms))`). JavaScript then calls it without an argument, so this needs a `Promise<void>`; `reject` passed that way (a rejection with `undefined`) fails at conversion. `await new Promise(resolve => setTimeout(resolve, ms));` as a statement, which the checker types `Promise<unknown>`, is a `Promise<void>` when the executor never passes `resolve` a value.
 - `Promise.resolve`/`Promise.reject`, `.then`/`.catch`/`.finally`.
 - `Promise.all` (over arrays, `map` results and tuples of different types), `Promise.race`, `Promise.any` (rejecting with `AggregateError: All promises were rejected`).
 - `queueMicrotask` and `setTimeout(callback, delay)` as statements.

@@ -238,6 +238,8 @@ export function createPromiseLowering(ctx) {
   // value types it receives ('error' for a rejection reason); `result` what it returns, or
   // `adoptAs` (a promise type) when it returns promises.
   function detached(fnNode, locals, params, result, what, adoptAs) {
+    const passed = resolverValue(fnNode, locals, params, result, adoptAs);
+    if (passed) return passed;
     fnNode = plainFunction(fnNode, what);
     if (fnNode.parameters.length > params.length) fail(fnNode.parameters[params.length], `${what} takes too many parameters`);
     checkCaptures(fnNode, locals, what);
@@ -266,11 +268,50 @@ export function createPromiseLowering(ctx) {
     return { kind: 'detached', params: declared, result: returns, body };
   }
 
+  // A resolving function passed as a timer or microtask callback (`setTimeout(resolve, ms)`):
+  // JavaScript calls it with no arguments, which is `resolve()`, so only a promise of `void`
+  // can be resolved this way (TypeScript accepts any function as a timer handler, whatever
+  // value the promise promises). Undefined when the callback is not a resolver.
+  function resolverValue(node, locals, params, result, adoptAs) {
+    const bare = ctx.stripParens(node);
+    const local = ts.isIdentifier(bare) && locals.get(checker.getSymbolAtLocation(bare));
+    if (!local?.resolver) return undefined;
+    if (params.length || result !== 'void' || adoptAs) fail(bare, 'resolve and reject can only be called, or passed as a timer or microtask callback');
+    if (local.resolver === 'reject') fail(bare, 'reject passed as a callback rejects with undefined, which is unsupported');
+    if (promisedOf(local.type.replace(/^resolver</u, 'promise<')) !== 'void') {
+      fail(bare, 'a resolve function passed as a callback resolves with undefined; this needs a Promise<void>');
+    }
+    return { kind: 'detached', params: [], result: 'void',
+      body: [{ kind: 'expr', value: { kind: 'settle', name: local.name, reject: false } }] };
+  }
+
+  // `await new Promise(resolve => setTimeout(resolve, ms));` as a statement: the checker types
+  // the promise `Promise<unknown>`, but nothing reads its value and the executor only ever
+  // calls `resolve()` without an argument (or passes it as a timer or microtask callback), so
+  // it is a `Promise<void>`.
+  function discardedPromise(node, executor) {
+    const parent = node.parent;
+    const promised = ctx.typeAt(node).getSymbol()?.name === 'Promise' && checker.getTypeArguments?.(ctx.typeAt(node))?.[0];
+    if (!promised || !(promised.flags & ts.TypeFlags.Unknown) || !ts.isAwaitExpression(parent)
+        || !ts.isExpressionStatement(parent.parent)) return undefined;
+    const fnNode = executor && ctx.stripParens(executor);
+    if (!fnNode || !(ts.isArrowFunction(fnNode) || ts.isFunctionExpression(fnNode)) || fnNode.parameters.length !== 1
+        || !ts.isIdentifier(fnNode.parameters[0].name)) return undefined;
+    const symbol = checker.getSymbolAtLocation(fnNode.parameters[0].name);
+    let valued = false;
+    (function scan(child) {
+      if (ts.isCallExpression(child) && ts.isIdentifier(child.expression) && ctx.referenced(child.expression) === symbol
+          && child.arguments.length) valued = true;
+      ts.forEachChild(child, scan);
+    })(fnNode.body);
+    return valued ? undefined : 'promise<void>';
+  }
+
   // `new Promise((resolve, reject) => { ... })`: the executor runs at once.
   function newPromise(node, locals) {
-    const type = valueType(ctx.typeAt(node));
-    if (!type) fail(node, 'unsupported promise type: ' + checker.typeToString(ctx.typeAt(node)));
     const [executor, ...rest] = node.arguments ?? [];
+    const type = valueType(ctx.typeAt(node)) || discardedPromise(node, executor);
+    if (!type) fail(node, 'unsupported promise type: ' + checker.typeToString(ctx.typeAt(node)));
     if (!executor || rest.length) fail(node, 'new Promise takes one executor function');
     const fnNode = plainFunction(executor, 'a Promise executor');
     if (isAsync(fnNode)) fail(fnNode, 'an async Promise executor is unsupported');
@@ -284,8 +325,10 @@ export function createPromiseLowering(ctx) {
       const symbol = checker.getSymbolAtLocation(param.name);
       (function scan(child) {
         if (ts.isIdentifier(child) && child !== param.name && ctx.referenced(child) === symbol
-            && !(ts.isCallExpression(child.parent) && child.parent.expression === child)) {
-          fail(child, 'resolve and reject can only be called');
+            && !(ts.isCallExpression(child.parent) && child.parent.expression === child)
+            && !(ts.isCallExpression(child.parent) && child.parent.arguments[0] === child
+              && (isGlobalCall(child.parent, 'setTimeout') || isGlobalCall(child.parent, 'queueMicrotask')))) {
+          fail(child, 'resolve and reject can only be called, or passed as a timer or microtask callback');
         }
         ts.forEachChild(child, scan);
       })(fnNode.body);
