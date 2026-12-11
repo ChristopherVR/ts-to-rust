@@ -160,6 +160,20 @@ mod __tsr_text_ops {
     }
 
     // @end-helper
+    // @helper code_point_at
+    pub(super) fn code_point_at(text: &[u16], index: f64) -> ::core::option::Option<f64> {
+        let lead = at(text, index)?;
+        if (0xD800..0xDC00).contains(&lead)
+            && let ::core::option::Option::Some(trail) = at(text, integer(index) + 1.0)
+            && (0xDC00..0xE000).contains(&trail)
+        {
+            let point = 0x10000 + ((u32::from(lead) - 0xD800) << 10) + (u32::from(trail) - 0xDC00);
+            return ::core::option::Option::Some(f64::from(point));
+        }
+        ::core::option::Option::Some(f64::from(lead))
+    }
+
+    // @end-helper
     // @helper text_window
     fn relative(length: usize, position: f64) -> usize {
         let position = integer(position);

@@ -2876,12 +2876,12 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
             fail(node, 'Uint8Array.subarray requires up to two numeric arguments');
           return { type: 'bytes', ir: { kind: 'bytesubarray', input: input.ir, args: args.map(arg => arg.ir) } };
         }
-        if (['charCodeAt', 'charAt', 'slice'].includes(name)) {
+        if (['charCodeAt', 'charAt', 'slice', 'codePointAt'].includes(name)) {
           const input = expression(receiver, locals);
           if (input.type !== 'text' || args.some(arg => arg.type !== 'f64') || args.length > (name === 'slice' ? 2 : 1)) {
             fail(node, 'expected a string and supported numeric arguments');
           }
-          return { type: name === 'charCodeAt' ? 'f64' : 'text',
+          return { type: name === 'charCodeAt' ? 'f64' : name === 'codePointAt' ? 'optionalnumber' : 'text',
             ir: { kind: 'text' + name.toLowerCase(),
               input: input.ir, args: args.map(arg => arg.ir) } };
         }

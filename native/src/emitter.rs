@@ -5987,6 +5987,7 @@ impl<'m> Emitter<'m> {
             }
             Expr::TextCharCodeAt { input, args }
             | Expr::TextCharAt { input, args }
+            | Expr::TextCodePointAt { input, args }
             | Expr::TextSlice { input, args } => {
                 let input = self.text_view(input, scope)?;
                 let mut args = self.numeric_arguments(args, scope)?;
@@ -5999,6 +6000,10 @@ impl<'m> Emitter<'m> {
                     Expr::TextCharCodeAt { .. } => {
                         self.require_helpers(&["char_code_at", "text_at", "text_integer"]);
                         ("char_code_at", Scalar::F64)
+                    }
+                    Expr::TextCodePointAt { .. } => {
+                        self.require_helpers(&["code_point_at", "text_at", "text_integer"]);
+                        ("code_point_at", Scalar::OptionalNumber)
                     }
                     _ => {
                         self.require_helpers(&["slice", "text_window", "text_integer", "text_vec"]);

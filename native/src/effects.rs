@@ -500,6 +500,7 @@ impl<'a> Effects<'a> {
             Expr::ByteSubarray { input, args }
             | Expr::TextCharCodeAt { input, args }
             | Expr::TextCharAt { input, args }
+            | Expr::TextCodePointAt { input, args }
             | Expr::TextSlice { input, args } => {
                 self.expression(input);
                 self.expressions(args);

@@ -436,6 +436,11 @@ pub(crate) enum Expr {
         input: Box<Expr>,
         args: Vec<Expr>,
     },
+    /// `text.codePointAt(i)`: the code point at a code unit index, undefined out of range.
+    TextCodePointAt {
+        input: Box<Expr>,
+        args: Vec<Expr>,
+    },
     TextSlice {
         input: Box<Expr>,
         args: Vec<Expr>,
