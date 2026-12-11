@@ -124,7 +124,10 @@ impl Emitter<'_> {
         let (run, start) = match (fallible, args.is_empty()) {
             (false, true) => ("run_in", internal.clone()),
             (false, false) => ("run_in", format!("|| {internal}({})", args.join(", "))),
-            (true, _) => ("run_result_in", format!("|| {internal}({})", args.join(", "))),
+            (true, _) => (
+                "run_result_in",
+                format!("|| {internal}({})", args.join(", ")),
+            ),
         };
         writeln!(
             self.output.borrow_mut(),

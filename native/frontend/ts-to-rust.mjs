@@ -6,7 +6,7 @@ import { spawnSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { existsSync as existsSync5, readFileSync as readFileSync6, renameSync, unlinkSync, writeFileSync } from "node:fs";
 import { basename as basename2, dirname as dirname12, resolve as resolve11 } from "node:path";
-import { fileURLToPath as fileURLToPath2 } from "node:url";
+import { fileURLToPath as fileURLToPath3 } from "node:url";
 import { parseArgs } from "node:util";
 
 // src/js-lane.mjs
@@ -76,6 +76,7 @@ var typescript_default = load();
 import { existsSync as existsSync2, readFileSync as readFileSync2, realpathSync as realpathSync2, statSync as statSync3 } from "node:fs";
 import { builtinModules } from "node:module";
 import { basename, dirname as dirname3, extname as extname2, join as join3, relative as relative2, resolve as resolve3, sep as sep2 } from "node:path";
+import { fileURLToPath } from "node:url";
 
 // src/package-resolution.mjs
 import { existsSync, readFileSync, realpathSync, statSync as statSync2 } from "node:fs";
@@ -345,6 +346,24 @@ function builtinModuleName(specifier) {
   const name = specifier.startsWith("node:") ? specifier.slice(5) : specifier;
   return builtinModules.includes(name) ? name : void 0;
 }
+var DEFAULT_BUILTIN_PACKAGES = Object.freeze({
+  events: "events",
+  util: "util",
+  stream: "stream-browserify",
+  string_decoder: "string_decoder"
+});
+function builtinPackageMap(overrides = []) {
+  const map = new Map(Object.entries(DEFAULT_BUILTIN_PACKAGES));
+  for (const entry of overrides) {
+    const match = /^(?:node:)?([^=]+)=(.*)$/u.exec(entry);
+    if (!match || !builtinModuleName(match[1])) throw new Error(`--builtin-package expects NAME=PACKAGE with a Node.js built-in module NAME: ${entry}`);
+    if (match[2] && !packageName2.test(match[2])) throw new Error(`--builtin-package ${match[1]}: not a package name: ${match[2]}`);
+    if (match[2]) map.set(match[1], match[2]);
+    else map.delete(match[1]);
+  }
+  return map;
+}
+var compilerDirectory = dirname3(fileURLToPath(import.meta.url));
 function requireCalls(source) {
   const calls = [];
   (function visit(node) {
@@ -384,7 +403,7 @@ function packageFile(found, name, subpath) {
   if (!main.startsWith(".")) main = "./" + main;
   return resolveRelative(join3(folder, "package.json"), main, folder, name);
 }
-function loadPackage(name, fromDirectory, projectRoot) {
+function loadPackage(name, fromDirectory, projectRoot, { builtinPackages = builtinPackageMap() } = {}) {
   if (!packageName2.test(name)) throw new Error("Expected an exact package name after --compile-package: " + name);
   const root2 = locatePackage(name, fromDirectory, projectRoot, "package is not installed within the selected project");
   const { folder, data } = root2;
@@ -396,9 +415,9 @@ function loadPackage(name, fromDirectory, projectRoot) {
   }
   const packages = /* @__PURE__ */ new Map([[folder, name]]);
   const modules = /* @__PURE__ */ new Map();
-  const pending = [{ file: entry, folder, name }];
+  const pending = [{ file: entry, folder, name, bound: projectRoot }];
   while (pending.length) {
-    const { file, folder: home, name: owner } = pending.pop();
+    const { file, folder: home, name: owner, bound } = pending.pop();
     if (modules.has(file)) continue;
     const original = readFileSync2(file, "utf8");
     const unwrapped = unwrapModule(typescript_default.createSourceFile(file, original, typescript_default.ScriptTarget.ES2022, true, typescript_default.ScriptKind.JS));
@@ -415,27 +434,41 @@ function loadPackage(name, fromDirectory, projectRoot) {
       if (call.specifier.startsWith("./") || call.specifier.startsWith("../")) {
         const target2 = resolveRelative(file, call.specifier, home, owner);
         requires.set(call.specifier, target2);
-        pending.push({ file: target2, folder: home, name: owner });
+        pending.push({ file: target2, folder: home, name: owner, bound });
         continue;
       }
       const builtin = builtinModuleName(call.specifier);
-      if (builtin) {
+      const mapped = builtin && builtinPackages.get(builtin);
+      if (builtin && !mapped) {
         builtins2.set(call.specifier, builtin);
         continue;
       }
-      const spec = packageNameOf(call.specifier);
+      const spec = mapped ? { name: mapped, subpath: "" } : packageNameOf(call.specifier);
       if (!spec) throw new Error(`${at()}: unsupported require('${call.specifier}')`);
       let found;
+      let within = bound;
       try {
-        found = locatePackage(spec.name, dirname3(file), projectRoot, "package is not installed");
+        if (mapped) {
+          try {
+            found = locatePackage(spec.name, compilerDirectory, void 0, "package is not installed");
+            within = void 0;
+          } catch {
+            found = locatePackage(spec.name, dirname3(file), projectRoot, "package is not installed");
+            within = projectRoot;
+          }
+        } else found = locatePackage(spec.name, dirname3(file), bound, "package is not installed");
       } catch (error) {
-        throw new Error(`${at()}: package dependency ${call.specifier} cannot be compiled: ${error.message}`);
+        const what = mapped ? `the Node.js built-in ${builtin} (compiled from the package ${mapped}, see --builtin-package)` : `package dependency ${call.specifier}`;
+        throw new Error(`${at()}: ${what} cannot be compiled: ${error.message}`);
+      }
+      if (mapped && found.folder === home) {
+        throw new Error(`${at()}: require('${call.specifier}') is the Node.js built-in ${builtin}, which compiles from the package ${mapped} (see --builtin-package); ${mapped} requires it itself, so no compiled module provides it`);
       }
       const known = packages.get(found.folder);
       if (known === void 0) packages.set(found.folder, spec.name);
       const target = packageFile(found, spec.name, spec.subpath);
       requires.set(call.specifier, target);
-      pending.push({ file: target, folder: found.folder, name: spec.name });
+      pending.push({ file: target, folder: found.folder, name: spec.name, bound: within });
     }
     modules.set(file, { file, requires, builtins: builtins2, folder: home, package: owner, ...unwrapped === void 0 ? {} : { text } });
   }
@@ -543,6 +576,23 @@ import { createRequire as createRequire2 } from "node:module";
 var hostRequire = createRequire2(import.meta.url);
 var hostGlobals = new Set(Object.getOwnPropertyNames(globalThis));
 var hostGlobal = (name) => hostGlobals.has(name);
+var NODE_VERSION = "v24.14.1";
+var HOST_CONSTRUCTORS = new Set([
+  "ArrayBuffer",
+  "Int8Array",
+  "Uint8Array",
+  "Uint8ClampedArray",
+  "Int16Array",
+  "Uint16Array",
+  "Int32Array",
+  "Uint32Array",
+  "Float32Array",
+  "Float64Array",
+  "DataView",
+  "Blob"
+].map((name) => globalThis[name]));
+var HOST_FUNCTIONS = /* @__PURE__ */ new Set([Buffer.alloc, Buffer.from, Buffer.isBuffer, ArrayBuffer.isView]);
+var HOST_RESULTS = [ArrayBuffer, DataView, Blob, Object.getPrototypeOf(Uint8Array)];
 var K = typescript_default.SyntaxKind;
 var STEP_BUDGET = 2e7;
 var Unsupported = class extends Error {
@@ -577,6 +627,14 @@ var JsFunction = class extends JsObject {
     this.node = node;
     this.scope = scope;
     this.strict = strict;
+  }
+};
+var JsHost = class extends JsObject {
+  constructor(proto, host) {
+    super(proto);
+    this.host = host;
+    this.builtin = true;
+    this.extensible = false;
   }
 };
 var JsBuiltin = class extends JsObject {
@@ -775,9 +833,14 @@ function evaluatePackage(pkg, sourceOf) {
     return target;
   }, 2);
   method(ObjectPrototype, "hasOwnProperty", (self, [key], node) => hasOwn(self, propertyKey(key, node), node), 1);
-  const ArrayCtor = builtin("Array", (self, args, node) => {
-    throw new Unsupported(node, "Array() is unsupported at load time");
-  });
+  const makeArray = (args, node) => {
+    if (args.length === 1 && typeof args[0] === "number") {
+      if (args[0] !== args[0] >>> 0) throwError(errors.get("RangeError"), "Invalid array length", node);
+      return new Array(args[0]);
+    }
+    return [...args];
+  };
+  const ArrayCtor = builtin("Array", (self, args, node) => makeArray(args, node), makeArray, 1);
   ArrayCtor.props.set("prototype", dataProp(ArrayPrototype, false, false, false));
   method(ArrayCtor, "isArray", (self, [value]) => Array.isArray(value), 1);
   const element = (list, index) => list[index];
@@ -935,6 +998,23 @@ function evaluatePackage(pkg, sourceOf) {
     (args, node) => throwError(errors.get("TypeError"), "Symbol is not a constructor", node)
   );
   SymbolCtor.props.set("iterator", dataProp(Symbol.iterator, false, false, false));
+  for (const name of [
+    "asyncIterator",
+    "hasInstance",
+    "isConcatSpreadable",
+    "match",
+    "matchAll",
+    "replace",
+    "search",
+    "species",
+    "split",
+    "toPrimitive",
+    "toStringTag",
+    "unscopables"
+  ]) {
+    SymbolCtor.props.set(name, dataProp(Symbol[name], false, false, false));
+  }
+  method(SymbolCtor, "for", (self, [key], node) => Symbol.for(toStr(key, node)), 1);
   const JSONObject = new JsObject(ObjectPrototype);
   JSONObject.builtin = true;
   method(JSONObject, "stringify", (self, [value], node) => {
@@ -947,6 +1027,12 @@ function evaluatePackage(pkg, sourceOf) {
     method(MathObject, name, (self, args, node) => Math[name](...args.map((arg) => toNum(arg, node))), 2);
   }
   const BooleanCtor = builtin("Boolean", (self, [value]) => truthy(value), void 0, 1);
+  const compileSource = (_self, _args, node) => {
+    throw new Unsupported(node, "Function() compiles source text at run time (eval), which is unsupported");
+  };
+  const FunctionCtor = builtin("Function", compileSource, (args, node) => compileSource(void 0, args, node), 1);
+  FunctionCtor.props.set("prototype", dataProp(FunctionPrototype, false, false, false));
+  FunctionPrototype.props.set("constructor", dataProp(FunctionCtor, true, false, true));
   for (const [ctor, host] of [
     [ObjectCtor, Object],
     [ArrayCtor, Array],
@@ -954,6 +1040,7 @@ function evaluatePackage(pkg, sourceOf) {
     [NumberCtor, Number],
     [RegExpCtor, RegExp],
     [BooleanCtor, Boolean],
+    [FunctionCtor, Function],
     [SymbolCtor, Symbol],
     [JSONObject, JSON],
     [MathObject, Math],
@@ -969,6 +1056,7 @@ function evaluatePackage(pkg, sourceOf) {
     ["Number", NumberCtor],
     ["RegExp", RegExpCtor],
     ["Boolean", BooleanCtor],
+    ["Function", FunctionCtor],
     ["Symbol", SymbolCtor],
     ["JSON", JSONObject],
     ["Math", MathObject],
@@ -977,6 +1065,133 @@ function evaluatePackage(pkg, sourceOf) {
     ["Infinity", Infinity],
     ...errors
   ]);
+  const hostNames = new Map([
+    [Object.prototype, "Object.prototype"],
+    [Function.prototype, "Function.prototype"],
+    [Array.prototype, "Array.prototype"],
+    [String.prototype, "String.prototype"],
+    [Number.prototype, "Number.prototype"],
+    [RegExp.prototype, "RegExp.prototype"],
+    ...[
+      "Object",
+      "Function",
+      "Array",
+      "String",
+      "Number",
+      "Boolean",
+      "RegExp",
+      "Symbol",
+      "JSON",
+      "Math",
+      "Error"
+    ].map((name) => [globalThis[name], name])
+  ]);
+  function hostMember(object, key) {
+    for (let current = object; current !== null && current !== void 0; current = Object.getPrototypeOf(current)) {
+      const descriptor = Object.getOwnPropertyDescriptor(current, key);
+      if (descriptor) return descriptor;
+    }
+    return void 0;
+  }
+  const hostValues = /* @__PURE__ */ new Map();
+  function hostValue(name, host) {
+    if (hostValues.has(host)) return hostValues.get(host);
+    const unavailable = (_self, _args, at) => {
+      throw new Unsupported(at, `the host function ${name} cannot run at load time`);
+    };
+    const hostConstruct = HOST_CONSTRUCTORS.has(host) ? (args, at) => {
+      const hostArgs = args.map((arg) => hostArgument(arg, at));
+      return new JsHost(ObjectPrototype, hostCall(() => new host(...hostArgs), at));
+    } : (args, at) => unavailable(void 0, args, at);
+    const hostFunction = HOST_FUNCTIONS.has(host) ? (self, args, at) => {
+      const result = hostCall(() => host.apply(self?.opaque, args.map((arg) => hostArgument(arg, at))), at);
+      if (isPrimitive(result) && typeof result !== "symbol") return result;
+      if (HOST_RESULTS.some((type) => result instanceof type)) return new JsHost(ObjectPrototype, result);
+      throw new Unsupported(at, `the result of ${name} is unsupported at load time`);
+    } : unavailable;
+    let fn;
+    if (typeof host === "function") fn = builtin(name, hostFunction, hostConstruct);
+    else {
+      fn = new JsObject(ObjectPrototype);
+      fn.builtin = true;
+      fn.name = name;
+    }
+    fn.opaque = host;
+    fn.hostGlobal = name;
+    fn.extensible = false;
+    hostValues.set(host, fn);
+    return fn;
+  }
+  function hostArgument(value, node) {
+    if (isPrimitive(value) && typeof value !== "symbol") return value;
+    if (value instanceof JsHost) return value.host;
+    if (Array.isArray(value)) return value.map((item) => hostArgument(item, node));
+    if (value instanceof JsObject && !isCallable(value) && value.proto === ObjectPrototype) {
+      const object = {};
+      for (const key of ownKeys(value)) {
+        const prop = value.props.get(key);
+        if (typeof key === "symbol" || !("value" in prop)) throw new Unsupported(node, "a host constructor argument with an accessor or symbol key");
+        if (prop.enumerable) object[key] = hostArgument(prop.value, node);
+      }
+      return object;
+    }
+    throw new Unsupported(node, "this argument of a host constructor is unsupported at load time");
+  }
+  const processObject = new JsObject(ObjectPrototype);
+  processObject.builtin = true;
+  processObject.extensible = false;
+  processObject.props.set("version", dataProp(NODE_VERSION, true, true, true));
+  const versionsObject = new JsObject(ObjectPrototype);
+  versionsObject.builtin = true;
+  versionsObject.extensible = false;
+  versionsObject.props.set("node", dataProp(NODE_VERSION.slice(1), false, true, false));
+  processObject.props.set("versions", dataProp(versionsObject, true, true, true));
+  processObject.props.set("nextTick", dataProp(hostValue("process.nextTick", process.nextTick), true, true, true));
+  processObject.hostGlobal = "process";
+  const environment = [];
+  let evaluating;
+  class EnvironmentProps extends Map {
+    // Outside evaluation (the model reading the heap) it has no keys: no value read from it
+    // is compiled.
+    keys() {
+      if (!evaluating) return super.keys();
+      throw new Unsupported(evaluating, "enumerating process.env at load time is unsupported (its variables are those of the machine the program runs on)");
+    }
+    entries() {
+      return this.keys();
+    }
+    values() {
+      return this.keys();
+    }
+    forEach() {
+      return this.keys();
+    }
+    [Symbol.iterator]() {
+      return this.keys();
+    }
+    // Any other way of reading a variable (a property descriptor, ...) reads it as unset too.
+    get(key) {
+      if (typeof key === "string" && evaluating) readEnvironment(key, evaluating);
+      return void 0;
+    }
+    has(key) {
+      return this.get(key) !== void 0;
+    }
+    set() {
+      throw new Unsupported(evaluating, "writing process.env at load time is unsupported");
+    }
+  }
+  const envObject = new JsObject(ObjectPrototype);
+  envObject.builtin = true;
+  envObject.props = new EnvironmentProps();
+  processObject.props.set("env", dataProp(envObject, true, true, true));
+  function readEnvironment(key, node) {
+    environment.push({ name: key, node });
+  }
+  const globalObject = new JsObject(ObjectPrototype);
+  globalObject.builtin = true;
+  globalObject.extensible = false;
+  globalObject.globalObject = true;
   function hostCall(fn, node) {
     try {
       return fn();
@@ -1022,7 +1237,20 @@ function evaluatePackage(pkg, sourceOf) {
       const prop = current.props.get(key);
       if (prop) return { prop, holder: current };
       const host = hostPrototypes.get(current);
-      if (host && Object.hasOwn(host, key) && key !== "__proto__") return { unsupported: true };
+      if (current.opaque) {
+        const member = typeof key === "symbol" ? void 0 : hostMember(current.opaque, key);
+        if (!member) return void 0;
+        if (typeof member.value === "function") return { prop: dataProp(hostValue(`${current.name}.${key}`, member.value)), holder: current, host: true };
+        if ("value" in member && isPrimitive(member.value) && typeof member.value !== "symbol") return { prop: dataProp(member.value), holder: current, host: true };
+        return { unsupported: true };
+      }
+      if (host && Object.hasOwn(host, key) && key !== "__proto__") {
+        const member = Object.getOwnPropertyDescriptor(host, key);
+        if (typeof member.value === "function" && current.builtin && !errorPrototypes.has(current)) {
+          return { prop: dataProp(hostValue(`${hostNames.get(host) ?? "?"}.${String(key)}`, member.value)), holder: current, host: true };
+        }
+        return { unsupported: true };
+      }
       if (current === ObjectPrototype && key === "__proto__") return { unsupported: true };
       if (key === "stack" && errorPrototypes.has(current)) return { unsupported: true };
     }
@@ -1059,6 +1287,24 @@ function evaluatePackage(pkg, sourceOf) {
       if (REGEXP_FIELDS.includes(key)) return base[key];
       return getFrom(RegExpPrototype, key, base, node);
     }
+    if (base instanceof JsHost) {
+      const value = typeof key === "symbol" ? void 0 : base.host[key];
+      if (isPrimitive(value) && typeof value !== "symbol") return value;
+      throw new Unsupported(node, `the member ${String(key)} of a host ${Object.prototype.toString.call(base.host).slice(8, -1)} is unsupported at load time`);
+    }
+    if (base === envObject && typeof key === "string") {
+      readEnvironment(key, node);
+      return getFrom(ObjectPrototype, key, base, node);
+    }
+    if (base === processObject && typeof key === "string" && !base.props.has(key) && key in process) {
+      throw new Unsupported(node, `process.${key} is state of the machine the program runs on: initialization that reads it runs at run time, which compiled packages do not support yet`);
+    }
+    if (base === globalObject && typeof key === "string") {
+      const binding = globalScope.vars.get(key);
+      if (binding) return binding.value;
+      if (!hostGlobal(key)) return void 0;
+      return lookupName(key, node, globalScope).value;
+    }
     return getFrom(base, key, base, node);
   }
   function getFrom(object, key, receiver, node) {
@@ -1070,6 +1316,10 @@ function evaluatePackage(pkg, sourceOf) {
     return prop.get === void 0 ? void 0 : call(prop.get, receiver, [], node);
   }
   function hasOwn(object, key, node) {
+    if (object === envObject && typeof key === "string") {
+      readEnvironment(key, node);
+      return false;
+    }
     if (Array.isArray(object)) return key === "length" || arrayIndex(key) !== void 0 && arrayIndex(key) < object.length;
     if (typeof object === "string") return key === "length" || arrayIndex(key) !== void 0 && arrayIndex(key) < object.length;
     if (object instanceof JsObject) return object.props.has(key);
@@ -1077,6 +1327,7 @@ function evaluatePackage(pkg, sourceOf) {
     throw new Unsupported(node, "hasOwnProperty of this value is unsupported at load time");
   }
   function has2(object, key, node) {
+    if (object === envObject && typeof key === "string") readEnvironment(key, node);
     if (Array.isArray(object)) {
       if (key === "length" || arrayIndex(key) !== void 0 && arrayIndex(key) < object.length) return true;
       return has2(ArrayPrototype, key, node);
@@ -1096,6 +1347,7 @@ function evaluatePackage(pkg, sourceOf) {
   }
   function set(base, key, value, node, strict) {
     if (++steps > STEP_BUDGET) throw new Unsupported(node, "load-time evaluation exceeds its step budget");
+    if (base === envObject) throw new Unsupported(node, "writing process.env at load time is unsupported");
     if (base !== null && typeof base === "object") guardWrite(base, node);
     if (base === void 0 || base === null) throwError(errors.get("TypeError"), `Cannot set properties of ${base}`, node);
     if (isPrimitive(base)) {
@@ -1114,9 +1366,15 @@ function evaluatePackage(pkg, sourceOf) {
       base.lastIndex = value;
       return;
     }
+    if (base instanceof JsHost && ArrayBuffer.isView(base.host) && !(base.host instanceof DataView) && arrayIndex(key) !== void 0 && typeof value === "number") {
+      if (base.frozen) throw new Unsupported(node, "changing a typed array compiled code holds");
+      base.host[arrayIndex(key)] = value;
+      base.mutated = true;
+      return;
+    }
     if (base.builtin) throw new Unsupported(node, `changing the built-in object member ${String(key)} at load time is unsupported`);
     let found = lookup(base, key);
-    if (found?.unsupported) {
+    if (found?.unsupported || found?.host) {
       if (key === "__proto__") throw new Unsupported(node, "assignment to __proto__ is unsupported");
       found = void 0;
     }
@@ -1302,13 +1560,19 @@ function evaluatePackage(pkg, sourceOf) {
   }
   const globalScope = new Scope(void 0, true);
   for (const [name, value] of globals) globalScope.declare(name, value, false);
+  globalScope.declare("process", processObject, false);
+  globalScope.declare("global", globalObject, false);
+  globalScope.declare("globalThis", globalObject, false);
   function lookupName(name, node, scope) {
     const binding = scope.find(name);
     if (!binding) {
       if (!hostGlobal(name)) throwError(errors.get("ReferenceError"), `${name} is not defined`, node);
-      if (name === "console" || name === "process" || name === "globalThis" || name === "window" || name === "Date" || name === "setTimeout" || name === "eval" || name === "Function") {
+      if (name === "console" || name === "window" || name === "Date" || name === "eval") {
         throw new Unsupported(node, `${name} is not available at load time (I/O, host state or non-determinism)`);
       }
+      const value = globalThis[name];
+      if (name === "Reflect") return { value: hostValue(name, value), mutable: false };
+      if (typeof value === "function") return { value: hostValue(name, value), mutable: false };
       throw new Unsupported(node, `the global ${name} is unsupported at load time`);
     }
     if (binding.value === UNINITIALIZED) throwError(errors.get("ReferenceError"), `Cannot access '${name}' before initialization`, node);
@@ -1681,8 +1945,16 @@ function evaluatePackage(pkg, sourceOf) {
   ]);
   function instanceOf(value, ctor, node) {
     if (!isCallable(ctor)) throwError(errors.get("TypeError"), "Right-hand side of 'instanceof' is not callable", node);
+    const custom = lookup(ctor, Symbol.hasInstance);
+    if (custom?.unsupported) throw new Unsupported(node, "instanceof through this built-in is unsupported at load time");
+    if (custom && !custom.host) return truthy(call(getFrom(ctor, Symbol.hasInstance, ctor, node), ctor, [value], node));
     if (ctor === RegExpCtor) return value instanceof RegExp;
     if (ctor === ArrayCtor) return Array.isArray(value);
+    if (ctor.opaque) {
+      if (value instanceof JsHost) return value.host instanceof ctor.opaque;
+      if (isPrimitive(value)) return false;
+      throw new Unsupported(node, `instanceof ${ctor.name} of a load-time object is unsupported`);
+    }
     if (Array.isArray(value) || value instanceof RegExp) {
       if (ctor === ObjectCtor) return true;
       if (ctor instanceof JsBuiltin) return false;
@@ -1949,10 +2221,7 @@ function evaluatePackage(pkg, sourceOf) {
         continue;
       }
       if (typeof value === "function") {
-        const unavailable = (_self, _args, at) => {
-          throw new Unsupported(at, `the Node.js built-in ${name}.${key} cannot run at compile time`);
-        };
-        const fn = builtin(`${name}.${key}`, unavailable, (args) => unavailable(void 0, args, node));
+        const fn = hostValue(`${name}.${key}`, value);
         fn.nodeBuiltin = `${name}.${key}`;
         exportsObject.props.set(key, dataProp(fn));
       } else {
@@ -1973,7 +2242,7 @@ function evaluatePackage(pkg, sourceOf) {
     const target = pkg.modules.get(file)?.requires.get(specifier);
     if (!target) throw new Unsupported(node, `require('${specifier}') is not a module of the package`);
     const state = evaluateModule(target);
-    if (state.status === "running") throw new Unsupported(node, `require('${specifier}') is cyclic; partially initialized exports are unsupported`);
+    if (state.status === "running") return get(state.module, "exports", node);
     if (state.status === "failed") {
       throw new Unsupported(node, `require('${specifier}') loads a module whose initialization cannot be evaluated (${state.failure.message})`);
     }
@@ -1994,10 +2263,12 @@ function evaluatePackage(pkg, sourceOf) {
     scope.declare("exports", exportsObject, true);
     const state = { status: "running", file, scope, module: moduleObject, exports: exportsObject, completed: 0, failure: void 0 };
     states.set(file, state);
+    const outer = evaluating;
     try {
       hoist(source.statements, scope, scope.strict);
       for (const statement of source.statements) {
         site = statement;
+        evaluating = statement;
         const completion = run(statement, scope);
         if (completion) throw new Unsupported(statement, "break, continue or return at module level");
         state.completed++;
@@ -2018,6 +2289,7 @@ function evaluatePackage(pkg, sourceOf) {
       state.status = "failed";
     } finally {
       site = void 0;
+      evaluating = outer;
     }
     return state;
   }
@@ -2026,6 +2298,8 @@ function evaluatePackage(pkg, sourceOf) {
   let preexisting, builtins2;
   return {
     modules: states,
+    // The environment variables load-time code read, as unset (see envObject).
+    environment,
     ObjectPrototype,
     FunctionPrototype,
     ErrorPrototype,
@@ -2096,11 +2370,15 @@ function evaluatePackage(pkg, sourceOf) {
     callFunction: (file, name, args) => {
       const value = states.get(file)?.scope.vars.get(name)?.value;
       if (!(value instanceof JsFunction)) return { error: `${name} is not a function of the module` };
+      const outer = evaluating;
+      evaluating = value.node;
       try {
         return { value: call(value, void 0, args, value.node) };
       } catch (error) {
         if (error instanceof Unsupported || error instanceof Thrown) return { error: "the call cannot be evaluated" };
         throw error;
+      } finally {
+        evaluating = outer;
       }
     }
   };
@@ -2772,6 +3050,28 @@ function buildModel(program, pkg, { errors } = {}) {
       const state = heap.modules.get(module.file);
       if (state?.status !== "done") continue;
       const exportsObject = state.module.props.get("exports")?.value;
+      const site = module.source.statements.find((statement) => typescript_default.isExpressionStatement(statement) && typescript_default.isBinaryExpression(strip2(statement.expression)) && isModuleExports(strip2(strip2(statement.expression).left))) ?? module.source.statements[0];
+      const declaredFunction = (value) => value instanceof JsFunction && typescript_default.isFunctionDeclaration(value.node) && value.node.name && value.node.parent === value.node.getSourceFile() && fileOf.has(value.node.getSourceFile());
+      if (exportsObject instanceof JsFunction) {
+        if (declaredFunction(exportsObject) && !module.exports.size) {
+          module.exports.set("default", { name: "default", value: exportsObject.node.name, node: site, derived: true });
+        }
+        continue;
+      }
+      if (!(exportsObject instanceof JsObject) || exportsObject.builtin) continue;
+      if (module.exports.size && exportsObject === state.exports) continue;
+      for (const key of ownKeys(exportsObject)) {
+        if (typeof key === "symbol" || module.exports.has(key)) continue;
+        const prop = exportsObject.props.get(key);
+        if (!prop.enumerable) continue;
+        const value = prop.value;
+        module.exports.set(key, { name: key, value: declaredFunction(value) ? value.node.name : site, node: site, derived: true });
+      }
+    }
+    for (const module of modules.values()) {
+      const state = heap.modules.get(module.file);
+      if (state?.status !== "done") continue;
+      const exportsObject = state.module.props.get("exports")?.value;
       for (const exported of module.exports.values()) {
         const value = exported.value;
         if (typescript_default.isIdentifier(value) || typescript_default.isPropertyAccessExpression(value)) continue;
@@ -2802,25 +3102,65 @@ function buildModel(program, pkg, { errors } = {}) {
       if (expression && typescript_default.isCallExpression(expression) && typescript_default.isPropertyAccessExpression(expression.expression) && expression.expression.name.text === "call" && expression.arguments[0]?.kind === K2.ThisKeyword) {
         const called = classOfIdentifier(strip2(expression.expression.expression));
         if (called) {
-          if (called !== info.base) jsFail(expression, "a constructor can only call its own base constructor");
-          if (info.superCall) jsFail(expression, "the base constructor is called twice");
-          info.superCall = { statement, call: expression };
+          if (called !== info.base) info.failures.push({ node: expression, message: "a constructor can only call its own base constructor" });
+          else if (info.superCall) info.failures.push({ node: expression, message: "the base constructor is called twice" });
+          else info.superCall = { statement, call: expression };
         }
       }
     }
+    const [first] = body.statements;
+    if (first && factoryGuard(first, info)) info.factoryGuard = first;
     (function visit(node) {
+      if (node === info.factoryGuard) return;
       if (node !== info.decl && isFunctionLike(node) && !typescript_default.isArrowFunction(node)) return;
-      if (typescript_default.isReturnStatement(node) && node.expression) jsFail(node, "a constructor function that returns a value is unsupported");
+      if (typescript_default.isReturnStatement(node) && node.expression) {
+        info.failures.push({ node, message: "a constructor function that returns a value is unsupported" });
+        return;
+      }
       typescript_default.forEachChild(node, visit);
     })(body);
   }
-  const model = { program, checker, pkg, modules, classes, functions, variables, resolve: resolve12, valueAt, classOfIdentifier, findMember };
+  const environment = [...new Map(heap.environment.map(({ name, node }) => {
+    const origin = node ? where(node) : pkg.entry;
+    return [name + "\0" + origin, { name, origin }];
+  })).values()];
+  const model = {
+    program,
+    checker,
+    pkg,
+    modules,
+    classes,
+    functions,
+    variables,
+    resolve: resolve12,
+    valueAt,
+    classOfIdentifier,
+    findMember,
+    environment
+  };
   model.inBounds = boundsProver(model);
   model.evaluateCall = (fn, args) => heap.callFunction(fileOf.get(fn.getSourceFile()), fn.name.text, args);
   model.fold = (node, bindings) => heap.fold(fileOf.get(node.getSourceFile()), node, bindings);
   model.exportsOf = (file) => heap.exportsOf(file);
   model.isBuiltin = (object) => heap.isBuiltin(object);
   return model;
+}
+function factoryGuard(statement, info) {
+  if (!typescript_default.isIfStatement(statement) || statement.elseStatement) return false;
+  const test = strip2(statement.expression);
+  if (!typescript_default.isPrefixUnaryExpression(test) || test.operator !== typescript_default.SyntaxKind.ExclamationToken) return false;
+  const check = strip2(test.operand);
+  if (!typescript_default.isBinaryExpression(check) || check.operatorToken.kind !== typescript_default.SyntaxKind.InstanceOfKeyword || check.left.kind !== typescript_default.SyntaxKind.ThisKeyword || !typescript_default.isIdentifier(check.right) || check.right.text !== info.name) return false;
+  let then = statement.thenStatement;
+  if (typescript_default.isBlock(then)) {
+    if (then.statements.length !== 1) return false;
+    [then] = then.statements;
+  }
+  const made = typescript_default.isReturnStatement(then) && then.expression && strip2(then.expression);
+  if (!made || !typescript_default.isNewExpression(made) || !typescript_default.isIdentifier(made.expression) || made.expression.text !== info.name) return false;
+  const params = info.decl.parameters;
+  const args = made.arguments ?? [];
+  return args.length === params.length && args.every((arg, index) => typescript_default.isIdentifier(arg) && typescript_default.isIdentifier(params[index].name) && arg.text === params[index].name.text);
 }
 function ownersOf(model) {
   const owners = /* @__PURE__ */ new Map();
@@ -3513,9 +3853,11 @@ function inferTypes(model, { seeds, imported, recordClasses = /* @__PURE__ */ ne
       moduleSymbol = checker.getAmbientModules().find((symbol) => symbol.name === JSON.stringify(packageName5));
     }
     const declared = moduleSymbol ? checker.getExportsOfModule(moduleSymbol) : [];
+    const exportEquals = moduleSymbol && checker.resolveExternalModuleSymbol(moduleSymbol);
+    const named = exportEquals && exportEquals !== moduleSymbol ? [[exportEquals, "default"]] : declared.map((symbol) => [symbol, symbol.name]);
     const pairs = [];
-    for (const symbol of declared) {
-      const runtime = runtimeExports(symbol.name);
+    for (const [symbol, name] of named) {
+      const runtime = runtimeExports(name);
       if (!runtime) continue;
       const target = symbol.flags & typescript_default.SymbolFlags.Alias ? checker.getAliasedSymbol(symbol) : symbol;
       pairs.push({ runtime, target });
@@ -3537,6 +3879,15 @@ function inferTypes(model, { seeds, imported, recordClasses = /* @__PURE__ */ ne
         const info = runtime.info;
         if (target.flags & typescript_default.SymbolFlags.Value) {
           for (const signature2 of checker.getTypeOfSymbol(target).getConstructSignatures()) seedSignature(signature2, info.decl, info);
+        }
+        if (target.flags & typescript_default.SymbolFlags.Class) {
+          for (const property3 of checker.getPropertiesOfType(checker.getTypeOfSymbol(target))) {
+            const member = info.statics.get(property3.name);
+            const signature2 = member?.kind === "method" && checker.getTypeOfSymbol(property3).getCallSignatures()[0];
+            if (!signature2) continue;
+            seedSignature(signature2, member.fn, info);
+            add(returnSlot(member.fn), fromType(signature2.getReturnType(), info));
+          }
         }
         const instance = checker.getDeclaredTypeOfSymbol(target);
         for (const property3 of checker.getPropertiesOfType(instance)) {
@@ -7589,6 +7940,7 @@ function emitPackage(model, types, rootNames, { errors, memberNames, extraClasse
     const ctor = info.decl;
     const { params } = signature2(ctor, classRef, typed2, { result: false });
     const edits = [];
+    if (info.factoryGuard) edits.push({ pos: info.factoryGuard.getStart(source), end: info.factoryGuard.end, text: "" });
     if (info.extendsError && !info.base) {
       edits.push({ pos: ctor.body.getStart(source) + 1, end: ctor.body.getStart(source) + 1, text: " super();" });
     }
@@ -8402,7 +8754,10 @@ function importedNames(input, name) {
   let all = false;
   for (const statement of source.statements) {
     if (!(typescript_default.isImportDeclaration(statement) || typescript_default.isExportDeclaration(statement)) || !statement.moduleSpecifier || !typescript_default.isStringLiteral(statement.moduleSpecifier) || statement.moduleSpecifier.text !== name) continue;
-    const bindings = typescript_default.isImportDeclaration(statement) ? statement.importClause?.namedBindings : statement.exportClause;
+    const clause = typescript_default.isImportDeclaration(statement) ? statement.importClause : void 0;
+    if (clause?.name) names.add("default");
+    const bindings = typescript_default.isImportDeclaration(statement) ? clause?.namedBindings : statement.exportClause;
+    if (clause?.name && !bindings) continue;
     if (!bindings || typescript_default.isNamespaceImport(bindings) || typescript_default.isNamespaceExport(bindings)) all = true;
     else for (const element of bindings.elements) names.add((element.propertyName ?? element.name).text);
   }
@@ -8469,8 +8824,9 @@ function analyzePackage(pkg, errors, imported) {
   const types = inferTypes(model, { seeds: { declarations: declarations2, exports: runtimeExports, packageName: pkg.name }, imported });
   return { model, types };
 }
-function lowerPackages(input, projectRoot, names, sources = [input]) {
-  const packages = names.map((name) => loadPackage(name, dirname5(input), projectRoot));
+function lowerPackages(input, projectRoot, names, sources = [input], { builtinPackages = [] } = {}) {
+  const builtins2 = builtinPackageMap(builtinPackages);
+  const packages = names.map((name) => loadPackage(name, dirname5(input), projectRoot, { builtinPackages: builtins2 }));
   const analyzedBy = /* @__PURE__ */ new Map();
   for (const pkg of packages) {
     for (const [folder, name] of pkg.packages) {
@@ -8480,19 +8836,21 @@ function lowerPackages(input, projectRoot, names, sources = [input]) {
     }
   }
   const virtual = /* @__PURE__ */ new Map();
+  const environment = [];
   const memberNames = new Set(sources.flatMap((file) => [...usedNames(file)]));
   for (const pkg of packages) {
     const imported = sources.map((file) => importedNames(file, pkg.name));
     const names2 = imported.includes(void 0) ? void 0 : new Set(imported.flatMap((set) => [...set]));
     const { model, types } = analyzePackage(pkg, void 0, names2);
+    environment.push(...model.environment);
     const files = emitPackage(model, types, names2, { memberNames });
     for (const file of files.values()) virtual.set(resolve4(file.path), file);
     pkg.virtualEntry = resolve4(virtualPath(pkg.entry));
   }
-  return { packages, virtual };
+  return { packages, virtual, environment };
 }
-function packageCoverage(name, fromDirectory) {
-  const pkg = loadPackage(name, fromDirectory);
+function packageCoverage(name, fromDirectory, { builtinPackages = [] } = {}) {
+  const pkg = loadPackage(name, fromDirectory, void 0, { builtinPackages: builtinPackageMap(builtinPackages) });
   const errors = [];
   const { model, types } = analyzePackage(pkg, errors);
   const relativeTo = (message) => message.replaceAll(pkg.folder.replaceAll("\\", "/") + "/", "").replaceAll(pkg.folder + "\\", "");
@@ -8598,7 +8956,7 @@ import { dirname as dirname7, isAbsolute as isAbsolute2 } from "node:path";
 
 // src/host.mjs
 import { dirname as dirname6, resolve as resolve5 } from "node:path";
-import { fileURLToPath, pathToFileURL } from "node:url";
+import { fileURLToPath as fileURLToPath2, pathToFileURL } from "node:url";
 
 // src/host-encoding.mjs
 var ENCODINGS = [
@@ -8997,7 +9355,7 @@ var URL_COMPONENTS = [
   "search",
   "hash"
 ];
-var NODE_VERSION = "v24.14.1";
+var NODE_VERSION2 = "v24.14.1";
 var ARRAY_MUTATORS = /* @__PURE__ */ new Set(["push", "pop", "shift", "unshift", "splice", "sort", "reverse", "fill", "copyWithin"]);
 var TEXT_FUNCTIONS = /* @__PURE__ */ new Set(["atob", "btoa", "encodeURIComponent", "encodeURI", "decodeURIComponent", "decodeURI"]);
 var USAGES = { encrypt: 1, decrypt: 2, sign: 4, verify: 8, deriveKey: 16, deriveBits: 32, wrapKey: 64, unwrapKey: 128 };
@@ -9020,8 +9378,8 @@ var PATH_FUNCTIONS = /* @__PURE__ */ new Set([
 var PATH_CONSTANTS = /* @__PURE__ */ new Set(["sep", "delimiter"]);
 var PATH_PARTS = ["root", "dir", "base", "ext", "name"];
 var pathModuleVariant = (specifier) => specifier.endsWith("/posix") ? 0 : specifier.endsWith("/win32") ? 1 : 2;
-var NODE_DECLARATIONS = fileURLToPath(new URL("./host-node.d.ts", import.meta.url));
-var URL_DECLARATIONS = fileURLToPath(new URL("./host-url.d.ts", import.meta.url));
+var NODE_DECLARATIONS = fileURLToPath2(new URL("./host-node.d.ts", import.meta.url));
+var URL_DECLARATIONS = fileURLToPath2(new URL("./host-url.d.ts", import.meta.url));
 var isHostModule = (specifier) => HOST_MODULES.has(specifier);
 var namedImportsOnly = (specifier) => !PATH_MODULES.has(specifier);
 function hostRoots(input, options) {
@@ -9689,7 +10047,7 @@ function createHost(ctx) {
     }
     if (typescript_default.isPropertyAccessExpression(node) && !node.questionDotToken && typescript_default.isPropertyAccessExpression(strip3(node.expression)) && strip3(node.expression).name.text === "versions" && isProcess(strip3(node.expression).expression)) {
       const version = Object.hasOwn(NODE_VERSIONS, node.name.text) ? NODE_VERSIONS[node.name.text] : void 0;
-      if (version === void 0) fail3(node, `process.versions.${node.name.text} is not a version Node.js ${NODE_VERSION} reports`);
+      if (version === void 0) fail3(node, `process.versions.${node.name.text} is not a version Node.js ${NODE_VERSION2} reports`);
       return { type: "text", ir: textLiteral(version) };
     }
     const builtin = builtinCall(node);
@@ -9710,7 +10068,7 @@ function createHost(ctx) {
     if (name === "platform") return host("process.platform", [], "text");
     if (name === "exitCode") return host("process.exitCode", [], "optionalnumber");
     if (name === "versions") fail3(node, "process.versions is read by name (process.versions.node)");
-    if (name === "version") return { type: "text", ir: textLiteral(NODE_VERSION) };
+    if (name === "version") return { type: "text", ir: textLiteral(NODE_VERSION2) };
     if (name === "env") fail3(node, "process.env is read by name (process.env.NAME or process.env[name])");
     fail3(node, `process.${name} is not supported by the host layer`);
   }
@@ -14396,6 +14754,9 @@ function createPromiseLowering(ctx) {
     const declarations2 = checker.getSymbolAtLocation(identifier)?.declarations;
     return Boolean(declarations2?.length) && declarations2.every((decl) => isNodeDeclarationFile(decl.getSourceFile()));
   }
+  function isNextTick(node) {
+    return typescript_default.isPropertyAccessExpression(node) && node.name.text === "nextTick" && typescript_default.isIdentifier(node.expression) && node.expression.text === "process" && scheduler(node.expression);
+  }
   function isGlobalCall(node, name) {
     return typescript_default.isCallExpression(node) && typescript_default.isIdentifier(node.expression) && node.expression.text === name && scheduler(node.expression);
   }
@@ -14426,9 +14787,7 @@ function createPromiseLowering(ctx) {
       if (HOST_GLOBALS2.has(head.text)) fail3(head, `${head.text} is not provided by the host platform layer yet`);
       fail3(head, `${head.text} is unsupported`);
     }
-    if (typescript_default.isPropertyAccessExpression(node) && node.name.text === "nextTick" && typescript_default.isIdentifier(node.expression) && node.expression.text === "process") {
-      fail3(node, "process.nextTick is unsupported");
-    }
+    if (isNextTick(node)) fail3(node, "process.nextTick can only be called as a statement, with one callback");
     if (typescript_default.isNewExpression(node) && isPromiseGlobal(node.expression)) return newPromise(node, locals);
     if (!typescript_default.isCallExpression(node)) return void 0;
     const callee = node.expression;
@@ -14460,6 +14819,14 @@ function createPromiseLowering(ctx) {
     }
     if (isGlobalCall(node, "queueMicrotask") || isGlobalCall(node, "setTimeout") || isGlobalCall(node, "setInterval") || isGlobalCall(node, "setImmediate")) {
       return [{ kind: "expr", value: scheduling(node, locals) }];
+    }
+    if (typescript_default.isCallExpression(node) && isNextTick(node.expression)) {
+      if (node.arguments.length !== 1) fail3(node, "process.nextTick takes one callback here (pass extra values through a closure)");
+      return [{ kind: "expr", value: {
+        kind: "queuemicrotask",
+        tick: true,
+        callback: detached(node.arguments[0], locals, [], "void", "a process.nextTick callback")
+      } }];
     }
     if (typescript_default.isAwaitExpression(node) || typescript_default.isCallExpression(node) || typescript_default.isNewExpression(node)) {
       const value = expression(node, locals);
@@ -17149,7 +17516,14 @@ function formatDiagnostic2(diagnostic) {
   const { line, character } = diagnostic.file.getLineAndCharacterOfPosition(diagnostic.start);
   return `${diagnostic.file.fileName}:${line + 1}:${character + 1}: TS${diagnostic.code}: ${message}`;
 }
-function analyzeFile(input, project, { allowPackages = [], compilePackages = [], packageSources = [], interopPackages = [] } = {}) {
+function isCommonJsEntry(source, options) {
+  const name = source.fileName;
+  if (/\.c[jt]s$/u.test(name)) return true;
+  if (/\.m[jt]s$/u.test(name)) return false;
+  if (source.impliedNodeFormat !== void 0) return source.impliedNodeFormat === typescript_default.ModuleKind.CommonJS;
+  return options.module === typescript_default.ModuleKind.CommonJS;
+}
+function analyzeFile(input, project, { allowPackages = [], compilePackages = [], packageSources = [], interopPackages = [], builtinPackages = [] } = {}) {
   checkInteropPackages(interopPackages);
   const both = interopPackages.find((name) => compilePackages.includes(name));
   if (both) throw new Error(`--interop-package ${both}: the package is also selected by --compile-package`);
@@ -17163,11 +17537,11 @@ function analyzeFile(input, project, { allowPackages = [], compilePackages = [],
   }
   const options = unitOptions(configured);
   let baseHost = (hostOptions) => typescript_default.createCompilerHost(hostOptions);
+  let lowered;
   if (compilePackages.length) {
-    let lowered;
     try {
       const sources = [.../* @__PURE__ */ new Set([...typescript_default.createProgram({ rootNames: hostRoots(input, options), options }).getSourceFiles().filter((file) => !file.isDeclarationFile && !file.fileName.split(/[\\/]/u).includes("node_modules")).map((file) => resolve9(file.fileName)), ...packageSourceFiles(packageSources).map((file) => resolve9(file))])];
-      lowered = lowerPackages(input, project && dirname10(project), compilePackages, sources);
+      lowered = lowerPackages(input, project && dirname10(project), compilePackages, sources, { builtinPackages });
     } catch (error) {
       if (error instanceof JsError) throw new Error(error.message);
       throw error;
@@ -17195,7 +17569,8 @@ function analyzeFile(input, project, { allowPackages = [], compilePackages = [],
     allowPackages,
     compilePackages,
     interopPackages,
-    units: units && unitContext(program, units)
+    units: units && unitContext(program, units),
+    environment: lowered?.environment ?? []
   });
 }
 function typeOnlyModule(source, checker) {
@@ -17234,7 +17609,7 @@ function failShared(node, kind, message) {
     throw error;
   }
 }
-function analyzeSharing(source, program, project, { allowPackages = [], compilePackages = [], units, interopPackages = [] } = {}, sharedKinds = /* @__PURE__ */ new Set()) {
+function analyzeSharing(source, program, project, { allowPackages = [], compilePackages = [], units, interopPackages = [], environment = [] } = {}, sharedKinds = /* @__PURE__ */ new Set()) {
   const checker = units ? units.checker : program.getTypeChecker();
   const isDefaultLibrary = units ? units.isDefaultLibrary : (file) => program.isSourceFileDefaultLibrary(file);
   const regexUses = /* @__PURE__ */ new Map();
@@ -29458,7 +29833,9 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     items: emitted,
     ...jsonTable.length ? { json: jsonTable } : {},
     ...interopIr ? { interop: interopIr } : {},
-    ...!exposed.size ? { typeonly: true } : {}
+    ...!exposed.size ? { typeonly: true } : {},
+    ...isCommonJsEntry(source, program.getCompilerOptions()) ? { commonjs: true } : {},
+    ...environment.length ? { environment } : {}
   };
   if (interopIr && sharedCollections.size && [...JSON.stringify(interopIr).matchAll(/class<([A-Za-z0-9]+)>/gu)].some((match) => sharedCollectionByName.has(match[1]))) {
     throw new Error(`${source.fileName}: a collection the program shares cannot cross into a package kept as JavaScript`);
@@ -29714,10 +30091,10 @@ function auditProjects(configPaths, emit, { allowPackages = [], root: root2, inv
 }
 
 // bin/ts-to-rust.mjs
-var root = fileURLToPath2(new URL("..", import.meta.url));
+var root = fileURLToPath3(new URL("..", import.meta.url));
 var projectUsage = "Usage: ts-to-rust project --project tsconfig.json [--project ...] --report report.json [--root dir --inventory sources.json] [--emitter path] [--allow-package name]...";
-var usage = "Usage: ts-to-rust [--project tsconfig.json] [--emitter path] [--allow-package name]... [--compile-package name]... [--package-source name=dir]... [--interop-package name]... [--virtual-clock] --input file.ts|file.mts|file.cts --output file.rs";
-var inferUsage = "Usage: ts-to-rust infer --package name [--from dir] [--report report.json]";
+var usage = "Usage: ts-to-rust [--project tsconfig.json] [--emitter path] [--allow-package name]... [--compile-package name]... [--package-source name=dir]... [--interop-package name]... [--builtin-package builtin=package]... [--virtual-clock] --input file.ts|file.mts|file.cts --output file.rs";
+var inferUsage = "Usage: ts-to-rust infer --package name [--from dir] [--report report.json] [--builtin-package builtin=package]...";
 var maximumBytes = 16 * 1024 * 1024;
 function emitNative(ir, explicit) {
   const input = JSON.stringify(ir);
@@ -29759,12 +30136,18 @@ try {
   if (process.argv[2] === "infer") {
     const { values } = parseArgs({
       args: process.argv.slice(3),
-      options: { package: { type: "string" }, from: { type: "string" }, report: { type: "string" }, help: { type: "boolean" } }
+      options: {
+        package: { type: "string" },
+        from: { type: "string" },
+        report: { type: "string" },
+        "builtin-package": { type: "string", multiple: true },
+        help: { type: "boolean" }
+      }
     });
     if (values.help) console.log(inferUsage);
     else {
       if (!values.package) throw new Error(inferUsage);
-      const report = JSON.stringify(packageCoverage(values.package, resolve11(values.from ?? ".")), null, 2) + "\n";
+      const report = JSON.stringify(packageCoverage(values.package, resolve11(values.from ?? "."), { builtinPackages: values["builtin-package"] }), null, 2) + "\n";
       if (values.report) writeAtomically(resolve11(values.report), report);
       else process.stdout.write(report);
     }
@@ -29806,6 +30189,7 @@ try {
         "compile-package": { type: "string", multiple: true },
         "package-source": { type: "string", multiple: true },
         "interop-package": { type: "string", multiple: true },
+        "builtin-package": { type: "string", multiple: true },
         "virtual-clock": { type: "boolean" },
         help: { type: "boolean" }
       }
@@ -29819,7 +30203,8 @@ try {
         allowPackages: values["allow-package"],
         compilePackages: values["compile-package"],
         packageSources: values["package-source"],
-        interopPackages: values["interop-package"]
+        interopPackages: values["interop-package"],
+        builtinPackages: values["builtin-package"]
       });
       if (values["virtual-clock"]) ir.virtualclock = true;
       const rust = emitNative(ir, values.emitter);

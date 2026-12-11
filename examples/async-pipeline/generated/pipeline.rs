@@ -214,7 +214,7 @@ move |_: ()| -> ::core::result::Result<(), self::__tsr_error::Error> {
 /// Runs `runPipeline` to completion: every job and timer it leads to, as Node.js runs a
 /// program before it exits.
 pub fn run_pipeline() -> ::core::result::Result<::std::vec::Vec<::core::primitive::u16>, self::__tsr_error::Error> {
-    self::__tsr_async::run(__tsr_async_run_pipeline)
+    self::__tsr_async::run_in(self::__tsr_async::Entry::PromiseJob, __tsr_async_run_pipeline)
 }
 pub use self::run_pipeline as runPipeline;
 
@@ -1014,6 +1014,8 @@ pub mod __tsr_async {
         /// The loop's time origin (wall clock) and the virtual clock, in milliseconds.
         origin: Option<Instant>,
         virtual_now: f64,
+        /// `process.nextTick` callbacks, which run before the microtask queue.
+        ticks: VecDeque<Job>,
         /// The last timer id handed out.
         last_id: u64,
         /// The intervals not cleared yet (one may be running).
@@ -1860,6 +1862,17 @@ pub mod __tsr_async {
         VIRTUAL.with(Cell::get)
     }
 
+    /// `process.nextTick(callback)`: runs once the current job ends, before any microtask.
+    pub fn next_tick(callback: impl FnOnce() -> Result<(), Error> + Send + 'static) {
+        with_loop(|state| {
+            state.ticks.push_back(Box::new(move || {
+                if let Err(error) = callback() {
+                    uncaught(&error);
+                }
+            }));
+        });
+    }
+
     /// The virtual time all event loops have skipped, in milliseconds (see `skipped_time`).
     static SKIPPED: Mutex<f64> = Mutex::new(0.0);
 
@@ -2208,14 +2221,18 @@ pub mod __tsr_async {
         with_loop(|state| state.microtasks.pop_front())
     }
 
-    /// Node.js's `processTicksAndRejections`: writes pending warnings (its next-tick queue),
-    /// runs every queued microtask, then ends the program if a promise rejected meanwhile is
-    /// still unhandled (Node.js's default `--unhandled-rejections=throw`).
+    /// Node.js's `processTicksAndRejections`: writes pending warnings and runs the queued
+    /// `process.nextTick` callbacks (its next-tick queue), then every queued microtask, and
+    /// again while those queued more ticks; then ends the program if a promise rejected
+    /// meanwhile is still unhandled (Node.js's default `--unhandled-rejections=throw`).
     /// With a shared job queue attached, that queue (another engine's next ticks and jobs) is
-    /// drained too, until both are empty.
+    /// drained too, until all are empty.
     fn run_microtasks() {
-        flush_warnings();
         loop {
+            flush_warnings();
+            while let Some(job) = with_loop(|state| state.ticks.pop_front()) {
+                job();
+            }
             while let Some(job) = next_microtask() {
                 job();
             }
@@ -2225,7 +2242,7 @@ pub mod __tsr_async {
             {
                 uncaught(&error);
             }
-            if with_loop(|state| state.microtasks.is_empty()) {
+            if with_loop(|state| state.microtasks.is_empty() && state.ticks.is_empty()) {
                 break;
             }
         }
@@ -2470,14 +2487,46 @@ pub mod __tsr_async {
     ///
     /// As `run` does.
     pub fn run_sync<T>(body: impl FnOnce() -> T) -> T {
+        run_sync_in(Entry::Task, body)
+    }
+
+    /// `run_sync` for an entry of the given kind (see `Entry`).
+    ///
+    /// # Panics
+    ///
+    /// As `run` does.
+    pub fn run_sync_in<T>(entry: Entry, body: impl FnOnce() -> T) -> T {
         if running() {
             return body();
         }
         begin();
         let _running = Running;
         let value = body();
-        drive();
+        drive_entry(entry);
         value
+    }
+
+    /// How Node.js runs the entry module's code, which decides when `process.nextTick`
+    /// callbacks queued by it run.
+    #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+    pub enum Entry {
+        /// A CommonJS module: its code runs as a task, so its ticks run before any promise job.
+        Task,
+        /// An ES module: its evaluation is a promise job, so the promise jobs it queues (and
+        /// those they queue) run before its ticks.
+        PromiseJob,
+    }
+
+    /// `drive` after the entry's code ran: for an ES module, the promise jobs it queued run
+    /// first, then its ticks (Node.js drains V8's queue after a module's evaluation, before
+    /// its own tick queue).
+    fn drive_entry(entry: Entry) {
+        if entry == Entry::PromiseJob {
+            while let Some(job) = next_microtask() {
+                job();
+            }
+        }
+        drive();
     }
 
     /// Runs a program to completion: `start` (which calls an async function), then every
@@ -2491,11 +2540,23 @@ pub mod __tsr_async {
     /// settles. An unhandled rejection or an uncaught exception in a callback ends the
     /// process (see `uncaught`).
     pub fn run<T: Clone + Send + 'static>(start: impl FnOnce() -> Promise<T>) -> Result<T, Error> {
+        run_in(Entry::Task, start)
+    }
+
+    /// `run` for an entry of the given kind (see `Entry`).
+    ///
+    /// # Panics
+    ///
+    /// As `run` does.
+    pub fn run_in<T: Clone + Send + 'static>(
+        entry: Entry,
+        start: impl FnOnce() -> Promise<T>,
+    ) -> Result<T, Error> {
         begin();
         let _running = Running;
         let promise = start();
         promise.mark_handled();
-        drive();
+        drive_entry(entry);
         promise
             .outcome()
             .expect("the promise settles before the event loop runs out of work")
@@ -2510,7 +2571,19 @@ pub mod __tsr_async {
     pub fn run_result<T: Clone + Send + 'static>(
         start: impl FnOnce() -> Result<Promise<T>, Error>,
     ) -> Result<T, Error> {
-        run(|| start().unwrap_or_else(Promise::rejected))
+        run_result_in(Entry::Task, start)
+    }
+
+    /// `run_result` for an entry of the given kind (see `Entry`).
+    ///
+    /// # Panics
+    ///
+    /// As `run` does.
+    pub fn run_result_in<T: Clone + Send + 'static>(
+        entry: Entry,
+        start: impl FnOnce() -> Result<Promise<T>, Error>,
+    ) -> Result<T, Error> {
+        run_in(entry, || start().unwrap_or_else(Promise::rejected))
     }
 }
 mod __tsr_text_ops {

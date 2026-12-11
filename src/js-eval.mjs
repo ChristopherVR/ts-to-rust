@@ -576,21 +576,28 @@ export function evaluatePackage(pkg, sourceOf) {
   // each variable as unset, and the reads are recorded (`environment`): the compiled program
   // checks at start that they are unset, failing otherwise. Enumerating or writing it fails.
   const environment = [];
+  // The statement (or called function) being evaluated, if any.
+  let evaluating;
   class EnvironmentProps extends Map {
-    keys() { throw new Unsupported(site, 'enumerating process.env at load time is unsupported (its variables are those of the machine the program runs on)'); }
+    // Outside evaluation (the model reading the heap) it has no keys: no value read from it
+    // is compiled.
+    keys() {
+      if (!evaluating) return super.keys();
+      throw new Unsupported(evaluating, 'enumerating process.env at load time is unsupported (its variables are those of the machine the program runs on)');
+    }
     entries() { return this.keys(); }
     values() { return this.keys(); }
     forEach() { return this.keys(); }
     [Symbol.iterator]() { return this.keys(); }
     // Any other way of reading a variable (a property descriptor, ...) reads it as unset too.
     get(key) {
-      if (typeof key === 'string') readEnvironment(key, site);
+      if (typeof key === 'string' && evaluating) readEnvironment(key, evaluating);
       return undefined;
     }
     has(key) {
       return this.get(key) !== undefined;
     }
-    set() { throw new Unsupported(site, 'writing process.env at load time is unsupported'); }
+    set() { throw new Unsupported(evaluating, 'writing process.env at load time is unsupported'); }
   }
   const envObject = new JsObject(ObjectPrototype);
   envObject.builtin = true;
@@ -1669,10 +1676,12 @@ export function evaluatePackage(pkg, sourceOf) {
     scope.declare('exports', exportsObject, true);
     const state = { status: 'running', file, scope, module: moduleObject, exports: exportsObject, completed: 0, failure: undefined };
     states.set(file, state);
+    const outer = evaluating;
     try {
       hoist(source.statements, scope, scope.strict);
       for (const statement of source.statements) {
         site = statement;
+        evaluating = statement;
         const completion = run(statement, scope);
         if (completion) throw new Unsupported(statement, 'break, continue or return at module level');
         state.completed++;
@@ -1694,6 +1703,7 @@ export function evaluatePackage(pkg, sourceOf) {
       state.status = 'failed';
     } finally {
       site = undefined;
+      evaluating = outer;
     }
     return state;
   }
@@ -1774,11 +1784,15 @@ export function evaluatePackage(pkg, sourceOf) {
     callFunction: (file, name, args) => {
       const value = states.get(file)?.scope.vars.get(name)?.value;
       if (!(value instanceof JsFunction)) return { error: `${name} is not a function of the module` };
+      const outer = evaluating;
+      evaluating = value.node;
       try {
         return { value: call(value, undefined, args, value.node) };
       } catch (error) {
         if (error instanceof Unsupported || error instanceof Thrown) return { error: 'the call cannot be evaluated' };
         throw error;
+      } finally {
+        evaluating = outer;
       }
     },
   };
