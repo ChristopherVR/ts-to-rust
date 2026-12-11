@@ -679,6 +679,24 @@ impl<'a> Effects<'a> {
             | Expr::CaughtObject { name, .. } => {
                 self.names.insert(name);
             }
+            Expr::RegExpLiteral { .. } => {}
+            Expr::RegExpNew {
+                pattern,
+                flags,
+                checked,
+            } => {
+                // A SyntaxError for an invalid pattern or flags.
+                self.fatal |= self.range_errors && !checked;
+                self.expression(pattern);
+                if let Some(flags) = flags {
+                    self.expression(flags);
+                }
+            }
+            Expr::RegExpCall { op, args } => {
+                // A TypeError for a regex that is not global.
+                self.fatal |= self.range_errors && op.throws();
+                self.expressions(args);
+            }
             Expr::RegexCall { input, args, .. } => {
                 self.expression(input);
                 for arg in args {

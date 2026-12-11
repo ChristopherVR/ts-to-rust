@@ -1124,4 +1124,48 @@ pub mod __tsr_regex {
             split(self.regex(), input, limit)
         }
     }
+
+    // String methods with a `RegExp` argument, taking their operands in JavaScript's order of
+    // evaluation (the string first).
+
+    /// `input.match(re)`.
+    pub fn string_match(input: &[u16], re: &RegExp) -> Option<Match> {
+        re.match_(input)
+    }
+
+    /// `input.matchAll(re)`, collected.
+    pub fn string_match_all(input: &[u16], re: &RegExp) -> Result<Vec<Match>, Thrown> {
+        re.match_all(input)
+    }
+
+    /// `input.search(re)`.
+    pub fn string_search(input: &[u16], re: &RegExp) -> f64 {
+        re.search(input)
+    }
+
+    /// `input.replace(re, replacement)`.
+    pub fn string_replace(input: &[u16], re: &RegExp, replacement: &[u16]) -> Vec<u16> {
+        or_panic(re.replace(input, replacement, false))
+    }
+
+    /// `input.replaceAll(re, replacement)`: a TypeError unless `re` is global.
+    pub fn string_replace_all(input: &[u16], re: &RegExp, replacement: &[u16]) -> Result<Vec<u16>, Thrown> {
+        re.replace(input, replacement, true)
+    }
+
+    /// `input.replace(re, fn)`, or `replaceAll` when `all` (a TypeError unless `re` is
+    /// global).
+    pub fn string_replace_with(
+        input: &[u16],
+        re: &RegExp,
+        all: bool,
+        replace: &mut dyn FnMut(&Found<'_>) -> Vec<u16>,
+    ) -> Result<Vec<u16>, Thrown> {
+        re.replace_with(input, all, replace)
+    }
+
+    /// `input.split(re, limit)`.
+    pub fn string_split(input: &[u16], re: &RegExp, limit: Option<u32>) -> Vec<Vec<u16>> {
+        re.split(input, limit)
+    }
 }

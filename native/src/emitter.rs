@@ -8,6 +8,7 @@ mod integers;
 pub(crate) mod interop;
 mod json;
 mod promises;
+mod regexp;
 
 use crate::CompileError;
 use crate::effects::fallible_functions;
@@ -480,7 +481,23 @@ impl<'m> Emitter<'m> {
             )
             .expect("writing to a String cannot fail");
         }
-        if emitter.output.borrow_mut().contains("self::__tsr_regex::") {
+        let compiles = emitter
+            .output
+            .borrow()
+            .contains("self::__tsr_regex_compile::");
+        if compiles {
+            if emitter.uses_global_name("__tsr_regex_compile")
+                || emitter.uses_global_name("__tsr_regex_unicode")
+            {
+                return invalid("module binding conflicts with the regex compiler");
+            }
+            let mut output = emitter.output.borrow_mut();
+            output.push('\n');
+            output.push_str(include_str!("regex_compile.rs"));
+            output.push('\n');
+            output.push_str(include_str!("regex_unicode.rs"));
+        }
+        if compiles || emitter.output.borrow_mut().contains("self::__tsr_regex::") {
             if emitter.uses_global_name("__tsr_regex") {
                 return invalid("module binding conflicts with the regex helper");
             }
@@ -1614,6 +1631,7 @@ impl<'m> Emitter<'m> {
                                 | DynOp::Parse,
                             ..
                         }
+                        | Expr::RegExpCall { .. }
                         | Expr::DateCall {
                             op: DateOp::SetTime
                                 | DateOp::SetUtcFullYear
@@ -4511,6 +4529,13 @@ impl<'m> Emitter<'m> {
                 };
                 (*ty, rust)
             }
+            Expr::RegExpLiteral { regex } => self.regexp_literal(*regex)?,
+            Expr::RegExpNew {
+                pattern,
+                flags,
+                checked,
+            } => self.regexp_new(pattern, flags.as_deref(), *checked, scope, propagate)?,
+            Expr::RegExpCall { op, args } => self.regexp_call(*op, args, scope, propagate)?,
             Expr::RegexCall {
                 op,
                 regex,
@@ -7214,7 +7239,7 @@ impl<'m> Emitter<'m> {
 
 /// Module constants that are built once into a shared static rather than a Rust `const`.
 fn is_data(ty: Scalar) -> bool {
-    ty.is_composite() || ty.defined().is_some() || ty == Scalar::symbol()
+    ty.is_composite() || ty.defined().is_some() || ty == Scalar::symbol() || ty == Scalar::regexp()
 }
 
 /// Owned function values: a shared closure, compared by identity (JavaScript's `===`).
@@ -7678,6 +7703,9 @@ fn is_fresh(value: &Expr) -> bool {
             | Expr::Js { .. }
             | Expr::Host { .. }
             | Expr::RegexCall { .. }
+            | Expr::RegExpLiteral { .. }
+            | Expr::RegExpNew { .. }
+            | Expr::RegExpCall { .. }
             | Expr::TextOp { .. }
             | Expr::TypedNew { .. }
             | Expr::TextEncode { .. }

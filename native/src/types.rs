@@ -73,6 +73,9 @@ enum Def {
     Cell(Scalar),
     /// A JavaScript `Date`: a shared handle to a mutable time value, compared by identity.
     Date,
+    /// A JavaScript `RegExp`: a shared handle to a program and a mutable `lastIndex`,
+    /// compared by identity.
+    RegExp,
     /// A generator object (or another iterator compiled as one) yielding values of a type,
     /// returning a value (`void`, or an optional: a done generator gives `undefined`) and sent
     /// values by `next(value)` (`unit`, or an optional): a shared handle. `async` for an
@@ -449,6 +452,11 @@ impl Scalar {
         Self::intern(Def::Date)
     }
 
+    /// A shared handle to a JavaScript `RegExp`.
+    pub(crate) fn regexp() -> Self {
+        Self::intern(Def::RegExp)
+    }
+
     /// A value of the host platform layer.
     pub(crate) fn host(kind: Host) -> Self {
         Self::intern(Def::Host(kind))
@@ -815,6 +823,7 @@ impl Scalar {
             "jsobject" => Self::js_object(),
             "dyn" => Self::dynamic(),
             "date" => Self::date(),
+            "regexp" => Self::regexp(),
             _ => {
                 let inner = |prefix: &str| {
                     text.strip_prefix(prefix)
@@ -961,6 +970,7 @@ impl fmt::Display for Scalar {
             Def::Func(..) => write!(f, "self::__TsrFn{}", self.0),
             Def::Cell(value) => write!(f, "self::__tsr_cell::Cell<{value}>"),
             Def::Date => f.write_str("self::__tsr_date::Date"),
+            Def::RegExp => f.write_str("self::__tsr_regex::RegExp"),
             Def::Gen {
                 yields,
                 returns,

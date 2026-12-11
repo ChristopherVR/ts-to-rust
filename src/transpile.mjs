@@ -296,6 +296,9 @@ function typeOnlyModule(source, checker) {
 export function analyzeSource(source, program, project, { allowPackages = [], compilePackages = [], units, interopPackages = [] } = {}) {
   const checker = units ? units.checker : program.getTypeChecker();
   const isDefaultLibrary = units ? units.isDefaultLibrary : file => program.isSourceFileDefaultLibrary(file);
+  // Regex constants that need a RegExp object at run time (see regexNeedsValue).
+  const regexUses = new Map();
+  let identifiersByName;
   // Maps keyed by symbols or declarations know a package's declarations by their identity in
   // the package, whichever unit's checker produced them.
   const keyed = () => units ? new UnitMap(units.key) : new Map();
@@ -915,6 +918,8 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
     if (type.flags & F.ESSymbolLike) return 'symbol';
     // A Date is an object with identity and a mutable time value: a shared handle.
     if (bytes === 'Date' && type.symbol.declarations?.every(decl => isDefaultLibrary(decl.getSourceFile()))) return 'date';
+    // A RegExp is an object with identity and a mutable lastIndex: a shared handle.
+    if (bytes === 'RegExp' && type.symbol.declarations?.every(decl => isDefaultLibrary(decl.getSourceFile()))) return 'regexp';
     // Always `undefined` (a parameter only ever given `undefined`): Rust's `()`.
     if (type.flags === F.Undefined) return 'unit';
     // Always `null` (a field only ever holding `null`): also `()`, read as `null`.
@@ -1333,8 +1338,9 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
       return [{ kind: 'store', target, value: { kind: 'binary', op: update.operator === K.PlusPlusToken ? '+' : '-',
         left: { kind: 'load', target }, right: { kind: 'literal', type: 'f64', value: '1' } } }];
     }
+    // A RegExp in module state is a shared handle: a call changes the object, not the state.
     if (ts.isCallExpression(update) && ts.isPropertyAccessExpression(update.expression)
-        && stateOf(update.expression.expression)) {
+        && stateOf(update.expression.expression) && stateOf(update.expression.expression).type !== 'regexp') {
       const binding = stateOf(update.expression.expression);
       if (!q(update.expression) && isCollection(binding.type) && !numericTyped(binding.type)) return stateMutation(update, binding, locals);
       fail(update, `changing module state in place with ${update.expression.name.text} is unsupported`);
@@ -1413,8 +1419,8 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
     if (publicBinding) fail(declaration, 'exporting mutable module state (a live binding) is unsupported');
     const initializer = declaration.initializer && stripAssertions(declaration.initializer);
     if (initializer && (isFunctionValue(initializer)
-        || isRegexLiteral(initializer) || isEncoder(initializer) || isDecoder(initializer))) {
-      fail(declaration, 'module state holding a function, regular expression, TextEncoder or TextDecoder is unsupported');
+        || isEncoder(initializer) || isDecoder(initializer))) {
+      fail(declaration, 'module state holding a function, TextEncoder or TextDecoder is unsupported');
     }
     const type = ownedType(checker.getTypeAtLocation(declaration.name));
     const constant = (declaration.parent.flags & ts.NodeFlags.BlockScoped) === ts.NodeFlags.Const;
@@ -1991,9 +1997,14 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
           }
           const name = moduleBindingName(declaration.name);
           const binding = { declaration, name, module, exported: publicBinding };
-          if (declaration.initializer && isRegexLiteral(stripAssertions(declaration.initializer))) {
-            // A regex constant has no Rust value; its uses compile to calls on a static program.
+          if (declaration.initializer && isRegexLiteral(stripAssertions(declaration.initializer))
+              && !regexNeedsValue(declaration)) {
+            // A regex constant only used in calls that leave its lastIndex alone has no Rust
+            // value; its uses compile to calls on a static program.
             binding.regex = true;
+          } else if (declaration.initializer && isRegexLiteral(stripAssertions(declaration.initializer))) {
+            // A shared RegExp object, built when first used.
+            Object.assign(binding, { data: true, type: 'regexp', irName: root ? name : joinName('__tsr_m' + index, name) });
           } else if (isDataInitializer(declaration.initializer) || isComposite(declaration) || isDataReference(declaration)) {
             const type = ownedType(checker.getTypeAtLocation(declaration.name));
             if (!type || ['f64', 'bool', 'text', 'bytes', 'dataview'].includes(type)) {
@@ -2375,6 +2386,8 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
     if (js) return js;
     const date = dateExpression(node, locals);
     if (date) return date;
+    const regexp = regexpExpression(node, locals);
+    if (regexp) return regexp;
     if (ts.isCallExpression(node)) {
       const lowered = classCall(node, locals);
       if (lowered) return lowered;
@@ -4389,18 +4402,20 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
     node = stripAssertions(node);
     let literal = node;
     let fresh = true;
+    let declaration;
     // A constant named directly or as a member of an imported module namespace.
     const name = ts.isIdentifier(node) ? node
       : ts.isPropertyAccessExpression(node) && ts.isIdentifier(node.expression)
         && checker.getSymbolAtLocation(node.expression)?.flags & ts.SymbolFlags.Alias ? node.name : undefined;
     if (name) {
-      const declaration = canonical(checker.getSymbolAtLocation(name))?.valueDeclaration;
+      declaration = canonical(checker.getSymbolAtLocation(name))?.valueDeclaration;
       if (!declaration || !ts.isVariableDeclaration(declaration) || !declaration.initializer
           || !(ts.getCombinedNodeFlags(declaration) & ts.NodeFlags.Const)) return undefined;
       literal = stripAssertions(declaration.initializer);
       fresh = false;
     }
     if (!isRegexLiteral(literal)) return undefined;
+    if (!fresh && /[gy]/u.test(regexFlags(literal)) && regexNeedsValue(declaration)) return undefined;
     if (!regexIds.has(literal)) {
       const text = literal.text;
       const end = ts.isRegularExpressionLiteral(literal) && text.lastIndexOf('/');
@@ -5638,6 +5653,185 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
     return undefined;
   }
 
+  // The flags of a regex literal or of `new RegExp('pattern', 'flags')`.
+  function regexFlags(literal) {
+    return ts.isRegularExpressionLiteral(literal) ? literal.text.slice(literal.text.lastIndexOf('/') + 1)
+      : literal.arguments[1]?.text ?? '';
+  }
+
+  // Whether a `const` bound to a regex literal needs a RegExp object at run time: it is used as
+  // a value, or a call on it reads or leaves its lastIndex (`test` and `exec` of a global or
+  // sticky regex, `match` and `replace` of a sticky one). Its other uses stay calls on a
+  // static program, which a lastIndex never set by any use cannot change.
+  function regexNeedsValue(declaration) {
+    if (regexUses.has(declaration)) return regexUses.get(declaration);
+    if (!identifiersByName) {
+      identifiersByName = new Map();
+      const visit = node => {
+        if (ts.isIdentifier(node)) {
+          if (!identifiersByName.has(node.text)) identifiersByName.set(node.text, []);
+          identifiersByName.get(node.text).push(node);
+        }
+        ts.forEachChild(node, visit);
+      };
+      for (const file of program.getSourceFiles()) if (!isDefaultLibrary(file)) visit(file);
+    }
+    const symbol = canonical(checker.getSymbolAtLocation(declaration.name));
+    const flags = regexFlags(stripAssertions(declaration.initializer));
+    const stateful = /[gy]/u.test(flags);
+    const sticky = flags.includes('y') && !flags.includes('g');
+    const staticUse = identifier => {
+      const parent = identifier.parent;
+      // Declarations, imports and re-exports are not uses (a renaming import is followed
+      // conservatively: its other name is not tracked).
+      if (identifier === declaration.name) return true;
+      if (ts.isImportSpecifier(parent) || ts.isExportSpecifier(parent)) return !parent.propertyName;
+      if (ts.isTypeQueryNode(parent)) return true;
+      let use = identifier;
+      if (ts.isPropertyAccessExpression(parent) && parent.name === identifier) use = parent;
+      while (ts.isParenthesizedExpression(use.parent) || ts.isAsExpression(use.parent) || ts.isNonNullExpression(use.parent)
+          || ts.isSatisfiesExpression?.(use.parent) || ts.isTypeAssertionExpression(use.parent)) use = use.parent;
+      const holder = use.parent;
+      if (ts.isPropertyAccessExpression(holder) && holder.expression === use && ['test', 'exec'].includes(holder.name.text)
+          && ts.isCallExpression(holder.parent) && holder.parent.expression === holder) return !stateful;
+      if (ts.isCallExpression(holder) && holder.arguments[0] === use && ts.isPropertyAccessExpression(holder.expression)) {
+        const name = holder.expression.name.text;
+        if (['matchAll', 'search', 'replaceAll', 'split'].includes(name)) return true;
+        if (['match', 'replace'].includes(name)) return !sticky;
+      }
+      return false;
+    };
+    const needs = (identifiersByName.get(declaration.name.text) ?? []).some(identifier =>
+      identifier !== declaration.name && canonical(checker.getSymbolAtLocation(identifier)) === symbol
+        && !staticUse(identifier))
+      // A renamed import or export is another name for it: treated as a value use.
+      || renamedRegex(symbol);
+    regexUses.set(declaration, needs);
+    return needs;
+  }
+  function renamedRegex(symbol) {
+    for (const node of identifiersByName.get(symbol.name) ?? []) {
+      const parent = node.parent;
+      if ((ts.isImportSpecifier(parent) || ts.isExportSpecifier(parent)) && parent.propertyName === node
+          && canonical(checker.getSymbolAtLocation(node)) === symbol) return true;
+    }
+    return false;
+  }
+
+  // RegExp objects as values: literals and `new RegExp` in value positions, their properties
+  // and methods, and the string methods given one. Calls on a static program (a literal, or a
+  // constant that needs no object; see regexNeedsValue) are left to regexCall.
+  const REGEXP_PROPERTIES = { lastIndex: 'lastindex', source: 'source', flags: 'flags', global: 'global',
+    ignoreCase: 'ignorecase', multiline: 'multiline', dotAll: 'dotall', unicode: 'unicode', unicodeSets: 'unicodesets',
+    sticky: 'sticky', hasIndices: 'hasindices' };
+  function regexpExpression(node, locals) {
+    const call = (op, args) => ({ kind: 'regexpcall', op, args });
+    const isRegExpGlobal = target => ts.isIdentifier(target) && target.text === 'RegExp' && builtin(target);
+    const isRegExp = target => valueType(typeAt(target)) === 'regexp';
+    if (ts.isRegularExpressionLiteral(node) || isRegexLiteral(node)) {
+      return { type: 'regexp', ir: { kind: 'regexpliteral', regex: regexOf(node).id } };
+    }
+    if ((ts.isNewExpression(node) || ts.isCallExpression(node)) && isRegExpGlobal(node.expression)) {
+      const args = node.arguments ?? [];
+      if (!args.length || args.length > 2 || args.some(ts.isSpreadElement)) fail(node, 'RegExp takes a pattern and optional flags');
+      const pattern = expression(args[0], locals);
+      if (pattern.type !== 'text' && pattern.type !== 'regexp') fail(args[0], 'a RegExp pattern must be a string or a RegExp');
+      let flags;
+      if (args.length === 2 && !(args[1].kind === K.UndefinedKeyword || ts.isIdentifier(args[1]) && args[1].text === 'undefined')) {
+        flags = expression(args[1], locals);
+        if (flags.type !== 'text' && !(flags.type === optionalOf('text') && pattern.type === 'text')) {
+          fail(args[1], 'RegExp flags must be a string');
+        }
+      }
+      // `RegExp(re)` without flags is `re` itself.
+      if (ts.isCallExpression(node) && pattern.type === 'regexp' && !flags) return pattern;
+      return { type: 'regexp', ir: { kind: 'regexpnew', pattern: pattern.ir, flags: flags?.ir } };
+    }
+    if (ts.isPropertyAccessExpression(node) && !q(node) && Object.hasOwn(REGEXP_PROPERTIES, node.name.text)
+        && isRegExp(node.expression)) {
+      const re = expression(node.expression, locals);
+      const op = REGEXP_PROPERTIES[node.name.text];
+      return { type: { lastindex: 'f64', source: 'text', flags: 'text' }[op] ?? 'bool', ir: call(op, [re.ir]) };
+    }
+    if (!ts.isCallExpression(node) || !ts.isPropertyAccessExpression(node.expression) || q(node.expression) || q(node)) {
+      return undefined;
+    }
+    const name = node.expression.name.text;
+    const receiver = node.expression.expression;
+    const args = node.arguments;
+    const text = argument => {
+      const value = expression(argument, locals);
+      if (value.type !== 'text') fail(argument, 'expected a string');
+      return value.ir;
+    };
+    if (isRegExp(receiver)) {
+      const fixed = regexOf(receiver);
+      if (name === 'toString' && !args.length) {
+        return { type: 'text', ir: call('tostring', [expression(receiver, locals).ir]) };
+      }
+      if (!['test', 'exec'].includes(name) || args.length !== 1) return undefined;
+      // A static program, unless exec of a fresh global or sticky literal (a match like any).
+      if (fixed && !(fixed.fresh && name === 'exec' && (fixed.program.global || fixed.program.sticky))) return undefined;
+      const re = expression(receiver, locals);
+      const input = text(args[0]);
+      return name === 'test' ? { type: 'bool', ir: call('test', [re.ir, input]) }
+        : { type: optionalOf('match'), ir: call('exec', [re.ir, input]) };
+    }
+    const methods = ['match', 'matchAll', 'search', 'replace', 'replaceAll', 'split'];
+    if (!methods.includes(name) || !args.length || valueType(typeAt(receiver)) !== 'text' || regexOf(args[0])) return undefined;
+    const patternType = valueType(typeAt(args[0]));
+    // `match`, `matchAll` and `search` of a string pattern compile it (a global one for
+    // matchAll); `replace` and `split` of a string are plain string methods.
+    if (patternType !== 'regexp' && !(patternType === 'text' && ['match', 'matchAll', 'search'].includes(name))) return undefined;
+    const input = text(receiver);
+    let re;
+    if (patternType === 'regexp') re = expression(args[0], locals).ir;
+    else {
+      const flags = name === 'matchAll' ? { kind: 'textliteral', units: [103] } : undefined;
+      re = { kind: 'regexpnew', pattern: text(args[0]), flags };
+    }
+    switch (name) {
+      case 'match':
+        if (args.length !== 1) break;
+        return { type: optionalOf('match'), ir: call('match', [input, re]) };
+      case 'matchAll':
+        if (args.length !== 1) break;
+        return { type: arrayOf('match'), ir: call('matchall', [input, re]) };
+      case 'search':
+        if (args.length !== 1) break;
+        return { type: 'f64', ir: call('search', [input, re]) };
+      case 'replace':
+      case 'replaceAll': {
+        if (args.length !== 2) break;
+        const all = name === 'replaceAll';
+        if (isFunctionNode(args[1])) {
+          const fnNode = stripParens(args[1]);
+          const params = fnNode.parameters.map(param => {
+            if (!ts.isIdentifier(param.name) || param.dotDotDotToken) fail(param, 'a replacement function takes plain parameters');
+            const declared = valueType(checker.getTypeAtLocation(param.name));
+            if (!['text', 'optionaltext', 'f64'].includes(declared)) {
+              fail(param, 'a replacement function receives strings (the match, captures and string) and the offset');
+            }
+            return declared;
+          });
+          const replacer = closureExpression(fnNode, locals, `fn<text${params.map(param => ';' + param).join('')}>`).ir;
+          return { type: 'text', ir: call(all ? 'replaceallwith' : 'replacewith', [input, re, replacer]) };
+        }
+        const replacement = expression(args[1], locals);
+        if (replacement.type !== 'text') fail(args[1], 'a replacement must be a string or a function');
+        return { type: 'text', ir: call(all ? 'replaceall' : 'replace', [input, re, replacement.ir]) };
+      }
+      case 'split': {
+        if (args.length > 2) break;
+        const limit = args.length === 2 ? expression(args[1], locals) : undefined;
+        if (limit && limit.type !== 'f64') fail(args[1], 'split limit must be a number');
+        return { type: arrayOf('text'), ir: call('split', [input, re, ...limit ? [limit.ir] : []]) };
+      }
+      default:
+    }
+    fail(node, 'unsupported regular expression call: ' + name);
+  }
+
   function regexCall(node, locals) {
     const target = node.expression;
     if (!ts.isPropertyAccessExpression(target) || q(target)) return undefined;
@@ -5799,6 +5993,7 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
       return { kind: 'caught', name: value.ir.name, part: 'text' };
     }
     if (value.type === 'f64') return { kind: 'numbertext', value: value.ir };
+    if (value.type === 'regexp') return { kind: 'regexpcall', op: 'tostring', args: [value.ir] };
     if (value.type === 'bool') {
       const text = word => ({ kind: 'textliteral', units: Array.from(word, char => char.charCodeAt(0)) });
       return { kind: 'conditional', test: value.ir, yes: text('true'), no: text('false') };
@@ -6443,7 +6638,8 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
           ...assignMember(stored.left, memberAt(stored.left), '=', read, stored.right, locals),
           { kind: 'let', name: local.name, type: declared, mutable, value: coerce(owned(read, stored.right), declared, decl) }];
       }
-      if (!mutable && ts.isIdentifier(decl.name) && isRegexLiteral(stripAssertions(decl.initializer))) {
+      if (!mutable && ts.isIdentifier(decl.name) && isRegexLiteral(stripAssertions(decl.initializer))
+          && !regexNeedsValue(decl)) {
         return [];
       }
       const initializer = stripParens(decl.initializer);
@@ -6838,7 +7034,8 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
       const call = expression(update, locals);
       if (call.ir.kind !== 'call' && call.ir.kind !== 'invoke' && call.ir.kind !== 'callfunc' && call.ir.kind !== 'mutate'
           && call.ir.kind !== 'arraypop' && call.ir.kind !== 'arraysplice' && call.ir.kind !== 'host' && !(call.ir.kind === 'datecall' && call.ir.op.startsWith('set'))
-          && !(call.ir.kind === 'dyn' && ['push', 'parse'].includes(call.ir.op))) {
+          && !(call.ir.kind === 'dyn' && ['push', 'parse'].includes(call.ir.op))
+          && call.ir.kind !== 'regexpcall') {
         fail(update, 'only calls to module functions can be statements');
       }
       // A call that never returns (it always throws): control does not continue.
@@ -6847,6 +7044,14 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
     }
     if (!ts.isBinaryExpression(update)) fail(statement, 'unsupported statement: ' + K[statement.kind]);
     const { left, right, operatorToken } = update;
+    if (operatorToken.kind === K.EqualsToken && ts.isPropertyAccessExpression(left) && !q(left)
+        && left.name.text === 'lastIndex' && valueType(typeAt(left.expression)) === 'regexp') {
+      // `re.lastIndex = value`: the regex is evaluated first, then the value.
+      const re = expression(left.expression, locals);
+      const value = expression(right, locals);
+      if (value.type !== 'f64') fail(right, 'lastIndex must be a number');
+      return [{ kind: 'expr', value: { kind: 'regexpcall', op: 'setlastindex', args: [re.ir, value.ir] } }];
+    }
     if (operatorToken.kind === K.EqualsToken && (ts.isElementAccessExpression(left) || ts.isPropertyAccessExpression(left))
         && !q(left) && ts.isIdentifier(left.expression)) {
       const symbol = checker.getSymbolAtLocation(left.expression);
@@ -7833,7 +8038,8 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
   function objectOf(type) { return classOf(definedOf(type) ?? type); }
   // An object handle compared and tested as a whole: a class instance or a Date.
   function handleOf(type) {
-    return objectOf(type) || sharedRecordOf(type) || ((definedOf(type) ?? type) === 'date' ? 'date' : undefined);
+    const plain = definedOf(type) ?? type;
+    return objectOf(type) || sharedRecordOf(type) || (plain === 'date' || plain === 'regexp' ? plain : undefined);
   }
   function classType(info) { return `class<${info.root.name}>`; }
   function snake(text) {

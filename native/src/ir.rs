@@ -450,6 +450,59 @@ pub(crate) enum RegexOp {
     MatchAll,
 }
 
+/// Operations on `RegExp` values (see `Expr::RegExpCall`).
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq)]
+#[serde(rename_all = "lowercase")]
+pub(crate) enum RegExpOp {
+    /// `re.test(s)`.
+    Test,
+    /// `re.exec(s)`.
+    Exec,
+    /// `re.lastIndex`.
+    LastIndex,
+    /// `re.lastIndex = value`: the value.
+    SetLastIndex,
+    Source,
+    Flags,
+    Global,
+    IgnoreCase,
+    Multiline,
+    DotAll,
+    Unicode,
+    UnicodeSets,
+    Sticky,
+    HasIndices,
+    /// `re.toString()`.
+    ToString,
+    /// `s.match(re)`.
+    Match,
+    /// `s.matchAll(re)`, collected.
+    MatchAll,
+    /// `s.search(re)`.
+    Search,
+    /// `s.replace(re, replacement)`.
+    Replace,
+    /// `s.replaceAll(re, replacement)`.
+    ReplaceAll,
+    /// `s.replace(re, fn)`: the third operand is the replacement closure.
+    ReplaceWith,
+    /// `s.replaceAll(re, fn)`.
+    ReplaceAllWith,
+    /// `s.split(re, limit?)`.
+    Split,
+}
+
+impl RegExpOp {
+    /// Whether the operation throws for some operands (a TypeError for a regex that is not
+    /// global).
+    pub(crate) fn throws(self) -> bool {
+        matches!(
+            self,
+            Self::MatchAll | Self::ReplaceAll | Self::ReplaceAllWith
+        )
+    }
+}
+
 pub(crate) use crate::types::Scalar;
 
 /// A TypeScript object type lowered to a Rust struct. Records are values: reading one
@@ -770,6 +823,26 @@ pub(crate) enum Expr {
         #[serde(rename = "type")]
         ty: Scalar,
         fields: Vec<Expr>,
+    },
+    /// A new `RegExp` object for one of the module's static programs (a literal).
+    RegExpLiteral {
+        regex: usize,
+    },
+    /// `new RegExp(pattern, flags)`: a string pattern is compiled at run time (a SyntaxError
+    /// when invalid, unless `checked`: Node accepted it at compile time); a `RegExp` pattern
+    /// is copied, or compiled again with the new flags.
+    RegExpNew {
+        pattern: Box<Expr>,
+        #[serde(default)]
+        flags: Option<Box<Expr>>,
+        #[serde(default)]
+        checked: bool,
+    },
+    /// An operation on a `RegExp` value; the operands in JavaScript's order of evaluation
+    /// (`re.test(s)`: the regex, then the string; `s.replace(re, r)`: the string first).
+    RegExpCall {
+        op: RegExpOp,
+        args: Vec<Expr>,
     },
     /// A regular expression operation on a string: `regex` indexes the module's programs.
     RegexCall {

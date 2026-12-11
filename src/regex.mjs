@@ -127,7 +127,7 @@ const SYNTAX = new Set('^$\\.*+?()[]{}|/');
 
 export function compileRegex(pattern, flags) {
   for (const flag of flags) {
-    if (!'gimsuy'.includes(flag)) unsupported(`regular expression flag ${flag} is unsupported`);
+    if (!'dgimsuy'.includes(flag)) unsupported(`regular expression flag ${flag} is unsupported`);
   }
   let compiled;
   try {

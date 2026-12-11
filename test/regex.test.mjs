@@ -136,7 +136,7 @@ test('regular expressions match JavaScript across operations, flags and Unicode'
 test('regular expressions fail closed on state, Annex B and unsupported shapes', t => {
   const { write, compile } = workspace(t);
   for (const [source, message] of [
-    ['const RE = /a/g;\nexport function f(s: string): boolean { return RE.test(s); }', /lastIndex/u],
+    ['export function f(s: string): boolean { return new RegExp("a", "v").test(s); }', /flag v/u],
     ['export function f(s: string): string { return s.replaceAll(/a/, "b"); }', /global regex/u],
     ['export function f(s: string, twice: (m: string) => string): string { return s.replace(/a/g, twice); }', /string replacements/u],
     ['export function f(s: string): boolean { return /\\q/.test(s); }', /escape/u],
