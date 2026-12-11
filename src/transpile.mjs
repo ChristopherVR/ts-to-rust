@@ -391,6 +391,7 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
     currentFunction: () => currentFunction, pushedArrays: () => pushedArrays,
     collectionType: node => collectionType(node), iterableArray: (node, locals) => iterableArray(node, locals),
     recordFields: type => recordFields(type), tupleOf: type => tupleOf(type),
+    sourceFiles: () => program.getSourceFiles().filter(file => !file.isDeclarationFile),
     ownedClosure: (fnNode, locals, type) => ownedFunction(closureExpression(fnNode, locals, type), toFunc(type), fnNode),
     errorValue: (node, locals) => promises.errorValue(node, locals),
     withFunction: (fnNode, lower) => {
@@ -1352,7 +1353,6 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
         || isCollection(definedOf(type) ?? type) && !numericTyped(type) && !(constant && stateCollection(declaration))) {
       fail(declaration, 'unsupported module state type: ' + typeName(checker.getTypeAtLocation(declaration.name)));
     }
-    if (generators.containsIterator(type)) fail(declaration, 'module state holding an iterator is unsupported');
     if (!initializer && !definedOf(type)) fail(declaration, 'module state without an initializer must admit undefined');
     const name = moduleBindingName(declaration.name);
     return { declaration, name, module, exported: false, data: true, state: true, type, key: name,
@@ -7888,7 +7888,6 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
         let type = ownedType(declared);
         if (type && member.questionToken && !definedOf(type)) type = optionalOf(type);
         if (!type) fail(member, 'unsupported field type: ' + unsupportedType(declared));
-        if (generators.containsIterator(type)) fail(member, 'fields holding iterators are unsupported');
         type = toFunc(type);
         if (!type || hasFn(type)) fail(member, 'fields holding functions that take functions or change a parameter are unsupported');
         if (type === 'bytes' || type === 'dataview') fail(member, 'fields holding a Uint8Array or DataView are unsupported');

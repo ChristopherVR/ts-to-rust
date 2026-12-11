@@ -310,10 +310,53 @@ export function createGeneratorLowering(ctx) {
     return false;
   }
 
+  // Whether the program has fields or module state that can hold iterators (class fields and
+  // module variables whose types contain one).
+  let storage;
+  function iteratorStorage() {
+    storage ??= ctx.sourceFiles().some(file => {
+      let found = false;
+      (function scan(node) {
+        if (found) return;
+        const holder = ts.isPropertyDeclaration(node) && ts.isClassLike(node.parent)
+          || ts.isVariableDeclaration(node) && ts.isVariableStatement(node.parent.parent) && ts.isSourceFile(node.parent.parent.parent);
+        // (A function's own type, of a module function written as an arrow, holds nothing.)
+        const type = holder ? ctx.ownedType(checker.getTypeAtLocation(node.name)) ?? '' : '';
+        if (!/^(fn|func)</u.test(type) && containsIterator(type)) found = true;
+        ts.forEachChild(node, scan);
+      })(file);
+      return found;
+    });
+    return storage;
+  }
+
+  // Whether an iterator in this function may be stored where it outlives it: passed to a
+  // call, assigned, or put in an object or array literal (only where the program has fields
+  // or module state that can hold iterators).
+  function mayStore(fnNode) {
+    if (!iteratorStorage()) return false;
+    let stores = false;
+    const holds = node => containsIterator(ctx.valueType(checker.getTypeAtLocation(node)) ?? '');
+    (function scan(node) {
+      if (stores) return;
+      const parent = node.parent;
+      if (ts.isExpression(node) && parent && holds(node) && (
+        (ts.isCallExpression(parent) || ts.isNewExpression(parent)) && parent.arguments?.includes(node)
+        || ts.isBinaryExpression(parent) && parent.right === node && parent.operatorToken.kind === K.EqualsToken
+        || ts.isPropertyAssignment(parent) && parent.initializer === node || ts.isShorthandPropertyAssignment(parent)
+        || ts.isArrayLiteralExpression(parent))) {
+        stores = true;
+        return;
+      }
+      ts.forEachChild(node, scan);
+    })(fnNode);
+    return stores;
+  }
+
   // Whether a generator made here could outlive the function being lowered (and see a
   // parameter's original change later): the function returns iterators or function values,
-  // may store them in a collection parameter, or a closure in it uses an iterator. (Fields and
-  // module state cannot hold iterators.)
+  // may store them in a collection parameter, a field or module state, or a closure in it
+  // uses an iterator.
   function mayOutlive(fnNode) {
     if (!fnNode || isGenerator(fnNode) || fnNode.modifiers?.some(modifier => modifier.kind === K.AsyncKeyword)) return false;
     const signature = ts.isFunctionLike(fnNode) && checker.getSignatureFromDeclaration(fnNode);
@@ -337,7 +380,7 @@ export function createGeneratorLowering(ctx) {
       }
       ts.forEachChild(node, scan);
     })(fnNode);
-    return closes;
+    return closes || mayStore(fnNode);
   }
 
   // Whether the function being lowered changes `symbol` (a local or parameter).

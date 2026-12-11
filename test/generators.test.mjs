@@ -27,7 +27,8 @@ test('the generator protocol matches Node', async t => {
 test('hand-written iterators match Node', async t => {
   const source = readFileSync(new URL('./fixtures/iterators.ts', import.meta.url), 'utf8');
   await compareStrings(t, source, ['forOfHandWritten', 'spreadHandWritten', 'iterableObjects', 'manualNext', 'collectionIterators', 'arrayEntries',
-    'mapEntries', 'homogeneousEntries', 'objectIterators', 'delegatedObject', 'parameterised']);
+    'mapEntries', 'homogeneousEntries', 'objectIterators', 'delegatedObject', 'parameterised',
+    'fieldIterators']);
 });
 
 // A generator object is a Send + Sync handle: it can move to another thread and resume there.
@@ -79,7 +80,10 @@ export async function f(): Promise<number> { let n = 0; for await (const x of h(
       + 'export function f(xs: number[]): Generator<number> { return g(xs); }', /which its caller may still change/u],
     ['an array as an escaping iterable', 'export function f(xs: number[]): Iterable<number> { return xs; }',
       /an iterator over an array keeps a copy of the parameter xs/u],
-    ['a field holding an iterator', gen + 'export class C { it: Generator<number> = g(); }', /fields holding iterators/u],
+    ['an iterator copying a parameter, stored in a field', 'function* over(xs: number[]): Generator<number> { yield* xs; }\n'
+      + 'class C { its: Generator<number>[] = []; add(it: Generator<number>): void { this.its.push(it); } }\n'
+      + 'export function f(xs: number[], c: C): void { c.add(over(xs)); }',
+      /a generator keeps a copy of the parameter xs, which its caller may still change/u],
     ['a field iterated across a yield', 'export class C { xs: number[] = []; *g(): Generator<number> { for (const x of this.xs) yield x; } }',
       /iterating a field or module state across a yield/u],
     ['a local generator capturing a changed array', 'export function f(): number { const xs = [1];\n'

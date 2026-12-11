@@ -248,3 +248,61 @@ export function parameterised(): string {
   out.push(String(d.next(3).value), String(d.next().value), [...d].join(','));
   return out.join(' ');
 }
+
+// Iterators held by fields and module state (shared generator objects).
+function* countUp(from: number, to: number): Generator<number> {
+  for (let i = from; i < to; i++) yield i;
+}
+
+function* over(xs: readonly number[]): Generator<number> {
+  for (const x of xs) yield x * 10;
+}
+
+class Reader {
+  private source: Iterator<number> | undefined;
+  private readonly pending: Generator<number>[] = [];
+  open(it: Iterator<number>): void {
+    this.source = it;
+  }
+  queue(it: Generator<number>): void {
+    this.pending.push(it);
+  }
+  read(): number | undefined {
+    const source = this.source;
+    if (!source) return undefined;
+    const step = source.next();
+    return step.done ? undefined : step.value;
+  }
+  drain(): string {
+    const out: string[] = [];
+    for (const g of this.pending) out.push([...g].join(','));
+    return out.join(' ');
+  }
+}
+
+let current: Generator<number> | undefined;
+
+function startModule(): void {
+  current = countUp(100, 103);
+}
+
+function nextModule(): string {
+  const c = current;
+  if (!c) return 'none';
+  const r = c.next();
+  return r.done ? 'done' : String(r.value);
+}
+
+export function fieldIterators(): string {
+  const r = new Reader();
+  r.open(countUp(0, 3));
+  const out: string[] = [String(r.read()), String(r.read())];
+  r.queue(over([1, 2]));
+  r.queue(countUp(5, 7));
+  out.push(r.drain(), String(r.read()), String(r.read()));
+  startModule();
+  out.push(nextModule(), nextModule());
+  const g = current;
+  out.push(nextModule(), nextModule(), String(g === current));
+  return out.join(' ');
+}
