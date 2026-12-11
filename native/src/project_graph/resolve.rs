@@ -6,6 +6,14 @@ use serde_json::{Map, Value};
 use std::collections::BTreeMap;
 use std::path::{Component, Path, PathBuf};
 
+fn directory_indexes(directory: &Path) -> impl Iterator<Item = PathBuf> + '_ {
+    (!directory.join("package.json").is_file())
+        .then_some(["index.ts", "index.tsx", "index.d.ts", "index.js"])
+        .into_iter()
+        .flatten()
+        .map(|name| directory.join(name))
+}
+
 const NO_SOURCE_TARGET: &str = "module has no supported source target";
 const DECLARATION_ONLY: &str =
     "runtime dependency resolves only to a declaration, not implementation";
@@ -59,6 +67,17 @@ impl<'a> Resolver<'a> {
                 _ => false,
             };
         let extensionless = config.mode != Mode::NodeModern || commonjs_context;
+        if matches!(name, "." | "./" | ".." | "../") {
+            if !extensionless {
+                return Err(NO_SOURCE_TARGET.into());
+            }
+            let candidate = config::checked(&directory.join(name), self.root)?;
+            return self.probe_candidates(
+                directory_indexes(&candidate),
+                config.allow_js,
+                kind_is_type,
+            );
+        }
         if name.starts_with("./") || name.starts_with("../") {
             return self.probe(
                 &directory.join(name),
@@ -351,15 +370,19 @@ impl<'a> Resolver<'a> {
                     ["ts", "tsx", "d.ts", "js", "jsx"]
                         .map(|suffix| base.with_file_name(format!("{name}.{suffix}"))),
                 );
-                if !base.join("package.json").is_file() {
-                    choices.extend(
-                        ["index.ts", "index.tsx", "index.d.ts", "index.js"]
-                            .map(|name| base.join(name)),
-                    );
-                }
+                choices.extend(directory_indexes(base));
             }
             choices.push(base.to_path_buf());
         }
+        self.probe_candidates(choices, allow_js, type_only)
+    }
+
+    fn probe_candidates(
+        &self,
+        choices: impl IntoIterator<Item = PathBuf>,
+        allow_js: bool,
+        type_only: bool,
+    ) -> Result<PathBuf> {
         for candidate in choices {
             if !candidate.is_file() || !config::is_source(&candidate, allow_js) {
                 continue;

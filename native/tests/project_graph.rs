@@ -3464,3 +3464,52 @@ fn types_versions_no_matching_range_uses_types_and_blocks_missing_mapped_files()
         "unresolved"
     );
 }
+
+#[test]
+fn dot_directory_imports_use_indexes_without_sibling_file_shadowing() {
+    let fixture = Fixture::create(&[
+        (
+            "tsconfig.json",
+            r#"{"compilerOptions":{"moduleResolution":"Bundler"},"files":["src/sub/entry.ts"]}"#,
+        ),
+        ("src.ts", "export const wrong = 1;"),
+        ("src/sub.ts", "export const wrong = 1;"),
+        ("src/index.ts", "export const parent = 1;"),
+        ("src/sub/index.ts", "export const current = 1;"),
+        (
+            "src/sub/entry.ts",
+            "import '.'; import '..'; import './'; import '../';",
+        ),
+    ]);
+    let (report, _) = fixture.graph("tsconfig.json", 0);
+    for (specifier, target) in [
+        (".", "src/sub/index.ts"),
+        ("./", "src/sub/index.ts"),
+        ("..", "src/index.ts"),
+        ("../", "src/index.ts"),
+    ] {
+        assert_eq!(edge(&report, "src/sub/entry.ts", specifier)["to"], target);
+    }
+}
+
+#[test]
+fn dot_directory_imports_obey_node_esm_and_declaration_boundaries() {
+    let fixture = Fixture::create(&[
+        (
+            "tsconfig.json",
+            r#"{"compilerOptions":{"moduleResolution":"NodeNext"},"files":["src/entry.mts","src/entry.cts","lib/entry.cts"]}"#,
+        ),
+        ("src/index.ts", "export const current = 1;"),
+        ("src/entry.mts", "import '.';"),
+        ("src/entry.cts", "import '.';"),
+        ("lib/index.d.ts", "export interface Value { label: string }"),
+        (
+            "lib/entry.cts",
+            "import type {Value} from '.'; export type Result = Value;",
+        ),
+    ]);
+    let (report, _) = fixture.graph("tsconfig.json", 1);
+    assert_eq!(edge(&report, "src/entry.mts", ".")["status"], "unresolved");
+    assert_eq!(edge(&report, "src/entry.cts", ".")["to"], "src/index.ts");
+    assert_eq!(edge(&report, "lib/entry.cts", ".")["to"], "lib/index.d.ts");
+}
