@@ -1,14 +1,8 @@
 ---
 title: TypeScript packages
-parent: Modules and packages
-nav_order: 3
 ---
 
 # TypeScript packages compiled from source
-{: .no_toc }
-
-1. TOC
-{:toc}
 
 `--package-source NAME=DIR` (repeatable) compiles a TypeScript package from its own source under its own compiler options, whatever the options of the program importing it:
 

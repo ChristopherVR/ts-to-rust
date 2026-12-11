@@ -1,14 +1,8 @@
 ---
 title: Errors and exceptions
-parent: Language support
-nav_order: 9
 ---
 
 # Errors and exceptions
-{: .no_toc }
-
-1. TOC
-{:toc}
 
 ## `throw`
 

@@ -1,14 +1,8 @@
 ---
 title: Strings and regular expressions
-parent: Language support
-nav_order: 3
 ---
 
 # Strings and regular expressions
-{: .no_toc }
-
-1. TOC
-{:toc}
 
 ## Representation
 

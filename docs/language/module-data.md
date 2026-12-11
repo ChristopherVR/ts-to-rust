@@ -1,14 +1,8 @@
 ---
 title: Module data and state
-parent: Language support
-nav_order: 10
 ---
 
 # Module data and state
-{: .no_toc }
-
-1. TOC
-{:toc}
 
 ## Exports
 
@@ -31,8 +25,9 @@ Module data the compiled code cannot build exactly (for example `Array.from({ le
 
 Module data is built lazily, on first use (JavaScript builds it at load); module-level data that calls a fallible function panics on error.
 
-{: .warning }
-> The compile-time context is a determinism measure, not a security boundary (Node's `vm` module does not isolate untrusted code). Compile only sources you trust, as you would when running their build scripts.
+::: warning
+The compile-time context is a determinism measure, not a security boundary (Node's `vm` module does not isolate untrusted code). Compile only sources you trust, as you would when running their build scripts.
+:::
 
 ## Mutable module state
 

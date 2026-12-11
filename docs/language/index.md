@@ -1,7 +1,5 @@
 ---
 title: Language support
-nav_order: 4
-has_children: true
 ---
 
 # Language support

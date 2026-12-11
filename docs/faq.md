@@ -1,13 +1,8 @@
 ---
 title: FAQ
-nav_order: 12
 ---
 
 # Frequently asked questions
-{: .no_toc }
-
-1. TOC
-{:toc}
 
 ## Why does my file fail to convert?
 

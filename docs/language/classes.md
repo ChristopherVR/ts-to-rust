@@ -1,14 +1,8 @@
 ---
 title: Classes
-parent: Language support
-nav_order: 8
 ---
 
 # Classes
-{: .no_toc }
-
-1. TOC
-{:toc}
 
 ## Representation
 

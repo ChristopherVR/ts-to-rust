@@ -1,13 +1,8 @@
 ---
 title: Contributing and testing
-nav_order: 11
 ---
 
 # Contributing and testing
-{: .no_toc }
-
-1. TOC
-{:toc}
 
 ## Repository layout
 
@@ -32,8 +27,9 @@ npm test
 
 `npm test` runs `node --test --test-concurrency=1 "test/*.test.mjs"`. The tests invoke `rustc` and `clippy-driver`, so a Rust toolchain must be on the `PATH`. Node.js 22.12 or later is needed for the bundled Vite fixture. Set `TS_TO_RUST_TEST_EMITTER` to a prebuilt `ts-to-rust-emit` to skip `cargo run` in each test.
 
-{: .note }
-> **Windows.** Load the MSVC environment before running `cargo` or `npm test` (for example, call `vcvars64.bat` from the Visual Studio Build Tools in the same `cmd` session). Without it, linking fails with `LNK1104: cannot open file 'msvcrt.lib'`. If esbuild fails because of the system temporary directory, point `TMP` and `TEMP` at a short local folder.
+::: info Windows
+Load the MSVC environment before running `cargo` or `npm test` (for example, call `vcvars64.bat` from the Visual Studio Build Tools in the same `cmd` session). Without it, linking fails with `LNK1104: cannot open file 'msvcrt.lib'`. If esbuild fails because of the system temporary directory, point `TMP` and `TEMP` at a short local folder.
+:::
 
 ## What the tests check
 

@@ -1,13 +1,8 @@
 ---
 title: Semantics and limitations
-nav_order: 10
 ---
 
 # Semantics and limitations
-{: .no_toc }
-
-1. TOC
-{:toc}
 
 The compiler's contract is that a converted program behaves as it does in Node.js. This page collects the places where that contract has deliberate edges, and the features that are not supported yet.
 

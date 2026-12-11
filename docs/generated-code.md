@@ -1,13 +1,8 @@
 ---
 title: Generated code and embedding
-nav_order: 7
 ---
 
 # Generated code and embedding
-{: .no_toc }
-
-1. TOC
-{:toc}
 
 ## What the output is
 
@@ -41,9 +36,11 @@ Exported functions get a snake_case Rust name, and a `pub use` re-export under t
 | Function-typed parameter | `&mut dyn FnMut(..) -> R` |
 | Returned closure | an owned function value: a `Func` newtype over `Arc<dyn Fn(..) -> Result<R, Error> + Send + Sync>`, called as `(f.0)()` |
 
-An example, using the `counter` and an async function:
+An example, using the `counter` and an async function: the TypeScript compiles to `generated.rs`, which a Rust program uses as a module.
 
-```ts
+::: code-group
+
+```ts [generated.ts]
 export function counter(): () => number {
   let count = 0;
   return () => ++count;
@@ -55,7 +52,7 @@ export async function delayed(value: number): Promise<number> {
 }
 ```
 
-```rust
+```rust [main.rs]
 #[allow(dead_code)]
 mod generated;
 
@@ -66,6 +63,8 @@ fn main() {
     println!("{}", generated::delayed(21.0).unwrap());   // 42, after a virtual 10 ms
 }
 ```
+
+:::
 
 ## Threading
 

@@ -1,13 +1,8 @@
 ---
 title: Configuration reference
-nav_order: 6
 ---
 
 # Configuration reference
-{: .no_toc }
-
-1. TOC
-{:toc}
 
 The compiler is configured entirely by command-line flags and by the project's `tsconfig.json`. There is no configuration file of its own. Every command prints its usage with `--help`.
 

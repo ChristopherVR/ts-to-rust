@@ -1,14 +1,8 @@
 ---
 title: Interop mode
-parent: Modules and packages
-nav_order: 4
 ---
 
 # Interop mode: packages kept as JavaScript
-{: .no_toc }
-
-1. TOC
-{:toc}
 
 `--interop-package NAME` (repeatable) keeps an installed package as JavaScript: the program's own TypeScript compiles to Rust as usual, and the package runs at run time in a QuickJS engine embedded in the generated code. It is opt in per package; compiling a package from source (`--compile-package`, `--package-source`) stays the default, and one package cannot be selected both ways.
 

@@ -1,14 +1,8 @@
 ---
 title: JavaScript packages
-parent: Modules and packages
-nav_order: 2
 ---
 
 # JavaScript packages compiled from source
-{: .no_toc }
-
-1. TOC
-{:toc}
 
 ## Selecting a package
 

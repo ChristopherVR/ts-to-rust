@@ -1,13 +1,8 @@
 ---
 title: Project audit
-nav_order: 9
 ---
 
 # Project audit
-{: .no_toc }
-
-1. TOC
-{:toc}
 
 Run the native emitter on every supported implementation in one or more TypeScript projects. The audit does not generate or publish a Rust crate, even when it passes.
 

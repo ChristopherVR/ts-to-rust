@@ -1,14 +1,8 @@
 ---
 title: Arrays
-parent: Language support
-nav_order: 4
 ---
 
 # Arrays
-{: .no_toc }
-
-1. TOC
-{:toc}
 
 ## Ownership
 

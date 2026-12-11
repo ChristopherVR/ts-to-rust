@@ -1,13 +1,8 @@
 ---
 title: Native frontend and discovery
-nav_order: 8
 ---
 
 # Native frontend and discovery
-{: .no_toc }
-
-1. TOC
-{:toc}
 
 `ts-to-rust-graph` is a standalone Rust binary (`native/src/project_graph_main.rs`, `native/src/project_graph/`). It has two modes: project discovery (`--report`) and scalar compilation of a checked entry (`--entry`). Neither needs Node. See the [configuration reference](configuration.md#ts-to-rust-graph) for its flags and exit codes.
 

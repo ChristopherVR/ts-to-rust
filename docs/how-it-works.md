@@ -1,13 +1,8 @@
 ---
 title: How it works
-nav_order: 3
 ---
 
 # How it works
-{: .no_toc }
-
-1. TOC
-{:toc}
 
 ## The pipeline
 

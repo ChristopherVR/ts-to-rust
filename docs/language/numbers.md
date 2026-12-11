@@ -1,14 +1,8 @@
 ---
 title: Numbers and operators
-parent: Language support
-nav_order: 2
 ---
 
 # Numbers and operators
-{: .no_toc }
-
-1. TOC
-{:toc}
 
 ## `number`
 

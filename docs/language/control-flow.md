@@ -1,14 +1,8 @@
 ---
 title: Values and control flow
-parent: Language support
-nav_order: 1
 ---
 
 # Values and control flow
-{: .no_toc }
-
-1. TOC
-{:toc}
 
 ## Locals and statements
 

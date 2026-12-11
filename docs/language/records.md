@@ -1,14 +1,8 @@
 ---
 title: Records and collections
-parent: Language support
-nav_order: 6
 ---
 
 # Records and collections
-{: .no_toc }
-
-1. TOC
-{:toc}
 
 ## Records
 

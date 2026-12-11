@@ -1,14 +1,8 @@
 ---
 title: Functions and closures
-parent: Language support
-nav_order: 7
 ---
 
 # Functions and closures
-{: .no_toc }
-
-1. TOC
-{:toc}
 
 ## Functions
 

@@ -1,14 +1,8 @@
 ---
 title: Async functions and promises
-parent: Language support
-nav_order: 11
 ---
 
 # Async functions and promises
-{: .no_toc }
-
-1. TOC
-{:toc}
 
 Async functions, async methods and async arrows passed as callbacks compile to Rust, with the exact job ordering of Node.js. The runtime (`native/src/async_runtime.rs`, embedded in the generated module as `__tsr_async` when a program uses promises) is std-only.
 

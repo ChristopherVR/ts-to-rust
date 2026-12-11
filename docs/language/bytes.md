@@ -1,14 +1,8 @@
 ---
 title: Bytes and binary data
-parent: Language support
-nav_order: 5
 ---
 
 # Bytes and binary data
-{: .no_toc }
-
-1. TOC
-{:toc}
 
 ## Borrowed `Uint8Array` parameters
 

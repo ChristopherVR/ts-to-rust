@@ -1,6 +1,5 @@
 ---
 title: License
-nav_order: 13
 ---
 
 # License

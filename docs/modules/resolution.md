@@ -1,14 +1,8 @@
 ---
 title: Module resolution
-parent: Modules and packages
-nav_order: 1
 ---
 
 # Module resolution
-{: .no_toc }
-
-1. TOC
-{:toc}
 
 ## Imports in a program
 

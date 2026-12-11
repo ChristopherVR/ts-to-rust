@@ -1,14 +1,8 @@
 ---
 title: Dates
-parent: Language support
-nav_order: 12
 ---
 
 # Dates
-{: .no_toc }
-
-1. TOC
-{:toc}
 
 ## Representation
 
