@@ -357,8 +357,8 @@ function requireCalls(source) {
   return calls;
 }
 function locatePackage(name, fromDirectory, projectRoot, describe) {
-  let directory = resolve3(fromDirectory);
-  if (projectRoot) projectRoot = resolve3(projectRoot);
+  let directory = realpathSync2.native(fromDirectory);
+  if (projectRoot) projectRoot = realpathSync2.native(projectRoot);
   let manifest;
   for (; ; ) {
     const candidate = basename(directory) === "node_modules" ? void 0 : join3(directory, "node_modules", ...name.split("/"), "package.json");
