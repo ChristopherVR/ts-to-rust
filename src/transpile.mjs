@@ -336,6 +336,8 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
     isPure: node => isPure(node), insideCaughtBlock: node => insideCaughtBlock(node),
     staticDecoder: node => staticDecoder(node),
     staticDecoderFacts: node => decoderFacts.get(staticDecoder(node)),
+    valueType: type => valueType(type), recordFields: type => recordFields(type),
+    arrayElements: (elements, type, locals) => arrayElements(elements, type, locals),
     shorthandValue: (property, locals) => {
       const local = locals.get(checker.getShorthandAssignmentValueSymbol(property));
       if (!local) fail(property, 'a shorthand property of a host API argument must name a local');
@@ -6388,8 +6390,11 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
     if (!localeCases.get(key)) fail(node, `${name} with the ${JSON.stringify(locales[0])} locale is unsupported: its case mapping is language-sensitive`);
   }
 
-  // `Date` objects, in UTC only: local-time operations need the host time zone and fail.
-  const DATE_GETTERS = { getTime: 'gettime', valueOf: 'gettime', getUTCFullYear: 'getutcfullyear',
+  // `Date` objects. The local-time operations read the host time zone when they run
+  // (native/src/host/localtime.rs); the string forms that name the zone or the locale fail.
+  const DATE_GETTERS = { getFullYear: 'getfullyear', getMonth: 'getmonth', getDate: 'getdate', getDay: 'getday',
+    getHours: 'gethours', getMinutes: 'getminutes', getSeconds: 'getseconds', getMilliseconds: 'getmilliseconds',
+    getTimezoneOffset: 'gettimezoneoffset', toDateString: 'todatestring', getTime: 'gettime', valueOf: 'gettime', getUTCFullYear: 'getutcfullyear',
     getUTCMonth: 'getutcmonth', getUTCDate: 'getutcdate', getUTCDay: 'getutcday', getUTCHours: 'getutchours',
     getUTCMinutes: 'getutcminutes', getUTCSeconds: 'getutcseconds', getUTCMilliseconds: 'getutcmilliseconds',
     toISOString: 'toisostring' };
@@ -6397,7 +6402,9 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
   const DATE_SETTERS = { setTime: ['settime', 1], setUTCFullYear: ['setutcfullyear', 3],
     setUTCMonth: ['setutcmonth', 2], setUTCDate: ['setutcdate', 1], setUTCHours: ['setutchours', 4],
     setUTCMinutes: ['setutcminutes', 3], setUTCSeconds: ['setutcseconds', 2],
-    setUTCMilliseconds: ['setutcmilliseconds', 1] };
+    setUTCMilliseconds: ['setutcmilliseconds', 1], setFullYear: ['setfullyear', 3], setMonth: ['setmonth', 2],
+    setDate: ['setdate', 1], setHours: ['sethours', 4], setMinutes: ['setminutes', 3], setSeconds: ['setseconds', 2],
+    setMilliseconds: ['setmilliseconds', 1] };
   const LOCAL_DATE = /^(get|set)(FullYear|Month|Date|Day|Hours|Minutes|Seconds|Milliseconds|Year)$|^getTimezoneOffset$|^to(String|DateString|TimeString|Locale\w*|UTCString|GMTString|JSON)$|^setYear$/u;
   function dateExpression(node, locals) {
     const isDateGlobal = target => ts.isIdentifier(target) && target.text === 'Date' && builtin(target);
@@ -6411,7 +6418,8 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
     if (ts.isNewExpression(node) && isDateGlobal(node.expression)) {
       const args = node.arguments ?? [];
       if (!args.length) return { type: 'date', ir: dateCall('new', []) };
-      if (args.length > 1) fail(node, 'new Date(year, month, ...) reads the host time zone (local time), which is unsupported; use new Date(Date.UTC(...))');
+      if (args.length > 7) fail(node, 'new Date takes at most seven arguments');
+      if (args.length > 1) return { type: 'date', ir: dateCall('newlocal', numbers(args, 'new Date')) };
       if (ts.isSpreadElement(args[0])) fail(args[0], 'new Date takes no spread arguments');
       const value = expression(args[0], locals);
       const op = { f64: 'newtime', date: 'newcopy', text: 'newparse' }[value.type];
@@ -6436,13 +6444,13 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
       const name = node.expression.name.text;
       if (Object.hasOwn(DATE_GETTERS, name) && !node.arguments.length) {
         const receiver = expression(node.expression.expression, locals);
-        return { type: name === 'toISOString' ? 'text' : 'f64', ir: dateCall(DATE_GETTERS[name], [receiver.ir]) };
+        return { type: name === 'toISOString' || name === 'toDateString' ? 'text' : 'f64', ir: dateCall(DATE_GETTERS[name], [receiver.ir]) };
       }
       if (Object.hasOwn(DATE_SETTERS, name) && node.arguments.length >= 1 && node.arguments.length <= DATE_SETTERS[name][1]) {
         const receiver = expression(node.expression.expression, locals);
         return { type: 'f64', ir: dateCall(DATE_SETTERS[name][0], [receiver.ir, ...numbers(node.arguments, name)]) };
       }
-      if (LOCAL_DATE.test(name)) fail(node, `Date.prototype.${name} depends on the host time zone or locale, which is unsupported; use the UTC methods or toISOString`);
+      if (LOCAL_DATE.test(name)) fail(node, `Date.prototype.${name} (the time zone's name, the locale or a legacy form) is unsupported; use the getters, toDateString or toISOString`);
       fail(node, 'unsupported Date method: ' + name);
     }
     if (ts.isBinaryExpression(node) && [K.LessThanToken, K.LessThanEqualsToken, K.GreaterThanToken,

@@ -217,7 +217,7 @@ pub mod __tsr_date {
     }
 
     /// V8's DoubleToInteger: NaN is 0, other values truncate.
-    fn integer(value: f64) -> f64 {
+    pub fn integer(value: f64) -> f64 {
         if value.is_nan() {
             0.0
         } else {
@@ -226,7 +226,7 @@ pub mod __tsr_date {
     }
 
     /// TimeClip: NaN outside ±8.64e15 ms, else the integral part (as +0 for zeros).
-    fn time_clip(time: f64) -> f64 {
+    pub fn time_clip(time: f64) -> f64 {
         if (-MAX_TIME..=MAX_TIME).contains(&time) {
             integer(time) + 0.0
         } else {
@@ -234,12 +234,12 @@ pub mod __tsr_date {
         }
     }
 
-    fn time_within_day(time: f64) -> f64 {
+    pub fn time_within_day(time: f64) -> f64 {
         time.rem_euclid(MS_PER_DAY)
     }
 
     /// V8's MakeTime.
-    fn make_time(hours: f64, minutes: f64, seconds: f64, ms: f64) -> f64 {
+    pub fn make_time(hours: f64, minutes: f64, seconds: f64, ms: f64) -> f64 {
         if !(hours.is_finite() && minutes.is_finite() && seconds.is_finite() && ms.is_finite()) {
             return f64::NAN;
         }
@@ -248,7 +248,7 @@ pub mod __tsr_date {
     }
 
     /// V8's MakeDay: years beyond ±1,000,000 and months beyond ±10,000,000 are NaN.
-    fn make_day(year: f64, month: f64, date: f64) -> f64 {
+    pub fn make_day(year: f64, month: f64, date: f64) -> f64 {
         if !((-1_000_000.0..=1_000_000.0).contains(&year)
             && (-10_000_000.0..=10_000_000.0).contains(&month)
             && date.is_finite())
@@ -267,7 +267,7 @@ pub mod __tsr_date {
     }
 
     /// V8's MakeDate.
-    fn make_date(day: f64, time: f64) -> f64 {
+    pub fn make_date(day: f64, time: f64) -> f64 {
         if !(day.is_finite() && time.is_finite()) {
             return f64::NAN;
         }
@@ -278,7 +278,7 @@ pub mod __tsr_date {
     }
 
     /// Days since 1970-01-01 of a proleptic Gregorian date (month 1-12).
-    fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
+    pub fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
         let year = if month <= 2 { year - 1 } else { year };
         let era = year.div_euclid(400);
         let yoe = year - era * 400;
@@ -289,7 +289,7 @@ pub mod __tsr_date {
     }
 
     /// The year, month (0-11) and date (1-31) of a day number.
-    fn year_month_day(days: i64) -> (i64, i64, i64) {
+    pub fn year_month_day(days: i64) -> (i64, i64, i64) {
         let z = days + 719_468;
         let era = z.div_euclid(146_097);
         let doe = z - era * 146_097;

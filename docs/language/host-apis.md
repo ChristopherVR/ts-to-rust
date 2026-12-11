@@ -22,6 +22,9 @@ Packages are not part of this layer: they are compiled from source (see [Modules
 | `__tsr_host_abort` | `AbortController`, `AbortSignal` | none (std) |
 | `__tsr_host_fs` | `node:fs`, `node:fs/promises` | none (std) |
 | `__tsr_host_console` | `console.log`, `console.error` (and `info`, `debug`, `warn`) | none (std) |
+| `__tsr_host_path` | `node:path` | none (std) |
+| `__tsr_host_process` | `process` | none (std) |
+| `__tsr_host_localtime` | local time of `Date` (see [Dates](dates.md#local-time)) | `jiff = "=0.2.22"` (features `std`, `tz-system`, `tzdb-bundle-always`), `jiff-tzdb = "=0.1.5"` |
 | `__tsr_async` (the event loop) | timer ids, `setInterval`, `clearTimeout`, `clearInterval` | none (std) |
 | `__tsr_host_buffer` | `new Uint8Array(buffer, offset, length)` of an `ArrayBuffer` result | none (std) |
 | `__tsr_host_crypto`, random part | `crypto.getRandomValues`, `crypto.randomUUID` | `getrandom = "=0.3.4"` |
@@ -30,7 +33,7 @@ Packages are not part of this layer: they are compiled from source (see [Modules
 
 ### Feature detection
 
-The compiled program's host has these APIs, as Node.js does: `typeof globalThis.crypto` is `'object'`, `typeof crypto.getRandomValues` is `'function'`, and `globalThis.crypto?.subtle` and `crypto?.getRandomValues` test true. These fold at compile time, so a detection branch for a missing API is not compiled. Other non-ECMAScript globals (`document`, `window`, `process`, ...) are absent: `typeof globalThis.document` is `'undefined'` (see [host detection](control-flow.md)).
+The compiled program's host has these APIs, as Node.js does: `typeof globalThis.crypto` is `'object'`, `typeof crypto.getRandomValues` is `'function'`, and `globalThis.crypto?.subtle` and `crypto?.getRandomValues` test true. These fold at compile time, so a detection branch for a missing API is not compiled. `typeof process` is `'object'` (see [`process`](#process)). Other non-ECMAScript globals (`document`, `window`, ...) are absent: `typeof globalThis.document` is `'undefined'` (see [host detection](control-flow.md)).
 
 ### Async operations and the event loop
 
@@ -106,6 +109,36 @@ The `node:fs/promises` functions run their work on a thread of their own and set
 
 Fails at conversion: other `console` functions, spread arguments, and arguments of other types (convert them with `String(...)`, which for `-0` and objects differs from what `console` shows).
 
+## Node.js paths: `node:path`
+
+`node:path`, `path`, `node:path/posix` and `node:path/win32` (and the same without `node:`), imported by default, namespace (`import * as path`) or named imports, including `posix` and `win32`. The functions are a line-by-line port of Node.js 24's `lib/path.js` over UTF-16 code units, so every result is Node.js's, including Windows device names (`CON:`, `COM1:`), UNC and `\\?\` roots, and case-insensitive drive comparison with Unicode case mapping. They match Node.js on thousands of generated paths for both variants.
+
+| Form | Notes |
+|---|---|
+| `join(...paths)`, `resolve(...paths)` | Spread arguments of a `string[]` are allowed. `resolve` reads the current directory when it runs and, for `win32.resolve` of a drive-relative path, the `=C:` environment variable, as Node.js does. |
+| `normalize`, `isAbsolute`, `relative`, `dirname`, `basename(path, suffix?)`, `extname`, `toNamespacedPath` | |
+| `parse(path)` | Its `{ root, dir, base, ext, name }` result, as a record. The argument must be free of side effects (a local, a field). |
+| `format({ root, dir, base, ext, name })` | An object literal (each property optional). |
+| `sep`, `delimiter` | |
+| `path.posix`, `path.win32` | The variants. The default is `win32` on Windows and `posix` elsewhere, chosen when the program runs. |
+
+A path module object is not a value (`const p = path` fails at conversion), and a path function can only be called. `matchesGlob` and chains such as `path.posix.win32` fail at conversion.
+
+## `process`
+
+Node.js's `process` global (from `@types/node`, or the compiler's own declaration of these members without it):
+
+| Member | Notes |
+|---|---|
+| `process.argv` | A new `string[]` each read: the executable's path twice (where Node.js has its executable and the script), then the arguments. Changing it in place (`process.argv.push(...)`, assigning an element) fails at conversion; copy it first. |
+| `process.env.NAME`, `process.env[name]` | `string \| undefined`, read from the environment when the expression runs. `process.env` itself is not a value, and assigning to it fails at conversion. |
+| `process.cwd()` | |
+| `process.platform` | Node.js's name of the operating system the program runs on (`'win32'`, `'linux'`, `'darwin'`, ...). |
+| `process.version` | `'v24.14.1'`, the Node.js release the host layer is verified against. |
+| `process.exit(code?)` | Flushes standard output and ends the process with the code (`undefined` is 0). A code that is not an integer in the 32-bit range panics (Node.js throws a `RangeError` for non-integers). Pending timers and promises do not run, as in Node.js. |
+
+On Windows the strings are the operating system's UTF-16 exactly; elsewhere they are decoded from UTF-8 with U+FFFD for malformed bytes, as Node.js decodes them. Other members (`process.exitCode`, `process.nextTick`, `process.versions`, `process.on`, ...) fail at conversion.
+
 ## `structuredClone`
 
 `structuredClone(value)` of a value whose type is made of numbers, booleans, strings, `bigint`s, typed arrays, arrays, records, dictionaries, `Map`s, `Set`s, primitive unions and optional values: an owned deep copy. Compiled values never share (see [the value model](../how-it-works.md#values-and-handles)), so a copy is exactly what JavaScript's clone is; `-0`, `NaN` and property order are kept.
@@ -153,7 +186,7 @@ Everything not listed above fails at conversion, among them:
 - `getRandomValues` of float arrays, `BigInt64Array`s or arrays that are neither fresh nor a changeable local;
 - `structuredClone` with options, and of the values listed above;
 - `TextDecoder` for the multi-byte legacy encodings and streaming decode (see [`TextDecoder`](#textdecoder));
-- `fetch`, `Request`/`Response`, `Blob`, streams (`ReadableStream`, `DecompressionStream`, `CompressionStream`), workers, `OffscreenCanvas`, `setImmediate`, other `performance` members, the DOM, and Node.js built-in modules other than the `node:fs` functions above (`node:path`, `node:url`, `node:zlib`, `node:crypto`, `Buffer`, ...).
+- `fetch`, `Request`/`Response`, `Blob`, streams (`ReadableStream`, `DecompressionStream`, `CompressionStream`), workers, `OffscreenCanvas`, `setImmediate`, other `performance` members, the DOM, and Node.js built-in modules other than the `node:fs` and `node:path` functions above (`node:url`, `node:zlib`, `node:crypto`, `Buffer`, ...).
 
 ### Compression
 

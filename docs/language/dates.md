@@ -26,7 +26,32 @@ A date-time without an offset is local time, and other strings go to V8's legacy
 
 ## Local time
 
-Local time needs the host time zone, which the compiled code does not read. `new Date(y, m, ...)`, `Date()`, the local getters and setters (`getHours`, `setFullYear`, ...), `getTimezoneOffset`, `toString`, `toUTCString`, `toJSON` and the locale methods fail at conversion; use `Date.UTC` and the UTC methods.
+The local-time operations read the host's time zone when the program runs, as Node.js does, and compute exactly what V8 computes from it:
+
+- `new Date(year, month, date?, hours?, minutes?, seconds?, ms?)` (years 0 to 99 mean 1900 to 1999);
+- the getters `getFullYear`, `getMonth`, `getDate`, `getDay`, `getHours`, `getMinutes`, `getSeconds`, `getMilliseconds` and `getTimezoneOffset` (whole minutes, truncated, as V8 gives them for offsets with seconds);
+- the setters `setFullYear`, `setMonth`, `setDate`, `setHours`, `setMinutes`, `setSeconds` and `setMilliseconds`, with their optional arguments and NaN rules;
+- `toDateString()` (`Mon Jul 01 2024`, or `Invalid Date`).
+
+A UTC time becomes local time with the zone's offset at that instant. A local time becomes UTC with the offset in effect before a transition, as V8 asks ICU for: a time in a gap that daylight saving time skips moves forward (2:30 on the day New York springs forward is 3:30 EDT), and a time that repeats is the first of the two (1:30 on the day it falls back is EDT).
+
+### The time zone
+
+The zone is read once, when a local-time operation first needs it, the way Node.js reads it:
+
+- A non-empty `TZ` environment variable names an ICU time zone: an IANA name, matched exactly (`America/New_York`, also links such as `US/Eastern` and `EST5EDT`), one of ICU's three-letter aliases (`PST` is `America/Los_Angeles`, `IST` is `Asia/Calcutta`), or a custom zone `GMT+h`, `GMT+hh:mm`, `GMT+hhmm` or with seconds (`GMT-03:30`, the sign as written). Anything else, POSIX TZ strings such as `JST-9` and names in another case included, is ICU's `Etc/Unknown`, which is UTC, as in Node.js. ICU's `SystemV/*` zones panic, and an empty `TZ` panics (Node.js reads the system zone; unset the variable instead).
+- Without `TZ` it is the system's zone: `/etc/localtime` on Unix, and on Windows the Windows time zone mapped to its IANA zone by CLDR's table for the "001" territory.
+
+Offsets come from the `jiff` crate (`jiff = "=0.2.22"` with `tz-system` and `tzdb-bundle-always`) and its bundled copy of the IANA time zone database, pinned with `jiff-tzdb = "=0.1.5"` to release 2025c, the one Node.js 24 bundles in ICU (`process.versions.tz`). Times beyond the years the database covers (±9999) are moved by whole 400-year cycles, which repeat both the calendar and a zone's rules after its last transition, so the results stay exact out to the limits of `Date`.
+
+Remaining sources of difference, all in the data rather than the computation:
+
+- **Database release.** A program compiled for another Node.js release should pin the `jiff-tzdb` release with that Node.js's `process.versions.tz`, since zones change between releases.
+- **ICU's data.** ICU builds its zones from the IANA data but keeps a few of its own aliases (above) and, for zones merged in the IANA data, may keep older history before 1970. The tests compare every operation with Node.js for UTC, America/New_York (through both transitions), Australia/Lord_Howe (half-hour daylight saving time), Asia/Kolkata, Pacific/Chatham, Europe/Dublin, aliases, custom zones and the system zone; run against every one of the 598 names of the database, the getters, constructor and setters gave Node.js 24.14.1's results for all of them (on Windows).
+- **The system zone on Windows.** ICU picks the IANA zone for a Windows zone by the user's region (Europe/Amsterdam rather than Europe/Berlin for "W. Europe Standard Time" in the Netherlands), `jiff` by CLDR's default territory; the two agree for today's rules but can differ in history.
+- **The system zone on Unix** is found by the name `/etc/localtime` links to; a copied (not linked) file is read as it is.
+
+Not supported (failing at conversion): `Date()`, `toString`, `toTimeString`, `toUTCString`, `toJSON`, the locale methods (they name the zone in the locale's language, or depend on the locale), `getYear`/`setYear`. `Date.parse` and `new Date(text)` of a date-time without an offset (local time) panic.
 
 ## Not supported yet
 

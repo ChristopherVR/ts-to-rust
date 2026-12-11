@@ -2,6 +2,17 @@
 // docs/language/host-apis.md), added to a program that has no `@types/node`. They declare only
 // what compiled code supports, so anything else is a type error.
 
+/** Node.js's `process`: the members compiled code provides. */
+interface NodeProcess {
+  readonly argv: string[];
+  readonly env: { readonly [name: string]: string | undefined };
+  cwd(): string;
+  readonly platform: 'aix' | 'android' | 'darwin' | 'freebsd' | 'linux' | 'openbsd' | 'sunos' | 'win32';
+  readonly version: string;
+  exit(code?: number): never;
+}
+declare var process: NodeProcess;
+
 declare module 'node:fs' {
   /** The file's bytes. */
   export function readFileSync(path: string): Uint8Array<ArrayBuffer>;
@@ -31,4 +42,163 @@ declare module 'node:fs/promises' {
 
 declare module 'fs/promises' {
   export * from 'node:fs/promises';
+}
+
+/** `node:path`: one namespace for the module, its variants and its other names. */
+declare namespace TsrNodePath {
+  interface ParsedPath {
+    root: string;
+    dir: string;
+    base: string;
+    ext: string;
+    name: string;
+  }
+  interface FormatInputPathObject {
+    root?: string | undefined;
+    dir?: string | undefined;
+    base?: string | undefined;
+    ext?: string | undefined;
+    name?: string | undefined;
+  }
+  function normalize(path: string): string;
+  function join(...paths: string[]): string;
+  function resolve(...paths: string[]): string;
+  function isAbsolute(path: string): boolean;
+  function relative(from: string, to: string): string;
+  function dirname(path: string): string;
+  function basename(path: string, suffix?: string): string;
+  function extname(path: string): string;
+  const sep: '\\' | '/';
+  const delimiter: ';' | ':';
+  function parse(path: string): ParsedPath;
+  function format(pathObject: FormatInputPathObject): string;
+  function toNamespacedPath(path: string): string;
+  export import posix = TsrNodePath;
+  export import win32 = TsrNodePath;
+}
+
+declare module 'node:path' {
+  export import ParsedPath = TsrNodePath.ParsedPath;
+  export import FormatInputPathObject = TsrNodePath.FormatInputPathObject;
+  export import normalize = TsrNodePath.normalize;
+  export import join = TsrNodePath.join;
+  export import resolve = TsrNodePath.resolve;
+  export import isAbsolute = TsrNodePath.isAbsolute;
+  export import relative = TsrNodePath.relative;
+  export import dirname = TsrNodePath.dirname;
+  export import basename = TsrNodePath.basename;
+  export import extname = TsrNodePath.extname;
+  export import sep = TsrNodePath.sep;
+  export import delimiter = TsrNodePath.delimiter;
+  export import parse = TsrNodePath.parse;
+  export import format = TsrNodePath.format;
+  export import toNamespacedPath = TsrNodePath.toNamespacedPath;
+  export import posix = TsrNodePath.posix;
+  export import win32 = TsrNodePath.win32;
+  export default TsrNodePath;
+}
+
+declare module 'path' {
+  export import ParsedPath = TsrNodePath.ParsedPath;
+  export import FormatInputPathObject = TsrNodePath.FormatInputPathObject;
+  export import normalize = TsrNodePath.normalize;
+  export import join = TsrNodePath.join;
+  export import resolve = TsrNodePath.resolve;
+  export import isAbsolute = TsrNodePath.isAbsolute;
+  export import relative = TsrNodePath.relative;
+  export import dirname = TsrNodePath.dirname;
+  export import basename = TsrNodePath.basename;
+  export import extname = TsrNodePath.extname;
+  export import sep = TsrNodePath.sep;
+  export import delimiter = TsrNodePath.delimiter;
+  export import parse = TsrNodePath.parse;
+  export import format = TsrNodePath.format;
+  export import toNamespacedPath = TsrNodePath.toNamespacedPath;
+  export import posix = TsrNodePath.posix;
+  export import win32 = TsrNodePath.win32;
+  export default TsrNodePath;
+}
+
+declare module 'node:path/posix' {
+  export import ParsedPath = TsrNodePath.ParsedPath;
+  export import FormatInputPathObject = TsrNodePath.FormatInputPathObject;
+  export import normalize = TsrNodePath.normalize;
+  export import join = TsrNodePath.join;
+  export import resolve = TsrNodePath.resolve;
+  export import isAbsolute = TsrNodePath.isAbsolute;
+  export import relative = TsrNodePath.relative;
+  export import dirname = TsrNodePath.dirname;
+  export import basename = TsrNodePath.basename;
+  export import extname = TsrNodePath.extname;
+  export import sep = TsrNodePath.sep;
+  export import delimiter = TsrNodePath.delimiter;
+  export import parse = TsrNodePath.parse;
+  export import format = TsrNodePath.format;
+  export import toNamespacedPath = TsrNodePath.toNamespacedPath;
+  export import posix = TsrNodePath.posix;
+  export import win32 = TsrNodePath.win32;
+  export default TsrNodePath;
+}
+
+declare module 'path/posix' {
+  export import ParsedPath = TsrNodePath.ParsedPath;
+  export import FormatInputPathObject = TsrNodePath.FormatInputPathObject;
+  export import normalize = TsrNodePath.normalize;
+  export import join = TsrNodePath.join;
+  export import resolve = TsrNodePath.resolve;
+  export import isAbsolute = TsrNodePath.isAbsolute;
+  export import relative = TsrNodePath.relative;
+  export import dirname = TsrNodePath.dirname;
+  export import basename = TsrNodePath.basename;
+  export import extname = TsrNodePath.extname;
+  export import sep = TsrNodePath.sep;
+  export import delimiter = TsrNodePath.delimiter;
+  export import parse = TsrNodePath.parse;
+  export import format = TsrNodePath.format;
+  export import toNamespacedPath = TsrNodePath.toNamespacedPath;
+  export import posix = TsrNodePath.posix;
+  export import win32 = TsrNodePath.win32;
+  export default TsrNodePath;
+}
+
+declare module 'node:path/win32' {
+  export import ParsedPath = TsrNodePath.ParsedPath;
+  export import FormatInputPathObject = TsrNodePath.FormatInputPathObject;
+  export import normalize = TsrNodePath.normalize;
+  export import join = TsrNodePath.join;
+  export import resolve = TsrNodePath.resolve;
+  export import isAbsolute = TsrNodePath.isAbsolute;
+  export import relative = TsrNodePath.relative;
+  export import dirname = TsrNodePath.dirname;
+  export import basename = TsrNodePath.basename;
+  export import extname = TsrNodePath.extname;
+  export import sep = TsrNodePath.sep;
+  export import delimiter = TsrNodePath.delimiter;
+  export import parse = TsrNodePath.parse;
+  export import format = TsrNodePath.format;
+  export import toNamespacedPath = TsrNodePath.toNamespacedPath;
+  export import posix = TsrNodePath.posix;
+  export import win32 = TsrNodePath.win32;
+  export default TsrNodePath;
+}
+
+declare module 'path/win32' {
+  export import ParsedPath = TsrNodePath.ParsedPath;
+  export import FormatInputPathObject = TsrNodePath.FormatInputPathObject;
+  export import normalize = TsrNodePath.normalize;
+  export import join = TsrNodePath.join;
+  export import resolve = TsrNodePath.resolve;
+  export import isAbsolute = TsrNodePath.isAbsolute;
+  export import relative = TsrNodePath.relative;
+  export import dirname = TsrNodePath.dirname;
+  export import basename = TsrNodePath.basename;
+  export import extname = TsrNodePath.extname;
+  export import sep = TsrNodePath.sep;
+  export import delimiter = TsrNodePath.delimiter;
+  export import parse = TsrNodePath.parse;
+  export import format = TsrNodePath.format;
+  export import toNamespacedPath = TsrNodePath.toNamespacedPath;
+  export import posix = TsrNodePath.posix;
+  export import win32 = TsrNodePath.win32;
+  export default TsrNodePath;
 }

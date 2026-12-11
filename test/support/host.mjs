@@ -24,6 +24,13 @@ function run(command, args, options = {}) {
   return result;
 }
 
+// The current environment variables with `env`'s (an undefined value removes one).
+function withEnv(env) {
+  const merged = { ...process.env, ...env };
+  for (const key of Object.keys(merged)) if (merged[key] === undefined) delete merged[key];
+  return merged;
+}
+
 export function success({ status, stdout, stderr }) {
   assert.equal(status, 0, stderr || stdout);
   return stdout;
@@ -80,7 +87,9 @@ export function dependencies(space) {
 }
 
 // Builds the generated module with Cargo (warnings are errors, and Clippy must pass) and runs it.
-export function runRust(rust, deps, names) {
+// It runs in `cwd` (by default the current directory), once for each of `envs` (environment
+// variables added to the current ones); the result is the run's, or with `envs` the runs'.
+export function runRust(rust, deps, names, cwd = undefined, envs = undefined) {
   mkdirSync(join(crate, 'src'), { recursive: true });
   const manifest = join(crate, 'Cargo.toml');
   const toml = `[package]\nname = "host-app"\nversion = "0.0.0"\nedition = "2024"\npublish = false\n\n[dependencies]\n${deps.join('\n')}\n\n[workspace]\n`;
@@ -92,7 +101,8 @@ export function runRust(rust, deps, names) {
   cargo('clippy', '--', '-D', 'warnings');
   cargo('build');
   const executable = join(targetDir, 'debug', process.platform === 'win32' ? 'host-app.exe' : 'host-app');
-  return run(executable, []);
+  if (envs) return envs.map(env => run(executable, [], { cwd, env: withEnv(env) }));
+  return run(executable, [], { cwd });
 }
 
 // Compiles `source` and compares the Rust binary's output with Node running the same program
@@ -106,8 +116,27 @@ export async function matchesNode(t, source, expected) {
   space.write('show.cjs', SHOW_JS(exports));
   const node = success(run(process.execPath, ['show.cjs'], { cwd: space.root }));
   success(space.compile());
-  const rust = success(runRust(space.read('generated.rs'), dependencies(space), exports));
+  // Both run in the workspace, so they see the same current directory.
+  const rust = success(runRust(space.read('generated.rs'), dependencies(space), exports, space.root));
   assert.equal(rust, node);
   if (expected) assert.equal(rust.replace(/\r\n/gu, '\n'), expected);
   return { space, lines: rust.replace(/\r\n/gu, '\n').trim().split('\n') };
+}
+
+// `matchesNode` with the programs run once for each of `envs` (environment variables such as
+// `TZ`, added to the current ones).
+export async function matchesNodeIn(t, source, envs) {
+  const space = workspace(t);
+  space.write('entry.ts', source);
+  await build({ absWorkingDir: space.root, entryPoints: ['entry.ts'], outfile: 'bundle.cjs', bundle: true,
+    platform: 'node', format: 'cjs', logLevel: 'silent' });
+  const exports = Object.keys(createRequire(join(space.root, 'entry.ts'))('./bundle.cjs'));
+  space.write('show.cjs', SHOW_JS(exports));
+  success(space.compile());
+  const runs = runRust(space.read('generated.rs'), dependencies(space), exports, space.root, envs);
+  envs.forEach((env, index) => {
+    const node = success(run(process.execPath, ['show.cjs'], { cwd: space.root, env: withEnv(env) }));
+    assert.equal(success(runs[index]), node, JSON.stringify(env));
+  });
+  return space;
 }

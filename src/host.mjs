@@ -25,6 +25,9 @@ const HOST_TYPES = new Map([
   ['AbortSignal', { type: 'host<abortsignal>', members: { aborted: 'boolean', throwIfAborted: 'function' } }],
   // Only `performance.now()` (see `expression`); the object is not a value.
   ['Performance', { members: { now: 'function' } }],
+  // Node.js's `process`: its members are read where they are used (see `processExpression`).
+  ['Process', { members: { argv: 'object', env: 'object', cwd: 'function', platform: 'string', version: 'string',
+    exit: 'function' } }],
   ['TextDecoder', { type: 'host<textdecoder>', members: { decode: 'function', encoding: 'string', fatal: 'boolean', ignoreBOM: 'boolean' } }],
 ]);
 // Host globals and their `typeof`; objects name their interface in HOST_TYPES.
@@ -40,7 +43,13 @@ const HOST_GLOBALS = new Map([
   ['performance', { typeof: 'object', interface: 'Performance' }],
   ['AbortController', { typeof: 'function' }],
   ['AbortSignal', { typeof: 'function' }],
+  ['process', { typeof: 'object', interface: 'Process' }],
 ]);
+// The Node.js version the compiled program's host is (`process.version`): the one the host layer
+// is verified against.
+const NODE_VERSION = 'v24.14.1';
+// Methods that change an array in place (`process.argv` is a new array each time it is read).
+const ARRAY_MUTATORS = new Set(['push', 'pop', 'shift', 'unshift', 'splice', 'sort', 'reverse', 'fill', 'copyWithin']);
 // Global functions from one string to a string (that can throw).
 const TEXT_FUNCTIONS = new Set(['atob', 'btoa', 'encodeURIComponent', 'encodeURI', 'decodeURIComponent', 'decodeURI']);
 const USAGES = { encrypt: 1, decrypt: 2, sign: 4, verify: 8, deriveKey: 16, deriveBits: 32, wrapKey: 64, unwrapKey: 128 };
@@ -48,10 +57,21 @@ const TYPED = new Map([['Uint8Array', 'typed<u8>'], ['Uint32Array', 'typed<u32>'
 
 // The Node.js built-in modules the layer provides, and the declarations of them it adds to a
 // program without `@types/node` (they declare only the supported functions).
-const HOST_MODULES = new Set(['node:fs', 'fs', 'node:fs/promises', 'fs/promises']);
+const PATH_MODULES = new Set(['node:path', 'path', 'node:path/posix', 'path/posix', 'node:path/win32', 'path/win32']);
+const HOST_MODULES = new Set(['node:fs', 'fs', 'node:fs/promises', 'fs/promises', ...PATH_MODULES]);
+// The functions and constants of `node:path` the layer provides.
+const PATH_FUNCTIONS = new Set(['join', 'resolve', 'normalize', 'isAbsolute', 'relative', 'dirname', 'basename', 'extname',
+  'parse', 'format', 'toNamespacedPath']);
+const PATH_CONSTANTS = new Set(['sep', 'delimiter']);
+const PATH_PARTS = ['root', 'dir', 'base', 'ext', 'name'];
+// A path module's variant: 0 for POSIX, 1 for Windows, 2 for the platform's.
+const pathModuleVariant = specifier => specifier.endsWith('/posix') ? 0 : specifier.endsWith('/win32') ? 1 : 2;
 const NODE_DECLARATIONS = fileURLToPath(new URL('./host-node.d.ts', import.meta.url));
 
 export const isHostModule = specifier => HOST_MODULES.has(specifier);
+// Whether a host module is imported only by named imports of its functions (`node:fs`); the
+// others also have default and namespace imports (`import path from 'node:path'`).
+export const namedImportsOnly = specifier => !PATH_MODULES.has(specifier);
 
 // A program's root files: the input, and the layer's Node.js declarations unless the program
 // has `@types/node`.
@@ -113,6 +133,7 @@ export function createHost(ctx) {
       if (!member) return undefined;
       result = member;
       current = name === 'subtle' ? 'SubtleCrypto' : undefined;
+      if (names[0] === 'process' && names.length > 2) return undefined;
     }
     return result;
   }
@@ -427,6 +448,176 @@ export function createHost(ctx) {
     return host(op('mkdir'), [path(), recursiveOption(args[1], locals)], promise('void'));
   }
 
+  // The import an identifier names, if it is an import from a `node:path` module: the module's
+  // variant and the imported name ('default' or '*' for the module itself).
+  function pathImport(identifier) {
+    const symbol = checker.getSymbolAtLocation(identifier);
+    if (!symbol || !(symbol.flags & ts.SymbolFlags.Alias)) return undefined;
+    const declaration = symbol.declarations?.[0];
+    let specifier;
+    let imported;
+    if (declaration && ts.isImportSpecifier(declaration)) {
+      specifier = declaration.parent.parent.parent.moduleSpecifier;
+      imported = (declaration.propertyName ?? declaration.name).text;
+    } else if (declaration && ts.isImportClause(declaration)) {
+      specifier = declaration.parent.moduleSpecifier;
+      imported = 'default';
+    } else if (declaration && ts.isNamespaceImport(declaration)) {
+      specifier = declaration.parent.parent.moduleSpecifier;
+      imported = '*';
+    } else if (declaration && ts.isImportEqualsDeclaration(declaration) && ts.isExternalModuleReference(declaration.moduleReference)) {
+      specifier = declaration.moduleReference.expression;
+      imported = '*';
+    }
+    if (!specifier || !ts.isStringLiteral(specifier) || !PATH_MODULES.has(specifier.text)) return undefined;
+    return { variant: pathModuleVariant(specifier.text), imported };
+  }
+
+  // The variant of a path module object (`path`, `path.posix`, `win32`), if a node is one.
+  function pathObject(node) {
+    node = strip(node);
+    if (ts.isIdentifier(node)) {
+      const imported = pathImport(node);
+      if (!imported) return undefined;
+      if (imported.imported === 'default' || imported.imported === '*') return imported.variant;
+      return { posix: 0, win32: 1 }[imported.imported];
+    }
+    if (ts.isPropertyAccessExpression(node) && !node.questionDotToken && pathObject(node.expression) !== undefined) {
+      return { posix: 0, win32: 1 }[node.name.text];
+    }
+    return undefined;
+  }
+
+  // A function or constant of a path module a node names (`join` imported, `path.win32.sep`).
+  function pathMember(node) {
+    node = strip(node);
+    if (ts.isIdentifier(node)) {
+      const imported = pathImport(node);
+      if (imported && (PATH_FUNCTIONS.has(imported.imported) || PATH_CONSTANTS.has(imported.imported))) {
+        return { variant: imported.variant, name: imported.imported };
+      }
+      return undefined;
+    }
+    if (!ts.isPropertyAccessExpression(node)) return undefined;
+    const variant = pathObject(node.expression);
+    if (variant === undefined) return undefined;
+    const name = node.name.text;
+    if (PATH_FUNCTIONS.has(name) || PATH_CONSTANTS.has(name)) return { variant, name };
+    if (name !== 'posix' && name !== 'win32') fail(node, `path.${name} is not supported by the host layer`);
+    return undefined;
+  }
+
+  const bits = value => ({ kind: 'literal', type: 'f64', value: String(value) });
+
+  // `path.join(...)` and the other path functions.
+  function pathCall(node, { variant, name }, locals) {
+    const args = node.arguments;
+    const v = bits(variant);
+    if (node.questionDotToken) fail(node, 'optional calls of path functions are unsupported');
+    if (name === 'join' || name === 'resolve') {
+      return host(`path.${name}`, [v, ctx.arrayElements(args, 'array<text>', locals)], 'text');
+    }
+    if (args.some(ts.isSpreadElement)) fail(node, 'spread arguments are unsupported');
+    const path = arg => lower(arg, locals, 'text', 'the path');
+    const expect = count => {
+      if (args.length !== count) fail(node, `path.${name} takes ${count} argument${count === 1 ? '' : 's'}`);
+    };
+    if (name === 'relative') {
+      expect(2);
+      return host('path.relative', [v, path(args[0]), path(args[1])], 'text');
+    }
+    if (name === 'basename' && args.length === 2) {
+      const suffix = ctx.expression(strip(args[1]), locals);
+      if (suffix.type !== 'text' && suffix.type !== 'optionaltext') fail(args[1], 'the basename suffix must be a string');
+      return host('path.basenameSuffix', [v, path(args[0]), ctx.coerce(suffix, 'optionaltext', args[1])], 'text');
+    }
+    if (name === 'parse') {
+      expect(1);
+      // Each part is computed from the path (a pure read, so evaluating it again is exact).
+      if (!ctx.isPure(strip(args[0]))) fail(args[0], 'path.parse of an expression with effects is unsupported; parse a local');
+      const type = ctx.valueType(checker.getTypeAtLocation(node));
+      const fields = type && ctx.recordFields(type);
+      if (!fields || fields.length !== 5 || fields.some(field => !PATH_PARTS.includes(field.name) || field.type !== 'text')) {
+        fail(node, 'path.parse needs its result typed as { root, dir, base, ext, name } of strings');
+      }
+      return { type, ir: { kind: 'recordliteral', type, fields: fields.map(field =>
+        host('path.parsePart', [v, bits(PATH_PARTS.indexOf(field.name)), path(args[0])], 'text').ir) } };
+    }
+    if (name === 'format') {
+      expect(1);
+      const properties = literalProperties(args[0], 'path.format', PATH_PARTS);
+      if (!properties) fail(args[0], 'path.format takes an object literal');
+      const parts = PATH_PARTS.map(part => {
+        const property = properties.get(part);
+        if (!property) return { kind: 'undefined', type: 'optionaltext' };
+        const value = ts.isShorthandPropertyAssignment(property) ? ctx.shorthandValue(property, locals) : ctx.expression(strip(property), locals);
+        if (value.type !== 'text' && value.type !== 'optionaltext') fail(property, `the ${part} of path.format must be a string`);
+        return ctx.coerce(value, 'optionaltext', property);
+      });
+      return host('path.format', [v, ...parts], 'text');
+    }
+    expect(1);
+    return host(`path.${name}`, [v, path(args[0])], name === 'isAbsolute' ? 'bool' : 'text');
+  }
+
+  // A path function or constant read (not called).
+  function pathRead(node) {
+    const member = pathMember(node);
+    if (!member) return undefined;
+    if (PATH_CONSTANTS.has(member.name)) return host(`path.${member.name}`, [bits(member.variant)], 'text');
+    fail(node, `path.${member.name} can only be called`);
+  }
+
+  // `process` (Node.js's global, from its declarations).
+  function isProcess(node) {
+    node = strip(node);
+    if (!ts.isIdentifier(node) || node.text !== 'process') return false;
+    const declarations = checker.getSymbolAtLocation(node)?.declarations;
+    return Boolean(declarations?.length) && declarations.every(declaration => isNodeDeclarationFile(declaration.getSourceFile()));
+  }
+  const textLiteral = text => ({ kind: 'textliteral', units: Array.from({ length: text.length }, (_, i) => text.charCodeAt(i)) });
+
+  // `process.argv`, `process.env.NAME`, `process.cwd()` and the other members of `process`.
+  function processExpression(node, locals) {
+    if ((ts.isPropertyAccessExpression(node) || ts.isElementAccessExpression(node)) && !node.questionDotToken
+        && ts.isPropertyAccessExpression(strip(node.expression)) && strip(node.expression).name.text === 'env'
+        && isProcess(strip(node.expression).expression)) {
+      const name = ts.isPropertyAccessExpression(node) ? textLiteral(node.name.text)
+        : lower(node.argumentExpression, locals, 'text', 'the environment variable name');
+      return host('process.env', [name], 'optionaltext');
+    }
+    if (ts.isCallExpression(node) && ts.isPropertyAccessExpression(node.expression) && isProcess(node.expression.expression)) {
+      const method = node.expression.name.text;
+      const args = node.arguments;
+      if (node.questionDotToken || node.expression.questionDotToken) fail(node, 'optional calls of process methods are unsupported');
+      if (method === 'cwd' && !args.length) return host('process.cwd', [], 'text');
+      if (method === 'exit' && args.length <= 1 && !args.some(ts.isSpreadElement)) {
+        const code = args.length ? ctx.expression(strip(args[0]), locals) : { type: 'optionalnumber', ir: { kind: 'undefined', type: 'optionalnumber' } };
+        if (code.type !== 'f64' && code.type !== 'optionalnumber') fail(args[0], 'process.exit takes a number');
+        return host('process.exit', [ctx.coerce(code, 'optionalnumber', args[0] ?? node)], 'never');
+      }
+      fail(node, `process.${method} is not supported by the host layer`);
+    }
+    if (!ts.isPropertyAccessExpression(node) || !isProcess(node.expression)) return undefined;
+    if (ts.isCallExpression(node.parent) && node.parent.expression === node) return undefined;
+    const name = node.name.text;
+    if (name === 'argv') {
+      const parent = node.parent;
+      if (ts.isPropertyAccessExpression(parent) && ARRAY_MUTATORS.has(parent.name.text)
+          || ts.isBinaryExpression(parent) && parent.left === node
+          || (ts.isElementAccessExpression(parent) && ts.isBinaryExpression(parent.parent) && parent.parent.left === parent
+            && parent.parent.operatorToken.kind >= ts.SyntaxKind.FirstAssignment
+            && parent.parent.operatorToken.kind <= ts.SyntaxKind.LastAssignment)) {
+        fail(node, 'process.argv is a new array each time compiled code reads it; copy it before changing it');
+      }
+      return host('process.argv', [], 'array<text>');
+    }
+    if (name === 'platform') return host('process.platform', [], 'text');
+    if (name === 'version') return { type: 'text', ir: textLiteral(NODE_VERSION) };
+    if (name === 'env') fail(node, 'process.env is read by name (process.env.NAME or process.env[name])');
+    fail(node, `process.${name} is not supported by the host layer`);
+  }
+
   // A signal that may be undefined (`signal?.aborted`).
   function maybeSignal(node, locals) {
     const value = ctx.expression(strip(node), locals);
@@ -446,6 +637,17 @@ export function createHost(ctx) {
   }
 
   function expression(node, locals) {
+    const processed = processExpression(node, locals);
+    if (processed) return processed;
+    if (ts.isCallExpression(node)) {
+      const member = pathMember(node.expression);
+      if (member && PATH_FUNCTIONS.has(member.name)) return pathCall(node, member, locals);
+    }
+    if (ts.isIdentifier(node) || ts.isPropertyAccessExpression(node)) {
+      const read = pathRead(node);
+      if (read) return read;
+      if (pathObject(node) !== undefined) fail(node, 'a path module is not a value in compiled code; call its functions');
+    }
     if (ts.isCallExpression(node)) {
       const imported = nodeFunction(node.expression);
       if (imported) return nodeCall(node, imported, locals);

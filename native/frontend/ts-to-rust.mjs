@@ -8541,449 +8541,6 @@ import vm2 from "node:vm";
 // src/modules.mjs
 import { realpathSync as realpathSync3 } from "node:fs";
 import { dirname as dirname6, isAbsolute as isAbsolute2 } from "node:path";
-var K5 = typescript_default.SyntaxKind;
-var importPath = /^#?[A-Za-z0-9_@.\/-]+$/u;
-var relativePath = /^\.\.?\//u;
-function matchesAlias(path, pattern) {
-  const star = pattern.indexOf("*");
-  return star < 0 ? path === pattern : path.startsWith(pattern.slice(0, star)) && path.endsWith(pattern.slice(star + 1)) && path.length >= pattern.length - 1;
-}
-function discoverModules(source, program, project, allowPackages, fail3, compilePackages = [], units, interop, isHostModule2) {
-  const checker = units ? units.checker : program.getTypeChecker();
-  const { paths } = program.getCompilerOptions();
-  const packages = allowlistedPackages(program, project, allowPackages);
-  const numbers = /* @__PURE__ */ new Map();
-  const pending = /* @__PURE__ */ new Set();
-  const namespaceImports = /* @__PURE__ */ new Set();
-  const dependencies2 = /* @__PURE__ */ new Map();
-  const dynamicCalls = [];
-  const asyncModules = /* @__PURE__ */ new Map();
-  const dynamicImports = /* @__PURE__ */ new Map();
-  const dynamicAliases = /* @__PURE__ */ new Map();
-  let staticModules;
-  const rootPath = project && realpathSync3(dirname6(project));
-  function visitDependency(specifier, owner, require2 = false, dynamic = false) {
-    if (!require2 && owner.getSourceFile().fileName.endsWith(".cts")) {
-      fail3(owner, "CommonJS dependencies must use static TypeScript import = require");
-    }
-    if (!typescript_default.isStringLiteral(specifier) || !importPath.test(specifier.text) || isAbsolute2(specifier.text)) {
-      fail3(specifier ?? owner, "dependency must be a static source module specifier");
-    }
-    const name = specifier.text;
-    const target = checker.getSymbolAtLocation(specifier)?.declarations?.find(typescript_default.isSourceFile);
-    const reject = (message) => fail3(specifier, message + ": " + name);
-    const relative8 = relativePath.test(name);
-    const from = units?.packageOf(owner.getSourceFile());
-    const into = target && units?.packageOf(target);
-    if ((from || into) && !(target && isCompiledPackageFile(target))) {
-      if (from && (from === into ? !relative8 : relative8 || !into || splitPackage(name)?.name !== into.name)) {
-        reject(`a package compiled from source imports its own files by relative paths and other packages by name (${from.name})`);
-      }
-      if (!target || target.isDeclarationFile || !/\.(?:ts|mts|cts)$/u.test(target.fileName)) {
-        reject("package dependency must resolve to TypeScript source");
-      }
-      if (!require2 && !dynamic && target.fileName.endsWith(".cts")) {
-        reject("ESM loading of CommonJS is unsupported; use a static TypeScript import = require");
-      }
-      dependencies2.set(specifier, target);
-      if (pending.has(target)) cycle(target);
-      else visit(target);
-      return;
-    }
-    if (target && isCompiledPackageFile(target)) {
-      if (!(relative8 && isCompiledPackageFile(owner.getSourceFile())) && !compilePackages.includes(name)) {
-        reject("compiled JavaScript packages are imported by their package name");
-      }
-    } else if (name.startsWith("#")) {
-      packages.projectImport(specifier, target, reject);
-    } else if (!(relative8 && packages.contains(specifier, target, reject)) && !packages.claim(specifier, target, reject)) {
-      if (!relative8 && !Object.keys(paths ?? {}).some((pattern) => matchesAlias(name, pattern))) {
-        reject("bare dependency requires an explicit tsconfig paths alias, --allow-package or --compile-package");
-      }
-      if (!target || target.isDeclarationFile || !/\.(?:ts|mts|cts)$/u.test(target.fileName) || target.fileName.split(/[\\/]/u).includes("node_modules")) {
-        reject("dependency must resolve to local TypeScript source");
-      }
-      if (rootPath && !insideDirectory(rootPath, realpathSync3(target.fileName))) {
-        reject("dependency resolves outside the selected project");
-      }
-    }
-    if (require2 && (!target.fileName.endsWith(".cts") || relative8 && !name.endsWith(".cjs"))) {
-      reject("static require must resolve to checked .cts source; use a .cjs runtime extension for relative imports");
-    }
-    if (!require2 && !dynamic && target.fileName.endsWith(".cts")) {
-      reject("ESM loading of CommonJS is unsupported; use a static TypeScript import = require");
-    }
-    if (dynamic && target.fileName.endsWith(".cts") && relative8 && !name.endsWith(".cjs")) {
-      reject("import() of checked .cts source uses its .cjs runtime extension");
-    }
-    dependencies2.set(specifier, target);
-    if (pending.has(target) && (require2 || target.fileName.endsWith(".cts"))) {
-      fail3(specifier, "cyclic value imports through CommonJS require are unsupported: " + name);
-    }
-    if (pending.has(target)) cycle(target);
-    else visit(target);
-  }
-  const stack = [];
-  const component = /* @__PURE__ */ new Map();
-  function cycle(target) {
-    const members = stack.slice(stack.indexOf(target));
-    const merged = new Set(members.flatMap((member) => [...component.get(member) ?? [member]]));
-    for (const member of merged) component.set(member, merged);
-  }
-  function checkCycle(module, members) {
-    const seen = /* @__PURE__ */ new Set();
-    const importedFrom = (symbol) => {
-      const declaration = symbol?.declarations?.[0];
-      let statement = declaration;
-      while (statement && !typescript_default.isImportDeclaration(statement) && !typescript_default.isImportEqualsDeclaration(statement)) statement = statement.parent;
-      if (!statement) return void 0;
-      const specifier = typescript_default.isImportDeclaration(statement) ? statement.moduleSpecifier : statement.moduleReference.expression;
-      const target = dependencies2.get(specifier);
-      return target && members.has(target) && target !== module ? specifier.text : void 0;
-    };
-    function scan(node) {
-      if (typescript_default.isTypeNode(node) || typescript_default.isInterfaceDeclaration(node) || typescript_default.isTypeAliasDeclaration(node)) return;
-      if (typescript_default.isIdentifier(node)) {
-        const symbol = checker.getSymbolAtLocation(node);
-        const from = symbol && symbol.flags & typescript_default.SymbolFlags.Alias && importedFrom(symbol);
-        if (from) {
-          fail3(node, `module initialization reads ${node.text} from ${from}, which is part of an import cycle and may not be initialized yet (a TDZ error in JavaScript); cyclic imports are supported when only functions use them`);
-        }
-        for (const declaration of symbol?.declarations ?? []) {
-          if (declaration.getSourceFile() !== module || seen.has(declaration)) continue;
-          if (typescript_default.isFunctionDeclaration(declaration) || typescript_default.isClassDeclaration(declaration) || typescript_default.isVariableDeclaration(declaration) && declaration.initializer && typescript_default.isFunctionLike(declaration.initializer)) {
-            seen.add(declaration);
-            scan(declaration);
-          }
-        }
-        return;
-      }
-      typescript_default.forEachChild(node, scan);
-    }
-    for (const statement of module.statements) {
-      if (typescript_default.isImportDeclaration(statement) || typescript_default.isImportEqualsDeclaration(statement) || typescript_default.isExportDeclaration(statement) || typescript_default.isFunctionDeclaration(statement) || typeOnlyStatement(statement)) continue;
-      if (typescript_default.isVariableStatement(statement)) {
-        for (const declaration of statement.declarationList.declarations) {
-          const init = declaration.initializer;
-          if (init && !(typescript_default.isArrowFunction(init) || typescript_default.isFunctionExpression(init))) scan(init);
-        }
-        continue;
-      }
-      if (typescript_default.isClassDeclaration(statement)) {
-        for (const clause of statement.heritageClauses ?? []) {
-          if (clause.token === K5.ExtendsKeyword) clause.types.forEach((type) => scan(type.expression));
-        }
-        for (const member of statement.members) {
-          const isStatic = typescript_default.isClassStaticBlockDeclaration(member) || member.modifiers?.some((m) => m.kind === K5.StaticKeyword);
-          if (member.name && typescript_default.isComputedPropertyName(member.name)) scan(member.name);
-          if (isStatic && (typescript_default.isPropertyDeclaration(member) || typescript_default.isClassStaticBlockDeclaration(member))) scan(member);
-        }
-        continue;
-      }
-      scan(statement);
-    }
-  }
-  function visit(module) {
-    if (numbers.has(module)) return;
-    checkModuleSyntax(module, fail3, (call) => dynamicCalls.push(call), (module2, node) => {
-      if (!asyncModules.has(module2)) asyncModules.set(module2, node);
-    });
-    numbers.set(module, numbers.size);
-    pending.add(module);
-    stack.push(module);
-    for (const statement of module.statements) {
-      if (typescript_default.isImportEqualsDeclaration(statement)) {
-        if (statement.isTypeOnly) continue;
-        const reference = statement.moduleReference;
-        if (typescript_default.isExternalModuleReference(reference) && typescript_default.isStringLiteral(reference.expression) && interop?.interopName(reference.expression.text)) {
-          fail3(statement, "import = require of an interop package is unsupported; use an import declaration");
-        }
-        if (!typescript_default.isExternalModuleReference(reference) || statement.modifiers?.length) {
-          fail3(statement, "expected a non-exported static TypeScript import = require");
-        }
-        const symbol = checker.getSymbolAtLocation(statement.name);
-        if (!symbol) fail3(statement, "unresolved CommonJS import");
-        visitDependency(reference.expression, statement, true);
-        namespaceImports.add(symbol);
-      } else if (typescript_default.isImportDeclaration(statement) && typescript_default.isStringLiteral(statement.moduleSpecifier) && isHostModule2?.(statement.moduleSpecifier.text)) {
-        const clause = statement.importClause;
-        if (!clause?.isTypeOnly && (!clause?.namedBindings || clause.name || !typescript_default.isNamedImports(clause.namedBindings) || statement.attributes)) {
-          fail3(statement, `import named functions of ${statement.moduleSpecifier.text} (import { readFileSync } from 'node:fs')`);
-        }
-        continue;
-      } else if ((typescript_default.isImportDeclaration(statement) || typescript_default.isExportDeclaration(statement)) && interop?.importStatement(statement, fail3)) {
-        continue;
-      } else if (typescript_default.isImportDeclaration(statement)) {
-        const clause = statement.importClause;
-        if (clause?.isTypeOnly) {
-          if (importsClass(clause)) visitDependency(statement.moduleSpecifier, statement);
-          continue;
-        }
-        if (!clause || statement.attributes) {
-          fail3(statement, "module attributes and side-effect-only imports are unsupported");
-        }
-        const bindings = clause.namedBindings;
-        if (bindings && typescript_default.isNamespaceImport(bindings)) {
-          const symbol = checker.getSymbolAtLocation(bindings.name);
-          if (!symbol) fail3(bindings, "unresolved module namespace");
-          namespaceImports.add(symbol);
-        }
-        visitDependency(statement.moduleSpecifier, statement);
-      } else if (typescript_default.isExportDeclaration(statement) && !statement.isTypeOnly) {
-        if (statement.attributes || statement.exportClause && !typescript_default.isNamedExports(statement.exportClause)) {
-          fail3(statement, "exporting namespace objects or module attributes is unsupported");
-        }
-        if (statement.moduleSpecifier) visitDependency(statement.moduleSpecifier, statement);
-      }
-    }
-    pending.delete(module);
-    stack.pop();
-  }
-  function importsClass(clause) {
-    const bindings = clause.namedBindings;
-    const names = [
-      ...clause.name ? [clause.name] : [],
-      ...bindings && typescript_default.isNamedImports(bindings) ? bindings.elements.map((element) => element.name) : []
-    ];
-    return names.some((name) => {
-      const symbol = checker.getSymbolAtLocation(name);
-      const target = symbol && symbol.flags & typescript_default.SymbolFlags.Alias ? checker.getAliasedSymbol(symbol) : symbol;
-      return Boolean(target && target.flags & typescript_default.SymbolFlags.Class);
-    });
-  }
-  visit(source);
-  for (let index = 0; index < dynamicCalls.length; index++) {
-    const call = dynamicCalls[index];
-    const specifier = call.arguments[0];
-    if (interop?.interopName(specifier.text)) {
-      fail3(call, "import() of a package kept as JavaScript is unsupported (its loading runs in the package engine); import it statically");
-    }
-    if (isCommonJs(call.getSourceFile())) {
-      fail3(call, "import() in a CommonJS module is unsupported: TypeScript emits it as a require in a promise job, not as Node loads modules");
-    }
-    const commonJs = dynamicUse(call);
-    visitDependency(specifier, call, false, true);
-    dynamicImports.set(call, { target: dependencies2.get(specifier), commonJs });
-  }
-  for (const [module, members] of component) checkCycle(module, members);
-  if (dynamicImports.size) timeDynamicImports();
-  return { numbers, namespaceImports, dependencies: dependencies2, dynamicImports, dynamicAliases, staticModules };
-  function dynamicUse(call) {
-    const usage2 = "import() is supported as `const m = await import(...)` (then m.name), `const { a, b: c } = await import(...)`, `(await import(...)).name` or `await import(...);`";
-    let operand = call;
-    while (typescript_default.isParenthesizedExpression(operand.parent)) operand = operand.parent;
-    if (!typescript_default.isAwaitExpression(operand.parent)) fail3(call, usage2);
-    let awaited = operand.parent;
-    while (typescript_default.isParenthesizedExpression(awaited.parent)) awaited = awaited.parent;
-    const parent = awaited.parent;
-    const moduleSymbol = checker.getSymbolAtLocation(call.arguments[0]);
-    const commonJs = Boolean(moduleSymbol?.exports?.has("export="));
-    const defaultOnly = (node) => fail3(node, "import() of a CommonJS module (export =) gives its module.exports as default; read only that (const { default: x } = await import(...)): its other names depend on how Node scans the source");
-    const exports = moduleSymbol ? checker.getExportsOfModule(moduleSymbol) : [];
-    const exported = (name) => exports.find((symbol) => symbol.name === name);
-    if (exported("then")) {
-      fail3(call, "import() of a module that exports then is unsupported: its namespace is a thenable, which the import adopts");
-    }
-    if (typescript_default.isExpressionStatement(parent)) return commonJs;
-    if (typescript_default.isPropertyAccessExpression(parent) && parent.expression === awaited && !parent.questionDotToken) {
-      if (typescript_default.isCallExpression(parent.parent) && parent.parent.expression === parent) {
-        fail3(parent, "calling a member of an import() result directly is unsupported; name the namespace (const m = await import(...)) and call m." + parent.name.text);
-      }
-      if (commonJs && parent.name.text !== "default") defaultOnly(parent);
-      return commonJs;
-    }
-    const list = typescript_default.isVariableDeclaration(parent) && parent.initializer === awaited ? parent.parent : void 0;
-    if (!list || !(list.flags & typescript_default.NodeFlags.Const) || !typescript_default.isVariableStatement(list.parent)) fail3(call, usage2);
-    if (typescript_default.isIdentifier(parent.name)) {
-      if (commonJs) defaultOnly(parent.name);
-      namespaceImports.add(checker.getSymbolAtLocation(parent.name));
-      return commonJs;
-    }
-    if (!typescript_default.isObjectBindingPattern(parent.name)) fail3(parent.name, usage2);
-    for (const element of parent.name.elements) {
-      if (element.dotDotDotToken || element.initializer || !typescript_default.isIdentifier(element.name) || element.propertyName && !(typescript_default.isIdentifier(element.propertyName) || typescript_default.isStringLiteral(element.propertyName))) {
-        fail3(element, "destructuring an import() result supports plain names only ({ a, b: c })");
-      }
-      const name = (element.propertyName ?? element.name).text;
-      if (commonJs) {
-        if (name !== "default") defaultOnly(element);
-        dynamicAliases.set(checker.getSymbolAtLocation(element.name), { commonJsOf: call });
-        continue;
-      }
-      const property2 = exported(name);
-      if (!property2) fail3(element, "the module has no export " + name);
-      let target = property2;
-      while (target.flags & typescript_default.SymbolFlags.Alias) target = checker.getImmediateAliasedSymbol(target);
-      const declaration = target?.valueDeclaration;
-      if (declaration && typescript_default.isVariableDeclaration(declaration) && !(declaration.parent.flags & typescript_default.NodeFlags.Const)) {
-        fail3(element, `destructuring takes the value the mutable export ${name} has at that time, and it can change later; read it as a member of the namespace (m.${name})`);
-      }
-      dynamicAliases.set(checker.getSymbolAtLocation(element.name), property2);
-    }
-    return commonJs;
-  }
-  function isCommonJs(module) {
-    return module.fileName.endsWith(".cts") || isCompiledPackageFile(module);
-  }
-  function timeDynamicImports() {
-    const requestCache = /* @__PURE__ */ new Map();
-    const closure2 = (start) => {
-      const seen = /* @__PURE__ */ new Set();
-      const walk = (module) => {
-        if (seen.has(module)) return;
-        seen.add(module);
-        for (const next of requests(module)) walk(next);
-      };
-      walk(start);
-      return seen;
-    };
-    const height = (start) => {
-      const seen = /* @__PURE__ */ new Set();
-      const depth = (module) => {
-        seen.add(module);
-        let deepest = 0;
-        for (const next of requests(module)) if (!seen.has(next)) deepest = Math.max(deepest, 1 + depth(next));
-        return deepest;
-      };
-      return depth(start);
-    };
-    const loaded = closure2(source);
-    staticModules = /* @__PURE__ */ new Set();
-    (function evaluate(module) {
-      if (staticModules.has(module)) return;
-      staticModules.add(module);
-      for (const next of isCommonJs(module) ? required(module) : requests(module)) evaluate(next);
-    })(source);
-    const targets = /* @__PURE__ */ new Map();
-    for (const [call, entry] of dynamicImports) {
-      if (!targets.has(entry.target)) targets.set(entry.target, call);
-      entry.loaded = loaded.has(entry.target);
-      entry.height = entry.loaded ? 0 : height(entry.target);
-    }
-    const name = (module) => module.fileName.split(/[\\/]/u).pop();
-    for (const [module, node] of asyncModules) {
-      if (!staticModules.has(module)) {
-        fail3(node, "top-level await in a module that import() loads is unsupported: it changes when the import settles");
-      }
-    }
-    for (const target of targets.keys()) {
-      if (loaded.has(target)) continue;
-      for (const module of closure2(target)) {
-        if (asyncModules.has(module)) {
-          fail3(targets.get(target), "import() of a module whose graph has top-level await is unsupported: Node evaluates it asynchronously, which changes when the import settles");
-        }
-        if (module !== target && targets.has(module) && !loaded.has(module)) {
-          fail3(targets.get(module), `import() of ${name(module)}, which import() of ${name(target)} also loads, is unsupported: when it settles depends on which import runs first`);
-        }
-      }
-    }
-    function required(module) {
-      return module.statements.flatMap((statement) => {
-        const specifier = typescript_default.isImportEqualsDeclaration(statement) && typescript_default.isExternalModuleReference(statement.moduleReference) ? statement.moduleReference.expression : typescript_default.isImportDeclaration(statement) || typescript_default.isExportDeclaration(statement) ? statement.moduleSpecifier : void 0;
-        const target = specifier && dependencies2.get(specifier);
-        return target ? [target] : [];
-      });
-    }
-    function requests(module) {
-      if (requestCache.has(module)) return requestCache.get(module);
-      const result = [];
-      requestCache.set(module, result);
-      if (isCommonJs(module)) return result;
-      const used = valueReferences(module);
-      for (const statement of module.statements) {
-        let specifier;
-        if (typescript_default.isImportEqualsDeclaration(statement)) {
-          if (statement.isTypeOnly || !typescript_default.isExternalModuleReference(statement.moduleReference)) continue;
-          fail3(statement, "import() of a module whose graph loads CommonJS is unsupported: Node loads CommonJS on its own schedule");
-        } else if (typescript_default.isImportDeclaration(statement)) {
-          const clause = statement.importClause;
-          if (!clause || clause.isTypeOnly) continue;
-          const bindings = clause.namedBindings;
-          const names = [
-            ...clause.name ? [clause.name] : [],
-            ...bindings && typescript_default.isNamespaceImport(bindings) ? [bindings.name] : [],
-            ...bindings && typescript_default.isNamedImports(bindings) ? bindings.elements.filter((element) => !element.isTypeOnly).map((element) => element.name) : []
-          ];
-          if (!names.some((name2) => used.has(checker.getSymbolAtLocation(name2)))) continue;
-          specifier = statement.moduleSpecifier;
-        } else if (typescript_default.isExportDeclaration(statement) && statement.moduleSpecifier && !statement.isTypeOnly) {
-          if (statement.exportClause && typescript_default.isNamedExports(statement.exportClause)) {
-            if (!statement.exportClause.elements.some((element) => !element.isTypeOnly && isValue(checker.getSymbolAtLocation(element.name)))) continue;
-          } else {
-            const exported = checker.getSymbolAtLocation(statement.moduleSpecifier);
-            if (!exported || !checker.getExportsOfModule(exported).some(isValue)) continue;
-          }
-          specifier = statement.moduleSpecifier;
-        }
-        if (!specifier) continue;
-        const target = checker.getSymbolAtLocation(specifier)?.declarations?.find(typescript_default.isSourceFile);
-        if (!target || !numbers.has(target)) {
-          fail3(specifier, "import() of a module whose graph loads a package kept as JavaScript is unsupported: its loading runs in the package engine");
-        }
-        if (!result.includes(target)) result.push(target);
-      }
-      return result;
-    }
-  }
-  function isValue(symbol) {
-    let target = symbol;
-    while (target && target.flags & typescript_default.SymbolFlags.Alias) {
-      if (!target.declarations?.length) return true;
-      if (target.declarations.some((declaration) => declaration.isTypeOnly || typescript_default.isImportSpecifier(declaration) && declaration.parent.parent.isTypeOnly)) return false;
-      target = checker.getImmediateAliasedSymbol(target);
-    }
-    return Boolean(target && target.flags & typescript_default.SymbolFlags.Value);
-  }
-  function valueReferences(module) {
-    const used = /* @__PURE__ */ new Set();
-    (function scan(node) {
-      if (typescript_default.isImportDeclaration(node) || typescript_default.isImportEqualsDeclaration(node) || typescript_default.isTypeNode(node) || typescript_default.isInterfaceDeclaration(node) || typescript_default.isTypeAliasDeclaration(node)) return;
-      if (typescript_default.isIdentifier(node) && !typescript_default.isPartOfTypeNode(node)) {
-        const symbol = typescript_default.isShorthandPropertyAssignment(node.parent) && node.parent.name === node ? checker.getShorthandAssignmentValueSymbol(node.parent) : typescript_default.isExportSpecifier(node.parent) && !node.parent.parent.parent.moduleSpecifier ? checker.getExportSpecifierLocalTargetSymbol(node.parent) : checker.getSymbolAtLocation(node);
-        if (symbol && symbol.flags & typescript_default.SymbolFlags.Alias && isValue(symbol)) used.add(symbol);
-      }
-      typescript_default.forEachChild(node, scan);
-    })(module);
-    return used;
-  }
-}
-function stripParentheses(node) {
-  while (typescript_default.isParenthesizedExpression(node)) node = node.expression;
-  return node;
-}
-function checkModuleSyntax(module, fail3, dynamicImport, asyncModule) {
-  (function scan(node, inFunction) {
-    if (typescript_default.isCallExpression(node) && node.expression.kind === K5.ImportKeyword) {
-      const [specifier] = node.arguments;
-      if (!specifier || !typescript_default.isStringLiteralLike(specifier) || node.arguments.length > 1) {
-        fail3(node, "dynamic import() needs one string literal specifier; a computed specifier cannot be linked at compile time");
-      }
-      dynamicImport(node);
-      return;
-    }
-    if (typescript_default.isMetaProperty(node) && node.keywordToken === K5.ImportKeyword) {
-      fail3(node, "import.meta is unsupported: compiled code has no module URL or loader (import.meta.url would name the source file on the machine that ran it)");
-    }
-    if (!inFunction && typescript_default.isForOfStatement(node) && node.awaitModifier) fail3(node, "top-level for await is unsupported");
-    if (!inFunction && typescript_default.isAwaitExpression(node)) {
-      let initializer = node;
-      while (typescript_default.isParenthesizedExpression(initializer.parent)) initializer = initializer.parent;
-      const declaration = initializer.parent;
-      if (!(typescript_default.isVariableDeclaration(declaration) && declaration.initializer === initializer && declaration.parent.flags & typescript_default.NodeFlags.Const && typescript_default.isVariableStatement(declaration.parent.parent) && declaration.parent.parent.parent === module)) {
-        fail3(node, "top-level await is supported as `const name = await value;` (module data computed at compile time)");
-      }
-      const operand = stripParentheses(node.expression);
-      if (typescript_default.isCallExpression(operand) && operand.expression.kind === K5.ImportKeyword) {
-        fail3(node, "import() at the top level is unsupported; import the module statically");
-      }
-      asyncModule(module, node);
-    }
-    typescript_default.forEachChild(node, (child) => scan(child, inFunction || typescript_default.isFunctionLike(node) || typescript_default.isClassStaticBlockDeclaration(node)));
-  })(module, false);
-}
-function typeOnlyStatement(node) {
-  return node.kind === K5.InterfaceDeclaration || node.kind === K5.TypeAliasDeclaration;
-}
 
 // src/host.mjs
 import { fileURLToPath } from "node:url";
@@ -9267,7 +8824,7 @@ function encodingOfLabel(label) {
 }
 
 // src/host.mjs
-var K6 = typescript_default.SyntaxKind;
+var K5 = typescript_default.SyntaxKind;
 var HOST_TYPES = /* @__PURE__ */ new Map([
   ["Crypto", { type: "host<crypto>", members: { subtle: "object", getRandomValues: "function", randomUUID: "function" } }],
   ["SubtleCrypto", { type: "host<subtle>", members: {
@@ -9283,6 +8840,15 @@ var HOST_TYPES = /* @__PURE__ */ new Map([
   ["AbortSignal", { type: "host<abortsignal>", members: { aborted: "boolean", throwIfAborted: "function" } }],
   // Only `performance.now()` (see `expression`); the object is not a value.
   ["Performance", { members: { now: "function" } }],
+  // Node.js's `process`: its members are read where they are used (see `processExpression`).
+  ["Process", { members: {
+    argv: "object",
+    env: "object",
+    cwd: "function",
+    platform: "string",
+    version: "string",
+    exit: "function"
+  } }],
   ["TextDecoder", { type: "host<textdecoder>", members: { decode: "function", encoding: "string", fatal: "boolean", ignoreBOM: "boolean" } }]
 ]);
 var HOST_GLOBALS = /* @__PURE__ */ new Map([
@@ -9296,14 +8862,35 @@ var HOST_GLOBALS = /* @__PURE__ */ new Map([
   ["decodeURI", { typeof: "function" }],
   ["performance", { typeof: "object", interface: "Performance" }],
   ["AbortController", { typeof: "function" }],
-  ["AbortSignal", { typeof: "function" }]
+  ["AbortSignal", { typeof: "function" }],
+  ["process", { typeof: "object", interface: "Process" }]
 ]);
+var NODE_VERSION = "v24.14.1";
+var ARRAY_MUTATORS = /* @__PURE__ */ new Set(["push", "pop", "shift", "unshift", "splice", "sort", "reverse", "fill", "copyWithin"]);
 var TEXT_FUNCTIONS = /* @__PURE__ */ new Set(["atob", "btoa", "encodeURIComponent", "encodeURI", "decodeURIComponent", "decodeURI"]);
 var USAGES = { encrypt: 1, decrypt: 2, sign: 4, verify: 8, deriveKey: 16, deriveBits: 32, wrapKey: 64, unwrapKey: 128 };
 var TYPED = /* @__PURE__ */ new Map([["Uint8Array", "typed<u8>"], ["Uint32Array", "typed<u32>"], ["Int32Array", "typed<i32>"]]);
-var HOST_MODULES = /* @__PURE__ */ new Set(["node:fs", "fs", "node:fs/promises", "fs/promises"]);
+var PATH_MODULES = /* @__PURE__ */ new Set(["node:path", "path", "node:path/posix", "path/posix", "node:path/win32", "path/win32"]);
+var HOST_MODULES = /* @__PURE__ */ new Set(["node:fs", "fs", "node:fs/promises", "fs/promises", ...PATH_MODULES]);
+var PATH_FUNCTIONS = /* @__PURE__ */ new Set([
+  "join",
+  "resolve",
+  "normalize",
+  "isAbsolute",
+  "relative",
+  "dirname",
+  "basename",
+  "extname",
+  "parse",
+  "format",
+  "toNamespacedPath"
+]);
+var PATH_CONSTANTS = /* @__PURE__ */ new Set(["sep", "delimiter"]);
+var PATH_PARTS = ["root", "dir", "base", "ext", "name"];
+var pathModuleVariant = (specifier) => specifier.endsWith("/posix") ? 0 : specifier.endsWith("/win32") ? 1 : 2;
 var NODE_DECLARATIONS = fileURLToPath(new URL("./host-node.d.ts", import.meta.url));
 var isHostModule = (specifier) => HOST_MODULES.has(specifier);
+var namedImportsOnly = (specifier) => !PATH_MODULES.has(specifier);
 function hostRoots(input, options) {
   const types = typescript_default.resolveTypeReferenceDirective("node", input, options, typescript_default.sys).resolvedTypeReferenceDirective;
   return types ? [input] : [input, NODE_DECLARATIONS];
@@ -9347,6 +8934,7 @@ function createHost(ctx) {
       if (!member) return void 0;
       result = member;
       current = name === "subtle" ? "SubtleCrypto" : void 0;
+      if (names[0] === "process" && names.length > 2) return void 0;
     }
     return result;
   }
@@ -9411,13 +8999,13 @@ function createHost(ctx) {
   function usageBits(node) {
     const list = strip3(node);
     if (!typescript_default.isArrayLiteralExpression(list)) fail3(node, "importKey: key usages must be an array literal of strings");
-    let bits = 0;
+    let bits2 = 0;
     for (const element of list.elements) {
       const usage2 = strip3(element);
       if (!typescript_default.isStringLiteralLike(usage2) || !(usage2.text in USAGES)) fail3(element, "importKey: unknown key usage");
-      bits |= USAGES[usage2.text];
+      bits2 |= USAGES[usage2.text];
     }
-    return { kind: "literal", type: "f64", value: String(bits) };
+    return { kind: "literal", type: "f64", value: String(bits2) };
   }
   function subtleCall(node, method, receiver, locals) {
     const args = node.arguments;
@@ -9632,6 +9220,151 @@ function createHost(ctx) {
     expect([1, 2], "a path and optional { recursive }");
     return host(op("mkdir"), [path(), recursiveOption(args[1], locals)], promise("void"));
   }
+  function pathImport(identifier) {
+    const symbol = checker.getSymbolAtLocation(identifier);
+    if (!symbol || !(symbol.flags & typescript_default.SymbolFlags.Alias)) return void 0;
+    const declaration = symbol.declarations?.[0];
+    let specifier;
+    let imported;
+    if (declaration && typescript_default.isImportSpecifier(declaration)) {
+      specifier = declaration.parent.parent.parent.moduleSpecifier;
+      imported = (declaration.propertyName ?? declaration.name).text;
+    } else if (declaration && typescript_default.isImportClause(declaration)) {
+      specifier = declaration.parent.moduleSpecifier;
+      imported = "default";
+    } else if (declaration && typescript_default.isNamespaceImport(declaration)) {
+      specifier = declaration.parent.parent.moduleSpecifier;
+      imported = "*";
+    } else if (declaration && typescript_default.isImportEqualsDeclaration(declaration) && typescript_default.isExternalModuleReference(declaration.moduleReference)) {
+      specifier = declaration.moduleReference.expression;
+      imported = "*";
+    }
+    if (!specifier || !typescript_default.isStringLiteral(specifier) || !PATH_MODULES.has(specifier.text)) return void 0;
+    return { variant: pathModuleVariant(specifier.text), imported };
+  }
+  function pathObject(node) {
+    node = strip3(node);
+    if (typescript_default.isIdentifier(node)) {
+      const imported = pathImport(node);
+      if (!imported) return void 0;
+      if (imported.imported === "default" || imported.imported === "*") return imported.variant;
+      return { posix: 0, win32: 1 }[imported.imported];
+    }
+    if (typescript_default.isPropertyAccessExpression(node) && !node.questionDotToken && pathObject(node.expression) !== void 0) {
+      return { posix: 0, win32: 1 }[node.name.text];
+    }
+    return void 0;
+  }
+  function pathMember(node) {
+    node = strip3(node);
+    if (typescript_default.isIdentifier(node)) {
+      const imported = pathImport(node);
+      if (imported && (PATH_FUNCTIONS.has(imported.imported) || PATH_CONSTANTS.has(imported.imported))) {
+        return { variant: imported.variant, name: imported.imported };
+      }
+      return void 0;
+    }
+    if (!typescript_default.isPropertyAccessExpression(node)) return void 0;
+    const variant = pathObject(node.expression);
+    if (variant === void 0) return void 0;
+    const name = node.name.text;
+    if (PATH_FUNCTIONS.has(name) || PATH_CONSTANTS.has(name)) return { variant, name };
+    if (name !== "posix" && name !== "win32") fail3(node, `path.${name} is not supported by the host layer`);
+    return void 0;
+  }
+  const bits = (value) => ({ kind: "literal", type: "f64", value: String(value) });
+  function pathCall(node, { variant, name }, locals) {
+    const args = node.arguments;
+    const v = bits(variant);
+    if (node.questionDotToken) fail3(node, "optional calls of path functions are unsupported");
+    if (name === "join" || name === "resolve") {
+      return host(`path.${name}`, [v, ctx.arrayElements(args, "array<text>", locals)], "text");
+    }
+    if (args.some(typescript_default.isSpreadElement)) fail3(node, "spread arguments are unsupported");
+    const path = (arg) => lower(arg, locals, "text", "the path");
+    const expect = (count) => {
+      if (args.length !== count) fail3(node, `path.${name} takes ${count} argument${count === 1 ? "" : "s"}`);
+    };
+    if (name === "relative") {
+      expect(2);
+      return host("path.relative", [v, path(args[0]), path(args[1])], "text");
+    }
+    if (name === "basename" && args.length === 2) {
+      const suffix = ctx.expression(strip3(args[1]), locals);
+      if (suffix.type !== "text" && suffix.type !== "optionaltext") fail3(args[1], "the basename suffix must be a string");
+      return host("path.basenameSuffix", [v, path(args[0]), ctx.coerce(suffix, "optionaltext", args[1])], "text");
+    }
+    if (name === "parse") {
+      expect(1);
+      if (!ctx.isPure(strip3(args[0]))) fail3(args[0], "path.parse of an expression with effects is unsupported; parse a local");
+      const type = ctx.valueType(checker.getTypeAtLocation(node));
+      const fields = type && ctx.recordFields(type);
+      if (!fields || fields.length !== 5 || fields.some((field) => !PATH_PARTS.includes(field.name) || field.type !== "text")) {
+        fail3(node, "path.parse needs its result typed as { root, dir, base, ext, name } of strings");
+      }
+      return { type, ir: { kind: "recordliteral", type, fields: fields.map((field) => host("path.parsePart", [v, bits(PATH_PARTS.indexOf(field.name)), path(args[0])], "text").ir) } };
+    }
+    if (name === "format") {
+      expect(1);
+      const properties2 = literalProperties(args[0], "path.format", PATH_PARTS);
+      if (!properties2) fail3(args[0], "path.format takes an object literal");
+      const parts = PATH_PARTS.map((part) => {
+        const property2 = properties2.get(part);
+        if (!property2) return { kind: "undefined", type: "optionaltext" };
+        const value = typescript_default.isShorthandPropertyAssignment(property2) ? ctx.shorthandValue(property2, locals) : ctx.expression(strip3(property2), locals);
+        if (value.type !== "text" && value.type !== "optionaltext") fail3(property2, `the ${part} of path.format must be a string`);
+        return ctx.coerce(value, "optionaltext", property2);
+      });
+      return host("path.format", [v, ...parts], "text");
+    }
+    expect(1);
+    return host(`path.${name}`, [v, path(args[0])], name === "isAbsolute" ? "bool" : "text");
+  }
+  function pathRead(node) {
+    const member = pathMember(node);
+    if (!member) return void 0;
+    if (PATH_CONSTANTS.has(member.name)) return host(`path.${member.name}`, [bits(member.variant)], "text");
+    fail3(node, `path.${member.name} can only be called`);
+  }
+  function isProcess(node) {
+    node = strip3(node);
+    if (!typescript_default.isIdentifier(node) || node.text !== "process") return false;
+    const declarations2 = checker.getSymbolAtLocation(node)?.declarations;
+    return Boolean(declarations2?.length) && declarations2.every((declaration) => isNodeDeclarationFile(declaration.getSourceFile()));
+  }
+  const textLiteral = (text) => ({ kind: "textliteral", units: Array.from({ length: text.length }, (_, i) => text.charCodeAt(i)) });
+  function processExpression(node, locals) {
+    if ((typescript_default.isPropertyAccessExpression(node) || typescript_default.isElementAccessExpression(node)) && !node.questionDotToken && typescript_default.isPropertyAccessExpression(strip3(node.expression)) && strip3(node.expression).name.text === "env" && isProcess(strip3(node.expression).expression)) {
+      const name2 = typescript_default.isPropertyAccessExpression(node) ? textLiteral(node.name.text) : lower(node.argumentExpression, locals, "text", "the environment variable name");
+      return host("process.env", [name2], "optionaltext");
+    }
+    if (typescript_default.isCallExpression(node) && typescript_default.isPropertyAccessExpression(node.expression) && isProcess(node.expression.expression)) {
+      const method = node.expression.name.text;
+      const args = node.arguments;
+      if (node.questionDotToken || node.expression.questionDotToken) fail3(node, "optional calls of process methods are unsupported");
+      if (method === "cwd" && !args.length) return host("process.cwd", [], "text");
+      if (method === "exit" && args.length <= 1 && !args.some(typescript_default.isSpreadElement)) {
+        const code = args.length ? ctx.expression(strip3(args[0]), locals) : { type: "optionalnumber", ir: { kind: "undefined", type: "optionalnumber" } };
+        if (code.type !== "f64" && code.type !== "optionalnumber") fail3(args[0], "process.exit takes a number");
+        return host("process.exit", [ctx.coerce(code, "optionalnumber", args[0] ?? node)], "never");
+      }
+      fail3(node, `process.${method} is not supported by the host layer`);
+    }
+    if (!typescript_default.isPropertyAccessExpression(node) || !isProcess(node.expression)) return void 0;
+    if (typescript_default.isCallExpression(node.parent) && node.parent.expression === node) return void 0;
+    const name = node.name.text;
+    if (name === "argv") {
+      const parent = node.parent;
+      if (typescript_default.isPropertyAccessExpression(parent) && ARRAY_MUTATORS.has(parent.name.text) || typescript_default.isBinaryExpression(parent) && parent.left === node || typescript_default.isElementAccessExpression(parent) && typescript_default.isBinaryExpression(parent.parent) && parent.parent.left === parent && parent.parent.operatorToken.kind >= typescript_default.SyntaxKind.FirstAssignment && parent.parent.operatorToken.kind <= typescript_default.SyntaxKind.LastAssignment) {
+        fail3(node, "process.argv is a new array each time compiled code reads it; copy it before changing it");
+      }
+      return host("process.argv", [], "array<text>");
+    }
+    if (name === "platform") return host("process.platform", [], "text");
+    if (name === "version") return { type: "text", ir: textLiteral(NODE_VERSION) };
+    if (name === "env") fail3(node, "process.env is read by name (process.env.NAME or process.env[name])");
+    fail3(node, `process.${name} is not supported by the host layer`);
+  }
   function maybeSignal(node, locals) {
     const value = ctx.expression(strip3(node), locals);
     if (value.type === "host<abortsignal>") return { optional: false, ir: value.ir };
@@ -9646,6 +9379,17 @@ function createHost(ctx) {
     return host(signal.optional ? "throwIfAbortedOptional" : "throwIfAborted", [signal.ir], "void");
   }
   function expression(node, locals) {
+    const processed = processExpression(node, locals);
+    if (processed) return processed;
+    if (typescript_default.isCallExpression(node)) {
+      const member = pathMember(node.expression);
+      if (member && PATH_FUNCTIONS.has(member.name)) return pathCall(node, member, locals);
+    }
+    if (typescript_default.isIdentifier(node) || typescript_default.isPropertyAccessExpression(node)) {
+      const read = pathRead(node);
+      if (read) return read;
+      if (pathObject(node) !== void 0) fail3(node, "a path module is not a value in compiled code; call its functions");
+    }
     if (typescript_default.isCallExpression(node)) {
       const imported = nodeFunction(node.expression);
       if (imported) return nodeCall(node, imported, locals);
@@ -9788,6 +9532,212 @@ function createHost(ctx) {
     return { name: "DOMException:" + (name ? name.text : "Error"), message };
   }
   return { domException, optionalCall, typeofPath, memberTypeof, truthy, valueType, expression, update, statement, randomFillTarget, literalEncoding, decodeSingleByte };
+}
+
+// src/modules.mjs
+var K6 = typescript_default.SyntaxKind;
+var importPath = /^#?[A-Za-z0-9_@.\/-]+$/u;
+var relativePath = /^\.\.?\//u;
+function matchesAlias(path, pattern) {
+  const star = pattern.indexOf("*");
+  return star < 0 ? path === pattern : path.startsWith(pattern.slice(0, star)) && path.endsWith(pattern.slice(star + 1)) && path.length >= pattern.length - 1;
+}
+function discoverModules(source, program, project, allowPackages, fail3, compilePackages = [], units, interop, isHostModule2) {
+  const checker = units ? units.checker : program.getTypeChecker();
+  const { paths } = program.getCompilerOptions();
+  const packages = allowlistedPackages(program, project, allowPackages);
+  const numbers = /* @__PURE__ */ new Map();
+  const pending = /* @__PURE__ */ new Set();
+  const namespaceImports = /* @__PURE__ */ new Set();
+  const dependencies2 = /* @__PURE__ */ new Map();
+  const rootPath = project && realpathSync3(dirname6(project));
+  function visitDependency(specifier, owner, require2 = false) {
+    if (!require2 && owner.getSourceFile().fileName.endsWith(".cts")) {
+      fail3(owner, "CommonJS dependencies must use static TypeScript import = require");
+    }
+    if (!typescript_default.isStringLiteral(specifier) || !importPath.test(specifier.text) || isAbsolute2(specifier.text)) {
+      fail3(specifier ?? owner, "dependency must be a static source module specifier");
+    }
+    const name = specifier.text;
+    const target = checker.getSymbolAtLocation(specifier)?.declarations?.find(typescript_default.isSourceFile);
+    const reject = (message) => fail3(specifier, message + ": " + name);
+    const relative8 = relativePath.test(name);
+    const from = units?.packageOf(owner.getSourceFile());
+    const into = target && units?.packageOf(target);
+    if ((from || into) && !(target && isCompiledPackageFile(target))) {
+      if (from && (from === into ? !relative8 : relative8 || !into || splitPackage(name)?.name !== into.name)) {
+        reject(`a package compiled from source imports its own files by relative paths and other packages by name (${from.name})`);
+      }
+      if (!target || target.isDeclarationFile || !/\.(?:ts|mts|cts)$/u.test(target.fileName)) {
+        reject("package dependency must resolve to TypeScript source");
+      }
+      if (!require2 && target.fileName.endsWith(".cts")) {
+        reject("ESM loading of CommonJS is unsupported; use a static TypeScript import = require");
+      }
+      dependencies2.set(specifier, target);
+      if (pending.has(target)) cycle(target);
+      else visit(target);
+      return;
+    }
+    if (target && isCompiledPackageFile(target)) {
+      if (!(relative8 && isCompiledPackageFile(owner.getSourceFile())) && !compilePackages.includes(name)) {
+        reject("compiled JavaScript packages are imported by their package name");
+      }
+    } else if (name.startsWith("#")) {
+      packages.projectImport(specifier, target, reject);
+    } else if (!(relative8 && packages.contains(specifier, target, reject)) && !packages.claim(specifier, target, reject)) {
+      if (!relative8 && !Object.keys(paths ?? {}).some((pattern) => matchesAlias(name, pattern))) {
+        reject("bare dependency requires an explicit tsconfig paths alias, --allow-package or --compile-package");
+      }
+      if (!target || target.isDeclarationFile || !/\.(?:ts|mts|cts)$/u.test(target.fileName) || target.fileName.split(/[\\/]/u).includes("node_modules")) {
+        reject("dependency must resolve to local TypeScript source");
+      }
+      if (rootPath && !insideDirectory(rootPath, realpathSync3(target.fileName))) {
+        reject("dependency resolves outside the selected project");
+      }
+    }
+    if (require2 && (!target.fileName.endsWith(".cts") || relative8 && !name.endsWith(".cjs"))) {
+      reject("static require must resolve to checked .cts source; use a .cjs runtime extension for relative imports");
+    }
+    if (!require2 && target.fileName.endsWith(".cts")) {
+      reject("ESM loading of CommonJS is unsupported; use a static TypeScript import = require");
+    }
+    dependencies2.set(specifier, target);
+    if (pending.has(target) && (require2 || target.fileName.endsWith(".cts"))) {
+      fail3(specifier, "cyclic value imports through CommonJS require are unsupported: " + name);
+    }
+    if (pending.has(target)) cycle(target);
+    else visit(target);
+  }
+  const stack = [];
+  const component = /* @__PURE__ */ new Map();
+  function cycle(target) {
+    const members = stack.slice(stack.indexOf(target));
+    const merged = new Set(members.flatMap((member) => [...component.get(member) ?? [member]]));
+    for (const member of merged) component.set(member, merged);
+  }
+  function checkCycle(module, members) {
+    const seen = /* @__PURE__ */ new Set();
+    const importedFrom = (symbol) => {
+      const declaration = symbol?.declarations?.[0];
+      let statement = declaration;
+      while (statement && !typescript_default.isImportDeclaration(statement) && !typescript_default.isImportEqualsDeclaration(statement)) statement = statement.parent;
+      if (!statement) return void 0;
+      const specifier = typescript_default.isImportDeclaration(statement) ? statement.moduleSpecifier : statement.moduleReference.expression;
+      const target = dependencies2.get(specifier);
+      return target && members.has(target) && target !== module ? specifier.text : void 0;
+    };
+    function scan(node) {
+      if (typescript_default.isTypeNode(node) || typescript_default.isInterfaceDeclaration(node) || typescript_default.isTypeAliasDeclaration(node)) return;
+      if (typescript_default.isIdentifier(node)) {
+        const symbol = checker.getSymbolAtLocation(node);
+        const from = symbol && symbol.flags & typescript_default.SymbolFlags.Alias && importedFrom(symbol);
+        if (from) {
+          fail3(node, `module initialization reads ${node.text} from ${from}, which is part of an import cycle and may not be initialized yet (a TDZ error in JavaScript); cyclic imports are supported when only functions use them`);
+        }
+        for (const declaration of symbol?.declarations ?? []) {
+          if (declaration.getSourceFile() !== module || seen.has(declaration)) continue;
+          if (typescript_default.isFunctionDeclaration(declaration) || typescript_default.isClassDeclaration(declaration) || typescript_default.isVariableDeclaration(declaration) && declaration.initializer && typescript_default.isFunctionLike(declaration.initializer)) {
+            seen.add(declaration);
+            scan(declaration);
+          }
+        }
+        return;
+      }
+      typescript_default.forEachChild(node, scan);
+    }
+    for (const statement of module.statements) {
+      if (typescript_default.isImportDeclaration(statement) || typescript_default.isImportEqualsDeclaration(statement) || typescript_default.isExportDeclaration(statement) || typescript_default.isFunctionDeclaration(statement) || typeOnlyStatement(statement)) continue;
+      if (typescript_default.isVariableStatement(statement)) {
+        for (const declaration of statement.declarationList.declarations) {
+          const init = declaration.initializer;
+          if (init && !(typescript_default.isArrowFunction(init) || typescript_default.isFunctionExpression(init))) scan(init);
+        }
+        continue;
+      }
+      if (typescript_default.isClassDeclaration(statement)) {
+        for (const clause of statement.heritageClauses ?? []) {
+          if (clause.token === K6.ExtendsKeyword) clause.types.forEach((type) => scan(type.expression));
+        }
+        for (const member of statement.members) {
+          const isStatic = typescript_default.isClassStaticBlockDeclaration(member) || member.modifiers?.some((m) => m.kind === K6.StaticKeyword);
+          if (member.name && typescript_default.isComputedPropertyName(member.name)) scan(member.name);
+          if (isStatic && (typescript_default.isPropertyDeclaration(member) || typescript_default.isClassStaticBlockDeclaration(member))) scan(member);
+        }
+        continue;
+      }
+      scan(statement);
+    }
+  }
+  function visit(module) {
+    if (numbers.has(module)) return;
+    numbers.set(module, numbers.size);
+    pending.add(module);
+    stack.push(module);
+    for (const statement of module.statements) {
+      if (typescript_default.isImportEqualsDeclaration(statement)) {
+        if (statement.isTypeOnly) continue;
+        const reference = statement.moduleReference;
+        if (typescript_default.isExternalModuleReference(reference) && typescript_default.isStringLiteral(reference.expression) && interop?.interopName(reference.expression.text)) {
+          fail3(statement, "import = require of an interop package is unsupported; use an import declaration");
+        }
+        if (!typescript_default.isExternalModuleReference(reference) || statement.modifiers?.length) {
+          fail3(statement, "expected a non-exported static TypeScript import = require");
+        }
+        const symbol = checker.getSymbolAtLocation(statement.name);
+        if (!symbol) fail3(statement, "unresolved CommonJS import");
+        visitDependency(reference.expression, statement, true);
+        namespaceImports.add(symbol);
+      } else if (typescript_default.isImportDeclaration(statement) && typescript_default.isStringLiteral(statement.moduleSpecifier) && isHostModule2?.(statement.moduleSpecifier.text)) {
+        const clause = statement.importClause;
+        if (!clause?.isTypeOnly && statement.attributes) fail3(statement, "import attributes of a Node.js module are unsupported");
+        if (!clause?.isTypeOnly && namedImportsOnly(statement.moduleSpecifier.text) && (!clause?.namedBindings || clause.name || !typescript_default.isNamedImports(clause.namedBindings))) {
+          fail3(statement, `import named functions of ${statement.moduleSpecifier.text} (import { readFileSync } from 'node:fs')`);
+        }
+        continue;
+      } else if ((typescript_default.isImportDeclaration(statement) || typescript_default.isExportDeclaration(statement)) && interop?.importStatement(statement, fail3)) {
+        continue;
+      } else if (typescript_default.isImportDeclaration(statement)) {
+        const clause = statement.importClause;
+        if (clause?.isTypeOnly) {
+          if (importsClass(clause)) visitDependency(statement.moduleSpecifier, statement);
+          continue;
+        }
+        if (!clause?.namedBindings || clause.name || statement.attributes) {
+          fail3(statement, "default imports, module attributes, and side-effect-only imports are unsupported");
+        }
+        const bindings = clause.namedBindings;
+        if (typescript_default.isNamespaceImport(bindings)) {
+          const symbol = checker.getSymbolAtLocation(bindings.name);
+          if (!symbol) fail3(bindings, "unresolved module namespace");
+          namespaceImports.add(symbol);
+        }
+        visitDependency(statement.moduleSpecifier, statement);
+      } else if (typescript_default.isExportDeclaration(statement) && !statement.isTypeOnly) {
+        if (statement.attributes || statement.exportClause && !typescript_default.isNamedExports(statement.exportClause)) {
+          fail3(statement, "exporting namespace objects or module attributes is unsupported");
+        }
+        if (statement.moduleSpecifier) visitDependency(statement.moduleSpecifier, statement);
+      }
+    }
+    pending.delete(module);
+    stack.pop();
+  }
+  function importsClass(clause) {
+    const bindings = clause.namedBindings;
+    if (!bindings || !typescript_default.isNamedImports(bindings)) return false;
+    return bindings.elements.some((element) => {
+      const symbol = checker.getSymbolAtLocation(element.name);
+      const target = symbol && symbol.flags & typescript_default.SymbolFlags.Alias ? checker.getAliasedSymbol(symbol) : symbol;
+      return Boolean(target && target.flags & typescript_default.SymbolFlags.Class);
+    });
+  }
+  visit(source);
+  for (const [module, members] of component) checkCycle(module, members);
+  return { numbers, namespaceImports, dependencies: dependencies2 };
+}
+function typeOnlyStatement(node) {
+  return node.kind === K6.InterfaceDeclaration || node.kind === K6.TypeAliasDeclaration;
 }
 
 // src/interop.mjs
@@ -11130,8 +11080,6 @@ var LOADER = `
     return module.exports;
   }
   load(entry);
-  // Modules only import() loads: they run after the static graph, and only declare data.
-  for (const file of Object.keys(sources)) load(file);
   return cache;
 })
 `;
@@ -11157,19 +11105,10 @@ function transpileForEvaluation(text, fileName, options = {}) {
     transformers: { before: [privateStaticReaders] }
   }).outputText;
 }
-function runModules(sources, links, entry, prelude = "", asyncFiles = []) {
-  const context = vm.createContext(/* @__PURE__ */ Object.create(null), {
-    codeGeneration: { strings: true, wasm: false },
-    ...asyncFiles.length ? { microtaskMode: "afterEvaluate" } : {}
-  });
+function runModules(sources, links, entry, prelude = "") {
+  const context = vm.createContext(/* @__PURE__ */ Object.create(null), { codeGeneration: { strings: true, wasm: false } });
   vm.runInContext(HARDEN + prelude, context, { timeout: TIME_BUDGET_MS });
-  context.__tsr_args = [sources, links, entry, asyncFiles];
-  if (asyncFiles.length) {
-    const { cache: cache3, state } = vm.runInContext(`${ASYNC_LOADER}(...globalThis.__tsr_args)`, context, { timeout: TIME_BUDGET_MS });
-    if (state.error !== void 0) throw state.error;
-    if (!state.done) throw new Error("top-level await waits for something other than promise jobs");
-    return { cache: cache3, context };
-  }
+  context.__tsr_args = [sources, links, entry];
   const cache2 = vm.runInContext(`${LOADER}(...globalThis.__tsr_args)`, context, { timeout: TIME_BUDGET_MS });
   return { cache: cache2, context };
 }
@@ -11182,50 +11121,6 @@ function moduleLinks(module, checker, modules) {
     if (target && typescript_default.isSourceFile(target) && modules.has(target)) links[specifier.text] = target.fileName;
   }
   return links;
-}
-var ASYNC_LOADER = `
-(function (sources, links, entry, asyncFiles) {
-  'use strict';
-  const cache = new Map();
-  const pending = new Map();
-  const state = { done: false, error: undefined };
-  function load(file) {
-    if (cache.has(file)) return pending.get(file);
-    const module = { exports: {} };
-    cache.set(file, module);
-    const waits = [];
-    for (const specifier of Object.keys(links[file])) {
-      const wait = load(links[file][specifier]);
-      if (wait) waits.push(wait);
-    }
-    const factory = (0, eval)('(' + (asyncFiles.includes(file) ? 'async ' : '') + 'function (exports, require, module) {'
-      + sources[file]
-      + '\\n;module.__tsr_read = function (__tsr_name) { return eval(__tsr_name); };'
-      + '\\nmodule.__tsr_has = function (__tsr_name) { try { eval(__tsr_name); return true; } catch (e) { return !(e instanceof ReferenceError); } };\\n})');
-    const require = specifier => {
-      const target = links[file][specifier];
-      if (target === undefined) throw new Error('cannot load ' + specifier + ' at compile time');
-      return cache.get(target).exports;
-    };
-    const run = () => factory.call(undefined, module.exports, require, module);
-    const wait = waits.length ? (async () => { for (const each of waits) await each; await run(); })()
-      : asyncFiles.includes(file) ? run() : (run(), undefined);
-    pending.set(file, wait);
-    return wait;
-  }
-  (async () => {
-    await load(entry);
-    for (const file of Object.keys(sources)) await load(file);
-  })().then(() => { state.done = true; }, error => { state.error = error; });
-  return { cache, state };
-})
-`;
-function awaitsAtTopLevel(module) {
-  return (function scan(node) {
-    if (typescript_default.isAwaitExpression(node)) return true;
-    if (typescript_default.isFunctionLike(node) || typescript_default.isClassStaticBlockDeclaration(node)) return false;
-    return Boolean(typescript_default.forEachChild(node, scan));
-  })(module);
 }
 var PRIVATE_STATIC_READER = "__tsr_private";
 function privateStaticReaders(context) {
@@ -11268,9 +11163,8 @@ function createModuleEvaluator(program, checker, source, modules) {
       sources[file] = transpileForEvaluation(evaluatedTexts.get(program)?.get(file) ?? module.text, file, options);
       links[file] = moduleLinks(module, checker, modules);
     }
-    const asyncFiles = [...modules].filter(awaitsAtTopLevel).map((module) => module.fileName);
     try {
-      loaded = { cache: runModules(sources, links, source.fileName, "", asyncFiles).cache };
+      loaded = { cache: runModules(sources, links, source.fileName).cache };
     } catch (error) {
       loaded = { error: String(error?.message ?? error) };
     }
@@ -16481,6 +16375,9 @@ function analyzeSource(source, program, project, { allowPackages = [], compilePa
     insideCaughtBlock: (node) => insideCaughtBlock(node),
     staticDecoder: (node) => staticDecoder(node),
     staticDecoderFacts: (node) => decoderFacts.get(staticDecoder(node)),
+    valueType: (type) => valueType(type),
+    recordFields: (type) => recordFields(type),
+    arrayElements: (elements, type, locals) => arrayElements(elements, type, locals),
     shorthandValue: (property2, locals) => {
       const local = locals.get(checker.getShorthandAssignmentValueSymbol(property2));
       if (!local) fail2(property2, "a shorthand property of a host API argument must name a local");
@@ -16508,7 +16405,7 @@ function analyzeSource(source, program, project, { allowPackages = [], compilePa
     tupleOf: (type) => tupleOf(type),
     arrayOf
   });
-  const { numbers: modules, namespaceImports, dependencies: dependencies2, dynamicImports, dynamicAliases, staticModules } = discoverModules(
+  const { numbers: modules, namespaceImports, dependencies: dependencies2 } = discoverModules(
     source,
     program,
     project,
@@ -16665,7 +16562,6 @@ function analyzeSource(source, program, project, { allowPackages = [], compilePa
     while (symbol && symbol.flags & typescript_default.SymbolFlags.Alias) {
       if (visited.has(symbol)) return void 0;
       visited.add(symbol);
-      if (!symbol.declarations?.length) return void 0;
       if (symbol.declarations?.some((decl) => decl.isTypeOnly || typescript_default.isImportSpecifier(decl) && decl.parent.parent.isTypeOnly || typescript_default.isExportSpecifier(decl) && decl.parent.parent.isTypeOnly)) return void 0;
       symbol = checker.getImmediateAliasedSymbol(symbol);
     }
@@ -16686,13 +16582,8 @@ function analyzeSource(source, program, project, { allowPackages = [], compilePa
           const target = dependencies2.get(statement.moduleSpecifier);
           for (const name of availableValueNames(target)) if (name !== "default") names.add(name);
         }
-      } else if (typescript_default.isExportAssignment(statement) && !statement.isExportEquals) {
-        names.add("default");
       } else if (statement.modifiers?.some((modifier) => modifier.kind === K16.ExportKeyword)) {
-        const isDefault = statement.modifiers.some((modifier) => modifier.kind === K16.DefaultKeyword);
-        if ((typescript_default.isFunctionDeclaration(statement) || typescript_default.isClassDeclaration(statement)) && statement.name) {
-          names.add(isDefault ? "default" : statement.name.text);
-        }
+        if ((typescript_default.isFunctionDeclaration(statement) || typescript_default.isClassDeclaration(statement)) && statement.name) names.add(statement.name.text);
         if (typescript_default.isVariableStatement(statement)) {
           for (const declaration of statement.declarationList.declarations) {
             if (typescript_default.isIdentifier(declaration.name)) names.add(declaration.name.text);
@@ -17301,8 +17192,7 @@ function analyzeSource(source, program, project, { allowPackages = [], compilePa
     return node;
   }
   function isComposite(declaration) {
-    const initializer = declaration.initializer && stripAssertions(declaration.initializer);
-    if (!initializer || !(typescript_default.isCallExpression(initializer) || typescript_default.isAwaitExpression(initializer))) return false;
+    if (!declaration.initializer || !typescript_default.isCallExpression(stripAssertions(declaration.initializer))) return false;
     const type = valueType(checker.getTypeAtLocation(declaration.name));
     return Boolean(type && (recordOf(definedOf(type) ?? type) || isCollection(definedOf(type) ?? type)));
   }
@@ -17824,12 +17714,12 @@ function analyzeSource(source, program, project, { allowPackages = [], compilePa
     if (typescript_default.isVariableDeclaration(declaration) && declaration.initializer && typescript_default.isArrowFunction(declaration.initializer) && typescript_default.isSourceFile(declaration.parent.parent?.parent) && (declaration.parent.flags & typescript_default.NodeFlags.BlockScoped) === typescript_default.NodeFlags.Const) return declaration.initializer;
     return void 0;
   }
-  function declareCallable(owner, nameNode, implementation, moduleIndex, exported, defaultSymbol) {
-    if (!nameNode && !defaultSymbol || !implementation.body || implementation.modifiers?.some((modifier) => modifier.kind !== K16.ExportKeyword && modifier.kind !== K16.DefaultKeyword && modifier.kind !== K16.AsyncKeyword)) {
+  function declareCallable(owner, nameNode, implementation, moduleIndex, exported) {
+    if (!nameNode || !implementation.body || implementation.modifiers?.some((modifier) => modifier.kind !== K16.ExportKeyword && modifier.kind !== K16.AsyncKeyword)) {
       fail2(implementation, "expected a named, synchronous function implementation");
     }
     const module = owner.getSourceFile();
-    const name = nameNode ? moduleBindingName(nameNode) : "default";
+    const name = moduleBindingName(nameNode);
     const base = {
       name: module === source ? name : joinName("__tsr_m" + moduleIndex, name),
       module,
@@ -17838,57 +17728,8 @@ function analyzeSource(source, program, project, { allowPackages = [], compilePa
     };
     const generic = Boolean(implementation.typeParameters?.length) || implementation.parameters.some((parameter) => checker.getTypeAtLocation(parameter).flags & typescript_default.TypeFlags.Unknown);
     const binding = generic ? { ...base, generic: true, instances: /* @__PURE__ */ new Map() } : { ...base, ...signatureOf(implementation) };
-    if (nameNode) declare(nameNode, binding, funcs);
-    else funcs.set(defaultSymbol, binding);
+    declare(nameNode, binding, funcs);
     callables.set(owner, { binding, implementation });
-  }
-  function declareDefaultExpression(statement, module, index, root2) {
-    const expression2 = stripParens3(statement.expression);
-    if (typescript_default.isIdentifier(expression2)) {
-      const declaration2 = canonical(checker.getSymbolAtLocation(expression2))?.valueDeclaration;
-      if (declaration2 && typescript_default.isVariableDeclaration(declaration2) && typescript_default.isVariableDeclarationList(declaration2.parent) && !(declaration2.parent.flags & typescript_default.NodeFlags.Const)) {
-        fail2(statement, `export default ${expression2.text} exports the value ${expression2.text} has when the module loads, and the binding can change; export a const, or the binding itself with export { name as default }`);
-      }
-      return;
-    }
-    const symbol = defaultExportOf(module);
-    if (!symbol) fail2(statement, "unresolved default export");
-    if (typescript_default.isArrowFunction(expression2) || typescript_default.isFunctionExpression(expression2)) {
-      if (expression2.name) fail2(expression2, "a named function expression as the default export is unsupported; declare it as a function");
-      declareCallable(statement, void 0, expression2, index, root2, symbol);
-      return;
-    }
-    if (typescript_default.isClassExpression(expression2)) fail2(expression2, "class expressions are unsupported; export a class declaration as default");
-    const declaration = {
-      kind: K16.VariableDeclaration,
-      pos: statement.pos,
-      end: statement.end,
-      parent: statement,
-      name: statement.expression,
-      initializer: statement.expression,
-      defaultExport: true,
-      getSourceFile: () => module,
-      getStart: () => statement.getStart()
-    };
-    const binding = { declaration, name: "default", module, exported: root2 };
-    const initializer = statement.expression;
-    if (isRegexLiteral(stripAssertions(initializer))) {
-      fail2(statement, "a regular expression as the default export is unsupported; declare it as a const");
-    } else if (isEncoder(initializer) || isDecoder(initializer)) {
-      fail2(statement, "TextEncoder and TextDecoder objects must remain private");
-    } else if (isDataInitializer(initializer) || isComposite(declaration) || isDataReference(declaration)) {
-      const type = ownedType(checker.getTypeAtLocation(initializer));
-      if (!type || ["f64", "bool", "text", "bytes", "dataview"].includes(type)) {
-        fail2(statement, "unsupported module constant type: " + unsupportedType(checker.getTypeAtLocation(initializer)));
-      }
-      Object.assign(binding, { data: true, type, irName: root2 ? "default" : joinName("__tsr_m" + index, "default") });
-    }
-    symbols.set(symbol, binding);
-    constants.set(declaration, binding);
-  }
-  function defaultExportOf(module) {
-    const symbol = checker.getSymbolAtLocation(module);
-    return symbol && checker.getExportsOfModule(symbol).find((item) => item.escapedName === "default");
   }
   let typeSubst = /* @__PURE__ */ new Map();
   const pendingInstances = [];
@@ -18030,10 +17871,11 @@ function analyzeSource(source, program, project, { allowPackages = [], compilePa
         if (commonJsReservedExports.has(name)) fail2(module, "reserved CommonJS export name: " + name);
       }
     }
-    const assignments = module.statements.filter((statement) => typescript_default.isExportAssignment(statement) && statement.isExportEquals);
+    const assignments = module.statements.filter(typescript_default.isExportAssignment);
     let exportedBinding;
     if (assignments.length) {
       const item = assignments[0];
+      if (!item.isExportEquals) fail2(item, "default exports are unsupported");
       if (!module.fileName.endsWith(".cts") || assignments.length !== 1 || !typescript_default.isIdentifier(item.expression)) {
         fail2(item, "only static CommonJS export = of a local scalar binding is supported");
       }
@@ -18050,19 +17892,12 @@ function analyzeSource(source, program, project, { allowPackages = [], compilePa
         continue;
       }
       if (typescript_default.isVariableStatement(statement) && statement.modifiers?.some((modifier) => modifier.kind === K16.DeclareKeyword)) continue;
-      if (typescript_default.isExportAssignment(statement) && !statement.isExportEquals) {
-        declareDefaultExpression(statement, module, index, root2);
-        continue;
-      }
       if (typescript_default.isImportDeclaration(statement) || typescript_default.isExportAssignment(statement) || typescript_default.isExportDeclaration(statement) || typeOnlyStatement(statement)) continue;
       if (typescript_default.isVariableStatement(statement)) {
         const hasExport = ensureModifiers(statement, [K16.ExportKeyword]);
         const exported = hasExport && root2;
         const list = statement.declarationList;
         const state = (list.flags & typescript_default.NodeFlags.BlockScoped) === typescript_default.NodeFlags.Let;
-        if (list.declarations.some((declaration) => declaration.initializer && typescript_default.isAwaitExpression(stripParens3(declaration.initializer)))) {
-          topLevelCode.push(statement);
-        }
         for (const declaration of state ? list.declarations : declarations(list)) {
           if (classExpressionOf(declaration)) continue;
           const publicBinding = exported || root2 && exportedBinding === checker.getSymbolAtLocation(declaration.name);
@@ -18116,19 +17951,15 @@ function analyzeSource(source, program, project, { allowPackages = [], compilePa
       } else if (typescript_default.isClassDeclaration(statement)) {
       } else if (typescript_default.isFunctionDeclaration(statement) && statement.modifiers?.some((modifier) => modifier.kind === K16.DeclareKeyword)) {
       } else if (typescript_default.isFunctionDeclaration(statement)) {
-        const exported = ensureModifiers(statement, [K16.ExportKeyword, K16.DefaultKeyword, K16.AsyncKeyword]) && root2;
+        const exported = ensureModifiers(statement, [K16.ExportKeyword, K16.AsyncKeyword]) && root2;
         declareCallable(
           statement,
           statement.name,
           statement,
           index,
-          exported || root2 && Boolean(statement.name) && exportedBinding === checker.getSymbolAtLocation(statement.name),
-          statement.name ? void 0 : defaultExportOf(module)
+          exported || root2 && exportedBinding === checker.getSymbolAtLocation(statement.name)
         );
       } else if ((typescript_default.isForStatement(statement) || typescript_default.isForOfStatement(statement) || typescript_default.isWhileStatement(statement) || typescript_default.isIfStatement(statement) || typescript_default.isBlock(statement) || typescript_default.isExpressionStatement(statement)) && fillsModuleData(statement)) {
-        if (staticModules && !staticModules.has(module)) {
-          fail2(statement, "top-level code of a module that import() loads is unsupported: it runs when the import loads the module, and compiled module data is computed at compile time");
-        }
         topLevelCode.push(statement);
       } else {
         fail2(statement, "unsupported top-level syntax or module side effect: " + K16[statement.kind]);
@@ -18171,7 +18002,7 @@ function analyzeSource(source, program, project, { allowPackages = [], compilePa
     };
     for (const module of modules.keys()) {
       for (const statement of module.statements) {
-        const initializers = typescript_default.isVariableStatement(statement) ? statement.declarationList.declarations.map((declaration) => declaration.initializer) : typescript_default.isExportAssignment(statement) && !statement.isExportEquals ? [statement.expression] : typescript_default.isClassDeclaration(statement) ? statement.members.filter((member) => typescript_default.isPropertyDeclaration(member) && member.modifiers?.some((modifier) => modifier.kind === K16.StaticKeyword)).map((member) => member.initializer) : [];
+        const initializers = typescript_default.isVariableStatement(statement) ? statement.declarationList.declarations.map((declaration) => declaration.initializer) : typescript_default.isClassDeclaration(statement) ? statement.members.filter((member) => typescript_default.isPropertyDeclaration(member) && member.modifiers?.some((modifier) => modifier.kind === K16.StaticKeyword)).map((member) => member.initializer) : [];
         for (const initializer of initializers) {
           if (initializer && !typescript_default.isFunctionLike(stripAssertions(initializer)) && reachesState(initializer)) {
             fail2(initializer, "a module initializer that uses mutable module state, directly or through a function, is unsupported (module data is built lazily)");
@@ -18292,30 +18123,9 @@ function analyzeSource(source, program, project, { allowPackages = [], compilePa
     }
   }
   for (const binding of constants.values()) if (!binding.data && !binding.regex) checkedConstant(binding);
-  function awaitedImport(node) {
-    const awaited = stripParens3(node);
-    const call = typescript_default.isAwaitExpression(awaited) && stripParens3(awaited.expression);
-    return call && dynamicImports.has(call) ? call : void 0;
-  }
-  function dynamicImport(call, value) {
-    const { target, loaded, height } = dynamicImports.get(call);
-    const ir2 = { kind: "dynamicimport", module: modules.get(target), loaded, height };
-    if (!value) return { type: "promise<void>", ir: ir2 };
-    return { type: `promise<${value.type}>`, ir: { ...ir2, value: value.ir } };
-  }
-  const dynamicReads = /* @__PURE__ */ new Set();
-  function commonJsDefault(call) {
-    const binding = commonJsExports.get(dynamicImports.get(call).target);
-    if (!binding) fail2(call, "import() of this CommonJS module is unsupported: its export = is not a compiled binding");
-    return binding;
-  }
   function targetSymbol(node) {
     if (typescript_default.isIdentifier(node)) {
       const symbol = checker.getSymbolAtLocation(node);
-      if (dynamicAliases.has(symbol)) {
-        const alias = dynamicAliases.get(symbol);
-        return alias.commonJsOf ? commonJsDefault(alias.commonJsOf) : canonical(alias);
-      }
       const declaration = symbol?.declarations?.find(typescript_default.isImportEqualsDeclaration);
       if (declaration && typescript_default.isExternalModuleReference(declaration.moduleReference)) {
         return commonJsExports.get(dependencies2.get(declaration.moduleReference.expression));
@@ -18324,10 +18134,6 @@ function analyzeSource(source, program, project, { allowPackages = [], compilePa
     }
     if (typescript_default.isPropertyAccessExpression(node) && !q(node) && typescript_default.isIdentifier(node.expression) && namespaceImports.has(checker.getSymbolAtLocation(node.expression))) {
       return canonical(checker.getSymbolAtLocation(node.name));
-    }
-    if (typescript_default.isPropertyAccessExpression(node) && !q(node) && awaitedImport(node.expression)) {
-      const call = awaitedImport(node.expression);
-      return dynamicImports.get(call).commonJs ? commonJsDefault(call) : canonical(checker.getSymbolAtLocation(node.name));
     }
   }
   const inChain = (node) => {
@@ -18445,17 +18251,6 @@ function analyzeSource(source, program, project, { allowPackages = [], compilePa
     if (node.kind === K16.ThisKeyword) return thisValue(node);
     if (node.kind === K16.SuperKeyword) fail2(node, "`super` is only supported in super(...) and super.method() calls");
     if (typescript_default.isClassExpression(node)) fail2(node, LOCAL_CLASS);
-    if (typescript_default.isCallExpression(node) && dynamicImports.has(node)) return dynamicImport(node);
-    if (typescript_default.isPropertyAccessExpression(node) && !q(node) && !dynamicReads.has(node) && awaitedImport(node.expression)) {
-      dynamicReads.add(node);
-      const value = owned(expression(node, locals), node);
-      dynamicReads.delete(node);
-      if (hasFn(value.type)) {
-        fail2(node, "reading a function from an import() result directly is unsupported; destructure it (const { " + node.name.text + ": f } = await import(...))");
-      }
-      const promise = dynamicImport(awaitedImport(node.expression), value);
-      return { type: value.type, ir: { kind: "await", value: promise.ir, fresh: true } };
-    }
     const promised = promises.expression(node, locals);
     if (promised) return promised;
     const iterated = generators.expression(node, locals);
@@ -18834,7 +18629,7 @@ function analyzeSource(source, program, project, { allowPackages = [], compilePa
       });
       return { type, ir: { kind: "recordliteral", type, fields: values } };
     }
-    if (typescript_default.isPropertyAccessExpression(node) && !q(node) && !(typescript_default.isIdentifier(node.expression) && namespaceImports.has(checker.getSymbolAtLocation(node.expression))) && !awaitedImport(node.expression) && dictOf(valueType(typeAt(node.expression)) ?? "")) {
+    if (typescript_default.isPropertyAccessExpression(node) && !q(node) && !(typescript_default.isIdentifier(node.expression) && namespaceImports.has(checker.getSymbolAtLocation(node.expression))) && dictOf(valueType(typeAt(node.expression)) ?? "")) {
       const input = expression(node.expression, locals);
       const key = node.name.text;
       return presentRead(node, node.expression, { type: dictRead(input.type), ir: {
@@ -18843,7 +18638,7 @@ function analyzeSource(source, program, project, { allowPackages = [], compilePa
         key: { kind: "textliteral", units: Array.from({ length: key.length }, (_, i) => key.charCodeAt(i)) }
       } });
     }
-    if (typescript_default.isPropertyAccessExpression(node) && !q(node) && !(typescript_default.isIdentifier(node.expression) && namespaceImports.has(checker.getSymbolAtLocation(node.expression))) && !awaitedImport(node.expression) && recordOf(valueType(typeAt(node.expression)) ?? "")) {
+    if (typescript_default.isPropertyAccessExpression(node) && !q(node) && !(typescript_default.isIdentifier(node.expression) && namespaceImports.has(checker.getSymbolAtLocation(node.expression))) && recordOf(valueType(typeAt(node.expression)) ?? "")) {
       const input = expression(node.expression, locals);
       const field = recordFields(input.type)?.find((candidate) => candidate.name === node.name.text);
       if (!field) fail2(node, "unknown record field " + node.name.text);
@@ -18901,9 +18696,6 @@ function analyzeSource(source, program, project, { allowPackages = [], compilePa
       }
       const binding = symbols.get(symbol);
       if (!binding && funcs.get(symbol)) return functionReference(funcs.get(symbol), node);
-      if (!binding && typescript_default.isIdentifier(node) && namespaceImports.has(checker.getSymbolAtLocation(node))) {
-        fail2(node, "a module namespace object used as a value is unsupported; read its members (ns.name) or import the names");
-      }
       if (!binding) fail2(node, "unsupported expression; expected an initialized scalar binding or namespace constant");
       if (binding.state) return stateRead(node, binding);
       if (binding.data) {
@@ -21770,6 +21562,16 @@ function analyzeSource(source, program, project, { allowPackages = [], compilePa
     if (!localeCases.get(key)) fail2(node, `${name} with the ${JSON.stringify(locales[0])} locale is unsupported: its case mapping is language-sensitive`);
   }
   const DATE_GETTERS = {
+    getFullYear: "getfullyear",
+    getMonth: "getmonth",
+    getDate: "getdate",
+    getDay: "getday",
+    getHours: "gethours",
+    getMinutes: "getminutes",
+    getSeconds: "getseconds",
+    getMilliseconds: "getmilliseconds",
+    getTimezoneOffset: "gettimezoneoffset",
+    toDateString: "todatestring",
     getTime: "gettime",
     valueOf: "gettime",
     getUTCFullYear: "getutcfullyear",
@@ -21790,7 +21592,14 @@ function analyzeSource(source, program, project, { allowPackages = [], compilePa
     setUTCHours: ["setutchours", 4],
     setUTCMinutes: ["setutcminutes", 3],
     setUTCSeconds: ["setutcseconds", 2],
-    setUTCMilliseconds: ["setutcmilliseconds", 1]
+    setUTCMilliseconds: ["setutcmilliseconds", 1],
+    setFullYear: ["setfullyear", 3],
+    setMonth: ["setmonth", 2],
+    setDate: ["setdate", 1],
+    setHours: ["sethours", 4],
+    setMinutes: ["setminutes", 3],
+    setSeconds: ["setseconds", 2],
+    setMilliseconds: ["setmilliseconds", 1]
   };
   const LOCAL_DATE = /^(get|set)(FullYear|Month|Date|Day|Hours|Minutes|Seconds|Milliseconds|Year)$|^getTimezoneOffset$|^to(String|DateString|TimeString|Locale\w*|UTCString|GMTString|JSON)$|^setYear$/u;
   function dateExpression(node, locals) {
@@ -21805,7 +21614,8 @@ function analyzeSource(source, program, project, { allowPackages = [], compilePa
     if (typescript_default.isNewExpression(node) && isDateGlobal(node.expression)) {
       const args = node.arguments ?? [];
       if (!args.length) return { type: "date", ir: dateCall("new", []) };
-      if (args.length > 1) fail2(node, "new Date(year, month, ...) reads the host time zone (local time), which is unsupported; use new Date(Date.UTC(...))");
+      if (args.length > 7) fail2(node, "new Date takes at most seven arguments");
+      if (args.length > 1) return { type: "date", ir: dateCall("newlocal", numbers(args, "new Date")) };
       if (typescript_default.isSpreadElement(args[0])) fail2(args[0], "new Date takes no spread arguments");
       const value = expression(args[0], locals);
       const op = { f64: "newtime", date: "newcopy", text: "newparse" }[value.type];
@@ -21828,13 +21638,13 @@ function analyzeSource(source, program, project, { allowPackages = [], compilePa
       const name = node.expression.name.text;
       if (Object.hasOwn(DATE_GETTERS, name) && !node.arguments.length) {
         const receiver = expression(node.expression.expression, locals);
-        return { type: name === "toISOString" ? "text" : "f64", ir: dateCall(DATE_GETTERS[name], [receiver.ir]) };
+        return { type: name === "toISOString" || name === "toDateString" ? "text" : "f64", ir: dateCall(DATE_GETTERS[name], [receiver.ir]) };
       }
       if (Object.hasOwn(DATE_SETTERS, name) && node.arguments.length >= 1 && node.arguments.length <= DATE_SETTERS[name][1]) {
         const receiver = expression(node.expression.expression, locals);
         return { type: "f64", ir: dateCall(DATE_SETTERS[name][0], [receiver.ir, ...numbers(node.arguments, name)]) };
       }
-      if (LOCAL_DATE.test(name)) fail2(node, `Date.prototype.${name} depends on the host time zone or locale, which is unsupported; use the UTC methods or toISOString`);
+      if (LOCAL_DATE.test(name)) fail2(node, `Date.prototype.${name} (the time zone's name, the locale or a legacy form) is unsupported; use the getters, toDateString or toISOString`);
       fail2(node, "unsupported Date method: " + name);
     }
     if (typescript_default.isBinaryExpression(node) && [
@@ -22899,9 +22709,6 @@ function analyzeSource(source, program, project, { allowPackages = [], compilePa
     if (scope !== typescript_default.NodeFlags.Const && scope !== typescript_default.NodeFlags.Let) fail2(list, "only const or let local declarations are supported");
     const mutable = scope === typescript_default.NodeFlags.Let;
     return list.declarations.flatMap((decl) => {
-      if (decl.initializer && awaitedImport(decl.initializer)) {
-        return [{ kind: "expr", value: expression(decl.initializer, locals).ir }];
-      }
       const settled = decl.initializer ? settleLogical(decl.initializer, locals) : [];
       if (settled.length) return [...settled, ...declarationsIr({ ...list, flags: list.flags, declarations: [decl] }, locals)];
       if (!decl.initializer && mutable && typescript_default.isIdentifier(decl.name)) {
@@ -24409,10 +24216,10 @@ function analyzeSource(source, program, project, { allowPackages = [], compilePa
       classList.push(info2);
       return;
     }
-    if (!node.name) fail2(node, "anonymous default-exported classes are unsupported; name the class");
+    if (!node.name) fail2(node, "anonymous (default-exported) classes are unsupported");
     for (const modifier of node.modifiers ?? []) {
       if (typescript_default.isDecorator(modifier)) fail2(modifier, "decorators are unsupported");
-      if (modifier.kind !== K16.ExportKeyword && modifier.kind !== K16.DefaultKeyword && modifier.kind !== K16.AbstractKeyword) {
+      if (modifier.kind !== K16.ExportKeyword && modifier.kind !== K16.AbstractKeyword) {
         fail2(modifier, "unsupported class modifier: " + modifier.getText());
       }
     }
@@ -24606,7 +24413,7 @@ function analyzeSource(source, program, project, { allowPackages = [], compilePa
     if (!info?.items) return type;
     return checker.getBaseTypes(type).find((base) => checker.isArrayType(base)) ?? type;
   }
-  const ARRAY_MUTATORS = /* @__PURE__ */ new Set(["pop", "shift", "unshift", "splice", "sort", "reverse", "fill", "copyWithin"]);
+  const ARRAY_MUTATORS2 = /* @__PURE__ */ new Set(["pop", "shift", "unshift", "splice", "sort", "reverse", "fill", "copyWithin"]);
   const SPECIES_METHODS = /* @__PURE__ */ new Set(["map", "filter", "slice", "splice", "concat", "flat", "flatMap"]);
   function arrayObject(receiver, info, locals) {
     itemsNode = receiver;
@@ -24622,7 +24429,7 @@ function analyzeSource(source, program, project, { allowPackages = [], compilePa
   function arrayClassCall(node, locals, statement) {
     if (!typescript_default.isCallExpression(node) || !typescript_default.isPropertyAccessExpression(node.expression) || q(node.expression) || q(node)) return void 0;
     const name = node.expression.name.text;
-    if (!ARRAY_MUTATORS.has(name) && name !== "push") return void 0;
+    if (!ARRAY_MUTATORS2.has(name) && name !== "push") return void 0;
     const receiver = node.expression.expression;
     const info = arrayClassAt(receiver);
     if (!info || !arrayView(checker.getTypeAtLocation(receiver))) return void 0;
@@ -24719,7 +24526,7 @@ function analyzeSource(source, program, project, { allowPackages = [], compilePa
     if (!viewed) return void 0;
     const info = arrayClassAt(node);
     if (!info) return void 0;
-    if (typescript_default.isPropertyAccessExpression(parent) && (ARRAY_MUTATORS.has(parent.name.text) || parent.name.text === "push")) {
+    if (typescript_default.isPropertyAccessExpression(parent) && (ARRAY_MUTATORS2.has(parent.name.text) || parent.name.text === "push")) {
       fail2(parent, `${parent.name.text} of a ${info.tsName} must be called (as a statement, or pop, shift, push or unshift as a value)`);
     }
     if (SPECIES_METHODS.has(parent.name?.text) && info.speciesEffects) {
@@ -27084,8 +26891,6 @@ function analyzeSource(source, program, project, { allowPackages = [], compilePa
         }
       } else if (typescript_default.isFunctionDeclaration(statement) && callables.has(statement)) {
         emitCallable(callables.get(statement));
-      } else if (typescript_default.isExportAssignment(statement) && callables.has(statement)) {
-        emitCallable(callables.get(statement));
       }
     }
   }
@@ -27108,9 +26913,7 @@ function analyzeSource(source, program, project, { allowPackages = [], compilePa
       }
       const variable = symbols.get(actual);
       const fn = funcs.get(actual);
-      if (variable?.state && !variable.exported) {
-        fail2(element.declarations?.[0] ?? source, "exporting mutable module state (a live binding) is unsupported: " + name);
-      } else if (variable?.regex) {
+      if (variable?.regex) {
       } else if (variable?.data) {
         usedData.add(variable);
         if (variable.irName !== name) {
@@ -27139,15 +26942,14 @@ function analyzeSource(source, program, project, { allowPackages = [], compilePa
       }
     }
   }
-  const constantName = (binding) => binding.declaration.defaultExport ? "default" : binding.declaration.name.text;
   function dataValue(binding) {
     const initializer = binding.declaration.initializer;
     if (topLevelCode.length) {
       evaluateModules ??= createModuleEvaluator(program, checker, source, new Set(modules.keys()));
-      const result = evaluateModules(binding.module, constantName(binding), binding.declaration.defaultExport);
+      const result = evaluateModules(binding.module, binding.declaration.name.text);
       const literal = !result.error && materialize2(result.value, binding.type, initializer);
       if (!literal) {
-        fail2(topLevelCode[0], "top-level statements run when the modules load at compile time, and the data constant " + constantName(binding) + " could not be computed from them" + (result.error ? ": " + result.error : ""));
+        fail2(topLevelCode[0], "top-level statements run when the modules load at compile time, and the data constant " + binding.declaration.name.text + " could not be computed from them" + (result.error ? ": " + result.error : ""));
       }
       return literal;
     }
@@ -27158,7 +26960,7 @@ function analyzeSource(source, program, project, { allowPackages = [], compilePa
     } catch (error) {
       for (const item of [...usedData]) if (!before.has(item)) usedData.delete(item);
       evaluateModules ??= createModuleEvaluator(program, checker, source, new Set(modules.keys()));
-      const result = evaluateModules(binding.module, constantName(binding), binding.declaration.defaultExport);
+      const result = evaluateModules(binding.module, binding.declaration.name.text);
       const literal = !result.error && materialize2(result.value, binding.type, initializer);
       if (!literal) throw error;
       return literal;

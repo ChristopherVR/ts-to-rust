@@ -126,6 +126,14 @@ fn promised_void() -> Scalar {
     Scalar::promise(Scalar::Void).expect("a promise of nothing")
 }
 
+fn never() -> Scalar {
+    Scalar::never()
+}
+
+fn optional_text() -> Scalar {
+    Scalar::OptionalText
+}
+
 fn bytes() -> Scalar {
     Scalar::typed_of(Typed::U8)
 }
@@ -139,6 +147,9 @@ const TIME: &str = "__tsr_host_time";
 const FS: &str = "__tsr_host_fs";
 const ABORT: &str = "__tsr_host_abort";
 const CONSOLE: &str = "__tsr_host_console";
+const PATH: &str = "__tsr_host_path";
+const LOCALTIME: &str = "__tsr_host_localtime";
+const PROCESS: &str = "__tsr_host_process";
 /// The event loop (native/src/async_runtime.rs), embedded with promises.
 const ASYNC: &str = "__tsr_async";
 
@@ -155,6 +166,19 @@ const MODULES: &[(&str, &str, &[FragmentCrates])] = &[
     (FS, include_str!("../host/fs.rs"), &[]),
     (ABORT, include_str!("../host/abort.rs"), &[]),
     (CONSOLE, include_str!("../host/console.rs"), &[]),
+    (PATH, include_str!("../host/path.rs"), &[]),
+    (PROCESS, include_str!("../host/process.rs"), &[]),
+    (
+        LOCALTIME,
+        include_str!("../host/localtime.rs"),
+        &[(
+            None,
+            &[
+                r#"jiff = { version = "=0.2.22", default-features = false, features = ["std", "tz-system", "tzdb-bundle-always"] }"#,
+                r#"jiff-tzdb = "=0.1.5""#,
+            ],
+        )],
+    ),
     (
         CRYPTO,
         include_str!("../host/crypto.rs"),
@@ -191,6 +215,184 @@ macro_rules! op {
 use Param::{Bits, Bool, Bytes, Number, Text, Value};
 
 const OPS: &[Op] = &[
+    op!(
+        "process.argv",
+        PROCESS,
+        "argv()",
+        None,
+        [],
+        Returns::Type(texts),
+        false
+    ),
+    op!(
+        "process.env",
+        PROCESS,
+        "env",
+        None,
+        [Text],
+        Returns::Type(optional_text),
+        false
+    ),
+    op!(
+        "process.cwd",
+        PROCESS,
+        "cwd()",
+        None,
+        [],
+        Returns::Type(text),
+        false
+    ),
+    op!(
+        "process.platform",
+        PROCESS,
+        "platform()",
+        None,
+        [],
+        Returns::Type(text),
+        false
+    ),
+    op!(
+        "process.exit",
+        PROCESS,
+        "exit",
+        None,
+        [Value(optional_number)],
+        Returns::Type(never),
+        false
+    ),
+    op!(
+        "path.join",
+        PATH,
+        "join",
+        None,
+        [Bits, Value(texts)],
+        Returns::Type(text),
+        false
+    ),
+    op!(
+        "path.resolve",
+        PATH,
+        "resolve",
+        None,
+        [Bits, Value(texts)],
+        Returns::Type(text),
+        false
+    ),
+    op!(
+        "path.normalize",
+        PATH,
+        "normalize",
+        None,
+        [Bits, Text],
+        Returns::Type(text),
+        false
+    ),
+    op!(
+        "path.isAbsolute",
+        PATH,
+        "is_absolute",
+        None,
+        [Bits, Text],
+        Returns::Type(boolean),
+        false
+    ),
+    op!(
+        "path.relative",
+        PATH,
+        "relative",
+        None,
+        [Bits, Text, Text],
+        Returns::Type(text),
+        false
+    ),
+    op!(
+        "path.dirname",
+        PATH,
+        "dirname",
+        None,
+        [Bits, Text],
+        Returns::Type(text),
+        false
+    ),
+    op!(
+        "path.basename",
+        PATH,
+        "basename",
+        None,
+        [Bits, Text],
+        Returns::Type(text),
+        false
+    ),
+    op!(
+        "path.basenameSuffix",
+        PATH,
+        "basename_suffix",
+        None,
+        [Bits, Text, Value(optional_text)],
+        Returns::Type(text),
+        false
+    ),
+    op!(
+        "path.extname",
+        PATH,
+        "extname",
+        None,
+        [Bits, Text],
+        Returns::Type(text),
+        false
+    ),
+    op!(
+        "path.toNamespacedPath",
+        PATH,
+        "to_namespaced_path",
+        None,
+        [Bits, Text],
+        Returns::Type(text),
+        false
+    ),
+    op!(
+        "path.parsePart",
+        PATH,
+        "parse_part",
+        None,
+        [Bits, Bits, Text],
+        Returns::Type(text),
+        false
+    ),
+    op!(
+        "path.format",
+        PATH,
+        "format",
+        None,
+        [
+            Bits,
+            Value(optional_text),
+            Value(optional_text),
+            Value(optional_text),
+            Value(optional_text),
+            Value(optional_text)
+        ],
+        Returns::Type(text),
+        false
+    ),
+    op!(
+        "path.sep",
+        PATH,
+        "sep",
+        None,
+        [Bits],
+        Returns::Type(text),
+        false
+    ),
+    op!(
+        "path.delimiter",
+        PATH,
+        "delimiter",
+        None,
+        [Bits],
+        Returns::Type(text),
+        false
+    ),
     op!(
         "abortedOptional",
         ABORT,

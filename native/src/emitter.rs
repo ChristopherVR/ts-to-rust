@@ -1712,7 +1712,14 @@ impl<'m> Emitter<'m> {
                                 | DateOp::SetUtcHours
                                 | DateOp::SetUtcMinutes
                                 | DateOp::SetUtcSeconds
-                                | DateOp::SetUtcMilliseconds,
+                                | DateOp::SetUtcMilliseconds
+                                | DateOp::SetFullYear
+                                | DateOp::SetMonth
+                                | DateOp::SetDate
+                                | DateOp::SetHours
+                                | DateOp::SetMinutes
+                                | DateOp::SetSeconds
+                                | DateOp::SetMilliseconds,
                             ..
                         }
                 ) && !crate::effects::is_promise_expression(value)
@@ -3901,6 +3908,22 @@ impl<'m> Emitter<'m> {
         let arity = match op {
             D::Now | D::New => 0..=0,
             D::Utc => 0..=7,
+            D::NewLocal => 2..=7,
+            D::GetFullYear
+            | D::GetMonth
+            | D::GetDate
+            | D::GetDay
+            | D::GetHours
+            | D::GetMinutes
+            | D::GetSeconds
+            | D::GetMilliseconds
+            | D::GetTimezoneOffset
+            | D::ToDateString => 1..=1,
+            D::SetDate => 2..=2,
+            D::SetFullYear | D::SetMinutes => 2..=4,
+            D::SetMonth | D::SetSeconds => 2..=3,
+            D::SetHours => 2..=5,
+            D::SetMilliseconds => 2..=2,
             D::Parse | D::NewTime | D::NewCopy | D::NewParse => 1..=1,
             D::GetTime
             | D::GetUtcFullYear
@@ -3923,6 +3946,7 @@ impl<'m> Emitter<'m> {
             ));
         }
         let module = "self::__tsr_date";
+        const LOCAL: &str = "self::__tsr_host_localtime";
         Ok(match op {
             D::Now => (Scalar::F64, format!("{module}::now()")),
             D::Utc => (Scalar::F64, format!("{module}::utc(&[{}])", numbers(args)?)),
@@ -3931,6 +3955,81 @@ impl<'m> Emitter<'m> {
                 format!("{module}::parse({})", self.text_view(&args[0], scope)?),
             ),
             D::New => (Scalar::date(), format!("{module}::Date::current()")),
+            D::NewLocal => (
+                Scalar::date(),
+                format!(
+                    "{module}::Date::new({LOCAL}::make_local(&[{}]))",
+                    numbers(args)?
+                ),
+            ),
+            D::GetFullYear
+            | D::GetMonth
+            | D::GetDate
+            | D::GetDay
+            | D::GetHours
+            | D::GetMinutes
+            | D::GetSeconds
+            | D::GetMilliseconds
+            | D::GetTimezoneOffset
+            | D::ToDateString => {
+                let (receiver, ty) = self.receiver(&args[0], scope)?;
+                if ty != Scalar::date() {
+                    return invalid(format!("Date operation {op:?} needs a Date, got {ty}"));
+                }
+                let (result, function) = match op {
+                    D::GetFullYear => (Scalar::F64, "full_year"),
+                    D::GetMonth => (Scalar::F64, "month"),
+                    D::GetDate => (Scalar::F64, "date"),
+                    D::GetDay => (Scalar::F64, "day"),
+                    D::GetHours => (Scalar::F64, "hours"),
+                    D::GetMinutes => (Scalar::F64, "minutes"),
+                    D::GetSeconds => (Scalar::F64, "seconds"),
+                    D::GetMilliseconds => (Scalar::F64, "milliseconds"),
+                    D::GetTimezoneOffset => (Scalar::F64, "timezone_offset"),
+                    _ => (Scalar::Text, "to_date_string"),
+                };
+                (
+                    result,
+                    format!("{LOCAL}::{function}({module}::Date::time(&{receiver}))"),
+                )
+            }
+            D::SetFullYear
+            | D::SetMonth
+            | D::SetDate
+            | D::SetHours
+            | D::SetMinutes
+            | D::SetSeconds
+            | D::SetMilliseconds => {
+                let (receiver, ty) = self.receiver(&args[0], scope)?;
+                if ty != Scalar::date() {
+                    return invalid(format!("Date operation {op:?} needs a Date, got {ty}"));
+                }
+                let function = match op {
+                    D::SetFullYear => "set_full_year",
+                    D::SetMonth => "set_month",
+                    D::SetDate => "set_date",
+                    D::SetHours => "set_hours",
+                    D::SetMinutes => "set_minutes",
+                    D::SetSeconds => "set_seconds",
+                    _ => "set_milliseconds",
+                };
+                let rest = numbers(&args[1..])?;
+                let rest = if op == D::SetDate {
+                    rest
+                } else {
+                    format!("&[{rest}]")
+                };
+                // The receiver, then the arguments, then the time value is read, as in
+                // JavaScript.
+                (
+                    Scalar::F64,
+                    format!(
+                        "{{ let __tsr_date_receiver = &{receiver}; let __tsr_date_args = {rest}; \
+                         __tsr_date_receiver.set_time({LOCAL}::{function}(\
+                         {module}::Date::time(__tsr_date_receiver), __tsr_date_args)) }}"
+                    ),
+                )
+            }
             D::NewTime => (
                 Scalar::date(),
                 format!("{module}::Date::new({})", numbers(args)?),
@@ -5767,6 +5866,8 @@ impl<'m> Emitter<'m> {
             Expr::Diverge { value, ty } => {
                 let fallible = match &**value {
                     Expr::Call { name, .. } => self.fallible.contains(name.as_str()),
+                    // `process.exit`.
+                    Expr::Host { .. } => false,
                     _ => return invalid("only a call that never returns diverges"),
                 };
                 let value = self.expression(value, scope)?;

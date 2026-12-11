@@ -1,6 +1,7 @@
 import { realpathSync } from 'node:fs';
 import { dirname, isAbsolute } from 'node:path';
 import ts from 'typescript';
+import { namedImportsOnly } from './host.mjs';
 import { isCompiledPackageFile } from './js-lane.mjs';
 import { allowlistedPackages, insideDirectory, splitPackage } from './package-resolution.mjs';
 
@@ -204,8 +205,9 @@ export function discoverModules(source, program, project, allowPackages, fail, c
         // A Node.js built-in module the host platform layer provides (src/host.mjs): its
         // functions lower to host operations where they are called.
         const clause = statement.importClause;
-        if (!clause?.isTypeOnly && (!clause?.namedBindings || clause.name || !ts.isNamedImports(clause.namedBindings)
-            || statement.attributes)) {
+        if (!clause?.isTypeOnly && statement.attributes) fail(statement, 'import attributes of a Node.js module are unsupported');
+        if (!clause?.isTypeOnly && namedImportsOnly(statement.moduleSpecifier.text)
+            && (!clause?.namedBindings || clause.name || !ts.isNamedImports(clause.namedBindings))) {
           fail(statement, `import named functions of ${statement.moduleSpecifier.text} (import { readFileSync } from 'node:fs')`);
         }
         continue;

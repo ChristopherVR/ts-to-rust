@@ -419,7 +419,8 @@ pub(crate) enum DynOp {
     Item,
 }
 
-/// `Date` operations, in UTC only.
+/// `Date` operations; the local-time ones read the host time zone
+/// (`native/src/host/localtime.rs`).
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq)]
 #[serde(rename_all = "lowercase")]
 pub(crate) enum DateOp {
@@ -456,6 +457,25 @@ pub(crate) enum DateOp {
     SetUtcSeconds,
     SetUtcMilliseconds,
     ToIsoString,
+    /// `new Date(year, month, ...)` in local time.
+    NewLocal,
+    GetFullYear,
+    GetMonth,
+    GetDate,
+    GetDay,
+    GetHours,
+    GetMinutes,
+    GetSeconds,
+    GetMilliseconds,
+    GetTimezoneOffset,
+    SetFullYear,
+    SetMonth,
+    SetDate,
+    SetHours,
+    SetMinutes,
+    SetSeconds,
+    SetMilliseconds,
+    ToDateString,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq)]

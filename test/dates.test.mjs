@@ -12,14 +12,10 @@ test('Date values in UTC match Node', async t => {
   await compareStrings(t, source, ['records', 'identity', 'fields', 'utc', 'setters', 'parse', 'iso', 'objects']);
 });
 
-test('Date operations that need the host time zone or locale fail at conversion', async t => {
+test('Date operations that name the time zone or depend on the locale fail at conversion', async t => {
   await rejects(t, [
-    ['local-time constructor', 'export function f(): number { return new Date(2020, 1, 2).getTime(); }',
-      /reads the host time zone/u],
-    ['local-time getter', 'export function f(d: Date): number { return d.getHours(); }', /depends on the host time zone/u],
-    ['local-time setter', 'export function f(d: Date): number { return d.setFullYear(2020); }', /depends on the host time zone/u],
-    ['toString', 'export function f(d: Date): string { return d.toString(); }', /depends on the host time zone/u],
-    ['locale formatting', 'export function f(d: Date): string { return d.toLocaleDateString(); }', /depends on the host time zone/u],
+    ['toString', 'export function f(d: Date): string { return d.toString(); }', /the time zone.s name, the locale/u],
+    ['locale formatting', 'export function f(d: Date): string { return d.toLocaleDateString(); }', /the time zone.s name, the locale/u],
     ['Date()', 'export function f(): string { return Date(); }', /returns the local time as a string/u],
     ['a comparison that may change its left side', 'function g(d: Date): Date { d.setTime(0); return d; }\n'
       + 'export function f(d: Date): boolean { return d < g(d); }', /right operand without side effects/u],
