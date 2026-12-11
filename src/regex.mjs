@@ -129,8 +129,9 @@ export function compileRegex(pattern, flags) {
   for (const flag of flags) {
     if (!'gimsuy'.includes(flag)) unsupported(`regular expression flag ${flag} is unsupported`);
   }
+  let compiled;
   try {
-    new RegExp(pattern, flags);
+    compiled = new RegExp(pattern, flags);
   } catch (error) {
     unsupported('invalid regular expression: ' + error.message);
   }
@@ -440,6 +441,9 @@ export function compileRegex(pattern, flags) {
     if (ignoreCase) unsupported('case-insensitive back references are unsupported');
   }
   return {
+    // `source` as V8 escapes it, in UTF-16 code units, and the flags in canonical order.
+    source: Array.from({ length: compiled.source.length }, (_, i) => compiled.source.charCodeAt(i)),
+    flags: compiled.flags,
     global: flags.includes('g'),
     sticky: flags.includes('y'),
     unicode,

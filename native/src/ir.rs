@@ -132,6 +132,9 @@ pub(crate) enum Mutation {
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 pub(crate) struct RegexProgram {
+    /// `source` as V8 escapes it, in UTF-16 code units, and the flags in canonical order.
+    pub source: Vec<u16>,
+    pub flags: String,
     pub global: bool,
     pub sticky: bool,
     pub unicode: bool,

@@ -454,23 +454,27 @@ impl<'m> Emitter<'m> {
         let used_regexes = emitter.used_regexes.take();
         for index in used_regexes {
             let program = &module.regexes[index];
-            let node = regex_node(&program.node, program.groups)?;
+            let node = regex_node(&program.node, program)?;
             let mut names = Vec::new();
             for (name, group) in &program.names {
                 identifier(name)?;
                 if *group == 0 || *group > program.groups {
                     return invalid("regex group name refers to a missing group");
                 }
-                names.push(format!("({name:?}, {group})"));
+                names.push(format!("(::std::string::String::from({name:?}), {group})"));
             }
+            if !program.flags.chars().all(|flag| "dgimsuy".contains(flag)) {
+                return invalid("unsupported regex flags");
+            }
+            let source: Vec<String> = program.source.iter().map(u16::to_string).collect();
             writeln!(
                 emitter.output.borrow_mut(),
-                "\nstatic __TSR_REGEX_{index}: self::__tsr_regex::Regex = self::__tsr_regex::Regex {{ global: {}, sticky: {}, unicode: {}, multiline: {}, extra_word: {}, groups: {}, names: &[{}], node: {node} }};",
+                "\nstatic __TSR_REGEX_{index}: ::std::sync::LazyLock<self::__tsr_regex::Regex> = ::std::sync::LazyLock::new(|| self::__tsr_regex::Regex {{ source: ::std::borrow::Cow::Borrowed(&[{}]), flags: ::std::borrow::Cow::Borrowed({:?}), global: {}, sticky: {}, unicode: {}, groups: {}, names: ::std::sync::Arc::from(::std::vec![{}]), node: {node} }});",
+                source.join(", "),
+                program.flags,
                 program.global,
                 program.sticky,
                 program.unicode,
-                program.multiline,
-                program.extra_word,
                 program.groups,
                 names.join(", ")
             )
@@ -4918,7 +4922,7 @@ impl<'m> Emitter<'m> {
                     return invalid("match property read requires a regex match");
                 }
                 if matches!(expr, Expr::MatchIndex { .. }) {
-                    (Scalar::F64, format!("{value}.index"))
+                    (Scalar::F64, format!("{value}.index()"))
                 } else {
                     (Scalar::F64, wrap(format!("{value}.length()")))
                 }
@@ -7440,13 +7444,20 @@ fn pushes(body: &[Stmt], name: &str) -> bool {
     })
 }
 
-/// A regex program node as a constant Rust expression, validated against the group count.
-fn regex_node(node: &crate::ir::RegexNode, groups: usize) -> Result<String> {
+/// A regex program node as a Rust expression, validated against the group count.
+fn regex_node(node: &crate::ir::RegexNode, program: &crate::ir::RegexProgram) -> Result<String> {
     use crate::ir::RegexNode as N;
+    let groups = program.groups;
+    let boxed = |node: &N| -> Result<String> {
+        Ok(format!(
+            "::std::boxed::Box::new({})",
+            regex_node(node, program)?
+        ))
+    };
     let list = |items: &[N]| -> Result<String> {
         Ok(items
             .iter()
-            .map(|item| regex_node(item, groups))
+            .map(|item| regex_node(item, program))
             .collect::<Result<Vec<_>>>()?
             .join(", "))
     };
@@ -7460,18 +7471,24 @@ fn regex_node(node: &crate::ir::RegexNode, groups: usize) -> Result<String> {
                 previous = Some(high);
             }
             let ranges: Vec<String> = ranges.iter().map(|(l, h)| format!("({l}, {h})")).collect();
-            format!("self::__tsr_regex::Node::Set(&[{}])", ranges.join(", "))
+            format!(
+                "self::__tsr_regex::Node::Set(::std::borrow::Cow::Borrowed(&[{}]))",
+                ranges.join(", ")
+            )
         }
-        N::Seq { items } => format!("self::__tsr_regex::Node::Seq(&[{}])", list(items)?),
-        N::Alt { items } => format!("self::__tsr_regex::Node::Alt(&[{}])", list(items)?),
+        N::Seq { items } => format!(
+            "self::__tsr_regex::Node::Seq(::std::vec![{}])",
+            list(items)?
+        ),
+        N::Alt { items } => format!(
+            "self::__tsr_regex::Node::Alt(::std::vec![{}])",
+            list(items)?
+        ),
         N::Group { index, body } => {
             if *index == 0 || *index > groups {
                 return invalid("regex group index out of range");
             }
-            format!(
-                "self::__tsr_regex::Node::Group({index}, &{})",
-                regex_node(body, groups)?
-            )
+            format!("self::__tsr_regex::Node::Group({index}, {})", boxed(body)?)
         }
         N::Repeat {
             min,
@@ -7486,26 +7503,31 @@ fn regex_node(node: &crate::ir::RegexNode, groups: usize) -> Result<String> {
                 return invalid("invalid regex repeat");
             }
             format!(
-                "self::__tsr_regex::Node::Repeat {{ min: {min}, max: {max}, greedy: {greedy}, first: {first}, count: {count}, body: &{} }}",
-                regex_node(body, groups)?
+                "self::__tsr_regex::Node::Repeat {{ min: {min}, max: {max}, greedy: {greedy}, first: {first}, count: {count}, body: {} }}",
+                boxed(body)?
             )
         }
-        N::Start => "self::__tsr_regex::Node::LineStart".to_owned(),
-        N::End => "self::__tsr_regex::Node::LineEnd".to_owned(),
-        N::Wordb { negate } => format!("self::__tsr_regex::Node::WordBoundary({negate})"),
+        N::Start => format!("self::__tsr_regex::Node::LineStart({})", program.multiline),
+        N::End => format!("self::__tsr_regex::Node::LineEnd({})", program.multiline),
+        N::Wordb { negate } => format!(
+            "self::__tsr_regex::Node::WordBoundary {{ negate: {negate}, extra: {} }}",
+            program.extra_word
+        ),
         N::Look {
             ahead,
             negate,
             body,
         } => format!(
-            "self::__tsr_regex::Node::Look {{ ahead: {ahead}, negate: {negate}, body: &{} }}",
-            regex_node(body, groups)?
+            "self::__tsr_regex::Node::Look {{ ahead: {ahead}, negate: {negate}, body: {} }}",
+            boxed(body)?
         ),
         N::Backref { index } => {
             if *index == 0 || *index > groups {
                 return invalid("regex back reference out of range");
             }
-            format!("self::__tsr_regex::Node::BackReference({index})")
+            format!(
+                "self::__tsr_regex::Node::BackReference {{ groups: ::std::vec![{index}], fold: ::core::option::Option::None }}"
+            )
         }
     })
 }
