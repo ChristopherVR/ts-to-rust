@@ -576,6 +576,7 @@ impl<'a> Effects<'a> {
             Expr::TextFromCodes { args, .. }
             | Expr::Extremum { args, .. }
             | Expr::MathCall { args, .. }
+            | Expr::DateCall { args, .. }
             | Expr::ArrayLiteral { items: args, .. }
             | Expr::ArrayConcat { parts: args, .. }
             | Expr::RecordLiteral { fields: args, .. } => self.expressions(args),

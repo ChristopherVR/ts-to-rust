@@ -7,8 +7,8 @@ use crate::CompileError;
 use crate::effects::fallible_functions;
 use crate::ir::RegexOp;
 use crate::ir::{
-    Assign, Binary, Callback, CallbackOp, ClosureParam, Encoding, Expr, Extremum, Field, Item,
-    MapChange, Math, MathCall, Module, NullishOp, Parameter, Scalar, Stmt, Unary, UnionOp,
+    Assign, Binary, Callback, CallbackOp, ClosureParam, DateOp, Encoding, Expr, Extremum, Field,
+    Item, MapChange, Math, MathCall, Module, NullishOp, Parameter, Scalar, Stmt, Unary, UnionOp,
 };
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
@@ -445,6 +445,15 @@ impl<'m> Emitter<'m> {
                 .output
                 .borrow_mut()
                 .push_str(include_str!("async_runtime.rs"));
+        }
+        if emitter.output.borrow().contains("self::__tsr_date::") {
+            if emitter.uses_global_name("__tsr_date") {
+                return invalid("module binding conflicts with the Date helper");
+            }
+            emitter
+                .output
+                .borrow_mut()
+                .push_str(include_str!("date.rs"));
         }
         if emitter.output.borrow().contains("self::__tsr_map::") {
             if emitter.uses_global_name("__tsr_map") {
@@ -1452,6 +1461,17 @@ impl<'m> Emitter<'m> {
                         | Expr::ArrayPop { .. }
                         | Expr::Diverge { .. }
                         | Expr::Js { .. }
+                        | Expr::DateCall {
+                            op: DateOp::SetTime
+                                | DateOp::SetUtcFullYear
+                                | DateOp::SetUtcMonth
+                                | DateOp::SetUtcDate
+                                | DateOp::SetUtcHours
+                                | DateOp::SetUtcMinutes
+                                | DateOp::SetUtcSeconds
+                                | DateOp::SetUtcMilliseconds,
+                            ..
+                        }
                 ) && !crate::effects::is_promise_expression(value)
                 {
                     return invalid("only calls can be statements");
@@ -3383,6 +3403,104 @@ impl<'m> Emitter<'m> {
         }
         text.push_str(&format!("{pad}}}"));
         Ok(text)
+    }
+
+    /// A `Date` operation of `native/src/date.rs`.
+    fn date_call(&self, op: DateOp, args: &[Expr], scope: &Scopes) -> Result<(Scalar, String)> {
+        use DateOp as D;
+        let numbers = |args: &[Expr]| -> Result<String> {
+            Ok(args
+                .iter()
+                .map(|arg| {
+                    self.expression(arg, scope)?
+                        .expect(Scalar::F64, "Date argument")
+                })
+                .collect::<Result<Vec<_>>>()?
+                .join(", "))
+        };
+        let arity = match op {
+            D::Now | D::New => 0..=0,
+            D::Utc => 0..=7,
+            D::Parse | D::NewTime | D::NewCopy | D::NewParse => 1..=1,
+            D::GetTime
+            | D::GetUtcFullYear
+            | D::GetUtcMonth
+            | D::GetUtcDate
+            | D::GetUtcDay
+            | D::GetUtcHours
+            | D::GetUtcMinutes
+            | D::GetUtcSeconds
+            | D::GetUtcMilliseconds
+            | D::ToIsoString => 1..=1,
+            D::SetTime | D::SetUtcDate | D::SetUtcMilliseconds => 2..=2,
+            D::SetUtcFullYear | D::SetUtcMinutes => 2..=4,
+            D::SetUtcMonth | D::SetUtcSeconds => 2..=3,
+            D::SetUtcHours => 2..=5,
+        };
+        if !arity.contains(&args.len()) {
+            return invalid(format!(
+                "wrong number of arguments for Date operation {op:?}"
+            ));
+        }
+        let module = "self::__tsr_date";
+        Ok(match op {
+            D::Now => (Scalar::F64, format!("{module}::now()")),
+            D::Utc => (Scalar::F64, format!("{module}::utc(&[{}])", numbers(args)?)),
+            D::Parse => (
+                Scalar::F64,
+                format!("{module}::parse({})", self.text_view(&args[0], scope)?),
+            ),
+            D::New => (Scalar::date(), format!("{module}::Date::current()")),
+            D::NewTime => (
+                Scalar::date(),
+                format!("{module}::Date::new({})", numbers(args)?),
+            ),
+            D::NewParse => (
+                Scalar::date(),
+                format!(
+                    "{module}::Date::parsed({})",
+                    self.text_view(&args[0], scope)?
+                ),
+            ),
+            _ => {
+                let (receiver, ty) = self.receiver(&args[0], scope)?;
+                if ty != Scalar::date() {
+                    return invalid(format!("Date operation {op:?} needs a Date, got {ty}"));
+                }
+                let (result, method) = match op {
+                    D::NewCopy => (Scalar::date(), "copy"),
+                    D::GetTime => (Scalar::F64, "time"),
+                    D::GetUtcFullYear => (Scalar::F64, "utc_full_year"),
+                    D::GetUtcMonth => (Scalar::F64, "utc_month"),
+                    D::GetUtcDate => (Scalar::F64, "utc_date"),
+                    D::GetUtcDay => (Scalar::F64, "utc_day"),
+                    D::GetUtcHours => (Scalar::F64, "utc_hours"),
+                    D::GetUtcMinutes => (Scalar::F64, "utc_minutes"),
+                    D::GetUtcSeconds => (Scalar::F64, "utc_seconds"),
+                    D::GetUtcMilliseconds => (Scalar::F64, "utc_milliseconds"),
+                    D::ToIsoString => (Scalar::Text, "to_iso_string"),
+                    D::SetTime => (Scalar::F64, "set_time"),
+                    D::SetUtcDate => (Scalar::F64, "set_utc_date"),
+                    D::SetUtcFullYear => (Scalar::F64, "set_utc_full_year"),
+                    D::SetUtcMonth => (Scalar::F64, "set_utc_month"),
+                    D::SetUtcHours => (Scalar::F64, "set_utc_hours"),
+                    D::SetUtcMinutes => (Scalar::F64, "set_utc_minutes"),
+                    D::SetUtcSeconds => (Scalar::F64, "set_utc_seconds"),
+                    D::SetUtcMilliseconds => (Scalar::F64, "set_utc_milliseconds"),
+                    _ => unreachable!("static Date operations are rendered above"),
+                };
+                let rest = numbers(&args[1..])?;
+                let rest = match op {
+                    D::SetUtcFullYear
+                    | D::SetUtcMonth
+                    | D::SetUtcHours
+                    | D::SetUtcMinutes
+                    | D::SetUtcSeconds => format!("&[{rest}]"),
+                    _ => rest,
+                };
+                (result, format!("{receiver}.{method}({rest})"))
+            }
+        })
     }
 
     /// A call of a Math function of `native/src/math_ops.rs` (computed as V8 does).
@@ -6189,6 +6307,7 @@ impl<'m> Emitter<'m> {
                 };
                 (Scalar::F64, rust)
             }
+            Expr::DateCall { op, args } => self.date_call(*op, args, scope)?,
             Expr::MathCall { name, args } => {
                 let args = args
                     .iter()

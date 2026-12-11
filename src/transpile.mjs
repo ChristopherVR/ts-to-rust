@@ -744,6 +744,8 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
     }
     if (type.flags & F.BigIntLike) return 'bigint';
     if (type.flags & F.ESSymbolLike) return 'symbol';
+    // A Date is an object with identity and a mutable time value: a shared handle.
+    if (bytes === 'Date' && type.symbol.declarations?.every(decl => isDefaultLibrary(decl.getSourceFile()))) return 'date';
     // Always `undefined` (a parameter only ever given `undefined`): Rust's `()`.
     if (type.flags === F.Undefined) return 'unit';
     // Always `null` (a field only ever holding `null`): also `()`, read as `null`.
@@ -1921,6 +1923,8 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
     }
     const js = interop.expression(node, locals);
     if (js) return js;
+    const date = dateExpression(node, locals);
+    if (date) return date;
     if (ts.isCallExpression(node)) {
       const lowered = classCall(node, locals);
       if (lowered) return lowered;
@@ -2498,7 +2502,7 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
           const type = valueType(checker.getTypeAtLocation(node));
           const value = expression(leftPart.right, locals);
           const inner = definedOf(value.type) ?? nullishOf(value.type);
-          if (type && objectOf(inner ?? value.type)) {
+          if (type && handleOf(inner ?? value.type)) {
             const otherwise = coerce(expression(node.right, locals), type, node.right);
             const unwrapped = !inner ? value.ir : nullishOf(value.type) ? { kind: 'unwrap', value: { kind: 'unwrap', value: value.ir } }
               : { kind: 'unwrap', value: value.ir };
@@ -2563,7 +2567,7 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
       if (strictEquality.has(operator) && (nullishOf(left.type) || nullishOf(right.type))) {
         // Both sides as `T | null | undefined`, which compares the empty values apart.
         const type = nullishOf(left.type) ? left.type : right.type;
-        if (!['f64', 'bool', 'text', 'symbol'].includes(nullishOf(type)) && !objectOf(nullishOf(type))) {
+        if (!['f64', 'bool', 'text', 'symbol'].includes(nullishOf(type)) && !handleOf(nullishOf(type))) {
           fail(node, 'unsupported operand types for ' + strictEquality.get(operator));
         }
         return { type: 'bool', ir: { kind: 'binary', op: strictEquality.get(operator),
@@ -2572,7 +2576,7 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
       if (strictEquality.has(operator)) {
         if ([left.type, right.type].includes('dataview')) fail(node, 'DataView identity is not supported');
         if (left.type === 'bytes' || right.type === 'bytes') fail(node, 'Uint8Array identity is not supported');
-        if (objectOf(left.type) && objectOf(right.type) && left.type !== right.type) {
+        if (handleOf(left.type) && handleOf(right.type) && left.type !== right.type) {
           // Object identity, one side possibly undefined.
           const type = definedOf(left.type) ? left.type : right.type;
           return { type: 'bool', ir: { kind: 'binary', op: strictEquality.get(operator),
@@ -2605,7 +2609,7 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
         }
       }
       // `a && b` of a pure object read that may be empty: `b` when `a` is set, else `a`'s empty value.
-      if (operator === K.AmpersandAmpersandToken && isPure(node.left) && objectOf(definedOf(left.type) ?? '')) {
+      if (operator === K.AmpersandAmpersandToken && isPure(node.left) && handleOf(definedOf(left.type) ?? '')) {
         const type = valueType(checker.getTypeAtLocation(node));
         if (type) {
           // An optional object is falsy only when empty, and holds one empty value (see valueType).
@@ -2616,7 +2620,7 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
         }
       }
       // The same for an object that may be `null` or `undefined`: a falsy `a` is either one.
-      if (operator === K.AmpersandAmpersandToken && isPure(node.left) && objectOf(nullishOf(left.type) ?? '')) {
+      if (operator === K.AmpersandAmpersandToken && isPure(node.left) && handleOf(nullishOf(left.type) ?? '')) {
         const type = valueType(checker.getTypeAtLocation(node));
         if (type && nullishOf(type)) {
           const test = condition(node.left, locals);
@@ -4450,6 +4454,85 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
     return undefined;
   }
 
+  // `Date` objects, in UTC only: local-time operations need the host time zone and fail.
+  const DATE_GETTERS = { getTime: 'gettime', valueOf: 'gettime', getUTCFullYear: 'getutcfullyear',
+    getUTCMonth: 'getutcmonth', getUTCDate: 'getutcdate', getUTCDay: 'getutcday', getUTCHours: 'getutchours',
+    getUTCMinutes: 'getutcminutes', getUTCSeconds: 'getutcseconds', getUTCMilliseconds: 'getutcmilliseconds',
+    toISOString: 'toisostring' };
+  // Setters with their most arguments.
+  const DATE_SETTERS = { setTime: ['settime', 1], setUTCFullYear: ['setutcfullyear', 3],
+    setUTCMonth: ['setutcmonth', 2], setUTCDate: ['setutcdate', 1], setUTCHours: ['setutchours', 4],
+    setUTCMinutes: ['setutcminutes', 3], setUTCSeconds: ['setutcseconds', 2],
+    setUTCMilliseconds: ['setutcmilliseconds', 1] };
+  const LOCAL_DATE = /^(get|set)(FullYear|Month|Date|Day|Hours|Minutes|Seconds|Milliseconds|Year)$|^getTimezoneOffset$|^to(String|DateString|TimeString|Locale\w*|UTCString|GMTString|JSON)$|^setYear$/u;
+  function dateExpression(node, locals) {
+    const isDateGlobal = target => ts.isIdentifier(target) && target.text === 'Date' && builtin(target);
+    const dateCall = (op, args) => ({ kind: 'datecall', op, args });
+    const numbers = (args, what) => args.map(arg => {
+      if (ts.isSpreadElement(arg)) fail(arg, what + ' takes no spread arguments');
+      const value = expression(arg, locals);
+      if (value.type !== 'f64') fail(arg, what + ' needs number arguments' + uncheckedHint(arg, definedOf(value.type) === 'f64'));
+      return value.ir;
+    });
+    if (ts.isNewExpression(node) && isDateGlobal(node.expression)) {
+      const args = node.arguments ?? [];
+      if (!args.length) return { type: 'date', ir: dateCall('new', []) };
+      if (args.length > 1) fail(node, 'new Date(year, month, ...) reads the host time zone (local time), which is unsupported; use new Date(Date.UTC(...))');
+      if (ts.isSpreadElement(args[0])) fail(args[0], 'new Date takes no spread arguments');
+      const value = expression(args[0], locals);
+      const op = { f64: 'newtime', date: 'newcopy', text: 'newparse' }[value.type];
+      if (!op) fail(args[0], 'new Date needs a number, a string or a Date');
+      return { type: 'date', ir: dateCall(op, [value.ir]) };
+    }
+    if (ts.isCallExpression(node) && isDateGlobal(node.expression)) fail(node, 'Date() returns the local time as a string, which is unsupported');
+    if (ts.isCallExpression(node) && ts.isPropertyAccessExpression(node.expression) && !q(node.expression)
+        && isDateGlobal(node.expression.expression)) {
+      const name = node.expression.name.text;
+      if (name === 'now' && !node.arguments.length) return { type: 'f64', ir: dateCall('now', []) };
+      if (name === 'UTC' && node.arguments.length <= 7) return { type: 'f64', ir: dateCall('utc', numbers(node.arguments, 'Date.UTC')) };
+      if (name === 'parse' && node.arguments.length === 1) {
+        const value = expression(node.arguments[0], locals);
+        if (value.type !== 'text') fail(node.arguments[0], 'Date.parse needs a string');
+        return { type: 'f64', ir: dateCall('parse', [value.ir]) };
+      }
+      fail(node, 'unsupported Date function: Date.' + name);
+    }
+    if (ts.isCallExpression(node) && ts.isPropertyAccessExpression(node.expression) && !q(node.expression)
+        && valueType(typeAt(node.expression.expression)) === 'date') {
+      const name = node.expression.name.text;
+      if (Object.hasOwn(DATE_GETTERS, name) && !node.arguments.length) {
+        const receiver = expression(node.expression.expression, locals);
+        return { type: name === 'toISOString' ? 'text' : 'f64', ir: dateCall(DATE_GETTERS[name], [receiver.ir]) };
+      }
+      if (Object.hasOwn(DATE_SETTERS, name) && node.arguments.length >= 1 && node.arguments.length <= DATE_SETTERS[name][1]) {
+        const receiver = expression(node.expression.expression, locals);
+        return { type: 'f64', ir: dateCall(DATE_SETTERS[name][0], [receiver.ir, ...numbers(node.arguments, name)]) };
+      }
+      if (LOCAL_DATE.test(name)) fail(node, `Date.prototype.${name} depends on the host time zone or locale, which is unsupported; use the UTC methods or toISOString`);
+      fail(node, 'unsupported Date method: ' + name);
+    }
+    if (ts.isBinaryExpression(node) && [K.LessThanToken, K.LessThanEqualsToken, K.GreaterThanToken,
+      K.GreaterThanEqualsToken].includes(node.operatorToken.kind)
+        && [node.left, node.right].some(side => valueType(typeAt(side)) === 'date')) {
+      // Each side converts to its time value after both are evaluated: the right side must not
+      // be able to change the left one.
+      const right = stripParens(node.right);
+      if (!isPure(right) && !(ts.isNewExpression(right) && isDateGlobal(right.expression)
+          && (right.arguments ?? []).every(isPure))) {
+        fail(node.right, 'comparing a Date needs a right operand without side effects');
+      }
+      const time = side => {
+        const value = expression(side, locals);
+        if (value.type === 'date') return { type: 'f64', ir: dateCall('gettime', [value.ir]) };
+        if (value.type !== 'f64') fail(side, 'a Date compares with a Date or a number');
+        return value;
+      };
+      const left = time(node.left);
+      return { type: 'bool', ir: { kind: 'binary', op: node.operatorToken.getText(), left: left.ir, right: time(node.right).ir } };
+    }
+    return undefined;
+  }
+
   function regexCall(node, locals) {
     const target = node.expression;
     if (!ts.isPropertyAccessExpression(target) || q(target)) return undefined;
@@ -5399,7 +5482,7 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
       // A call for its effect: a function returning nothing, or a result left unused.
       const call = expression(update, locals);
       if (call.ir.kind !== 'call' && call.ir.kind !== 'invoke' && call.ir.kind !== 'callfunc' && call.ir.kind !== 'mutate'
-          && call.ir.kind !== 'arraypop') {
+          && call.ir.kind !== 'arraypop' && !(call.ir.kind === 'datecall' && call.ir.op.startsWith('set'))) {
         fail(update, 'only calls to module functions can be statements');
       }
       // A call that never returns (it always throws): control does not continue.
@@ -6047,6 +6130,8 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
   // members dispatch through generated functions that test the object's class.
   function classOf(type) { return /^class<(.*)>$/u.exec(type ?? '')?.[1]; }
   function objectOf(type) { return classOf(definedOf(type) ?? type); }
+  // An object handle compared and tested as a whole: a class instance or a Date.
+  function handleOf(type) { return objectOf(type) || ((definedOf(type) ?? type) === 'date' ? 'date' : undefined); }
   function classType(info) { return `class<${info.root.name}>`; }
   function snake(text) {
     return text.replace(/^#/u, '').replace(/([a-z0-9])([A-Z])/gu, '$1_$2')

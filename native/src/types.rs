@@ -70,6 +70,8 @@ enum Def {
     /// A local shared between a function and the closures capturing it (`cell<T>`): reads
     /// and writes go through the shared cell, so every holder sees every change.
     Cell(Scalar),
+    /// A JavaScript `Date`: a shared handle to a mutable time value, compared by identity.
+    Date,
 }
 
 /// The element kind of an owned typed array.
@@ -259,6 +261,11 @@ impl Scalar {
     /// A JavaScript error value.
     pub(crate) fn error() -> Self {
         Self::intern(Def::Error)
+    }
+
+    /// A shared handle to a JavaScript `Date`.
+    pub(crate) fn date() -> Self {
+        Self::intern(Def::Date)
     }
 
     /// A handle to an object of a package kept as JavaScript.
@@ -612,6 +619,7 @@ impl Scalar {
             "symbol" => Self::symbol(),
             "error" => Self::error(),
             "jsobject" => Self::js_object(),
+            "date" => Self::date(),
             _ => {
                 let inner = |prefix: &str| {
                     text.strip_prefix(prefix)
@@ -728,6 +736,7 @@ impl fmt::Display for Scalar {
             Def::JsObject => f.write_str("self::__tsr_js::Object"),
             Def::Func(..) => write!(f, "self::__TsrFn{}", self.0),
             Def::Cell(value) => write!(f, "self::__tsr_cell::Cell<{value}>"),
+            Def::Date => f.write_str("self::__tsr_date::Date"),
         }
     }
 }

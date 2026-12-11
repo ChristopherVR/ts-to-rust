@@ -225,6 +225,45 @@ pub(crate) enum NonFinite {
     NegativeInfinity,
 }
 
+/// `Date` operations, in UTC only.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq)]
+#[serde(rename_all = "lowercase")]
+pub(crate) enum DateOp {
+    /// `Date.now()`.
+    Now,
+    /// `Date.UTC(...)` of up to seven numbers.
+    Utc,
+    /// `Date.parse(text)`.
+    Parse,
+    /// `new Date()`.
+    New,
+    /// `new Date(number)`.
+    NewTime,
+    /// `new Date(date)`.
+    NewCopy,
+    /// `new Date(text)`.
+    NewParse,
+    /// `getTime()` and `valueOf()`.
+    GetTime,
+    GetUtcFullYear,
+    GetUtcMonth,
+    GetUtcDate,
+    GetUtcDay,
+    GetUtcHours,
+    GetUtcMinutes,
+    GetUtcSeconds,
+    GetUtcMilliseconds,
+    SetTime,
+    SetUtcFullYear,
+    SetUtcMonth,
+    SetUtcDate,
+    SetUtcHours,
+    SetUtcMinutes,
+    SetUtcSeconds,
+    SetUtcMilliseconds,
+    ToIsoString,
+}
+
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq)]
 #[serde(rename_all = "lowercase")]
 pub(crate) enum NumberTest {
@@ -701,6 +740,11 @@ pub(crate) enum Expr {
     Void,
     /// `Symbol()`: a new symbol, unequal to every other.
     SymbolNew,
+    /// A `Date` operation (see `DateOp`); a method's receiver is the first argument.
+    DateCall {
+        op: DateOp,
+        args: Vec<Expr>,
+    },
     /// `items.map(callback)` and the other callback methods; `initial` is reduce's start value.
     ArrayCallback {
         op: CallbackOp,
