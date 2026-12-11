@@ -16,6 +16,12 @@ Packages are not part of this layer: they are compiled from source (see [Modules
 | Runtime | Provides | Crates |
 |---|---|---|
 | `__tsr_host_base64` | `atob`, `btoa` | none (std) |
+| `__tsr_host_uri` | `encodeURIComponent`, `encodeURI`, `decodeURIComponent`, `decodeURI` | none (std) |
+| `__tsr_host_encoding` | `TextDecoder` for labels computed at run time and the single-byte encodings | none (std) |
+| `__tsr_host_time` | `performance.now()` | none (std) |
+| `__tsr_host_abort` | `AbortController`, `AbortSignal` | none (std) |
+| `__tsr_host_fs` | `node:fs`, `node:fs/promises` | none (std) |
+| `__tsr_async` (the event loop) | timer ids, `setInterval`, `clearTimeout`, `clearInterval` | none (std) |
 | `__tsr_host_buffer` | `new Uint8Array(buffer, offset, length)` of an `ArrayBuffer` result | none (std) |
 | `__tsr_host_crypto`, random part | `crypto.getRandomValues`, `crypto.randomUUID` | `getrandom = "=0.3.4"` |
 | `__tsr_host_crypto`, subtle part | `crypto.subtle` | `sha1 = "=0.10.7"`, `sha2 = "=0.10.9"`, `hmac = "=0.12.1"`, `aes = "=0.8.4"`, `cbc = "=0.1.2"` (feature `alloc`) |
@@ -43,6 +49,55 @@ Host tasks run in the order their operations started, before the virtual clock m
 - `InvalidCharacterError: The string to be decoded is not correctly encoded.` when one character is left over.
 
 The decision order matches Node.js (simdutf) on 200,000 random inputs. A `catch` sees the error's `name` and `message`; `instanceof DOMException` is not supported.
+
+## URI coding
+
+`encodeURIComponent`, `encodeURI`, `decodeURIComponent` and `decodeURI` of strings are ECMAScript's Encode and Decode over UTF-16 code units. `encodeURI` keeps `;/?:@&=+$,#` and `decodeURI` leaves their escapes escaped. A lone surrogate, a `%` without two hexadecimal digits, and escapes that are not one well-formed UTF-8 sequence (a stray continuation byte, an overlong form, a surrogate, a code point above U+10FFFF, a truncated sequence) throw `URIError: URI malformed`, as V8 does; `instanceof URIError` holds. The results match Node.js on randomized inputs built from every edge case.
+
+## `TextDecoder`
+
+Decoders whose label and options are literals are configured at compile time (see [Bytes and binary data](bytes.md#textdecoder)); the host layer adds:
+
+- **Every WHATWG label**, matched as Node.js matches it: exactly, or after lowercasing and trimming ASCII whitespace (`' Latin1\n'` is `windows-1252`). The table is Node.js's own.
+- **The single-byte encodings** (`windows-1250` to `windows-1258`, `windows-874`, the `iso-8859-*` family, `koi8-r`, `koi8-u`, `ibm866`, `macintosh`, `x-mac-cyrillic`, `x-user-defined`), decoded by WHATWG's index tables, which Node.js uses too. Note that `latin1`, `ascii` and `iso-8859-1` are all `windows-1252`. A byte the encoding does not map is U+FFFD, or with `fatal` a `TypeError: The encoded data was not valid for encoding <name>`. Node.js caches one fatal decoder for `iso-8859-8` and `iso-8859-8-i`, so its error names whichever of the two was made first in the process; compiled code does the same.
+- **Decoders as values**: `new TextDecoder(label, { fatal, ignoreBOM })` with a label computed at run time (`` `windows-${page}` ``) and options that are expressions, stored in locals, fields, maps and returned. An unknown label (or `replacement`, `hz-gb-2312`, `iso-2022-kr`) throws `RangeError: The "<label>" encoding is not supported` at construction; `decoder.decode(bytes)`, `decoder.encoding`, `decoder.fatal` and `decoder.ignoreBOM` read it.
+
+Node.js decodes the multi-byte legacy encodings (Shift_JIS, EUC-JP, ISO-2022-JP, GBK, gb18030, Big5, EUC-KR) with ICU, whose error handling is not WHATWG's, so they are not provided: a literal label naming one fails at conversion, and a decoder made at run time for one panics (`TextDecoder: the shift_jis encoding is not supported by compiled code`) rather than decode differently. Streaming (`decode(bytes, { stream: true })`) fails at conversion.
+
+## Timers and `performance.now()`
+
+`setTimeout(callback, delay)` and `setInterval(callback, delay)` return the timer's id (a number; Node.js returns a `Timeout` object, which is truthy and converts to a number the same way) and can be used as values: stored in locals, fields and optional fields. `clearTimeout(id)` and `clearInterval(id)` remove either kind (as in Node.js); an id of `undefined` or of no pending timer does nothing. An interval runs a copy of its callback each time (its captures cannot change, see [Captures](async.md#captures)) and is scheduled again after the callback returns unless the callback cleared it, as Node.js does. Timers run on the event loop's virtual clock (see [Timers](async.md#timers)).
+
+`performance.now()` is the milliseconds since the program first read it, from the monotonic clock, plus the virtual time the event loop's timers skipped: waiting 100 ms on a timer advances it by at least 100 ms, as in Node.js. Its value is never folded at compile time.
+
+Not supported (failing at conversion): extra timer arguments, `setImmediate`, `timer.unref()` and other `Timeout` methods, a resolve function passed directly as the callback (`setTimeout(resolve, ms)`; write `() => resolve()`), and `typeof` of a timer id (`'object'` in Node.js; compiled code types it as the declared `number`).
+
+## `AbortController` and `AbortSignal`
+
+`new AbortController()`, `controller.signal`, `controller.abort()`, `signal.aborted`, `signal.throwIfAborted()`, `AbortSignal.abort()` and `AbortSignal.timeout(ms)`. Controllers and signals are shared handles (`controller.signal` is the same signal each time), also as optional parameters (`signal?.aborted`, `signal?.throwIfAborted()`). `abort()` keeps the first reason; `throwIfAborted()` throws Node.js's `AbortError: This operation was aborted`, or for a timeout signal `TimeoutError: The operation was aborted due to timeout`. The timeout runs on the event loop's virtual clock and, like Node.js's unref'd timer, does not keep the program running.
+
+`new DOMException(message, name)` with a literal name is an error value: it can be thrown and rejected with, and a `catch` sees its `name` and `message` (`instanceof DOMException` is not supported).
+
+Not supported (failing at conversion): `abort(reason)`, `signal.reason`, `AbortSignal.any`, `addEventListener`/`removeEventListener` and `onabort`.
+
+## Node.js file system: `node:fs` and `node:fs/promises`
+
+Named imports of these functions (also from `fs` and `fs/promises`):
+
+| Function | Notes |
+|---|---|
+| `readFileSync(path)`, `readFile(path)` | The file's bytes, a `Uint8Array`. |
+| `readFileSync(path, encoding)`, `readFile(path, encoding)` | `encoding` is the literal `'utf8'`, `'utf-8'` or `'latin1'` (or `{ encoding }`): malformed UTF-8 reads as U+FFFD, and a byte order mark is kept, as in Node.js. |
+| `writeFileSync(path, data)`, `writeFile(path, data)` | A string is written as UTF-8 (a lone surrogate as U+FFFD); a `Uint8Array` as is. |
+| `existsSync(path)` | Never throws. |
+| `readdirSync(path)`, `readdir(path)` | Entry names, sorted on POSIX systems as libuv sorts them and in the file system's order on Windows, as Node.js lists them. |
+| `mkdirSync(path, { recursive })`, `mkdir(path, { recursive })` | The result (the first directory made) is not available. |
+
+A program without `@types/node` sees the compiler's own declarations of exactly these functions (`src/host-node.d.ts`), so anything else is a type error; with `@types/node`, other functions and forms fail at conversion. Paths are strings (a lone surrogate becomes U+FFFD, as Node.js converts it); a path with a null byte panics.
+
+Errors are Node.js's `Error`s with its messages: `ENOENT: no such file or directory, open '<path>'`, `EISDIR: illegal operation on a directory, read`, `ENOTDIR: not a directory, scandir '<path>'`, `EEXIST: file already exists, mkdir '<path>'`, and the `EACCES`, `EPERM`, `ENOTEMPTY`, `EBUSY` and `ENAMETOOLONG` ones. On Windows the message names the absolute path, as Node.js's does. An operating-system error without a libuv code here panics rather than report differently; `error.code`, `errno` and `syscall` are not available.
+
+The `node:fs/promises` functions run their work on a thread of their own and settle in a [host task](#async-operations-and-the-event-loop), after the current job's microtasks, in the order they started. (In Node.js, concurrent operations can finish in either order, and a long one can race a timer that is already due.)
 
 ## `structuredClone`
 
@@ -90,4 +145,9 @@ Everything not listed above fails at conversion, among them:
 - Web Crypto: AES-GCM, AES-CTR, AES-KW, PBKDF2, HKDF, RSA, ECDSA, Ed25519, `generateKey`, `deriveBits`, `deriveKey`, `exportKey`, `wrapKey`, formats other than `'raw'`, `CryptoKey` properties (`algorithm`, `usages`, ...), and algorithm parameters computed at run time;
 - `getRandomValues` of float arrays, `BigInt64Array`s or arrays that are neither fresh nor a changeable local;
 - `structuredClone` with options, and of the values listed above;
-- `fetch`, `Request`/`Response`, `Blob`, streams (`ReadableStream`, `DecompressionStream`, `CompressionStream`), workers, `OffscreenCanvas`, `setInterval`/`clearTimeout`, `performance.now`, Node.js built-in modules (`node:fs`, `node:zlib`, `node:crypto`, ...) and the DOM.
+- `TextDecoder` for the multi-byte legacy encodings and streaming decode (see [`TextDecoder`](#textdecoder));
+- `fetch`, `Request`/`Response`, `Blob`, streams (`ReadableStream`, `DecompressionStream`, `CompressionStream`), workers, `OffscreenCanvas`, `setImmediate`, other `performance` members, the DOM, and Node.js built-in modules other than the `node:fs` functions above (`node:path`, `node:url`, `node:zlib`, `node:crypto`, `Buffer`, ...).
+
+### Compression
+
+`CompressionStream`, `DecompressionStream` and `node:zlib` fail at conversion. Node.js compresses with its bundled zlib, Chromium's fork, whose output depends on its own hashing and on the processor (it uses CRC32C hashing where the processor has it), so no Rust crate reproduces Node.js's bytes: on 660 inputs (levels 0 to 9, sizes up to 300 KB), zlib-rs 0.6.9 produced Node.js's exact bytes for 419 and stock zlib 1.3.1 (through `libz-sys`) for 406. Byte-identical compression needs Chromium's zlib itself. Decompression is exact in principle (its output is defined by the input) but needs the streams API; packages that compress in JavaScript (such as `fflate`) compile from source instead.

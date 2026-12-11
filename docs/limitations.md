@@ -17,7 +17,7 @@ The compiler's contract is that a converted program behaves as it does in Node.j
 | Functions, closures, owned function values, generics, rest parameters | Supported |
 | Classes, inheritance, accessors, `Error` subclasses | Supported (no generic classes, decorators or mixins; reference cycles leak for now) |
 | `throw`, `try`/`catch`/`finally` | Supported |
-| `async`/`await`, promises, `setTimeout`, `queueMicrotask` | Supported with Node's job order (no async generators, `for await`, `setInterval`) |
+| `async`/`await`, promises, `setTimeout`, `setInterval`, `queueMicrotask` | Supported with Node's job order (no async generators, `for await`) |
 | `Date` | UTC semantics and ISO parsing; local time fails at conversion |
 | Modules, path aliases, package exports, import cycles | Supported (no default imports/exports, no dynamic `import()`) |
 | TypeScript packages from source (`--package-source`) | Supported; packages cannot yet import other packages |

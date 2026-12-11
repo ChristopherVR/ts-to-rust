@@ -8,7 +8,7 @@ Async functions, async methods and async arrows passed as callbacks compile to R
 
 ## Event loop
 
-A thread-local loop with a microtask queue (promise jobs, `queueMicrotask`), a timer queue (`setTimeout`) and a queue of [host tasks](#host-tasks) (completions of host operations such as `crypto.subtle.digest`). It runs every microtask before the next timer or host task, as Node.js does.
+A thread-local loop with a microtask queue (promise jobs, `queueMicrotask`), a timer queue (`setTimeout`, `setInterval`) and a queue of [host tasks](#host-tasks) (completions of host operations such as `crypto.subtle.digest`). It runs every microtask before the next timer or host task, as Node.js does.
 
 ## Promises
 
@@ -45,7 +45,7 @@ Host operations ([Host APIs](host-apis.md), such as `crypto.subtle.digest`) comp
 These end the program as Node.js's default does:
 
 - a promise rejected without a handler after the microtasks drain panics with `Uncaught (in promise) <error>`;
-- a `setTimeout` or `queueMicrotask` callback that throws panics with `Uncaught <error>`;
+- a `setTimeout`, `setInterval` or `queueMicrotask` callback that throws panics with `Uncaught <error>`;
 - a panic in async code (a failed non-null assertion and the like) also ends the program rather than rejecting.
 
 ## Built-ins
@@ -53,7 +53,7 @@ These end the program as Node.js's default does:
 - `new Promise((resolve, reject) => ..)`: the executor runs at once; a throw in it rejects. `resolve` and `reject` are called, or `resolve` is passed as the callback of `setTimeout` or `queueMicrotask` (`new Promise<void>(resolve => setTimeout(resolve, ms))`). JavaScript then calls it without an argument, so this needs a `Promise<void>`; `reject` passed that way (a rejection with `undefined`) fails at conversion. `await new Promise(resolve => setTimeout(resolve, ms));` as a statement, which the checker types `Promise<unknown>`, is a `Promise<void>` when the executor never passes `resolve` a value.
 - `Promise.resolve`/`Promise.reject`, `.then`/`.catch`/`.finally`.
 - `Promise.all` (over arrays, `map` results and tuples of different types), `Promise.race`, `Promise.any` (rejecting with `AggregateError: All promises were rejected`).
-- `queueMicrotask` and `setTimeout(callback, delay)` as statements.
+- `queueMicrotask(callback)` as a statement; `setTimeout(callback, delay)` and `setInterval(callback, delay)`, which return the timer's id, and `clearTimeout`/`clearInterval` (see [Timers](host-apis.md#timers-and-performance-now)).
 
 Rejection reasons are `new Error(..)` (and the other built-in errors), caught errors and objects of classes extending `Error`; a rejection callback's parameter is a caught error.
 
@@ -68,4 +68,4 @@ Async arrows and promise callbacks run later, so they own copies of the locals t
 
 ## Not supported
 
-Failing at conversion: async generators and `for await`; awaiting, returning or resolving with thenables that are not native promises; `Promise.allSettled`; async function values other than callbacks; `setInterval`, `clearTimeout`, `setImmediate` and `process.nextTick`; and the host APIs the [host platform layer](host-apis.md) does not provide yet (`fetch`, workers, `DecompressionStream`/`CompressionStream`, streams and the like).
+Failing at conversion: async generators and `for await`; awaiting, returning or resolving with thenables that are not native promises; `Promise.allSettled`; async function values other than callbacks; `setImmediate` and `process.nextTick`; and the host APIs the [host platform layer](host-apis.md) does not provide yet (`fetch`, workers, `DecompressionStream`/`CompressionStream`, streams and the like).

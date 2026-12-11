@@ -75,7 +75,7 @@ In a module with a `try` statement, `DataView` range errors are catchable, with 
 
 ### `TextDecoder`
 
-One-shot built-in `TextDecoder.decode(bytes)` supports replacement and fatal UTF-8, UTF-16LE and UTF-16BE with literal constructor options and optional BOM preservation.
+One-shot built-in `TextDecoder.decode(bytes)` supports replacement and fatal UTF-8, UTF-16LE and UTF-16BE with literal constructor options and optional BOM preservation. Every other WHATWG label, the single-byte legacy encodings (`windows-1252`, `latin1`, `iso-8859-2`, ...), labels computed at run time and decoders stored as values come from the [host platform layer](host-apis.md#textdecoder).
 
 - Its input is a `Uint8Array` parameter, window or owned value (such as `Uint8Array.from(...)`).
 - Construct the decoder inline or bind it at module scope with a private `const`.
