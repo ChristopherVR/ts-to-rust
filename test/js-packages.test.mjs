@@ -1554,6 +1554,29 @@ test('updates of fields that may be undefined match JavaScript', async t => {
   } }], "import { run } from 'counter';\nexport function main(): string { return run('ab\\ncd\\n\\nxyz', true) + ',' + run('ab\\nc', false) + ',' + run('', true); }\n", ['--compile-package', 'counter']);
 });
 
+// `s.match(re)` of a regular expression known at compile time without the `g` flag is
+// `re.exec(s)`: its result is an exec array (with `index`).
+test('string match with a non-global regular expression matches JavaScript', async t => {
+  await matchesNode(t, [{ matching: {
+    'package.json': JSON.stringify({ name: 'matching', version: '1.0.0', main: 'index.js', types: 'index.d.ts' }),
+    'index.d.ts': 'export declare function run(text: string): string;\n',
+    'grammar.js': "'use strict';\nexports.PI = /^<\\?([a-z]+)/;\n",
+    'index.js': [
+      "'use strict';",
+      "var g = require('./grammar');",
+      'var RANGE = /(\\d+)-(\\d+)/;',
+      'function run(text) {',
+      '\tvar m = text.match(RANGE);',
+      '\tvar pi = text.substring(1).match(g.PI);',
+      "\tvar head = pi ? pi[1] + '@' + pi.index : '-';",
+      "\tif (!m) return 'none ' + text + ' ' + head;",
+      "\treturn m[1] + '+' + m[2] + '@' + m.index + ' ' + head;",
+      '}',
+      'exports.run = run;',
+    ].join('\n'),
+  } }], "import { run } from 'matching';\nexport function main(): string { return run('x<?xml 10-20 here') + ',' + run('Hello') + ',' + run('42'); }\n", ['--compile-package', 'matching']);
+});
+
 // A property every class sets to its own constant tells the classes apart: comparing it
 // narrows to the matching classes (`item.kind === LEAF` also tests `instanceof`, and a guard
 // function testing it is a type predicate). Calls of function values drop arguments no

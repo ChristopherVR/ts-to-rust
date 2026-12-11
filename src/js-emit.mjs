@@ -1624,6 +1624,22 @@ export function emitPackage(model, types, rootNames, { errors, memberNames, extr
           edits.push({ pos: node.operand.end, end: node.operand.end, text: update, after: true });
         } else edits.push({ pos: node.operand.end, end: node.end, text: update });
       }
+      // `s.match(re)` of a regular expression known at compile time without the `g` flag is
+      // `re.exec(s)` (String.prototype.match then runs RegExpExec): its result is an exec
+      // array. `re` is a name or property path whose value folds (no read in it can run code
+      // or change), so evaluating it before `s` changes nothing.
+      if (ts.isCallExpression(node) && ts.isPropertyAccessExpression(node.expression) && node.expression.name.text === 'match'
+          && !node.expression.questionDotToken && node.arguments.length === 1) {
+        const pattern = strip(node.arguments[0]);
+        const path = expression => ts.isIdentifier(expression) || ts.isPropertyAccessExpression(expression) && !expression.questionDotToken && path(strip(expression.expression));
+        if (path(pattern)) {
+          const values = foldValues(pattern);
+          if (!values.error && values.length && values.every(({ value }) => value instanceof RegExp && !value.global)) {
+            edits.push({ pos: node.getStart(source), end: node.expression.expression.getStart(source), text: `${pattern.getText(source)}.exec(` });
+            edits.push({ pos: node.expression.expression.end, end: node.end, text: ')' });
+          }
+        }
+      }
       // A dictionary read of a key an own-key test just proved present.
       if (ts.isElementAccessExpression(node) && !isAssignmentTarget(node) && types.isPresentRead(node, env.s)) {
         edits.push({ pos: node.end, end: node.end, text: '!', after: true });
