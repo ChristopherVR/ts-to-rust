@@ -27,6 +27,7 @@ export const EXAMPLES = {
   inventory: { entry: 'ts/inventory.ts', output: 'generated/inventory.rs', args: [] },
   'async-pipeline': { entry: 'ts/pipeline.ts', output: 'generated/pipeline.rs', args: [] },
   'xml-build': { entry: 'ts/package-parts.ts', output: 'generated/package_parts.rs', flags: ['--compile-package', '@xmldom/xmldom'], args: [] },
+  parallel: { entry: 'ts/mandelbrot.ts', output: 'generated/mandelbrot.rs', args: [] },
 };
 
 function run(command, args, options = {}) {
