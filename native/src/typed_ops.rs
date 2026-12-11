@@ -10,6 +10,39 @@ mod __tsr_typed_ops {
     }
 
     // @end-helper
+    // @helper typed_i8
+    /// ECMAScript ToInt8: the integer part modulo 2^8, reinterpreted as signed.
+    pub(super) fn to_i8(value: f64) -> i8 {
+        if value.is_finite() {
+            value.trunc().rem_euclid(256.0) as u8 as i8
+        } else {
+            0
+        }
+    }
+
+    // @end-helper
+    // @helper typed_u16
+    /// ECMAScript ToUint16: the integer part modulo 2^16 (NaN and infinities are 0).
+    pub(super) fn to_u16(value: f64) -> u16 {
+        if value.is_finite() {
+            value.trunc().rem_euclid(65_536.0) as u16
+        } else {
+            0
+        }
+    }
+
+    // @end-helper
+    // @helper typed_i16
+    /// ECMAScript ToInt16: ToUint16 reinterpreted as a signed 16-bit integer.
+    pub(super) fn to_i16(value: f64) -> i16 {
+        if value.is_finite() {
+            value.trunc().rem_euclid(65_536.0) as u16 as i16
+        } else {
+            0
+        }
+    }
+
+    // @end-helper
     // @helper typed_u32
     /// ECMAScript ToUint32: the integer part modulo 2^32 (NaN and infinities are 0).
     pub(super) fn to_u32(value: f64) -> u32 {

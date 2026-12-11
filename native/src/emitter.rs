@@ -3913,6 +3913,9 @@ impl<'m> Emitter<'m> {
     fn typed_conversion(&self, kind: crate::types::Typed, value: &str) -> String {
         let (fragment, method) = match kind {
             crate::types::Typed::U8 | crate::types::Typed::View => ("typed_u8", "to_u8"),
+            crate::types::Typed::I8 => ("typed_i8", "to_i8"),
+            crate::types::Typed::U16 => ("typed_u16", "to_u16"),
+            crate::types::Typed::I16 => ("typed_i16", "to_i16"),
             crate::types::Typed::U32 => ("typed_u32", "to_u32"),
             crate::types::Typed::I32 => ("typed_i32", "to_i32"),
         };
@@ -6778,13 +6781,13 @@ fn is_fresh(value: &Expr) -> bool {
     if let Expr::ByteFallback { left, right } = value {
         return is_fresh(left) && is_fresh(right);
     }
-    matches!(
-        value,
-        Expr::Copy { .. }
     // `c ? a : b` of two fresh values is one of them.
     if let Expr::Conditional { yes, no, .. } = value {
         return is_fresh(yes) && is_fresh(no);
     }
+    matches!(
+        value,
+        Expr::Copy { .. }
             | Expr::ArrayFill { .. }
             | Expr::ArrayRange { .. }
             | Expr::ArrayCallback { .. }
@@ -6813,11 +6816,11 @@ fn is_fresh(value: &Expr) -> bool {
             | Expr::TextEncode { .. }
             | Expr::BufferView { .. }
             | Expr::Await { fresh: true, .. }
+            // A call that never returns gives no value at all.
+            | Expr::Diverge { .. }
     )
 }
 
-            // A call that never returns gives no value at all.
-            | Expr::Diverge { .. }
 /// Whether every path through the body's last statement returns, through if/else only.
 fn returns_in_tail(body: &[Stmt]) -> bool {
     match body.last() {

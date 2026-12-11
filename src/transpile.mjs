@@ -56,13 +56,14 @@ const mapOf = type => /^map<(f64|bool|text),(.*)>$/u.exec(type ?? '')?.slice(1);
 const setOf = type => /^set<(f64|bool|text)>$/u.exec(type ?? '')?.[1];
 const keyOf = type => mapOf(type)?.[0] ?? setOf(type);
 const COLLECTIONS = new Set(['Map', 'ReadonlyMap', 'Set', 'ReadonlySet']);
-// `typed<u8>`, `typed<u32>`, `typed<i32>`: owned typed arrays (a Rust `Vec`); `typed<view>`: the
+// `typed<u8>`, `typed<i8>`, `typed<u16>`, `typed<i16>`, `typed<u32>`, `typed<i32>`: owned typed arrays (a Rust `Vec`); `typed<view>`: the
 // owned bytes of a DataView over its own whole buffer. A borrowed Uint8Array is `bytes`.
-const typedOf = type => /^typed<(u8|u32|i32|view)>$/u.exec(type ?? '')?.[1];
-const TYPED_ARRAYS = new Map([['Uint8Array', 'u8'], ['Uint32Array', 'u32'], ['Int32Array', 'i32']]);
+const typedOf = type => /^typed<(u8|i8|u16|i16|u32|i32|view)>$/u.exec(type ?? '')?.[1];
+const TYPED_ARRAYS = new Map([['Uint8Array', 'u8'], ['Int8Array', 'i8'], ['Uint16Array', 'u16'], ['Int16Array', 'i16'],
+  ['Uint32Array', 'u32'], ['Int32Array', 'i32']]);
 const isCollection = type => Boolean(elementOf(type) || dictOf(type) || keyOf(type) || typedOf(type));
 // An owned typed array with numeric elements (not a DataView's bytes).
-const numericTyped = type => ['u8', 'u32', 'i32'].includes(typedOf(type));
+const numericTyped = type => ['u8', 'i8', 'u16', 'i16', 'u32', 'i32'].includes(typedOf(type));
 // A dictionary read: a missing key and a stored `undefined` are both `undefined`.
 const dictRead = type => definedOf(dictOf(type)) || nullishOf(dictOf(type)) ? dictOf(type) : optionalOf(dictOf(type));
 // An array index read: a missing element and a stored `undefined` are both `undefined`.
@@ -1271,7 +1272,6 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
     return name;
   }
 
-  // Whether a checked type admits `undefined` or `null`.
   // Why a function type has no compiler type: its first parameter or result without one.
   function unsupportedSignature(type, depth) {
     const signatures = type.getCallSignatures();
@@ -1297,6 +1297,7 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
     return '';
   }
 
+  // Whether a checked type admits `undefined` or `null`.
   function mayBeEmpty(type) {
     const empty = ts.TypeFlags.Undefined | ts.TypeFlags.Null;
     return Boolean(type.flags & empty) || (type.isUnion() && type.types.some(part => part.flags & empty));
@@ -5057,6 +5058,15 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
         && ts.isIdentifier(stripParens(node.expression).expression)) {
       found.push(stripParens(node.expression).expression);
     }
+    if ((ts.isPrefixUnaryExpression(node) || ts.isPostfixUnaryExpression(node))
+        && (node.operator === K.PlusPlusToken || node.operator === K.MinusMinusToken)) {
+      // `items[i]++`
+      let operand = node.operand;
+      while (ts.isParenthesizedExpression(operand) || ts.isNonNullExpression(operand)) operand = operand.expression;
+      if (ts.isElementAccessExpression(operand) && ts.isIdentifier(stripParens(operand.expression))) {
+        found.push(stripParens(operand.expression));
+      }
+    }
     const typed = typedMutation(node);
     if (typed && ts.isIdentifier(typed)) found.push(typed);
     const view = viewWrite(node);
@@ -5589,7 +5599,12 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
     if ((ts.isPrefixUnaryExpression(update) || ts.isPostfixUnaryExpression(update))
         && (update.operator === K.PlusPlusToken || update.operator === K.MinusMinusToken)) {
       let operand = update.operand;
-      while (ts.isParenthesizedExpression(operand)) operand = operand.expression;
+      while (ts.isParenthesizedExpression(operand) || ts.isNonNullExpression(operand)) operand = operand.expression;
+      if (ts.isElementAccessExpression(operand) && !q(operand)) {
+        // `items[i]++` as a statement is `items[i] += 1` (a number element; a missing one is NaN).
+        const changed = elementWrite(operand, update.operator === K.PlusPlusToken ? '+=' : '-=', undefined, locals);
+        if (changed) return changed;
+      }
       const local = ts.isIdentifier(operand) && locals.get(checker.getSymbolAtLocation(operand));
       if (local?.cell && local.type === 'f64') {
         const cell = { kind: 'variable', name: local.name };
@@ -5707,7 +5722,8 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
     return { local, symbol };
   }
 
-  // `items[i] = value` and `items[i] op= value` on a local array or typed array.
+  // `items[i] = value` and `items[i] op= value` on a local array or typed array; without `right`,
+  // `items[i]++` or `items[i]--` (`op` is `+=` or `-=`).
   function elementWrite(left, op, right, locals) {
     const receiver = stripParens(left.expression);
     const symbol = ts.isIdentifier(receiver) && checker.getSymbolAtLocation(receiver);
@@ -5726,7 +5742,7 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
       fail(left, 'an array element write inside a try block with a catch clause is unsupported');
     }
     if (checker.isTupleType(checker.getNonNullableType(typeAt(left.expression)))) fail(left, 'tuple elements cannot change');
-    for (const part of [left.argumentExpression, right]) {
+    for (const part of [left.argumentExpression, right].filter(Boolean)) {
       (function scan(node) {
         if (ts.isIdentifier(node) && checker.getSymbolAtLocation(node) === symbol && isWriteSite(node, local)) {
           fail(node, 'the array an element write changes cannot also change in its index or value');
@@ -5734,7 +5750,8 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
         ts.forEachChild(node, scan);
       })(part);
     }
-    const value = coerce(owned(expression(right, locals), right), element, right);
+    // An increment or decrement (no right side) adds or subtracts one.
+    const value = right ? coerce(owned(expression(right, locals), right), element, right) : { kind: 'literal', type: 'f64', value: '1' };
     return [{ kind: typed ? 'typedset' : 'arrayset', name: local.name, index: index.ir, op, value }];
   }
 
@@ -8111,7 +8128,8 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
     }
     const kind = numericTyped(type) && typedOf(type);
     if (kind) {
-      const expected = { u8: '[object Uint8Array]', u32: '[object Uint32Array]', i32: '[object Int32Array]' }[kind];
+      const expected = { u8: '[object Uint8Array]', i8: '[object Int8Array]', u16: '[object Uint16Array]',
+        i16: '[object Int16Array]', u32: '[object Uint32Array]', i32: '[object Int32Array]' }[kind];
       if (tag !== expected || value.byteOffset !== 0 || value.byteLength !== value.buffer.byteLength) return undefined;
       const numbers = materialize(Array.from(value), arrayOf('f64'), node, depth + 1);
       return numbers && { kind: 'typednew', type, source: numbers };

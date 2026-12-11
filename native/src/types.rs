@@ -78,6 +78,9 @@ enum Def {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum Typed {
     U8,
+    I8,
+    U16,
+    I16,
     U32,
     I32,
     /// The bytes a `DataView` covers (all of its own buffer).
@@ -89,6 +92,9 @@ impl Typed {
     pub(crate) fn rust(self) -> &'static str {
         match self {
             Self::U8 | Self::View => "u8",
+            Self::I8 => "i8",
+            Self::U16 => "u16",
+            Self::I16 => "i16",
             Self::U32 => "u32",
             Self::I32 => "i32",
         }
@@ -610,6 +616,9 @@ impl Scalar {
             "match" => Self::intern(Def::Match),
             "bigint" => Self::intern(Def::BigInt),
             "typed<u8>" => Self::typed_of(Typed::U8),
+            "typed<i8>" => Self::typed_of(Typed::I8),
+            "typed<u16>" => Self::typed_of(Typed::U16),
+            "typed<i16>" => Self::typed_of(Typed::I16),
             "typed<u32>" => Self::typed_of(Typed::U32),
             "typed<i32>" => Self::typed_of(Typed::I32),
             "typed<view>" => Self::typed_of(Typed::View),
