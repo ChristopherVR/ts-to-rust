@@ -200,6 +200,8 @@ pub(crate) struct Emitter<'m> {
     /// The labelled jumps (`break label`, `continue label`) leaving each `try` statement with
     /// a `finally` block, by its number: replayed after the `finally` block.
     labeled_jumps: RefCell<HashMap<usize, Vec<(String, bool)>>>,
+    /// Locals declared without a value (`Stmt::Declare`), which may still be unassigned.
+    late_locals: RefCell<HashSet<String>>,
     /// Catch bindings in scope, by emitted name.
     caught: RefCell<HashSet<String>>,
     /// Closure environments (see `classes::Environments`).
@@ -387,6 +389,7 @@ impl<'m> Emitter<'m> {
             frames: RefCell::default(),
             try_labels: std::cell::Cell::new(0),
             labeled_jumps: RefCell::default(),
+            late_locals: RefCell::default(),
             caught: RefCell::default(),
             environments: classes::Environments::default(),
             promises: promise_state,
@@ -1629,6 +1632,7 @@ impl<'m> Emitter<'m> {
                 );
             }
             Stmt::Assign { name, op, value } => {
+                let local_name: &str = name;
                 let Some(binding) = scope.get(name).filter(|binding| binding.mutable) else {
                     return invalid(format!("cannot assign to non-mutable local {name:?}"));
                 };
@@ -1681,6 +1685,7 @@ impl<'m> Emitter<'m> {
                     self.line(depth, &format!("{name} = {call};"));
                 } else if *op == Assign::Set
                     && matches!(value, Expr::Undefined { .. })
+                    && !self.late_locals.borrow().contains(local_name)
                     && expr == "::core::option::Option::None"
                     && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
                 {
@@ -2047,6 +2052,7 @@ impl<'m> Emitter<'m> {
             }
             Stmt::Declare { name, ty } => {
                 self.check_type(*ty, &mut Vec::new())?;
+                self.late_locals.borrow_mut().insert(name.clone());
                 if matches!(*ty, Scalar::Bytes | Scalar::DataView) || ty.has_function() {
                     return invalid("only values can be declared without an initializer");
                 }
