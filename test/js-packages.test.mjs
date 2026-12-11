@@ -1472,6 +1472,32 @@ export function main(): string {
 `, ['--compile-package', 'notes']);
 });
 
+// A declared index signature (`interface Counts { [name: string]: number }`, `Record<string, T>`)
+// is a dictionary whose values the declaration seeds.
+test('declared dictionaries of a package match JavaScript', async t => {
+  await matchesNode(t, [{ tally: {
+    'package.json': JSON.stringify({ name: 'tally', version: '1.0.0', main: 'index.js', types: 'index.d.ts' }),
+    'index.d.ts': 'export interface Counts { [name: string]: number; }\nexport declare function total(c: Counts, scale?: Record<string, number>): string;\n',
+    'index.js': [
+      "'use strict';",
+      'function total(c, scale) {',
+      '\tvar t = 0, names = [];',
+      '\tfor (var k in c) {',
+      '\t\tvar m = scale ? scale[k] : undefined, v = c[k] * (m == null ? 1 : m);',
+      '\t\tt += v, names.push(k + "=" + v);',
+      '\t}',
+      "\treturn t + ' ' + names.join(',');",
+      '}',
+      'exports.total = total;',
+    ].join('\n'),
+  } }], `
+import { total } from 'tally';
+export function main(): string {
+  return [total({}), total({ a: 1, b: 2 }), total({ x: 3, y: 4 }, { y: 10 })].join(' | ');
+}
+`, ['--compile-package', 'tally']);
+});
+
 test('typed array code in the style of fflate matches JavaScript', async t => {
   await matchesNode(t, [{ bits: {
     'package.json': JSON.stringify({ name: 'bits', version: '1.0.0', main: 'index.js', types: 'index.d.ts' }),

@@ -706,6 +706,23 @@ export function inferTypes(model, { seeds, imported, recordClasses = new Map(), 
         return ['class:' + info.order];
       }
     }
+    // A declared object type of a string index signature and no other members
+    // (`interface Zippable { [path: string]: ... }`, `Record<string, T>`): a dictionary, its
+    // values seeded when they are of one kind (the code that writes them is otherwise the
+    // evidence). One dictionary per declared type, so a recursive one refers to itself.
+    const stringIndex = type.flags & F.Object && checker.getIndexInfosOfType(type).find(info => info.keyType.flags & F.String);
+    if (stringIndex && !checker.getPropertiesOfType(type).length && !type.getCallSignatures().length
+        && !type.getConstructSignatures().length && !checker.isArrayType(type) && !checker.isTupleType(type)) {
+      const key = 'tdict:' + checker.typeToString(type, undefined, ts.TypeFormatFlags.NoTruncation | ts.TypeFormatFlags.UseFullyQualifiedType);
+      if (declaredRecords.has(key)) return ['record:' + find(declaredRecords.get(key))];
+      const root = slot(key, 'record');
+      declaredRecords.set(key, root);
+      const dict = makeDictionary(root);
+      const facts = fromType(stringIndex.type, thisClass);
+      const kinds = new Set(facts.filter(fact => fact !== 'undefined' && fact !== 'null').map(fact => fact.replace(/:.*/u, '')));
+      if (kinds.size <= 1 || facts.every(fact => PRIMITIVES.includes(fact) || fact === 'null' || fact === 'undefined')) add(dict, facts);
+      return ['record:' + find(root)];
+    }
     // A declared object type of data properties (`interface DeflateOptions { level?: ... }`): a
     // record of those fields; an optional one may be missing. One record per declared type.
     const inLibrary = decl => /(^|[\\/])lib\.[\w.]*\.d\.ts$/u.test(decl.getSourceFile().fileName);
