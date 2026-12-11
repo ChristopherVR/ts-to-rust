@@ -183,7 +183,8 @@ export function loadPackage(name, fromDirectory, projectRoot, { builtinPackages 
     if (modules.has(file)) continue;
     const original = readFileSync(file, 'utf8');
     const unwrapped = unwrapModule(ts.createSourceFile(file, original, ts.ScriptTarget.ES2022, true, ts.ScriptKind.JS));
-    const text = unwrapped ?? original;
+    const declared = functionVars(ts.createSourceFile(file, unwrapped ?? original, ts.ScriptTarget.ES2022, true, ts.ScriptKind.JS));
+    const text = declared?.text ?? unwrapped ?? original;
     const source = ts.createSourceFile(file, text, ts.ScriptTarget.ES2022, true, ts.ScriptKind.JS);
     const requires = new Map();
     const builtins = new Map();
@@ -235,7 +236,8 @@ export function loadPackage(name, fromDirectory, projectRoot, { builtinPackages 
       requires.set(call.specifier, target);
       pending.push({ file: target, folder: found.folder, name: spec.name, bound: within });
     }
-    modules.set(file, { file, requires, builtins, folder: home, package: owner, ...(unwrapped === undefined ? {} : { text }) });
+    modules.set(file, { file, requires, builtins, folder: home, package: owner, ...(text === original ? {} : { text }),
+      ...(declared ? { functionVars: declared.positions } : {}) });
   }
   return { name, folder, entry, types: types && realpathSync.native(types), modules, packages };
 }
@@ -352,6 +354,58 @@ export function unwrapModule(source) {
   const close = fn.body.end - 1;
   return text.slice(0, statement.getStart(source)) + blank(statement.getStart(source), open) + text.slice(open, close)
     + blank(close, statement.end) + text.slice(statement.end);
+}
+
+// Module variables initialized with an anonymous function expression and never changed
+// (`var hMap = function (cd, mb, r) { ... };`) read as function declarations
+// (`function hMap (cd, mb, r) { ... }`), so they lower like other top-level functions: the
+// declaration is written over the same characters, so positions do not change. A function
+// declaration would be bound before the module runs, the variable only when its statement runs:
+// the evaluator binds these declarations at their statement (`positions`), as the variable was.
+// The function's `name` is the variable's either way. Undefined when no variable qualifies.
+export function functionVars(source) {
+  const text = source.text;
+  const counts = new Map();
+  let changed = new Set();
+  (function visit(node) {
+    if (ts.isIdentifier(node)) {
+      const parent = node.parent;
+      const declares = (ts.isVariableDeclaration(parent) || ts.isParameter(parent) || ts.isFunctionDeclaration(parent)
+        || ts.isFunctionExpression(parent) || ts.isClassDeclaration(parent) || ts.isBindingElement(parent)) && parent.name === node;
+      if (declares) counts.set(node.text, (counts.get(node.text) ?? 0) + 1);
+      const target = parent && (ts.isBinaryExpression(parent) && ts.isAssignmentOperator(parent.operatorToken.kind) && stripParens(parent.left) === node
+        || (ts.isPrefixUnaryExpression(parent) || ts.isPostfixUnaryExpression(parent)) && [ts.SyntaxKind.PlusPlusToken, ts.SyntaxKind.MinusMinusToken].includes(parent.operator)
+        || ts.isForInStatement(parent) || ts.isForOfStatement(parent));
+      if (target || node.text === 'arguments' || ts.isShorthandPropertyAssignment(parent)) changed.add(node.text);
+    }
+    ts.forEachChild(node, visit);
+  })(source);
+  const edits = [];
+  const positions = new Set();
+  for (const statement of source.statements) {
+    if (!ts.isVariableStatement(statement) || statement.declarationList.flags & ts.NodeFlags.BlockScoped || statement.modifiers?.length) continue;
+    const [declaration, ...others] = statement.declarationList.declarations;
+    if (others.length || !ts.isIdentifier(declaration.name) || !declaration.initializer) continue;
+    const name = declaration.name.text;
+    const fn = stripParens(declaration.initializer);
+    if (!ts.isFunctionExpression(fn) || fn.name || fn.asteriskToken || fn.modifiers?.length || fn.typeParameters) continue;
+    if (counts.get(name) !== 1 || changed.has(name)) continue;
+    const start = statement.getStart(source);
+    const open = fn.parameters.pos - 1; // the parameter list's '('
+    const head = `function ${name}`;
+    if (text[open] !== '(' || open - start < head.length) continue;
+    edits.push({ from: start, to: open, text: head }, { from: fn.end, to: statement.end, text: '' });
+    positions.add(start);
+  }
+  if (!edits.length) return undefined;
+  const blank = (from, to) => text.slice(from, to).replace(/[^\r\n]/gu, ' ');
+  let result = '';
+  let cursor = 0;
+  for (const edit of edits) {
+    result += text.slice(cursor, edit.from) + edit.text + blank(edit.from + edit.text.length, edit.to);
+    cursor = edit.to;
+  }
+  return { text: result + text.slice(cursor), positions };
 }
 
 function stripParens(node) {

@@ -8,7 +8,7 @@
 // Each output position maps back to its JavaScript source for diagnostics.
 import { dirname, relative } from 'node:path';
 import ts from 'typescript';
-import { JsError, jsFail, ownersOf, strip, SymbolMap } from './js-model.mjs';
+import { JsError, jsFail, ownersOf, strip, SymbolMap, varProblem, hoistedVarSymbols } from './js-model.mjs';
 import { arrayPrototypeCall, isObjectCreate, isObjectCreateNull } from './infer.mjs';
 import { JsFunction } from './js-eval.mjs';
 
@@ -662,6 +662,15 @@ export function emitPackage(model, types, rootNames, { errors, memberNames, extr
       added = true;
       const file = files.get(wrapper.module.file);
       const classRef = classRefIn(wrapper.module);
+      if (wrapper.error) {
+        const fields = types.errorFields(wrapper, classRef);
+        if (fields.error) jsFail(wrapper.module.source, `cannot infer the type of an error's properties: ${fields.error}`);
+        file.map.push({ at: file.text.length, origin: wrapper.module.source.getStart?.() ?? 0, mapped: false });
+        file.text += `export class ${wrapper.name} extends ${wrapper.base} {
+${fields.map(field => `  ${field.key}: ${field.type} = undefined;\n`).join('')}}
+`;
+        continue;
+      }
       const items = types.wrapperItems(wrapper, classRef);
       if (items.error) jsFail(wrapper.module.source, `cannot infer the type of a shared ${wrapper.array ? 'array' : 'dictionary'}: ${items.error}`);
       file.map.push({ at: file.text.length, origin: wrapper.module.source.getStart?.() ?? 0, mapped: false });
@@ -809,6 +818,7 @@ export function emitPackage(model, types, rootNames, { errors, memberNames, extr
       } else if (declaration.kind === 'variable') {
         const { info } = declaration;
         if (info.failure) jsFail(info.declaration, info.failure);
+        if (info.builtinAlias) return; // (its uses name the global)
         if (info.constant) {
           // A value computed at load time, as a literal.
           const inferred = types.binding(info, classRef);
@@ -1441,6 +1451,18 @@ export function emitPackage(model, types, rootNames, { errors, memberNames, extr
         const at = node.getStart(source) + 1;
         edits.push({ pos: at, end: at, text: ` let ${declared.join(', ')};`, after: true });
       }
+      // A use of an alias of a built-in global (`new u8(n)`) names the global.
+      if (ts.isIdentifier(node) && !(ts.isPropertyAccessExpression(node.parent) && node.parent.name === node)) {
+        const alias = model.variables.get(model.resolve(checker.getSymbolAtLocation(node)))?.builtinAlias;
+        if (alias && node !== model.variables.get(model.resolve(checker.getSymbolAtLocation(node))).declaration.name) {
+          if (ts.isShorthandPropertyAssignment(node.parent)) jsFail(node, `a shorthand property of the alias ${node.text} of ${alias} is unsupported`);
+          if (checker.resolveName(alias, node, ts.SymbolFlags.Value, false)?.valueDeclaration?.getSourceFile() === source) {
+            jsFail(node, `${alias} is shadowed where its alias ${node.text} is used`);
+          }
+          edits.push({ pos: node.getStart(source), end: node.end, text: alias });
+          return;
+        }
+      }
       // A read of a primitive union that inference narrowed further than TypeScript can (a
       // guard call proved by constant arguments) asserts the narrower type.
       if ((ts.isIdentifier(node) || ts.isPropertyAccessExpression(node)) && !isWriteTarget(node)
@@ -1633,6 +1655,13 @@ export function emitPackage(model, types, rootNames, { errors, memberNames, extr
           edits.push({ pos: node.end, end: node.end, after: true,
             text: negated ? ` || !(${name} instanceof ${classRef(implied.info)}))` : ` && ${name} instanceof ${classRef(implied.info)})` });
         }
+      }
+      // `a && b` whose `a` is always falsy is `a`: `b` never runs.
+      if (ts.isBinaryExpression(node) && node.operatorToken.kind === K.AmpersandAmpersandToken && types.isDead(node.right, env.s)) {
+        edits.push({ pos: node.getStart(source), end: node.left.getStart(source), text: '(' });
+        edits.push({ pos: node.left.end, end: node.end, text: ')' });
+        visit(node.left);
+        return;
       }
       // `a === b` of pure operands that never share a type is always false (`!==` true).
       if (ts.isBinaryExpression(node) && types.isFoldedComparison(node, env.s)) {
@@ -1853,6 +1882,14 @@ export function emitPackage(model, types, rootNames, { errors, memberNames, extr
           });
         }
       }
+      // An error given its own properties is an instance of a subclass declaring them.
+      if (ts.isNewExpression(node)) {
+        const errorClass = types.errorAllocation(node, classRef, env.s);
+        if (errorClass?.error) jsFail(node, `cannot infer the type of the error: ${errorClass.error}`);
+        if (errorClass && errorClass.text !== strip(node.expression).text) {
+          edits.push({ pos: node.expression.getStart(source), end: node.expression.end, text: errorClass.text });
+        }
+      }
       // A shared array or dictionary is a handle: a literal creating one is wrapped, and a use of
       // the collection itself goes through the handle's `items`.
       if (ts.isArrayLiteralExpression(node) || ts.isObjectLiteralExpression(node) || ts.isCallExpression(node)) {
@@ -1950,57 +1987,6 @@ export function emitPackage(model, types, rootNames, { errors, memberNames, extr
     edits.sort((a, b) => a.pos - b.pos || (a.after ? 1 : 0) - (b.after ? 1 : 0));
   }
 
-  // Why a `var` cannot become a block-scoped `let`/`const` in place: a use outside the block
-  // that declares it, or a loop variable captured by a closure (each iteration would get its
-  // own binding).
-  // The block a `var` declaration list would be scoped to as `let`.
-  function varScope(declarationList) {
-    const parent = declarationList.parent;
-    if (ts.isForStatement(parent) || ts.isForInStatement(parent) || ts.isForOfStatement(parent)) return parent;
-    if (ts.isCaseClause(parent.parent) || ts.isDefaultClause(parent.parent)) return parent.parent.parent;
-    return parent.parent;
-  }
-
-  // Whether two declarations of a `var` would be block-scoped to the same or nested blocks
-  // (one `let` would shadow or redeclare the other).
-  function overlappingVar(symbol) {
-    const scopes = symbol.declarations.filter(ts.isVariableDeclaration).map(decl => varScope(decl.parent));
-    return scopes.some((scope, index) => scopes.some((other, at) => at !== index
-      && other.pos <= scope.pos && scope.end <= other.end));
-  }
-
-  function varProblem(symbol, fn) {
-    const source = fn.getSourceFile();
-    const scopeOf = declarationList => {
-      const parent = declarationList.parent;
-      if (ts.isForStatement(parent) || ts.isForInStatement(parent) || ts.isForOfStatement(parent)) return parent;
-      const statement = parent;
-      if (ts.isCaseClause(statement.parent) || ts.isDefaultClause(statement.parent)) return statement.parent.parent;
-      return statement.parent;
-    };
-    const declarations = symbol.declarations.filter(ts.isVariableDeclaration);
-    let problem;
-    (function visit(node) {
-      if (problem) return;
-      if (ts.isIdentifier(node) && checker.getSymbolAtLocation(node) === symbol
-          && !declarations.some(decl => decl.name === node)) {
-        const ok = declarations.some(decl => {
-          const scope = scopeOf(decl.parent);
-          return node.pos >= decl.pos && node.end <= scope.end;
-        });
-        if (!ok) problem = { node, message: `var ${symbol.name} is used outside the block that declares it` };
-        const closure = ts.findAncestor(node, isFunctionNode);
-        const loop = declarations.map(decl => scopeOf(decl.parent)).find(scope => ts.isIterationStatement(scope, false)
-          && node.pos >= scope.pos && node.end <= scope.end);
-        if (!problem && closure && closure !== fn && loop && closure.pos > loop.pos) {
-          problem = { node, message: `loop variable ${symbol.name} is captured by a closure` };
-        }
-      }
-      ts.forEachChild(node, visit);
-    })(fn === source ? source : fn);
-    return problem;
-  }
-
   // The `var`s of a function that cannot become block-scoped: each is declared with `let` at
   // the top of its body, as JavaScript hoists it, and its declarations become assignments. A
   // declaration list naming one of them is hoisted whole; the other `var`s stay in place, where
@@ -2008,36 +1994,20 @@ export function emitPackage(model, types, rootNames, { errors, memberNames, extr
   function hoistedVars(fn) {
     if (hoistedCache.has(fn)) return hoistedCache.get(fn);
     const found = new Map();
-    const lists = [];
     (function visit(node) {
       if (node !== fn && isFunctionNode(node)) return;
       if (ts.isVariableDeclarationList(node) && !(node.flags & ts.NodeFlags.BlockScoped)) {
-        const symbols = [];
         for (const declaration of node.declarations) {
           if (!ts.isIdentifier(declaration.name)) continue;
           const symbol = checker.getSymbolAtLocation(declaration.name);
           // `var x` redeclaring a parameter is the parameter.
           if (symbol?.declarations?.some(ts.isParameter)) continue;
           if (!found.has(symbol)) found.set(symbol, declaration);
-          symbols.push(symbol);
         }
-        lists.push(symbols);
       }
       ts.forEachChild(node, visit);
     })(fn);
-    const hoisted = new Set([...found.keys()].filter(symbol => varProblem(symbol, fn) || overlappingVar(symbol)));
-    for (let changed = hoisted.size > 0; changed;) {
-      changed = false;
-      for (const symbols of lists) {
-        if (!symbols.some(symbol => hoisted.has(symbol))) continue;
-        for (const symbol of symbols) {
-          if (!hoisted.has(symbol)) {
-            hoisted.add(symbol);
-            changed = true;
-          }
-        }
-      }
-    }
+    const hoisted = hoistedVarSymbols(checker, fn);
     const hoist = [...found].filter(([symbol]) => hoisted.has(symbol)).map(([, declaration]) => declaration);
     hoistedCache.set(fn, hoist);
     return hoist;
@@ -2098,7 +2068,7 @@ export function emitPackage(model, types, rootNames, { errors, memberNames, extr
       if (!ts.isIdentifier(declaration.name)) jsFail(declaration, 'destructuring declarations are unsupported');
       const symbol = checker.getSymbolAtLocation(declaration.name);
       if (flags === 0) {
-        const problem = varProblem(symbol, fn);
+        const problem = varProblem(checker, symbol, fn);
         if (problem) jsFail(problem.node, problem.message);
       }
       const writes = (() => {

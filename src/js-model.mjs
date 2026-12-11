@@ -668,6 +668,12 @@ export function buildModel(program, pkg, { errors } = {}) {
         || ts.isRegularExpressionLiteral(init) || ts.isFunctionExpression(init) || ts.isArrowFunction(init)
         || ts.isNumericLiteral(init) || ts.isStringLiteral(init));
       if (fresh) continue;
+      // An alias of a built-in global constructor (`var u8 = Uint8Array`): uses name the global.
+      const global = heap.globalName(value);
+      if (global && ts.isIdentifier(strip(info.init ?? info.declaration)) && strip(info.init).text === global) {
+        info.builtinAlias = global;
+        continue;
+      }
       const constant = materialize(value, heap);
       if (value?.nodeBuiltin) {
         // A Node.js built-in module or function, read at load time (a feature test): code
@@ -804,6 +810,105 @@ function factoryGuard(statement, info) {
   const args = made.arguments ?? [];
   return args.length === params.length && args.every((arg, index) => ts.isIdentifier(arg) && ts.isIdentifier(params[index].name)
     && arg.text === params[index].name.text);
+}
+
+// The block a `var` declaration list would be scoped to as a `let`.
+function varScope(declarationList) {
+  const parent = declarationList.parent;
+  if (ts.isForStatement(parent) || ts.isForInStatement(parent) || ts.isForOfStatement(parent)) return parent;
+  const statement = parent;
+  if (ts.isCaseClause(statement.parent) || ts.isDefaultClause(statement.parent)) return statement.parent.parent;
+  return statement.parent;
+}
+
+// Why the `var` `symbol` of `fn` (a function, or a source file) cannot become a block-scoped
+// `let` per declaration: a use outside every block that declares it, or a loop variable
+// captured by a closure. Undefined when it can.
+export function varProblem(checker, symbol, fn) {
+  const source = fn.getSourceFile();
+  const declarations = symbol.declarations.filter(ts.isVariableDeclaration);
+  let problem;
+  (function visit(node) {
+    if (problem) return;
+    if (ts.isIdentifier(node) && checker.getSymbolAtLocation(node) === symbol
+        && !declarations.some(decl => decl.name === node)) {
+      const ok = declarations.some(decl => {
+        const scope = varScope(decl.parent);
+        return node.pos >= decl.pos && node.end <= scope.end;
+      });
+      if (!ok) problem = { node, message: `var ${symbol.name} is used outside the block that declares it` };
+      const closure = ts.findAncestor(node, isFunctionLike);
+      const loop = declarations.map(decl => varScope(decl.parent)).find(scope => ts.isIterationStatement(scope, false)
+        && node.pos >= scope.pos && node.end <= scope.end);
+      if (!problem && closure && closure !== fn && loop && closure.pos > loop.pos) {
+        problem = { node, message: `loop variable ${symbol.name} is captured by a closure` };
+      }
+    }
+    ts.forEachChild(node, visit);
+  })(fn === source ? source : fn);
+  return problem;
+}
+
+// Whether two declarations of a `var` would be block-scoped to the same or nested blocks
+// (one `let` would shadow or redeclare the other).
+function overlappingVar(symbol) {
+  const scopes = symbol.declarations.filter(ts.isVariableDeclaration).map(decl => varScope(decl.parent));
+  return scopes.some((scope, index) => scopes.some((other, at) => at !== index
+    && other.pos <= scope.pos && scope.end <= other.end));
+}
+
+// The `var`s of the function `fn` that cannot become block-scoped (see varProblem and
+// overlappingVar), with every `var` of a declaration list naming one of them: each is declared
+// at the top of the function, as JavaScript hoists it. The other `var`s stay in place as
+// block-scoped `let`s. (A `var` redeclaring a parameter is the parameter.)
+const hoistedCache = new WeakMap();
+export function hoistedVarSymbols(checker, fn) {
+  if (hoistedCache.has(fn)) return hoistedCache.get(fn);
+  const symbols = new Set();
+  const lists = [];
+  (function visit(node) {
+    if (node !== fn && isFunctionLike(node)) return;
+    if (ts.isVariableDeclarationList(node) && !(node.flags & ts.NodeFlags.BlockScoped)) {
+      const list = [];
+      for (const declaration of node.declarations) {
+        if (!ts.isIdentifier(declaration.name)) continue;
+        const symbol = checker.getSymbolAtLocation(declaration.name);
+        if (!symbol || symbol.declarations?.some(ts.isParameter)) continue;
+        symbols.add(symbol);
+        list.push(symbol);
+      }
+      lists.push(list);
+    }
+    ts.forEachChild(node, visit);
+  })(fn);
+  const hoisted = new Set([...symbols].filter(symbol => varProblem(checker, symbol, fn) || overlappingVar(symbol)));
+  for (let changed = hoisted.size > 0; changed;) {
+    changed = false;
+    for (const list of lists) {
+      if (!list.some(symbol => hoisted.has(symbol))) continue;
+      for (const symbol of list) {
+        if (!hoisted.has(symbol)) {
+          hoisted.add(symbol);
+          changed = true;
+        }
+      }
+    }
+  }
+  hoistedCache.set(fn, hoisted);
+  return hoisted;
+}
+
+// The declaration of a `var` declared more than once in separate blocks of a function, when
+// it stays block-scoped (see hoistedVarSymbols): each declaration is then its own binding, and
+// a use belongs to the nearest declaration before it whose block contains it. Undefined
+// otherwise.
+export function splitVarDeclaration(checker, symbol, use) {
+  const declarations = symbol?.declarations?.filter(ts.isVariableDeclaration) ?? [];
+  if (declarations.length < 2 || declarations.some(decl => decl.parent.flags & ts.NodeFlags.BlockScoped)) return undefined;
+  const fn = ts.findAncestor(declarations[0].parent, isFunctionLike);
+  if (!fn || hoistedVarSymbols(checker, fn).has(symbol)) return undefined;
+  if (ts.isVariableDeclaration(use) && declarations.includes(use)) return use;
+  return declarations.filter(decl => use.pos >= decl.pos && use.end <= varScope(decl.parent).end).sort((a, b) => b.pos - a.pos)[0];
 }
 
 // The class that owns a function node: a constructor, method or accessor of a class.

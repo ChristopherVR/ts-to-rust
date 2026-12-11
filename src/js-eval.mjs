@@ -1286,10 +1286,19 @@ export function evaluatePackage(pkg, sourceOf) {
     })(statements);
     blockDeclarations(statements, scope, strict);
   }
+  // A function declaration the loader made of a module variable (see functionVars in
+  // src/js-packages.mjs) is bound when its statement runs, as the variable was.
+  const boundAtStatement = statement => ts.isFunctionDeclaration(statement) && ts.isSourceFile(statement.parent)
+    && pkg.modules.get(moduleFiles.get(statement.parent))?.functionVars?.has(statement.getStart(statement.parent));
+  const moduleFiles = new WeakMap();
   function blockDeclarations(statements, scope, strict) {
     for (const statement of statements) {
       if (ts.isFunctionDeclaration(statement)) {
         if (!statement.name || !statement.body) throw new Unsupported(statement, 'a function declaration needs a name and a body');
+        if (boundAtStatement(statement)) {
+          if (!scope.vars.has(statement.name.text)) scope.declare(statement.name.text, undefined, true);
+          continue;
+        }
         scope.declare(statement.name.text, makeFunction(statement, scope, strict), true);
       } else if (ts.isVariableStatement(statement) && statement.declarationList.flags & ts.NodeFlags.BlockScoped) {
         for (const declaration of statement.declarationList.declarations) {
@@ -1328,7 +1337,10 @@ export function evaluatePackage(pkg, sourceOf) {
   function run(statement, scope) {
     if (++steps > STEP_BUDGET) throw new Unsupported(statement, 'load-time evaluation exceeds its step budget');
     switch (statement.kind) {
-      case K.EmptyStatement: case K.FunctionDeclaration: return undefined;
+      case K.EmptyStatement: return undefined;
+      case K.FunctionDeclaration:
+        if (boundAtStatement(statement)) scope.find(statement.name.text).value = makeFunction(statement, scope, scope.strict);
+        return undefined;
       case K.ExpressionStatement: evaluate(statement.expression, scope); return undefined;
       case K.VariableStatement: declareList(statement.declarationList, scope); return undefined;
       case K.Block: return runBlock(statement.statements, scope);
@@ -1908,6 +1920,7 @@ export function evaluatePackage(pkg, sourceOf) {
   function evaluateModule(file) {
     if (states.has(file)) return states.get(file);
     const source = sourceOf(file);
+    moduleFiles.set(source, file);
     const moduleObject = new JsObject(ObjectPrototype);
     const exportsObject = new JsObject(ObjectPrototype);
     moduleObject.props.set('exports', dataProp(exportsObject));
@@ -1966,6 +1979,8 @@ export function evaluatePackage(pkg, sourceOf) {
     isSharedBuffer: buffer => sharedBuffers.has(buffer),
     arrayOrigin: array => arrayOrigins.get(array),
     builtinName: value => value instanceof JsBuiltin ? value.name : undefined,
+    // The name of the global a value is (`Uint8Array`), when it is a built-in global function.
+    globalName: value => isCallable(value) ? [...globals].find(([, global]) => global === value)?.[0] : undefined,
     // Call the top-level function `name` of a module with primitive arguments, as at load time:
     // { value } or { error }. The caller passes only functions that cannot change the heap.
     // Evaluate an expression of run-time code at compile time, in the scope of its module, with
