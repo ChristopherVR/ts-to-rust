@@ -11027,7 +11027,7 @@ var fnFromFunc = (type) => funcOf(type) ? "fn<" + type.slice(5) : void 0;
 function toFunc(type) {
   const owned = (fn) => {
     const signature2 = fnOf(fn);
-    if (!signature2 || [signature2.result, ...signature2.params].some((part) => hasFn(part) || part.startsWith("mut<"))) return void 0;
+    if (!signature2 || [signature2.result, ...signature2.params].some(hasFn) || signature2.result.startsWith("mut<")) return void 0;
     return "func<" + fn.slice(3);
   };
   if (fnOf(type)) return owned(type);
@@ -14059,7 +14059,7 @@ function analyzeSource(source, program, project, { allowPackages = [], compilePa
       return { type: owned2.result, ir: {
         kind: "callfunc",
         callee: callee.ir,
-        args: [...args.map((arg, index) => coerce(arg, owned2.params[index], node.arguments[index])), ...missing2]
+        args: [...args.map((arg, index) => owned2.params[index].startsWith("mut<") ? lentArgument(node, index, owned2.params[index].slice(4, -1), locals) : coerce(arg, owned2.params[index], node.arguments[index])), ...missing2]
       } };
     }
     const signature2 = fnOf(callee.type);
@@ -17363,6 +17363,8 @@ function analyzeSource(source, program, project, { allowPackages = [], compilePa
       ...genericTemplates.flatMap((template) => template.node.members.filter((member) => typescript_default.isConstructorDeclaration(member) || typescript_default.isMethodDeclaration(member) || typescript_default.isGetAccessorDeclaration(member) || typescript_default.isSetAccessorDeclaration(member)))
     ])].filter((decl) => decl?.body);
     implementations.push(...classImplementations.map((implementation) => ({ implementation })));
+    const initializers = classList.flatMap((info) => info.node.members).filter((member) => typescript_default.isPropertyDeclaration(member) && member.initializer).map((member) => ({ implementation: { parameters: [], body: member.initializer } }));
+    implementations.push(...initializers);
     for (const { implementation } of implementations) mutatedParams.set(implementation, /* @__PURE__ */ new Set());
     let changed = true;
     while (changed) {
@@ -17423,6 +17425,16 @@ function analyzeSource(source, program, project, { allowPackages = [], compilePa
           }
           typescript_default.forEachChild(node, scan);
         })(implementation.body);
+      }
+    }
+    for (const info of classList) {
+      for (const field of [...info.fields, ...info.statics.values()]) {
+        if (!field.decl || field.kind !== "field" && field.kind !== "static" || !field.type.includes("func<")) continue;
+        const symbol = field.paramProperty ? checker.getSymbolsOfParameterPropertyDeclaration(field.paramProperty, field.key).find((candidate) => candidate.flags & typescript_default.SymbolFlags.Property) : checker.getSymbolAtLocation(field.decl.name);
+        let type = symbol && ownedType(checker.getTypeOfSymbol(symbol));
+        if (type && field.decl.questionToken && !definedOf(type)) type = optionalOf(type);
+        type = type && toFunc(type);
+        if (type && !hasFn(type) && type !== field.type) field.type = type;
       }
     }
     for (const { binding, implementation } of implementations) {
@@ -18630,8 +18642,10 @@ function analyzeSource(source, program, project, { allowPackages = [], compilePa
   function narrowRead(value, node) {
     if (nullishOf(value.type)) return narrowNullish(value, node);
     if (unionAt(value.type)) return narrowUnion(value, node);
-    if (definedOf(value.type) && ownedType(checker.getTypeAtLocation(node)) === definedOf(value.type)) {
-      return { type: definedOf(value.type), ir: { kind: "unwrap", value: value.ir } };
+    const defined = definedOf(value.type);
+    const narrowed = defined && ownedType(checker.getTypeAtLocation(node));
+    if (defined && (narrowed === defined || funcOf(defined) && narrowed && toFunc(narrowed) === defined)) {
+      return { type: defined, ir: { kind: "unwrap", value: value.ir } };
     }
     return value;
   }

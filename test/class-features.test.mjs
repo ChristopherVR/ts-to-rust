@@ -308,6 +308,32 @@ export function interfaces(): string {
   const shapes: Shape[] = [s, new Square(3), new Circle(1), square(4)];
   return total(shapes) + ' ' + nameOf(new Circle(2)) + ' ' + nameOf(square(5)) + ' ' + s.name();
 }
+// Fields holding function values: tested and called, and holding functions that change a
+// parameter in place.
+type Bump = (xs: number[], n: number) => void;
+function bumpIt(xs: number[], n: number): void { xs.push(n); xs[0] = 7; }
+class Button {
+  onClick: (() => string) | undefined;
+  bump: Bump | undefined;
+  always: Bump = bumpIt;
+  constructor(readonly label: string) {}
+}
+export function functionFields(): string {
+  const b = new Button('a');
+  let out = b.onClick ? b.onClick() : 'none';
+  b.onClick = () => b.label + '!';
+  const click = b.onClick;
+  out += click ? click() : 'none';
+  if (b.onClick) out += b.onClick();
+  out += b.onClick?.() ?? '';
+  b.bump = bumpIt;
+  const xs: number[] = [1];
+  if (b.bump) b.bump(xs, 3);
+  const bump = b.bump;
+  bump?.(xs, 4);
+  b.always(xs, 5);
+  return out + ' ' + xs.join(',');
+}
 `;
 
 test('generic classes, private members, super accessors, static blocks and class expressions match JavaScript', async t => {
@@ -357,6 +383,8 @@ test('class features fail closed where they would differ from JavaScript', t => 
     ['export function f(): number { const C = class { x = 1; }; return new C().x; }', /class expressions are unsupported/u],
     ['let C = class { x = 1; };\nexport function f(): number { C = class { x = 2; }; return new C().x; }', /unsupported module state type/u],
     ['class C { static #v = 1; static get n(): number { return C.#v; } static set n(x: number) { C.#v = x; } }\nexport function f(): number { C.n += 2; return C.n; }', /compound assignment through an accessor is unsupported/u],
+    ['type Bump = (xs: number[]) => void;\nclass B { bump: Bump | undefined; }\nexport function f(): number { const b = new B(); b.bump = xs => { xs.push(1); }; const a: number[] = []; b.bump?.(a); return a.length; }', /array parameters are borrowed read-only/u],
+    ['class B { map: ((f: (n: number) => number) => number) | undefined; }\nexport function f(): number { return new B().map ? 1 : 0; }', /function values taking functions are unsupported/u],
   ]) {
     write('entry.ts', source);
     const result = compile();

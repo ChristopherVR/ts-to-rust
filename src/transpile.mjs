@@ -134,7 +134,7 @@ const fnFromFunc = type => funcOf(type) ? 'fn<' + type.slice(5) : undefined;
 function toFunc(type) {
   const owned = fn => {
     const signature = fnOf(fn);
-    if (!signature || [signature.result, ...signature.params].some(part => hasFn(part) || part.startsWith('mut<'))) return undefined;
+    if (!signature || [signature.result, ...signature.params].some(hasFn) || signature.result.startsWith('mut<')) return undefined;
     return 'func<' + fn.slice(3);
   };
   if (fnOf(type)) return owned(type);
@@ -3875,7 +3875,9 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
     if (owned) {
       const missing = fill(owned.params);
       return { type: owned.result, ir: { kind: 'callfunc', callee: callee.ir,
-        args: [...args.map((arg, index) => coerce(arg, owned.params[index], node.arguments[index])), ...missing] } };
+        args: [...args.map((arg, index) => owned.params[index].startsWith('mut<')
+          ? lentArgument(node, index, owned.params[index].slice(4, -1), locals)
+          : coerce(arg, owned.params[index], node.arguments[index])), ...missing] } };
     }
     const signature = fnOf(callee.type);
     if (!signature) fail(node.expression, 'expected a function value');
@@ -8565,6 +8567,12 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
       })(implementation);
     }
     implementations.push(...nested);
+    // Field initializers (`step: Step = push`): a module function given to a function type there
+    // tells the type which parameters it changes, as anywhere else.
+    const initializers = classList.flatMap(info => info.node.members)
+      .filter(member => ts.isPropertyDeclaration(member) && member.initializer)
+      .map(member => ({ implementation: { parameters: [], body: member.initializer } }));
+    implementations.push(...initializers);
     for (const { implementation } of implementations) mutatedParams.set(implementation, new Set());
     for (const { implementation } of nested) mutSlots.set(implementation, mutatedParams.get(implementation));
     let changed = true;
@@ -8632,6 +8640,20 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
           }
           ts.forEachChild(node, scan);
         })(implementation.body);
+      }
+    }
+    // So do fields holding function values (`step: Step | undefined`).
+    for (const info of classList) {
+      for (const field of [...info.fields, ...info.statics.values()]) {
+        if (!field.decl || field.kind !== 'field' && field.kind !== 'static' || !field.type.includes('func<')) continue;
+        const symbol = field.paramProperty
+          ? checker.getSymbolsOfParameterPropertyDeclaration(field.paramProperty, field.key)
+            .find(candidate => candidate.flags & ts.SymbolFlags.Property)
+          : checker.getSymbolAtLocation(field.decl.name);
+        let type = symbol && ownedType(checker.getTypeOfSymbol(symbol));
+        if (type && field.decl.questionToken && !definedOf(type)) type = optionalOf(type);
+        type = type && toFunc(type);
+        if (type && !hasFn(type) && type !== field.type) field.type = type;
       }
     }
     // Function-typed parameters spell the parameters they change, known only now.
@@ -9942,8 +9964,11 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
     if (unionAt(value.type)) return narrowUnion(value, node);
     // A dynamic value holds `undefined` itself.
     if (definedOf(value.type) === DYN) return { type: DYN, ir: dynamic.fromOptional(value.ir) };
-    if (definedOf(value.type) && ownedType(checker.getTypeAtLocation(node)) === definedOf(value.type)) {
-      return { type: definedOf(value.type), ir: { kind: 'unwrap', value: value.ir } };
+    const defined = definedOf(value.type);
+    // An owned function value narrows to itself: TypeScript's type of it is a plain function type.
+    const narrowed = defined && ownedType(checker.getTypeAtLocation(node));
+    if (defined && (narrowed === defined || funcOf(defined) && narrowed && toFunc(narrowed) === defined)) {
+      return { type: defined, ir: { kind: 'unwrap', value: value.ir } };
     }
     return value;
   }

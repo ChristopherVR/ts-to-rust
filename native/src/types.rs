@@ -634,13 +634,14 @@ impl Scalar {
     }
 
     /// An owned function value with these parameters and result. Its parameters are plain
-    /// (no function types, nothing changed in place); its result is not a borrowed view.
+    /// (no function types; a collection it changes is lent, `Mut`); its result is not a
+    /// borrowed view.
     pub(crate) fn func(params: Vec<Self>, result: Self) -> Option<Self> {
         let plain =
             |ty: Self| ty.signature().is_none() && ty.defined().and_then(Self::signature).is_none();
         if !params
             .iter()
-            .all(|param| plain(*param) && *param != Self::Void && param.lent().is_none())
+            .all(|param| plain(*param) && *param != Self::Void)
             || !plain(result)
             || matches!(result, Self::Bytes | Self::DataView)
         {
