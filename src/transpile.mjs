@@ -241,6 +241,20 @@ export function analyzeFile(input, project, { allowPackages = [], compilePackage
     units: units && unitContext(program, units) });
 }
 
+// Whether a module only declares, imports and re-exports types: every top-level statement is a
+// type declaration, an import or an export list, and it exports at least one name, none of
+// them a value.
+function typeOnlyModule(source, checker) {
+  const declaration = statement => ts.isInterfaceDeclaration(statement) || ts.isTypeAliasDeclaration(statement)
+    || ts.isImportDeclaration(statement) && !(statement.importClause === undefined)
+    || ts.isExportDeclaration(statement) || ts.isEmptyStatement(statement);
+  if (!source.statements.every(declaration)) return false;
+  const symbol = checker.getSymbolAtLocation(source);
+  const exports = symbol ? checker.getExportsOfModule(symbol) : [];
+  const value = item => (item.flags & ts.SymbolFlags.Alias ? checker.getAliasedSymbol(item) : item).flags & ts.SymbolFlags.Value;
+  return exports.length > 0 && !exports.some(value);
+}
+
 export function analyzeSource(source, program, project, { allowPackages = [], compilePackages = [], units, interopPackages = [] } = {}) {
   const checker = units ? units.checker : program.getTypeChecker();
   const isDefaultLibrary = units ? units.isDefaultLibrary : file => program.isSourceFileDefaultLibrary(file);
@@ -7964,7 +7978,9 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
       emitted.push({ kind: 'constant', name: binding.irName, type: binding.type, exported: Boolean(binding.exported), value });
     }
   }
-  if (!exposed.size) fail(source, 'input must contain at least one supported export; refusing empty output');
+  // A module that only declares and exports types has no run-time part: TypeScript erases it,
+  // so it compiles to an empty Rust module. Any other module must export something supported.
+  if (!exposed.size && !typeOnlyModule(source, checker)) fail(source, 'input must contain at least one supported export; refusing empty output');
   for (let changed = true; changed;) {
     changed = false;
     for (const { declaration, index, forward } of escapingChecks) {
@@ -8004,5 +8020,6 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
     }
   }
   const records = recordList.filter(record => reachable.has(record.name)).map(({ name, fields }) => ({ name, fields }));
-  return { version: 1, records, regexes: regexPrograms, classes: classIr, items: emitted, ...(interopIr ? { interop: interopIr } : {}) };
+  return { version: 1, records, regexes: regexPrograms, classes: classIr, items: emitted, ...(interopIr ? { interop: interopIr } : {}),
+    ...(!exposed.size ? { typeonly: true } : {}) };
 }

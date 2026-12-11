@@ -16,6 +16,9 @@ pub(crate) struct Module {
     /// Packages kept as JavaScript (interop mode).
     #[serde(default)]
     pub interop: Option<crate::emitter::interop::Interop>,
+    /// The module only declares types: it compiles to an empty Rust module.
+    #[serde(default)]
+    pub typeonly: bool,
 }
 
 /// A class. Every class of one hierarchy shares the handle type of its root (`class<Root>`);

@@ -239,7 +239,7 @@ impl<'m> Emitter<'m> {
             }
             has_exports |= exported;
         }
-        if !has_exports {
+        if !has_exports && !(module.typeonly && module.items.is_empty()) {
             return invalid("module has no exported item");
         }
         let (classes, class_order) = Self::classes(module, &globals)?;
