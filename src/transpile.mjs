@@ -1250,6 +1250,12 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
       return element && !ownedType(element) ? `${name} (element ${unsupportedType(element, depth + 1)})` : name;
     }
     if (!(defined.flags & ts.TypeFlags.Object) || defined.getCallSignatures().length) return name;
+    // A Map or Set names its unsupported key or value rather than its first method.
+    if (COLLECTIONS.has(defined.symbol?.name) && defined.symbol.declarations?.every(decl => isDefaultLibrary(decl.getSourceFile()))) {
+      const [key, value] = checker.getTypeArguments(defined);
+      if (key && !['f64', 'bool', 'text'].includes(valueType(key))) return `${name} (key ${typeName(key)}: only numbers, strings and booleans)`;
+      return value && !ownedType(value) ? `${name} (value ${unsupportedType(value, depth + 1)})` : name;
+    }
     for (const property of checker.getPropertiesOfType(defined)) {
       if (property.flags & (ts.SymbolFlags.Method | ts.SymbolFlags.Accessor)) return `${name} (method ${property.name})`;
       const field = checker.getTypeOfSymbol(property);
