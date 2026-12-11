@@ -1,0 +1,501 @@
+/// JavaScript async generator objects and async iteration, embedded in generated code that
+/// uses them (see docs/language/generators.md), on top of the promise runtime (`__tsr_async`)
+/// and the generator runtime's `Step` and `Resume`.
+///
+/// An async generator's body is a Rust `async` block, like a generator's, that also awaits
+/// promises. Its object keeps the queue of requests (`next`, `return`, `throw`) whose promises
+/// it settles, as ECMAScript's AsyncGeneratorEnqueue, AsyncGeneratorResume,
+/// AsyncGeneratorYield, AsyncGeneratorCompleteStep, AsyncGeneratorDrainQueue and
+/// AsyncGeneratorAwaitReturn specify: the body runs when a request finds it suspended, a
+/// `yield` settles the oldest request's promise and goes on with the next request at once if
+/// there is one, an `await` in the body resumes it from the awaited promise's reaction job (the
+/// body is polled with a waker that resumes it), and a done generator settles the requests
+/// left. So the order of jobs is the one Node.js produces.
+///
+/// `for await` over arrays and other sync iterables goes through an async-from-sync iterator
+/// (CreateAsyncFromSyncIterator): each value is resolved to a promise and its result settles a
+/// promise one job later.
+pub mod __tsr_agen {
+    #![allow(dead_code)]
+
+    use super::__tsr_async::Promise;
+    use super::__tsr_error::Error;
+    use super::__tsr_gen::{Gen, Resume, Step};
+    use ::core::future::Future;
+    use ::core::pin::Pin;
+    use ::core::task::{Context, Poll, Waker};
+    use ::std::boxed::Box;
+    use ::std::collections::VecDeque;
+    use ::std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
+    use ::std::task::Wake;
+    use ::std::vec::Vec;
+
+    type Body<R> = Pin<Box<dyn Future<Output = Result<R, Error>> + Send>>;
+
+    fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+        mutex.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// What passes between an async generator object and its suspended body.
+    struct Channel<T, R, N> {
+        yielded: Option<T>,
+        resume: Option<Resume<N, R>>,
+    }
+
+    /// The body's end of its channel.
+    pub struct Co<T, R = (), N = ()>(Arc<Mutex<Channel<T, R, N>>>);
+
+    impl<T, R, N> Co<T, R, N> {
+        /// `yield value` (of a value already awaited): suspends the body, and resolves to how
+        /// it is resumed.
+        pub fn suspend(&self, value: T) -> Suspend<T, R, N> {
+            Suspend {
+                channel: self.0.clone(),
+                value: Some(value),
+            }
+        }
+    }
+
+    /// The future of one `yield`: pending once (holding the yielded value), then resumed.
+    pub struct Suspend<T, R, N> {
+        channel: Arc<Mutex<Channel<T, R, N>>>,
+        value: Option<T>,
+    }
+
+    impl<T, R, N> Unpin for Suspend<T, R, N> {}
+
+    impl<T, R, N> Future for Suspend<T, R, N> {
+        type Output = Resume<N, R>;
+
+        fn poll(mut self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<Resume<N, R>> {
+            match self.value.take() {
+                Some(value) => {
+                    lock(&self.channel).yielded = Some(value);
+                    Poll::Pending
+                }
+                None => Poll::Ready(
+                    lock(&self.channel)
+                        .resume
+                        .take()
+                        .expect("an async generator body resumes with a completion"),
+                ),
+            }
+        }
+    }
+
+    /// What settles the promise of a request with its iterator result (or error), in the job
+    /// in which JavaScript resolves the request's promise.
+    type Settle<T, R> = Box<dyn FnOnce(Result<Step<T, R>, Error>) + Send>;
+
+    /// An async iterator: what `next(value)`, `return(value)` and `throw(error)` do.
+    trait Source<T, R, N>: Send + Sync {
+        fn resume(&self, how: Resume<N, R>, settle: Settle<T, R>);
+    }
+
+    /// An async generator object, or another async iterator compiled as one: a shared handle.
+    pub struct AsyncGen<T, R = (), N = ()>(Arc<dyn Source<T, R, N>>);
+
+    impl<T, R, N> Clone for AsyncGen<T, R, N> {
+        fn clone(&self) -> Self {
+            Self(self.0.clone())
+        }
+    }
+
+    /// Async generator objects compare by identity.
+    impl<T, R, N> PartialEq for AsyncGen<T, R, N> {
+        fn eq(&self, other: &Self) -> bool {
+            ::core::ptr::addr_eq(Arc::as_ptr(&self.0), Arc::as_ptr(&other.0))
+        }
+    }
+
+    impl<T, R, N> ::core::fmt::Debug for AsyncGen<T, R, N> {
+        fn fmt(&self, f: &mut ::core::fmt::Formatter<'_>) -> ::core::fmt::Result {
+            f.write_str("[object AsyncGenerator]")
+        }
+    }
+
+    impl<T, R, N> AsyncGen<T, R, N>
+    where
+        T: Clone + Send + 'static,
+        R: Clone + Default + Send + 'static,
+        N: Default + Send + 'static,
+    {
+        /// An async generator whose body `start` makes from its end of the channel.
+        pub fn new<B, F>(start: B) -> Self
+        where
+            B: FnOnce(Co<T, R, N>) -> F,
+            F: Future<Output = Result<R, Error>> + Send + 'static,
+        {
+            let channel = Arc::new(Mutex::new(Channel {
+                yielded: None,
+                resume: None,
+            }));
+            let body: Body<R> = Box::pin(start(Co(channel.clone())));
+            Self(Arc::new_cyclic(|this| Generator {
+                machine: Mutex::new(Machine {
+                    state: State::Start,
+                    queue: VecDeque::new(),
+                    body: Some(body),
+                }),
+                channel,
+                this: this.clone(),
+            }))
+        }
+
+        /// `next(value)`, `return(value)` or `throw(error)`: a promise of the iterator
+        /// result, as `map` makes it (`Step`, or the value or `undefined`).
+        pub fn request<U: Clone + Send + 'static>(
+            &self,
+            how: Resume<N, R>,
+            map: fn(Step<T, R>) -> U,
+        ) -> Promise<U> {
+            let promise = Promise::pending();
+            let target = promise.clone();
+            self.0.resume(
+                how,
+                Box::new(move |outcome| match outcome {
+                    Ok(step) => target.resolve_value(map(step)),
+                    Err(error) => target.reject(error),
+                }),
+            );
+            promise
+        }
+
+        /// `next()`: a promise of the iterator result.
+        pub fn next(&self) -> Promise<Step<T, R>> {
+            self.request(Resume::Next(N::default()), ::core::convert::identity)
+        }
+
+        /// `return()` (as `for await` calls it on an early exit).
+        pub fn finish(&self) -> Promise<Step<T, R>> {
+            self.request(Resume::Return(R::default()), ::core::convert::identity)
+        }
+    }
+
+    impl<T: Clone + Send + 'static> AsyncGen<T> {
+        /// `for await` over an array of values.
+        pub fn from_values(items: Vec<T>) -> Self {
+            Self::from_sync(Gen::from_vec(items), false, Promise::resolved)
+        }
+
+        /// `for await` over an array of promises.
+        pub fn from_promises(items: Vec<Promise<T>>) -> Self {
+            Self::from_sync(Gen::from_vec(items), false, Promise::adopt)
+        }
+
+        /// `for await` over a sync iterator of values.
+        pub fn from_iterator(iterator: Gen<T>) -> Self {
+            Self::from_sync(iterator, true, Promise::resolved)
+        }
+
+        /// `for await` over a sync iterator of promises.
+        pub fn from_promise_iterator(iterator: Gen<Promise<T>>) -> Self {
+            Self::from_sync(iterator, true, Promise::adopt)
+        }
+
+        /// An async-from-sync iterator over `iterator` (which has a `return()` method when
+        /// `closable`), whose values `wrap` resolves to promises (PromiseResolve).
+        fn from_sync<P: Send + 'static>(
+            iterator: Gen<P>,
+            closable: bool,
+            wrap: fn(P) -> Promise<T>,
+        ) -> Self {
+            Self(Arc::new(FromSync {
+                iterator,
+                closable,
+                wrap,
+            }))
+        }
+    }
+
+    enum State {
+        /// Created; the body has not started (`suspended-start`).
+        Start,
+        /// Suspended at a `yield` (`suspended-yield`).
+        Suspended,
+        /// Running or awaiting (`executing`).
+        Executing,
+        /// Done, settling the requests left (`draining-queue`).
+        Draining,
+        /// Done (`completed`).
+        Completed,
+    }
+
+    /// A request (AsyncGeneratorRequest): its completion, taken when the body resumes with
+    /// it, and what settles its promise.
+    struct Request<T, R, N> {
+        completion: Option<Resume<N, R>>,
+        settle: Settle<T, R>,
+    }
+
+    struct Machine<T, R, N> {
+        state: State,
+        queue: VecDeque<Request<T, R, N>>,
+        /// The body, out while it is being polled.
+        body: Option<Body<R>>,
+    }
+
+    /// An async generator object.
+    struct Generator<T, R, N> {
+        machine: Mutex<Machine<T, R, N>>,
+        channel: Arc<Mutex<Channel<T, R, N>>>,
+        this: Weak<Self>,
+    }
+
+    impl<T, R, N> Source<T, R, N> for Generator<T, R, N>
+    where
+        T: Clone + Send + 'static,
+        R: Clone + Default + Send + 'static,
+        N: Default + Send + 'static,
+    {
+        fn resume(&self, how: Resume<N, R>, settle: Settle<T, R>) {
+            let mut machine = lock(&self.machine);
+            match how {
+                Resume::Next(sent) => {
+                    if matches!(machine.state, State::Completed) {
+                        drop(machine);
+                        settle(Ok(Step::Done(R::default())));
+                        return;
+                    }
+                    machine.queue.push_back(Request {
+                        completion: Some(Resume::Next(sent)),
+                        settle,
+                    });
+                    if matches!(machine.state, State::Start | State::Suspended) {
+                        drop(machine);
+                        self.resume_front();
+                    }
+                }
+                Resume::Return(value) => {
+                    machine.queue.push_back(Request {
+                        completion: Some(Resume::Return(value)),
+                        settle,
+                    });
+                    match machine.state {
+                        State::Start | State::Completed => {
+                            machine.state = State::Draining;
+                            machine.body = None;
+                            drop(machine);
+                            self.await_return();
+                        }
+                        State::Suspended => {
+                            drop(machine);
+                            self.resume_front();
+                        }
+                        State::Executing | State::Draining => {}
+                    }
+                }
+                Resume::Throw(error) => {
+                    if matches!(machine.state, State::Start) {
+                        machine.state = State::Completed;
+                        machine.body = None;
+                    }
+                    if matches!(machine.state, State::Completed) {
+                        drop(machine);
+                        settle(Err(error));
+                        return;
+                    }
+                    machine.queue.push_back(Request {
+                        completion: Some(Resume::Throw(error)),
+                        settle,
+                    });
+                    if matches!(machine.state, State::Suspended) {
+                        drop(machine);
+                        self.resume_front();
+                    }
+                }
+            }
+        }
+    }
+
+    impl<T, R, N> Wake for Generator<T, R, N>
+    where
+        T: Clone + Send + 'static,
+        R: Clone + Default + Send + 'static,
+        N: Default + Send + 'static,
+    {
+        /// An awaited promise settled: the body goes on.
+        fn wake(self: Arc<Self>) {
+            self.poll_body();
+        }
+    }
+
+    impl<T, R, N> Generator<T, R, N>
+    where
+        T: Clone + Send + 'static,
+        R: Clone + Default + Send + 'static,
+        N: Default + Send + 'static,
+    {
+        /// AsyncGeneratorResume with the oldest request's completion.
+        fn resume_front(&self) {
+            {
+                let mut machine = lock(&self.machine);
+                let started = !matches!(machine.state, State::Start);
+                machine.state = State::Executing;
+                let completion = machine
+                    .queue
+                    .front_mut()
+                    .and_then(|request| request.completion.take())
+                    .expect("a request to resume with");
+                // The value sent to a body that has not started is dropped.
+                if started {
+                    lock(&self.channel).resume = Some(completion);
+                }
+            }
+            self.poll_body();
+        }
+
+        /// Runs the body until it yields, awaits or completes.
+        fn poll_body(&self) {
+            let Some(this) = self.this.upgrade() else {
+                return;
+            };
+            let waker = Waker::from(this);
+            loop {
+                let Some(mut body) = lock(&self.machine).body.take() else {
+                    return;
+                };
+                match body.as_mut().poll(&mut Context::from_waker(&waker)) {
+                    Poll::Pending => {
+                        let yielded = lock(&self.channel).yielded.take();
+                        let mut machine = lock(&self.machine);
+                        machine.body = Some(body);
+                        // Awaiting: the awaited promise's reaction resumes the body.
+                        let Some(value) = yielded else {
+                            return;
+                        };
+                        // AsyncGeneratorYield: the oldest request is done; the body goes on
+                        // with the next one at once, or suspends.
+                        let request = machine
+                            .queue
+                            .pop_front()
+                            .expect("a request is running the body");
+                        let next = machine
+                            .queue
+                            .front_mut()
+                            .map(|front| front.completion.take().expect("a pending request"));
+                        if next.is_none() {
+                            machine.state = State::Suspended;
+                        }
+                        drop(machine);
+                        (request.settle)(Ok(Step::Yield(value)));
+                        let Some(completion) = next else {
+                            return;
+                        };
+                        lock(&self.channel).resume = Some(completion);
+                    }
+                    Poll::Ready(outcome) => {
+                        lock(&self.machine).state = State::Draining;
+                        self.complete_step(outcome.map(Step::Done));
+                        self.drain_queue();
+                        return;
+                    }
+                }
+            }
+        }
+
+        /// AsyncGeneratorCompleteStep: settles the oldest request's promise.
+        fn complete_step(&self, outcome: Result<Step<T, R>, Error>) {
+            let request = lock(&self.machine)
+                .queue
+                .pop_front()
+                .expect("a request to complete");
+            (request.settle)(outcome);
+        }
+
+        /// AsyncGeneratorDrainQueue: settles the requests left once the body is done.
+        fn drain_queue(&self) {
+            loop {
+                let mut machine = lock(&self.machine);
+                let Some(front) = machine.queue.front_mut() else {
+                    machine.state = State::Completed;
+                    return;
+                };
+                match front.completion.take() {
+                    Some(Resume::Return(value)) => {
+                        front.completion = Some(Resume::Return(value));
+                        drop(machine);
+                        self.await_return();
+                        return;
+                    }
+                    Some(Resume::Throw(error)) => {
+                        drop(machine);
+                        self.complete_step(Err(error));
+                    }
+                    _ => {
+                        drop(machine);
+                        self.complete_step(Ok(Step::Done(R::default())));
+                    }
+                }
+            }
+        }
+
+        /// AsyncGeneratorAwaitReturn: a `return(value)` request of a done generator settles
+        /// once `value` is awaited.
+        fn await_return(&self) {
+            let value = {
+                let mut machine = lock(&self.machine);
+                let front = machine.queue.front_mut().expect("a return request");
+                match front.completion.take() {
+                    Some(Resume::Return(value)) => value,
+                    _ => ::core::unreachable!("the oldest request returns"),
+                }
+            };
+            let Some(this) = self.this.upgrade() else {
+                return;
+            };
+            Promise::resolved(value).subscribe(Box::new(move |outcome| {
+                this.complete_step(outcome.map(Step::Done));
+                this.drain_queue();
+            }));
+        }
+    }
+
+    /// An async-from-sync iterator (CreateAsyncFromSyncIterator).
+    struct FromSync<P, T> {
+        iterator: Gen<P>,
+        /// The sync iterator has a `return()` method (a generator; an array's has none).
+        closable: bool,
+        wrap: fn(P) -> Promise<T>,
+    }
+
+    impl<P: Send + 'static, T: Clone + Send + 'static> FromSync<P, T> {
+        /// AsyncFromSyncIteratorContinuation: the result settles in the reaction job of the
+        /// value's promise; when it rejects (with `close`), the sync iterator is closed first.
+        fn continuation(&self, value: Option<P>, close: bool, settle: Settle<T, ()>) {
+            let Some(value) = value else {
+                Promise::resolved(()).subscribe(Box::new(move |_| settle(Ok(Step::Done(())))));
+                return;
+            };
+            let iterator = self.iterator.clone();
+            let closable = self.closable;
+            (self.wrap)(value).subscribe(Box::new(move |outcome| match outcome {
+                Ok(value) => settle(Ok(Step::Yield(value))),
+                Err(error) => {
+                    if close && closable {
+                        // IteratorClose with a throw completion: its own failure is ignored.
+                        let _ = iterator.finish();
+                    }
+                    settle(Err(error));
+                }
+            }));
+        }
+    }
+
+    impl<P: Send + 'static, T: Clone + Send + 'static> Source<T, (), ()> for FromSync<P, T> {
+        fn resume(&self, how: Resume<(), ()>, settle: Settle<T, ()>) {
+            match how {
+                Resume::Next(()) => match self.iterator.next() {
+                    Ok(value) => self.continuation(value, true, settle),
+                    Err(error) => settle(Err(error)),
+                },
+                Resume::Return(()) if !self.closable => settle(Ok(Step::Done(()))),
+                Resume::Return(()) => match self.iterator.finish() {
+                    Ok(value) => self.continuation(value, false, settle),
+                    Err(error) => settle(Err(error)),
+                },
+                Resume::Throw(error) => settle(Err(error)),
+            }
+        }
+    }
+}

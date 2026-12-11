@@ -1183,6 +1183,11 @@ pub(crate) enum Expr {
         #[serde(default)]
         value: Option<Box<Expr>>,
     },
+    /// What `for await` iterates, as an async iterator (`agen<T>`): an async iterator itself,
+    /// or an async-from-sync iterator over an array or a sync iterator of values or promises.
+    GenAsyncFrom {
+        input: Box<Expr>,
+    },
     /// A generator object as an iterator returning and sent nothing (`gen<T>`): an adapter
     /// that forwards `next()`, `return()` and `throw()` to it.
     GenErase {

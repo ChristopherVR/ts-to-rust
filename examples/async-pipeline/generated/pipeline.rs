@@ -595,7 +595,9 @@ pub mod __tsr_async {
             })))
         }
 
-        fn pending() -> Self {
+        /// A pending promise, settled by `resolve_value`, `resolve_promise` or `reject` (the
+        /// async generator runtime's requests).
+        pub fn pending() -> Self {
             Self::with_state(State::Pending(Vec::new()), false, false)
         }
 
@@ -658,14 +660,14 @@ pub mod __tsr_async {
         }
 
         /// The promise's resolve function called with a value that is not a promise.
-        fn resolve_value(&self, value: T) {
+        pub fn resolve_value(&self, value: T) {
             if self.first_resolution() {
                 self.settle(Ok(value));
             }
         }
 
         /// The promise's reject function.
-        fn reject(&self, error: Error) {
+        pub fn reject(&self, error: Error) {
             if self.first_resolution() {
                 self.settle(Err(error));
             }
@@ -717,7 +719,7 @@ pub mod __tsr_async {
         }
 
         /// PerformPromiseThen with a native reaction: runs in a job once the promise settles.
-        fn subscribe(&self, reaction: Reaction<T>) {
+        pub fn subscribe(&self, reaction: Box<dyn FnOnce(Result<T, Error>) + Send>) {
             let mut inner = lock(&self.0);
             inner.handled = true;
             let ready = match &mut inner.state {

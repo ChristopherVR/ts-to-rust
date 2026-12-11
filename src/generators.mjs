@@ -12,6 +12,7 @@
 // alive: such an argument must be fresh, module data, or a local nothing changes, and a
 // parameter of the calling function only when the generator cannot outlive that call.
 import ts from 'typescript';
+import { promisedOf } from './promises.mjs';
 
 const K = ts.SyntaxKind;
 
@@ -59,6 +60,8 @@ const stepOf = type => {
 // Library types compiled as iterators.
 const ITERATORS = new Set(['Generator', 'Iterable', 'IterableIterator', 'Iterator', 'IteratorObject',
   'ArrayIterator', 'MapIterator', 'SetIterator', 'StringIterator']);
+const ASYNC_ITERATORS = new Set(['AsyncGenerator', 'AsyncIterable', 'AsyncIterableIterator', 'AsyncIterator',
+  'AsyncIteratorObject']);
 const RESULTS = new Set(['IteratorYieldResult', 'IteratorReturnResult']);
 
 export { yieldedOf, generatorParts, generatorType, stepOf };
@@ -108,14 +111,15 @@ export function createGeneratorLowering(ctx) {
   // `Generator<T, R, N>`, `Iterable<T>`, ... → `gen<..>` ('' when unsupported); an iterator
   // result (`IteratorResult<T, R>`) → its result type; undefined for other types.
   function valueType(type) {
-    if (libraryNamed(type, ITERATORS)) {
+    const isAsync = libraryNamed(type, ASYNC_ITERATORS);
+    if (isAsync || libraryNamed(type, ITERATORS)) {
       const [value, returned, sent] = checker.getTypeArguments(type) ?? [];
       if (!value) return '';
       const yields = iteratorOf(ctx.ownedType(value)) && ctx.ownedType(value);
       const returns = completionType(returned, 'void');
       const next = completionType(sent, 'unit');
-      if (!yields || !returns || !next) return '';
-      return generatorType({ yields, returns, sent: next });
+      if (!yields || !returns || !next || isAsync && yields.includes('promise<')) return '';
+      return generatorType({ yields, returns, sent: next, async: isAsync });
     }
     const result = resultOf(type);
     if (result) {
@@ -142,11 +146,15 @@ export function createGeneratorLowering(ctx) {
 
   const isGenerator = fnNode => Boolean(fnNode?.asteriskToken);
 
-  // The body of a generator function returning `result` (`gen<..>`): a `generator` block.
+  // The body of a generator function returning `result` (`gen<..>`, or `agen<..>` for an async
+  // generator): a `generator` block.
   function body(fnNode, scope, result, prefix = []) {
-    if (fnNode.modifiers?.some(modifier => modifier.kind === K.AsyncKeyword)) fail(fnNode, 'async generators are unsupported');
+    const isAsync = Boolean(fnNode.modifiers?.some(modifier => modifier.kind === K.AsyncKeyword));
     const parts = generatorParts(result);
-    if (!parts || parts.async) fail(fnNode.type ?? fnNode, 'a generator must return a Generator, Iterable or Iterator of a supported type');
+    if (!parts || parts.async !== isAsync) {
+      fail(fnNode.type ?? fnNode, isAsync ? 'an async generator must return an AsyncGenerator, AsyncIterable or AsyncIterator of a supported type'
+        : 'a generator must return a Generator, Iterable or Iterator of a supported type');
+    }
     const lowered = ctx.lowerList(fnNode.body.statements, scope, parts.returns);
     if (parts.returns === 'void' && lowered.at(-1)?.kind === 'return') lowered.pop();
     return { kind: 'generator', type: result, body: [...prefix, ...lowered], owns: true };
@@ -178,20 +186,58 @@ export function createGeneratorLowering(ctx) {
     if (!ts.isYieldExpression(node)) return undefined;
     const { yields } = bodyType(node);
     if (node.asteriskToken) return [{ kind: 'yieldfrom', input: delegated(node, locals).ir }];
+    return [{ kind: 'yield', value: yielded(node, locals) }];
+  }
+
+  // The value a `yield` gives out: in an async generator, awaited first.
+  function yielded(node, locals) {
+    const { yields, async } = bodyType(node);
     if (!node.expression) {
-      return [{ kind: 'yield', value: ctx.coerce({ type: 'undefined', ir: null }, yields, node) }];
+      const value = ctx.coerce({ type: 'undefined', ir: null }, yields, node);
+      return async ? { kind: 'await', value, fresh: true } : value;
     }
-    const value = ctx.coerce(ctx.owned(ctx.expression(node.expression, locals), node.expression), yields, node.expression);
-    return [{ kind: 'yield', value }];
+    const value = ctx.expression(node.expression, locals);
+    if (async && promisedOf(value.type) === yields) return { kind: 'await', value: value.ir, fresh: true };
+    const coerced = ctx.coerce(ctx.owned(value, node.expression), yields, node.expression);
+    return async ? { kind: 'await', value: coerced, fresh: true } : coerced;
+  }
+
+  // `return value` in an async generator awaits the value first; undefined elsewhere.
+  function asyncReturn(node, locals, result) {
+    let fn = node.parent;
+    while (fn && !ts.isFunctionLike(fn)) fn = fn.parent;
+    if (!isGenerator(fn) || !fn.modifiers?.some(modifier => modifier.kind === K.AsyncKeyword) || !node.expression) return undefined;
+    const value = ctx.expression(node.expression, locals);
+    const inner = promisedOf(value.type);
+    const awaited = inner
+      ? { type: inner, ir: { kind: 'await', value: value.ir, fresh: true } }
+      : { type: value.type, ir: { kind: 'await', value: ctx.owned(value, node.expression).ir, fresh: true } };
+    return ctx.coerce(awaited, result, node.expression);
+  }
+
+  // What `for await` iterates, as an async iterator: an async iterator itself, or an array or
+  // sync iterator of values or promises (an async-from-sync iterator, whose values are
+  // awaited). An array is copied when the loop starts, exact only while nothing can change it.
+  function asyncIterable(value, node) {
+    const parts = generatorParts(value.type);
+    if (parts?.async) return value;
+    const element = ctx.elementOf(value.type) ?? parts?.yields;
+    if (!element) fail(node, `for await needs an async iterable, an array or an iterable, got ${value.type}`);
+    if (ctx.elementOf(value.type)) checkCopied(node, 'for await over an array');
+    const yields = promisedOf(element) ?? element;
+    return { type: generatorType({ yields, async: true }), ir: { kind: 'genasyncfrom', input: value.ir } };
   }
 
   // The iterator (or array) a `yield*` delegates to.
   function delegated(node, locals) {
-    const { yields, returns, sent } = bodyType(node);
+    const { yields, returns, sent, async } = bodyType(node);
     const input = ctx.owned(ctx.expression(node.expression, locals), node.expression);
-    if (ctx.elementOf(input.type) === yields) return input;
+    if (ctx.elementOf(input.type) === yields && !async) return input;
     const inner = generatorParts(input.type);
-    if (!inner || inner.async || inner.yields !== yields) {
+    // In an async generator, of async iterators only (a sync one would need an async-from-sync
+    // iterator forwarding throw()).
+    if (async && !inner?.async) fail(node.expression, 'yield* of a sync iterable in an async generator is unsupported');
+    if (!inner || inner.async !== async || inner.yields !== yields) {
       fail(node.expression, `yield* needs an iterator or array of ${yields}, got ${input.type}`);
     }
     if (returns !== 'void' && inner.returns !== returns) {
@@ -205,7 +251,7 @@ export function createGeneratorLowering(ctx) {
 
   // `yield value` and `yield* iterator` whose value is used.
   function yieldValue(node, locals) {
-    const { yields, sent } = bodyType(node);
+    const { sent } = bodyType(node);
     let value;
     if (node.asteriskToken) {
       const input = delegated(node, locals);
@@ -216,10 +262,7 @@ export function createGeneratorLowering(ctx) {
       if (sent === 'unit') {
         fail(node, 'the value of yield is unsupported where the generator type sends nothing (declare Generator<T, TReturn, TNext>)');
       }
-      const yielded = node.expression
-        ? ctx.coerce(ctx.owned(ctx.expression(node.expression, locals), node.expression), yields, node.expression)
-        : ctx.coerce({ type: 'undefined', ir: null }, yields, node);
-      value = { type: sent, ir: { kind: 'yield', value: yielded } };
+      value = { type: sent, ir: { kind: 'yield', value: yielded(node, locals) } };
     }
     // TypeScript types the value without `undefined` when TNext (or TReturn) excludes it,
     // though `next()` without an argument (or a done iterator) gives `undefined`: unwrapping it
@@ -361,7 +404,6 @@ export function createGeneratorLowering(ctx) {
     if (fnNode.name || fnNode.parameters.length || node.arguments.length) {
       fail(node, 'a generator function called where it is written must be anonymous and take no arguments');
     }
-    if (fnNode.modifiers?.some(modifier => modifier.kind === K.AsyncKeyword)) fail(fnNode, 'async generators are unsupported');
     const type = ctx.valueType(ctx.typeAt(node));
     if (!generatorParts(type)) fail(node, 'unsupported generator type: ' + checker.typeToString(ctx.typeAt(node)));
     checkCaptures(fnNode, locals);
@@ -405,7 +447,8 @@ export function createGeneratorLowering(ctx) {
       if (ts.isPropertyAccessExpression(callee) && !callee.questionDotToken && !node.questionDotToken
           && ['next', 'return', 'throw'].includes(callee.name.text)) {
         const receiverType = ctx.typeAt(callee.expression);
-        if (libraryNamed(receiverType, ITERATORS) || yieldedOf(ctx.valueType(receiverType) ?? '')) {
+        if (libraryNamed(receiverType, ITERATORS) || libraryNamed(receiverType, ASYNC_ITERATORS)
+            || generatorParts(ctx.valueType(receiverType) ?? '')) {
           return resume(node, callee.name.text, locals);
         }
       }
@@ -546,14 +589,18 @@ export function createGeneratorLowering(ctx) {
   function resume(node, method, locals) {
     const callee = node.expression;
     if (node.arguments.length > 1) fail(node, `${method}() takes one argument`);
-    const [arg] = node.arguments;
+    let [arg] = node.arguments;
+    // `undefined` is what no argument sends.
+    if (arg && method !== 'throw' && ts.isIdentifier(ctx.stripParens(arg)) && ctx.stripParens(arg).text === 'undefined'
+        && !locals.get(checker.getSymbolAtLocation(ctx.stripParens(arg)))) arg = undefined;
     const input = iteratorOperand(callee.expression, locals);
     const parts = generatorParts(input.type);
     const type = ctx.valueType(ctx.typeAt(node));
-    if (!type || type !== resultType(parts.yields, parts.returns)) {
+    const expected = resultType(parts.yields, parts.returns);
+    if (!type || type !== (parts.async ? `promise<${expected}>` : expected)) {
       fail(node, 'unsupported iterator result type: ' + checker.typeToString(ctx.typeAt(node)));
     }
-    if (method === 'next' && !arg && type === ctx.optionalOf(parts.yields)) {
+    if (method === 'next' && !arg && !parts.async && type === ctx.optionalOf(parts.yields)) {
       return { type, ir: { kind: 'gennext', input: input.ir } };
     }
     if (method !== 'next' && input.ir.kind === 'genfromarray') fail(node, `${method}() of a collection iterator is unsupported`);
@@ -608,7 +655,7 @@ export function createGeneratorLowering(ctx) {
       return { type: `gen<${ctx.elementOf(array.type)}>`, ir: { kind: 'genfromarray', input: array.ir } };
     }
     const input = ctx.expression(node, locals);
-    if (!yieldedOf(input.type)) fail(node, 'expected an iterator');
+    if (!generatorParts(input.type)) fail(node, 'expected an iterator');
     return input;
   }
 
@@ -637,6 +684,7 @@ export function createGeneratorLowering(ctx) {
     ];
   }
 
-  return { valueType, body, statement, expression, fromArray, forOf, adapter, checkArguments, checkCaptures, isGenerator, resultOf, containsIterator,
+  return { valueType, body, statement, expression, fromArray, forOf, adapter, asyncReturn, asyncIterable, checkArguments, checkCaptures,
+    isGenerator, resultOf, containsIterator,
     checkSuspendedLoop };
 }

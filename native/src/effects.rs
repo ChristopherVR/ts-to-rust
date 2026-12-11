@@ -458,6 +458,7 @@ impl<'a> Effects<'a> {
             Expr::GenFromArray { input }
             | Expr::StepDone { input }
             | Expr::StepValue { input, .. }
+            | Expr::GenAsyncFrom { input }
             | Expr::GenErase { input } => self.expression(input),
             // A `yield` is resumed by `throw()`, a `yield*` and resuming a generator run code
             // that may throw.
@@ -1096,6 +1097,7 @@ pub(crate) fn is_generator_expression(expr: &Expr) -> bool {
             | Expr::StepDone { .. }
             | Expr::StepValue { .. }
             | Expr::StepNew { .. }
+            | Expr::GenAsyncFrom { .. }
             | Expr::GenErase { .. }
     )
 }

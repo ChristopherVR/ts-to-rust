@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -382,13 +382,22 @@ export async function unhandled(): Promise<string> {
   assert.match(rust.stderr, /Uncaught \(in promise\) Error: negative -1/u);
 });
 
+// Async generators and for await, with the exact order of their jobs among other microtasks.
+test('async generators and for await match Node', async t => {
+  const source = readFileSync(new URL('./fixtures/async-generators.ts', import.meta.url), 'utf8');
+  await compare(t, source, ['forAwaitGenerator', 'forAwaitBreak', 'forAwaitArrays', 'manualAsyncNext', 'awaitInside',
+    'errorsPropagate', 'rejectedElement', 'syncIteratorOfPromises', 'sendAndReturn', 'returnBeforeStart', 'localAsyncGenerators', 'delegation', 'delegatedReturn', 'delegatedForAwait', 'throwInLoopBody']);
+});
+
 test('unsupported async forms fail closed', t => {
-  rejects(t, `export async function f(xs: number[]): Promise<number> {
+  rejects(t, `export async function f(): Promise<number> {
+  const xs = [1];
   let total = 0;
-  for await (const x of xs) total += x;
+  for await (const x of xs) { total += x; xs.push(x); }
   return total;
-}`, /for await is unsupported/u);
-  rejects(t, `export async function* f(): AsyncGenerator<number> { yield 1; }`, /synchronous|generator/u);
+}`, /for await over an array keeps a copy of xs, which changes later/u);
+  rejects(t, `async function* h(): AsyncGenerator<number> { yield* [1, 2]; }
+export async function f(): Promise<number> { let n = 0; for await (const x of h()) n += x; return n; }`, /yield\* of a sync iterable in an async generator is unsupported/u);
   rejects(t, `export async function f(): Promise<number> {
   const response = await fetch('https://example.com');
   return response.status;

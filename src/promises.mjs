@@ -515,7 +515,6 @@ export function createPromiseLowering(ctx) {
       let fn = node.parent;
       while (fn && !ts.isFunctionLike(fn)) fn = fn.parent;
       if (!isAsync(fn)) fail(node, 'await is only supported directly inside an async function');
-      if (ts.isForOfStatement(node.parent) && node.parent.awaitModifier) fail(node.parent, 'for await is unsupported');
       const type = ctx.typeAt(node.expression);
       if (isThenable(type)) fail(node.expression, 'awaiting a thenable that is not a Promise is unsupported');
       const operand = ctx.stripParens(node.expression);

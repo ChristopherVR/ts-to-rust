@@ -60,8 +60,8 @@ test('typed const arrows preserve concise and block bodies across module imports
 
 test('async, generic, curried and rest arrow shapes cannot replace existing output', async t => {
   for (const [source, error] of [
-    ['export const f = async (ns: number[]): Promise<number> => { for await (const n of ns) return n; return 0; };',
-      /for await is unsupported/u],
+    ['export const f = async (ns: number[]): Promise<number> => { for await (const [i, n] of ns.entries()) return i + n; return 0; };',
+      /entry iterators of an array are unsupported/u],
     ['export const f = <T>(n: T): T => n;', /non-generic|at least one supported export/u],
     ['export const f = (n: number) => (g: (x: number) => number) => g(n);', /unsupported result type/u],
     ['export const f = (...[n]: number[]): number => n ?? 0;', /without rest/u],

@@ -9,7 +9,7 @@ import { checkInteropPackages, createInterop } from './interop.mjs';
 import { loadUnits, packageSourceFiles, unitContext, UnitMap, unitNotes, unitOptions } from './package-units.mjs';
 import { createModuleEvaluator } from './const-eval.mjs';
 import { createPromiseLowering } from './promises.mjs';
-import { createGeneratorLowering, yieldedOf } from './generators.mjs';
+import { createGeneratorLowering, generatorParts, yieldedOf } from './generators.mjs';
 import { alwaysCaptured, compileRegex, RegexError } from './regex.mjs';
 
 const K = ts.SyntaxKind;
@@ -1688,7 +1688,6 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
         || implementation.modifiers?.some(modifier => modifier.kind !== K.ExportKeyword && modifier.kind !== K.AsyncKeyword)) {
       fail(implementation, 'expected a named, synchronous function implementation');
     }
-    if (implementation.asteriskToken && promises.isAsync(implementation)) fail(implementation, 'async generators are unsupported');
     const module = owner.getSourceFile();
     const name = moduleBindingName(nameNode);
     const base = { name: module === source ? name : joinName('__tsr_m' + moduleIndex, name),
@@ -4849,7 +4848,7 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
     }
     const signature = fnOf(type);
     if (!signature) fail(fnNode, 'unsupported function type: ' + typeName(checker.getTypeAtLocation(fnNode)));
-    if (fnNode.modifiers?.some(modifier => modifier.kind === K.AsyncKeyword)) {
+    if (fnNode.modifiers?.some(modifier => modifier.kind === K.AsyncKeyword) && !fnNode.asteriskToken) {
       fail(fnNode, 'async function values are unsupported (async arrows are supported as callbacks)');
     }
     if (fnNode.typeParameters?.length) fail(fnNode, 'generic closures are unsupported');
@@ -6919,8 +6918,7 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
       return [{ kind: 'forof', name: local.name, mutable, input: { kind: 'dictkeys', input: input.ir }, body: [{ kind: 'if', test: present, yes: body }] }];
     }
     if (ts.isForOfStatement(node)) {
-      if (node.awaitModifier) fail(node, 'for await is unsupported');
-      const overMap = mapLoop(node, locals, result);
+      const overMap = !node.awaitModifier && mapLoop(node, locals, result);
       if (overMap) return overMap;
       const list = node.initializer;
       const pattern = ts.isVariableDeclarationList(list) && list.declarations.length === 1
@@ -6936,7 +6934,7 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
       // `array.entries()`, `array.keys()`, `array.values()`: the array, with the index counted.
       let iteratedNode = node.expression;
       let arrayMethod;
-      {
+      if (!node.awaitModifier) {
         const call = stripParens(node.expression);
         if (ts.isCallExpression(call) && ts.isPropertyAccessExpression(call.expression) && !q(call) && !q(call.expression)
             && !call.arguments.length && ['entries', 'keys', 'values'].includes(call.expression.name.text)
@@ -6947,10 +6945,13 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
       }
       let input = expression(iteratedNode, locals);
       input = classIterator(input, node.expression) ?? input;
+      // `for await`: an async iterator (an array or sync iterator through an async-from-sync
+      // iterator), whose results the loop awaits.
+      if (node.awaitModifier) input = generators.asyncIterable(input, node.expression);
       const statements = ts.isBlock(node.statement) ? node.statement.statements : [node.statement];
-      if (yieldedOf(input.type)) {
+      if (yieldedOf(input.type) || node.awaitModifier) {
         // An iterator: `next()` until it is done, `return()` when the body leaves early.
-        const element = yieldedOf(input.type);
+        const element = generatorParts(input.type).yields;
         const bodyScope = new Map(locals);
         const mutable = scope === ts.NodeFlags.Let;
         const unpacked = [];
@@ -7067,6 +7068,8 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
         if (!definedOf(result)) fail(node, 'expected a return value');
         return [{ kind: 'return', value: { kind: 'undefined', type: result } }];
       }
+      const awaited = generators.asyncReturn(node, locals, result);
+      if (awaited) return [{ kind: 'return', value: awaited }];
       if (truthyReturn) return [{ kind: 'return', value: callbackReturn(node.expression, locals, result) }];
       const view = viewReturn(node.expression, locals, result);
       if (view) return [{ kind: 'return', value: coerce(view, result, node.expression) }];
@@ -7776,7 +7779,6 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
         if (ts.isDecorator(modifier)) fail(modifier, 'decorators are unsupported');
         if (modifier.kind === K.AccessorKeyword) fail(modifier, 'auto-accessor fields are unsupported');
         if (modifier.kind === K.DeclareKeyword) fail(modifier, '`declare` fields are unsupported');
-        if (modifier.kind === K.AsyncKeyword && member.asteriskToken) fail(modifier, 'async generators are unsupported');
       }
       const name = member.name;
       // `[Symbol.iterator]()`: the method for...of, spread and iterable parameters call.

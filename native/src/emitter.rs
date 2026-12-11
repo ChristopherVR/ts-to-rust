@@ -398,7 +398,20 @@ impl<'m> Emitter<'m> {
         let (host_runtimes, host_crates) = emitter.host_runtimes();
         emitter.output.borrow_mut().push_str(&host_runtimes);
         emitter.function_types()?;
+        // Async generators build on the promise and generator runtimes.
+        let uses_agen = emitter.output.borrow().contains("self::__tsr_agen::");
+        if uses_agen {
+            if emitter.uses_global_name("__tsr_agen") {
+                return invalid("module binding conflicts with the async generator runtime");
+            }
+            emitter.output.borrow_mut().push('\n');
+            emitter
+                .output
+                .borrow_mut()
+                .push_str(include_str!("async_generator_runtime.rs"));
+        }
         if emitter.throws
+            || uses_agen
             || host_runtimes.contains("super::__tsr_error::")
             || emitter.output.borrow().contains("self::__tsr_async::")
             || emitter.output.borrow().contains("self::__tsr_func::")
@@ -484,6 +497,7 @@ impl<'m> Emitter<'m> {
         }
         if emitter.output.borrow().contains("self::__tsr_async::")
             || host_runtimes.contains("super::__tsr_async::")
+            || uses_agen
         {
             if emitter.uses_global_name("__tsr_async") {
                 return invalid("module binding conflicts with the promise runtime");
@@ -494,7 +508,7 @@ impl<'m> Emitter<'m> {
                 .borrow_mut()
                 .push_str(include_str!("async_runtime.rs"));
         }
-        if emitter.output.borrow().contains("self::__tsr_gen::") {
+        if emitter.output.borrow().contains("self::__tsr_gen::") || uses_agen {
             if emitter.uses_global_name("__tsr_gen") {
                 return invalid("module binding conflicts with the generator runtime");
             }
@@ -4019,7 +4033,7 @@ impl<'m> Emitter<'m> {
             Some((place, union)) => (format!("&{place}"), union, true),
             None => {
                 let value = self.render_expression(value, scope, true)?;
-                (value.rust, value.ty, false)
+                (strip_outer_parens(&value.rust).to_owned(), value.ty, false)
             }
         };
         let Some(members) = union.union_members() else {
@@ -4374,6 +4388,7 @@ impl<'m> Emitter<'m> {
             | Expr::StepDone { .. }
             | Expr::StepValue { .. }
             | Expr::StepNew { .. }
+            | Expr::GenAsyncFrom { .. }
             | Expr::GenErase { .. } => {
                 unreachable!("generator expressions are rendered above")
             }
@@ -7717,4 +7732,24 @@ fn emit_helper(
             output.push('\n');
         }
     }
+}
+
+/// An expression without the parentheses around all of it (a `match` scrutinee needs none).
+fn strip_outer_parens(text: &str) -> &str {
+    let Some(inner) = text
+        .strip_prefix('(')
+        .and_then(|rest| rest.strip_suffix(')'))
+    else {
+        return text;
+    };
+    let mut depth = 0_usize;
+    for byte in inner.bytes() {
+        match byte {
+            b'(' => depth += 1,
+            b')' if depth == 0 => return text,
+            b')' => depth -= 1,
+            _ => {}
+        }
+    }
+    if depth == 0 { inner } else { text }
 }

@@ -28,13 +28,22 @@ pub(super) struct GeneratorState {
     bodies: RefCell<Vec<Scalar>>,
 }
 
-/// The parts of a generator type: yielded, returned and sent value types.
+/// The parts of a (synchronous) generator type: yielded, returned and sent value types.
 fn parts(ty: Scalar) -> Result<(Scalar, Scalar, Scalar)> {
     match ty.generator_parts() {
         Some((yields, returns, sent, false)) => Ok((yields, returns, sent)),
         _ => invalid(format!("expected a generator, got {ty}")),
     }
 }
+
+/// The parts of a generator or async generator type, and whether it is async.
+fn any_parts(ty: Scalar) -> Result<(Scalar, Scalar, Scalar, bool)> {
+    ty.generator_parts()
+        .map_or_else(|| invalid(format!("expected a generator, got {ty}")), Ok)
+}
+
+const ASYNC: &str = "self::__tsr_async";
+const AGEN: &str = "self::__tsr_agen";
 
 impl Emitter<'_> {
     /// Generator expressions (see `Expr::Generator` and the variants after it).
@@ -58,7 +67,7 @@ impl Emitter<'_> {
                 owns,
                 bind,
             } => {
-                let (_, returns, _) = parts(*ty)?;
+                let (_, returns, _, is_async) = any_parts(*ty)?;
                 let (mut prelude, mut inner, opening) = self.captures(body, scope, *owns, true)?;
                 if let Some(bound) = bind {
                     let value = self
@@ -77,7 +86,7 @@ impl Emitter<'_> {
                     )?;
                 }
                 self.generators.bodies.borrow_mut().push(*ty);
-                let text = self.body_text(body, &mut inner, returns, false, &opening);
+                let text = self.body_text(body, &mut inner, returns, is_async, &opening);
                 self.generators.bodies.borrow_mut().pop();
                 let text = text?;
                 let made = format!("<{ty}>::new(move |{CO}| async move {{\n{text}}})");
@@ -99,9 +108,53 @@ impl Emitter<'_> {
                 (value, resume(format!("{receiver}.next()"))?)
             }
             Expr::GenReturn { input } => {
+                let (receiver, ty) = self.receiver(input, scope)?;
+                if let Some((_, _, _, true)) = ty.generator_parts() {
+                    // AsyncIteratorClose: awaits the result.
+                    let call =
+                        self.must_propagate(&format!("{ASYNC}::wait({receiver}.finish()).await"))?;
+                    return Ok(Rendered {
+                        ty: Scalar::Void,
+                        rust: format!("{{ {call}; }}"),
+                    });
+                }
                 let (receiver, _) = self.generator_receiver(input, scope)?;
                 let call = resume(format!("{receiver}.finish()"))?;
                 (Scalar::Void, format!("{{ {call}; }}"))
+            }
+            Expr::GenAsyncFrom { input } => {
+                let ty = self.expression_type(input, scope)?;
+                if let Some((_, _, _, true)) = ty.generator_parts() {
+                    return self.expression(input, scope);
+                }
+                let (value, items, constructor) = if let Some(element) = ty.element() {
+                    let items = if super::is_fresh(input) {
+                        self.expression(input, scope)?.rust
+                    } else {
+                        format!("{}.to_vec()", self.array_view(input, scope)?)
+                    };
+                    match element.promised() {
+                        Some(value) => (value, items, "from_promises"),
+                        None => (element, items, "from_values"),
+                    }
+                } else if let Some(element) = ty.yielded() {
+                    let iterator = self.owned_value(input, scope)?.rust;
+                    match element.promised() {
+                        Some(value) => (value, iterator, "from_promise_iterator"),
+                        None => (element, iterator, "from_iterator"),
+                    }
+                } else {
+                    return invalid(format!("for await over {ty}"));
+                };
+                let Some(async_ty) =
+                    Scalar::generator_of(value, Scalar::Void, Scalar::unit(), true)
+                else {
+                    return invalid(format!("an async iterator of {value}"));
+                };
+                (
+                    async_ty,
+                    format!("{AGEN}::AsyncGen::<{value}>::{constructor}({items})"),
+                )
             }
             Expr::GenResume {
                 input,
@@ -146,7 +199,7 @@ impl Emitter<'_> {
                 (generator_of(yields)?, format!("{receiver}.erased()"))
             }
             Expr::Yield { value } => {
-                let (yields, returns, sent) = parts(self.body_type()?)?;
+                let (yields, returns, sent, _) = any_parts(self.body_type()?)?;
                 if sent == Scalar::unit() {
                     return invalid("the value of a yield in a generator sent nothing");
                 }
@@ -224,11 +277,18 @@ impl Emitter<'_> {
         scope: &Scopes,
         propagate: bool,
     ) -> Result<Rendered> {
-        let (receiver, input_ty) = self.generator_receiver(input, scope)?;
-        let (yields, returns, sent) = parts(input_ty)?;
+        let (receiver, input_ty) = self.receiver(input, scope)?;
+        let (yields, returns, sent, is_async) = any_parts(input_ty)?;
         let step = Scalar::step(yields, returns);
-        let option = Scalar::optional(yields).filter(|_| yields.defined().is_none());
-        if Some(ty) != step && Some(ty) != option {
+        let option = Scalar::optional(yields)
+            .filter(|_| yields.defined().is_none() && returns == Scalar::Void);
+        let promised = step.and_then(Scalar::promise).filter(|_| is_async);
+        let valid = if is_async {
+            Some(ty) == promised || Some(ty) == option.and_then(Scalar::promise)
+        } else {
+            Some(ty) == step || Some(ty) == option
+        };
+        if !valid {
             return invalid(format!("{method}() of {input_ty} as {ty}"));
         }
         let argument = |target: Scalar| -> Result<String> {
@@ -240,16 +300,36 @@ impl Emitter<'_> {
                 None => Ok(undefined(target)),
             }
         };
-        let call = match method {
-            "next" => format!("{receiver}.step({})", argument(sent)?),
-            "return" => format!("{receiver}.ret({})", argument(returns)?),
+        let how = match method {
+            "next" => format!("{GEN}::Resume::Next({})", argument(sent)?),
+            "return" => format!("{GEN}::Resume::Return({})", argument(returns)?),
             "throw" => {
                 let Some(error) = value else {
                     return invalid("throw() needs an error");
                 };
-                format!("{receiver}.throw({})", self.error_value(error, scope)?)
+                format!("{GEN}::Resume::Throw({})", self.error_value(error, scope)?)
             }
             _ => return invalid(format!("unknown iterator method {method}")),
+        };
+        if is_async {
+            // A promise of the result, which the async generator settles.
+            let map = if Some(ty) == promised {
+                "::core::convert::identity"
+            } else {
+                "self::__tsr_gen::Step::into_option"
+            };
+            return Ok(Rendered {
+                ty,
+                rust: format!("{receiver}.request({how}, {map})"),
+            });
+        }
+        let call = match method {
+            "next" => format!("{receiver}.step({})", argument(sent)?),
+            "return" => format!("{receiver}.ret({})", argument(returns)?),
+            _ => format!(
+                "{receiver}.throw({})",
+                self.error_value(value.expect("checked above"), scope)?
+            ),
         };
         let call = if propagate {
             self.must_propagate(&call)?
@@ -322,12 +402,27 @@ impl Emitter<'_> {
     /// `next(value)` sends (with `used`; otherwise a statement), or returning or throwing from
     /// the body when it is resumed by `return()` or `throw()`.
     fn resumed(&self, value: &str, returns: Scalar, used: bool) -> Result<String> {
+        let (_, _, _, is_async) = any_parts(self.body_type()?)?;
         let (returned, leave) = if returns == Scalar::Void {
             ("()", self.generator_return(None))
         } else {
             (
                 "__tsr_returned",
                 self.generator_return(Some("__tsr_returned")),
+            )
+        };
+        // An async generator awaits the value it is returned (AsyncGeneratorUnwrapYieldResumption).
+        let (returned, leave) = if !is_async {
+            (returned, leave)
+        } else if returns == Scalar::Void {
+            let awaited = self.must_propagate(&format!("{ASYNC}::wait_value(()).await"))?;
+            ("()", format!("{awaited}; {leave}"))
+        } else {
+            let awaited =
+                self.must_propagate(&format!("{ASYNC}::wait_value(__tsr_returned).await"))?;
+            (
+                "__tsr_returned",
+                format!("let __tsr_returned = {awaited}; {leave}"),
             )
         };
         let thrown = self.throw_statement("::core::result::Result::Err(__tsr_thrown)");
@@ -356,9 +451,74 @@ impl Emitter<'_> {
         invalid(format!("yield* sends {outer} to an iterator sent {inner}"))
     }
 
+    /// `yield* input` in an async generator, of an async iterator: each request is forwarded
+    /// and its result awaited; values are yielded as they are (not awaited again), and a value
+    /// returned to the outer generator is awaited before it is forwarded.
+    fn async_delegation(&self, input: &Expr, scope: &Scopes) -> Result<(Scalar, String)> {
+        let (yields, returns, sent, _) = any_parts(self.body_type()?)?;
+        let input_ty = self.expression_type(input, scope)?;
+        let (inner_yields, inner_returns, inner_sent, true) = any_parts(input_ty)? else {
+            return invalid(format!("yield* of {input_ty} in an async generator"));
+        };
+        if inner_yields != yields || (returns != inner_returns && returns != Scalar::Void) {
+            return invalid(format!("yield* of {input_ty} in a generator of {yields}"));
+        }
+        let inner = self.expression(input, scope)?.rust;
+        let request = |how: String| {
+            self.must_propagate(&format!(
+                "{ASYNC}::wait(__tsr_inner.request({GEN}::Resume::{how}, ::core::convert::identity)).await"
+            ))
+        };
+        let first = request(format!(
+            "Next({})",
+            Self::forwarded(Scalar::unit(), inner_sent, "()")?
+        ))?;
+        let next = request(format!(
+            "Next({})",
+            Self::forwarded(sent, inner_sent, "__tsr_sent")?
+        ))?;
+        let throw = request("Throw(__tsr_thrown)".to_owned())?;
+        // The inner result's returned value is not awaited again (ecma262 #2819, as in V8).
+        let (returned, close, leave, done) = if returns == Scalar::Void {
+            (
+                "()",
+                request(format!("Return({})", undefined(inner_returns)))?,
+                self.generator_return(None),
+                "_",
+            )
+        } else {
+            (
+                "__tsr_returned",
+                request("Return(__tsr_returned)".to_owned())?,
+                self.generator_return(Some("__tsr_returned")),
+                "__tsr_returned",
+            )
+        };
+        let unwrap = if returns == Scalar::Void {
+            self.must_propagate(&format!("{ASYNC}::wait_value(()).await"))?
+        } else {
+            format!(
+                "let __tsr_returned = {}",
+                self.must_propagate(&format!("{ASYNC}::wait_value(__tsr_returned).await"))?
+            )
+        };
+        let sent_pattern = if inner_sent == Scalar::unit() || sent == Scalar::unit() {
+            "_"
+        } else {
+            "__tsr_sent"
+        };
+        let text = format!(
+            "{{ let __tsr_inner = {inner}; let mut __tsr_step = {first}; loop {{ match __tsr_step {{ {GEN}::Step::Done(__tsr_done) => break __tsr_done, {GEN}::Step::Yield(__tsr_value) => {{ __tsr_step = match {CO}.suspend(__tsr_value).await {{ {GEN}::Resume::Next({sent_pattern}) => {next}, {GEN}::Resume::Throw(__tsr_thrown) => {throw}, {GEN}::Resume::Return({returned}) => {{ {unwrap}; match {close} {{ {GEN}::Step::Done({done}) => {{ {leave} }} __tsr_left => __tsr_left }} }} }}; }} }} }} }}"
+        );
+        Ok((inner_returns, text))
+    }
+
     /// `yield* input` of an iterator: a block delegating `next(value)`, `return(value)` and
     /// `throw(error)` to it, evaluating to what it returns; and the type of that value.
     fn delegation(&self, input: &Expr, scope: &Scopes) -> Result<(Scalar, String)> {
+        if any_parts(self.body_type()?)?.3 {
+            return self.async_delegation(input, scope);
+        }
         let (yields, returns, sent) = parts(self.body_type()?)?;
         let input_ty = self.expression_type(input, scope)?;
         let (inner_yields, inner_returns, inner_sent) = parts(input_ty)?;
@@ -419,7 +579,7 @@ impl Emitter<'_> {
     ) -> Result<()> {
         match node {
             Stmt::Yield { value } => {
-                let (ty, returns, _) = parts(self.body_type()?)?;
+                let (ty, returns, _, _) = any_parts(self.body_type()?)?;
                 let value = if ty == Scalar::unit() {
                     "()".to_owned()
                 } else {
@@ -429,9 +589,9 @@ impl Emitter<'_> {
                 self.line(depth, &self.resumed(&value, returns, false)?);
             }
             Stmt::YieldFrom { input } => {
-                let (ty, returns, _) = parts(self.body_type()?)?;
+                let (ty, returns, _, is_async) = any_parts(self.body_type()?)?;
                 let input_ty = self.expression_type(input, scope)?;
-                if input_ty.element() == Some(ty) {
+                if input_ty.element() == Some(ty) && !is_async {
                     // An array's values: an array iterator has no `return()` (a return
                     // completion leaves at once) and no `throw()`.
                     let items = format!("{}.to_vec()", self.array_view(input, scope)?);
@@ -464,11 +624,21 @@ impl Emitter<'_> {
                 name,
                 mutable,
             } => {
-                let Some(ty) = scope.get(iter).and_then(|local| local.ty.yielded()) else {
+                let Some((ty, _, _, is_async)) =
+                    scope.get(iter).and_then(|local| local.ty.generator_parts())
+                else {
                     return invalid(format!("{iter} is not an iterator local"));
                 };
                 let iter = self.emitted_name(iter, scope).to_owned();
-                let next = self.must_propagate(&format!("{iter}.next()"))?;
+                let next = if is_async {
+                    // `for await`: awaits each result.
+                    format!(
+                        "{}.into_option()",
+                        self.must_propagate(&format!("{ASYNC}::wait({iter}.next()).await"))?
+                    )
+                } else {
+                    self.must_propagate(&format!("{iter}.next()"))?
+                };
                 self.bind_local(
                     scope,
                     name,

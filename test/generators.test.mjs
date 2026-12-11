@@ -59,7 +59,9 @@ test('generator objects are Send and Sync', t => {
 test('generator features outside the supported subset fail at conversion', async t => {
   const gen = 'function* g(): Generator<number> { yield 1; }\n';
   await rejects(t, [
-    ['async generator', 'export async function* f(): AsyncGenerator<number> { yield 1; }', /async generators are unsupported/u],
+    ['yield* of a sync generator in an async generator', `function* g(): Generator<number> { yield 1; }
+async function* h(): AsyncGenerator<number> { yield* g(); }
+export async function f(): Promise<number> { let n = 0; for await (const x of h()) n += x; return n; }`, /yield\* of a sync iterable in an async generator is unsupported/u],
     ['yield as a value where nothing is sent', 'function* g(): Generator<number, void, undefined> { const x = yield 1; }\n'
       + 'export function f(): number { return [...g()].length; }', /the value of yield is unsupported where the generator type sends nothing/u],
     ['next(value) where nothing is sent', gen + 'export function f(): boolean { return g().next(1).done === true; }',
