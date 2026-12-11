@@ -10,6 +10,7 @@ pub(crate) mod interop;
 mod json;
 mod promises;
 mod regexp;
+mod weak;
 
 use crate::CompileError;
 use crate::effects::fallible_functions;
@@ -555,6 +556,7 @@ impl<'m> Emitter<'m> {
             )
             .expect("writing to a String cannot fail");
         }
+        let weak = emitter.output.borrow().contains("self::__tsr_weak::");
         // The interop runtime shares the event loop's job queue (and runs timers on it).
         if emitter.output.borrow().contains("self::__tsr_async::")
             || host_runtimes.contains("super::__tsr_async::")
@@ -566,15 +568,36 @@ impl<'m> Emitter<'m> {
             }
             emitter.output.borrow_mut().push('\n');
             let runtime = include_str!("async_runtime.rs");
-            if module.virtualclock {
-                emitter.output.borrow_mut().push_str(&runtime.replacen(
+            let mut runtime = if module.virtualclock {
+                runtime.replacen(
                     "const VIRTUAL_CLOCK: bool = false;",
                     "const VIRTUAL_CLOCK: bool = true;",
                     1,
-                ));
+                )
             } else {
-                emitter.output.borrow_mut().push_str(runtime);
+                runtime.to_owned()
+            };
+            // Weak references release their kept objects, and finalization registries queue
+            // their cleanups, at the end of each microtask checkpoint.
+            runtime = if weak {
+                runtime.replace(
+                    "        // @weak-checkpoint\n",
+                    "        super::__tsr_weak::clear_kept_objects();\n        for job in super::__tsr_weak::finalization_jobs() {\n            host_slot().fill(job);\n        }\n",
+                )
+            } else {
+                runtime.replace("        // @weak-checkpoint\n", "")
+            };
+            emitter.output.borrow_mut().push_str(&runtime);
+        }
+        if weak {
+            if emitter.uses_global_name("__tsr_weak") {
+                return invalid("module binding conflicts with the weak reference runtime");
             }
+            emitter.output.borrow_mut().push('\n');
+            emitter
+                .output
+                .borrow_mut()
+                .push_str(include_str!("weak.rs"));
         }
         if emitter.output.borrow().contains("self::__tsr_gen::") || uses_agen {
             if emitter.uses_global_name("__tsr_gen") {
@@ -867,7 +890,14 @@ impl<'m> Emitter<'m> {
                         )
                         .expect("writing to a String cannot fail");
                     } else {
-                        let symbol = matches!(value, Expr::SymbolNew);
+                        let symbol = matches!(
+                            value,
+                            Expr::SymbolNew
+                                | Expr::WeakCall {
+                                    op: crate::ir::WeakOp::New,
+                                    ..
+                                }
+                        );
                         let value = self
                             .owned_value(value, &scope)?
                             .expect(*ty, "module data")?;
@@ -1722,6 +1752,7 @@ impl<'m> Emitter<'m> {
                             ..
                         }
                         | Expr::RegExpCall { .. }
+                        | Expr::WeakCall { .. }
                         | Expr::DateCall {
                             op: DateOp::SetTime
                                 | DateOp::SetUtcFullYear
@@ -6149,6 +6180,41 @@ impl<'m> Emitter<'m> {
                 Scalar::symbol(),
                 "self::__tsr_symbol::Symbol::fresh()".to_owned(),
             ),
+            Expr::SymbolCall { op, args } => {
+                use crate::ir::SymbolOp as S;
+                let [arg] = args.as_slice() else {
+                    return invalid("a symbol operation takes one argument");
+                };
+                let module = "self::__tsr_symbol";
+                match op {
+                    S::Described => (
+                        Scalar::symbol(),
+                        format!(
+                            "{module}::Symbol::described({})",
+                            self.text_view(arg, scope)?
+                        ),
+                    ),
+                    S::For => (
+                        Scalar::symbol(),
+                        format!(
+                            "{module}::Symbol::registered({})",
+                            self.text_view(arg, scope)?
+                        ),
+                    ),
+                    S::Description | S::Text | S::KeyFor => {
+                        let symbol = self
+                            .expression(arg, scope)?
+                            .expect(Scalar::symbol(), "symbol operand")?;
+                        match op {
+                            S::Description => {
+                                (Scalar::OptionalText, format!("({symbol}).description()"))
+                            }
+                            S::KeyFor => (Scalar::OptionalText, format!("({symbol}).key()")),
+                            _ => (Scalar::Text, format!("({symbol}).text()")),
+                        }
+                    }
+                }
+            }
             Expr::Closure { ty, body, .. } => {
                 // Stored in a value: only as a plain `fn` pointer, which captures nothing.
                 let captures = crate::effects::used_names(body)
@@ -7734,6 +7800,7 @@ impl<'m> Emitter<'m> {
                     self.dyn_expression(*op, args, *null, *ty, name.as_deref(), scope, propagate)?;
                 (ty, wrap(rust))
             }
+            Expr::WeakCall { op, args, ty } => self.weak_call(*op, args, *ty, scope)?,
             Expr::MathCall { name, args } => {
                 let args = args
                     .iter()
@@ -7893,6 +7960,7 @@ fn is_data(ty: Scalar) -> bool {
         || ty == Scalar::regexp()
         || ty == Scalar::bigint()
         || ty.class_name().is_some()
+        || ty.weak_parts().is_some()
 }
 
 /// Owned function values: a shared closure, compared by identity (JavaScript's `===`).
@@ -7963,11 +8031,32 @@ pub mod __tsr_cell {
 }
 ";
 
-/// JavaScript symbols: ids from a counter, so each `Symbol()` differs from every other.
+/// JavaScript symbols: ids from a counter, so each `Symbol()` differs from every other. The
+/// descriptions of described symbols, and the global registry of `Symbol.for`, are tables
+/// shared by all threads (a described symbol's description lives as long as the program).
 const SYMBOL_MODULE: &str = "
 #[allow(dead_code)]
 pub mod __tsr_symbol {
+    use ::std::collections::HashMap;
+    use ::std::sync::{LazyLock, Mutex, PoisonError};
+    use ::std::vec::Vec;
+
     static NEXT: ::std::sync::atomic::AtomicU64 = ::std::sync::atomic::AtomicU64::new(0);
+
+    #[derive(Default)]
+    struct Tables {
+        /// Descriptions by symbol id.
+        descriptions: HashMap<u64, Vec<u16>>,
+        /// `Symbol.for` keys and their symbols, both ways.
+        registered: HashMap<Vec<u16>, u64>,
+        keys: HashMap<u64, Vec<u16>>,
+    }
+
+    static TABLES: LazyLock<Mutex<Tables>> = LazyLock::new(Mutex::default);
+
+    fn tables() -> ::std::sync::MutexGuard<'static, Tables> {
+        TABLES.lock().unwrap_or_else(PoisonError::into_inner)
+    }
 
     #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
     pub struct Symbol(u64);
@@ -7985,6 +8074,44 @@ pub mod __tsr_symbol {
         /// The symbol with an id, made by `fresh` or by JavaScript (ids from 2^52 up).
         pub fn from_id(id: u64) -> Self {
             Self(id)
+        }
+
+        /// `Symbol(description)`.
+        pub fn described(description: &[u16]) -> Self {
+            let symbol = Self::fresh();
+            tables().descriptions.insert(symbol.0, description.to_vec());
+            symbol
+        }
+
+        /// `Symbol.for(key)`: one symbol per key, for the whole program.
+        pub fn registered(key: &[u16]) -> Self {
+            let mut tables = tables();
+            if let Some(id) = tables.registered.get(key) {
+                return Self(*id);
+            }
+            let symbol = Self::fresh();
+            tables.registered.insert(key.to_vec(), symbol.0);
+            tables.keys.insert(symbol.0, key.to_vec());
+            tables.descriptions.insert(symbol.0, key.to_vec());
+            symbol
+        }
+
+        /// `symbol.description`.
+        pub fn description(self) -> Option<Vec<u16>> {
+            tables().descriptions.get(&self.0).cloned()
+        }
+
+        /// `Symbol.keyFor(symbol)`.
+        pub fn key(self) -> Option<Vec<u16>> {
+            tables().keys.get(&self.0).cloned()
+        }
+
+        /// `symbol.toString()`: `Symbol(description)`.
+        pub fn text(self) -> Vec<u16> {
+            let mut text: Vec<u16> = \"Symbol(\".encode_utf16().collect();
+            text.extend(self.description().unwrap_or_default());
+            text.push(u16::from(b')'));
+            text
         }
     }
 }

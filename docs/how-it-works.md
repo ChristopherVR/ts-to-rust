@@ -45,6 +45,7 @@ The generated module is self-contained: the parts of the runtime a program uses 
 | `__tsr_async` | Promises, microtasks, timers and the event loop | `native/src/async_runtime.rs` |
 | `__tsr_gen` | Generator objects: resumable bodies, `next()`, `return()` | `native/src/generator_runtime.rs` |
 | `__tsr_date` | `Date` objects with V8's UTC semantics and ISO parsing | `native/src/date.rs` |
+| `__tsr_weak` | `WeakMap`, `WeakSet`, `WeakRef`, `FinalizationRegistry` over object handles | `native/src/weak.rs` |
 | `__tsr_func` | Owned function values (`Func`) and shared cells (`Cell`) | `native/src/emitter.rs` |
 | `__tsr_js` | The QuickJS interop runtime (interop mode only) | `native/src/emitter/interop_runtime.rs` |
 | `__tsr_host_*` | The host platform layer: `atob`/`btoa`, Web Crypto, ... ([Host APIs](language/host-apis.md)) | `native/src/host/*.rs` |
@@ -73,6 +74,7 @@ TypeScript types decide the Rust representation. The rule throughout: JavaScript
 | Function-typed parameter | `&mut dyn FnMut(..) -> R` | Borrowed closure. |
 | Stored or returned function value | `Func<dyn Fn(..) -> Result<R, Error> + Send + Sync>`, a newtype over `Arc` | "Owned function value". |
 | `Date` | `Arc<RwLock<f64>>` handle | Identity and a mutable time value. |
+| `WeakMap<K, V>`, `WeakSet<K>`, `WeakRef<K>`, `FinalizationRegistry<H>` | `Arc<Mutex<..>>` handles | Keys and targets held through weak handles. |
 | `Promise<T>` | `Arc<Mutex<..>>` promise handle | Driven by the embedded event loop. |
 | `Generator<T>`, `Iterable<T>` | `Arc<Mutex<..>>` generator handle | An `async` block polled once per `next()`. |
 | `throw` | `Result<T, Error>` | Callers propagate with `?`. |

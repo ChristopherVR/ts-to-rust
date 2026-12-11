@@ -430,6 +430,50 @@ pub(crate) enum DynOp {
     Item,
 }
 
+/// Symbol operations.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq)]
+#[serde(rename_all = "lowercase")]
+pub(crate) enum SymbolOp {
+    /// `Symbol(description)`: a new symbol with a description (a string).
+    Described,
+    /// `symbol.description`: the description, or `undefined`.
+    Description,
+    /// `symbol.toString()`, `String(symbol)`: `Symbol(description)`.
+    Text,
+    /// `Symbol.for(key)`: the registered symbol for the key, made on first use.
+    For,
+    /// `Symbol.keyFor(symbol)`: the key of a registered symbol, or `undefined`.
+    KeyFor,
+}
+
+/// Operations of weak collections and references.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq)]
+#[serde(rename_all = "lowercase")]
+pub(crate) enum WeakOp {
+    /// `new WeakMap()`, `new WeakSet()`.
+    New,
+    /// `new WeakRef(target)`.
+    NewRef,
+    /// `new FinalizationRegistry(cleanup)`: the cleanup is an owned function value.
+    NewRegistry,
+    /// `map.get(key)`.
+    Get,
+    /// `map.has(key)`, `set.has(value)`.
+    Has,
+    /// `map.set(key, value)`, as a statement.
+    Set,
+    /// `set.add(value)`, as a statement.
+    Add,
+    /// `map.delete(key)`, `set.delete(value)`.
+    Delete,
+    /// `ref.deref()`.
+    Deref,
+    /// `registry.register(target, held, token?)`.
+    Register,
+    /// `registry.unregister(token)`.
+    Unregister,
+}
+
 /// `Date` operations; the local-time ones read the host time zone
 /// (`native/src/host/localtime.rs`).
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq)]
@@ -1162,6 +1206,11 @@ pub(crate) enum Expr {
     Void,
     /// `Symbol()`: a new symbol, unequal to every other.
     SymbolNew,
+    /// A symbol operation (see `SymbolOp`).
+    SymbolCall {
+        op: SymbolOp,
+        args: Vec<Expr>,
+    },
     /// A `Date` operation (see `DateOp`); a method's receiver is the first argument.
     DateCall {
         op: DateOp,
@@ -1178,6 +1227,14 @@ pub(crate) enum Expr {
         ty: Option<Scalar>,
         #[serde(default)]
         name: Option<String>,
+    },
+    /// A `WeakMap`, `WeakSet`, `WeakRef` or `FinalizationRegistry` operation (see `WeakOp`); a
+    /// method's receiver is the first argument, and a constructor names the type it makes.
+    WeakCall {
+        op: WeakOp,
+        args: Vec<Expr>,
+        #[serde(rename = "type", default)]
+        ty: Option<Scalar>,
     },
     /// `items.map(callback)` and the other callback methods; `initial` is reduce's start value.
     ArrayCallback {

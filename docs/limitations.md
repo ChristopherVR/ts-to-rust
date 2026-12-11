@@ -12,7 +12,8 @@ The compiler's contract is that a converted program behaves as it does in Node.j
 |---|---|
 | Numbers, `bigint`, `Math`, integer operators | Supported |
 | Strings, template literals, regular expressions | Supported, UTF-16 exact; literal patterns only |
-| Arrays, tuples, records, dictionaries, `Map`, `Set` | Supported as values, and as shared handles where the program aliases a collection it changes; no `WeakMap`/`WeakSet` |
+| Arrays, tuples, records, dictionaries, `Map`, `Set` | Supported as values, and as shared handles where the program aliases a collection it changes |
+| `WeakMap`, `WeakSet`, `WeakRef`, `FinalizationRegistry` | Supported over class instances and object types with identity |
 | `Uint8Array` and the other integer typed arrays, `Float32Array`/`Float64Array`, `DataView`, `TextEncoder`/`TextDecoder` | Supported (no shared `ArrayBuffer`s, no streaming decode) |
 | Functions, closures, owned function values, generics, rest parameters | Supported |
 | Classes, inheritance, accessors, `Error` subclasses | Supported, also generic classes, classes extending `Array`, static blocks, module-level class expressions, classes in functions, decorators (standard and `experimentalDecorators`), `accessor` fields and mixins; reference cycles are collected |
@@ -40,6 +41,7 @@ These are known, documented differences. Each is either unobservable to a well-t
 | `Math.random` | V8's xorshift128+ with a random seed | The same generator with its own random seed; sequences differ, as between Node runs | [Numbers](language/numbers.md#math) |
 | `**`, `Math.pow` | The C library's `pow` that Node.js was built with (statically linked on Windows) | The C library's `pow` the program is linked with; on Windows about 2 in 10,000 random operand pairs differ from Node.js in the last bit | [Exponentiation](language/numbers.md#exponentiation) |
 | Reference cycles through promises or generators | Collected by the GC | Leak (cycles through fields, arrays, records, dictionaries, `Map` values and function values are collected) | [Classes](language/classes.md#reference-cycles) |
+| `WeakRef.deref()`, `FinalizationRegistry` cleanups | The target dies when V8 collects it; cleanups run later or never | The target dies with its last handle or when the cycle collector reclaims it (after the job that kept it); cleanups run as the next host tasks | [Weak collections](language/records.md#weak-collections-and-references) |
 | NaN bits written by `setFloat32`/`setFloat64` | A NaN's own bits; a signaling NaN stored in a number array is quieted; some arithmetic NaNs depend on the JIT tier | The NaN's own bits; arrays keep a signaling NaN | [Bytes](language/bytes.md#over-owned-bytes) |
 | Dates in local time | Use the host time zone | Fail at conversion; parsing a local date-time string panics | [Dates](language/dates.md#local-time) |
 | Unhandled rejections, uncaught errors in callbacks | Print the throw site, the stack and the Node.js version; exit code 1 | Print the stack's first line (`Error: message`); exit code 1 | [Async](language/async.md#unhandled-rejections-and-uncaught-errors) |
@@ -51,13 +53,12 @@ These are known, documented differences. Each is either unobservable to a well-t
 
 Unsupported TypeScript fails at conversion; an unsupported type names the part that fails it, down to a method's parameter or result (`Store (method find: (path: string | readonly string[]) => number (parameter path: string | readonly string[]))`). Among the larger gaps:
 
-- `WeakMap`/`WeakSet`.
-- Async generators and `for await`; `Promise.allSettled`; `process.nextTick`.
+- Async generators and `for await`; `Promise.allSettled` (its `reason` is `any`); `process.nextTick`.
 - Module namespace objects as values, namespace re-exports, `import()` of a computed specifier or with its promise used other than by `await`, `import.meta`, other top-level `await`, anonymous default-exported classes, and cycles of modules that read each other while loading.
 - Class decorators returning a class not written in the decorator, decorators on classes in functions, mixins applied other than in an `extends` clause or a module-level `const` (inside functions, or as values), classes in functions used as values, capturing variables that change, or with static state, subclassing built-ins other than `Error` and `Array` (see [Classes](language/classes.md#decorators)).
 - `Date` local time and string conversions.
 - `Math.cbrt`, `Math.imul`, `Math.fround`, `Math.clz32`.
-- Symbol descriptions, `Symbol.for` and well-known symbols.
+- Well-known symbols other than `[Symbol.iterator]()` methods (`Symbol.toPrimitive`, `Symbol.toStringTag`, `Symbol.hasInstance`, `Symbol.asyncIterator`) and symbol-keyed properties.
 - JavaScript packages beyond the patterns the [JavaScript lane](modules/javascript-packages.md) handles (`@xmldom/xmldom`'s `DOMParser` does not compile yet; it runs through interop mode).
 - DOM and Node APIs and I/O (`fetch`, `fs`, workers, `DecompressionStream`/`CompressionStream`, `crypto.subtle`, streams): these need a host platform layer, which is a later milestone.
 

@@ -1300,6 +1300,7 @@ pub mod __tsr_async {
                 uncaught(&error);
             }
         }
+        // @weak-checkpoint
     }
 
     /// The list due first: the least expiry, then the least list id.

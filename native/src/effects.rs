@@ -855,6 +855,8 @@ impl<'a> Effects<'a> {
             | Expr::Extremum { args, .. }
             | Expr::MathCall { args, .. }
             | Expr::DateCall { args, .. }
+            | Expr::WeakCall { args, .. }
+            | Expr::SymbolCall { args, .. }
             | Expr::ArrayLiteral { items: args, .. }
             | Expr::ArrayConcat { parts: args, .. }
             | Expr::RecordLiteral { fields: args, .. } => self.expressions(args),

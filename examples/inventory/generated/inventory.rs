@@ -701,6 +701,30 @@ pub mod __tsr_object {
         {
             Env(Some(self.0.clone()))
         }
+
+        /// A reference that does not keep the object alive (`WeakMap` keys, `WeakRef`s).
+        pub fn weak(&self) -> WeakHandle<T> {
+            WeakHandle(::std::sync::Arc::downgrade(&self.0))
+        }
+
+        /// The object's identity: its address, which no other object takes while a handle or
+        /// a weak handle to it exists.
+        pub fn address(&self) -> usize {
+            ::std::sync::Arc::as_ptr(&self.0).addr()
+        }
+    }
+
+    /// A weak handle: reaches the object while it is alive, without keeping it alive.
+    pub struct WeakHandle<T>(::std::sync::Weak<::std::sync::RwLock<T>>);
+
+    impl<T> WeakHandle<T> {
+        pub fn upgrade(&self) -> ::core::option::Option<Handle<T>> {
+            self.0.upgrade().map(Handle)
+        }
+
+        pub fn alive(&self) -> bool {
+            self.0.strong_count() > 0
+        }
     }
 
     /// The handle a closure keeps to its environment (the object holding the values it

@@ -78,7 +78,14 @@ Optional chains (`a?.b.c`, `a?.[i]`, `a?.m()`) test their base once. `String(x)`
 
 ## Symbols
 
-`symbol` values are ids from a counter, compared by identity: `Symbol()` (no description or a string literal one; a module constant is created once), `===`, `typeof` (`"symbol"`). Descriptions, conversions, `Symbol.for` and well-known symbols are unsupported.
+`symbol` values are ids from a counter, compared by identity: `Symbol()` and `Symbol(description)` (the description converted with ToString; a module constant is created once), `===`, `typeof` (`"symbol"`).
+
+- `symbol.description` (`undefined` without one), `symbol.toString()` and `String(symbol)` (`Symbol(description)`), `symbol.valueOf()`.
+- `Symbol.for(key)` returns one symbol per key for the whole program (its description is the key); `Symbol.keyFor(symbol)` returns the key of a registered symbol and `undefined` for any other.
+- Descriptions and registered keys are kept in tables shared by all threads for the life of the program.
+- `[Symbol.iterator]()` methods of classes make them iterable (see [Generators and iteration](generators.md)).
+
+Fail at conversion: well-known symbols other than as a `[Symbol.iterator]` class member name (`Symbol.asyncIterator`, `Symbol.toPrimitive`, `Symbol.toStringTag`, `Symbol.hasInstance` as values or member names; a class member with another computed name fails as "computed member names are unsupported"), symbol-keyed properties of records and classes, symbols as `Map` keys, and symbol-keyed properties of `globalThis` (`globalThis[Symbol.for(key)]`). The checker rejects implicit conversions of a symbol to a string (template literals, `+`), which throw in JavaScript.
 
 ## Host feature detection
 

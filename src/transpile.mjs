@@ -91,6 +91,10 @@ const mapOf = type => /^map<(f64|bool|text),(.*)>$/u.exec(type ?? '')?.slice(1);
 const setOf = type => /^set<(f64|bool|text)>$/u.exec(type ?? '')?.[1];
 const keyOf = type => mapOf(type)?.[0] ?? setOf(type);
 const COLLECTIONS = new Set(['Map', 'ReadonlyMap', 'Set', 'ReadonlySet']);
+// The weak collections and references, by their compiler type's name.
+const WEAK_TYPES = new Map([['WeakMap', 'weakmap'], ['WeakSet', 'weakset'], ['WeakRef', 'weakref'],
+  ['FinalizationRegistry', 'finreg']]);
+const weakOf = type => /^(weakmap|weakset|weakref|finreg)<(.*)>$/u.exec(type ?? '')?.slice(1);
 // The key of a class's `[Symbol.iterator]()` method among its members.
 const ITERATOR_KEY = '@@iterator';
 const ASYNC_ITERATOR_KEY = '@@asyncIterator';
@@ -969,6 +973,25 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       const element = ownedType(checker.getTypeArguments(type)[0]);
       return element && element !== 'bytes' && element !== 'dataview' ? arrayOf(element) : undefined;
     }
+    if (WEAK_TYPES.has(type.symbol?.name) && type.symbol.declarations?.every(
+      decl => isDefaultLibrary(decl.getSourceFile()))) {
+      // Keys and targets are objects with identity: class instances and records (records used
+      // so are shared objects, see `findSharedRecords`). Values cannot be collections, whose
+      // copies would betray JavaScript's sharing.
+      const kind = WEAK_TYPES.get(type.symbol.name);
+      const [keyType, valueTypeArgument] = checker.getTypeArguments(type);
+      const plain = value => value && !['bytes', 'dataview', 'void'].includes(value) && !hasFn(value)
+        && !isCollection(definedOf(value) ?? value);
+      if (kind === 'finreg') {
+        const held = keyType && ownedType(keyType);
+        return plain(held) ? `finreg<${held}>` : undefined;
+      }
+      const key = keyType && valueType(keyType);
+      if (!classOf(key) && !(recordOf(key) && !tupleRecords.has(recordOf(key)))) return undefined;
+      if (kind !== 'weakmap') return `${kind}<${key}>`;
+      const value = valueTypeArgument && ownedType(valueTypeArgument);
+      return plain(value) ? `weakmap<${key};${value}>` : undefined;
+    }
     if (COLLECTIONS.has(type.symbol?.name) && type.symbol.declarations?.every(
       decl => isDefaultLibrary(decl.getSourceFile()))) {
       // Keys compare with SameValueZero; object keys (reference identity) are unsupported.
@@ -1723,9 +1746,19 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
   function isDataInitializer(node) {
     node = node && stripAssertions(node);
     return Boolean(node) && (ts.isObjectLiteralExpression(node) || ts.isArrayLiteralExpression(node)
-      || isCollectionConstructor(node) || isTypedConstructor(node) || isClassConstructor(node)
+      || isCollectionConstructor(node) || isTypedConstructor(node) || isClassConstructor(node) || isWeakConstructor(node)
       // `Symbol()` runs once, when the module loads: one identity for every use.
-      || ts.isCallExpression(node) && ts.isIdentifier(node.expression) && node.expression.text === 'Symbol' && builtin(node.expression));
+      || ts.isCallExpression(node) && ts.isIdentifier(node.expression) && node.expression.text === 'Symbol' && builtin(node.expression)
+      // `Symbol.for(key)`: the registered symbol, the same whenever it is made.
+      || ts.isCallExpression(node) && ts.isPropertyAccessExpression(node.expression) && !node.expression.questionDotToken
+        && ts.isIdentifier(node.expression.expression) && node.expression.expression.text === 'Symbol'
+        && node.expression.name.text === 'for' && builtin(node.expression.expression));
+  }
+  // `new WeakMap()`, `new WeakSet()`, `new WeakRef(target)`, `new FinalizationRegistry(cleanup)`:
+  // made once, when the module loads.
+  function isWeakConstructor(node) {
+    return ts.isNewExpression(node) && ts.isIdentifier(node.expression) && WEAK_TYPES.has(node.expression.text)
+      && builtin(node.expression);
   }
   // `new Uint8Array(...)` and the other owned typed arrays.
   function isTypedConstructor(node) {
@@ -1762,7 +1795,9 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     if (ts.isTemplateExpression(node)) return node.templateSpans.forEach(span => validateData(span.expression));
     if (ts.isSpreadElement(node)) return validateData(node.expression);
     if (isFunctionValue(node)) return;
-    if (isCollectionConstructor(node) || isTypedConstructor(node)) return (node.arguments ?? []).forEach(validateData);
+    if (isCollectionConstructor(node) || isTypedConstructor(node) || isWeakConstructor(node)) {
+      return (node.arguments ?? []).forEach(validateData);
+    }
     // Compiled functions cannot reach mutable module state or I/O, so calling one while
     // building data is unobservable apart from when a panic would surface.
     if (ts.isCallExpression(node) && !q(node) && ts.isIdentifier(node.expression)) {
@@ -1777,6 +1812,12 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     }
     if (ts.isNewExpression(node) && ts.isIdentifier(node.expression) && node.expression.text === 'Array' && builtin(node.expression)) {
       return (node.arguments ?? []).forEach(validateData);
+    }
+    // `Symbol.for(key)` only reads and fills the global symbol registry.
+    if (ts.isCallExpression(node) && !q(node) && ts.isPropertyAccessExpression(node.expression) && !q(node.expression)
+        && ts.isIdentifier(node.expression.expression) && node.expression.expression.text === 'Symbol'
+        && builtin(node.expression.expression) && node.expression.name.text === 'for') {
+      return node.arguments.forEach(validateData);
     }
     // Array methods over data (`NAMES.map((name) => ...)`) only run compiled callbacks.
     if (ts.isCallExpression(node) && !q(node) && ts.isPropertyAccessExpression(node.expression) && !q(node.expression)
@@ -3054,6 +3095,10 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     if (date) return date;
     const regexp = regexpExpression(node, locals);
     if (regexp) return regexp;
+    const weak = weakExpression(node, locals);
+    if (weak) return weak;
+    const symbol = symbolExpression(node, locals);
+    if (symbol) return symbol;
     if (ts.isCallExpression(node)) {
       const lowered = classCall(node, locals);
       if (lowered) return lowered;
@@ -3188,11 +3233,15 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     }
     if (ts.isCallExpression(node) && ts.isIdentifier(node.expression) && node.expression.text === 'Symbol'
         && builtin(node.expression)) {
-      // A description is only shown by conversions, which are unsupported.
-      if (node.arguments.length > 1 || node.arguments.some(arg => !ts.isStringLiteralLike(arg))) {
-        fail(node, 'Symbol() takes no description or a string literal one');
+      if (node.arguments.length > 1 || node.arguments.some(ts.isSpreadElement)) fail(node, 'Symbol() takes one description');
+      const [arg] = node.arguments;
+      if (!arg || stripParens(arg).kind === K.UndefinedKeyword
+          || ts.isIdentifier(stripParens(arg)) && stripParens(arg).text === 'undefined' && builtin(stripParens(arg))) {
+        return { type: 'symbol', ir: { kind: 'symbolnew' } };
       }
-      return { type: 'symbol', ir: { kind: 'symbolnew' } };
+      // `Symbol(description)` converts the description with ToString.
+      const description = toText(expression(arg, locals), arg);
+      return { type: 'symbol', ir: { kind: 'symbolcall', op: 'described', args: [description] } };
     }
     if (ts.isTypeOfExpression(node)) {
       const word = text => ({ kind: 'textliteral', units: Array.from(text, char => char.charCodeAt(0)) });
@@ -4806,7 +4855,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
   // Why a checked Map or Set type has no compiler type.
   function collectionProblem(node, type) {
     const name = type.symbol?.name ?? type.aliasSymbol?.name;
-    if (name === 'WeakMap' || name === 'WeakSet') fail(node, `${name} is not supported yet`);
+    if (WEAK_TYPES.has(name)) weakProblem(node, type);
     fail(node, 'Map and Set keys must be numbers, strings or booleans (object keys compare by identity), '
       + 'with supported values: ' + typeName(type));
   }
@@ -4814,7 +4863,6 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
   // `new Map()`, `new Map([[k, v], ...])`, `new Map(map)`, `new Set()`, `new Set(iterable)`.
   function newCollection(node, locals) {
     const constructor = node.expression.text;
-    if (constructor === 'WeakMap' || constructor === 'WeakSet') fail(node, `${constructor} is not supported yet`);
     const contextual = checker.getContextualType(node);
     let type = contextual && unshared(valueType(contextual));
     if (definedOf(type)) type = definedOf(type);
@@ -6805,6 +6853,148 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     if (!localeCases.get(key)) fail(node, `${name} with the ${JSON.stringify(locales[0])} locale is unsupported: its case mapping is language-sensitive`);
   }
 
+  // `WeakMap`, `WeakSet`, `WeakRef` and `FinalizationRegistry` (native/src/weak.rs): objects
+  // with identity, whose keys and targets are objects with identity.
+  function weakProblem(node, type) {
+    const name = type.symbol?.name ?? type.aliasSymbol?.name;
+    const [first, second] = checker.getTypeArguments(type);
+    if (name !== 'FinalizationRegistry') {
+      const key = first && safeValueType(first);
+      if (!classOf(key) && !recordOf(key)) {
+        fail(node, `${name} keys and targets must be class instances or object types (objects with identity), not ${typeName(first)}`);
+      }
+      if (recordOf(key) && !sharedRecords.has(recordOf(key))) {
+        fail(node, `${name} keys must be objects with identity; ${typeName(first)} is a tuple or a union of object types`);
+      }
+    }
+    const value = name === 'WeakMap' ? second : name === 'FinalizationRegistry' ? first : undefined;
+    if (value) {
+      fail(node, `${name} ${name === 'WeakMap' ? 'values' : 'held values'} cannot be arrays, Maps, Sets, dictionaries or typed arrays `
+        + `(JavaScript would share them): ${typeName(value)}`);
+    }
+    fail(node, `unsupported ${name} type: ${typeName(type)}`);
+  }
+  const WEAK_METHODS = {
+    weakmap: { get: ['get', 1], has: ['has', 1], set: ['set', 2], delete: ['delete', 1] },
+    weakset: { has: ['has', 1], add: ['add', 1], delete: ['delete', 1] },
+    weakref: { deref: ['deref', 0] },
+    finreg: { register: ['register', 2, 3], unregister: ['unregister', 1] },
+  };
+  function weakExpression(node, locals) {
+    const weakType = target => {
+      const type = typeAt(target);
+      const lowered = safeValueType(type);
+      if (weakOf(lowered)) return lowered;
+      if (WEAK_TYPES.has(type.symbol?.name) && type.symbol.declarations?.every(decl => isDefaultLibrary(decl.getSourceFile()))) {
+        weakProblem(target, type);
+      }
+      return undefined;
+    };
+    const object = (arg, expected) => {
+      if (ts.isSpreadElement(arg)) fail(arg, 'spread arguments are unsupported');
+      const value = expression(arg, locals);
+      if (expected) return coerce(value, expected, arg);
+      if (!objectOf(value.type) && !sharedRecordOf(value.type) || definedOf(value.type)) {
+        fail(arg, 'a registered target or unregister token must be a class instance or an object type with identity');
+      }
+      return value.ir;
+    };
+    if (ts.isNewExpression(node) && ts.isIdentifier(node.expression) && WEAK_TYPES.has(node.expression.text)
+        && builtin(node.expression)) {
+      const name = node.expression.text;
+      const contextual = checker.getContextualType(node);
+      let type = contextual && safeValueType(contextual);
+      if (definedOf(type)) type = definedOf(type);
+      if (weakOf(type)?.[0] !== WEAK_TYPES.get(name)) type = weakType(node);
+      if (weakOf(type)?.[0] !== WEAK_TYPES.get(name)) weakProblem(node, checker.getTypeAtLocation(node));
+      const [kind, inner] = weakOf(type);
+      const args = node.arguments ?? [];
+      if (kind === 'weakmap' || kind === 'weakset') {
+        if (args.length) fail(node, `new ${name}(entries) is unsupported; add the entries after making the ${name}`);
+        return { type, ir: { kind: 'weakcall', op: 'new', type, args: [] } };
+      }
+      if (kind === 'weakref') {
+        if (args.length !== 1) fail(node, 'new WeakRef takes one target');
+        return { type, ir: { kind: 'weakcall', op: 'newref', type, args: [object(args[0], inner)] } };
+      }
+      if (args.length !== 1) fail(node, 'new FinalizationRegistry takes one cleanup callback');
+      const callback = coerce(expression(args[0], locals), `func<void;${inner}>`, args[0]);
+      return { type, ir: { kind: 'weakcall', op: 'newregistry', type, args: [callback] } };
+    }
+    if (!ts.isCallExpression(node) || !ts.isPropertyAccessExpression(node.expression) || q(node.expression) || q(node)) {
+      return undefined;
+    }
+    const type = weakType(node.expression.expression);
+    if (!type) return undefined;
+    const [kind, inner] = weakOf(type);
+    const name = node.expression.name.text;
+    const method = WEAK_METHODS[kind][name];
+    if (!method) fail(node, `unsupported ${{ weakmap: 'WeakMap', weakset: 'WeakSet', weakref: 'WeakRef', finreg: 'FinalizationRegistry' }[kind]} method: ${name}`);
+    const [op, arity, most = arity] = method;
+    const args = node.arguments;
+    if (args.length < arity || args.length > most) fail(node, `${name} takes ${arity === most ? arity : arity + ' or ' + most} arguments`);
+    const receiver = expression(node.expression.expression, locals).ir;
+    const [key, value] = kind === 'weakmap' ? split(inner) : [inner];
+    // `set`, `add` and `register` return the collection (or undefined): only as statements.
+    if (['set', 'add', 'register'].includes(op) && !ts.isExpressionStatement(node.parent)) {
+      fail(node, `use ${name} as a statement`);
+    }
+    let lowered;
+    if (kind === 'finreg') {
+      lowered = op === 'register'
+        ? [object(args[0]), coerce(owned(expression(args[1], locals), args[1]), inner, args[1]), ...args.slice(2).map(arg => object(arg))]
+        : [object(args[0])];
+    } else {
+      lowered = args.map((arg, index) => index === 0 ? object(arg, key)
+        : coerce(owned(expression(arg, locals), arg), value, arg));
+    }
+    const result = { get: definedOf(value) ? value : optionalOf(value ?? 'f64'), has: 'bool', delete: 'bool', unregister: 'bool',
+      deref: optionalOf(inner), set: 'void', add: 'void', register: 'void' }[op];
+    return { type: result, ir: { kind: 'weakcall', op, args: [receiver, ...lowered] } };
+  }
+  // `symbol.description`, `symbol.toString()`, `Symbol.for(key)`, `Symbol.keyFor(symbol)`.
+  // Well-known symbols (`Symbol.iterator`, ...) are only class member names.
+  function symbolExpression(node, locals) {
+    const isSymbolGlobal = target => ts.isIdentifier(target) && target.text === 'Symbol' && builtin(target);
+    const call = (op, args) => ({ kind: 'symbolcall', op, args });
+    if (ts.isCallExpression(node) && ts.isPropertyAccessExpression(node.expression) && !q(node.expression)
+        && isSymbolGlobal(node.expression.expression)) {
+      const name = node.expression.name.text;
+      const [arg] = node.arguments;
+      if (node.arguments.length !== 1 || ts.isSpreadElement(arg)) fail(node, `Symbol.${name} takes one argument`);
+      if (name === 'for') return { type: 'symbol', ir: call('for', [toText(expression(arg, locals), arg)]) };
+      if (name === 'keyFor') {
+        const value = expression(arg, locals);
+        if (value.type !== 'symbol') fail(arg, 'Symbol.keyFor needs a symbol');
+        return { type: optionalOf('text'), ir: call('keyfor', [value.ir]) };
+      }
+      fail(node, 'unsupported Symbol function: Symbol.' + name);
+    }
+    if (ts.isPropertyAccessExpression(node) && !q(node) && isSymbolGlobal(node.expression)) {
+      fail(node, `the well-known symbol Symbol.${node.name.text} is only supported as a class member name ([Symbol.iterator]() { ... })`);
+    }
+    const receiver = ts.isPropertyAccessExpression(node) ? node
+      : ts.isCallExpression(node) && ts.isPropertyAccessExpression(node.expression) ? node.expression : undefined;
+    if (!receiver || q(receiver) || valueType(typeAt(receiver.expression)) !== 'symbol') return undefined;
+    const name = receiver.name.text;
+    const value = () => expression(receiver.expression, locals).ir;
+    if (receiver === node && name === 'description') return { type: optionalOf('text'), ir: call('description', [value()]) };
+    if (receiver !== node && (name === 'toString') && !node.arguments.length) return { type: 'text', ir: call('text', [value()]) };
+    if (receiver !== node && name === 'valueOf' && !node.arguments.length) return { type: 'symbol', ir: value() };
+    fail(node, 'unsupported symbol member: ' + name);
+  }
+
+  // The key and value types of `weakmap<K;V>`.
+  function split(inner) {
+    let depth = 0;
+    for (let index = 0; index < inner.length; index++) {
+      if (inner[index] === '<') depth++;
+      else if (inner[index] === '>') depth--;
+      else if (inner[index] === ';' && depth === 0) return [inner.slice(0, index), inner.slice(index + 1)];
+    }
+    return [inner];
+  }
+
   // `Date` objects. The local-time operations read the host time zone when they run
   // (native/src/host/localtime.rs); the string forms that name the zone or the locale fail.
   const DATE_GETTERS = { getFullYear: 'getfullyear', getMonth: 'getmonth', getDate: 'getdate', getDay: 'getday',
@@ -7359,6 +7549,9 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     // A URL is its `href`, search parameters their serialization (their `toString`).
     if (value.type === 'host<url>') return { kind: 'host', op: 'url.get', args: [{ kind: 'literal', type: 'f64', value: '0' }, value.ir] };
     if (value.type === 'host<urlsearchparams>') return { kind: 'host', op: 'params.toString', args: [value.ir] };
+    // `String(symbol)` is `symbol.toString()` (other conversions of a symbol throw, and the
+    // checker rejects them).
+    if (value.type === 'symbol') return { kind: 'symbolcall', op: 'text', args: [value.ir] };
     if (unionArray(value.type) || unionArray(definedOf(value.type))) {
       fail(node, 'converting a union with an array member to a string is unsupported');
     }
@@ -8597,6 +8790,11 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     }
     const promised = promises.statement(update, locals);
     if (promised) return promised;
+    // A weak collection or registry changes through its handle, wherever it is held.
+    if (ts.isCallExpression(update) && ts.isPropertyAccessExpression(update.expression) && !q(update.expression)
+        && weakOf(safeValueType(typeAt(update.expression.expression)))) {
+      return [{ kind: 'expr', value: expression(update, locals).ir }];
+    }
     const yielded = generators.statement(update, locals);
     if (yielded) return yielded;
     const dynamicUpdate = dynamic.update(update, locals);
@@ -8717,7 +8915,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       if (call.ir.kind !== 'call' && call.ir.kind !== 'invoke' && call.ir.kind !== 'callfunc' && call.ir.kind !== 'mutate'
           && call.ir.kind !== 'arraypop' && call.ir.kind !== 'arraysplice' && call.ir.kind !== 'host' && !(call.ir.kind === 'datecall' && call.ir.op.startsWith('set'))
           && !(call.ir.kind === 'dyn' && ['push', 'parse'].includes(call.ir.op))
-          && call.ir.kind !== 'regexpcall') {
+          && call.ir.kind !== 'regexpcall' && call.ir.kind !== 'weakcall') {
         fail(update, 'only calls to module functions can be statements');
       }
       // A call that never returns (it always throws): control does not continue.
@@ -10360,6 +10558,31 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
         if (object) {
           const type = checker.getNonNullableType(checker.getTypeAtLocation(object));
           const name = !(type.flags & ts.TypeFlags.TypeParameter) && recordOf(safeValueType(type));
+          if (name && !tupleRecords.has(name) && !unionRecordNames.has(name)) shareRecord(name);
+        }
+        // An object type used as a weak key or target has identity: `new WeakMap<Node, V>()`,
+        // `WeakSet<Node>`, `new WeakRef(node)`, `registry.register(node, held, token)`.
+        const weakKeys = [];
+        if (ts.isTypeReferenceNode(node) && ts.isIdentifier(node.typeName) && WEAK_TYPES.has(node.typeName.text)
+            && node.typeName.text !== 'FinalizationRegistry' && node.typeArguments?.length) {
+          weakKeys.push(checker.getTypeFromTypeNode(node.typeArguments[0]));
+        }
+        if (ts.isNewExpression(node) && ts.isIdentifier(node.expression) && WEAK_TYPES.has(node.expression.text)
+            && node.expression.text !== 'FinalizationRegistry') {
+          const made = checker.getTypeAtLocation(node);
+          const [key] = made.symbol && WEAK_TYPES.has(made.symbol.name) ? checker.getTypeArguments(made) : [];
+          if (key) weakKeys.push(key);
+        }
+        if (ts.isCallExpression(node) && ts.isPropertyAccessExpression(node.expression)
+            && ['register', 'unregister'].includes(node.expression.name.text)
+            && checker.getTypeAtLocation(node.expression.expression).symbol?.name === 'FinalizationRegistry') {
+          const [target, , token] = node.arguments;
+          for (const arg of node.expression.name.text === 'register' ? [target, token] : [target]) {
+            if (arg) weakKeys.push(checker.getTypeAtLocation(arg));
+          }
+        }
+        for (const key of weakKeys) {
+          const name = !(key.flags & ts.TypeFlags.TypeParameter) && recordOf(safeValueType(checker.getNonNullableType(key)));
           if (name && !tupleRecords.has(name) && !unionRecordNames.has(name)) shareRecord(name);
         }
         ts.forEachChild(node, scan);
@@ -13539,7 +13762,8 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     throw new Error(`${source.fileName}: an object type whose fields change cannot cross into a package kept as JavaScript`);
   }
   for (const item of emitted) {
-    if (item.kind === 'constant' && [...JSON.stringify(item.type ?? '').matchAll(/record<([A-Za-z0-9]+)>/gu)]
+    // A weak collection or reference starts empty (or holds its target weakly).
+    if (item.kind === 'constant' && !weakOf(item.type) && [...JSON.stringify(item.type ?? '').matchAll(/record<([A-Za-z0-9]+)>/gu)]
       .some(match => sharedRecords.has(match[1]))) {
       throw new Error(`${source.fileName}: module data ${item.name} holds an object whose fields change, which module data cannot be`);
     }

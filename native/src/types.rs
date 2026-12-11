@@ -9,7 +9,9 @@
 //! owned `Uint8Array`, `Uint32Array` or `Int32Array` for `K` = `u8`, `u32`, `i32`, or the bytes
 //! of an owned `DataView` for `view`), `bigint` (an arbitrary-precision integer) and `union<A;B>` (a union of two or
 //! three of `f64`, `bool` and `text`, a Rust enum), and `host<K>` (a value of the host platform
-//! layer: `crypto`, `subtle` or `cryptokey`). Equal spellings and shorthands
+//! layer: `crypto`, `subtle` or `cryptokey`), and the weak types `weakmap<K;V>`, `weakset<K>`,
+//! `weakref<K>` (keys are `class<Root>` or `record<Name>` handles) and `finreg<H>` (a
+//! `FinalizationRegistry` holding values of type `H`). Equal spellings and shorthands
 //! intern to the same id.
 
 use serde::{Deserialize, Deserializer};
@@ -94,6 +96,14 @@ enum Def {
     /// unknown>` and arrays of them, `JSON.parse` results. A tagged value whose arrays and
     /// objects are shared handles (see native/src/dyn_value.rs).
     Dyn,
+    /// A `WeakMap` from objects of a class hierarchy (or a record with identity) to values.
+    WeakMap(Scalar, Scalar),
+    /// A `WeakSet` of objects.
+    WeakSet(Scalar),
+    /// A `WeakRef` to an object.
+    WeakRef(Scalar),
+    /// A `FinalizationRegistry` with held values of a type.
+    Registry(Scalar),
 }
 
 /// The kinds of host platform values (see native/src/host/).
@@ -516,6 +526,48 @@ impl Scalar {
         Self::intern(Def::RegExp)
     }
 
+    /// A weak collection or reference: `weakmap<K,V>`, `weakset<K>`, `weakref<K>`, or a
+    /// `FinalizationRegistry` (`finreg<H>`). Keys and targets are objects with identity
+    /// (class or record handles); values and held values are owned values without identity
+    /// of their own that a copy could betray (no collections, no borrowed views).
+    fn weak(kind: &str, key: Self, value: Option<Self>) -> Option<Self> {
+        let plain = |ty: Self| {
+            let inner = ty.defined().unwrap_or(ty);
+            !inner.is_collection()
+                && !matches!(
+                    inner.def(),
+                    Def::Bytes
+                        | Def::DataView
+                        | Def::Void
+                        | Def::Never
+                        | Def::Fn(..)
+                        | Def::Mut(_)
+                        | Def::Resolver(_)
+                        | Def::Cell(_)
+                )
+        };
+        let target = matches!(key.def(), Def::Class(_) | Def::Record(_));
+        Some(Self::intern(match (kind, value) {
+            ("weakmap", Some(value)) if target && plain(value) => Def::WeakMap(key, value),
+            ("weakset", None) if target => Def::WeakSet(key),
+            ("weakref", None) if target => Def::WeakRef(key),
+            ("finreg", None) if plain(key) => Def::Registry(key),
+            _ => return None,
+        }))
+    }
+
+    /// The key (or target) type of a weak collection or reference, and the value type of a
+    /// `WeakMap`.
+    pub(crate) fn weak_parts(self) -> Option<(&'static str, Self, Option<Self>)> {
+        match self.def() {
+            Def::WeakMap(key, value) => Some(("weakmap", key, Some(value))),
+            Def::WeakSet(key) => Some(("weakset", key, None)),
+            Def::WeakRef(key) => Some(("weakref", key, None)),
+            Def::Registry(held) => Some(("finreg", held, None)),
+            _ => None,
+        }
+    }
+
     /// A value of the host platform layer.
     pub(crate) fn host(kind: Host) -> Self {
         Self::intern(Def::Host(kind))
@@ -899,6 +951,17 @@ impl Scalar {
                 } else if let Some(inner) = inner("map<") {
                     let (key, value) = inner.split_once(',')?;
                     Self::map(Self::parse(key)?, Self::parse(value)?)?
+                } else if let Some(inner) = inner("weakmap<") {
+                    let [key, value] = split_top_level(inner)[..] else {
+                        return None;
+                    };
+                    Self::weak("weakmap", Self::parse(key)?, Some(Self::parse(value)?))?
+                } else if let Some(inner) = inner("weakset<") {
+                    Self::weak("weakset", Self::parse(inner)?, None)?
+                } else if let Some(inner) = inner("weakref<") {
+                    Self::weak("weakref", Self::parse(inner)?, None)?
+                } else if let Some(inner) = inner("finreg<") {
+                    Self::weak("finreg", Self::parse(inner)?, None)?
                 } else if let Some(name) = inner("host<") {
                     Self::host(Host::named(name)?)
                 } else if let Some(inner) = inner("promise<") {
@@ -1061,6 +1124,10 @@ impl fmt::Display for Scalar {
             }
             Def::Host(kind) => f.write_str(kind.rust()),
             Def::Dyn => f.write_str("self::__tsr_dyn::Value"),
+            Def::WeakMap(key, value) => write!(f, "self::__tsr_weak::WeakMap<{key}, {value}>"),
+            Def::WeakSet(key) => write!(f, "self::__tsr_weak::WeakSet<{key}>"),
+            Def::WeakRef(key) => write!(f, "self::__tsr_weak::WeakRef<{key}>"),
+            Def::Registry(held) => write!(f, "self::__tsr_weak::Registry<{held}>"),
         }
     }
 }
