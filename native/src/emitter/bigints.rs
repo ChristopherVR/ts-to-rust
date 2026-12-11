@@ -133,40 +133,86 @@ impl Emitter<'_> {
         Ok((Scalar::Bool, format!("{ordering}.{test}")))
     }
 
-    /// `bigint.toString(radix)`, `BigInt.asUintN(bits, value)` and `BigInt.asIntN(bits, value)`.
+    /// A `bigint` operation that can throw: `toString(radix)`, `BigInt.asUintN`/`asIntN`,
+    /// `/`, `%`, `**`, shifts and `BigInt` of a number or string. In a module that catches
+    /// errors the RangeError or SyntaxError fails like a throw; elsewhere it panics.
     pub(super) fn bigint_call(
         &self,
         op: BigIntOp,
         args: &[Expr],
         scope: &Scopes,
+        propagate: bool,
     ) -> Result<(Scalar, String)> {
-        match (op, args) {
-            (BigIntOp::Text, [value, radix]) => {
-                let value = self.bigint_operand(value, scope)?;
-                let radix = self
-                    .expression(radix, scope)?
-                    .expect(Scalar::F64, "toString radix")?;
-                Ok((
-                    Scalar::Text,
-                    format!("self::__tsr_bigint::to_text({value}, {radix})"),
-                ))
-            }
-            (BigIntOp::AsUintN | BigIntOp::AsIntN, [bits, value]) => {
-                let bits = self
-                    .expression(bits, scope)?
-                    .expect(Scalar::F64, "bit count")?;
-                let value = self.bigint_operand(value, scope)?;
-                let function = if op == BigIntOp::AsUintN {
+        let number = |arg: &Expr, what: &str| -> Result<String> {
+            self.expression(arg, scope)?.expect(Scalar::F64, what)
+        };
+        let (ty, function, rendered) = match (op, args) {
+            (BigIntOp::Text, [value, radix]) => (
+                Scalar::Text,
+                "to_text",
+                format!(
+                    "{}, {}",
+                    self.bigint_operand(value, scope)?,
+                    number(radix, "toString radix")?
+                ),
+            ),
+            (BigIntOp::AsUintN | BigIntOp::AsIntN, [bits, value]) => (
+                Scalar::bigint(),
+                if op == BigIntOp::AsUintN {
                     "as_uint_n"
                 } else {
                     "as_int_n"
-                };
-                Ok((
-                    Scalar::bigint(),
-                    format!("self::__tsr_bigint::{function}({bits}, {value})"),
-                ))
+                },
+                format!(
+                    "{}, {}",
+                    number(bits, "bit count")?,
+                    self.bigint_operand(value, scope)?
+                ),
+            ),
+            (
+                BigIntOp::Div | BigIntOp::Rem | BigIntOp::Pow | BigIntOp::Shl | BigIntOp::Shr,
+                [left, right],
+            ) => (
+                Scalar::bigint(),
+                match op {
+                    BigIntOp::Div => "div",
+                    BigIntOp::Rem => "rem",
+                    BigIntOp::Pow => "pow",
+                    BigIntOp::Shl => "shl",
+                    _ => "shr",
+                },
+                format!(
+                    "{}, {}",
+                    self.bigint_operand(left, scope)?,
+                    self.bigint_operand(right, scope)?
+                ),
+            ),
+            (BigIntOp::FromNumber, [value]) => (
+                Scalar::bigint(),
+                "from_number",
+                number(value, "BigInt argument")?,
+            ),
+            (BigIntOp::FromText, [value]) => {
+                (Scalar::bigint(), "from_text", self.text_view(value, scope)?)
             }
-            _ => invalid(format!("{op} takes other arguments")),
+            _ => return invalid(format!("{op} takes other arguments")),
+        };
+        if self.catches
+            && (self.current_fallible.get() || self.catching())
+            && crate::effects::bigint_op_throws(op, args)
+        {
+            let call = format!(
+                "self::__tsr_bigint::try_{function}({rendered}).map_err(|failure| self::__tsr_error::Error::new(failure.name, failure.units()))"
+            );
+            return Ok((
+                ty,
+                if propagate {
+                    self.must_propagate(&call)?
+                } else {
+                    call
+                },
+            ));
         }
+        Ok((ty, format!("self::__tsr_bigint::{function}({rendered})")))
     }
 }

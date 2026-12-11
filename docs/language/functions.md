@@ -19,7 +19,9 @@ A function typed `never` (it always throws, or loops forever) returns `Result<In
 
 ## Rest parameters
 
-Rest parameters (`function add(...values: number[])`) of module functions, methods and constructors take a borrowed slice: each call gathers its remaining arguments, including spread arrays (`add(1, ...xs)`), into a fresh array. A function with a rest parameter cannot be used as a value, and one that changes its rest parameter fails at conversion.
+Rest parameters (`function add(...values: number[])`) of module functions, methods and constructors take a borrowed slice: each call gathers its remaining arguments, including spread arrays (`add(1, ...xs)`), into a fresh array. A rest parameter may be destructured (`(...[first, second = 0]: number[])`).
+
+Function types may end with a rest parameter (`type Join = (separator: string, ...parts: string[]) => string`): the value takes the gathered array as its last parameter, so a call through it gathers its arguments (and spreads, `join('-', ...xs)`) the same way, a closure for it may declare `...parts`, and a module function with a rest parameter can be used as such a value. A closure with a rest parameter for a function type without one, a module function with a rest parameter used as a value of a function type without one, and a function that changes its rest parameter fail at conversion.
 
 ## Destructured parameters
 
@@ -30,7 +32,7 @@ A parameter may be an object or array pattern (`function area({ w, h = 1 }: Size
 - a name the body assigns is a mutable local, as parameters are;
 - a parameter as a whole may also have a default (`[a, b]: readonly number[] = [1, 2]`).
 
-Object rest (`{ a, ...rest }`) and changing a destructured collection in place fail at conversion. Closure parameters may also have defaults (`(x = 1) => ...` for a function type whose parameter is optional).
+Object rest (`{ a, ...rest }`) is a new record of the other fields (a shallow copy, as in JavaScript); it fails at conversion for objects whose fields change. Changing a destructured collection in place fails at conversion. Closure parameters may also have defaults (`(x = 1) => ...` for a function type whose parameter is optional).
 
 ## Generics and branded types
 
@@ -49,7 +51,7 @@ A parameter of a function type `(a: A) => R` takes `&mut dyn FnMut(A') -> R`, wh
 - A function type may have optional parameters (`(name: string, value?: string) => string`): a call that leaves one out passes `undefined`. A closure of such a type may default the parameter (`(name, value = '') => ...`), and a module function with optional or defaulted parameters can be passed as one (a defaulted one through a closure that passes its arguments on).
 - A function-typed parameter can have a default (`round: (n: number) => number = Math.round`): a module function that cannot throw, a built-in `Math` function of one number (wrapped in a closure), or an arrow function that uses no parameters or locals. Callers then pass an `Option`, and the parameter cannot also take throwing functions.
 - Arguments can be arrow or anonymous function expressions (lowered to Rust closures that capture locals by reference, `FnMut` when they change them; missing trailing parameters are ignored), module functions with exactly the parameter's signature, or function values in scope (passed on with a reborrow).
-- A function type or interface method can have optional parameters (`move(to: string[], name?: string)`): each is `T | undefined`, a closure may declare it `name?` too, and a call through the value that leaves it out passes `undefined`. Defaulted and rest parameters of function types are unsupported.
+- A function type or interface method can have optional parameters (`move(to: string[], name?: string)`): each is `T | undefined`, a closure may declare it `name?` too, and a call through the value that leaves it out passes `undefined`. A function type may end with a rest parameter (see [Rest parameters](#rest-parameters)).
 - A closure or function-typed parameter that can throw returns `Result`, found by a fixpoint over the module; a `throw` in a closure leaves the closure.
 - JavaScript sharing stays unobservable: while a closure can still be called (up to its last use, or the end of a loop that calls it), the locals it changes cannot be used elsewhere and the locals it reads cannot change, including through the call's other arguments.
 - A module function that changes an array parameter can be passed as a function value too: the function type's parameter becomes `&mut` (`&mut dyn FnMut(&mut Vec<f64>, &[f64])`) for every function passed as that type (found with the parameter fixpoint), and callers of the value lend a local they own; closures cannot take such parameters.
@@ -89,6 +91,6 @@ A local closure that changes a local read between its calls, or reads one change
 - A shared collection, record or byte array as a cell, and collections or records changed in place after an owned closure captures them.
 - `===` on owned function values (each use of a module function as a value would be a new allocation).
 - Owned function types that take function values or change a parameter in place; owned closures using `this`; capturing a borrowed function value.
-- Storing a capturing closure in an array or map, recursion of local closures, `this` in borrowed closures other than arrows in methods, `arguments`, rest parameters of closures, generic functions as values, and throwing functions in module data.
+- Storing a capturing closure in an array or map, recursion of local closures, `this` in borrowed closures other than arrows in methods, `arguments`, generic functions as values, and throwing functions in module data.
 
 All of these fail at conversion. Async arrows and promise callbacks have their own capture rules; see [Async](async.md#captures).

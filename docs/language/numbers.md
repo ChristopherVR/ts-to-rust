@@ -110,7 +110,7 @@ Numbers compare as in JavaScript (NaN compares false). Strings compare with `<`,
 - `BigInt(number)` (a RangeError panic for non-integers), `BigInt(string)` (StringToBigInt: trimmed decimal or `0x`/`0o`/`0b`, empty is `0n`; otherwise a SyntaxError panic), `BigInt(boolean)`, `Number(b)` (rounded to nearest, ties to even);
 - `BigInt.asUintN(bits, b)` and `BigInt.asIntN(bits, b)`.
 
-Division or remainder by zero and a negative exponent are RangeErrors (panics); inside a `try` block with a `catch` clause they, `BigInt` of a number or string and a computed `toString` radix fail at conversion unless the divisor is a non-zero literal, so a `catch` cannot observe the difference. Mixing a `bigint` and a `number` in arithmetic is a TypeScript error, and `>>>` (a TypeError for `bigint`s) fails at conversion. `DataView` 64-bit writes are covered under [Bytes](bytes.md#dataview).
+Division or remainder by zero, a negative exponent, a result beyond V8's maximum size (2^30 bits, for `**`, `<<` and `asUintN`), `BigInt` of a non-integer, `BigInt` of text that is not an integer (a SyntaxError), a `toString` radix outside 2..36 and an `asUintN`/`asIntN` bit count that is not a safe index throw with JavaScript's names and messages: in a module with a `try` statement they are errors a `catch` observes (see [Built-in RangeErrors](errors.md#built-in-rangeerrors)), elsewhere uncaught errors (panics). Operands that are literals proved in range never fail. Mixing a `bigint` and a `number` in arithmetic is a TypeScript error, and `>>>` (a TypeError for `bigint`s) fails at conversion. `DataView` 64-bit writes are covered under [Bytes](bytes.md#dataview).
 
 Operations that panic on a RangeError fail at conversion inside a `try` block with a `catch` clause.
 

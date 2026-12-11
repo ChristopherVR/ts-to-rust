@@ -148,10 +148,6 @@ test('mutable module state fails closed where sharing or timing would differ', a
   await rejects(t, [
     ['an exported let is a live binding', 'export let x = 1;\nexport function f(): number { x++; return x; }',
       /exporting mutable module state/u],
-    ['arrays in module state', 'let xs: number[] = [];\nexport function f(): number { xs = [1]; return 1; }',
-      /unsupported module state type/u],
-    ['a cached Set', 'let s: Set<string> | undefined;\nexport function f(): boolean { s = new Set(); return true; }',
-      /unsupported module state type/u],
     ['copying a shared typed array', 'const T = new Uint32Array(4);\nfunction g(): void { T[0] = 1; }\n'
       + 'export function f(): number { g(); const c = T; return c[0]!; }', /can only be read by element or length/u],
     ['an initializer reaching state', 'let n = 0;\nfunction next(): number { n += 1; return n; }\n'

@@ -54,8 +54,6 @@ test('destructured parameters unpack records, tuples and arrays with defaults', 
 
 test('destructured parameters that JavaScript would treat differently fail closed', async t => {
   await rejects(t, [
-    ['object rest', 'function f({ a, ...rest }: { a: number; b: number }): number { return a + rest.b; }\nexport function g(): number { return f({ a: 1, b: 2 }); }',
-      /object rest in destructuring is unsupported/u],
     ['changing a destructured array', 'function f({ xs }: { xs: number[] }): number { xs.push(1); return xs.length; }\nexport function g(): number { return f({ xs: [] }); }',
       /cannot change/u],
   ]);

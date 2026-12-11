@@ -4,10 +4,39 @@ pub mod __tsr_bigint {
     //! little-endian base-2^32 limbs without trailing zero limbs (zero has no limbs and is never
     //! negative). Arithmetic is exact; bitwise operators and shifts act on the infinite two's
     //! complement form, as the language specifies. A RangeError or SyntaxError of the built-in
-    //! operations is a panic carrying the JavaScript message.
+    //! operations is a `Failure` from the `try_` functions (which a module that catches errors
+    //! turns into a thrown error), and a panic carrying the JavaScript message from the others.
 
     use ::core::cmp::Ordering;
+    use ::std::string::String;
     use ::std::vec::Vec;
+
+    /// A RangeError or SyntaxError of a built-in operation: its name and message.
+    #[derive(Debug)]
+    pub struct Failure {
+        pub name: &'static str,
+        pub message: String,
+    }
+
+    impl Failure {
+        fn range(message: impl Into<String>) -> Self {
+            Failure { name: "RangeError", message: message.into() }
+        }
+
+        /// The message as UTF-16 code units.
+        pub fn units(&self) -> Vec<u16> {
+            self.message.encode_utf16().collect()
+        }
+    }
+
+    fn must<T>(result: Result<T, Failure>) -> T {
+        match result {
+            Ok(value) => value,
+            Err(failure) => ::core::panic!("{}: {}", failure.name, failure.message),
+        }
+    }
+
+    const TOO_BIG: &str = "Maximum BigInt size exceeded";
 
     #[derive(Clone, PartialEq, Eq, Hash, Default, Debug)]
     pub struct BigInt {
@@ -290,40 +319,54 @@ pub mod __tsr_bigint {
         BigInt::from_parts(a.negative != b.negative, mag_mul(&a.limbs, &b.limbs))
     }
 
-    fn zero_divisor(b: &BigInt) {
+    fn zero_divisor(b: &BigInt) -> Result<(), Failure> {
         if b.is_zero() {
-            ::core::panic!("RangeError: Division by zero");
+            return Err(Failure::range("Division by zero"));
         }
+        Ok(())
     }
 
-    /// `a / b`, truncated toward zero.
-    pub fn div(a: &BigInt, b: &BigInt) -> BigInt {
-        zero_divisor(b);
+    /// `a / b`, truncated toward zero: a RangeError when `b` is zero.
+    pub fn try_div(a: &BigInt, b: &BigInt) -> Result<BigInt, Failure> {
+        zero_divisor(b)?;
         let (quotient, _) = mag_divrem(&a.limbs, &b.limbs);
-        BigInt::from_parts(a.negative != b.negative, quotient)
+        Ok(BigInt::from_parts(a.negative != b.negative, quotient))
     }
 
-    /// `a % b`, with the sign of `a`.
-    pub fn rem(a: &BigInt, b: &BigInt) -> BigInt {
-        zero_divisor(b);
+    pub fn div(a: &BigInt, b: &BigInt) -> BigInt {
+        must(try_div(a, b))
+    }
+
+    /// `a % b`, with the sign of `a`: a RangeError when `b` is zero.
+    pub fn try_rem(a: &BigInt, b: &BigInt) -> Result<BigInt, Failure> {
+        zero_divisor(b)?;
         let (_, remainder) = mag_divrem(&a.limbs, &b.limbs);
-        BigInt::from_parts(a.negative, remainder)
+        Ok(BigInt::from_parts(a.negative, remainder))
+    }
+
+    pub fn rem(a: &BigInt, b: &BigInt) -> BigInt {
+        must(try_rem(a, b))
+    }
+
+    pub fn pow(a: &BigInt, b: &BigInt) -> BigInt {
+        must(try_pow(a, b))
     }
 
     /// `a ** b`: a RangeError for a negative exponent.
-    pub fn pow(a: &BigInt, b: &BigInt) -> BigInt {
+    pub fn try_pow(a: &BigInt, b: &BigInt) -> Result<BigInt, Failure> {
         if b.negative {
-            ::core::panic!("RangeError: Exponent must be non-negative");
+            // V8's message (as Node reports it).
+            return Err(Failure::range("undefined must be positive"));
         }
         if b.is_zero() {
-            return BigInt::from_u64(1);
+            return Ok(BigInt::from_u64(1));
         }
         if a.is_zero() || a.limbs == [1] {
             let odd = b.limbs[0] & 1 == 1;
-            return BigInt::from_parts(a.negative && odd, a.limbs.clone());
+            return Ok(BigInt::from_parts(a.negative && odd, a.limbs.clone()));
         }
         if b.limbs.len() > 1 || a.bit_length().saturating_mul(u64::from(b.limbs[0])) > 1 << 30 {
-            ::core::panic!("RangeError: Maximum BigInt size exceeded");
+            return Err(Failure::range(TOO_BIG));
         }
         let mut exponent = b.limbs[0];
         let mut base = a.clone();
@@ -337,7 +380,7 @@ pub mod __tsr_bigint {
                 base = mul(&base, &base);
             }
         }
-        out
+        Ok(out)
     }
 
     /// The infinite two's complement form, as `len` limbs (sign-extended past them).
@@ -414,16 +457,16 @@ pub mod __tsr_bigint {
         }
     }
 
-    fn shift_left(a: &BigInt, count: u64) -> BigInt {
+    fn shift_left(a: &BigInt, count: u64) -> Result<BigInt, Failure> {
         if a.is_zero() {
-            return BigInt::zero();
+            return Ok(BigInt::zero());
         }
         if count > 1 << 30 {
-            ::core::panic!("RangeError: Maximum BigInt size exceeded");
+            return Err(Failure::range(TOO_BIG));
         }
         let mut limbs = ::std::vec![0_u32; (count / 32) as usize];
         limbs.extend(shl_limbs(&a.limbs, (count % 32) as u32));
-        BigInt::from_parts(a.negative, limbs)
+        Ok(BigInt::from_parts(a.negative, limbs))
     }
 
     /// `a >> count`: floor division by 2^count.
@@ -445,18 +488,28 @@ pub mod __tsr_bigint {
         truncated
     }
 
-    pub fn shl(a: &BigInt, b: &BigInt) -> BigInt {
+    /// `a << b`: a RangeError when the result would exceed the maximum size.
+    pub fn try_shl(a: &BigInt, b: &BigInt) -> Result<BigInt, Failure> {
         match (b.negative, shift_count(b)) {
             (false, Some(count)) => shift_left(a, count),
-            (true, Some(count)) => shift_right(a, count),
-            (true, None) => shift_right(a, u64::MAX),
-            (false, None) if a.is_zero() => BigInt::zero(),
-            (false, None) => ::core::panic!("RangeError: Maximum BigInt size exceeded"),
+            (true, Some(count)) => Ok(shift_right(a, count)),
+            (true, None) => Ok(shift_right(a, u64::MAX)),
+            (false, None) if a.is_zero() => Ok(BigInt::zero()),
+            (false, None) => Err(Failure::range(TOO_BIG)),
         }
     }
 
+    pub fn shl(a: &BigInt, b: &BigInt) -> BigInt {
+        must(try_shl(a, b))
+    }
+
+    /// `a >> b`: `a << -b`.
+    pub fn try_shr(a: &BigInt, b: &BigInt) -> Result<BigInt, Failure> {
+        try_shl(a, &neg(b))
+    }
+
     pub fn shr(a: &BigInt, b: &BigInt) -> BigInt {
-        shl(a, &neg(b))
+        must(try_shr(a, b))
     }
 
     /// Compares a bigint with a number (`None` when the number is NaN).
@@ -497,7 +550,7 @@ pub mod __tsr_bigint {
         let mantissa = if exponent == 0 { fraction << 1 } else { fraction | 1 << 52 };
         let shift = exponent - 1075;
         let magnitude = if shift >= 0 {
-            shift_left(&BigInt::from_u64(mantissa), shift as u64)
+            must(shift_left(&BigInt::from_u64(mantissa), shift as u64))
         } else {
             BigInt::from_u64(mantissa >> (-shift) as u64)
         };
@@ -505,14 +558,18 @@ pub mod __tsr_bigint {
     }
 
     /// `BigInt(number)`: a RangeError unless the number is an integer.
-    pub fn from_number(value: f64) -> BigInt {
+    pub fn try_from_number(value: f64) -> Result<BigInt, Failure> {
         if !value.is_finite() || value.trunc() != value {
-            ::core::panic!(
-                "RangeError: The number {} cannot be converted to a BigInt because it is not an integer",
+            return Err(Failure::range(::std::format!(
+                "The number {} cannot be converted to a BigInt because it is not an integer",
                 number_text(value)
-            );
+            )));
         }
-        from_integral(value)
+        Ok(from_integral(value))
+    }
+
+    pub fn from_number(value: f64) -> BigInt {
+        must(try_from_number(value))
     }
 
     fn number_text(value: f64) -> ::std::string::String {
@@ -552,13 +609,18 @@ pub mod __tsr_bigint {
 
     /// `bigint.toString(radix)`.
     pub fn to_text(a: &BigInt, radix: f64) -> Vec<u16> {
+        must(try_to_text(a, radix))
+    }
+
+    /// `bigint.toString(radix)`: a RangeError for a radix outside 2..36.
+    pub fn try_to_text(a: &BigInt, radix: f64) -> Result<Vec<u16>, Failure> {
         let radix = if radix.is_nan() { 0.0 } else { radix.trunc() };
         if !(2.0..=36.0).contains(&radix) {
-            ::core::panic!("RangeError: toString() radix must be between 2 and 36");
+            return Err(Failure::range("toString() radix argument must be between 2 and 36"));
         }
         let radix = radix as u32;
         if a.is_zero() {
-            return ::std::vec![u16::from(b'0')];
+            return Ok(::std::vec![u16::from(b'0')]);
         }
         // Divide by the largest power of the radix that fits a limb, emitting its digits.
         let mut chunk = u64::from(radix);
@@ -586,18 +648,20 @@ pub mod __tsr_bigint {
             digits.push(u16::from(b'-'));
         }
         digits.reverse();
-        digits
+        Ok(digits)
     }
 
     /// `BigInt(text)`: StringToBigInt, a SyntaxError when the text is not an integer.
     pub fn from_text(text: &[u16]) -> BigInt {
-        match parse_text(text) {
-            Some(value) => value,
-            None => ::core::panic!(
-                "SyntaxError: Cannot convert {} to a BigInt",
-                ::std::string::String::from_utf16_lossy(text)
-            ),
-        }
+        must(try_from_text(text))
+    }
+
+    /// `BigInt(text)`: a SyntaxError when the text is not an integer.
+    pub fn try_from_text(text: &[u16]) -> Result<BigInt, Failure> {
+        parse_text(text).ok_or_else(|| Failure {
+            name: "SyntaxError",
+            message: ::std::format!("Cannot convert {} to a BigInt", String::from_utf16_lossy(text)),
+        })
     }
 
     fn is_space(unit: u16) -> bool {
@@ -637,22 +701,30 @@ pub mod __tsr_bigint {
     }
 
     /// The bit count of `BigInt.asUintN`/`asIntN`: ToIndex.
-    fn index_bits(bits: f64) -> u64 {
+    fn index_bits(bits: f64) -> Result<u64, Failure> {
         let bits = if bits.is_nan() { 0.0 } else { bits.trunc() };
         if !(0.0..=9_007_199_254_740_991.0).contains(&bits) {
-            ::core::panic!("RangeError: Invalid value: not (convertible to) a safe integer");
+            return Err(Failure::range("Invalid value: not (convertible to) a safe integer"));
         }
-        bits as u64
+        Ok(bits as u64)
+    }
+
+    pub fn as_uint_n(bits: f64, a: &BigInt) -> BigInt {
+        must(try_as_uint_n(bits, a))
+    }
+
+    pub fn as_int_n(bits: f64, a: &BigInt) -> BigInt {
+        must(try_as_int_n(bits, a))
     }
 
     /// `BigInt.asUintN(bits, a)`: `a` modulo 2^bits.
-    pub fn as_uint_n(bits: f64, a: &BigInt) -> BigInt {
-        let bits = index_bits(bits);
+    pub fn try_as_uint_n(bits: f64, a: &BigInt) -> Result<BigInt, Failure> {
+        let bits = index_bits(bits)?;
         if !a.negative && a.bit_length() <= bits {
-            return a.clone();
+            return Ok(a.clone());
         }
         if bits > 1 << 30 {
-            ::core::panic!("RangeError: Maximum BigInt size exceeded");
+            return Err(Failure::range(TOO_BIG));
         }
         let len = (bits as usize).div_ceil(32);
         let mut limbs = twos(a, len.max(a.limbs.len()) + 1);
@@ -662,20 +734,20 @@ pub mod __tsr_bigint {
                 *top &= (1 << (bits % 32)) - 1;
             }
         }
-        BigInt::from_parts(false, limbs)
+        Ok(BigInt::from_parts(false, limbs))
     }
 
     /// `BigInt.asIntN(bits, a)`: `a` modulo 2^bits, as a signed value of that width.
-    pub fn as_int_n(bits: f64, a: &BigInt) -> BigInt {
-        let unsigned = as_uint_n(bits, a);
-        let bits = index_bits(bits);
+    pub fn try_as_int_n(bits: f64, a: &BigInt) -> Result<BigInt, Failure> {
+        let unsigned = try_as_uint_n(bits, a)?;
+        let bits = index_bits(bits)?;
         if bits == 0 {
-            return BigInt::zero();
+            return Ok(BigInt::zero());
         }
         if unsigned.bit_length() == bits {
-            sub(&unsigned, &shift_left(&BigInt::from_u64(1), bits))
+            Ok(sub(&unsigned, &shift_left(&BigInt::from_u64(1), bits)?))
         } else {
-            unsigned
+            Ok(unsigned)
         }
     }
 

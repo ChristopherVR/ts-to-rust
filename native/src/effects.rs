@@ -1,4 +1,4 @@
-use crate::ir::{Expr, Item, Module, RegExpOp, RegexOp, Stmt, Target, TextOp};
+use crate::ir::{BigIntOp, Expr, Item, Module, RegExpOp, RegexOp, Stmt, Target, TextOp};
 use std::collections::{HashMap, HashSet};
 
 /// Which functions, function-typed parameters and closures can fail.
@@ -150,6 +150,32 @@ fn function_value(arg: &Expr) -> Option<&Expr> {
             Some(arg)
         }
         _ => None,
+    }
+}
+
+/// Whether a `bigint` operation throws a RangeError or SyntaxError in JavaScript for some
+/// input: one whose operand is not a literal proved to be in range.
+pub(crate) fn bigint_op_throws(op: BigIntOp, args: &[Expr]) -> bool {
+    let literal = |arg: Option<&Expr>| match arg {
+        Some(Expr::Literal { value, .. }) => value.parse::<f64>().ok(),
+        _ => None,
+    };
+    let second = literal(args.get(1));
+    let first = literal(args.first());
+    match op {
+        BigIntOp::Div | BigIntOp::Rem => !second.is_some_and(|divisor| divisor != 0.0),
+        BigIntOp::Pow => !second.is_some_and(|exponent| exponent >= 0.0),
+        // Beyond 2^30 bits a result exceeds the maximum size.
+        BigIntOp::Shl => !second.is_some_and(|count| count <= f64::from(1 << 30)),
+        BigIntOp::Shr => !second.is_some_and(|count| count >= -f64::from(1 << 30)),
+        BigIntOp::FromNumber => {
+            !first.is_some_and(|value| value.is_finite() && value.trunc() == value)
+        }
+        BigIntOp::FromText => true,
+        BigIntOp::Text => !second.is_some_and(|radix| (2.0..37.0).contains(&radix)),
+        BigIntOp::AsUintN | BigIntOp::AsIntN => {
+            !first.is_some_and(|bits| (0.0..=f64::from(1 << 30)).contains(&bits))
+        }
     }
 }
 
@@ -719,6 +745,10 @@ impl<'a> Effects<'a> {
                 self.expression(start);
                 self.expression(end);
             }
+            Expr::BigIntCall { op, args } => {
+                self.fatal |= self.range_errors && bigint_op_throws(*op, args);
+                self.expressions(args);
+            }
             Expr::TextOp { op, input, args } => {
                 // normalize's RangeError is an error in every module, like the errors of regular
                 // expressions; the other string RangeErrors only where the module catches.
@@ -811,7 +841,6 @@ impl<'a> Effects<'a> {
             Expr::TextFromCodes { args, .. }
             | Expr::Extremum { args, .. }
             | Expr::MathCall { args, .. }
-            | Expr::BigIntCall { args, .. }
             | Expr::DateCall { args, .. }
             | Expr::ArrayLiteral { items: args, .. }
             | Expr::ArrayConcat { parts: args, .. }

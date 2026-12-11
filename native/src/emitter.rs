@@ -4030,6 +4030,11 @@ impl<'m> Emitter<'m> {
                     && self.current_fallible.get()
                     && crate::effects::text_op_throws(*op, input, args)
             }
+            Expr::BigIntCall { op, args } => {
+                self.catches
+                    && self.current_fallible.get()
+                    && crate::effects::bigint_op_throws(*op, args)
+            }
             Expr::Call { name, .. } => self.fallible.contains(name.as_str()),
             Expr::Invoke { callee, .. } => self.callee(callee, scope)?.2,
             Expr::Js { .. } => true,
@@ -6316,7 +6321,7 @@ impl<'m> Emitter<'m> {
                 };
                 (Scalar::bigint(), rust)
             }
-            Expr::BigIntCall { op, args } => self.bigint_call(*op, args, scope)?,
+            Expr::BigIntCall { op, args } => self.bigint_call(*op, args, scope, propagate)?,
             Expr::Js {
                 function,
                 receiver,
@@ -8124,6 +8129,13 @@ fn is_fresh(value: &Expr) -> bool {
     }
     if let Expr::Group { value } = value {
         return is_fresh(value);
+    }
+    // A read of module state copies the value out under the lock.
+    if let Expr::Load {
+        target: crate::ir::Target::Static { .. },
+    } = value
+    {
+        return true;
     }
     // A fresh optional value, defined.
     if let Expr::Unwrap { value } = value {

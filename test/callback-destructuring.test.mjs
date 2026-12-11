@@ -33,7 +33,6 @@ test('destructured callback parameters match JavaScript', async t => {
 
 test('unsupported destructured callback parameters fail at conversion', async t => {
   await rejects(t, [
-    ['object rest', 'interface P { a: number; b: number }\nexport function f(ps: P[]): number[] { return ps.map(({ a, ...rest }) => a + rest.b); }\n', /object rest in destructuring is unsupported/u],
     ['accumulator pattern', 'export function f(ps: number[]): number { return ps.reduce(([a], n) => a + n, 0); }\n', /./u],
   ]);
 });

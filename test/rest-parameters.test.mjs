@@ -42,6 +42,6 @@ test('rest parameters that would share or change arrays fail closed', async t =>
     ['changed rest', 'function f(...xs: number[]): number { xs.push(1); return xs.length; }\nexport function g(): number { return f(1); }',
       /rest parameter|needs a local|cannot change/u],
     ['as a value', 'function f(...xs: number[]): number { return xs.length; }\nfunction call(h: (a: number) => number): number { return h(1); }\nexport function g(): number { return call(f); }',
-      /rest parameter cannot be used as a value|TS2345/u],
+      /function type with a rest parameter|TS2345/u],
   ]);
 });

@@ -695,7 +695,7 @@ impl<'m> Emitter<'m> {
         let emitted = &self.emitted_globals[name];
         writeln!(
             self.output.borrow_mut(),
-            "\n{}static {emitted}: ::std::sync::LazyLock<self::__tsr_object::Static<{ty}>> = ::std::sync::LazyLock::new(|| self::__tsr_object::Static::new({value}));",
+            "\n#[allow(clippy::type_complexity)]\n{}static {emitted}: ::std::sync::LazyLock<self::__tsr_object::Static<{ty}>> = ::std::sync::LazyLock::new(|| self::__tsr_object::Static::new({value}));",
             super::visibility(exported)
         )
         .expect("writing to a String cannot fail");

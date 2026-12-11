@@ -69,12 +69,38 @@ test('bigint arithmetic, bitwise operators, conversions and comparisons match Ja
   await compareStrings(t, SOURCE, ['arith', 'text', 'compare', 'crypto', 'truthy', 'data']);
 });
 
-test('bigint RangeErrors that a catch could observe fail closed', async t => {
+// RangeErrors and SyntaxErrors of bigint operations are errors a catch observes, with
+// JavaScript's names and messages.
+const ERRORS = `
+function divide(a: bigint, b: bigint): bigint { return a / b; }
+function attempt(f: () => string): string {
+  try { return f(); } catch (e) { return (e as Error).name + ':' + (e as Error).message; }
+}
+export function errors(): string {
+  const zero = BigInt(0);
+  const out: string[] = [];
+  out.push(attempt(() => String(divide(7n, zero))));
+  out.push(attempt(() => String(7n % zero)));
+  out.push(attempt(() => String(2n ** (zero - 1n))));
+  out.push(attempt(() => String(BigInt(1.5))));
+  out.push(attempt(() => String(BigInt('12x'))));
+  out.push(attempt(() => (5n).toString(zero > 0n ? 10 : 40)));
+  out.push(attempt(() => String(BigInt.asUintN(-1, 5n))));
+  let n = 10n;
+  try { n /= zero; } catch (e) { out.push(String(e)); }
+  try { n **= -1n; } catch (e) { out.push(e instanceof RangeError ? 'range' : 'other'); }
+  out.push(String(n));
+  out.push(attempt(() => String(BigInt(' 0b101 ') + BigInt(2 ** 53))));
+  return out.join('|');
+}
+`;
+
+test('bigint RangeErrors and SyntaxErrors are catchable errors', async t => {
+  await compareStrings(t, ERRORS, ['errors']);
+});
+
+test('the unsigned right shift of a bigint fails closed', async t => {
   await rejects(t, [
-    ['division by a computed value in try', 'export function f(a: bigint, b: bigint): string { try { return String(a / b); } catch { return "zero"; } }',
-      /bigint division/u],
-    ['BigInt of a string in try', 'export function f(s: string): string { try { return String(BigInt(s)); } catch { return "bad"; } }',
-      /inside a try block/u],
     ['unsigned shift', 'export function f(a: bigint): bigint { return a >>> 1n; }', /TS2365|unsupported bigint operator/u],
   ]);
 });

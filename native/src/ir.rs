@@ -1309,7 +1309,9 @@ pub(crate) enum Expr {
     BigIntNumber {
         value: Box<Expr>,
     },
-    /// A `bigint` operation of the embedded runtime (`native/src/bigint.rs`).
+    /// A `bigint` operation of the embedded runtime (`native/src/bigint.rs`) that can throw
+    /// a RangeError or SyntaxError: `toString(radix)`, `asUintN`/`asIntN`, `/`, `%`, `**`,
+    /// shifts and `BigInt` of a number or string.
     BigIntCall {
         op: BigIntOp,
         args: Vec<Expr>,
@@ -1857,7 +1859,8 @@ printable!(Math {
 });
 printable!(MathCall { Atan2 => "atan2", Hypot => "hypot", Random => "random", Imul => "imul" });
 printable!(BigIntOp {
-    Text => "text", AsUintN => "asuintn", AsIntN => "asintn",
+    Text => "text", AsUintN => "asuintn", AsIntN => "asintn", Div => "div", Rem => "rem", Pow => "pow",
+    Shl => "shl", Shr => "shr", FromNumber => "fromnumber", FromText => "fromtext",
 });
 
 impl Math {
