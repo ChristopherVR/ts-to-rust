@@ -3811,7 +3811,9 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
       }
       const type = role === 'accumulator' ? result : role === 'index' ? indexType : element;
       const declared = valueType(checker.getTypeAtLocation(param.name));
-      if (declared !== type) fail(param, `callback parameter has type ${declared ?? 'unsupported'}, expected ${type}`);
+      // A Uint8Array parameter spells a borrowed view; the element of an array of owned bytes is one.
+      const borrows = declared === 'bytes' && type === 'typed<u8>' || declared === 'dataview' && type === 'typed<view>';
+      if (declared !== type && !borrows) fail(param, `callback parameter has type ${declared ?? 'unsupported'}, expected ${type}`);
       const binding = bindLocal(param.name, role === 'accumulator' ? { type, mutable: true }
         : { type, mutable: false, parameter: true }, scope);
       if (owner !== 'array' && owner !== 'sort' && role !== 'accumulator') loopBorrowed.add(checker.getSymbolAtLocation(param.name));

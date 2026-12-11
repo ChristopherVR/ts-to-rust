@@ -59,3 +59,19 @@ export function from(): string {
 test('16-bit and signed 8-bit typed arrays match JavaScript', async t => {
   await compareStrings(t, SOURCE, ['huffman', 'conversions', 'from']);
 });
+
+// Callbacks over arrays of owned bytes take a Uint8Array parameter (a borrowed view of the element).
+const BYTE_CALLBACKS = `
+export function main(): string {
+  const chunks: Uint8Array[] = [new Uint8Array([1, 2, 3]), new Uint8Array(5)];
+  const counts = chunks.map((payload) => Math.ceil(payload.length / 2));
+  const total = chunks.reduce((sum, chunk) => sum + chunk.length + (chunk[0] ?? 0), 0);
+  const big = chunks.filter((c) => c.length > 3).length;
+  chunks.forEach((c, i) => { counts.push(c.length * i); });
+  return counts.join(',') + ' ' + total + ' ' + big;
+}
+`;
+
+test('callbacks over arrays of Uint8Array match JavaScript', async t => {
+  await compareStrings(t, BYTE_CALLBACKS, ['main']);
+});
