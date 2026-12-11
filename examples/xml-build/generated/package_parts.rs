@@ -3967,6 +3967,16 @@ pub mod __tsr_symbol {
         pub fn fresh() -> Self {
             Self(NEXT.fetch_add(1, ::std::sync::atomic::Ordering::Relaxed))
         }
+
+        /// The symbol's id (how a symbol crosses to JavaScript in interop mode).
+        pub fn id(self) -> u64 {
+            self.0
+        }
+
+        /// The symbol with an id, made by `fresh` or by JavaScript (ids from 2^52 up).
+        pub fn from_id(id: u64) -> Self {
+            Self(id)
+        }
     }
 }
 

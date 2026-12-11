@@ -452,9 +452,18 @@ pub mod __tsr_async {
     /// once attached, every job of this loop is queued there, so the jobs of both run in one
     /// order. `enqueue` queues the parked job `id` (the engine runs it with `run_parked`);
     /// `drain` runs that queue until it is empty (a microtask checkpoint).
+    /// `before_exit` and `exit` are Node.js's `process` events of a program's end: the loop
+    /// calls `before_exit` (then runs a microtask checkpoint) whenever it runs out of work,
+    /// and goes on if that queued more; else it calls `exit` and ends.
     pub trait External: Send + Sync {
         fn enqueue(&self, id: u64);
         fn drain(&self) -> Result<(), Error>;
+        fn before_exit(&self) -> Result<(), Error> {
+            Ok(())
+        }
+        fn exit(&self) -> Result<(), Error> {
+            Ok(())
+        }
     }
 
     /// Where a host operation leaves the job that completes it.
@@ -1451,16 +1460,8 @@ pub mod __tsr_async {
         }
     }
 
-    /// Runs a program to completion: `start` (which calls an async function), then every
-    /// microtask and timer until none is left, as Node.js does before it exits. Returns how
-    /// the promise `start` made settled; a rejection is the host's to handle.
-    ///
-    /// # Panics
-    ///
-    /// When called while a run is in progress on this thread, on an unhandled rejection or
-    /// an uncaught exception in a callback (as Node.js exits with them), and when the promise
-    /// never settles.
-    pub fn run<T: Clone + Send + 'static>(start: impl FnOnce() -> Promise<T>) -> Result<T, Error> {
+    /// Starts a run on this thread.
+    fn begin() {
         with_loop(|state| {
             assert!(!state.running, "__tsr_async::run cannot be nested");
             *state = EventLoop {
@@ -1468,9 +1469,10 @@ pub mod __tsr_async {
                 ..EventLoop::default()
             };
         });
-        let _running = Running;
-        let promise = start();
-        promise.mark_handled();
+    }
+
+    /// Runs every microtask, timer, host task and immediate until none is left.
+    fn drive() {
         loop {
             run_microtasks();
             // Timers already due run first (Node.js's timers phase), then host tasks in the
@@ -1497,10 +1499,69 @@ pub mod __tsr_async {
                 continue;
             }
             let Some(job) = next_timer(true) else {
+                // Out of work: Node.js's 'beforeExit', which may queue more, then 'exit'.
+                let Some(external) = with_loop(|state| state.external.clone()) else {
+                    break;
+                };
+                if let Err(error) = external.before_exit() {
+                    uncaught(&error);
+                }
+                run_microtasks();
+                if alive() {
+                    continue;
+                }
+                if let Err(error) = external.exit() {
+                    uncaught(&error);
+                }
                 break;
             };
             job();
         }
+    }
+
+    /// Whether the loop has work that keeps it running (Node.js's `uv_loop_alive`).
+    fn alive() -> bool {
+        with_loop(|state| {
+            !state.host.is_empty()
+                || !state.immediates.is_empty()
+                || state.timers.iter().any(|timer| !timer.background)
+        })
+    }
+
+    /// Runs a synchronous export (in a program that keeps packages as JavaScript): when no
+    /// run is in progress, `body` runs in one, and every job and timer it leads to (a timer a
+    /// package sets) runs before this returns, as Node.js runs them before it exits. Inside a
+    /// run, `body` just runs.
+    ///
+    /// # Panics
+    ///
+    /// As `run` does.
+    pub fn run_sync<T>(body: impl FnOnce() -> T) -> T {
+        if running() {
+            return body();
+        }
+        begin();
+        let _running = Running;
+        let value = body();
+        drive();
+        value
+    }
+
+    /// Runs a program to completion: `start` (which calls an async function), then every
+    /// microtask and timer until none is left, as Node.js does before it exits. Returns how
+    /// the promise `start` made settled; a rejection is the host's to handle.
+    ///
+    /// # Panics
+    ///
+    /// When called while a run is in progress on this thread, on an unhandled rejection or
+    /// an uncaught exception in a callback (as Node.js exits with them), and when the promise
+    /// never settles.
+    pub fn run<T: Clone + Send + 'static>(start: impl FnOnce() -> Promise<T>) -> Result<T, Error> {
+        begin();
+        let _running = Running;
+        let promise = start();
+        promise.mark_handled();
+        drive();
         promise
             .outcome()
             .expect("the promise settles before the event loop runs out of work")
