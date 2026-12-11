@@ -252,3 +252,87 @@ test('process.exit ends the program with its code', async t => {
   assert.equal(status, 3);
   assert.equal(stdout, '');
 });
+
+test('process.exitCode, process.versions and getBuiltinModule match Node', async t => {
+  const source = `import { posix } from 'node:path';
+const fs = process.getBuiltinModule('node:fs');
+const url = process.getBuiltinModule('url');
+
+function attempt(code: number): string {
+  try {
+    process.exitCode = code;
+    return String(process.exitCode);
+  } catch (error) {
+    return error instanceof RangeError ? 'RangeError ' + error.message : 'other';
+  }
+}
+
+export function exitCodes(): string {
+  const out = [String(process.exitCode)];
+  for (const code of [0, 3, -1, -0, 2 ** 31, 2 ** 32 + 5, -(2 ** 31) - 1, 2 ** 53 - 1, 2 ** 53, -(2 ** 53), 1e21, 1e300, 1.5,
+    -0.25, 1e-7, 123.456, NaN, Infinity, -Infinity, 4294967297.5]) {
+    out.push(attempt(code));
+  }
+  process.exitCode = undefined;
+  out.push(String(process.exitCode));
+  return out.join('|');
+}
+export function versions(): string {
+  return [process.versions.node, process.versions.v8, process.versions.uv, process.versions.unicode, process.versions.tz,
+    String(process.version === 'v' + process.versions.node)].join('|');
+}
+export function builtins(): string {
+  const path = process.getBuiltinModule('node:path');
+  const win32 = process.getBuiltinModule('path/win32');
+  fs.writeFileSync('builtin.txt', 'via getBuiltinModule');
+  return [path.join('a', 'b'), win32.join('a', 'b'), posix.join('c', 'd'), process.getBuiltinModule('fs').readFileSync('builtin.txt', 'utf8'),
+    url.pathToFileURL('/x y', { windows: false }).href, String(fs.existsSync('builtin.txt'))].join('|');
+}
+export async function typeofs(): Promise<string> {
+  const timer = setTimeout(() => {}, 0);
+  clearTimeout(timer);
+  const ticker = setInterval(() => {}, 1e9);
+  clearInterval(ticker);
+  const kind = typeof process;
+  return [kind, typeof process.cwd, typeof process.versions, typeof process.getBuiltinModule, typeof timer,
+    String(typeof ticker === 'object'), typeof URL, typeof globalThis.process].join('|');
+}
+`;
+  await matchesNode(t, source);
+});
+
+test('process.exit() without a code ends the program with process.exitCode', async t => {
+  const space = workspace(t);
+  space.write('entry.ts', `export function main(): number {
+  process.exitCode = 2 ** 32 + 9;
+  if (process.argv.length > 0) process.exit();
+  return 1;
+}
+export function status(): number {
+  return 0;
+}
+`);
+  const compiled = space.compile();
+  assert.equal(compiled.status, 0, compiled.stderr);
+  const { status, stdout } = runRust(space.read('generated.rs'), dependencies(space), ['main'], space.root);
+  assert.equal(status, 9);
+  assert.equal(stdout, '');
+});
+
+test('getBuiltinModule and process forms the layer cannot make exact fail at conversion', t => {
+  const cases = [
+    ['export function f(): string { const p = process.getBuiltinModule("node:path"); const q = p; return q.sep; }', /not a value/u],
+    ['const z = process.getBuiltinModule("node:zlib"); export const n = 1;', /does not provide/u],
+    ['export function f(name: "fs"): boolean { return process.getBuiltinModule(name).existsSync("x"); }', /name literal/u],
+    ['export function f(): string { return JSON.stringify(process.versions); }', /read by name/u],
+    ['export function f(): void { process.exitCode ??= 1; }', /only = assigns/u],
+    ['export function f(): string { let t: ReturnType<typeof setTimeout> | undefined; if (Math.random() > 2) t = setTimeout(() => {}, 1); return typeof t; }', /may be undefined/u],
+  ];
+  for (const [source, message] of cases) {
+    const space = workspace(t);
+    space.write('entry.ts', source);
+    const result = space.compile();
+    assert.notEqual(result.status, 0, source);
+    assert.match(result.stderr, message, source);
+  }
+});

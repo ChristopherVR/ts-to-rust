@@ -9,7 +9,20 @@ interface NodeProcess {
   cwd(): string;
   readonly platform: 'aix' | 'android' | 'darwin' | 'freebsd' | 'linux' | 'openbsd' | 'sunos' | 'win32';
   readonly version: string;
+  /** Node.js's `process.versions`, read by name. */
+  readonly versions: { readonly [name in 'node' | 'acorn' | 'ada' | 'amaro' | 'ares' | 'brotli' | 'cldr' | 'icu' | 'llhttp'
+    | 'merve' | 'modules' | 'napi' | 'nbytes' | 'ncrypto' | 'nghttp2' | 'openssl' | 'simdjson' | 'simdutf' | 'sqlite' | 'tz'
+    | 'undici' | 'unicode' | 'uv' | 'uvwasi' | 'v8' | 'zlib' | 'zstd']: string };
+  /** The code the process ends with when nothing gives one (`process.exit()`). */
+  exitCode: number | undefined;
   exit(code?: number): never;
+  getBuiltinModule(id: 'node:fs' | 'fs'): typeof import('node:fs');
+  getBuiltinModule(id: 'node:fs/promises' | 'fs/promises'): typeof import('node:fs/promises');
+  getBuiltinModule(id: 'node:path' | 'path'): typeof import('node:path');
+  getBuiltinModule(id: 'node:path/posix' | 'path/posix'): typeof import('node:path').posix;
+  getBuiltinModule(id: 'node:path/win32' | 'path/win32'): typeof import('node:path').win32;
+  getBuiltinModule(id: 'node:url' | 'url'): typeof import('node:url');
+  getBuiltinModule(id: string): unknown;
 }
 declare var process: NodeProcess;
 

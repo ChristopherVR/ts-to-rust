@@ -472,6 +472,24 @@ const OPS: &[Op] = &[
         false
     ),
     op!(
+        "process.exitCode",
+        PROCESS,
+        "exit_code()",
+        None,
+        [],
+        Returns::Type(optional_number),
+        false
+    ),
+    op!(
+        "process.setExitCode",
+        PROCESS,
+        "set_exit_code",
+        None,
+        [Value(optional_number)],
+        Returns::Type(void),
+        true
+    ),
+    op!(
         "process.exit",
         PROCESS,
         "exit",

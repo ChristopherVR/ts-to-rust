@@ -160,9 +160,16 @@ Node.js's `process` global (from `@types/node`, or the compiler's own declaratio
 | `process.cwd()` | |
 | `process.platform` | Node.js's name of the operating system the program runs on (`'win32'`, `'linux'`, `'darwin'`, ...). |
 | `process.version` | `'v24.14.1'`, the Node.js release the host layer is verified against. |
-| `process.exit(code?)` | Flushes standard output and ends the process with the code (`undefined` is 0). A code that is not an integer in the 32-bit range panics (Node.js throws a `RangeError` for non-integers). Pending timers and promises do not run, as in Node.js. |
+| `process.versions.NAME` | Node.js 24.14.1's versions (`node`, `v8`, `uv`, `unicode`, `tz`, ...), read by name. |
+| `process.exitCode` | Reads, and `process.exitCode = code` (a number or `undefined`). Node.js's validation: a code that is not a safe integer throws its `RangeError` (`The value of "code" is out of range. ...`), and the code is kept as a 32-bit integer (`2 ** 32 + 5` reads as 5). |
+| `process.exit(code?)` | Flushes standard output and ends the process with the code, or without one with `process.exitCode` (or 0). A code that is not a safe integer panics (Node.js throws its `RangeError`). Pending timers and promises do not run, as in Node.js. |
+| `process.getBuiltinModule(name)` | A literal name of a module above (`'node:fs'`, `'path'`, `'node:url'`, ...), called directly (`process.getBuiltinModule('node:path').join(a, b)`) or bound to a `const` whose functions are called; the module is resolved as an import of it is. Other names fail at conversion (Node.js would return the module). |
 
-On Windows the strings are the operating system's UTF-16 exactly; elsewhere they are decoded from UTF-8 with U+FFFD for malformed bytes, as Node.js decodes them. Other members (`process.exitCode`, `process.nextTick`, `process.versions`, `process.on`, ...) fail at conversion.
+On Windows the strings are the operating system's UTF-16 exactly; elsewhere they are decoded from UTF-8 with U+FFFD for malformed bytes, as Node.js decodes them. Other members (`process.nextTick`, `process.on`, `process.memoryUsage`, ...) fail at conversion.
+
+A program that returns normally ends with `process.exitCode` in Node.js. Compiled code runs inside a Rust program whose `main` decides how it ends, so the generated module offers that status: end `main` with `std::process::exit(generated::__tsr_host_process::exit_status())` to end as Node.js would.
+
+`typeof` of a host global or member (`typeof process`, `typeof process.cwd`) is known when the program is compiled, also outside comparisons. A timer id is a number in compiled code, but Node.js returns a `Timeout` object, so `typeof` of a timer id is `'object'` as in Node.js (and fails at conversion when the variable may be `undefined`); arithmetic on timer ids differs.
 
 ## `structuredClone`
 

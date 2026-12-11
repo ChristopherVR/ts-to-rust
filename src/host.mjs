@@ -28,7 +28,7 @@ const HOST_TYPES = new Map([
   ['Performance', { members: { now: 'function' } }],
   // Node.js's `process`: its members are read where they are used (see `processExpression`).
   ['Process', { members: { argv: 'object', env: 'object', cwd: 'function', platform: 'string', version: 'string',
-    exit: 'function' } }],
+    versions: 'object', exit: 'function', getBuiltinModule: 'function' } }],
   ['TextDecoder', { type: 'host<textdecoder>', members: { decode: 'function', encoding: 'string', fatal: 'boolean', ignoreBOM: 'boolean' } }],
   ['URL', { type: 'host<url>', members: { href: 'string', origin: 'string', protocol: 'string', username: 'string',
     password: 'string', host: 'string', hostname: 'string', port: 'string', pathname: 'string', search: 'string',
@@ -54,6 +54,12 @@ const HOST_GLOBALS = new Map([
   ['URL', { typeof: 'function' }],
   ['URLSearchParams', { typeof: 'function' }],
 ]);
+// `process.versions` of the Node.js release the host layer is verified against.
+const NODE_VERSIONS = Object.freeze({ node: '24.14.1', acorn: '8.15.0', ada: '3.4.2', amaro: '1.1.7', ares: '1.34.6',
+  brotli: '1.2.0', cldr: '48.0', icu: '78.2', llhttp: '9.3.0', merve: '1.0.0', modules: '137', napi: '10', nbytes: '0.1.1',
+  ncrypto: '0.0.1', nghttp2: '1.68.0', openssl: '3.5.5', simdjson: '4.2.4', simdutf: '6.4.0', sqlite: '3.51.2', tz: '2025c',
+  undici: '7.24.4', unicode: '17.0', uv: '1.51.0', uvwasi: '0.0.23', v8: '13.6.233.17-node.44', zlib: '1.3.1-e00f703',
+  zstd: '1.5.7' });
 // A URL's components, by the number the runtime names them with (`origin` cannot be set).
 const URL_COMPONENTS = ['href', 'origin', 'protocol', 'username', 'password', 'host', 'hostname', 'port', 'pathname',
   'search', 'hash'];
@@ -410,6 +416,11 @@ export function createHost(ctx) {
   // its module without the `node:` prefix, and its name.
   function nodeFunction(callee) {
     callee = strip(callee);
+    if (ts.isPropertyAccessExpression(callee) && !callee.questionDotToken) {
+      const builtin = builtinModule(callee.expression);
+      if (builtin === undefined || PATH_MODULES.has(builtin)) return undefined;
+      return { module: builtin.replace(/^node:/u, ''), name: callee.name.text };
+    }
     if (!ts.isIdentifier(callee)) return undefined;
     let symbol = checker.getSymbolAtLocation(callee);
     if (symbol && symbol.flags & ts.SymbolFlags.Alias) symbol = checker.getAliasedSymbol(symbol);
@@ -578,6 +589,16 @@ export function createHost(ctx) {
   // `url.href = value` and the other setters, as a statement.
   function assignment(node, locals) {
     if (!ts.isBinaryExpression(node) || !ts.isPropertyAccessExpression(node.left) || node.left.questionDotToken) return undefined;
+    if (isProcess(node.left.expression) && node.left.name.text === 'exitCode') {
+      if (node.operatorToken.kind !== K.EqualsToken) fail(node, 'only = assigns process.exitCode');
+      const right = strip(node.right);
+      if (ts.isIdentifier(right) && right.text === 'undefined') {
+        return [{ kind: 'expr', value: host('process.setExitCode', [{ kind: 'undefined', type: 'optionalnumber' }], 'void').ir }];
+      }
+      const value = ctx.expression(right, locals);
+      if (value.type !== 'f64' && value.type !== 'optionalnumber') fail(node.right, 'process.exitCode is set to a number or undefined');
+      return [{ kind: 'expr', value: host('process.setExitCode', [ctx.coerce(value, 'optionalnumber', node.right)], 'void').ir }];
+    }
     const owner = interfaceAt(node.left.expression);
     if (owner !== 'URL' && owner !== 'URLSearchParams') return undefined;
     const name = node.left.name.text;
@@ -660,6 +681,8 @@ export function createHost(ctx) {
   // The variant of a path module object (`path`, `path.posix`, `win32`), if a node is one.
   function pathObject(node) {
     node = strip(node);
+    const builtin = builtinModule(node);
+    if (builtin !== undefined) return PATH_MODULES.has(builtin) ? pathModuleVariant(builtin) : undefined;
     if (ts.isIdentifier(node)) {
       const imported = pathImport(node);
       if (!imported) return undefined;
@@ -761,6 +784,43 @@ export function createHost(ctx) {
   }
   const textLiteral = text => ({ kind: 'textliteral', units: Array.from({ length: text.length }, (_, i) => text.charCodeAt(i)) });
 
+  // The module `process.getBuiltinModule(name)` returns (its literal name), for that call or a
+  // `const` bound to it; undefined for anything else.
+  function builtinCall(node) {
+    node = strip(node);
+    if (!ts.isCallExpression(node) || !ts.isPropertyAccessExpression(node.expression)
+        || node.expression.name.text !== 'getBuiltinModule' || !isProcess(node.expression.expression)) return undefined;
+    if (node.questionDotToken || node.expression.questionDotToken) fail(node, 'optional calls of process methods are unsupported');
+    const [name] = node.arguments;
+    if (node.arguments.length !== 1 || !ts.isStringLiteralLike(name)) fail(node, 'process.getBuiltinModule takes a module name literal');
+    if (!HOST_MODULES.has(name.text)) fail(name, `process.getBuiltinModule('${name.text}'): the host layer does not provide that module`);
+    return name.text;
+  }
+  function builtinModule(node) {
+    node = strip(node);
+    if (!ts.isIdentifier(node)) return builtinCall(node);
+    const declaration = checker.getSymbolAtLocation(node)?.valueDeclaration;
+    if (!declaration || !ts.isVariableDeclaration(declaration) || !declaration.initializer
+        || !(declaration.parent.flags & ts.NodeFlags.Const)) return undefined;
+    return builtinCall(declaration.initializer);
+  }
+  // Whether a variable statement binds modules from `process.getBuiltinModule` (it has no run-time
+  // value: uses of its names are resolved as imports are).
+  function moduleBinding(statement) {
+    const bound = statement.declarationList.declarations.map(declaration => declaration.initializer
+      && builtinCall(declaration.initializer) !== undefined);
+    if (!bound.some(Boolean)) return false;
+    const declarations = statement.declarationList.declarations;
+    if (!bound.every(Boolean) || !(statement.declarationList.flags & ts.NodeFlags.Const)
+        || declarations.some(declaration => !ts.isIdentifier(declaration.name))) {
+      fail(statement, 'a module from process.getBuiltinModule must be bound alone, by a const of a plain name');
+    }
+    if (statement.modifiers?.some(modifier => modifier.kind === K.ExportKeyword)) {
+      fail(statement, 'a module from process.getBuiltinModule cannot be exported');
+    }
+    return true;
+  }
+
   // `process.argv`, `process.env.NAME`, `process.cwd()` and the other members of `process`.
   function processExpression(node, locals) {
     if ((ts.isPropertyAccessExpression(node) || ts.isElementAccessExpression(node)) && !node.questionDotToken
@@ -782,6 +842,17 @@ export function createHost(ctx) {
       }
       fail(node, `process.${method} is not supported by the host layer`);
     }
+    if (ts.isPropertyAccessExpression(node) && !node.questionDotToken && ts.isPropertyAccessExpression(strip(node.expression))
+        && strip(node.expression).name.text === 'versions' && isProcess(strip(node.expression).expression)) {
+      const version = Object.hasOwn(NODE_VERSIONS, node.name.text) ? NODE_VERSIONS[node.name.text] : undefined;
+      if (version === undefined) fail(node, `process.versions.${node.name.text} is not a version Node.js ${NODE_VERSION} reports`);
+      return { type: 'text', ir: textLiteral(version) };
+    }
+    const builtin = builtinCall(node);
+    if (builtin !== undefined) fail(node, 'a module from process.getBuiltinModule is not a value in compiled code; call its functions');
+    if (ts.isIdentifier(node) && builtinModule(node) !== undefined) {
+      fail(node, 'a module from process.getBuiltinModule is not a value in compiled code; call its functions');
+    }
     if (!ts.isPropertyAccessExpression(node) || !isProcess(node.expression)) return undefined;
     if (ts.isCallExpression(node.parent) && node.parent.expression === node) return undefined;
     const name = node.name.text;
@@ -797,6 +868,8 @@ export function createHost(ctx) {
       return host('process.argv', [], 'array<text>');
     }
     if (name === 'platform') return host('process.platform', [], 'text');
+    if (name === 'exitCode') return host('process.exitCode', [], 'optionalnumber');
+    if (name === 'versions') fail(node, 'process.versions is read by name (process.versions.node)');
     if (name === 'version') return { type: 'text', ir: textLiteral(NODE_VERSION) };
     if (name === 'env') fail(node, 'process.env is read by name (process.env.NAME or process.env[name])');
     fail(node, `process.${name} is not supported by the host layer`);
@@ -1056,5 +1129,5 @@ export function createHost(ctx) {
   // Whether an identifier names a host global (`process`, `crypto`) by its declarations.
   const isGlobal = node => ts.isIdentifier(node) && HOST_GLOBALS.has(node.text) && Boolean(hostValue(node));
 
-  return { assignment, isGlobal, domException, optionalCall, typeofPath, memberTypeof, truthy, valueType, expression, update, statement, randomFillTarget, literalEncoding, decodeSingleByte };
+  return { assignment, moduleBinding, isGlobal, domException, optionalCall, typeofPath, memberTypeof, truthy, valueType, expression, update, statement, randomFillTarget, literalEncoding, decodeSingleByte };
 }

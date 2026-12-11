@@ -61,16 +61,123 @@ pub mod __tsr_host_process {
         name.encode_utf16().collect()
     }
 
-    /// `process.exit(code)`: standard output is flushed, then the process ends with the code
-    /// (`undefined` is 0). A code that is not an integer is Node.js's RangeError, a panic here.
+    /// `process.exitCode`, as Node.js keeps it (a 32-bit integer).
+    static EXIT_CODE: ::std::sync::Mutex<Option<i32>> = ::std::sync::Mutex::new(None);
+
+    fn stored() -> ::std::sync::MutexGuard<'static, Option<i32>> {
+        EXIT_CODE
+            .lock()
+            .unwrap_or_else(::std::sync::PoisonError::into_inner)
+    }
+
+    /// ECMAScript's Number::toString for the numbers Node.js's messages show.
+    fn number_text(value: f64) -> ::std::string::String {
+        if value.is_nan() {
+            return "NaN".into();
+        }
+        if value.is_infinite() {
+            return if value > 0.0 { "Infinity" } else { "-Infinity" }.into();
+        }
+        if value == 0.0 {
+            return "0".into();
+        }
+        let sign = if value < 0.0 { "-" } else { "" };
+        // The shortest digits that round-trip, and the decimal exponent.
+        let scientific = ::std::format!("{:e}", value.abs());
+        let (mantissa, exponent) = scientific.split_once('e').expect("{:e} has an exponent");
+        let digits: ::std::string::String = mantissa.chars().filter(|c| *c != '.').collect();
+        let k = digits.len() as i64;
+        let n = exponent.parse::<i64>().expect("an exponent") + 1;
+        let zeros = |count: i64| "0".repeat(usize::try_from(count).unwrap_or(0));
+        let body = if k <= n && n <= 21 {
+            ::std::format!("{digits}{}", zeros(n - k))
+        } else if 0 < n && n <= 21 {
+            let (whole, fraction) = digits.split_at(usize::try_from(n).unwrap_or(0));
+            ::std::format!("{whole}.{fraction}")
+        } else if -6 < n && n <= 0 {
+            ::std::format!("0.{}{digits}", zeros(-n))
+        } else {
+            let (first, rest) = digits.split_at(1);
+            let point = if rest.is_empty() { "" } else { "." };
+            let sign = if n - 1 < 0 { "-" } else { "+" };
+            ::std::format!("{first}{point}{rest}e{sign}{}", (n - 1).abs())
+        };
+        ::std::format!("{sign}{body}")
+    }
+
+    // Node.js's `addNumericalSeparator`: `_` before each group of three from the end.
+    fn separated(text: &str) -> ::std::string::String {
+        let start = usize::from(text.starts_with('-'));
+        let mut end = text.len();
+        let mut rest = ::std::string::String::new();
+        while end >= start + 4 {
+            rest = ::std::format!("_{}{rest}", &text[end - 3..end]);
+            end -= 3;
+        }
+        ::std::format!("{}{rest}", &text[..end])
+    }
+
+    /// Node.js's validation of an exit code: an integer within the safe range, kept as ToInt32
+    /// of it; otherwise its RangeError's message.
+    fn exit_code_of(code: f64) -> Result<i32, ::std::string::String> {
+        const SAFE: f64 = 9_007_199_254_740_991.0;
+        let received = |range: &str| {
+            let text = number_text(code);
+            let shown = if code.fract() == 0.0 && code.abs() > 4_294_967_296.0 {
+                separated(&text)
+            } else {
+                text
+            };
+            ::std::format!("The value of \"code\" is out of range. It must be {range}. Received {shown}")
+        };
+        if !code.is_finite() || code.fract() != 0.0 {
+            return Err(received("an integer"));
+        }
+        if code.abs() > SAFE {
+            return Err(received(">= -9007199254740991 && <= 9007199254740991"));
+        }
+        // ToInt32 of a safe integer.
+        let wrapped = (code as i64).rem_euclid(1 << 32);
+        Ok(i32::try_from(if wrapped >= 1 << 31 { wrapped - (1 << 32) } else { wrapped })
+            .expect("a 32-bit value"))
+    }
+
+    /// Reading `process.exitCode`.
+    pub fn exit_code() -> Option<f64> {
+        stored().map(f64::from)
+    }
+
+    /// `process.exitCode = code`: `undefined` clears it; a code that is not a safe integer is
+    /// Node.js's RangeError.
+    pub fn set_exit_code(code: Option<f64>) -> Result<(), super::__tsr_error::Error> {
+        let value = match code {
+            None => None,
+            Some(code) => Some(exit_code_of(code).map_err(|message| {
+                super::__tsr_error::Error::new("RangeError", message.encode_utf16().collect())
+            })?),
+        };
+        *stored() = value;
+        Ok(())
+    }
+
+    /// The status the process ends with when the program returns normally: `process.exitCode`,
+    /// or 0. A Rust `main` that runs compiled code ends with it as Node.js would
+    /// (`std::process::exit(generated::__tsr_host_process::exit_status())`).
+    pub fn exit_status() -> i32 {
+        stored().unwrap_or(0)
+    }
+
+    /// `process.exit(code)`: standard output is flushed, then the process ends with the code,
+    /// or without one with `process.exitCode` (or 0). A code that is not a safe integer is
+    /// Node.js's RangeError, a panic here.
     pub fn exit(code: Option<f64>) -> ! {
-        let code = code.unwrap_or(0.0);
-        if code.fract() != 0.0 || !(f64::from(i32::MIN)..=f64::from(i32::MAX)).contains(&code) {
-            ::std::panic!(
-                "RangeError [ERR_OUT_OF_RANGE]: The value of \"code\" is out of range. It must be an integer. Received {code}"
-            );
+        if let Some(code) = code {
+            match exit_code_of(code) {
+                Ok(code) => *stored() = Some(code),
+                Err(message) => ::std::panic!("RangeError [ERR_OUT_OF_RANGE]: {message}"),
+            }
         }
         let _ = ::std::io::Write::flush(&mut ::std::io::stdout());
-        ::std::process::exit(code as i32)
+        ::std::process::exit(exit_status())
     }
 }

@@ -1581,7 +1581,7 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
   function validateData(node) {
     node = stripAssertions(node);
     if (ts.isNumericLiteral(node) || ts.isBigIntLiteral(node) || ts.isStringLiteral(node) || ts.isNoSubstitutionTemplateLiteral(node)
-        || node.kind === K.TrueKeyword || node.kind === K.FalseKeyword || ts.isIdentifier(node)
+        || node.kind === K.TrueKeyword || node.kind === K.FalseKeyword || node.kind === K.NullKeyword || ts.isIdentifier(node)
         || isRegexLiteral(node)) return;
     if (ts.isPrefixUnaryExpression(node) && node.operator === K.MinusToken) return validateData(node.operand);
     if (ts.isBinaryExpression(node) && (arithmetic.has(node.operatorToken.kind) || bitwise.has(node.operatorToken.kind)
@@ -2169,6 +2169,8 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
         declareDefaultExpression(statement, module, index, root);
         continue;
       }
+      // `const fs = process.getBuiltinModule('node:fs')`: resolved where its functions are called.
+      if (ts.isVariableStatement(statement) && host.moduleBinding(statement)) continue;
       if (ts.isImportDeclaration(statement) || ts.isExportAssignment(statement)
           || ts.isExportDeclaration(statement) || typeOnlyStatement(statement)) continue;
       if (ts.isVariableStatement(statement)) {
@@ -7018,8 +7020,49 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
   // globalThis` is 'object'; `typeof globalThis.crypto.subtle` is 'object' (a host API);
   // `typeof globalThis.document` (any other global) is 'undefined', as is an optional chain from
   // it (`typeof globalThis.document?.body`).
+  // Whether an expression holds a timer id: Node.js's `setTimeout` and `setInterval` return a
+  // `Timeout` object (`typeof` is 'object'), where compiled code (and the DOM's typing) has a
+  // number. A variable or property counts when any assignment in its file stores a timer in it.
+  const timerHolders = new Map();
+  function timerHandle(node) {
+    node = stripParens(node);
+    const isTimerCall = value => {
+      value = value && stripAssertions(stripParens(value));
+      return Boolean(value) && ts.isCallExpression(value) && ts.isIdentifier(value.expression)
+        && (value.expression.text === 'setTimeout' || value.expression.text === 'setInterval') && builtin(value.expression);
+    };
+    if (isTimerCall(node)) return true;
+    if (typeAt(node).getSymbol()?.name === 'Timeout' || typeAt(node).aliasSymbol?.name === 'Timeout') return true;
+    if (!ts.isIdentifier(node) && !ts.isPropertyAccessExpression(node)) return false;
+    const symbol = checker.getSymbolAtLocation(ts.isIdentifier(node) ? node : node.name);
+    if (!symbol?.declarations?.length) return false;
+    if (timerHolders.has(symbol)) return timerHolders.get(symbol);
+    let found = false;
+    const files = new Set(symbol.declarations.map(declaration => declaration.getSourceFile()));
+    const visit = child => {
+      if (found) return;
+      if ((ts.isVariableDeclaration(child) || ts.isPropertyDeclaration(child)) && isTimerCall(child.initializer)
+          && checker.getSymbolAtLocation(child.name) === symbol) found = true;
+      if (ts.isBinaryExpression(child) && child.operatorToken.kind === K.EqualsToken && isTimerCall(child.right)) {
+        const target = stripParens(child.left);
+        const named = ts.isPropertyAccessExpression(target) ? target.name : target;
+        if (checker.getSymbolAtLocation(named) === symbol) found = true;
+      }
+      ts.forEachChild(child, visit);
+    };
+    for (const file of files) if (!file.isDeclarationFile) visit(file);
+    timerHolders.set(symbol, found);
+    return found;
+  }
+
   function hostTypeof(subject) {
     subject = stripParens(subject);
+    if (timerHandle(subject)) {
+      const type = typeAt(subject);
+      const nullable = type.isUnion() && type.types.some(member => member.flags & (ts.TypeFlags.Undefined | ts.TypeFlags.Null | ts.TypeFlags.Void));
+      if (nullable) fail(subject, 'typeof of a timer id that may be undefined is unsupported (a Timeout object in Node.js)');
+      return 'object';
+    }
     // `globalThis` itself has no declaration; a local of that name would have one.
     const isGlobal = node => ts.isIdentifier(node) && node.text === 'globalThis'
       && !checker.getSymbolAtLocation(node)?.declarations?.length;
@@ -8800,6 +8843,7 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
     };
     if (ts.isVariableStatement(node)) {
       ensureModifiers(node, []);
+      if (host.moduleBinding(node)) return [];
       return declarationsIr(node.declarationList, locals);
     }
     if (ts.isExpressionStatement(node)) {

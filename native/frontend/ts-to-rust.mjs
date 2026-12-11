@@ -8848,7 +8848,9 @@ var HOST_TYPES = /* @__PURE__ */ new Map([
     cwd: "function",
     platform: "string",
     version: "string",
-    exit: "function"
+    versions: "object",
+    exit: "function",
+    getBuiltinModule: "function"
   } }],
   ["TextDecoder", { type: "host<textdecoder>", members: { decode: "function", encoding: "string", fatal: "boolean", ignoreBOM: "boolean" } }],
   ["URL", { type: "host<url>", members: {
@@ -8899,6 +8901,35 @@ var HOST_GLOBALS = /* @__PURE__ */ new Map([
   ["URL", { typeof: "function" }],
   ["URLSearchParams", { typeof: "function" }]
 ]);
+var NODE_VERSIONS = Object.freeze({
+  node: "24.14.1",
+  acorn: "8.15.0",
+  ada: "3.4.2",
+  amaro: "1.1.7",
+  ares: "1.34.6",
+  brotli: "1.2.0",
+  cldr: "48.0",
+  icu: "78.2",
+  llhttp: "9.3.0",
+  merve: "1.0.0",
+  modules: "137",
+  napi: "10",
+  nbytes: "0.1.1",
+  ncrypto: "0.0.1",
+  nghttp2: "1.68.0",
+  openssl: "3.5.5",
+  simdjson: "4.2.4",
+  simdutf: "6.4.0",
+  sqlite: "3.51.2",
+  tz: "2025c",
+  undici: "7.24.4",
+  unicode: "17.0",
+  uv: "1.51.0",
+  uvwasi: "0.0.23",
+  v8: "13.6.233.17-node.44",
+  zlib: "1.3.1-e00f703",
+  zstd: "1.5.7"
+});
 var URL_COMPONENTS = [
   "href",
   "origin",
@@ -9217,6 +9248,11 @@ function createHost(ctx) {
   }
   function nodeFunction(callee) {
     callee = strip3(callee);
+    if (typescript_default.isPropertyAccessExpression(callee) && !callee.questionDotToken) {
+      const builtin = builtinModule(callee.expression);
+      if (builtin === void 0 || PATH_MODULES.has(builtin)) return void 0;
+      return { module: builtin.replace(/^node:/u, ""), name: callee.name.text };
+    }
     if (!typescript_default.isIdentifier(callee)) return void 0;
     let symbol = checker.getSymbolAtLocation(callee);
     if (symbol && symbol.flags & typescript_default.SymbolFlags.Alias) symbol = checker.getAliasedSymbol(symbol);
@@ -9377,6 +9413,16 @@ function createHost(ctx) {
   }
   function assignment2(node, locals) {
     if (!typescript_default.isBinaryExpression(node) || !typescript_default.isPropertyAccessExpression(node.left) || node.left.questionDotToken) return void 0;
+    if (isProcess(node.left.expression) && node.left.name.text === "exitCode") {
+      if (node.operatorToken.kind !== K5.EqualsToken) fail3(node, "only = assigns process.exitCode");
+      const right = strip3(node.right);
+      if (typescript_default.isIdentifier(right) && right.text === "undefined") {
+        return [{ kind: "expr", value: host("process.setExitCode", [{ kind: "undefined", type: "optionalnumber" }], "void").ir }];
+      }
+      const value2 = ctx.expression(right, locals);
+      if (value2.type !== "f64" && value2.type !== "optionalnumber") fail3(node.right, "process.exitCode is set to a number or undefined");
+      return [{ kind: "expr", value: host("process.setExitCode", [ctx.coerce(value2, "optionalnumber", node.right)], "void").ir }];
+    }
     const owner = interfaceAt(node.left.expression);
     if (owner !== "URL" && owner !== "URLSearchParams") return void 0;
     const name = node.left.name.text;
@@ -9450,6 +9496,8 @@ function createHost(ctx) {
   }
   function pathObject(node) {
     node = strip3(node);
+    const builtin = builtinModule(node);
+    if (builtin !== void 0) return PATH_MODULES.has(builtin) ? pathModuleVariant(builtin) : void 0;
     if (typescript_default.isIdentifier(node)) {
       const imported = pathImport(node);
       if (!imported) return void 0;
@@ -9539,6 +9587,34 @@ function createHost(ctx) {
     return Boolean(declarations2?.length) && declarations2.every((declaration) => isNodeDeclarationFile(declaration.getSourceFile()));
   }
   const textLiteral = (text) => ({ kind: "textliteral", units: Array.from({ length: text.length }, (_, i) => text.charCodeAt(i)) });
+  function builtinCall(node) {
+    node = strip3(node);
+    if (!typescript_default.isCallExpression(node) || !typescript_default.isPropertyAccessExpression(node.expression) || node.expression.name.text !== "getBuiltinModule" || !isProcess(node.expression.expression)) return void 0;
+    if (node.questionDotToken || node.expression.questionDotToken) fail3(node, "optional calls of process methods are unsupported");
+    const [name] = node.arguments;
+    if (node.arguments.length !== 1 || !typescript_default.isStringLiteralLike(name)) fail3(node, "process.getBuiltinModule takes a module name literal");
+    if (!HOST_MODULES.has(name.text)) fail3(name, `process.getBuiltinModule('${name.text}'): the host layer does not provide that module`);
+    return name.text;
+  }
+  function builtinModule(node) {
+    node = strip3(node);
+    if (!typescript_default.isIdentifier(node)) return builtinCall(node);
+    const declaration = checker.getSymbolAtLocation(node)?.valueDeclaration;
+    if (!declaration || !typescript_default.isVariableDeclaration(declaration) || !declaration.initializer || !(declaration.parent.flags & typescript_default.NodeFlags.Const)) return void 0;
+    return builtinCall(declaration.initializer);
+  }
+  function moduleBinding(statement2) {
+    const bound = statement2.declarationList.declarations.map((declaration) => declaration.initializer && builtinCall(declaration.initializer) !== void 0);
+    if (!bound.some(Boolean)) return false;
+    const declarations2 = statement2.declarationList.declarations;
+    if (!bound.every(Boolean) || !(statement2.declarationList.flags & typescript_default.NodeFlags.Const) || declarations2.some((declaration) => !typescript_default.isIdentifier(declaration.name))) {
+      fail3(statement2, "a module from process.getBuiltinModule must be bound alone, by a const of a plain name");
+    }
+    if (statement2.modifiers?.some((modifier) => modifier.kind === K5.ExportKeyword)) {
+      fail3(statement2, "a module from process.getBuiltinModule cannot be exported");
+    }
+    return true;
+  }
   function processExpression(node, locals) {
     if ((typescript_default.isPropertyAccessExpression(node) || typescript_default.isElementAccessExpression(node)) && !node.questionDotToken && typescript_default.isPropertyAccessExpression(strip3(node.expression)) && strip3(node.expression).name.text === "env" && isProcess(strip3(node.expression).expression)) {
       const name2 = typescript_default.isPropertyAccessExpression(node) ? textLiteral(node.name.text) : lower(node.argumentExpression, locals, "text", "the environment variable name");
@@ -9556,6 +9632,16 @@ function createHost(ctx) {
       }
       fail3(node, `process.${method} is not supported by the host layer`);
     }
+    if (typescript_default.isPropertyAccessExpression(node) && !node.questionDotToken && typescript_default.isPropertyAccessExpression(strip3(node.expression)) && strip3(node.expression).name.text === "versions" && isProcess(strip3(node.expression).expression)) {
+      const version = Object.hasOwn(NODE_VERSIONS, node.name.text) ? NODE_VERSIONS[node.name.text] : void 0;
+      if (version === void 0) fail3(node, `process.versions.${node.name.text} is not a version Node.js ${NODE_VERSION} reports`);
+      return { type: "text", ir: textLiteral(version) };
+    }
+    const builtin = builtinCall(node);
+    if (builtin !== void 0) fail3(node, "a module from process.getBuiltinModule is not a value in compiled code; call its functions");
+    if (typescript_default.isIdentifier(node) && builtinModule(node) !== void 0) {
+      fail3(node, "a module from process.getBuiltinModule is not a value in compiled code; call its functions");
+    }
     if (!typescript_default.isPropertyAccessExpression(node) || !isProcess(node.expression)) return void 0;
     if (typescript_default.isCallExpression(node.parent) && node.parent.expression === node) return void 0;
     const name = node.name.text;
@@ -9567,6 +9653,8 @@ function createHost(ctx) {
       return host("process.argv", [], "array<text>");
     }
     if (name === "platform") return host("process.platform", [], "text");
+    if (name === "exitCode") return host("process.exitCode", [], "optionalnumber");
+    if (name === "versions") fail3(node, "process.versions is read by name (process.versions.node)");
     if (name === "version") return { type: "text", ir: textLiteral(NODE_VERSION) };
     if (name === "env") fail3(node, "process.env is read by name (process.env.NAME or process.env[name])");
     fail3(node, `process.${name} is not supported by the host layer`);
@@ -9785,7 +9873,7 @@ function createHost(ctx) {
     return { name: "DOMException:" + (name ? name.text : "Error"), message };
   }
   const isGlobal = (node) => typescript_default.isIdentifier(node) && HOST_GLOBALS.has(node.text) && Boolean(hostValue(node));
-  return { assignment: assignment2, isGlobal, domException, optionalCall, typeofPath, memberTypeof, truthy, valueType, expression, update, statement, randomFillTarget, literalEncoding, decodeSingleByte };
+  return { assignment: assignment2, moduleBinding, isGlobal, domException, optionalCall, typeofPath, memberTypeof, truthy, valueType, expression, update, statement, randomFillTarget, literalEncoding, decodeSingleByte };
 }
 
 // src/modules.mjs
@@ -17686,7 +17774,7 @@ function analyzeSource(source, program, project, { allowPackages = [], compilePa
   }
   function validateData(node) {
     node = stripAssertions(node);
-    if (typescript_default.isNumericLiteral(node) || typescript_default.isBigIntLiteral(node) || typescript_default.isStringLiteral(node) || typescript_default.isNoSubstitutionTemplateLiteral(node) || node.kind === K16.TrueKeyword || node.kind === K16.FalseKeyword || typescript_default.isIdentifier(node) || isRegexLiteral(node)) return;
+    if (typescript_default.isNumericLiteral(node) || typescript_default.isBigIntLiteral(node) || typescript_default.isStringLiteral(node) || typescript_default.isNoSubstitutionTemplateLiteral(node) || node.kind === K16.TrueKeyword || node.kind === K16.FalseKeyword || node.kind === K16.NullKeyword || typescript_default.isIdentifier(node) || isRegexLiteral(node)) return;
     if (typescript_default.isPrefixUnaryExpression(node) && node.operator === K16.MinusToken) return validateData(node.operand);
     if (typescript_default.isBinaryExpression(node) && (arithmetic.has(node.operatorToken.kind) || bitwise.has(node.operatorToken.kind) || node.operatorToken.kind === K16.AsteriskAsteriskToken)) {
       validateData(node.left);
@@ -18146,6 +18234,7 @@ function analyzeSource(source, program, project, { allowPackages = [], compilePa
         continue;
       }
       if (typescript_default.isVariableStatement(statement) && statement.modifiers?.some((modifier) => modifier.kind === K16.DeclareKeyword)) continue;
+      if (typescript_default.isVariableStatement(statement) && host.moduleBinding(statement)) continue;
       if (typescript_default.isImportDeclaration(statement) || typescript_default.isExportAssignment(statement) || typescript_default.isExportDeclaration(statement) || typeOnlyStatement(statement)) continue;
       if (typescript_default.isVariableStatement(statement)) {
         const hasExport = ensureModifiers(statement, [K16.ExportKeyword]);
@@ -22390,8 +22479,43 @@ function analyzeSource(source, program, project, { allowPackages = [], compilePa
   const TRUE = { kind: "literal", type: "bool", value: "true" };
   const FALSE = { kind: "literal", type: "bool", value: "false" };
   const constantOf = (ir2) => ir2?.kind === "literal" && ir2.type === "bool" ? ir2.value === "true" : void 0;
+  const timerHolders = /* @__PURE__ */ new Map();
+  function timerHandle(node) {
+    node = stripParens3(node);
+    const isTimerCall = (value) => {
+      value = value && stripAssertions(stripParens3(value));
+      return Boolean(value) && typescript_default.isCallExpression(value) && typescript_default.isIdentifier(value.expression) && (value.expression.text === "setTimeout" || value.expression.text === "setInterval") && builtin(value.expression);
+    };
+    if (isTimerCall(node)) return true;
+    if (typeAt(node).getSymbol()?.name === "Timeout" || typeAt(node).aliasSymbol?.name === "Timeout") return true;
+    if (!typescript_default.isIdentifier(node) && !typescript_default.isPropertyAccessExpression(node)) return false;
+    const symbol = checker.getSymbolAtLocation(typescript_default.isIdentifier(node) ? node : node.name);
+    if (!symbol?.declarations?.length) return false;
+    if (timerHolders.has(symbol)) return timerHolders.get(symbol);
+    let found = false;
+    const files = new Set(symbol.declarations.map((declaration) => declaration.getSourceFile()));
+    const visit = (child) => {
+      if (found) return;
+      if ((typescript_default.isVariableDeclaration(child) || typescript_default.isPropertyDeclaration(child)) && isTimerCall(child.initializer) && checker.getSymbolAtLocation(child.name) === symbol) found = true;
+      if (typescript_default.isBinaryExpression(child) && child.operatorToken.kind === K16.EqualsToken && isTimerCall(child.right)) {
+        const target = stripParens3(child.left);
+        const named2 = typescript_default.isPropertyAccessExpression(target) ? target.name : target;
+        if (checker.getSymbolAtLocation(named2) === symbol) found = true;
+      }
+      typescript_default.forEachChild(child, visit);
+    };
+    for (const file of files) if (!file.isDeclarationFile) visit(file);
+    timerHolders.set(symbol, found);
+    return found;
+  }
   function hostTypeof(subject) {
     subject = stripParens3(subject);
+    if (timerHandle(subject)) {
+      const type = typeAt(subject);
+      const nullable = type.isUnion() && type.types.some((member2) => member2.flags & (typescript_default.TypeFlags.Undefined | typescript_default.TypeFlags.Null | typescript_default.TypeFlags.Void));
+      if (nullable) fail2(subject, "typeof of a timer id that may be undefined is unsupported (a Timeout object in Node.js)");
+      return "object";
+    }
     const isGlobal = (node) => typescript_default.isIdentifier(node) && node.text === "globalThis" && !checker.getSymbolAtLocation(node)?.declarations?.length;
     if (isGlobal(subject)) return "object";
     if (typescript_default.isIdentifier(subject) && (builtin(subject) || host.isGlobal(subject))) return host.typeofPath([subject.text]);
@@ -23955,6 +24079,7 @@ function analyzeSource(source, program, project, { allowPackages = [], compilePa
     };
     if (typescript_default.isVariableStatement(node)) {
       ensureModifiers(node, []);
+      if (host.moduleBinding(node)) return [];
       return declarationsIr(node.declarationList, locals);
     }
     if (typescript_default.isExpressionStatement(node)) {
