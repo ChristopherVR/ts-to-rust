@@ -32,3 +32,9 @@ fn main() {
         eprintln!("analyze {:.1} MB {fastest:>7.1} ms", big.len() as f64 / 1e6);
     }
 }
+
+// The embedding program chooses the allocator: mimalloc by default (the `mimalloc` feature),
+// the system allocator with `--no-default-features`.
+#[cfg(feature = "mimalloc")]
+#[global_allocator]
+static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;

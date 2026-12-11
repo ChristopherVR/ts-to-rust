@@ -41,3 +41,9 @@ fn main() -> Result<(), Error> {
     println!("stock value: {}", text(&inventory::format_cents(value)));
     Ok(())
 }
+
+// The embedding program chooses the allocator: mimalloc by default (the `mimalloc` feature),
+// the system allocator with `--no-default-features`.
+#[cfg(feature = "mimalloc")]
+#[global_allocator]
+static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;

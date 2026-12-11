@@ -107,3 +107,19 @@ The output is byte-identical for the same input on any machine: UTF-8, LF line e
 ## Performance
 
 Native performance depends on the workload. The [examples](examples.md#performance) include two benchmarks against Node: floating-point code runs at V8's speed on one thread and scales across cores, while tight integer loops are currently slower than V8.
+
+### Allocator
+
+A generated module never sets `#[global_allocator]`: the allocator belongs to the program that embeds it. Code that builds many short strings and objects (DOM building, parsing, serializing) spends much of its time in the allocator, and the platform allocator is slow at that, especially on Windows. A faster general-purpose allocator such as [mimalloc](https://crates.io/crates/mimalloc) is the recommended choice for such programs:
+
+```toml
+[dependencies]
+mimalloc = { version = "0.1", default-features = false }
+```
+
+```rust
+#[global_allocator]
+static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
+```
+
+The example host crates do this behind a default `mimalloc` feature; `node examples/run.mjs --bench --system-alloc` builds them with the system allocator for comparison. On the xml-build benchmark (20,000-paragraph `document.xml`, Windows 11) mimalloc cuts the Rust time from 1.64-1.67 s to 0.78-0.94 s; on text-stats, from 125-134 ms to 95-100 ms.

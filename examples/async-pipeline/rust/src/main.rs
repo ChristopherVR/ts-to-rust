@@ -13,3 +13,9 @@ fn main() {
         Err(error) => eprintln!("pipeline failed: {error}"),
     }
 }
+
+// The embedding program chooses the allocator: mimalloc by default (the `mimalloc` feature),
+// the system allocator with `--no-default-features`.
+#[cfg(feature = "mimalloc")]
+#[global_allocator]
+static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;

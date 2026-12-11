@@ -7,6 +7,8 @@
 // --verify  convert into a temporary file and require it to equal the committed generated/ module
 //           instead of overwriting it (what the test suite does).
 // --bench   pass `--bench` to both programs; timings go to standard error and are printed side by side.
+// --system-alloc  build the Rust hosts with the system allocator instead of mimalloc (the default
+//           `mimalloc` feature of every host crate), for comparing the two.
 //
 // Every host crate builds into the shared examples/target directory.
 import { spawnSync } from 'node:child_process';
@@ -69,11 +71,13 @@ export function convert(name, { verify = false } = {}) {
   }
 }
 
-export function buildHost(name) {
+export function buildHost(name, { systemAlloc = false } = {}) {
   const manifest = join(here, name, 'rust', 'Cargo.toml');
-  run('cargo', ['build', '--quiet', '--release', '--manifest-path', manifest, '--target-dir', target]);
+  const into = systemAlloc ? join(target, 'system-alloc') : target;
+  run('cargo', ['build', '--quiet', '--release', '--manifest-path', manifest, '--target-dir', into,
+    ...(systemAlloc ? ['--no-default-features'] : [])]);
   const crate = /^name\s*=\s*"([^"]+)"/mu.exec(readFileSync(manifest, 'utf8'))[1];
-  return join(target, 'release', process.platform === 'win32' ? `${crate}.exe` : crate);
+  return join(into, 'release', process.platform === 'win32' ? `${crate}.exe` : crate);
 }
 
 export async function buildNode(name) {
@@ -84,9 +88,9 @@ export async function buildNode(name) {
 }
 
 // Runs both programs and returns their outputs; throws when standard output differs.
-export async function compare(name, { verify = false, bench = false } = {}) {
+export async function compare(name, { verify = false, bench = false, systemAlloc = false } = {}) {
   convert(name, { verify });
-  const executable = buildHost(name);
+  const executable = buildHost(name, { systemAlloc });
   const script = await buildNode(name);
   const args = [...EXAMPLES[name].args, ...(bench ? ['--bench'] : [])];
   const cwd = join(here, name);
@@ -104,9 +108,10 @@ if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.ur
   const names = process.argv.slice(2).filter(arg => !arg.startsWith('--'));
   for (const name of names.length ? names : Object.keys(EXAMPLES)) {
     if (!EXAMPLES[name]) throw new Error(`unknown example ${name}; known: ${Object.keys(EXAMPLES).join(', ')}`);
-    const result = await compare(name, { verify: flags.has('--verify'), bench: flags.has('--bench') });
+    const systemAlloc = flags.has('--system-alloc');
+    const result = await compare(name, { verify: flags.has('--verify'), bench: flags.has('--bench'), systemAlloc });
     process.stdout.write(`== ${name}: Node and Rust output identical\n${result.stdout}`);
     if (result.nodeTimes) process.stdout.write(`-- node\n${result.nodeTimes}`);
-    if (result.rustTimes) process.stdout.write(`-- rust\n${result.rustTimes}`);
+    if (result.rustTimes) process.stdout.write(`-- rust (${systemAlloc ? 'system allocator' : 'mimalloc'})\n${result.rustTimes}`);
   }
 }

@@ -67,6 +67,9 @@ For each example, `run.mjs`:
 4. fails unless both print exactly the same standard output. With `--bench`, timings go to
    standard error and are printed side by side.
 
+The host crates use [mimalloc](generated-code.md#allocator) as the global allocator through a
+default `mimalloc` feature; `--system-alloc` builds them with the system allocator instead.
+
 `npm test` runs the same check for every example (`test/examples.test.mjs`).
 
 ## Performance

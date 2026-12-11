@@ -74,3 +74,9 @@ fn main() {
         eprintln!("base64  16 MiB {}", mbps(16.0, base64_ms));
     }
 }
+
+// The embedding program chooses the allocator: mimalloc by default (the `mimalloc` feature),
+// the system allocator with `--no-default-features`.
+#[cfg(feature = "mimalloc")]
+#[global_allocator]
+static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;

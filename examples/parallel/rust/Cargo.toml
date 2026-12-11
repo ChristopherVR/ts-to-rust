@@ -5,3 +5,11 @@ edition = "2024"
 publish = false
 
 [workspace]
+
+[dependencies]
+mimalloc = { version = "0.1", default-features = false, optional = true }
+
+[features]
+# The host program picks the global allocator; generated modules never do.
+default = ["mimalloc"]
+mimalloc = ["dep:mimalloc"]
