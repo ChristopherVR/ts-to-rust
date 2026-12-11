@@ -255,7 +255,7 @@ test('Map and Set fail closed where JavaScript semantics would differ', t => {
   for (const [source, message] of [
     ['interface P { x: number }\nexport function f(p: P): number { const m = new Map<P, number>(); m.set(p, 1); return m.size; }',
       /keys must be numbers, strings or booleans/u],
-    ['export function f(): number { const m = new WeakMap<object, number>(); return m.has({}) ? 1 : 0; }', /object literal does not have a supported record type/u],
+    ['export function f(): number { const m = new WeakMap<object, number>(); return m.has({}) ? 1 : 0; }', /a dynamic value \(from unknown, object or JSON.parse\) as a weak key or target is unsupported/u],
     [`export function f(): number { ${map} for (const k of m.keys()) m.delete(k); return m.size; }`, /cannot change while it is iterated/u],
     [`export function f(): number { ${map} m.forEach((v, k) => { m.set(k, v + 1); }); return m.size; }`, /cannot change while it is iterated/u],
     [`function g(x: Map<string, number>): void { x.clear(); }\nexport function f(): number { ${map} for (const [k] of m) { if (k) g(m); } return m.size; }`,

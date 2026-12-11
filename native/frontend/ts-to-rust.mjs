@@ -26792,7 +26792,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     const kinds = /* @__PURE__ */ new Map();
     for (const member of info.node.members) {
       if (typescript_default.isSemicolonClassElement(member) || typescript_default.isConstructorDeclaration(member)) continue;
-      if (info.template && isStaticMember2(member) || info.staticsOf && !isStaticMember2(member)) continue;
+      if (info.template && isStaticMember(member) || info.staticsOf && !isStaticMember(member)) continue;
       if (typescript_default.isIndexSignatureDeclaration(member)) {
         indexStorage(info, member);
         continue;
@@ -26813,17 +26813,17 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       const name = member.name;
       const wellKnown = name && typescript_default.isComputedPropertyName(name) && typescript_default.isPropertyAccessExpression(name.expression) && typescript_default.isIdentifier(name.expression.expression) && name.expression.expression.text === "Symbol" && builtin(name.expression.expression) && name.expression.name.text;
       const iteratorKey = ["iterator", "asyncIterator"].includes(wellKnown) && wellKnown;
-      const isStaticMember2 = Boolean(member.modifiers?.some((modifier) => modifier.kind === K16.StaticKeyword));
-      if (iteratorKey && !(typescript_default.isMethodDeclaration(member) && !isStaticMember2)) {
+      const staticKeyword = Boolean(member.modifiers?.some((modifier) => modifier.kind === K16.StaticKeyword));
+      if (iteratorKey && !(typescript_default.isMethodDeclaration(member) && !staticKeyword)) {
         fail2(member, "[Symbol.iterator] must be an instance method");
       }
-      if (wellKnown === "toPrimitive" && !(typescript_default.isMethodDeclaration(member) && !isStaticMember2)) {
+      if (wellKnown === "toPrimitive" && !(typescript_default.isMethodDeclaration(member) && !staticKeyword)) {
         fail2(member, "[Symbol.toPrimitive] must be an instance method");
       }
-      if (wellKnown === "hasInstance" && !(typescript_default.isMethodDeclaration(member) && isStaticMember2)) {
+      if (wellKnown === "hasInstance" && !(typescript_default.isMethodDeclaration(member) && staticKeyword)) {
         fail2(member, "[Symbol.hasInstance] must be a static method");
       }
-      if (wellKnown === "toStringTag" && (isStaticMember2 || !(typescript_default.isGetAccessorDeclaration(member) || typescript_default.isPropertyDeclaration(member) && member.modifiers?.some((modifier) => modifier.kind === K16.ReadonlyKeyword)))) {
+      if (wellKnown === "toStringTag" && (staticKeyword || !(typescript_default.isGetAccessorDeclaration(member) || typescript_default.isPropertyDeclaration(member) && member.modifiers?.some((modifier) => modifier.kind === K16.ReadonlyKeyword)))) {
         fail2(member, "[Symbol.toStringTag] must be an instance getter or readonly field");
       }
       const symbolKey = WELL_KNOWN_KEYS.get(wellKnown);
@@ -27360,7 +27360,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     if (!info && typescript_default.isIdentifier(right) && right.text === "Error" && builtin(right) && errorRoot) info = errorRoot;
     if (!info) fail2(node.right, "instanceof requires a class declared in the compiled modules");
     let hasInstance;
-    for (let current = info; current && !hasInstance; current = current.base) hasInstance = current.statics.get("@@hasInstance");
+    for (let current = info; current && !hasInstance; current = current.base) hasInstance = current.statics?.get("@@hasInstance");
     if (hasInstance) {
       const fn = hasInstance.binding;
       if (fn.params.length !== 1 || fn.result !== "bool") fail2(hasInstance.decl, "[Symbol.hasInstance] must take one value and return a boolean");

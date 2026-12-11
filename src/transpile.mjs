@@ -11304,17 +11304,17 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
         && ts.isIdentifier(name.expression.expression) && name.expression.expression.text === 'Symbol'
         && builtin(name.expression.expression) && name.expression.name.text;
       const iteratorKey = ['iterator', 'asyncIterator'].includes(wellKnown) && wellKnown;
-      const isStaticMember = Boolean(member.modifiers?.some(modifier => modifier.kind === K.StaticKeyword));
-      if (iteratorKey && !(ts.isMethodDeclaration(member) && !isStaticMember)) {
+      const staticKeyword = Boolean(member.modifiers?.some(modifier => modifier.kind === K.StaticKeyword));
+      if (iteratorKey && !(ts.isMethodDeclaration(member) && !staticKeyword)) {
         fail(member, '[Symbol.iterator] must be an instance method');
       }
-      if (wellKnown === 'toPrimitive' && !(ts.isMethodDeclaration(member) && !isStaticMember)) {
+      if (wellKnown === 'toPrimitive' && !(ts.isMethodDeclaration(member) && !staticKeyword)) {
         fail(member, '[Symbol.toPrimitive] must be an instance method');
       }
-      if (wellKnown === 'hasInstance' && !(ts.isMethodDeclaration(member) && isStaticMember)) {
+      if (wellKnown === 'hasInstance' && !(ts.isMethodDeclaration(member) && staticKeyword)) {
         fail(member, '[Symbol.hasInstance] must be a static method');
       }
-      if (wellKnown === 'toStringTag' && (isStaticMember || !(ts.isGetAccessorDeclaration(member) || ts.isPropertyDeclaration(member)
+      if (wellKnown === 'toStringTag' && (staticKeyword || !(ts.isGetAccessorDeclaration(member) || ts.isPropertyDeclaration(member)
           && member.modifiers?.some(modifier => modifier.kind === K.ReadonlyKeyword)))) {
         fail(member, '[Symbol.toStringTag] must be an instance getter or readonly field');
       }
@@ -11855,7 +11855,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     if (!info) fail(node.right, 'instanceof requires a class declared in the compiled modules');
     // `static [Symbol.hasInstance](value)` of the class or a base class decides instanceof.
     let hasInstance;
-    for (let current = info; current && !hasInstance; current = current.base) hasInstance = current.statics.get('@@hasInstance');
+    for (let current = info; current && !hasInstance; current = current.base) hasInstance = current.statics?.get('@@hasInstance');
     if (hasInstance) {
       const fn = hasInstance.binding;
       if (fn.params.length !== 1 || fn.result !== 'bool') fail(hasInstance.decl, '[Symbol.hasInstance] must take one value and return a boolean');
