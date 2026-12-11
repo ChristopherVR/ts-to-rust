@@ -387,10 +387,15 @@ test('async generators and for await match Node', async t => {
   const source = readFileSync(new URL('./fixtures/async-generators.ts', import.meta.url), 'utf8');
   await compare(t, source, ['forAwaitGenerator', 'forAwaitBreak', 'forAwaitArrays', 'manualAsyncNext', 'awaitInside',
     'errorsPropagate', 'rejectedElement', 'syncIteratorOfPromises', 'sendAndReturn', 'returnBeforeStart', 'localAsyncGenerators', 'delegation', 'delegatedReturn', 'delegatedForAwait', 'throwInLoopBody', 'syncDelegation', 'syncDelegationThrow',
-    'forAwaitReturningGenerator']);
+    'forAwaitReturningGenerator', 'handWrittenAsync']);
 });
 
 test('unsupported async forms fail closed', t => {
+  rejects(t, `function feed(): AsyncIterableIterator<number> {
+  let n = 0;
+  return { next: async (): Promise<IteratorResult<number>> => ({ value: n++, done: n > 2 }), [Symbol.asyncIterator]() { return this; } };
+}
+export async function f(): Promise<number> { let t = 0; for await (const x of feed()) t += x; return t; }`, /async iterators written by hand are unsupported/u);
   rejects(t, `export async function f(): Promise<number> {
   const xs = [1];
   let total = 0;

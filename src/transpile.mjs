@@ -8,8 +8,8 @@ import { createHost, hostRoots, isHostModule } from './host.mjs';
 import { checkInteropPackages, createInterop } from './interop.mjs';
 import { loadUnits, packageSourceFiles, unitContext, UnitMap, unitNotes, unitOptions } from './package-units.mjs';
 import { createModuleEvaluator } from './const-eval.mjs';
-import { createPromiseLowering } from './promises.mjs';
-import { createGeneratorLowering, generatorParts, yieldedOf } from './generators.mjs';
+import { createPromiseLowering, promisedOf } from './promises.mjs';
+import { createGeneratorLowering, generatorParts, stepOf, yieldedOf } from './generators.mjs';
 import { alwaysCaptured, compileRegex, RegexError } from './regex.mjs';
 
 const K = ts.SyntaxKind;
@@ -86,6 +86,7 @@ const keyOf = type => mapOf(type)?.[0] ?? setOf(type);
 const COLLECTIONS = new Set(['Map', 'ReadonlyMap', 'Set', 'ReadonlySet']);
 // The key of a class's `[Symbol.iterator]()` method among its members.
 const ITERATOR_KEY = '@@iterator';
+const ASYNC_ITERATOR_KEY = '@@asyncIterator';
 // `typed<u8>`, `typed<i8>`, `typed<u16>`, `typed<i16>`, `typed<u32>`, `typed<i32>`: owned typed arrays (a Rust `Vec`); `typed<view>`: the
 // owned bytes of a DataView over its own whole buffer. A borrowed Uint8Array is `bytes`.
 const typedOf = type => /^typed<(u8|i8|u16|i16|u32|i32|view)>$/u.exec(type ?? '')?.[1];
@@ -6953,14 +6954,16 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
         }
       }
       let input = expression(iteratedNode, locals);
-      input = classIterator(input, node.expression) ?? input;
+      // `for await` over an async iterator written by hand: its own next() and return().
+      const methods = node.awaitModifier && asyncClassIterator(input, node.expression);
+      if (!methods) input = classIterator(input, node.expression) ?? input;
       // `for await`: an async iterator (an array or sync iterator through an async-from-sync
       // iterator), whose results the loop awaits.
-      if (node.awaitModifier) input = generators.asyncIterable(input, node.expression);
+      if (node.awaitModifier && !methods) input = generators.asyncIterable(input, node.expression);
       const statements = ts.isBlock(node.statement) ? node.statement.statements : [node.statement];
       if (yieldedOf(input.type) || node.awaitModifier) {
         // An iterator: `next()` until it is done, `return()` when the body leaves early.
-        const element = generatorParts(input.type).yields;
+        const element = methods ? methods.yields : generatorParts(input.type).yields;
         const bodyScope = new Map(locals);
         const mutable = scope === ts.NodeFlags.Let;
         const unpacked = [];
@@ -6979,6 +6982,7 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
           name = bindLocal(list.declarations[0].name, { type: element, mutable }, bodyScope).name;
         }
         const body = [...unpacked, ...lowerList(statements, bodyScope, result, true)];
+        if (methods) return generators.forAwaitMethods(input, methods, { name, mutable }, body);
         return generators.forOf(input, { name, mutable }, body);
       }
       // A string iterates its code points, each a string (computed once: strings are values).
@@ -7752,6 +7756,49 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
     fail(member.decl, '[Symbol.iterator]() must return an iterator (a generator, or an object with a next() method)');
   }
 
+  // `for await` over an instance of a class with `[Symbol.asyncIterator]() { return this; }`
+  // and its own async `next()` (and `return()`): the methods and the values they give.
+  function asyncClassIterator(value, node) {
+    let type = checker.getNonNullableType(typeAt(node));
+    if (type.flags & ts.TypeFlags.TypeParameter && type.isThisType) type = checker.getBaseConstraintOfType(type) ?? type;
+    const info = classInstance(type);
+    if (!info || !classOf(value.type)) return undefined;
+    const find = key => {
+      for (let current = info; current; current = current.base) if (current.members.has(key)) return current.members.get(key);
+      return undefined;
+    };
+    const member = find(ASYNC_ITERATOR_KEY);
+    if (!member) return undefined;
+    const statements = member.decl.body?.statements;
+    if (!(statements?.length === 1 && ts.isReturnStatement(statements[0]) && statements[0].expression?.kind === K.ThisKeyword)) {
+      fail(member.decl, '[Symbol.asyncIterator]() of an iterated object must return this');
+    }
+    const method = key => {
+      const found = find(key);
+      if (!found) return undefined;
+      if (!ts.isMethodDeclaration(found.decl) || found.decl.modifiers?.some(modifier => modifier.kind === K.StaticKeyword)) {
+        fail(found.decl, `an async iterator's ${key} must be an instance method`);
+      }
+      if (!found.decl.parameters.every(param => param.questionToken || param.initializer)) {
+        fail(found.decl, `an async iterator's ${key}() is called without arguments: its parameters must be optional`);
+      }
+      const fn = dispatch(found, 'method');
+      const args = fn.params.map((paramType, index) => coerce({ type: 'undefined', ir: null }, paramType, found.decl.parameters[index]));
+      return { ...fn, args };
+    };
+    const next = method('next');
+    if (!next) fail(member.decl, 'an async iterator needs a next() method');
+    const resultOf = fn => {
+      const awaited = promisedOf(fn.result) ?? fn.result;
+      const yields = /^step</u.test(awaited) ? stepOf(awaited)?.yields : definedOf(awaited);
+      if (!yields) fail(find(fn === next ? 'next' : 'return').decl, 'an async iterator\'s methods must return a promise of an IteratorResult');
+      return { awaited, yields };
+    };
+    const close = method('return');
+    if (close) resultOf(close);
+    return { next, close, ...resultOf(next), node };
+  }
+
   // An instance of a class with its own `next()` method (and `return()`, if any) as an
   // iterator: an adapter generator calling them (see generators.adapter).
   function handWritten(value, info, find, node) {
@@ -7797,15 +7844,17 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
       }
       const name = member.name;
       // `[Symbol.iterator]()`: the method for...of, spread and iterable parameters call.
+      // `[Symbol.asyncIterator]()`: the method for await calls.
       const iteratorKey = name && ts.isComputedPropertyName(name) && ts.isPropertyAccessExpression(name.expression)
         && ts.isIdentifier(name.expression.expression) && name.expression.expression.text === 'Symbol'
-        && name.expression.name.text === 'iterator' && builtin(name.expression.expression);
+        && ['iterator', 'asyncIterator'].includes(name.expression.name.text) && builtin(name.expression.expression)
+        && name.expression.name.text;
       if (iteratorKey && !(ts.isMethodDeclaration(member) && !member.modifiers?.some(modifier => modifier.kind === K.StaticKeyword))) {
         fail(member, '[Symbol.iterator] must be an instance method');
       }
       if (!name || ts.isComputedPropertyName(name) && !iteratorKey) fail(member, 'computed member names are unsupported');
       if (!iteratorKey && !ts.isIdentifier(name) && !ts.isPrivateIdentifier(name)) fail(name, 'member names must be identifiers or #private names');
-      const key = iteratorKey ? ITERATOR_KEY : name.text;
+      const key = iteratorKey === 'iterator' ? ITERATOR_KEY : iteratorKey ? ASYNC_ITERATOR_KEY : name.text;
       const isStatic = Boolean(member.modifiers?.some(modifier => modifier.kind === K.StaticKeyword));
       const isAbstract = Boolean(member.modifiers?.some(modifier => modifier.kind === K.AbstractKeyword));
       const slot = (isStatic ? 'static ' : '') + key;
@@ -7978,7 +8027,8 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
     for (const member of info.methods) {
       if (member.kind === 'method') {
         const signature = signatureOf(member.decl);
-        const key = member.key === ITERATOR_KEY ? 'symbol_iterator' : snake(member.key);
+        const key = member.key === ITERATOR_KEY ? 'symbol_iterator' : member.key === ASYNC_ITERATOR_KEY ? 'symbol_async_iterator'
+          : snake(member.key);
         member.binding = { name: memberFnName(joinName(`${prefix}${member.static ? '_static' : ''}`, key)),
           module: info.node.getSourceFile(), declaration: member.decl, ...signature,
           thisType: member.static ? undefined : thisType };

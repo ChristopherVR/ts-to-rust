@@ -63,6 +63,8 @@ Rejection reasons are `new Error(..)` (and the other built-in errors), caught er
 
 `for await (const x of source)` awaits each `next()` result of an async iterator; of an array or sync iterator (of values or of promises) it goes through an async-from-sync iterator, which awaits each value. Leaving the loop early (`break`, `return`, a throw) calls `return()` and awaits it (on a throw, a failing `return()` is ignored); a sync iterator is closed as well when one of its promises rejects. An array is copied when the loop starts, exact only while nothing can change it.
 
+An instance of a class with `[Symbol.asyncIterator]() { return this; }` and its own `next()` (an async method, or one returning a promise of an `IteratorResult`) and, optionally, `return()` (whose parameters must be optional: the loop calls them without arguments) is an async iterator written by hand: `for await` awaits what each `next()` call returns, and awaits `return()` when it leaves early.
+
 Each of these jobs is placed among other microtasks as in Node; the tests compare event-order traces with Node's.
 
 ## Captures
@@ -76,4 +78,4 @@ Async arrows and promise callbacks run later, so they own copies of the locals t
 
 ## Not supported
 
-Failing at conversion: `yield*` of an iterator returning nothing in an async generator returning a value (as in generators); async iterators written by hand; `entries()` in `for await`; awaiting, returning or resolving with thenables that are not native promises; `Promise.allSettled`; async function values other than callbacks; `setImmediate` and `process.nextTick`; and the host APIs the [host platform layer](host-apis.md) does not provide yet (`fetch`, workers, `DecompressionStream`/`CompressionStream`, streams and the like).
+Failing at conversion: `yield*` of an iterator returning nothing in an async generator returning a value (as in generators); async iterators written by hand other than class instances iterated by `for await` (object literals, or used by `yield*` or as values); `entries()` in `for await`; awaiting, returning or resolving with thenables that are not native promises; `Promise.allSettled`; async function values other than callbacks; `setImmediate` and `process.nextTick`; and the host APIs the [host platform layer](host-apis.md) does not provide yet (`fetch`, workers, `DecompressionStream`/`CompressionStream`, streams and the like).

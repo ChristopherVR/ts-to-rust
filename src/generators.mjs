@@ -483,7 +483,15 @@ export function createGeneratorLowering(ctx) {
   // by hand): undefined for other object literals. A `done` that is not a literal needs a
   // value that reading twice (or not at all) cannot tell apart: a name or a literal.
   function resultLiteral(node, locals) {
-    const contextual = checker.getContextualType(node);
+    let contextual = checker.getContextualType(node);
+    // Returned from an async function (`async next()`): its promise's result type.
+    let fn = ts.isReturnStatement(node.parent) || ts.isArrowFunction(node.parent) ? node.parent : undefined;
+    while (fn && !ts.isFunctionLike(fn)) fn = fn.parent;
+    if (fn?.modifiers?.some(modifier => modifier.kind === K.AsyncKeyword) && !fn.asteriskToken) {
+      const signature = checker.getSignatureFromDeclaration(fn);
+      const awaited = signature && checker.getAwaitedType(checker.getReturnTypeOfSignature(signature));
+      if (awaited && resultOf(awaited)) contextual = awaited;
+    }
     if (!contextual || !resultOf(contextual)) return undefined;
     const type = valueType(contextual);
     if (!type) fail(node, 'unsupported iterator result type: ' + checker.typeToString(contextual));
@@ -722,6 +730,45 @@ export function createGeneratorLowering(ctx) {
     return input;
   }
 
+  // `for await (const x of object) body` over an async iterator written by hand: each step
+  // awaits what its `next()` returns (no async-from-sync wrapping: the value is not awaited
+  // again); leaving early awaits `return()` (ignoring its failure when the body threw).
+  function forAwaitMethods(source, methods, step, body) {
+    const id = loops++;
+    const object = `__tsr_iter${id}`;
+    const open = `__tsr_open${id}`;
+    const caught = `__tsr_left${id}`;
+    const resultName = `__tsr_result${id}`;
+    const call = fn => ({ kind: 'await', fresh: true,
+      value: { kind: 'call', name: fn.name, args: [{ kind: 'variable', name: object }, ...fn.args] } });
+    const flag = value => ({ kind: 'assign', name: open, op: '=', value: { kind: 'literal', type: 'bool', value: String(value) } });
+    const isStep = /^step</u.test(methods.awaited);
+    const result = { kind: 'variable', name: resultName };
+    const close = methods.close ? [{ kind: 'expr', value: call(methods.close) }] : [];
+    const isOpen = { kind: 'variable', name: open };
+    const flags = value => close.length ? [flag(value)] : [];
+    const loop = { kind: 'for', init: [], update: [], body: [
+      ...flags(false),
+      { kind: 'let', name: resultName, type: methods.awaited, mutable: false, value: call(methods.next) },
+      { kind: 'if', test: isStep ? { kind: 'stepdone', input: result } : { kind: 'isundefined', value: result, negate: false },
+        yes: [{ kind: 'break' }] },
+      ...flags(true),
+      { kind: 'let', name: step.name, type: methods.yields, mutable: step.mutable,
+        value: isStep ? { kind: 'stepvalue', input: result, part: 'yield' } : { kind: 'unwrap', value: result } },
+      ...body,
+    ] };
+    return [
+      { kind: 'let', name: object, type: source.type, mutable: false, value: source.ir },
+      ...close.length ? [{ kind: 'let', name: open, type: 'bool', mutable: true, value: { kind: 'literal', type: 'bool', value: 'false' } },
+        { kind: 'try', body: [loop],
+        catch: { name: caught, body: [
+          { kind: 'if', test: isOpen, yes: [flag(false), { kind: 'try', body: close, catch: { body: [] } }] },
+          { kind: 'rethrow', name: caught },
+        ] },
+        finally: [{ kind: 'if', test: isOpen, yes: close }] }] : [loop],
+    ];
+  }
+
   // `for (const x of iterator) body`: the loop runs `next()` until it is done and calls
   // `return()` when the body leaves early (break, return or a throw), as IteratorClose does.
   // A throw from the body wins over one from `return()`.
@@ -747,7 +794,7 @@ export function createGeneratorLowering(ctx) {
     ];
   }
 
-  return { valueType, body, statement, expression, fromArray, forOf, adapter, asyncReturn, asyncIterable, entries, objectIterator, checkArguments, checkCaptures,
+  return { valueType, body, statement, expression, fromArray, forOf, adapter, asyncReturn, asyncIterable, entries, objectIterator, forAwaitMethods, checkArguments, checkCaptures,
     isGenerator, resultOf, containsIterator,
     checkSuspendedLoop };
 }

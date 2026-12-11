@@ -367,3 +367,53 @@ export async function forAwaitReturningGenerator(): Promise<string> {
   for await (const x of sync(log)) log.write('got ' + x);
   return log.lines.join('|');
 }
+
+// for await over async iterators written by hand: each step awaits what next() returns.
+class Feed {
+  private at = 0;
+  constructor(private readonly log: Log, private readonly end: number) {}
+  async next(): Promise<IteratorResult<number>> {
+    this.log.write('next ' + this.at);
+    await Promise.resolve();
+    if (this.at >= this.end) return { value: undefined, done: true };
+    return { value: this.at++, done: false };
+  }
+  async return(): Promise<IteratorResult<number>> {
+    this.log.write('return at ' + this.at);
+    return { value: undefined, done: true };
+  }
+  [Symbol.asyncIterator](): Feed {
+    return this;
+  }
+}
+
+class Plain {
+  private at = 0;
+  next(): Promise<IteratorResult<string>> {
+    this.at++;
+    const result: IteratorResult<string> = this.at > 2 ? { value: undefined, done: true } : { value: 'p' + this.at, done: false };
+    return Promise.resolve(result);
+  }
+  [Symbol.asyncIterator](): Plain {
+    return this;
+  }
+}
+
+export async function handWrittenAsync(): Promise<string> {
+  const log = new Log();
+  tick(log, 'other', 30);
+  for await (const x of new Feed(log, 3)) log.write('got ' + x);
+  for await (const x of new Feed(log, 5)) {
+    log.write('got ' + x);
+    if (x === 1) break;
+  }
+  try {
+    for await (const x of new Feed(log, 5)) {
+      if (x === 2) throw new Error('stop');
+    }
+  } catch (e) {
+    log.write('caught ' + (e as Error).message);
+  }
+  for await (const s of new Plain()) log.write(s);
+  return log.lines.join('|');
+}
