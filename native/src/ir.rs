@@ -1342,6 +1342,15 @@ pub(crate) enum Expr {
     PromiseValue {
         value: Box<Expr>,
     },
+    /// `import(specifier)` of the program's module `module`: a promise of `value` (an export the
+    /// program reads, or nothing), settled with Node.js 24's timing (see `__tsr_async::import`).
+    DynamicImport {
+        module: usize,
+        loaded: bool,
+        height: usize,
+        #[serde(default)]
+        value: Option<Box<Expr>>,
+    },
     /// `Promise.resolve(value)`.
     PromiseOf {
         value: Box<Expr>,

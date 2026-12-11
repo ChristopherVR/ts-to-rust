@@ -19,7 +19,7 @@ The compiler's contract is that a converted program behaves as it does in Node.j
 | `throw`, `try`/`catch`/`finally` | Supported |
 | `async`/`await`, promises, `setTimeout`, `setInterval`, `queueMicrotask` | Supported with Node's job order (no async generators, `for await`) |
 | `Date` | UTC semantics and ISO parsing; local time fails at conversion |
-| Modules, path aliases, package exports, import cycles, default exports | Supported (no namespace objects as values, dynamic `import()`, `import.meta` or top-level `await`) |
+| Modules, path aliases, package exports, import cycles, default exports, `import()` of a literal specifier | Supported (`import()` settles as in Node 24; no namespace objects as values, `import.meta` or top-level `await`) |
 | TypeScript packages from source (`--package-source`) | Supported; packages cannot yet import other packages |
 | JavaScript packages from source (`--compile-package`) | CommonJS packages; xmldom's DOM and serializer compile, its `DOMParser` does not yet |
 | Interop mode (`--interop-package`) | Supported for synchronous APIs; no `Promise` results yet |
@@ -53,7 +53,7 @@ Unsupported TypeScript fails at conversion; an unsupported type names the part t
 - `WeakMap`/`WeakSet`.
 - Async generators and `for await`; `Promise.allSettled`; `setInterval`, `clearTimeout`, `setImmediate`, `process.nextTick`.
 - Labelled loop control.
-- Module namespace objects as values, namespace re-exports, dynamic module loading (`import()`, whose settling order depends on the host loader), `import.meta`, top-level `await`, anonymous default-exported classes, and cycles of modules that read each other while loading.
+- Module namespace objects as values, namespace re-exports, `import()` of a computed specifier or with its promise used other than by `await`, `import.meta`, top-level `await`, anonymous default-exported classes, and cycles of modules that read each other while loading.
 - Class decorators returning a class not written in the decorator, decorators on classes in functions, mixins applied other than in an `extends` clause or a module-level `const` (inside functions, or as values), classes in functions used as values, capturing variables that change, or with static state, subclassing built-ins other than `Error` and `Array` (see [Classes](language/classes.md#decorators)).
 - `Date` local time and string conversions.
 - `Math.cbrt`, `Math.imul`, `Math.fround`, `Math.clz32`.

@@ -353,8 +353,8 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
         : { kind: 'variable', name: local.name } };
     },
     nullishOf, definedOf, unionOf, elementOf, tupleOf: type => tupleOf(type), arrayOf });
-  const { numbers: modules, namespaceImports, dependencies } = discoverModules(source, program, project, allowPackages, fail,
-    compilePackages, units, interop, isHostModule);
+  const { numbers: modules, namespaceImports, dependencies, dynamicImports, dynamicAliases, staticModules } = discoverModules(source,
+    program, project, allowPackages, fail, compilePackages, units, interop, isHostModule);
   let aliasAnalysis;
   const byteAliases = () => aliasAnalysis ??= createByteAliases({ checker, files: new Set(modules.keys()), isDefaultLibrary, identity });
   const symbols = keyed();
@@ -2245,6 +2245,10 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
           && fillsModuleData(statement)) {
         // Code that fills module data as the module loads: it runs at compile time (see
         // src/const-eval.mjs), and every data constant then takes its value from that run.
+        if (staticModules && !staticModules.has(module)) {
+          fail(statement, 'top-level code of a module that import() loads is unsupported: it runs when the import loads the '
+            + 'module, and compiled module data is computed at compile time');
+        }
         topLevelCode.push(statement);
       } else {
         fail(statement, 'unsupported top-level syntax or module side effect: ' + K[statement.kind]);
@@ -2424,9 +2428,27 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
   }
   for (const binding of constants.values()) if (!binding.data && !binding.regex) checkedConstant(binding);
 
+  // `(await import('...'))`, through parentheses: the import call.
+  function awaitedImport(node) {
+    const awaited = stripParens(node);
+    const call = ts.isAwaitExpression(awaited) && stripParens(awaited.expression);
+    return call && dynamicImports.has(call) ? call : undefined;
+  }
+
+  // `import('...')`: a promise of what the program reads from the module (`value`, lowered when
+  // the import settles), settled when Node.js 24 settles it (see `__tsr_async::import`).
+  function dynamicImport(call, value) {
+    const { target, loaded, height } = dynamicImports.get(call);
+    const ir = { kind: 'dynamicimport', module: modules.get(target), loaded, height };
+    if (!value) return { type: 'promise<void>', ir };
+    return { type: `promise<${value.type}>`, ir: { ...ir, value: value.ir } };
+  }
+
+  const dynamicReads = new Set();
   function targetSymbol(node) {
     if (ts.isIdentifier(node)) {
       const symbol = checker.getSymbolAtLocation(node);
+      if (dynamicAliases.has(symbol)) return canonical(dynamicAliases.get(symbol));
       const declaration = symbol?.declarations?.find(ts.isImportEqualsDeclaration);
       if (declaration && ts.isExternalModuleReference(declaration.moduleReference)) {
         return commonJsExports.get(dependencies.get(declaration.moduleReference.expression));
@@ -2435,6 +2457,9 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
     }
     if (ts.isPropertyAccessExpression(node) && !q(node) && ts.isIdentifier(node.expression)
         && namespaceImports.has(checker.getSymbolAtLocation(node.expression))) {
+      return canonical(checker.getSymbolAtLocation(node.name));
+    }
+    if (ts.isPropertyAccessExpression(node) && !q(node) && awaitedImport(node.expression)) {
       return canonical(checker.getSymbolAtLocation(node.name));
     }
   }
@@ -2595,6 +2620,15 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
     if (node.kind === K.ThisKeyword) return thisValue(node);
     if (node.kind === K.SuperKeyword) fail(node, '`super` is only supported in super(...) and super.method() calls');
     if (ts.isClassExpression(node)) fail(node, LOCAL_CLASS);
+    if (ts.isCallExpression(node) && dynamicImports.has(node)) return dynamicImport(node);
+    if (ts.isPropertyAccessExpression(node) && !q(node) && !dynamicReads.has(node) && awaitedImport(node.expression)) {
+      // `(await import('...')).name`: the member is read when the import settles.
+      dynamicReads.add(node);
+      const value = owned(expression(node, locals), node);
+      dynamicReads.delete(node);
+      const promise = dynamicImport(awaitedImport(node.expression), value);
+      return { type: value.type, ir: { kind: 'await', value: promise.ir, fresh: true } };
+    }
     const promised = promises.expression(node, locals);
     if (promised) return promised;
     const iterated = generators.expression(node, locals);
@@ -3000,6 +3034,7 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
     }
     if (ts.isPropertyAccessExpression(node) && !q(node)
         && !(ts.isIdentifier(node.expression) && namespaceImports.has(checker.getSymbolAtLocation(node.expression)))
+        && !awaitedImport(node.expression)
         && dictOf(valueType(typeAt(node.expression)) ?? '')) {
       const input = expression(node.expression, locals);
       const key = node.name.text;
@@ -3008,6 +3043,7 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
     }
     if (ts.isPropertyAccessExpression(node) && !q(node)
         && !(ts.isIdentifier(node.expression) && namespaceImports.has(checker.getSymbolAtLocation(node.expression)))
+        && !awaitedImport(node.expression)
         && recordOf(valueType(typeAt(node.expression)) ?? '')) {
       const input = expression(node.expression, locals);
       const field = recordFields(input.type)?.find(candidate => candidate.name === node.name.text);
@@ -7633,6 +7669,11 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
     if (scope !== ts.NodeFlags.Const && scope !== ts.NodeFlags.Let) fail(list, 'only const or let local declarations are supported');
     const mutable = scope === ts.NodeFlags.Let;
     return list.declarations.flatMap(decl => {
+      if (decl.initializer && awaitedImport(decl.initializer)) {
+        // `const m = await import('...')` or `const { a } = await import('...')`: the names
+        // are the module's bindings (see `dynamicUse` in src/modules.mjs).
+        return [{ kind: 'expr', value: expression(decl.initializer, locals).ir }];
+      }
       // `const b = (o.f ??= v)`: the assignment, then the declaration reading the field.
       const settled = decl.initializer ? settleLogical(decl.initializer, locals) : [];
       if (settled.length) return [...settled, ...declarationsIr({ ...list, flags: list.flags, declarations: [decl] }, locals)];

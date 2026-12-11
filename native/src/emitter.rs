@@ -544,6 +544,13 @@ impl<'m> Emitter<'m> {
             emitter.output.borrow_mut().push('\n');
             emitter.output.borrow_mut().push_str(classes::OBJECT_MODULE);
         }
+        for module in emitter.promises.imported.borrow().iter() {
+            writeln!(
+                emitter.output.borrow_mut(),
+                "\n/// The instantiation of module {module} by `import()` (see `__tsr_async::import`).\nstatic __TSR_IMPORT_{module}: ::std::sync::Mutex<::core::option::Option<self::__tsr_async::Promise<()>>> = ::std::sync::Mutex::new(::core::option::Option::None);"
+            )
+            .expect("writing to a String cannot fail");
+        }
         // The interop runtime shares the event loop's job queue (and runs timers on it).
         if emitter.output.borrow().contains("self::__tsr_async::")
             || host_runtimes.contains("super::__tsr_async::")
@@ -4656,6 +4663,7 @@ impl<'m> Emitter<'m> {
             | Expr::Await { .. }
             | Expr::PromiseValue { .. }
             | Expr::PromiseOf { .. }
+            | Expr::DynamicImport { .. }
             | Expr::PromiseReject { .. }
             | Expr::NewError { .. }
             | Expr::CaughtError { .. }

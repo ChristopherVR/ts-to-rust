@@ -60,6 +60,8 @@ const LOADER = `
     return module.exports;
   }
   load(entry);
+  // Modules only import() loads: they run after the static graph, and only declare data.
+  for (const file of Object.keys(sources)) load(file);
   return cache;
 })
 `;

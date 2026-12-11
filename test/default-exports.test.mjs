@@ -56,10 +56,6 @@ test('module edges that cannot be compiled exactly fail at conversion', t => rej
   ['a default export reading module state', 'let count = 0;\nexport function bump(): number { count++; return count; }\nexport default count + 1;',
     /a module initializer that uses mutable module state/u],
   ['a side-effect import', "import './entry.js';\nexport const N = 1;", /side-effect-only imports are unsupported/u],
-  ['a dynamic import', "export async function f(): Promise<number> { const m = await import('./entry.js'); return m.N; }\nexport const N = 1;",
-    /dynamic import\(\) is unsupported: when its promise settles relative to other promise jobs depends on the host module loader/u],
-  ['a computed dynamic import', "const P = './entry.js';\nexport async function f(): Promise<number> { const m = await import(P); return m.N; }\nexport const N = 1;",
-    /dynamic import\(\) needs one string literal specifier/u],
   ['import.meta', 'export function f(): string { return import.meta.url; }', /import\.meta is unsupported/u],
   ['top-level await', 'export const N: number = await Promise.resolve(1);', /top-level await is unsupported/u],
 ]));

@@ -1010,6 +1010,7 @@ impl<'a> Effects<'a> {
             Expr::Await { .. }
             | Expr::PromiseValue { .. }
             | Expr::PromiseOf { .. }
+            | Expr::DynamicImport { .. }
             | Expr::PromiseReject { .. }
             | Expr::NewError { .. }
             | Expr::CaughtError { .. }
@@ -1066,6 +1067,9 @@ impl<'a> Effects<'a> {
                 self.expression(callback);
             }
             Expr::PromiseAllTuple { items, .. } => self.expressions(items),
+            Expr::DynamicImport {
+                value: Some(value), ..
+            } => self.expression(value),
             Expr::QueueMicrotask { callback } => self.expression(callback),
             Expr::SetTimeout {
                 callback, delay, ..
@@ -1260,6 +1264,7 @@ pub(crate) fn is_promise_expression(expr: &Expr) -> bool {
             | Expr::Await { .. }
             | Expr::PromiseValue { .. }
             | Expr::PromiseOf { .. }
+            | Expr::DynamicImport { .. }
             | Expr::PromiseReject { .. }
             | Expr::NewError { .. }
             | Expr::CaughtError { .. }

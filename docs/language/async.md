@@ -54,6 +54,7 @@ These end the program as Node.js's default does:
 - `Promise.resolve`/`Promise.reject`, `.then`/`.catch`/`.finally`.
 - `Promise.all` (over arrays, `map` results and tuples of different types), `Promise.race`, `Promise.any` (rejecting with `AggregateError: All promises were rejected`).
 - `queueMicrotask(callback)` as a statement; `setTimeout(callback, delay)` and `setInterval(callback, delay)`, which return the timer's id, and `clearTimeout`/`clearInterval` (see [Timers](host-apis.md#timers-and-performance-now)).
+- `await import('./module.js')` of a literal specifier, settling after as many jobs as in Node 24 ([Dynamic import()](../modules/resolution.md#dynamic-import)).
 
 Rejection reasons are `new Error(..)` (and the other built-in errors), caught errors and objects of classes extending `Error`; a rejection callback's parameter is a caught error.
 

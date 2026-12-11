@@ -23,6 +23,12 @@ export function discoverModules(source, program, project, allowPackages, fail, c
   const pending = new Set();
   const namespaceImports = new Set();
   const dependencies = new Map();
+  // `import('...')` calls: each is loaded after the static graph (see `dynamicImport`).
+  const dynamicCalls = [];
+  const dynamicImports = new Map();
+  const dynamicAliases = new Map();
+  // The modules the program's static graph loads before it runs (when it has import() calls).
+  let staticModules;
   const rootPath = project && realpathSync(dirname(project));
 
   function visitDependency(specifier, owner, require = false) {
@@ -167,7 +173,7 @@ export function discoverModules(source, program, project, allowPackages, fail, c
 
   function visit(module) {
     if (numbers.has(module)) return;
-    checkModuleSyntax(module, fail);
+    checkModuleSyntax(module, fail, call => dynamicCalls.push(call));
     numbers.set(module, numbers.size);
     pending.add(module);
     stack.push(module);
@@ -241,25 +247,197 @@ export function discoverModules(source, program, project, allowPackages, fail, c
   }
 
   visit(source);
+  // A module that only import() loads is visited after the static graph: it loads after every
+  // module of that graph has run, so an import of it is no load-time cycle edge.
+  for (let index = 0; index < dynamicCalls.length; index++) {
+    const call = dynamicCalls[index];
+    const specifier = call.arguments[0];
+    if (interop?.interopName(specifier.text)) {
+      fail(call, 'import() of a package kept as JavaScript is unsupported (its loading runs in the package engine); import it statically');
+    }
+    dynamicUse(call);
+    visitDependency(specifier, call);
+    dynamicImports.set(call, { target: dependencies.get(specifier) });
+  }
   for (const [module, members] of component) checkCycle(module, members);
-  return { numbers, namespaceImports, dependencies };
+  if (dynamicImports.size) timeDynamicImports();
+  return { numbers, namespaceImports, dependencies, dynamicImports, dynamicAliases, staticModules };
+
+  // How the program uses what `await import('...')` gives: a namespace whose members it reads
+  // (`const m = await import(...)`, then `m.name`), names it destructures, one member it reads
+  // (`(await import(...)).name`) or nothing (`await import(...);`). A namespace object is a
+  // live view with its own identity, so it is not a value of the compiled program.
+  function dynamicUse(call) {
+    const usage = 'import() is supported as `const m = await import(...)` (then m.name), '
+      + '`const { a, b: c } = await import(...)`, `(await import(...)).name` or `await import(...);`';
+    let operand = call;
+    while (ts.isParenthesizedExpression(operand.parent)) operand = operand.parent;
+    if (!ts.isAwaitExpression(operand.parent)) fail(call, usage);
+    let awaited = operand.parent;
+    while (ts.isParenthesizedExpression(awaited.parent)) awaited = awaited.parent;
+    const parent = awaited.parent;
+    const moduleSymbol = checker.getSymbolAtLocation(call.arguments[0]);
+    const exports = moduleSymbol ? checker.getExportsOfModule(moduleSymbol) : [];
+    const exported = name => exports.find(symbol => symbol.name === name);
+    if (exported('then')) {
+      fail(call, 'import() of a module that exports then is unsupported: its namespace is a thenable, which the import adopts');
+    }
+    if (ts.isExpressionStatement(parent)) return;
+    if (ts.isPropertyAccessExpression(parent) && parent.expression === awaited && !parent.questionDotToken) {
+      if (ts.isCallExpression(parent.parent) && parent.parent.expression === parent) {
+        fail(parent, 'calling a member of an import() result directly is unsupported; name the namespace (const m = await import(...)) and call m.' + parent.name.text);
+      }
+      return;
+    }
+    const list = ts.isVariableDeclaration(parent) && parent.initializer === awaited ? parent.parent : undefined;
+    if (!list || !(list.flags & ts.NodeFlags.Const) || !ts.isVariableStatement(list.parent)) fail(call, usage);
+    if (ts.isIdentifier(parent.name)) {
+      namespaceImports.add(checker.getSymbolAtLocation(parent.name));
+      return;
+    }
+    if (!ts.isObjectBindingPattern(parent.name)) fail(parent.name, usage);
+    for (const element of parent.name.elements) {
+      if (element.dotDotDotToken || element.initializer || !ts.isIdentifier(element.name)
+          || element.propertyName && !(ts.isIdentifier(element.propertyName) || ts.isStringLiteral(element.propertyName))) {
+        fail(element, 'destructuring an import() result supports plain names only ({ a, b: c })');
+      }
+      const name = (element.propertyName ?? element.name).text;
+      const property = exported(name);
+      if (!property) fail(element, 'the module has no export ' + name);
+      let target = property;
+      while (target.flags & ts.SymbolFlags.Alias) target = checker.getImmediateAliasedSymbol(target);
+      const declaration = target?.valueDeclaration;
+      if (declaration && ts.isVariableDeclaration(declaration) && !(declaration.parent.flags & ts.NodeFlags.Const)) {
+        fail(element, `destructuring takes the value the mutable export ${name} has at that time, and it can change later; read it as a member of the namespace (m.${name})`);
+      }
+      dynamicAliases.set(checker.getSymbolAtLocation(element.name), property);
+    }
+  }
+
+  // When each import() settles, as Node.js 24 settles it (see `__tsr_async::import`): at once
+  // for a module the program's static graph loaded, else after its loader instantiates the
+  // module's graph, which takes longer the deeper its depth-first walk of static imports goes.
+  function timeDynamicImports() {
+    const requestCache = new Map();
+    const closure = start => {
+      const seen = new Set();
+      const walk = module => {
+        if (seen.has(module)) return;
+        seen.add(module);
+        for (const next of requests(module)) walk(next);
+      };
+      walk(start);
+      return seen;
+    };
+    const height = start => {
+      const seen = new Set();
+      const depth = module => {
+        seen.add(module);
+        let deepest = 0;
+        for (const next of requests(module)) if (!seen.has(next)) deepest = Math.max(deepest, 1 + depth(next));
+        return deepest;
+      };
+      return depth(start);
+    };
+    const loaded = closure(source);
+    staticModules = loaded;
+    const targets = new Map();
+    for (const [call, entry] of dynamicImports) {
+      if (!targets.has(entry.target)) targets.set(entry.target, call);
+      entry.loaded = loaded.has(entry.target);
+      entry.height = entry.loaded ? 0 : height(entry.target);
+    }
+    const name = module => module.fileName.split(/[\\/]/u).pop();
+    for (const target of targets.keys()) {
+      if (loaded.has(target)) continue;
+      for (const module of closure(target)) {
+        if (module !== target && targets.has(module) && !loaded.has(module)) {
+          fail(targets.get(module), `import() of ${name(module)}, which import() of ${name(target)} also loads, is unsupported: `
+            + 'when it settles depends on which import runs first');
+        }
+      }
+    }
+
+    // The modules a module's JavaScript requests, in source order: the imports and re-exports
+    // TypeScript emits (it drops those that name only types or are never used as values).
+    function requests(module) {
+      if (requestCache.has(module)) return requestCache.get(module);
+      const result = [];
+      requestCache.set(module, result);
+      const used = valueReferences(module);
+      for (const statement of module.statements) {
+        let specifier;
+        if (ts.isImportEqualsDeclaration(statement)) {
+          if (statement.isTypeOnly || !ts.isExternalModuleReference(statement.moduleReference)) continue;
+          fail(statement, 'import() of a module whose graph loads CommonJS is unsupported: Node loads CommonJS on its own schedule');
+        } else if (ts.isImportDeclaration(statement)) {
+          const clause = statement.importClause;
+          if (!clause || clause.isTypeOnly) continue;
+          const bindings = clause.namedBindings;
+          const names = [...clause.name ? [clause.name] : [], ...bindings && ts.isNamespaceImport(bindings) ? [bindings.name] : [],
+            ...bindings && ts.isNamedImports(bindings) ? bindings.elements.filter(element => !element.isTypeOnly).map(element => element.name) : []];
+          if (!names.some(name => used.has(checker.getSymbolAtLocation(name)))) continue;
+          specifier = statement.moduleSpecifier;
+        } else if (ts.isExportDeclaration(statement) && statement.moduleSpecifier && !statement.isTypeOnly) {
+          if (statement.exportClause && ts.isNamedExports(statement.exportClause)) {
+            if (!statement.exportClause.elements.some(element => !element.isTypeOnly && isValue(checker.getSymbolAtLocation(element.name)))) continue;
+          } else {
+            const exported = checker.getSymbolAtLocation(statement.moduleSpecifier);
+            if (!exported || !checker.getExportsOfModule(exported).some(isValue)) continue;
+          }
+          specifier = statement.moduleSpecifier;
+        }
+        if (!specifier) continue;
+        const target = checker.getSymbolAtLocation(specifier)?.declarations?.find(ts.isSourceFile);
+        if (!target || !numbers.has(target)) {
+          fail(specifier, 'import() of a module whose graph loads a package kept as JavaScript is unsupported: its loading runs in the package engine');
+        }
+        if (!result.includes(target)) result.push(target);
+      }
+      return result;
+    }
+  }
+
+  function isValue(symbol) {
+    let target = symbol;
+    while (target && target.flags & ts.SymbolFlags.Alias) {
+      if (target.declarations?.some(declaration => declaration.isTypeOnly || ts.isImportSpecifier(declaration) && declaration.parent.parent.isTypeOnly)) return false;
+      target = checker.getImmediateAliasedSymbol(target);
+    }
+    return Boolean(target && target.flags & ts.SymbolFlags.Value);
+  }
+
+  // The imported bindings a module uses as values (outside types and its own imports).
+  function valueReferences(module) {
+    const used = new Set();
+    (function scan(node) {
+      if (ts.isImportDeclaration(node) || ts.isImportEqualsDeclaration(node) || ts.isTypeNode(node)
+          || ts.isInterfaceDeclaration(node) || ts.isTypeAliasDeclaration(node)) return;
+      if (ts.isIdentifier(node) && !ts.isPartOfTypeNode(node)) {
+        const symbol = ts.isShorthandPropertyAssignment(node.parent) && node.parent.name === node
+          ? checker.getShorthandAssignmentValueSymbol(node.parent)
+          : ts.isExportSpecifier(node.parent) && !node.parent.parent.parent.moduleSpecifier
+            ? checker.getExportSpecifierLocalTargetSymbol(node.parent) : checker.getSymbolAtLocation(node);
+        if (symbol && symbol.flags & ts.SymbolFlags.Alias && isValue(symbol)) used.add(symbol);
+      }
+      ts.forEachChild(node, scan);
+    })(module);
+    return used;
+  }
 }
 
 // Module-level constructs whose JavaScript behavior depends on the host's module loader, which
 // compiled code does not have: modules are linked at compile time, functions are items and
 // module data is computed at compile time or built on first use (see docs/modules/resolution.md).
-function checkModuleSyntax(module, fail) {
+function checkModuleSyntax(module, fail, dynamicImport) {
   (function scan(node, inFunction) {
     if (ts.isCallExpression(node) && node.expression.kind === K.ImportKeyword) {
       const [specifier] = node.arguments;
       if (!specifier || !ts.isStringLiteralLike(specifier) || node.arguments.length > 1) {
         fail(node, 'dynamic import() needs one string literal specifier; a computed specifier cannot be linked at compile time');
       }
-      // Node settles import() after a number of its loader's own jobs (Node 24: 8 for a loaded
-      // module, 11 for a new one; a bundle's Promise.resolve().then(...): 2), so no exact order
-      // relative to the program's other jobs exists to reproduce.
-      fail(node, 'dynamic import() is unsupported: when its promise settles relative to other promise jobs depends on '
-        + 'the host module loader (its version and whether the program is bundled); import the module statically');
+      dynamicImport(node);
+      return;
     }
     if (ts.isMetaProperty(node) && node.keywordToken === K.ImportKeyword) {
       fail(node, 'import.meta is unsupported: compiled code has no module URL or loader (import.meta.url '

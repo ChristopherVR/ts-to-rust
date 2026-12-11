@@ -24,11 +24,27 @@ Every form of default export compiles, and `import x from`, `import x, { y } fro
 - `export default <expression>` is a module constant named `default`, computed as any other module data (literally, or at compile time).
 - An anonymous `export default class {}` fails at conversion (class expressions are not supported); name the class.
 
+### Dynamic import()
+
+`import('./module.js')` with a string literal specifier compiles, and its promise settles when Node.js 24 settles it, counted in promise jobs, so its order against the program's other promise jobs matches Node 24 (it is the host's loader that decides it: other Node versions and bundlers settle it after other counts, a bundle's `Promise.resolve().then(...)` after two jobs). Compiled modules are linked at compile time; the import's promise reproduces the loader's timing:
+
+- A module of the program's static graph (imported by the entry module, directly or not; the entry module itself too) is already loaded: the promise settles eight jobs after the call.
+- The first `import()` of another module loads it: Node's loader walks the module's static imports depth first (in source order, skipping modules the walk has seen) before it instantiates them, so the promise settles `11 + 2 × height` jobs after the call, where height is the depth of that walk (0 for a module with no imports). The walk counts every module, loaded or not. A static import here is one the JavaScript TypeScript emits: `import type`, and imports whose names are only types or are never used as values, are dropped.
+- An `import()` of the same module while that load runs settles when the load ends, but no earlier than eight jobs after its own call; once the load has ended, the module is loaded.
+
+What the program reads from the module's namespace is what Node gives: the namespace object itself is a live view of the module with its own identity, so it is not a value of the compiled program, and these forms compile:
+
+- `const m = await import('./module.js')`, then members `m.name` (read live, as from a static `import * as m`).
+- `const { a, b: c, default: d } = await import('./module.js')`: the names are the exports. A mutable (`let`) export fails, since destructuring takes the value it has at that time; read it as `m.name`.
+- `(await import('./module.js')).name`, a member read when the import settles; calling it directly fails (name the namespace and call `m.name(...)`).
+- `await import('./module.js');` as a statement.
+
+Module evaluation has nothing to observe: compiled modules run no code when they load (module data is computed at compile time or built on first use), and top-level code of a module only `import()` loads fails at conversion. These fail at conversion as well, with the reason: a computed specifier (it cannot be linked at compile time); the promise used in any other way (`import('./m.js').then(...)`, `Promise.all` over imports); a module that exports `then` (its namespace is a thenable the import would adopt); an `import()` of a module that another `import()` target also loads statically, since which import runs first would decide when it settles; a module whose static graph loads CommonJS or a package kept as JavaScript ([interop](./interop.md)), whose loading Node schedules on its own; and an `import()` of an interop package.
+
 ### Module loading
 
-Compiled modules are linked at compile time and have no run-time loading step, so the parts of ECMAScript that observe the loader fail at conversion with the reason:
+The other parts of ECMAScript that observe the loader fail at conversion with the reason:
 
-- Dynamic `import()`. Its promise settles after the host loader's own promise jobs, and how many depends on the host: Node 24 settles an `import()` of a module already loaded after eight jobs and of a new module after eleven, while a bundle's `Promise.resolve().then(...)` takes two. With no single order to reproduce against the program's other promise jobs, an `import()` with a string literal specifier fails, as does one with a computed specifier (which cannot be linked at all). Import the module statically.
 - `import.meta` (`import.meta.url` names the source file on the machine that ran it).
 - Top-level `await` (and `for await` at the top level): a compiled module has no initialization to suspend, since its data is computed at compile time or built on first use ([Module data](../language/module-data.md)).
 - Side-effect-only imports (`import './setup.js'`) and import attributes.
@@ -63,7 +79,7 @@ For a bundler project with package maps, set `module` to `Preserve` and `moduleR
 
 The same TypeScript fixtures are bundled and executed with pinned esbuild, webpack, and Vite. They select separate browser and Node targets, and exercise named package subpath exports, private package imports, a TypeScript path alias, and multiple active conditions. The fixtures exercise wildcard precedence, including exact matches overriding patterns, and a dual import/require package with a transitive CommonJS dependency. The generated Rust is compiled and executed, and its result must match each JavaScript bundle. A separate fixture also runs JavaScript emitted by TypeScript directly in Node. Bundler configurations for the fixtures are explicit: in particular the Vite SSR test bundles the dependency instead of delegating its resolution to Node.
 
-This is a tested contract for those module shapes, not universal bundler compatibility. Bundler-specific plugins and aliases configured outside tsconfig, arbitrary JavaScript CommonJS, ESM named/default imports from CommonJS, dynamic imports or require calls, export target arrays, external private-import targets, initialization side effects or value cycles, and divergent type/runtime implementations are not silently emulated. Do not use the generated crate as a replacement for an unsupported project until the relevant behavior is covered by a parity fixture.
+This is a tested contract for those module shapes, not universal bundler compatibility. Bundler-specific plugins and aliases configured outside tsconfig, arbitrary JavaScript CommonJS, ESM named/default imports from CommonJS, computed dynamic imports or require calls, export target arrays, external private-import targets, initialization side effects or value cycles, and divergent type/runtime implementations are not silently emulated. Do not use the generated crate as a replacement for an unsupported project until the relevant behavior is covered by a parity fixture.
 
 ### The native graph resolver
 

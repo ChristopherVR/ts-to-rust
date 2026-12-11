@@ -769,6 +769,40 @@ pub mod __tsr_async {
         result
     }
 
+    /// `import(specifier)` of a module of the program: a promise of `value()` (what the program
+    /// reads from the module namespace), settled when Node.js 24 settles the import's promise.
+    /// Node's loader takes 8 jobs for a module already instantiated (`loaded`); the first import
+    /// of another module instantiates its graph, which takes `9 + 2 * height` jobs from that
+    /// call (`height`: the depth of the loader's depth-first walk of the module's static imports),
+    /// and an import while that is in flight waits for it as well as for its own 8 jobs. `job` is
+    /// the module's instantiation, shared by every import of it (see docs/modules/resolution.md).
+    pub fn import<T: Clone + Send + 'static>(
+        job: &'static Mutex<Option<Promise<()>>>,
+        loaded: bool,
+        height: usize,
+        value: impl FnOnce() -> T + Send + 'static,
+    ) -> Promise<T> {
+        fn hops(count: usize) -> Promise<()> {
+            let mut promise = Promise::resolved(());
+            for _ in 0..count {
+                promise = promise.then(Ok, Err);
+            }
+            promise
+        }
+        let instantiated = if loaded {
+            Promise::resolved(())
+        } else {
+            lock(job)
+                .get_or_insert_with(|| hops(9 + 2 * height))
+                .clone()
+        };
+        let (promise, resolver) = Promise::with_resolvers();
+        hops(5).subscribe(Box::new(move |_| {
+            instantiated.subscribe(Box::new(move |_| resolver.resolve(value())));
+        }));
+        promise
+    }
+
     /// `queueMicrotask(callback)`.
     pub fn queue_microtask(callback: impl FnOnce() -> Result<(), Error> + Send + 'static) {
         enqueue(Box::new(move || {

@@ -24,6 +24,8 @@ pub(super) struct PromiseState {
     in_async: Cell<bool>,
     /// Exported functions returning promises: their public name, which runs the event loop.
     exports: HashMap<String, String>,
+    /// The modules `import()` loads: each has a static for its instantiation.
+    pub(super) imported: std::cell::RefCell<std::collections::BTreeSet<usize>>,
 }
 
 /// Exported functions that return a promise get a public wrapper that runs the program to
@@ -214,6 +216,27 @@ impl Emitter<'_> {
                 (
                     self.promise_of(ty)?,
                     format!("{ASYNC}::Promise::<{ty}>::direct({value})"),
+                )
+            }
+            Expr::DynamicImport {
+                module,
+                loaded,
+                height,
+                value,
+            } => {
+                let (ty, value) = match value {
+                    Some(value) => {
+                        let ty = self.value_type(value, scope)?;
+                        (ty, self.owned_result(value, scope, ty)?)
+                    }
+                    None => (Scalar::Void, "()".to_owned()),
+                };
+                self.promises.imported.borrow_mut().insert(*module);
+                (
+                    self.promise_of(ty)?,
+                    format!(
+                        "{ASYNC}::import(&__TSR_IMPORT_{module}, {loaded}, {height}, move || {value})"
+                    ),
                 )
             }
             Expr::PromiseOf { value } => {
