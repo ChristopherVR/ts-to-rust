@@ -24,6 +24,7 @@ const target = join(here, 'target');
 export const EXAMPLES = {
   'text-stats': { entry: 'ts/text-stats.ts', output: 'generated/text_stats.rs', args: ['sample.txt'] },
   checksums: { entry: 'ts/checksums.ts', output: 'generated/checksums.rs', args: [] },
+  inventory: { entry: 'ts/inventory.ts', output: 'generated/inventory.rs', args: [] },
 };
 
 function run(command, args, options = {}) {
