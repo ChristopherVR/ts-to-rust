@@ -26,7 +26,7 @@ JavaScript reference identity must never become observable, so aliasing a local 
 - `join` of string, number and boolean arrays.
 - `includes(x)` (SameValueZero: NaN is found, `-0` equals `0`), `indexOf(x)` and `lastIndexOf(x)` (`===`) over arrays of numbers, strings and booleans (without a start index).
 - `for (const x of xs)` (also over a `Uint8Array`, and over a string by code point, as are `[...text]` and `Array.from(text)`: a surrogate pair is one element, a lone surrogate its own).
-- The callback methods `map`, `filter`, `some`, `every`, `find`, `findIndex`, `reduce`, `flatMap` and `forEach`.
+- The callback methods `map`, `filter`, `some`, `every`, `find`, `findIndex`, `reduce`, `flatMap` and `forEach`. A callback parameter (other than `reduce`'s accumulator) may be a destructuring pattern, unpacked at the start of the body as a `const` declaration would be: `forEach(([key, value], i) => ...)` over tuples or arrays, `map(({ x, y: why }) => ...)` over records; the same holds for `sort` comparators. Nested patterns and defaults fail at conversion, as in declarations, and so do patterns in async callbacks.
 - `Array.from({ length }, (_, index) => ...)` (the element parameter must go unused) and `new Array(length).fill(value)` of numbers, booleans or strings build arrays, also in module data; invalid lengths panic with JavaScript's RangeError.
 - `[...x]` and `Array.from(x)` of arrays, Sets, Map keys or values, and typed arrays.
 

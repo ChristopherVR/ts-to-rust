@@ -3845,11 +3845,32 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
     if (fnNode.parameters.length > roles.length) {
       fail(fnNode.parameters[roles.length], `the ${owner} argument of a callback is unsupported`);
     }
+    // Destructured parameters (`([key, value]) => ...`, `({ x, y }) => ...`) bind a hidden
+    // parameter and unpack it at the start of the body, as a const declaration would.
+    const unpacked = [];
     fnNode.parameters.forEach((param, index) => {
-      if (!ts.isIdentifier(param.name) || param.initializer || param.dotDotDotToken || param.questionToken) {
-        fail(param, 'callback parameters must be plain names');
+      const pattern = ts.isArrayBindingPattern(param.name) || ts.isObjectBindingPattern(param.name) ? param.name : undefined;
+      if (!(ts.isIdentifier(param.name) || pattern) || param.initializer || param.dotDotDotToken || param.questionToken) {
+        fail(param, 'callback parameters must be plain names or destructuring patterns');
       }
       const role = roles[index];
+      if (pattern) {
+        if (skipElement && role === 'element' || role === 'accumulator') fail(param, 'this callback parameter cannot be destructured');
+        if (promises.isAsync(fnNode)) fail(param, 'destructured parameters of async callbacks are unsupported');
+        const type = role === 'index' ? indexType : element;
+        const name = '__tsr_param' + forOfEntries++;
+        scope.set(Symbol(name), { name, type, mutable: false, parameter: true });
+        const entry = { type, ir: { kind: 'variable', name } };
+        if (ts.isObjectBindingPattern(pattern)) {
+          if (!recordFields(type)) fail(pattern, 'object destructuring of a callback parameter requires a record element');
+          unpacked.push(...objectPattern(pattern, entry, false, scope));
+        } else if (tupleOf(type)) unpacked.push(...tuplePattern(pattern, entry, false, scope));
+        else if (type === 'match') unpacked.push(...matchPattern(pattern, entry, scope));
+        else if (elementOf(type)) unpacked.push(...arrayPattern({ name: pattern, initializer: ts.factory.createIdentifier(name) }, entry, false, scope));
+        else fail(pattern, 'array destructuring of a callback parameter requires array or tuple elements');
+        callback[role] = name;
+        return;
+      }
       if (skipElement && role === 'element') {
         // The element of `Array.from({ length })` is undefined: the parameter must go unused.
         const symbol = checker.getSymbolAtLocation(param.name);
@@ -3887,6 +3908,7 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
     } finally {
       truthyReturn = savedTruthy;
     }
+    callback.body.unshift(...unpacked);
     return callback;
   }
   function callbackReturn(node, locals, result) {
