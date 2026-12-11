@@ -1,14 +1,9 @@
 ---
 title: Generators and iteration
-parent: Language support
-nav_order: 13
 ---
 
 # Generators and iteration
-{: .no_toc }
 
-1. TOC
-{:toc}
 
 Generator functions, generator methods and the iteration protocol compile to Rust with JavaScript's evaluation order: a generator body runs lazily, one `yield` at a time, and a `for...of` loop that leaves early calls `return()`, which runs the generator's `finally` blocks before the loop's own code continues.
 
