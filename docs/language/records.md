@@ -10,7 +10,7 @@ Interfaces, type aliases, inferred object types and intersections of them (`Entr
 
 - Records are immutable values; sharing that would make object identity observable fails at conversion.
 - A field named by a Rust keyword (`type`, `self`) is the struct field `type_`.
-- `const { a, b: c } = record` destructures fields.
+- `const { a, b: c, d = 1, e: { f } } = record` destructures fields, with defaults (taken when the field is `undefined`) and nested patterns; object rest (`...rest`) fails at conversion.
 - A `const` local bound to an array or typed array read from a record (`const xs = r.xs`, `const { xs } = r`) owns a copy: neither the record nor the local may change, so the copy cannot be told apart from the shared array, and changing the local (`push`, element writes, `sort`, `fill`, passing it to a function that changes it) fails at conversion; `let` destructuring of a collection field fails.
 - `record[key]` where the key's type is a union of the record's field names (`TABLE[key]` with `key: keyof typeof TABLE` over an `as const` object) reads the field the key names; the record and the key must be pure reads.
 - Discriminated unions of records are told apart by a string, number or boolean literal property (see [Values and control flow](control-flow.md#locals-and-statements)).

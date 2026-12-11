@@ -1733,9 +1733,11 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
       const allowed = [K.PublicKeyword, K.PrivateKeyword, K.ProtectedKeyword, K.ReadonlyKeyword];
       if (parameter.modifiers?.length && !(propertyModifiers && parameter.modifiers.every(modifier => allowed.includes(modifier.kind)))
           || parameter.dotDotDotToken && (index !== implementation.parameters.length - 1 || parameter.questionToken)
-          || !ts.isIdentifier(parameter.name) || parameter.name.text === 'this') {
-        fail(parameter, 'only named parameters without rest or modifiers are supported');
+          || parameter.dotDotDotToken && !ts.isIdentifier(parameter.name)
+          || ts.isIdentifier(parameter.name) && parameter.name.text === 'this') {
+        fail(parameter, 'only named or destructured parameters without modifiers (and a named rest parameter last) are supported');
       }
+      if (!ts.isIdentifier(parameter.name) && parameter.modifiers?.length) fail(parameter, 'a parameter property must be a name');
       const declared = checker.getTypeAtLocation(parameter);
       // A method's `unknown` parameter (not compiled per use) takes dynamic values.
       let type = declared.flags & ts.TypeFlags.Unknown ? unknownTypes[index] ?? DYN : valueType(declared);
@@ -5526,6 +5528,9 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
     }
     const scope = new Map(locals);
     const rebound = [];
+    // Destructured and defaulted closure parameters bind a hidden parameter, unpacked (or
+    // defaulted when undefined) at the start of the body.
+    const unpacked = [];
     const params = signature.params.map((paramType, index) => {
       if (paramType.startsWith('mut<')) {
         const param = fnNode.parameters[index];
@@ -5538,10 +5543,15 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
       }
       const param = fnNode.parameters[index];
       if (!param) return { name: '__tsr_arg' + index };
-      // `b?: T` is `T | undefined`, as the function type's parameter is.
-      if (!ts.isIdentifier(param.name) || param.initializer || param.dotDotDotToken || param.questionToken && !definedOf(paramType)) {
-        fail(param, 'closure parameters must be plain names, without defaults, rest or destructuring');
+      if (param.dotDotDotToken) fail(param, 'rest parameters of closures are unsupported');
+      if (!ts.isIdentifier(param.name) || param.initializer) {
+        const name = '__tsr_param' + forOfEntries++;
+        scope.set(Symbol(name), { name, type: paramType, mutable: false, parameter: true });
+        unpacked.push({ param, entry: { type: paramType, ir: { kind: 'variable', name } } });
+        return { name };
       }
+      // `b?: T` is `T | undefined`, as the function type's parameter is.
+      if (param.questionToken && !definedOf(paramType)) fail(param, 'an optional closure parameter needs an optional parameter type');
       const declared = valueType(checker.getTypeAtLocation(param.name));
       if (declared !== paramType) fail(param, `closure parameter has type ${declared ?? 'unsupported'}, expected ${paramType}`);
       // A parameter the body assigns (`code -= 0x10000`) is a mutable local copy of the argument.
@@ -5562,8 +5572,14 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
     let body;
     try {
       const result = signature.result;
+      const prologue = unpacked.flatMap(({ param, entry }) => {
+        const value = elementDefault(param, entry, scope);
+        return ts.isIdentifier(param.name) || value !== entry ? bindTarget(param.name, value, undefined, scope)
+          : destructure(param.name, entry, undefined, scope);
+      });
       if (fnNode.asteriskToken) {
         // A generator function: each call makes a generator owning copies of what it captures.
+        if (prologue.length) fail(fnNode, 'destructured or defaulted parameters of generator closures are unsupported');
         generators.checkCaptures(fnNode, locals);
         body = [{ kind: 'return', value: { ...generators.body(fnNode, scope, result), owns: false } }];
       } else if (async) {
@@ -5578,6 +5594,7 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
       } else {
         body = [{ kind: 'return', value: coerce(returned(expression(fnNode.body, scope), fnNode.body), result, fnNode.body) }];
       }
+      body.unshift(...prologue);
     } finally {
       closureStack.pop();
       truthyReturn = savedTruthy;
@@ -7038,9 +7055,69 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
     return config;
   }
 
-  // `const [a, , b = x, ...rest] = items`: element reads (undefined past the end, as the
-  // binding's type says) and a sliced rest. A non-local array is held in a hidden local first.
-  // `const [a, b] = pair` of a tuple record: each name reads its field.
+  // A destructuring pattern (object or array, nested) bound to a value: one local per name. A
+  // non-local value is held in a hidden local first, so it is evaluated once.
+  function destructure(pattern, expr, mutable, locals) {
+    if (ts.isObjectBindingPattern(pattern)) {
+      if (recordOf(expr.type) && !tupleOf(expr.type)) return objectPattern(pattern, expr, mutable, locals);
+      fail(pattern, 'object destructuring requires a record value');
+    }
+    if (tupleOf(expr.type)) return tuplePattern(pattern, expr, mutable, locals);
+    if (elementOf(expr.type)) return arrayPattern({ name: pattern }, expr, mutable, locals);
+    if (expr.type === 'match' && !mutable) return matchPattern(pattern, expr, locals);
+    fail(pattern, 'array destructuring requires an array or tuple value');
+  }
+  // One target of a pattern: a name (a local of its checked type) or a nested pattern.
+  function bindTarget(target, value, mutable, locals) {
+    if (!ts.isIdentifier(target)) {
+      if (value.ir.kind !== 'variable') {
+        const name = '__tsr_part' + forOfEntries++;
+        locals.set(Symbol(name), { name, type: value.type, mutable: false });
+        return [{ kind: 'let', name, type: value.type, mutable: false, value: value.ir },
+          ...destructure(target, { type: value.type, ir: { kind: 'variable', name } }, mutable, locals)];
+      }
+      return destructure(target, value, mutable, locals);
+    }
+    const declared = valueType(checker.getTypeAtLocation(target));
+    if (!declared) fail(target, 'unsupported destructured binding type: ' + typeName(checker.getTypeAtLocation(target)));
+    // A destructured parameter is a local that the body may assign.
+    const changes = mutable ?? assignedIn(checker.getSymbolAtLocation(target), currentFunction);
+    const local = bindLocal(target, { type: declared, mutable: changes }, locals);
+    return [{ kind: 'let', name: local.name, type: declared, mutable: changes, value: coerce(value, declared, target) }];
+  }
+  // Whether code under `root` assigns the local `symbol` (`x = v`, `x += v`, `x++`).
+  function assignedIn(symbol, root) {
+    let assigned = false;
+    (function scan(node) {
+      if (assigned) return;
+      if (ts.isBinaryExpression(node) && ts.isAssignmentOperator(node.operatorToken.kind) && ts.isIdentifier(stripParens(node.left))
+          && checker.getSymbolAtLocation(stripParens(node.left)) === symbol) assigned = true;
+      if ((ts.isPrefixUnaryExpression(node) || ts.isPostfixUnaryExpression(node))
+          && (node.operator === K.PlusPlusToken || node.operator === K.MinusMinusToken) && ts.isIdentifier(stripParens(node.operand))
+          && checker.getSymbolAtLocation(stripParens(node.operand)) === symbol) assigned = true;
+      ts.forEachChild(node, scan);
+    })(root);
+    return assigned;
+  }
+  // A pattern element's default (`{ a = 1 }`, `[x = 0]`) applies when the value is undefined
+  // (not when it is null), evaluated only then.
+  function elementDefault(item, value, locals) {
+    if (!item.initializer) return value;
+    const inner = nullishOf(value.type) ? undefined : definedOf(value.type);
+    if (nullishOf(value.type)) {
+      // `T | null | undefined`: only undefined takes the default; null stays.
+      const kept = optionalOf(nullishOf(value.type));
+      const fallback = coerce(expression(item.initializer, locals), kept, item.initializer);
+      return { type: kept, ir: { kind: 'bytefallback', left: value.ir, right: fallback } };
+    }
+    // A value that is never undefined never takes the default (JavaScript does not evaluate it).
+    if (!inner) return value;
+    const fallback = coerce(expression(item.initializer, locals), inner, item.initializer);
+    return { type: inner, ir: { kind: 'bytefallback', left: value.ir, right: fallback } };
+  }
+
+  // `const [a, b] = pair` of a tuple record: each name reads its field (nested patterns and
+  // defaults of optional elements too).
   function tuplePattern(pattern, expr, mutable, locals) {
     const fields = tupleOf(expr.type);
     const statements = [];
@@ -7053,19 +7130,16 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
     }
     pattern.elements.forEach((item, position) => {
       if (ts.isOmittedExpression(item)) return;
-      if (!ts.isIdentifier(item.name) || item.dotDotDotToken || item.initializer || !fields[position]) {
-        fail(item, 'tuple destructuring supports plain names only');
-      }
-      const local = bindLocal(item.name, { type: fields[position].type, mutable }, locals);
-      statements.push({ kind: 'let', name: local.name, type: local.type, mutable,
-        value: { kind: 'field', input: source, name: fields[position].name } });
+      if (item.dotDotDotToken || !fields[position]) fail(item, 'tuple destructuring supports names, nested patterns and defaults, without rest');
+      const read = { type: fields[position].type, ir: { kind: 'field', input: source, name: fields[position].name } };
+      statements.push(...bindTarget(item.name, elementDefault(item, read, locals), mutable, locals));
     });
     return statements;
   }
 
-  // `const { a, b: c } = record`: one local per field, read from the record (held in a
-  // temporary unless it is a local). Collection fields, which JavaScript shares, are not
-  // supported.
+  // `const { a, b: c, d = 1, e: { f } } = record`: one local per field, read from the record
+  // (held in a temporary unless it is a local). Collection fields, which JavaScript shares, are
+  // copied only where no one can change them.
   function objectPattern(pattern, expr, mutable, locals) {
     const fields = recordFields(expr.type);
     const statements = [];
@@ -7078,16 +7152,31 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
     }
     for (const item of pattern.elements) {
       const key = item.propertyName ?? item.name;
-      if (!ts.isIdentifier(item.name) || item.dotDotDotToken || item.initializer || !ts.isIdentifier(key)) {
-        fail(item, 'record destructuring supports plain names only');
-      }
-      const field = fields.find(candidate => candidate.name === key.text);
-      if (!field) fail(item, 'unknown record field ' + key.text);
+      if (item.dotDotDotToken) fail(item, 'object rest in destructuring is unsupported');
+      const keyText = ts.isIdentifier(key) || ts.isStringLiteral(key) ? key.text : undefined;
+      if (keyText === undefined) fail(item, 'record destructuring needs a plain property name');
+      const field = fields.find(candidate => candidate.name === keyText);
+      if (!field) fail(item, 'unknown record field ' + keyText);
       const read = { kind: 'field', input: source, name: field.name };
       if (sharedRecordOf(expr.type) && (isCollection(definedOf(field.type) ?? field.type) || hasFn(field.type))) {
         fail(item, 'destructuring a collection field of an object whose fields change is unsupported (JavaScript shares it); read the field');
       }
-      const copy = !mutable && !sharedRecordOf(expr.type) && (elementOf(field.type) ? { kind: 'arrayconcat', type: field.type, parts: [read] }
+      if (!ts.isIdentifier(item.name) || item.initializer) {
+        if (!ts.isIdentifier(item.name) && (elementOf(field.type) || numericTyped(field.type))) {
+          // A nested pattern of an array field reads elements of a copy, which nothing can change.
+          const copy = elementOf(field.type) ? { kind: 'arrayconcat', type: field.type, parts: [read] }
+            : { kind: 'typednew', type: field.type, source: read };
+          statements.push(...bindTarget(item.name, { type: field.type, ir: copy }, mutable, locals));
+          continue;
+        }
+        if (isCollection(definedOf(field.type) ?? field.type) && ts.isIdentifier(item.name)) {
+          fail(item, 'a default for a collection field is unsupported (JavaScript shares the collection with the record); read the field');
+        }
+        statements.push(...bindTarget(item.name, elementDefault(item, { type: field.type, ir: read }, locals), mutable, locals));
+        continue;
+      }
+      const changes = mutable ?? assignedIn(checker.getSymbolAtLocation(item.name), currentFunction);
+      const copy = !changes && !sharedRecordOf(expr.type) && (elementOf(field.type) ? { kind: 'arrayconcat', type: field.type, parts: [read] }
         : numericTyped(field.type) ? { kind: 'typednew', type: field.type, source: read } : undefined);
       if (copy) {
         // An array or typed array of the record: neither the record nor this const local can
@@ -7102,13 +7191,16 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
       if (isCollection(definedOf(field.type) ?? field.type) || hasFn(field.type)) {
         fail(item, 'destructuring a collection field is unsupported (JavaScript shares it with the record); read the field');
       }
-      const local = bindLocal(item.name, { type: field.type, mutable }, locals);
-      statements.push({ kind: 'let', name: local.name, type: local.type, mutable,
+      const local = bindLocal(item.name, { type: field.type, mutable: changes }, locals);
+      statements.push({ kind: 'let', name: local.name, type: local.type, mutable: changes,
         value: { kind: 'field', input: source, name: field.name } });
     }
     return statements;
   }
 
+  // `const [a, , b = x, ...rest] = items`: element reads (undefined past the end, as the
+  // binding's type says), defaults, nested patterns and a sliced rest. A non-local array is held
+  // in a hidden local first.
   function arrayPattern(decl, expr, mutable, locals) {
     const statements = [];
     let source = expr.ir;
@@ -7119,8 +7211,10 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
       if (ts.isElementAccessExpression(node) && !q(node)) return reread(node.expression) && isPure(node.argumentExpression);
       return isPure(node);
     };
-    if (!ts.isIdentifier(decl.initializer) && !(reread(decl.initializer) && ['unwrap', 'field', 'variable'].includes(expr.ir.kind))) {
-      const name = '__tsr_items' + (locals.size + statements.length);
+    const local = source.kind === 'variable';
+    if (!(local || decl.initializer && (ts.isIdentifier(decl.initializer)
+        || reread(decl.initializer) && ['unwrap', 'field', 'variable'].includes(expr.ir.kind)))) {
+      const name = '__tsr_items' + forOfEntries++;
       statements.push({ kind: 'let', name, type: expr.type, mutable: false, value: expr.ir });
       source = { kind: 'variable', name };
       locals.set(Symbol(name), { name, type: expr.type, mutable: false });
@@ -7128,36 +7222,46 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
     const index = value => ({ kind: 'literal', type: 'f64', value: String(value) });
     decl.name.elements.forEach((item, position) => {
       if (ts.isOmittedExpression(item)) return;
-      if (!ts.isIdentifier(item.name) || item.propertyName) fail(item, 'nested destructuring is unsupported');
-      const declared = valueType(checker.getTypeAtLocation(item.name));
-      if (!declared) fail(item, 'unsupported destructured binding type');
-      let value;
+      if (item.propertyName) fail(item, 'unsupported array binding element');
       if (item.dotDotDotToken) {
-        value = { kind: 'arrayslice', input: source, start: index(position) };
-      } else {
-        value = { kind: 'arrayat', input: source, index: index(position) };
-        if (elementRead(expr.type) === elementOf(expr.type)) fail(item, 'destructuring optional elements is unsupported');
-        const optional = optionalOf(elementOf(expr.type));
-        if (item.initializer) {
-          const fallback = coerce(expression(item.initializer, locals), elementOf(expr.type), item.initializer);
-          value = { kind: 'bytefallback', left: value, right: fallback };
-        } else if (declared === elementOf(expr.type)) {
-          // Only a required tuple element is always there (with noUncheckedIndexedAccess on, the
-          // checker types nothing else as defined). With it off the
-          // checker types any array element as defined, but the array may be shorter, and then
-          // JavaScript reads `undefined`.
-          const whole = checker.getNonNullableType(checker.getTypeAtLocation(decl.name));
-          if (!optionsAt(item).noUncheckedIndexedAccess && !(checker.isTupleType(whole) && position < whole.target.minLength)) {
-            fail(item, 'destructured array element may be missing (JavaScript then reads undefined), but its checked type '
-              + typeName(checker.getTypeAtLocation(item.name)) + ' excludes undefined (noUncheckedIndexedAccess is off); give it a default value or check the length');
-          }
-          value = { kind: 'unwrap', value };
-        } else if (declared !== optional) {
-          fail(item, 'destructured binding type does not match the array element');
-        }
+        statements.push(...bindTarget(item.name, { type: expr.type, ir: { kind: 'arrayslice', input: source, start: index(position) } },
+          mutable, locals));
+        return;
       }
-      const local = bindLocal(item.name, { type: declared, mutable }, locals);
-      statements.push({ kind: 'let', name: local.name, type: local.type, mutable, value });
+      let value = { kind: 'arrayat', input: source, index: index(position) };
+      if (elementRead(expr.type) === elementOf(expr.type)) fail(item, 'destructuring optional elements is unsupported');
+      const element = elementOf(expr.type);
+      const optional = optionalOf(element);
+      if (item.initializer) {
+        // Past the end the element is undefined and takes the default.
+        const fallback = coerce(expression(item.initializer, locals), element, item.initializer);
+        statements.push(...bindTarget(item.name, { type: element, ir: { kind: 'bytefallback', left: value, right: fallback } }, mutable, locals));
+        return;
+      }
+      const target = ts.isIdentifier(item.name) ? item.name : undefined;
+      const declared = target ? valueType(checker.getTypeAtLocation(target)) : element;
+      if (!declared) fail(item, 'unsupported destructured binding type');
+      if (declared === element) {
+        // Only a required tuple element is always there (with noUncheckedIndexedAccess on, the
+        // checker types nothing else as defined). With it off the
+        // checker types any array element as defined, but the array may be shorter, and then
+        // JavaScript reads `undefined`.
+        const whole = checker.getNonNullableType(checker.getTypeAtLocation(decl.name));
+        if (!target) {
+          // A nested pattern of a missing element would throw a TypeError in JavaScript.
+          fail(item, 'a nested pattern of an array element needs a default value (the element may be missing)');
+        }
+        if (!optionsAt(item).noUncheckedIndexedAccess && !(checker.isTupleType(whole) && position < whole.target.minLength)) {
+          fail(item, 'destructured array element may be missing (JavaScript then reads undefined), but its checked type '
+            + typeName(checker.getTypeAtLocation(item.name)) + ' excludes undefined (noUncheckedIndexedAccess is off); give it a default value or check the length');
+        }
+        value = { kind: 'unwrap', value };
+      } else if (declared !== optional) {
+        fail(item, 'destructured binding type does not match the array element');
+      }
+      const changes = mutable ?? assignedIn(checker.getSymbolAtLocation(target), currentFunction);
+      const bound = bindLocal(target, { type: declared, mutable: changes }, locals);
+      statements.push({ kind: 'let', name: bound.name, type: bound.type, mutable: changes, value });
     });
     return statements;
   }
@@ -10923,6 +11027,7 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
     }
     ctorState = { info, fieldLocals, fields, allocated: false, assigned: new Set() };
     let params = [];
+    const unpackedCtor = [];
     try {
       let args;
       if (owner?.synthetic) {
@@ -10933,6 +11038,16 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
       } else if (owner) {
         currentFunction = owner.ctor;
         params = owner.ctor.parameters.map((param, index) => {
+          if (!ts.isIdentifier(param.name)) {
+            // A destructured constructor parameter: a hidden parameter, unpacked first.
+            const name = '__tsr_param' + forOfEntries++;
+            const defaulted = owner.ctorSignature.defaults[index];
+            const type = defaulted ? definedOf(owner.ctorSignature.params[index]) : owner.ctorSignature.params[index];
+            const value = defaulted ? coerce(expression(param.initializer, locals), type, param.initializer) : undefined;
+            locals.set(Symbol(name), { name, type, mutable: false, parameter: true });
+            unpackedCtor.push({ pattern: param.name, entry: { type, ir: { kind: 'variable', name } } });
+            return value ? { name, type, default: value } : { name, type };
+          }
           if (owner.ctorSignature.defaults[index]) {
             const type = definedOf(owner.ctorSignature.params[index]);
             const value = coerce(expression(param.initializer, locals), type, param.initializer);
@@ -10956,6 +11071,7 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
           params[index].name = `__tsr_in_${local.name}`;
           body.push({ kind: 'let', name: local.name, type: local.type, mutable: true, value: { kind: 'variable', name: params[index].name } });
         });
+        for (const { pattern, entry } of unpackedCtor) body.push(...destructure(pattern, entry, undefined, locals));
       }
       constructLevel(info, args, [], info.node, body, locals);
       if (!ctorState.allocated) allocate(body, info.ctor ?? info.node, true);
@@ -11013,6 +11129,13 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
             if (index >= args.length) value = coerce(expression(param.initializer, scope), type, param.initializer);
             else if (!mayBeEmpty(checker.getTypeAtLocation(argNodes[index]))) value = coerce(owned(args[index], argNodes[index]), type, argNodes[index]);
             else value = { kind: 'bytefallback', left: value, right: coerce(expression(param.initializer, scope), type, param.initializer) };
+          }
+          if (!ts.isIdentifier(param.name)) {
+            const name = '__tsr_param' + forOfEntries++;
+            scope.set(Symbol(name), { name, type, mutable: false });
+            body.push({ kind: 'let', name, type, mutable: false, value });
+            body.push(...destructure(param.name, { type, ir: { kind: 'variable', name } }, undefined, scope));
+            return;
           }
           const symbol = checker.getSymbolAtLocation(param.name);
           inlinedParams.add(symbol);
@@ -11495,7 +11618,19 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
     pushedArrays = new Set();
     closureRegions = [];
     scanPushed(implementation);
+    // A destructured parameter (`{ a, b = 1 }: Options`, `[x, y]: Pair`) binds a hidden
+    // parameter and unpacks it at the start of the body.
+    const unpacked = [];
     const params = implementation.parameters.map((param, index) => {
+      if (!ts.isIdentifier(param.name)) {
+        const name = '__tsr_param' + forOfEntries++;
+        const type = fn.defaults[index] ? definedOf(fn.params[index]) : fn.params[index];
+        if (isCollection(type) && mutatedParams.get(implementation)?.has(index)) fail(param, 'a destructured parameter cannot be changed in place');
+        const value = fn.defaults[index] ? coerce(expression(param.initializer, locals), type, param.initializer) : undefined;
+        locals.set(Symbol(name), { name, type, mutable: false, parameter: true });
+        unpacked.push({ pattern: param.name, entry: { type, ir: { kind: 'variable', name } } });
+        return value ? { name, type, default: value } : { name, type };
+      }
       if (fn.defaults[index]) {
         const type = definedOf(fn.params[index]);
         const value = fnOf(type) ? functionDefault(param.initializer, type, locals)
@@ -11545,6 +11680,7 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
         value: ownedBytes ? { kind: 'typednew', type: 'typed<u8>', source: { kind: 'variable', name: entry.name } }
           : { kind: 'variable', name: entry.name } });
     });
+    for (const { pattern, entry } of unpacked) rebound.push(...destructure(pattern, entry, undefined, locals));
     const body = implementation.body;
     if (implementation.asteriskToken) {
       emitFunction(fn.name, params, fn.result, [{ kind: 'return', value: generators.body(implementation, locals, fn.result, rebound) }],
@@ -11558,10 +11694,10 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
       if (fn.result === 'void' && lowered.at(-1)?.kind === 'return') lowered.pop();
       emitFunction(fn.name, params, fn.result, lowered, fn.exported);
     } else if (fn.result === 'void') {
-      emitFunction(fn.name, params, fn.result, updateIr(body, locals), fn.exported);
+      emitFunction(fn.name, params, fn.result, [...rebound, ...updateIr(body, locals)], fn.exported);
     } else {
       const value = coerce(returned(expression(body, locals), body), fn.result, body);
-      emitFunction(fn.name, params, fn.result, [{ kind: 'return', value }], fn.exported);
+      emitFunction(fn.name, params, fn.result, [...rebound, { kind: 'return', value }], fn.exported);
     }
   }
   {

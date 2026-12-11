@@ -21,6 +21,17 @@ A function typed `never` (it always throws, or loops forever) returns `Result<In
 
 Rest parameters (`function add(...values: number[])`) of module functions, methods and constructors take a borrowed slice: each call gathers its remaining arguments, including spread arrays (`add(1, ...xs)`), into a fresh array. A function with a rest parameter cannot be used as a value, and one that changes its rest parameter fails at conversion.
 
+## Destructured parameters
+
+A parameter may be an object or array pattern (`function area({ w, h = 1 }: Size)`, `([x, y]: Point) => ...`), with nested patterns and defaults, in module functions, arrows, closures, methods and constructors. The function takes the whole value as a hidden parameter and unpacks it at the start of the body, as JavaScript does after binding its arguments:
+
+- a default (`{ size = 10 }`, `[a, b = 7]`) applies only when the value is `undefined` (not `null`), and is evaluated only then;
+- a nested pattern reads from the field or element (`{ inner: { x } }`, `{ tags: [head, ...rest] }`); a nested pattern of an array element that may be missing needs a default;
+- a name the body assigns is a mutable local, as parameters are;
+- a parameter as a whole may also have a default (`[a, b]: readonly number[] = [1, 2]`).
+
+Object rest (`{ a, ...rest }`) and changing a destructured collection in place fail at conversion. Closure parameters may also have defaults (`(x = 1) => ...` for a function type whose parameter is optional).
+
 ## Generics and branded types
 
 - Generic functions and functions with `unknown` parameters are compiled once per distinct set of argument types used in the module. Calls may give explicit type arguments (`brand<Twips>(n)`).
@@ -77,6 +88,6 @@ A local closure that changes a local read between its calls, or reads one change
 - A shared collection, record or byte array as a cell, and collections or records changed in place after an owned closure captures them.
 - `===` on owned function values (each use of a module function as a value would be a new allocation).
 - Owned function types that take function values or change a parameter in place; owned closures using `this`; capturing a borrowed function value.
-- Storing a capturing closure in an array or map, recursion of local closures, `this` in borrowed closures other than arrows in methods, `arguments`, closure parameters with defaults, rest or destructuring, generic functions as values, and throwing functions in module data.
+- Storing a capturing closure in an array or map, recursion of local closures, `this` in borrowed closures other than arrows in methods, `arguments`, rest parameters of closures, generic functions as values, and throwing functions in module data.
 
 All of these fail at conversion. Async arrows and promise callbacks have their own capture rules; see [Async](async.md#captures).

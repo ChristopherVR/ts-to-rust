@@ -21,7 +21,9 @@ export function callbacks(): string {
   const index = pairs.findIndex(([name]) => name === 'c');
   const some = points.some(({ x }) => x > 2);
   const every = pairs.every(([name, n]) => name.length === 1 && n >= 0);
-  return [out.join(), sums.join(), tagged.join(), sorted.join(), firsts.join(), String(total), found ? found[0] : '-', String(index), String(some), String(every)].join(' ');
+  const nested = points.map(({ tags: [first = '-'] }) => first).join();
+  const defaulted = pairs.map(([a, b = 1]) => a + b).join();
+  return [out.join(), sums.join(), tagged.join(), sorted.join(), firsts.join(), String(total), found ? found[0] : '-', String(index), String(some), String(every), nested, defaulted].join(' ');
 }
 `;
 
@@ -31,8 +33,7 @@ test('destructured callback parameters match JavaScript', async t => {
 
 test('unsupported destructured callback parameters fail at conversion', async t => {
   await rejects(t, [
-    ['nested pattern', 'interface P { tags: string[] }\nexport function f(ps: P[]): string[] { return ps.map(({ tags: [first] }) => first ?? ""); }\n', /record destructuring supports plain names only/u],
-    ['default in a pattern', 'export function f(ps: [string, number][]): number[] { return ps.map(([a, b = 1]) => b); }\n', /tuple destructuring supports plain names only/u],
+    ['object rest', 'interface P { a: number; b: number }\nexport function f(ps: P[]): number[] { return ps.map(({ a, ...rest }) => a + rest.b); }\n', /object rest in destructuring is unsupported/u],
     ['accumulator pattern', 'export function f(ps: number[]): number { return ps.reduce(([a], n) => a + n, 0); }\n', /./u],
   ]);
 });
