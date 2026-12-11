@@ -1604,6 +1604,26 @@ export function emitPackage(model, types, rootNames, { errors, memberNames, extr
           }
         }
       }
+      // `o.f++` (as a statement) of a field holding a number or `undefined`:
+      // `o.f = (o.f ?? NaN) + 1`, as JavaScript converts `undefined` to `NaN`.
+      if ((ts.isPostfixUnaryExpression(node) || ts.isPrefixUnaryExpression(node))
+          && (node.operator === K.PlusPlusToken || node.operator === K.MinusMinusToken)
+          && (ts.isExpressionStatement(node.parent) || ts.isForStatement(node.parent) && node.parent.incrementor === node)
+          && types.updatesOptionalNumber(node, env.s)) {
+        const operand = strip(node.operand);
+        const receiver = ts.isPropertyAccessExpression(operand) && !operand.questionDotToken ? strip(operand.expression) : undefined;
+        const plainReceiver = receiver && (receiver.kind === K.ThisKeyword
+          || ts.isIdentifier(receiver) && !types.changedByClosure(checker.getSymbolAtLocation(receiver)));
+        // (One Get and one Set, as the update does, so an accessor sees the same calls.)
+        if (!plainReceiver) jsFail(node, 'an update of a value that may be undefined is supported only for a field of a name or `this`');
+        const copy = `${receiver.kind === K.ThisKeyword ? 'this' : receiver.text}${types.mayBeEmpty(operand) ? '!' : ''}.${operand.name.text}`;
+        const step = node.operator === K.PlusPlusToken ? '+' : '-';
+        const update = ` = (${copy} ?? NaN) ${step} 1`;
+        if (ts.isPrefixUnaryExpression(node)) {
+          edits.push({ pos: node.getStart(source), end: node.operand.getStart(source), text: '' });
+          edits.push({ pos: node.operand.end, end: node.operand.end, text: update, after: true });
+        } else edits.push({ pos: node.operand.end, end: node.end, text: update });
+      }
       // A dictionary read of a key an own-key test just proved present.
       if (ts.isElementAccessExpression(node) && !isAssignmentTarget(node) && types.isPresentRead(node, env.s)) {
         edits.push({ pos: node.end, end: node.end, text: '!', after: true });

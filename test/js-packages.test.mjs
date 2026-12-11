@@ -1521,6 +1521,39 @@ test('own-key reads of dictionaries of records of different shapes match JavaScr
   } }], "import { run, stored } from 'entities';\nexport function main(): string { return run(true, 'copy') + ',' + run(false, 'copy') + ',' + run(true, 'amp') + ',' + run(false, 'nbsp') + ',' + stored('gt') + ',' + stored('quot') + ',' + stored('x'); }\n", ['--compile-package', 'entities']);
 });
 
+// An update (`o.f++`, `--o.f`) as a statement of a field that may be `undefined` (a
+// constructor assigns it only sometimes) converts `undefined` to `NaN` as JavaScript does.
+test('updates of fields that may be undefined match JavaScript', async t => {
+  await matchesNode(t, [{ counter: {
+    'package.json': JSON.stringify({ name: 'counter', version: '1.0.0', main: 'index.js', types: 'index.d.ts' }),
+    'index.d.ts': 'export declare function run(text: string, start: boolean): string;\n',
+    'index.js': [
+      "'use strict';",
+      'function Locator(start) {',
+      '\tif (start) {',
+      '\t\tthis.lineNumber = 0;',
+      '\t\tthis.columnNumber = 1;',
+      '\t}',
+      '}',
+      'Locator.prototype.advance = function (c) {',
+      "\tif (c === '\\n') {",
+      '\t\tthis.lineNumber++;',
+      '\t\tthis.columnNumber = 1;',
+      '\t} else ++this.columnNumber;',
+      '};',
+      'function run(text, start) {',
+      '\tvar locator = new Locator(start);',
+      '\tfor (var i = 0; i < text.length; i++) locator.advance(text.charAt(i));',
+      '\tvar other = new Locator(true);',
+      '\tother.lineNumber--;',
+      '\tfor (var j = 0; j < 3; j++) other.columnNumber++;',
+      "\treturn locator.lineNumber + ':' + locator.columnNumber + ' ' + other.lineNumber + ':' + other.columnNumber;",
+      '}',
+      'exports.run = run;',
+    ].join('\n'),
+  } }], "import { run } from 'counter';\nexport function main(): string { return run('ab\\ncd\\n\\nxyz', true) + ',' + run('ab\\nc', false) + ',' + run('', true); }\n", ['--compile-package', 'counter']);
+});
+
 // A property every class sets to its own constant tells the classes apart: comparing it
 // narrows to the matching classes (`item.kind === LEAF` also tests `instanceof`, and a guard
 // function testing it is a type predicate). Calls of function values drop arguments no
@@ -1604,7 +1637,7 @@ test('xmldom DOMParser parses and serializes OOXML parts like Node', async t => 
   write('entry.ts', source);
   const result = compile('--compile-package', '@xmldom/xmldom');
   if (result.status !== 0) {
-    assert.match(result.stderr, /xmldom[\\/]lib[\\/]sax\.js:110:\d+: TS2532: Object is possibly 'undefined'/u);
+    assert.match(result.stderr, /xmldom[\\/]lib[\\/]sax\.js:262:\d+: TS2345: Argument of type 'DOMException'/u);
     return;
   }
   await matchesNode(t, [{ installed: '@xmldom/xmldom' }], source, ['--compile-package', '@xmldom/xmldom']);

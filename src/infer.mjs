@@ -1799,6 +1799,8 @@ export function inferTypes(model, { seeds, imported, recordClasses = new Map(), 
   // which TypeScript's own narrowing does not see (a guard call, constant-argument evidence).
   const narrowedReads = new Map();
   const readFacts = new Map();
+  // The facts an update (`x++`, `--x`) reads.
+  const updateReads = new Map();
   const forInReads = new Set();
   const emptyReads = new Set();
   const dereferencedReads = new Set();
@@ -2047,12 +2049,13 @@ export function inferTypes(model, { seeds, imported, recordClasses = new Map(), 
         return [fnFact(node, sfx(node, context))];
       case K.PrefixUnaryExpression: {
         const operand = typeOf(node.operand, context);
+        updateReads.set(nodeId(node) + sfx(node, context), operand);
         if (node.operator === K.ExclamationToken) return ['boolean'];
         if ((node.operator === K.PlusPlusToken || node.operator === K.MinusMinusToken)) assignTo(node.operand, ['number'], context);
         return operand.length || node.operator !== K.PlusToken ? ['number'] : ['number'];
       }
       case K.PostfixUnaryExpression:
-        typeOf(node.operand, context);
+        updateReads.set(nodeId(node) + sfx(node, context), typeOf(node.operand, context));
         assignTo(node.operand, ['number'], context);
         return ['number'];
       case K.TypeOfExpression:
@@ -3771,6 +3774,11 @@ export function inferTypes(model, { seeds, imported, recordClasses = new Map(), 
     stored: (info, key, classRef) => resultFor(propertySlot(info, key), classRef),
     declaringClass,
     isHoisted,
+    // An update (`o.f++`) of a value that is a number or `undefined` (both possible).
+    updatesOptionalNumber: (node, s = '') => {
+      const list = updateReads.get(nodeId(node) + s) ?? [];
+      return list.includes('undefined') && list.includes('number') && list.every(fact => fact === 'number' || fact === 'undefined');
+    },
     // A local or parameter some nested function assigns.
     changedByClosure: symbol => changedByClosure(model.resolve(symbol)),
     // A hoisted `var` proved assigned before every read outside its block (see provesAssigned).

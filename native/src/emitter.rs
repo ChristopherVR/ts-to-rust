@@ -7295,7 +7295,7 @@ impl<'m> Emitter<'m> {
                 while let Expr::Group { value } | Expr::Unary { value, .. } = cheap {
                     cheap = value;
                 }
-                if matches!(cheap, Expr::Literal { .. })
+                if matches!(cheap, Expr::Literal { .. } | Expr::NonFinite { .. })
                     || matches!(cheap, Expr::Variable { name } if scope.get(name).is_some())
                 {
                     (defined, format!("({value}).unwrap_or({default})"))
