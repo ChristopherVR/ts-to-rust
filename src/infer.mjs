@@ -36,7 +36,11 @@ function usesThis(fn) {
 
 // `Object.create(null)` with the global `Object`.
 export function isObjectCreateNull(node) {
-  if (!ts.isCallExpression(node) || node.arguments.length !== 1 || strip(node.arguments[0]).kind !== ts.SyntaxKind.NullKeyword) return false;
+  return isObjectCreate(node) && strip(node.arguments[0]).kind === ts.SyntaxKind.NullKeyword;
+}
+// `Object.create(proto)` with the global `Object` and one argument.
+export function isObjectCreate(node) {
+  if (!ts.isCallExpression(node) || node.arguments.length !== 1 || ts.isSpreadElement(node.arguments[0])) return false;
   const callee = strip(node.expression);
   if (!ts.isPropertyAccessExpression(callee) || callee.name.text !== 'create') return false;
   const base = strip(callee.expression);
@@ -1841,6 +1845,11 @@ export function inferTypes(model, { seeds, imported, recordClasses = new Map(), 
   // The analysis is flow-insensitive and per kind, so it may make a kind shared whose sharing
   // a finer analysis would prove invisible: that keeps exact semantics, only with a handle.
   const sharing = { mutated: [], aliased: [], uses: new Map(), allocations: new Map() };
+  // Dictionary kinds some `Object.create(proto)` creates (reads walk the prototype chain), and
+  // the calls of it whose argument may be `undefined`.
+  const inheriting = new Set();
+  const createsFromUndefined = new Set();
+  const inherits = root => [...inheriting].some(id => find(id) === find(root));
   const collectionFacts = list => list.filter(fact => fact.startsWith('array:') || fact.startsWith('record:'));
   const mutates = list => { if (collectionFacts(list).length) sharing.mutated.push(collectionFacts(list)); };
   // A use of a collection through its reference: lowered through the handle of a shared kind.
@@ -1933,6 +1942,8 @@ export function inferTypes(model, { seeds, imported, recordClasses = new Map(), 
     const mutated = kinds(sharing.mutated);
     const shared = new Set([...kinds(sharing.aliased)].filter(kind => mutated.has(kind)
       && (kind.startsWith('array:') || recordInfo(Number(kind.slice(7))).dict !== undefined)));
+    // A dictionary with a prototype is a handle holding it.
+    for (const root of inheriting) shared.add('record:' + find(root));
     sharedKindsCache.value = shared;
     return shared;
   }
@@ -2561,6 +2572,25 @@ export function inferTypes(model, { seeds, imported, recordClasses = new Map(), 
         return read(returnSlot(fn, s));
       }
     }
+    // `Object.create(proto)` of a dictionary: a fresh dictionary of the same kind whose reads
+    // fall back to `proto`'s entries (and its prototype's). The kind inherits: its handle holds
+    // the prototype, and reads walk the chain. (`undefined` throws a TypeError.)
+    const proto = isObjectCreate(node) ? typeOf(node.arguments[0], context) : [];
+    if (recordsOf(proto).length) {
+      const roots = recordsOf(proto);
+      if (proto.some(fact => !fact.startsWith('record:') && !isEmpty(fact))) {
+        note(node, 'Object.create of a value other than a dictionary, null or undefined');
+        return [];
+      }
+      for (const other of roots.slice(1)) unify(roots[0], other);
+      const root = find(roots[0]);
+      inheriting.add(root);
+      makeDictionary(root);
+      const facts = ['record:' + find(root)];
+      sharing.allocations.set(nodeId(node) + sfx(node, context), { node, facts });
+      if (proto.includes('undefined')) createsFromUndefined.add(nodeId(node) + sfx(node, context));
+      return facts;
+    }
     const direct = ts.isIdentifier(callee) || ts.isPropertyAccessExpression(callee) ? functionAt(callee) : undefined;
     if (direct) {
       if (!specializable(direct)) {
@@ -3033,6 +3063,7 @@ export function inferTypes(model, { seeds, imported, recordClasses = new Map(), 
     sharing.aliased.length = 0;
     sharing.uses.clear();
     sharing.allocations.clear();
+    createsFromUndefined.clear();
     for (const [root, kind] of roots) {
       if (kind === 'data') {
         add(propertySlot(declaringClass(root.info, root.member.key), root.member.key), initialFacts(root.member));
@@ -3613,7 +3644,8 @@ export function inferTypes(model, { seeds, imported, recordClasses = new Map(), 
         : ts.isVariableStatement(statement) ? statement.declarationList.declarations.map(item => item.name.getText()) : [])));
       let name = `${array ? 'SharedArray' : 'SharedDict'}${count}`;
       while (taken.has(name) || [...classes.values()].some(info => info.name === name)) name += '_';
-      wrappers.set(kind, { name, kind, array, module, wrapper: true, modules: new Set() });
+      wrappers.set(kind, { name, kind, array, module, wrapper: true, modules: new Set(),
+        inherits: !array && inherits(Number(kind.slice(7))) });
     }
     wrappers.get(kind).modules.add(module);
   }
@@ -3923,11 +3955,14 @@ export function inferTypes(model, { seeds, imported, recordClasses = new Map(), 
       }
       const value = typeOfSlot(recordInfo(id).dict, classRef);
       if (value.error) return { error: 'dictionary value: ' + value.error };
-      return { text: `Record<string, ${value.text.replace(/(?: \| undefined)?$/u, ' | undefined')}>` };
+      const entry = value.text.replace(/(?: \| undefined)?$/u, ' | undefined');
+      return { text: `Record<string, ${entry}>`, entry };
     },
     // The handle class a collection literal creates, or a collection use goes through.
     sharedAllocation: (node, s = '') => wrappers.get(sharedKindOf(sharing.allocations.get(nodeId(node) + s)?.facts)),
     sharedUse: (node, s = '') => wrappers.get(sharedKindOf(sharing.uses.get(nodeId(strip(node)) + s))),
+    // Whether an `Object.create(proto)` call's argument may be `undefined` (a TypeError).
+    createsFromUndefined: (node, s = '') => createsFromUndefined.has(nodeId(node) + s),
     ownProperties: info => [...own.get(info)].filter(key => declaringClass(info, key) === info
       && info.members.get(key)?.kind !== 'accessor' && info.members.get(key)?.kind !== 'method'),
     definitelyAssigned,

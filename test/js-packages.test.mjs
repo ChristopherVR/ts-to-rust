@@ -1631,6 +1631,63 @@ test('caught errors narrowed by instanceof and passed on match JavaScript', asyn
   } }], "import { run } from 'caught';\nexport function main(): string { return run(1) + ',' + run(5) + ',' + run(-1); }\n", ['--compile-package', 'caught']);
 });
 
+// Dictionaries with a prototype (`Object.create(parent)`, xmldom's namespace maps): reads walk
+// the chain, writes and own-key tests stay on the dictionary, `for...in` lists own keys then
+// inherited ones, a prototype's later entries show through, and `Object.create(undefined)`
+// throws a TypeError.
+test('dictionaries with a prototype match JavaScript', async t => {
+  await matchesNode(t, [{ inherit: {
+    'package.json': JSON.stringify({ name: 'inherit', version: '1.0.0', main: 'index.js', types: 'index.d.ts' }),
+    'index.d.ts': "export declare function run(text: string, late: string): string;\n",
+    'index.js': [
+      "'use strict';",
+      'function hasOwn(object, key) {',
+      '\treturn Object.prototype.hasOwnProperty.call(object, key);',
+      '}',
+      'function child(parent, prefix, uri) {',
+      '\tvar map = Object.create(parent);',
+      '\tmap[prefix] = uri;',
+      '\treturn map;',
+      '}',
+      'function run(text, late) {',
+      '\tvar base = Object.create(null);',
+      "\tbase[''] = 'urn:none';",
+      "\tbase.xml = 'urn:xml';",
+      '\tvar stack = [base];',
+      '\tvar out = [];',
+      "\tvar parts = text.split(' ');",
+      '\tfor (var i = 0; i < parts.length; i++) {',
+      '\t\tvar part = parts[i];',
+      '\t\tvar top = stack[stack.length - 1];',
+      '\t\tif (top === undefined) break;',
+      "\t\tif (part === '/') {",
+      '\t\t\tstack.pop();',
+      '\t\t\tcontinue;',
+      '\t\t}',
+      "\t\tvar eq = part.indexOf('=');",
+      '\t\tif (eq > 0) {',
+      '\t\t\tstack.push(child(top, part.slice(0, eq), part.slice(eq + 1)));',
+      '\t\t\tcontinue;',
+      '\t\t}',
+      '\t\tvar keys = [];',
+      '\t\tfor (var k in top) keys.push(k);',
+      "\t\tout.push(part + ':' + top[part] + ':' + hasOwn(top, part) + ':' + keys.join('|'));",
+      '\t}',
+      '\tbase.late = late;',
+      '\tout.push(String(stack[stack.length - 1].late));',
+      "\tvar none = late === 'x' ? base : undefined;",
+      '\ttry {',
+      '\t\tout.push(String(Object.create(none).xml));',
+      '\t} catch (e) {',
+      '\t\tout.push(String(e));',
+      '\t}',
+      "\treturn out.join(' ');",
+      '}',
+      'exports.run = run;',
+    ].join('\n'),
+  } }], "import { run } from 'inherit';\nexport function main(): string { return run('a=urn:a b=urn:b a xml 2=n 2 / b c', 'x') + ',' + run('a=1 a / a', 'y'); }\n", ['--compile-package', 'inherit']);
+});
+
 // A property every class sets to its own constant tells the classes apart: comparing it
 // narrows to the matching classes (`item.kind === LEAF` also tests `instanceof`, and a guard
 // function testing it is a type predicate). Calls of function values drop arguments no
@@ -1714,7 +1771,7 @@ test('xmldom DOMParser parses and serializes OOXML parts like Node', async t => 
   write('entry.ts', source);
   const result = compile('--compile-package', '@xmldom/xmldom');
   if (result.status !== 0) {
-    assert.match(result.stderr, /xmldom[\\/]lib[\\/]sax\.js:531:\d+: TS18048: 'currentNSMap' is possibly 'undefined'/u);
+    assert.match(result.stderr, /xmldom[\\/]lib[\\/]sax\.js:665:\d+: unsupported result type: .*getMatch: \(args: RegExp\)/u);
     return;
   }
   await matchesNode(t, [{ installed: '@xmldom/xmldom' }], source, ['--compile-package', '@xmldom/xmldom']);

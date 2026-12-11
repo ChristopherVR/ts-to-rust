@@ -251,13 +251,21 @@ Class discriminants and calls (the DOM's `nodeType`):
   `C`, so it may be passed on (`fatalError(message, e)` stores it as a `cause`). A `try`
   whose block and `catch` block (or whose `finally`) end abruptly ends abruptly.
 
-The first remaining blocker in `sax.js` is the dictionaries with a prototype
-(`Object.create(currentNSMap)` in `appendElement`, on every element declaring a namespace),
-its only type error left. After it come the grammar's `reg` reading `arguments`
-(`Array.prototype.slice.call(arguments)`; its `this` lowers, see [Step 4](#step-4-lowering)),
-the `parseHtmlSpecialContent` raw-text `closeTag`
-regular expression built at run time from a tag name and `console.error` in the default error
-reporter.
+- A dictionary created by `Object.create(proto)` of another (xmldom's namespace maps,
+  `currentNSMap = Object.create(currentNSMap)`) is a handle holding its prototype: a read
+  (`d[k]`, `d.k`) walks the chain with own-key tests, writes and `delete` change the
+  dictionary's own entries, own-key tests see only them, a prototype's later entries show
+  through, and `for (k in d)` lists the own keys, then each prototype's keys not yet seen (V8's
+  order). An argument that may be `undefined` throws JavaScript's TypeError (catchable); an
+  update of an entry (`d[k]++`, `d[k] += x`) and `k in d` fail closed.
+
+The lowered `sax.js` now type-checks. The first remaining blocker is in the Rust lane: the
+`parseUtils` record of closures, whose `getMatch(args)` takes the grammar's regular expressions
+(`p.getMatch(g.Comment)`) as a parameter, a `RegExp` value. After it come the grammar's `reg`
+reading `arguments` (`Array.prototype.slice.call(arguments)`; its `this` lowers, see
+[Step 4](#step-4-lowering)) for the calls that do not fold, the `parseHtmlSpecialContent`
+raw-text `closeTag` regular expression built at run time from a tag name and `console.error`
+in the default error reporter.
 
 ## Constructs added for xmldom
 

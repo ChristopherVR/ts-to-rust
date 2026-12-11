@@ -9,7 +9,7 @@
 import { dirname, relative } from 'node:path';
 import ts from 'typescript';
 import { JsError, jsFail, ownersOf, strip, SymbolMap } from './js-model.mjs';
-import { arrayPrototypeCall } from './infer.mjs';
+import { arrayPrototypeCall, isObjectCreate, isObjectCreateNull } from './infer.mjs';
 import { JsFunction } from './js-eval.mjs';
 
 const K = ts.SyntaxKind;
@@ -608,11 +608,50 @@ export function emitPackage(model, types, rootNames, { errors, memberNames, extr
       const items = types.wrapperItems(wrapper, classRef);
       if (items.error) jsFail(wrapper.module.source, `cannot infer the type of a shared ${wrapper.array ? 'array' : 'dictionary'}: ${items.error}`);
       file.map.push({ at: file.text.length, origin: wrapper.module.source.getStart?.() ?? 0, mapped: false });
-      file.text += `export class ${wrapper.name} {
+      if (wrapper.inherits) {
+        // A dictionary with a prototype (`Object.create(proto)`): reads walk the chain with
+        // own-key tests, and `for...in` lists own keys, then each prototype's keys not yet
+        // seen (V8's order).
+        const name = wrapper.name;
+        file.text += `export class ${name} {
+  items: ${items.text};
+  parent: ${name} | null;
+  constructor(items: ${items.text}, parent: ${name} | null) {
+    this.items = items;
+    this.parent = parent;
+  }
+  get(key: string): ${items.entry} {
+    let current: ${name} | null = this;
+    while (current !== null) {
+      if (Object.prototype.hasOwnProperty.call(current.items, key)) return current.items[key];
+      current = current.parent;
+    }
+    return undefined;
+  }
+  keys(): string[] {
+    const seen: string[] = [];
+    let current: ${name} | null = this;
+    while (current !== null) {
+      for (const key in current.items) {
+        if (!seen.includes(key)) seen.push(key);
+      }
+      current = current.parent;
+    }
+    return seen;
+  }
+  static proto(parent: ${name} | null | undefined): ${name} | null {
+    if (parent === undefined) throw new TypeError('Object prototype may only be an Object or null: undefined');
+    return parent;
+  }
+}
+`;
+      } else {
+        file.text += `export class ${wrapper.name} {
   items: ${items.text};
   constructor(items: ${items.text}) { this.items = items; }
 }
 `;
+      }
     }
   }
   for (const helper of arrayLikeHelpers.values()) {
@@ -1750,13 +1789,52 @@ export function emitPackage(model, types, rootNames, { errors, memberNames, extr
         const wrapper = types.sharedAllocation(node, env.s);
         if (wrapper) {
           classRef(wrapper);
-          edits.push({ pos: node.getStart(source), end: node.getStart(source), text: `new ${env.wrapper ? env.wrapper(wrapper) : classRef(wrapper)}(` });
-          edits.push({ pos: node.end, end: node.end, text: ')', after: true });
+          const name = env.wrapper ? env.wrapper(wrapper) : classRef(wrapper);
+          if (wrapper.inherits && isObjectCreate(node) && !isObjectCreateNull(node)) {
+            // `Object.create(proto)`: an empty dictionary whose prototype is `proto`.
+            const proto = node.arguments[0];
+            const check = types.createsFromUndefined(node, env.s);
+            edits.push({ pos: node.getStart(source), end: proto.getStart(source), text: `new ${name}(Object.create(null), ${check ? name + '.proto(' : ''}` });
+            edits.push({ pos: proto.end, end: node.end, text: check ? '))' : ')' });
+          } else {
+            edits.push({ pos: node.getStart(source), end: node.getStart(source), text: `new ${name}(` });
+            edits.push({ pos: node.end, end: node.end, text: wrapper.inherits ? ', null)' : ')', after: true });
+          }
         }
       }
       if (ts.isExpression(node) && !(ts.isParenthesizedExpression(node.parent) || ts.isAsExpression(node.parent)
           || ts.isNonNullExpression(node.parent)) && types.sharedUse(node, env.s)) {
-        edits.push({ pos: node.end, end: node.end, text: '.items', after: true });
+        const wrapper = types.sharedUse(node, env.s);
+        const parent = node.parent;
+        const read = (ts.isElementAccessExpression(parent) || ts.isPropertyAccessExpression(parent)) && parent.expression === node
+          && !isAssignmentTarget(parent) && !(ts.isDeleteExpression(parent.parent) && strip(parent.parent.expression) === parent);
+        let target = parent;
+        while (ts.isParenthesizedExpression(target.parent)) target = target.parent;
+        const updated = (ts.isPrefixUnaryExpression(target.parent) || ts.isPostfixUnaryExpression(target.parent))
+            && (target.parent.operator === K.PlusPlusToken || target.parent.operator === K.MinusMinusToken)
+          || ts.isBinaryExpression(target.parent) && target.parent.left === target
+            && target.parent.operatorToken.kind >= K.FirstCompoundAssignment && target.parent.operatorToken.kind <= K.LastCompoundAssignment;
+        if (wrapper.inherits && parent.expression === node && updated) {
+          // Reads through the chain, writes an own entry.
+          jsFail(parent, 'an update of an entry of a dictionary with a prototype (Object.create) is unsupported');
+        }
+        if (wrapper.inherits && read) {
+          // A read of a dictionary with a prototype walks the chain: `d.get(k)`.
+          if (ts.isElementAccessExpression(parent)) {
+            edits.push({ pos: node.end, end: parent.argumentExpression.getStart(source), text: '.get(' });
+            edits.push({ pos: parent.argumentExpression.end, end: parent.end, text: ')' });
+          } else {
+            edits.push({ pos: node.end, end: parent.end, text: `.get(${JSON.stringify(parent.name.text)})` });
+          }
+        } else if (wrapper.inherits && ts.isForInStatement(parent) && parent.expression === node) {
+          // `for (k in d)` also lists inherited keys: `for (k of d.keys())`.
+          edits.push({ pos: parent.initializer.end, end: node.getStart(source), text: ' of ' });
+          edits.push({ pos: node.end, end: node.end, text: '.keys()', after: true });
+        } else if (wrapper.inherits && ts.isBinaryExpression(parent) && parent.operatorToken.kind === K.InKeyword) {
+          jsFail(parent, '`in` of a dictionary with a prototype (Object.create) is unsupported');
+        } else {
+          edits.push({ pos: node.end, end: node.end, text: '.items', after: true });
+        }
       }
       // `a = d[k] = v;` storing into a dictionary: `d[k] = v; a = d[k];`. Reading the entry back
       // gives the value just written (a dictionary has no accessors), and the receiver and key
