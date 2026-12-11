@@ -14,9 +14,9 @@ node bin/ts-to-rust.mjs --project tsconfig.browser.json --allow-package @example
 
 ## Wildcards and CommonJS
 
-Both `exports` and `imports` support single-wildcard keys, such as `"./features/*"` and `"#internal/*.js"`. Exact keys win. If patterns overlap, the longest prefix wins, followed by the longest pattern. A winning `null` blocks the request without falling back. Capture substitution may span directories, but the resulting file must stay in the same package scope and exactly match the checker’s source.
+Both `exports` and `imports` support single-wildcard keys, such as `"./features/*"` and `"#internal/*.js"`. Exact keys win. If patterns overlap, the longest prefix wins, followed by the longest pattern. A winning `null` blocks the request without falling back. Capture substitution may span directories, but the resulting file must stay in the same package scope and exactly match the checkerâ€™s source.
 
-Use `import name = require("…")` for static CommonJS TypeScript dependencies and `.cjs` specifiers for relative imports of `.cts` files. Those files can expose named scalar values and functions, or use `export =` with one local immutable scalar or named scalar function. A root entry using `export =` exposes that declaration under its local name in Rust.
+Use `import name = require("â€¦")` for static CommonJS TypeScript dependencies and `.cjs` specifiers for relative imports of `.cts` files. Those files can expose named scalar values and functions, or use `export =` with one local immutable scalar or named scalar function. A root entry using `export =` exposes that declaration under its local name in Rust.
 
 For a bundler project with package maps, set `module` to `Preserve` and `moduleResolution` to `Bundler`. A static require uses the `require` condition, and the map must point at a checked `.cts` source, not a JavaScript implementation or declaration. Explicit require of local `.cts` sources is also tested under NodeNext. If an actual relative `.cjs` in an allowlisted package shadows the inferred `.cts` file, conversion stops.
 
@@ -30,6 +30,12 @@ The standalone Rust graph resolver keeps legacy `package.json` `browser` remappi
 type-only resolution. Type edges follow normal declaration entries and active export-map
 conditions; a `browser` condition in an `exports` map is distinct from the legacy `browser`
 field. Legacy packages can supply declarations through either the `typings` or `types` field.
+When export maps are inactive, the native graph can also read `typesVersions` for type-only
+edges. It uses the compiler's pinned TypeScript checker version, the first matching range,
+the most specific matching path, and ordered candidate targets. An active export map still
+takes precedence, and a declaration remap does not select a runtime implementation.
+Supported ranges use stable versions, partial versions and wildcards, comparator sets,
+hyphen ranges, tilde/caret ranges, and disjunctions. Unmodeled version syntax fails closed.
 When a type-only dependency has no source target in the primary package, or the package is
 absent, the resolver can use the installed `@types` companion for the same subpath. Invalid
 metadata and blocked export subpaths still stop resolution. A declaration companion never

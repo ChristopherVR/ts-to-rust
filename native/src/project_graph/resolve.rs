@@ -1,5 +1,6 @@
 use super::config::{self, Config, Mode};
 use super::syntax::Kind;
+use super::types_versions::{declaration_mapping, version_paths};
 use super::{Result, read};
 use serde_json::{Map, Value};
 use std::collections::BTreeMap;
@@ -186,16 +187,51 @@ impl<'a> Resolver<'a> {
                 config.allow_js,
             );
         }
-        if manifest.get("typesVersions").is_some() {
-            return Err("typesVersions package mapping is not supported".into());
+        let declaration_entry = manifest
+            .get("typings")
+            .and_then(Value::as_str)
+            .or_else(|| manifest.get("types").and_then(Value::as_str))
+            .unwrap_or("index.d.ts");
+        if selection.type_only
+            && let Some(versions) = manifest.get("typesVersions")
+            && let Some(paths) = version_paths(versions)?
+        {
+            let key = if subpath == "." {
+                declaration_entry.trim_start_matches("./")
+            } else {
+                subpath.trim_start_matches("./")
+            };
+            if let Some((targets, star)) = declaration_mapping(paths, key) {
+                for target in targets
+                    .as_array()
+                    .ok_or("typesVersions target must be an array")?
+                {
+                    let target = target
+                        .as_str()
+                        .ok_or("typesVersions target must be a string")?
+                        .replace('*', star);
+                    let relative = Path::new(target.trim_start_matches("./"));
+                    if relative.as_os_str().is_empty()
+                        || relative.components().any(
+                            |part| !matches!(part, Component::Normal(segment) if segment != "node_modules"),
+                        )
+                        || target.contains(['\\', ':', '%', '*'])
+                    {
+                        return Err("invalid typesVersions target".into());
+                    }
+                    match self.probe(&scope.join(relative), config.allow_js, true, true) {
+                        Ok(path) if path.starts_with(scope) => return Ok(path),
+                        Ok(_) => return Err("typesVersions target escapes package scope".into()),
+                        Err(error) if error == NO_SOURCE_TARGET => continue,
+                        Err(error) => return Err(error),
+                    }
+                }
+                return Err(NO_SOURCE_TARGET.into());
+            }
         }
         if subpath == "." {
             let target = if selection.type_only {
-                manifest
-                    .get("typings")
-                    .and_then(Value::as_str)
-                    .or_else(|| manifest.get("types").and_then(Value::as_str))
-                    .unwrap_or("index.d.ts")
+                declaration_entry
             } else {
                 manifest
                     .get("main")

@@ -3308,3 +3308,92 @@ fn declared_package_exports_do_not_hide_the_selected_runtime_artifact() {
             .any(|edge| edge["kind"] == "type" && edge["to"] == "node_modules/dual/out.d.mts")
     );
 }
+
+#[test]
+fn types_versions_resolves_first_matching_declaration_and_keeps_runtime_artifacts() {
+    let fixture = Fixture::create(&[
+        (
+            "tsconfig.json",
+            r#"{"files":["src/index.ts"],"compilerOptions":{"moduleResolution":"Bundler","allowJs":true}}"#,
+        ),
+        (
+            "src/index.ts",
+            r#"import type { Typing } from "pkg"; import type { Branch } from "pkg/sub"; import type { Tied } from "pkg/tie-long"; import { value } from "pkg"; import type { Api } from "exported"; export type Result = [Typing, Branch, Api, Tied]; export const data = value;"#,
+        ),
+        (
+            "node_modules/pkg/package.json",
+            r#"{"types":"./lib/legacy.d.ts","main":"./runtime.js","typesVersions":{"<=5.7":{"*":["old.d.ts"]},">=4.1":{"lib/legacy.d.ts":["missing.d.ts","modern.d.ts"],"tie-*":["first/*"],"tie-*long":["second/*"],"*":["wild/*"]},"*":{"*":["old.d.ts"]}}}"#,
+        ),
+        (
+            "node_modules/pkg/lib/legacy.d.ts",
+            "export type Typing = 1;",
+        ),
+        ("node_modules/pkg/old.d.ts", "export type Typing = 2;"),
+        ("node_modules/pkg/modern.d.ts", "export type Typing = 3;"),
+        ("node_modules/pkg/wild/sub.d.ts", "export type Branch = 4;"),
+        ("node_modules/pkg/first/long.d.ts", "export type Tied = 8;"),
+        (
+            "node_modules/pkg/second/index.d.ts",
+            "export type Tied = 9;",
+        ),
+        ("node_modules/pkg/runtime.js", "export const value = 5;"),
+        (
+            "node_modules/exported/package.json",
+            r#"{"exports":{".":{"types":"./selected.d.ts"}},"typesVersions":{"*":{"*":["wrong.d.ts"]}}}"#,
+        ),
+        (
+            "node_modules/exported/selected.d.ts",
+            "export type Api = 6;",
+        ),
+        ("node_modules/exported/wrong.d.ts", "export type Api = 7;"),
+    ]);
+    let (report, _) = fixture.graph("tsconfig.json", 0);
+    let edges = report["dependencies"].as_array().unwrap();
+    for (specifier, destination) in [
+        ("pkg", "node_modules/pkg/modern.d.ts"),
+        ("pkg", "node_modules/pkg/runtime.js"),
+        ("pkg/sub", "node_modules/pkg/wild/sub.d.ts"),
+        ("pkg/tie-long", "node_modules/pkg/first/long.d.ts"),
+        ("exported", "node_modules/exported/selected.d.ts"),
+    ] {
+        assert!(
+            edges
+                .iter()
+                .any(|e| e["specifier"] == specifier && e["to"] == destination),
+            "{destination}: {edges:?}"
+        );
+    }
+}
+
+#[test]
+fn types_versions_no_matching_range_uses_types_and_blocks_missing_mapped_files() {
+    let fixture = Fixture::create(&[
+        (
+            "tsconfig.json",
+            r#"{"files":["src/index.ts"],"compilerOptions":{"moduleResolution":"Bundler"}}"#,
+        ),
+        (
+            "src/index.ts",
+            r#"import type { Plain } from "plain"; import type { Lost } from "lost"; export type Result = [Plain, Lost];"#,
+        ),
+        (
+            "node_modules/plain/package.json",
+            r#"{"types":"index.d.ts","typesVersions":{"<=5.7":{"*":["old/*"]}}}"#,
+        ),
+        ("node_modules/plain/index.d.ts", "export type Plain = 1;"),
+        (
+            "node_modules/lost/package.json",
+            r#"{"types":"index.d.ts","typesVersions":{"*":{"*":["missing/*"]},">=4.1":{"*":["index.d.ts"]}}}"#,
+        ),
+        ("node_modules/lost/index.d.ts", "export type Lost = 2;"),
+    ]);
+    let (report, _) = fixture.graph("tsconfig.json", 1);
+    assert_eq!(
+        edge(&report, "src/index.ts", "plain")["to"],
+        "node_modules/plain/index.d.ts"
+    );
+    assert_eq!(
+        edge(&report, "src/index.ts", "lost")["status"],
+        "unresolved"
+    );
+}

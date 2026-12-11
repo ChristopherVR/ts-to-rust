@@ -2,6 +2,7 @@ mod config;
 mod resolve;
 pub mod scalar;
 mod syntax;
+mod types_versions;
 
 #[cfg(test)]
 mod limits_tests;
