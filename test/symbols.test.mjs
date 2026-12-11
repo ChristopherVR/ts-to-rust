@@ -19,7 +19,7 @@ export function descriptions(): string {
 export function identity(): string {
   const a = tag('same');
   const b = tag('same');
-  const c: symbol | undefined = b === a ? undefined : a;
+  const c: symbol | undefined = a;
   return [a === b, a === a, c === a, c === undefined, EOF === EOF, Symbol.for('app.shared') === SHARED, Symbol.for('other') === SHARED]
     .map(x => String(x)).join(',');
 }

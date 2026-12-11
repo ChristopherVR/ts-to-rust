@@ -24439,7 +24439,8 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
         return { kind: "let", name: local2.name, type: local2.type, mutable: pushed || reassignable, value: expr.ir };
       }
       const declared = valueType(checker.getTypeAtLocation(decl.name));
-      const type = decl.type || expr.type === "undefined" || mutable && declared && definedOf(declared) === expr.type ? declared : expr.type;
+      const narrowed = declared && definedOf(declared) === expr.type && typescript_default.isIdentifier(decl.name) && (!mutable || !reassigned(decl.name));
+      const type = !narrowed && (decl.type || expr.type === "undefined" || mutable && declared && definedOf(declared) === expr.type) ? declared : expr.type;
       if (!type) fail2(decl, "unsupported local type: " + typeName(checker.getTypeAtLocation(decl.name)));
       if (hasFn(type)) {
         if (mutable || !fnOf(definedOf(type) ?? type)) fail2(decl, "a function value local must be a const holding one function");

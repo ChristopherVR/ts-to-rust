@@ -207,7 +207,6 @@ export async function collected(): Promise<string> {
   const kept = new Node('k');
   registry.register(kept, 'k');
   node = undefined;
-  log.put('cleared ' + String(node === undefined));
   log.put('same job ' + (ref.deref()?.name ?? 'gone'));
   await 0;
   log.put('next job ' + (ref.deref()?.name ?? 'gone'));
@@ -231,7 +230,7 @@ test('collection timing is defined for compiled code', async t => {
   const executable = join(root, process.platform === 'win32' ? 'main.exe' : 'main');
   success(run('clippy-driver', ['--edition=2024', '-Dwarnings', 'main.rs', '-o', executable]));
   assert.equal(success(run(executable, [])),
-    'cleared true; same job n; next job n; cleanup n; after a task gone k;');
+    'same job n; next job n; cleanup n; after a task gone k;');
 });
 
 test('weak collections outside the exact subset fail at conversion', async t => {

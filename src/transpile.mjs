@@ -8721,7 +8721,12 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
         return { kind: 'let', name: local.name, type: local.type, mutable: pushed || reassignable, value: expr.ir };
       }
       const declared = valueType(checker.getTypeAtLocation(decl.name));
-      const type = decl.type || expr.type === 'undefined' || mutable && declared && definedOf(declared) === expr.type
+      // A `const` (or a `let` nothing assigns again) annotated optional but given a defined value
+      // is that value: TypeScript narrows every read of it to the defined type, and the optional
+      // would only be unwrapped again.
+      const narrowed = declared && definedOf(declared) === expr.type && ts.isIdentifier(decl.name)
+        && (!mutable || !reassigned(decl.name));
+      const type = !narrowed && (decl.type || expr.type === 'undefined' || mutable && declared && definedOf(declared) === expr.type)
         ? declared : expr.type;
       if (!type) fail(decl, 'unsupported local type: ' + typeName(checker.getTypeAtLocation(decl.name)));
       if (hasFn(type)) {

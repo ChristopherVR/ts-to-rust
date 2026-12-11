@@ -1679,6 +1679,14 @@ impl<'m> Emitter<'m> {
                 if let Some(binary) = op.binary().filter(|binary| binary.is_bitwise()) {
                     let call = self.integer_call(binary, name, &expr);
                     self.line(depth, &format!("{name} = {call};"));
+                } else if *op == Assign::Set
+                    && matches!(value, Expr::Undefined { .. })
+                    && expr == "::core::option::Option::None"
+                    && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+                {
+                    // `x = undefined` drops the value now (a handle it held may be the last),
+                    // even when nothing reads `x` again: `take` is not a dead store to Rust.
+                    self.line(depth, &format!("{name}.take();"));
                 } else {
                     self.line(depth, &format!("{name} {op} {expr};"));
                 }
