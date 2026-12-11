@@ -1,0 +1,26 @@
+import { readFileSync } from 'node:fs';
+import { test } from 'node:test';
+import { compareStrings, rejects } from './support/compare.mjs';
+
+// `const w = o.subarray(a, b)` written through while its owned source `o` is not used is a copy of
+// the window written back into `o` after `w`'s last use: nothing can tell it from a view.
+test('writable windows of owned bytes match JavaScript', async t => {
+  await compareStrings(t, readFileSync(new URL('./fixtures/writable-windows.ts', import.meta.url), 'utf8'), ['main']);
+});
+
+// Where the source is used while the window is, a copy would differ from a view.
+test('writable windows whose source is used meanwhile fail at conversion', async t => {
+  await rejects(t, [
+    ['the source read', `export function f(): number {
+  const o = new Uint8Array(4); const w = o.subarray(1); w[0] = 5; const x = o[1] ?? 0; w[1] = 6; return x;
+}`, /./u],
+    ['the window kept', `export function f(): Uint8Array[] {
+  const o = new Uint8Array(4); const w = o.subarray(1); w[0] = 5; return [w];
+}`, /./u],
+    ['a continue skipping the write back', `export function f(): number {
+  const o = new Uint8Array(4);
+  for (let i = 0; i < 2; i++) { const w = o.subarray(i); w[0] = i; if (i) continue; w[1] = 1; }
+  return o[0] ?? 0;
+}`, /./u],
+  ]);
+});

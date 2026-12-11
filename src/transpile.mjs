@@ -6863,12 +6863,186 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
   // is unreachable (a decided typeof test can make it so) and may be mistyped for this instance.
   function lowerList(statements, locals, result, inLoop) {
     const lowered = [];
-    for (const statement of statements) {
-      const ir = statementsIr(statement, locals, result, inLoop);
+    // Writable windows open in this list: the copy each writes back after its last use.
+    const windows = [];
+    for (const [index, statement] of statements.entries()) {
+      const window = writableWindow(statements, index, locals);
+      const ir = window ? openWindow(window, locals) : statementsIr(statement, locals, result, inLoop);
+      if (window) windows.push(window);
       lowered.push(...ir);
-      if (ir.some(item => ['return', 'throw', 'throwobject', 'rethrow', 'break', 'continue'].includes(item.kind))) break;
+      const exits = ir.some(item => ['return', 'throw', 'throwobject', 'rethrow', 'break', 'continue'].includes(item.kind));
+      if (exits) break;
+      for (const open of windows.filter(item => item.last === index)) lowered.push(closeWindow(open, locals));
     }
     return lowered;
+  }
+
+  // `const w = o.subarray(a, b)` written through (`w[i] = v`, `w.set(...)`, passed to a function
+  // that changes it) while `o`, an owned local, is not used: `w` is a copy of the window, written
+  // back into `o` after its last use. Nothing can tell the copy from a view: `o` is not read,
+  // written or captured while `w` is in use, `w` does not escape (it is not stored, returned,
+  // viewed again or captured), and no break, continue or caught throw skips the write back.
+  function writableWindow(statements, index, locals) {
+    const statement = statements[index];
+    if (!ts.isVariableStatement(statement) || statement.declarationList.declarations.length !== 1
+        || !(statement.declarationList.flags & ts.NodeFlags.Const)) return undefined;
+    const [decl] = statement.declarationList.declarations;
+    const init = decl.initializer && stripParens(decl.initializer);
+    if (!ts.isIdentifier(decl.name) || decl.type || !init || !ts.isCallExpression(init) || q(init)
+        || !ts.isPropertyAccessExpression(init.expression) || q(init.expression) || init.expression.name.text !== 'subarray'
+        || init.arguments.length > 2 || init.arguments.some(ts.isSpreadElement)) return undefined;
+    const source = stripParens(init.expression.expression);
+    if (!ts.isIdentifier(source)) return undefined;
+    const sourceSymbol = checker.getSymbolAtLocation(source);
+    const sourceLocal = locals.get(sourceSymbol);
+    // A local the function owns: a return or a throw that skips the write back leaves nothing
+    // that could read `o` (a parameter's bytes would outlive the call).
+    if (sourceLocal?.type !== 'typed<u8>' || sourceLocal.cell || sourceLocal.viewOf || sourceLocal.parameter) return undefined;
+    const symbol = checker.getSymbolAtLocation(decl.name);
+    const owner = enclosingFunctionOf(statement);
+    let last = -1;
+    let written = false;
+    let ok = true;
+    const rest = statements.slice(index + 1);
+    rest.forEach((later, offset) => {
+      (function scan(node, nested) {
+        if (!ok) return;
+        if (ts.isIdentifier(node)) {
+          const at = checker.getSymbolAtLocation(node);
+          if (at === symbol) {
+            if (nested) ok = false;
+            last = offset;
+            const use = windowUse(node);
+            if (use === 'escape') ok = false;
+            if (use === 'write') written = true;
+          }
+        }
+        const inner = nested || ts.isFunctionLike(node) && node !== later;
+        ts.forEachChild(node, child => scan(child, inner));
+      })(later, false);
+    });
+    if (!ok || !written || last < 0) return undefined;
+    // `o` is not used from the window's start through its last use, nor anywhere in a function
+    // that could run meanwhile.
+    const range = rest.slice(0, last + 1);
+    const usesSource = node => {
+      let found = false;
+      (function scan(child) {
+        if (found) return;
+        if (ts.isIdentifier(child) && checker.getSymbolAtLocation(child) === sourceSymbol) found = true;
+        ts.forEachChild(child, scan);
+      })(node);
+      return found;
+    };
+    if (range.some(usesSource)) return undefined;
+    let captured = false;
+    (function scan(node, nested) {
+      if (captured) return;
+      if (nested && ts.isIdentifier(node) && checker.getSymbolAtLocation(node) === sourceSymbol) captured = true;
+      ts.forEachChild(node, child => scan(child, nested || ts.isFunctionLike(child)));
+    })(owner, false);
+    if (captured) return undefined;
+    // No jump leaves the range before the write back, and no catch in this function sees a throw.
+    let jumps = false;
+    for (const node of range) {
+      (function scan(child, loops) {
+        if (jumps) return;
+        if ((ts.isBreakStatement(child) || ts.isContinueStatement(child)) && (child.label || !loops)) jumps = true;
+        if (ts.isFunctionLike(child)) return;
+        const inner = loops || ts.isIterationStatement(child, false) || ts.isSwitchStatement(child) && ts.isBreakStatement(child);
+        ts.forEachChild(child, grand => scan(grand, inner || ts.isIterationStatement(child, false)
+          || ts.isSwitchStatement(child)));
+      })(node, false);
+    }
+    for (let at = statement.parent; at && at !== owner; at = at.parent) {
+      if (ts.isTryStatement(at.parent) && at.parent.tryBlock === at) return undefined;
+    }
+    if (jumps) return undefined;
+    return { decl, init, source, sourceLocal, last: index + 1 + last };
+  }
+
+  // How a writable window's name is used.
+  function windowUse(node) {
+    let child = node;
+    let parent = node.parent;
+    while (ts.isParenthesizedExpression(parent) || ts.isNonNullExpression(parent)) {
+      child = parent;
+      parent = parent.parent;
+    }
+    if (ts.isElementAccessExpression(parent) && parent.expression === child) {
+      const outer = parent.parent;
+      const assigned = ts.isBinaryExpression(outer) && outer.left === parent
+        && outer.operatorToken.kind >= K.FirstAssignment && outer.operatorToken.kind <= K.LastAssignment;
+      const stepped = (ts.isPrefixUnaryExpression(outer) || ts.isPostfixUnaryExpression(outer))
+        && (outer.operator === K.PlusPlusToken || outer.operator === K.MinusMinusToken);
+      return assigned || stepped ? 'write' : 'read';
+    }
+    if (ts.isPropertyAccessExpression(parent) && parent.expression === child) {
+      const name = parent.name.text;
+      const call = ts.isCallExpression(parent.parent) && parent.parent.expression === parent;
+      if (call && ['set', 'fill', 'copyWithin', 'sort', 'reverse'].includes(name)) return 'write';
+      if (name === 'length' || name === 'byteLength') return 'read';
+      if (call && ['slice', 'indexOf', 'lastIndexOf', 'includes', 'join', 'at'].includes(name)) return 'read';
+      return 'escape';
+    }
+    // An argument: a function that changes its parameter writes through the window; a built-in
+    // reads it (except those that fill their argument).
+    if (ts.isCallExpression(parent) && parent.arguments.includes(child)) {
+      const position = parent.arguments.indexOf(child);
+      const declaration = checker.getResolvedSignature(parent)?.declaration;
+      if (declaration && isDefaultLibrary(declaration.getSourceFile())) {
+        const name = ts.isPropertyAccessExpression(parent.expression) ? parent.expression.name.text : '';
+        return ['getRandomValues', 'encodeInto'].includes(name) ? 'write' : 'read';
+      }
+      if (declaration && mutatedParams.has(declaration)) return mutatedParams.get(declaration).has(position) ? 'write' : 'read';
+      const signature = fnOf(valueType(typeAt(parent.expression)) ?? '');
+      if (signature) return signature.params[position]?.startsWith('mut<') ? 'write' : 'read';
+      return 'escape';
+    }
+    if (ts.isForOfStatement(parent) && parent.expression === child || ts.isSpreadElement(parent)) return 'read';
+    return 'escape';
+  }
+
+  function enclosingFunctionOf(node) {
+    for (let at = node.parent; at; at = at.parent) if (ts.isFunctionLike(at) || ts.isSourceFile(at)) return at;
+    return node.getSourceFile();
+  }
+
+  // The window's copy: its bounds evaluated once, `w` an owned copy of `o`'s window, and the
+  // start of the window kept for the write back.
+  let windowCount = 0;
+  function openWindow(window, locals) {
+    const { decl, init, sourceLocal } = window;
+    const n = ++windowCount;
+    const statements = [];
+    const bound = (node, label) => {
+      const value = expression(node, locals);
+      if (value.type !== 'f64') fail(node, 'Uint8Array.subarray requires numeric arguments');
+      const name = `__tsr_window_${label}_${n}`;
+      statements.push({ kind: 'let', name, type: 'f64', mutable: false, value: value.ir });
+      locals.set(Symbol(name), { name, type: 'f64', mutable: false });
+      return { kind: 'variable', name };
+    };
+    const args = init.arguments.map((arg, index) => bound(arg, index ? 'end' : 'begin'));
+    const bytes = { kind: 'byteview', input: { kind: 'variable', name: sourceLocal.name } };
+    const start = `__tsr_window_start_${n}`;
+    // The start subarray resolves (a negative begin counts from the end, both are clamped).
+    statements.push({ kind: 'let', name: start, type: 'f64', mutable: false, value: { kind: 'binary', op: '-',
+      left: { kind: 'bytelength', input: bytes },
+      right: { kind: 'bytelength', input: { kind: 'bytesubarray', input: bytes, args: args.slice(0, 1) } } } });
+    locals.set(Symbol(start), { name: start, type: 'f64', mutable: false });
+    const local = bindLocal(decl.name, { type: 'typed<u8>', mutable: true }, locals);
+    statements.push({ kind: 'let', name: local.name, type: 'typed<u8>', mutable: true,
+      value: { kind: 'typednew', type: 'typed<u8>', source: { kind: 'bytesubarray', input: bytes, args } } });
+    window.start = start;
+    window.local = local;
+    return statements;
+  }
+
+  function closeWindow(window) {
+    return { kind: 'typedcopy', name: window.sourceLocal.name,
+      source: { kind: 'byteview', input: { kind: 'variable', name: window.local.name } },
+      offset: { kind: 'variable', name: window.start } };
   }
 
   function statementsIr(node, locals, result, inLoop = false) {
@@ -9085,6 +9259,7 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
   }
 
   function scanPushed(root) {
+    const windows = [];
     (function scan(node) {
       if (ts.isCallExpression(node) && ts.isPropertyAccessExpression(node.expression)
           && ['push', 'sort', 'reverse', 'pop'].includes(node.expression.name.text) && ts.isIdentifier(node.expression.expression)) {
@@ -9111,8 +9286,17 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
           }
         });
       }
+      if (ts.isVariableDeclaration(node) && ts.isIdentifier(node.name) && node.initializer) {
+        // `const w = o.subarray(...)`: a writable window writes back into `o` (see writableWindow).
+        const init = stripParens(node.initializer);
+        if (ts.isCallExpression(init) && ts.isPropertyAccessExpression(init.expression) && init.expression.name.text === 'subarray'
+            && ts.isIdentifier(stripParens(init.expression.expression))) {
+          windows.push([checker.getSymbolAtLocation(node.name), checker.getSymbolAtLocation(stripParens(init.expression.expression))]);
+        }
+      }
       ts.forEachChild(node, scan);
     })(root);
+    for (const [view, source] of windows) if (view && source && pushedArrays.has(view)) pushedArrays.add(source);
   }
 
   function emitStatic(field) {
@@ -9315,34 +9499,7 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
     currentFunction = implementation;
     pushedArrays = new Set();
     closureRegions = [];
-    (function scan(node) {
-      if (ts.isCallExpression(node) && ts.isPropertyAccessExpression(node.expression)
-          && ['push', 'sort', 'reverse', 'pop'].includes(node.expression.name.text) && ts.isIdentifier(node.expression.expression)) {
-        const symbol = checker.getSymbolAtLocation(node.expression.expression);
-        if (symbol) pushedArrays.add(symbol);
-      }
-      if (ts.isBinaryExpression(node) && node.operatorToken.kind === K.EqualsToken
-          && (ts.isElementAccessExpression(node.left) || ts.isPropertyAccessExpression(node.left))
-          && ts.isIdentifier(node.left.expression)) {
-        const symbol = checker.getSymbolAtLocation(node.left.expression);
-        if (symbol) pushedArrays.add(symbol);
-      }
-      if (changesMap(node)) {
-        const symbol = checker.getSymbolAtLocation(changedMap(node));
-        if (symbol) pushedArrays.add(symbol);
-      }
-      for (const symbol of changedLocals(node)) pushedArrays.add(symbol);
-      if (ts.isCallExpression(node)) {
-        const calleeMutated = changedArguments(node);
-        node.arguments.forEach((arg, index) => {
-          if (calleeMutated.has(index) && ts.isIdentifier(arg)) {
-            const symbol = checker.getSymbolAtLocation(byteAlias(arg) ?? arg);
-            if (symbol) pushedArrays.add(symbol);
-          }
-        });
-      }
-      ts.forEachChild(node, scan);
-    })(implementation);
+    scanPushed(implementation);
     const params = implementation.parameters.map((param, index) => {
       if (fn.defaults[index]) {
         const type = definedOf(fn.params[index]);

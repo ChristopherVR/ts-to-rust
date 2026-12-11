@@ -49,6 +49,15 @@ A view (`bytes.subarray(...)`, or one of a whole `ArrayBuffer`) shares its sourc
 
 If a write may reach a stored view's bytes, conversion fails with "the program may write them". Store a `slice` (a copy in JavaScript as well) instead.
 
+### Writable windows
+
+`const w = o.subarray(a, b)` of an owned local `o` can also be written through: element writes, `set` and `fill`, or passing `w` to a function that changes its parameter (fflate's deflate writes its output this way). `w` is then a copy of the window, and it is written back into `o` after `w`'s last use. Nothing can tell the copy from a view, because the compiler requires all of the following:
+- `o` is not read, written or captured by a closure from the window's start through its last use;
+- `w` is not stored, returned, viewed again or captured;
+- no `break`, `continue` or caught throw skips the write back.
+
+The start of the window is resolved as `subarray` resolves it, so negative bounds count from the end and bounds are clamped.
+
 ### `ArrayBuffer`
 
 An `ArrayBuffer` is its bytes: owned bytes (`Vec<u8>`) where a value keeps it (locals, results, fields), a borrowed read-only slice as a parameter, like a `Uint8Array`. Fixed-length buffers only: resizing, `transfer` and detaching are not supported.
