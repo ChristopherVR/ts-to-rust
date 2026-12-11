@@ -162,9 +162,11 @@ export function restCallbacks(): string {
 
 // Node's own util.inspect and stream code inside QuickJS, TextDecoder in other encodings and
 // streaming, process events, and timers set by a synchronous export (the loop starts lazily).
+// The last export registers 'beforeExit' and 'exit' listeners: Node runs them when the program
+// ends, after the last result is printed; the Rust program, when the run of that export ends.
 test('Node built-ins: util.inspect, stream, string_decoder, TextDecoder, process events', async t => {
   await matchesNode(t, ['node-kit'], ['node-kit'], `
-import { inspected, formatted, logObjects, decoded, processEvents, later, trace, streamed } from 'node-kit';
+import { inspected, formatted, logObjects, decoded, processEvents, later, trace, streamed, proxies, decodedStrings, atExit } from 'node-kit';
 
 export function inspect(): string {
   return inspected();
@@ -191,7 +193,17 @@ export function traced(): string {
 export async function streams(): Promise<string> {
   return await streamed();
 }
-`);
+export function inspectProxies(): string {
+  return proxies();
+}
+export function stringDecoder(): string {
+  return decodedStrings();
+}
+// Named to be the last export (the harness calls them in name order).
+export function zzExitEvents(): string {
+  return atExit();
+}
+`, undefined, { atExit: true });
 });
 
 // The order of next ticks, promise jobs of the package and of the program, immediates and

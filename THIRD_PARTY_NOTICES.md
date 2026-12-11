@@ -7,18 +7,16 @@ their own licenses, which are reproduced here. The output exception does not cha
 ## Code embedded in generated output (interop mode)
 
 A module generated with `--interop-package` embeds the following code in its `__tsr_js` runtime, so a
-program or library built from it contains it. The embedded files keep their license headers in the
-generated module; distribute this notice (or the license texts below) with such a program.
+program or library built from it contains it. Distribute this notice (or the license texts below)
+with such a program.
 
 | Code | Source in this repository | Version | License |
 |---|---|---|---|
 | Node.js `lib/internal/util/inspect.js` and `lib/internal/per_context/primordials.js` (unmodified) | `native/src/emitter/node/inspect.js`, `native/src/emitter/node/primordials.js` | Node.js 24.14.1 | MIT |
-| Node.js `lib/buffer.js` (Buffer's `util.inspect` form), the WHATWG encoding labels and single-byte decoding tables as Node.js resolves them, and Node.js error messages, transcribed into the shims | `native/src/emitter/interop_node.js` | Node.js 24.14.1 | MIT |
+| Node.js `lib/string_decoder.js` and `src/string_decoder.cc` (ported to JavaScript), `lib/buffer.js` (Buffer's `util.inspect` form), the WHATWG encoding labels and single-byte decoding tables as Node.js resolves them, and Node.js error messages, transcribed into the shims | `native/src/emitter/interop_node.js` | Node.js 24.14.1 | MIT |
 | `readable-stream` | `native/src/emitter/node/streams.js` | 4.8.0 | MIT |
-| `string_decoder` | `native/src/emitter/node/streams.js` | 1.3.0 | MIT |
 | `abort-controller` | `native/src/emitter/node/streams.js` | 3.0.0 | MIT |
 | `event-target-shim` | `native/src/emitter/node/streams.js` | 5.0.1 | MIT |
-| `safe-buffer` | `native/src/emitter/node/streams.js` | 5.2.1 | MIT |
 
 The packages a program selects with `--interop-package` (and their dependencies) are bundled into its
 output too; they keep their own licenses, which the program's author must honour.
@@ -79,57 +77,6 @@ IN THE SOFTWARE.
 
 The same license as Node.js, above (readable-stream is Node.js's stream code).
 
-### string_decoder
-
-```text
-Node.js is licensed for use as follows:
-
-"""
-Copyright Node.js contributors. All rights reserved.
-
-Permission is hereby granted, free of charge, to any person obtaining a copy
-of this software and associated documentation files (the "Software"), to
-deal in the Software without restriction, including without limitation the
-rights to use, copy, modify, merge, publish, distribute, sublicense, and/or
-sell copies of the Software, and to permit persons to whom the Software is
-furnished to do so, subject to the following conditions:
-
-The above copyright notice and this permission notice shall be included in
-all copies or substantial portions of the Software.
-
-THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
-IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
-FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
-AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
-LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING
-FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS
-IN THE SOFTWARE.
-"""
-
-This license applies to parts of Node.js originating from the
-https://github.com/joyent/node repository:
-
-"""
-Copyright Joyent, Inc. and other Node contributors. All rights reserved.
-Permission is hereby granted, free of charge, to any person obtaining a copy
-of this software and associated documentation files (the "Software"), to
-deal in the Software without restriction, including without limitation the
-rights to use, copy, modify, merge, publish, distribute, sublicense, and/or
-sell copies of the Software, and to permit persons to whom the Software is
-furnished to do so, subject to the following conditions:
-
-The above copyright notice and this permission notice shall be included in
-all copies or substantial portions of the Software.
-
-THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
-IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
-FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
-AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
-LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING
-FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS
-IN THE SOFTWARE.
-"""
-```
 
 ### abort-controller
 
@@ -183,31 +130,6 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 ```
 
-### safe-buffer
-
-```text
-The MIT License (MIT)
-
-Copyright (c) Feross Aboukhadijeh
-
-Permission is hereby granted, free of charge, to any person obtaining a copy
-of this software and associated documentation files (the "Software"), to deal
-in the Software without restriction, including without limitation the rights
-to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
-copies of the Software, and to permit persons to whom the Software is
-furnished to do so, subject to the following conditions:
-
-The above copyright notice and this permission notice shall be included in
-all copies or substantial portions of the Software.
-
-THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
-IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
-FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
-AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
-LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
-OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
-THE SOFTWARE.
-```
 
 ## Files in this repository only
 

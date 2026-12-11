@@ -405,6 +405,8 @@
       return target;
     },
   }, new Set(['types']));
+  let utilTypesMemo;
+  Object.defineProperty(util, 'types', { get: () => utilTypesMemo ??= utilTypes(), enumerable: true, configurable: true });
   Object.defineProperty(util, 'inspect', { get: () => inspector().inspect, enumerable: true, configurable: true });
 
   // ---- buffer -------------------------------------------------------------------------------
@@ -1230,11 +1232,154 @@
     }
     native.write(2, text + '\n');
   });
+  // The program's end ('beforeExit' and 'exit', with process.exitCode). The engine serves the
+  // program's later calls, so process._exiting is cleared again after 'exit'.
+  host.lifecycle = event => {
+    const code = process.exitCode ?? 0;
+    if (event === 'exit') {
+      process._exiting = true;
+      try {
+        process.emit('exit', code);
+      } finally {
+        process._exiting = false;
+      }
+    } else {
+      process.emit(event, code);
+    }
+  };
   host.uncaught = (error, origin) => process.emit('uncaughtException', error, origin);
   host.unhandledRejection = (reason, promise) => process.emit('unhandledRejection', reason, promise);
   Object.defineProperty(process, Symbol.toStringTag, { value: 'process', writable: false, enumerable: false, configurable: true });
 
-  // ---- stream and string_decoder: the readable-stream and string_decoder packages ----------
+  // ---- string_decoder: Node.js 24's (lib/string_decoder.js and src/string_decoder.cc, the
+  // native decoder written in JavaScript on Buffer#toString; MIT, see THIRD_PARTY_NOTICES.md) ---
+  const stringDecoder = (() => {
+  const kSize = 7; // 4 incomplete bytes, missing, buffered, encoding
+  const kMissing = 4, kBuffered = 5;
+  const state = Symbol('kNativeDecoder');
+  const make = (bytes, encoding) => Buffer.from(bytes.buffer, bytes.byteOffset, bytes.length).toString(encoding);
+  function StringDecoder(encoding) {
+    this.encoding = normalizeEncoding(encoding);
+    if (this.encoding === undefined) throw codeError(TypeError, 'ERR_UNKNOWN_ENCODING', 'Unknown encoding: ' + encoding);
+    this[state] = Buffer.alloc(kSize);
+  }
+  function decode(self, data) {
+    const s = self[state];
+    const enc = self.encoding;
+    if (enc !== 'utf8' && enc !== 'utf16le' && enc !== 'base64' && enc !== 'base64url') return make(data, enc);
+    let prepend;
+    let body;
+    let nread = data.length;
+    if (s[kMissing] > 0) {
+      if (enc === 'utf8') {
+        for (let i = 0; i < nread && i < s[kMissing]; ++i) {
+          if ((data[i] & 0xc0) !== 0x80) {
+            s[kMissing] = 0;
+            s.set(data.subarray(0, i), s[kBuffered]);
+            s[kBuffered] += i;
+            data = data.subarray(i);
+            nread -= i;
+            break;
+          }
+        }
+      }
+      const found = Math.min(nread, s[kMissing]);
+      s.set(data.subarray(0, found), s[kBuffered]);
+      data = data.subarray(found);
+      nread -= found;
+      s[kMissing] -= found;
+      s[kBuffered] += found;
+      if (s[kMissing] === 0) {
+        prepend = make(s.subarray(0, s[kBuffered]), enc);
+        s[kBuffered] = 0;
+      }
+    }
+    if (nread === 0) {
+      body = prepend ?? '';
+      prepend = undefined;
+    } else {
+      if (enc === 'utf8' && data[nread - 1] & 0x80) {
+        for (let i = nread - 1; ; --i) {
+          s[kBuffered]++;
+          if ((data[i] & 0xc0) === 0x80) {
+            if (s[kBuffered] >= 4 || i === 0) {
+              s[kBuffered] = 0;
+              break;
+            }
+          } else {
+            if ((data[i] & 0xe0) === 0xc0) s[kMissing] = 2;
+            else if ((data[i] & 0xf0) === 0xe0) s[kMissing] = 3;
+            else if ((data[i] & 0xf8) === 0xf0) s[kMissing] = 4;
+            else {
+              s[kBuffered] = 0;
+              break;
+            }
+            if (s[kBuffered] >= s[kMissing]) {
+              s[kMissing] = 0;
+              s[kBuffered] = 0;
+            }
+            s[kMissing] -= s[kBuffered];
+            break;
+          }
+        }
+      } else if (enc === 'utf16le') {
+        if (nread % 2 === 1) {
+          s[kBuffered] = 1;
+          s[kMissing] = 1;
+        } else if ((data[nread - 1] & 0xfc) === 0xd8) {
+          s[kBuffered] = 2;
+          s[kMissing] = 2;
+        }
+      } else if (enc === 'base64' || enc === 'base64url') {
+        s[kBuffered] = nread % 3;
+        if (s[kBuffered] > 0) s[kMissing] = 3 - s[kBuffered];
+      }
+      if (s[kBuffered] > 0) {
+        nread -= s[kBuffered];
+        s.set(data.subarray(nread, nread + s[kBuffered]), 0);
+      }
+      body = nread > 0 ? make(data.subarray(0, nread), enc) : '';
+    }
+    return prepend === undefined ? body : prepend + body;
+  }
+  function flush(self) {
+    const s = self[state];
+    const enc = self.encoding;
+    if (enc === 'utf16le' && s[kBuffered] % 2 === 1) {
+      s[kMissing]--;
+      s[kBuffered]--;
+    }
+    if (s[kBuffered] === 0) return '';
+    const ret = make(s.subarray(0, s[kBuffered]), enc);
+    s[kMissing] = 0;
+    s[kBuffered] = 0;
+    return ret;
+  }
+  StringDecoder.prototype.write = function write(buf) {
+    if (typeof buf === 'string') return buf;
+    if (!ArrayBuffer.isView(buf)) throw argType('buf', 'an instance of Buffer, TypedArray, or DataView', buf);
+    if (!this[state]) throw codeError(TypeError, 'ERR_INVALID_THIS', 'Value of "this" must be of type StringDecoder');
+    return decode(this, new Uint8Array(buf.buffer, buf.byteOffset, buf.byteLength));
+  };
+  StringDecoder.prototype.end = function end(buf) {
+    const ret = buf === undefined ? '' : this.write(buf);
+    if (this[state][kBuffered] > 0) return ret + flush(this);
+    return ret;
+  };
+  StringDecoder.prototype.text = function text(buf, offset) {
+    this[state][kMissing] = 0;
+    this[state][kBuffered] = 0;
+    return this.write(buf.slice(offset));
+  };
+  Object.defineProperties(StringDecoder.prototype, {
+    lastChar: { configurable: true, enumerable: true, get() { return this[state].subarray(0, 4); } },
+    lastNeed: { configurable: true, enumerable: true, get() { return this[state][kMissing]; } },
+    lastTotal: { configurable: true, enumerable: true, get() { return this[state][kBuffered] + this[state][kMissing]; } },
+  });
+    return { StringDecoder };
+  })();
+
+  // ---- stream: the readable-stream package ---------------------------------------------------
   // (Node.js's own stream code, published for use outside Node.js; node/streams.js is built by
   // scripts/bundle-node-streams.mjs), loaded on first use.
   function loadStreamPackages(require, module, exports) {
@@ -1244,7 +1389,8 @@
   const streams = () => {
     if (streamPackages === undefined) {
       const module = { exports: {} };
-      const shimmed = new Map([['buffer', bufferModule], ['events', EventEmitter], ['process', process], ['process/', process]]);
+      const shimmed = new Map([['buffer', bufferModule], ['events', EventEmitter], ['process', process], ['process/', process],
+        ['string_decoder/', stringDecoder]]);
       loadStreamPackages(name => shimmed.get(name), module, module.exports);
       streamPackages = module.exports;
     }
@@ -1254,7 +1400,7 @@
   const modules = new Map([
     ['events', () => EventEmitter], ['util', () => util], ['buffer', () => bufferModule], ['timers', () => timers],
     ['process', () => process], ['stream', () => streams().stream], ['stream/promises', () => streams().stream.promises],
-    ['string_decoder', () => streams().string_decoder],
+    ['string_decoder', () => stringDecoder],
   ]);
   host.nodeModule = name => modules.get(name)?.();
 
@@ -1528,21 +1674,10 @@
     }
   }
 
-  // ---- util.inspect: Node.js's lib/internal/util/inspect.js on Node.js's primordials --------
-  // The V8 and Node.js bindings it uses are written here in JavaScript. What JavaScript cannot
-  // see (a promise's state, the entries of a Map iterator or a WeakMap) fails closed.
-  function loadPrimordials(primordials, globalThis) {
-/*__TSR_NODE_PRIMORDIALS__*/
-  }
-  function loadInspect(primordials, internalBinding, require, module, exports) {
-/*__TSR_NODE_INSPECT__*/
-  }
-  function loadNodeInspect() {
-    const primordials = {};
-    // QuickJS is built without Atomics, which primordials.js copies (and inspect.js never uses).
-    const globals = Object.create(globalThis);
-    if (globalThis.Atomics === undefined) globals.Atomics = {};
-    loadPrimordials(primordials, globals);
+  // util.types (and inspect.js's internal/util/types): V8's checks, made with brand checks.
+  let typesMemo;
+  function nodeTypes() {
+    if (typesMemo) return typesMemo;
     const toTag = value => Object.prototype.toString.call(value);
     const brand = (getter, value) => {
       try {
@@ -1562,7 +1697,7 @@
     const isBooleanObject = value => typeof value === 'object' && value !== null && brand(Boolean.prototype.valueOf, value);
     const isBigIntObject = value => typeof value === 'object' && value !== null && brand(BigInt.prototype.valueOf, value);
     const isSymbolObject = value => typeof value === 'object' && value !== null && brand(Symbol.prototype.valueOf, value);
-    const types = {
+    const types = typesMemo = {
       isExternal: () => false,
       isDate: value => typeof value === 'object' && value !== null && brand(Date.prototype.getTime, value),
       isArgumentsObject: value => toTag(value) === '[object Arguments]' && !Array.isArray(value),
@@ -1590,7 +1725,7 @@
       isDataView: value => typeof value === 'object' && value !== null && brand(getterOf(DataView.prototype, 'byteLength'), value),
       isSharedArrayBuffer: value => typeof SharedArrayBuffer === 'function' && typeof value === 'object' && value !== null
         && brand(getterOf(SharedArrayBuffer.prototype, 'byteLength'), value),
-      isProxy: () => false,
+      isProxy: value => native.proxy(value) !== undefined,
       isModuleNamespaceObject: value => toTag(value) === '[object Module]' && Object.getPrototypeOf(value) === null,
       isArrayBufferView: ArrayBuffer.isView,
       isTypedArray: value => typedArrayTag.call(value) !== undefined,
@@ -1603,6 +1738,42 @@
       'Int32Array', 'Float16Array', 'Float32Array', 'Float64Array', 'BigInt64Array', 'BigUint64Array']) {
       types['is' + name] = value => typedArrayTag.call(value) === name;
     }
+    return types;
+  }
+  // util.types in Node.js's key order (no KeyObject or CryptoKey can exist in interop mode).
+  function utilTypes() {
+    const types = nodeTypes();
+    const out = {};
+    for (const name of ['isArgumentsObject', 'isArrayBuffer', 'isAsyncFunction', 'isBigIntObject', 'isBooleanObject',
+      'isDataView', 'isDate', 'isExternal', 'isGeneratorFunction', 'isGeneratorObject', 'isMap', 'isMapIterator',
+      'isModuleNamespaceObject', 'isNativeError', 'isNumberObject', 'isPromise', 'isProxy', 'isRegExp', 'isSet',
+      'isSetIterator', 'isSharedArrayBuffer', 'isStringObject', 'isSymbolObject', 'isWeakMap', 'isWeakSet',
+      'isAnyArrayBuffer', 'isBoxedPrimitive', 'isArrayBufferView', 'isTypedArray', 'isUint8Array',
+      'isUint8ClampedArray', 'isUint16Array', 'isUint32Array', 'isInt8Array', 'isInt16Array', 'isInt32Array',
+      'isFloat16Array', 'isFloat32Array', 'isFloat64Array', 'isBigInt64Array', 'isBigUint64Array']) {
+      out[name] = types[name];
+    }
+    out.isKeyObject = () => false;
+    out.isCryptoKey = () => false;
+    return out;
+  }
+
+  // ---- util.inspect: Node.js's lib/internal/util/inspect.js on Node.js's primordials --------
+  // The V8 and Node.js bindings it uses are written here in JavaScript. What JavaScript cannot
+  // see (a promise's state, the entries of a Map iterator or a WeakMap) fails closed.
+  function loadPrimordials(primordials, globalThis) {
+/*__TSR_NODE_PRIMORDIALS__*/
+  }
+  function loadInspect(primordials, internalBinding, require, module, exports) {
+/*__TSR_NODE_INSPECT__*/
+  }
+  function loadNodeInspect() {
+    const primordials = {};
+    // QuickJS is built without Atomics, which primordials.js copies (and inspect.js never uses).
+    const globals = Object.create(globalThis);
+    if (globalThis.Atomics === undefined) globals.Atomics = {};
+    loadPrimordials(primordials, globals);
+    const types = nodeTypes();
     const isIndex = key => typeof key === 'string' && /^(?:0|[1-9][0-9]*)$/.test(key) && Number(key) < 4294967295;
     const utilBinding = {
       constants: { ALL_PROPERTIES: 0, ONLY_ENUMERABLE: 2, kPending: 0, kFulfilled: 1, kRejected: 2 },
@@ -1611,7 +1782,11 @@
           && (!(filter & 2) || Object.prototype.propertyIsEnumerable.call(object, key)));
       },
       getPromiseDetails: () => unavailable('util', 'util.inspect of a Promise'),
-      getProxyDetails: () => undefined,
+      // As V8's: undefined for a non-proxy, else [target, handler] (or the target alone).
+      getProxyDetails(value, full = true) {
+        const pair = native.proxy(value);
+        return pair === undefined || full ? pair : pair[0];
+      },
       previewEntries: () => unavailable('util', 'util.inspect of an iterator, WeakMap or WeakSet'),
       getConstructorName(object) {
         for (let current = object; current !== null; current = Object.getPrototypeOf(current)) {

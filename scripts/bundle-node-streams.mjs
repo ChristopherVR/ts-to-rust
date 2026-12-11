@@ -1,11 +1,12 @@
-// Builds native/src/emitter/node/streams.js: the stream classes and string_decoder that interop
-// packages see inside QuickJS, compiled from the readable-stream package (Node.js's own
-// lib/internal/streams, published for use outside Node.js) and the string_decoder package.
+// Builds native/src/emitter/node/streams.js: the stream classes interop packages see inside
+// QuickJS, compiled from the readable-stream package (Node.js's own lib/internal/streams,
+// published for use outside Node.js).
 //
 //   node scripts/bundle-node-streams.mjs
 //
 // The packages are installed into a temporary directory at the pinned versions below; buffer,
-// events and process come from the interop shims (interop_node.js), so they are left external.
+// events, process and string_decoder come from the interop shims (interop_node.js), so they are
+// left external.
 import { execSync } from 'node:child_process';
 import { mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -13,7 +14,7 @@ import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { build } from 'esbuild';
 
-const PACKAGES = ['readable-stream@4.8.0', 'string_decoder@1.3.0', 'abort-controller@3.0.0'];
+const PACKAGES = ['readable-stream@4.8.0', 'abort-controller@3.0.0'];
 const output = fileURLToPath(new URL('../native/src/emitter/node/streams.js', import.meta.url));
 
 const work = realpathSync.native(mkdtempSync(join(tmpdir(), 'tsr-streams-')));
@@ -22,8 +23,7 @@ try {
   execSync('npm install --no-audit --no-fund --ignore-scripts ' + PACKAGES.join(' '), { cwd: work, stdio: 'inherit' });
   const result = await build({
     stdin: {
-      contents: "module.exports = { stream: require('readable-stream/lib/stream.js'),\n"
-        + "  string_decoder: require('string_decoder/') };\n",
+      contents: "module.exports = { stream: require('readable-stream/lib/stream.js') };\n",
       resolveDir: work,
     },
     absWorkingDir: work,
@@ -35,10 +35,10 @@ try {
     target: 'es2020',
     legalComments: 'inline',
     // From the shims: require() inside the bundle is the shims' module lookup.
-    external: ['buffer', 'events', 'process', 'process/'],
+    external: ['buffer', 'events', 'process', 'process/', 'string_decoder/'],
     logLevel: 'warning',
   });
-  const licenses = ['readable-stream', 'string_decoder', 'abort-controller', 'event-target-shim', 'safe-buffer']
+  const licenses = ['readable-stream', 'abort-controller', 'event-target-shim']
     .map(name => `// ---- ${name} ----\n` + readFileSync(join(work, 'node_modules', name, 'LICENSE'), 'utf8')
       .trim().split('\n').map(line => ('// ' + line).trimEnd()).join('\n'))
     .join('\n');

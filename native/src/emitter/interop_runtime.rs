@@ -317,6 +317,12 @@ pub mod __tsr_js {
         Drain {
             reply: mpsc::Sender<Reply>,
         },
+        /// Emit `process` event `event` ('beforeExit' or 'exit'), then (for 'beforeExit')
+        /// run a microtask checkpoint.
+        Lifecycle {
+            event: &'static str,
+            reply: mpsc::Sender<Reply>,
+        },
         /// Run JavaScript task `id` (a timer's or an immediate's callback).
         Task {
             id: u64,
@@ -399,6 +405,18 @@ pub mod __tsr_js {
 
         fn drain(&self) -> Result<(), Error> {
             exchange(|reply| Msg::Drain { reply }, &mut [])
+                .map(|_| ())
+                .map_err(Thrown::error)
+        }
+
+        fn before_exit(&self) -> Result<(), Error> {
+            exchange(|reply| Msg::Lifecycle { event: "beforeExit", reply }, &mut [])
+                .map(|_| ())
+                .map_err(Thrown::error)
+        }
+
+        fn exit(&self) -> Result<(), Error> {
+            exchange(|reply| Msg::Lifecycle { event: "exit", reply }, &mut [])
                 .map(|_| ())
                 .map_err(Thrown::error)
         }
@@ -1209,6 +1227,33 @@ pub mod __tsr_js {
                     engine.host_request(Request::ClearImmediate(id as u64)).map(|_| ())
                 })?,
             )?;
+            // A proxy's target and handler (both null once revoked), for util.inspect.
+            let ctx = self.ctx.clone();
+            native.set(
+                "proxy",
+                q::Function::new(
+                    self.ctx.clone(),
+                    move |value: q::Value<'js>| -> q::Result<q::Value<'js>> {
+                        let Some(proxy) = value.into_proxy() else {
+                            return Ok(q::Value::new_undefined(ctx.clone()));
+                        };
+                        let pair = q::Array::new(ctx.clone())?;
+                        match (proxy.target(), proxy.handler()) {
+                            (Ok(target), Ok(handler)) => {
+                                pair.set(0, target)?;
+                                pair.set(1, handler)?;
+                            }
+                            _ => {
+                                // A revoked proxy: the engine threw; that is the answer.
+                                let _ = ctx.catch();
+                                pair.set(0, q::Value::new_null(ctx.clone()))?;
+                                pair.set(1, q::Value::new_null(ctx.clone()))?;
+                            }
+                        }
+                        Ok(pair.into_value())
+                    },
+                )?,
+            )?;
             let shims: q::Function = self.ctx.eval(NODE)?;
             shims.call::<_, ()>((self.host.clone(), native))?;
             // `console`: Node.js's formatting of strings, numbers, booleans, `null`, `undefined`
@@ -1327,6 +1372,18 @@ pub mod __tsr_js {
                 Msg::Drain { reply } => {
                     self.waiting.borrow_mut().push(reply.clone());
                     let result = self.drain();
+                    self.waiting.borrow_mut().pop();
+                    let _ = reply.send(Reply::Return(result));
+                }
+                Msg::Lifecycle { event, reply } => {
+                    self.waiting.borrow_mut().push(reply.clone());
+                    let mut result = self
+                        .method::<()>("lifecycle", (event,))
+                        .map(|()| Value::Undefined)
+                        .map_err(|e| self.thrown(e));
+                    if result.is_ok() && event == "beforeExit" {
+                        result = self.drain();
+                    }
                     self.waiting.borrow_mut().pop();
                     let _ = reply.send(Reply::Return(result));
                 }

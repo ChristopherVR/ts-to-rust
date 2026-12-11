@@ -118,7 +118,9 @@ export function runRust(rust, names) {
 
 // Compiles `source` with the given interop packages, and compares the Rust binary's output with
 // Node running the same program (bundled with esbuild, the packages loaded by Node).
-export async function matchesNode(t, packages, names, source, expected) {
+// With `atExit`, what Node prints after the last result (its 'beforeExit' and 'exit' listeners)
+// is expected before that result: the Rust program's run of the last export ends there.
+export async function matchesNode(t, packages, names, source, expected, { atExit = false } = {}) {
   const space = workspace(t, packages);
   space.write('entry.ts', source);
   await build({ absWorkingDir: space.root, entryPoints: ['entry.ts'], outfile: 'bundle.cjs', bundle: true,
@@ -126,10 +128,15 @@ export async function matchesNode(t, packages, names, source, expected) {
   const exports = Object.keys(await import('node:module').then(({ createRequire }) =>
     createRequire(join(space.root, 'entry.ts'))('./bundle.cjs')));
   space.write('show.cjs', SHOW_JS(exports));
-  const node = success(run(process.execPath, ['show.cjs'], { cwd: space.root }));
+  let node = success(run(process.execPath, ['show.cjs'], { cwd: space.root }));
+  if (atExit) {
+    const lines = node.replace(/\r\n/gu, '\n').split('\n');
+    const last = lines.findLastIndex(line => line.startsWith(exports.at(-1) + ': '));
+    node = [...lines.slice(0, last), ...lines.slice(last + 1, -1), lines[last], ''].join('\n');
+  }
   success(space.compile(names));
   const rust = success(runRust(space.read('generated.rs'), exports));
-  assert.equal(rust, node);
+  assert.equal(atExit ? rust.replace(/\r\n/gu, '\n') : rust, node);
   if (expected) assert.equal(rust.replace(/\r\n/gu, '\n'), expected);
   return space;
 }

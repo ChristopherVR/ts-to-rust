@@ -166,3 +166,84 @@ exports.streamed = () => new Promise((resolve, reject) => {
     });
   });
 });
+
+exports.proxies = () => {
+  const { proxy, revocable } = { proxy: new Proxy({ a: 1, b: [2] }, { get: () => 'trap', ownKeys: () => ['z'] }), revocable: Proxy.revocable({}, {}) };
+  revocable.revoke();
+  const fn = new Proxy(function named() {}, {});
+  const nested = new Proxy(new Proxy([1, 2], {}), {});
+  return [
+    util.inspect(proxy),
+    util.inspect(proxy, { showProxy: true }),
+    util.inspect(revocable.proxy),
+    util.inspect(revocable.proxy, { showProxy: true }),
+    util.inspect(fn),
+    util.inspect(nested, { showProxy: true }),
+    util.inspect({ inner: proxy }),
+    String(util.types.isProxy(proxy)) + ' ' + String(util.types.isProxy({})),
+  ].join('\n');
+};
+
+exports.decodedStrings = () => {
+  const { StringDecoder } = require('string_decoder');
+  const out = [];
+  const cases = [
+    ['utf8', [[0x9f, 0x9f, 0x9f, 0xe0, 0xe0, 0x9f]]],
+    ['utf8', [[0xe0, 0xe0, 0x9f]]],
+    ['utf8', [[0xe2], [0x82], [0x41, 0xac]]],
+    ['utf8', [[0xf0, 0x9f], [0x98, 0x80, 0xf0]]],
+    ['utf16le', [[0x3d], [0xd8, 0x00], [0xde, 0x41]]],
+    ['utf16le', [[0x3d, 0xd8], [0x41, 0x00]]],
+    ['base64', [[1], [2, 3, 4], [5]]],
+    ['base64url', [[0xfb, 0xff], [0xfe]]],
+    ['hex', [[0xab], [0xcd]]],
+    ['latin1', [[0xe9, 0xff]]],
+  ];
+  for (const [encoding, chunks] of cases) {
+    const decoder = new StringDecoder(encoding);
+    const parts = chunks.map(chunk => {
+      const text = decoder.write(Buffer.from(chunk));
+      return JSON.stringify(text) + '(' + decoder.lastNeed + '/' + decoder.lastTotal + ')';
+    });
+    parts.push(JSON.stringify(decoder.end()));
+    out.push(encoding + ' ' + parts.join(' '));
+  }
+  out.push(JSON.stringify(new StringDecoder('utf8').text(Buffer.from('héllo'), 2)));
+  for (const encoding of [undefined, null, 'UCS-2', 'Binary', 'nope', 0]) {
+    try {
+      out.push(String(encoding) + ' ' + new StringDecoder(encoding).encoding);
+    } catch (error) {
+      out.push(String(encoding) + ' ' + error.name + ' ' + error.code + ' ' + error.message);
+    }
+  }
+  for (const value of [1, null, 'text']) {
+    try {
+      out.push(JSON.stringify(new StringDecoder().write(value)));
+    } catch (error) {
+      out.push(error.code + ' ' + error.message);
+    }
+  }
+  try {
+    StringDecoder.prototype.write.call({}, Buffer.from('a'));
+  } catch (error) {
+    out.push(error.code + ' ' + error.message);
+  }
+  return out.join('\n');
+};
+
+// 'beforeExit' (which may queue more work, so it comes again) and 'exit' at the program's end.
+exports.atExit = () => {
+  let rounds = 0;
+  process.on('beforeExit', code => {
+    rounds += 1;
+    console.log('beforeExit ' + code + ' round ' + rounds);
+    if (rounds < 3) setTimeout(() => console.log('timer from beforeExit ' + rounds), 5);
+    if (rounds === 2) Promise.resolve().then(() => console.log('job from beforeExit'));
+  });
+  process.on('exit', code => {
+    console.log('exit ' + code + ' ' + process._exiting);
+    setTimeout(() => console.log('never'), 0);
+    process.nextTick(() => console.log('never either'));
+  });
+  return 'registered';
+};

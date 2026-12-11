@@ -13,3 +13,9 @@ export declare function later(): string;
 export declare function trace(): string[];
 /** stream.Readable/Transform/PassThrough/Writable through pipeline, and string_decoder. */
 export declare function streamed(): Promise<string>;
+/** util.inspect of proxies (showProxy off and on, revoked, nested). */
+export declare function proxies(): string;
+/** string_decoder edge cases, as Node.js 24's native decoder. */
+export declare function decodedStrings(): string;
+/** Registers 'beforeExit' and 'exit' listeners that print. */
+export declare function atExit(): string;
