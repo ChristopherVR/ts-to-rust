@@ -5892,6 +5892,19 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
           const replacer = closureExpression(fnNode, locals, `fn<text${params.map(param => ';' + param).join('')}>`).ir;
           return { type: 'text', ir: call(all ? 'replaceallwith' : 'replacewith', [input, re, replacer]) };
         }
+        const named = ts.isIdentifier(stripParens(args[1])) && funcs.get(targetSymbol(stripParens(args[1])));
+        if (named) {
+          // A module function: called with the arguments it declares, by position.
+          if (named.generic || named.rest || named.result !== 'text'
+              || named.params.some(param => !['text', 'optionaltext', 'f64'].includes(param))) {
+            fail(args[1], 'a replacement function receives strings (the match, captures and string) and the offset');
+          }
+          const names = named.params.map((_, index) => '__tsr_replace_arg' + index);
+          const replacer = { kind: 'closure', type: `fn<text${named.params.map(param => ';' + param).join('')}>`,
+            params: names.map(name => ({ name })),
+            body: [{ kind: 'return', value: { kind: 'call', name: named.name, args: names.map(name => ({ kind: 'variable', name })) } }] };
+          return { type: 'text', ir: call(all ? 'replaceallwith' : 'replacewith', [input, re, replacer]) };
+        }
         const replacement = expression(args[1], locals);
         if (replacement.type !== 'text') fail(args[1], 'a replacement must be a string or a function');
         return { type: 'text', ir: call(all ? 'replaceall' : 'replace', [input, re, replacement.ir]) };

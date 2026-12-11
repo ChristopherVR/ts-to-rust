@@ -197,3 +197,33 @@ export function identity(): string {
 test('RegExp values held in records, classes and module data, and their TypeErrors, match JavaScript', async t => {
   await compareStrings(t, HELD, ['rules', 'typeErrors', 'identity']);
 });
+
+const RETURNED = String.raw`
+export function noTry(): string { const p = '(' + ''; try { return 'x'; } finally { } }
+function make(p: string): RegExp { return new RegExp(p, 'g'); }
+export function viaFn(): string {
+  try { return make('a').source + make('[').source; } catch (e) { return e instanceof Error ? e.message : '?'; }
+}
+export function mixed(): string {
+  const parts: string[] = [];
+  for (const p of ['a|b', '\\d+', '(?<x>z)']) { const re = make(p); parts.push(String('zab12'.replace(re, '_'))); }
+  return parts.join(',');
+}
+`;
+
+test('a RegExp compiled at run time and returned by a fallible function matches JavaScript', async t => {
+  await compareStrings(t, RETURNED, ['noTry', 'viaFn', 'mixed']);
+});
+
+const CHOSEN = String.raw`
+const ENCODE = /[\0-\x08]|_(?=x[\dA-Fa-f]{4}_)/gu;
+const ENCODE_CR = /[\0-\x08\r]|_(?=x[\dA-Fa-f]{4}_)/gu;
+const hex = (ch: string) => '_x' + ch.charCodeAt(0).toString(16).toUpperCase().padStart(4, '0') + '_';
+function at(m: string, offset: number): string { return m + offset; }
+const encode = (text: string, cr: boolean): string => text.replace(cr ? ENCODE_CR : ENCODE, hex);
+export function xs(): string { return encode('a\u0001_x0041_\r', true) + '|' + encode('a\u0001\r', false) + '|' + 'abcb'.replace(new RegExp('b', 'g'), at); }
+`;
+
+test('a RegExp chosen at run time with a module function replacement matches JavaScript', async t => {
+  await compareStrings(t, CHOSEN, ['xs']);
+});

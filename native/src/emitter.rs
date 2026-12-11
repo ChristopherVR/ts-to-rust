@@ -3880,6 +3880,12 @@ impl<'m> Emitter<'m> {
                     && !matches!(**value, Expr::Void)
                     && self.expression_type(value, scope)?.promised() == Some(result)
             }
+            Expr::RegExpNew { checked, .. } => {
+                self.catches && self.current_fallible.get() && !checked
+            }
+            Expr::RegExpCall { op, .. } => {
+                self.catches && self.current_fallible.get() && op.throws()
+            }
             _ => false,
         };
         // Inside a `try` block the failure is caught, so the value cannot be returned as is.
