@@ -2019,6 +2019,8 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
       if (index.type === 'f64' && numericTyped(input.type)) {
         return { type: 'optionalnumber', ir: { kind: 'typedat', input: input.ir, index: index.ir } };
       }
+      const keyed = recordOf(input.type) && index.type === 'text' && recordKeyRead(node, input, index);
+      if (keyed) return keyed;
       if (input.type !== 'bytes' || index.type !== 'f64') fail(node, 'expected a Uint8Array and a numeric index');
       return { type: 'optionalnumber', ir: { kind: 'byteat', input: input.ir, index: index.ir } };
     }
@@ -2854,6 +2856,28 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
   // `Object.prototype.hasOwnProperty.call(object, key)`: whether a dictionary has the key, an
   // array-like object the index, or a record the field (a record's own properties are its
   // fields, all present unless optional, which fails closed).
+  // `record[key]` with a key typed as a union of the record's field names (`TABLE[name]` of an
+  // `as const` object): the field the key names, tested in turn. Both sides are pure reads, so
+  // reading them again for each test is unobservable.
+  function recordKeyRead(node, input, index) {
+    if (!isPure(node.expression) || !isPure(node.argumentExpression)) return undefined;
+    const keyType = checker.getTypeAtLocation(node.argumentExpression);
+    const names = (keyType.isUnion() ? keyType.types : [keyType])
+      .map(part => part.flags & ts.TypeFlags.StringLiteral ? part.value : undefined);
+    const fields = recordFields(input.type);
+    const chosen = names.map(name => name !== undefined && fields.find(field => field.name === name));
+    const type = valueType(checker.getTypeAtLocation(node));
+    if (!chosen.length || chosen.some(field => !field) || !type) return undefined;
+    const read = field => coerce({ type: field.type, ir: { kind: 'field', input: input.ir, name: field.name } }, type, node);
+    let ir = read(chosen.at(-1));
+    for (const field of chosen.slice(0, -1).reverse()) {
+      const test = { kind: 'binary', op: '===', left: index.ir,
+        right: { kind: 'textliteral', units: Array.from(field.name, char => char.charCodeAt(0)) } };
+      ir = { kind: 'conditional', test, yes: read(field), no: ir };
+    }
+    return { type, ir };
+  }
+
   function ownPropertyTest(node, locals) {
     const target = stripParens(node.expression);
     const method = ts.isPropertyAccessExpression(target) && !q(target) && target.name.text === 'call' && stripParens(target.expression);
