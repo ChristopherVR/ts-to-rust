@@ -84,6 +84,7 @@ fn a_truncated_graph_keeps_complete_rows_and_identifies_the_first_omission() {
             vec!["main.json".into()],
             limits,
             Default::default(),
+            None,
         )
         .unwrap();
         assert!(!report.is_complete());
@@ -122,6 +123,7 @@ fn a_graph_that_fits_exactly_is_not_truncated() {
         vec!["main.json".into(), input.0.join(".").join("main.json")],
         limits,
         Default::default(),
+        None,
     )
     .unwrap();
     assert!(report.is_complete());

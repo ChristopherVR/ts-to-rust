@@ -3570,3 +3570,145 @@ fn an_explicit_node_legacy_policy_is_independent_of_typescript_bundler_mode() {
         assert!(output.stdout.is_empty());
     }
 }
+
+#[test]
+fn explicitly_projects_only_selected_workspace_export_artifacts() {
+    let fixture = Fixture::create(&[
+        (
+            "tsconfig.json",
+            r#"{"compilerOptions":{"moduleResolution":"Bundler"},"files":["entry.ts"]}"#,
+        ),
+        (
+            "entry.ts",
+            r#"import { a } from "local"; import { b } from "local/tools/b"; import cjs = require("local"); import type { T } from "local"; import { c } from "local/missing"; import { d } from "local/shadow";"#,
+        ),
+        (
+            "node_modules/local/package.json",
+            r#"{"name":"local","exports":{".":"./dist/main.js"}}"#,
+        ),
+        (
+            "package.json",
+            r#"{"name":"local","exports":{".":{"types":"./dist/main.d.ts","import":"./dist/main.js","require":"./dist/main.cjs"},"./tools/*":"./dist/tool-*.mjs","./missing":null,"./shadow":"./dist/shadow.js"}}"#,
+        ),
+        ("dist/main.d.ts", "export type T = number;"),
+        ("dist/shadow.ts", "export const d = 4;"),
+        ("nested/entry.ts", "export const a = 1;"),
+        ("nested/bee.mts", "export const b = 2;"),
+        ("nested/wrong.cts", "export const a = 3;"),
+        ("map.json", r#"[]"#),
+    ]);
+    // Use a workspace self-reference without replacing normal package selection.
+    // The root-scope package itself is not a projected target: place the same exact
+    // package under a canonical workspace directory and run its own project.
+    let package = fixture.0.join("workspace/toolkit");
+    fs::create_dir_all(&package).unwrap();
+    for name in [
+        "package.json",
+        "tsconfig.json",
+        "entry.ts",
+        "dist",
+        "nested",
+    ] {
+        fs::rename(fixture.0.join(name), package.join(name)).unwrap();
+    }
+    fs::write(
+        fixture.0.join("map.json"),
+        r#"[
+      {"package":"workspace/toolkit","artifact":"dist/main.js","source":"nested/entry.ts"},
+      {"package":"workspace/toolkit","artifact":"dist/tool-b.mjs","source":"nested/bee.mts"},
+      {"package":"workspace/toolkit","artifact":"dist/main.cjs","source":"nested/wrong.cts"},
+      {"package":"workspace/toolkit","artifact":"dist/shadow.js","source":"nested/entry.ts"}
+    ]"#,
+    )
+    .unwrap();
+    let project = "workspace/toolkit/tsconfig.json";
+    let (baseline, original) = fixture.graph(project, 1);
+    let source = "workspace/toolkit/entry.ts";
+    let local_edge = |report: &Value, kind: &str, property: &str| {
+        report["dependencies"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|edge| {
+                edge["from"] == source && edge["specifier"] == "local" && edge["kind"] == kind
+            })
+            .unwrap()[property]
+            .clone()
+    };
+    assert_eq!(local_edge(&baseline, "import", "status"), "unresolved");
+    assert!(baseline.get("workspaceSources").is_none());
+    assert_eq!(
+        fixture.command(project).output().unwrap().stdout,
+        original.stdout
+    );
+    let result = fixture
+        .command(project)
+        .args(["--workspace-source-map", "map.json"])
+        .output()
+        .unwrap();
+    assert_eq!(result.status.code(), Some(1));
+    let report: Value = serde_json::from_slice(&result.stdout).unwrap();
+    assert_eq!(
+        local_edge(&report, "import", "to"),
+        "workspace/toolkit/nested/entry.ts"
+    );
+    assert_eq!(
+        local_edge(&report, "type", "to"),
+        "workspace/toolkit/dist/main.d.ts"
+    );
+    assert_eq!(
+        local_edge(&report, "require", "to"),
+        "workspace/toolkit/nested/wrong.cts"
+    );
+    assert_eq!(
+        edge(&report, source, "local/tools/b")["to"],
+        "workspace/toolkit/nested/bee.mts"
+    );
+    assert_eq!(
+        edge(&report, source, "local/shadow")["to"],
+        "workspace/toolkit/dist/shadow.ts"
+    );
+    assert_eq!(
+        edge(&report, source, "local/missing")["status"],
+        "unresolved"
+    );
+    assert_eq!(report["workspaceSources"].as_array().unwrap().len(), 4);
+}
+
+#[test]
+fn rejects_ambiguous_or_untrusted_workspace_source_map_entries() {
+    let fixture = Fixture::create(&[
+        ("tsconfig.json", r#"{"files":["entry.ts"]}"#),
+        ("entry.ts", "export const x = 1;"),
+        ("packages/local/package.json", r#"{"name":"local"}"#),
+        ("packages/local/source.ts", "export const x = 2;"),
+        (
+            "packages/local/source.d.ts",
+            "export declare const x: number;",
+        ),
+        ("map.json", "[]"),
+    ]);
+    let valid =
+        serde_json::json!({"package":"packages/local","artifact":"dist/a.js","source":"source.ts"});
+    for bad in [
+        serde_json::json!([valid, valid]),
+        serde_json::json!([{"package":"packages/local","artifact":"dist/a.js","source":"../../entry.ts"}]),
+        serde_json::json!([{"package":"packages/local","artifact":"dist/a.js","source":"source.d.ts"}]),
+        serde_json::json!([{"package":"node_modules/foo","artifact":"dist/a.js","source":"source.ts"}]),
+        serde_json::json!([{"package":"packages/local","artifact":"dist/*.js","source":"source.ts"}]),
+    ] {
+        fs::write(
+            fixture.0.join("map.json"),
+            serde_json::to_vec(&bad).unwrap(),
+        )
+        .unwrap();
+        let result = fixture
+            .command("tsconfig.json")
+            .args(["--workspace-source-map", "map.json"])
+            .output()
+            .unwrap();
+        assert_eq!(result.status.code(), Some(2));
+        assert!(String::from_utf8_lossy(&result.stderr).contains("workspace source map"));
+        assert!(result.stdout.is_empty());
+    }
+}

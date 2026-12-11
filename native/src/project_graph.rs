@@ -3,6 +3,7 @@ mod resolve;
 pub mod scalar;
 mod syntax;
 mod types_versions;
+mod workspace_sources;
 
 #[cfg(test)]
 mod limits_tests;
@@ -41,6 +42,8 @@ pub struct Report {
     mode: &'static str,
     #[serde(skip_serializing_if = "Option::is_none")]
     legacy_browser_platform: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    workspace_sources: Option<Vec<workspace_sources::Entry>>,
     status: &'static str,
     #[serde(skip_serializing_if = "is_false")]
     truncated: bool,
@@ -108,8 +111,15 @@ pub fn discover(
     root: &Path,
     projects: Vec<PathBuf>,
     legacy_browser: LegacyBrowserPolicy,
+    workspace_sources: Option<&Path>,
 ) -> Result<Report> {
-    discover_with_limits(root, projects, DEFAULT_LIMITS, legacy_browser)
+    discover_with_limits(
+        root,
+        projects,
+        DEFAULT_LIMITS,
+        legacy_browser,
+        workspace_sources,
+    )
 }
 
 fn discover_with_limits(
@@ -117,11 +127,13 @@ fn discover_with_limits(
     projects: Vec<PathBuf>,
     limits: Limits,
     legacy_browser: LegacyBrowserPolicy,
+    workspace_sources: Option<&Path>,
 ) -> Result<Report> {
     if projects.is_empty() {
         return Err("at least one --project is required".into());
     }
     let root = fs::canonicalize(root).map_err(|error| format!("invalid --root: {error}"))?;
+    let workspace_sources = workspace_sources::WorkspaceSources::load(&root, workspace_sources)?;
     let mut queue: BTreeSet<_> = projects
         .into_iter()
         .map(|p| if p.is_absolute() { p } else { root.join(p) })
@@ -134,11 +146,13 @@ fn discover_with_limits(
             LegacyBrowserPolicy::Unspecified => None,
             LegacyBrowserPolicy::Node => Some("node"),
         },
+        workspace_sources: workspace_sources.report(),
         status: "discovered",
         ..Report::default()
     };
     let mut parser = tree_sitter::Parser::new();
-    let mut resolver = Resolver::new(&root, legacy_browser);
+    let mut resolver =
+        Resolver::new(&root, legacy_browser).with_workspace_sources(workspace_sources);
     'projects: while let Some(project) = queue.pop_first() {
         let project = config::checked(&project, &root)?;
         if visited.contains(&project) {

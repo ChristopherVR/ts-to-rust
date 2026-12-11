@@ -81,7 +81,7 @@ The emitter takes no flags: it reads the JSON IR (at most 16 MiB) on standard in
 ## `ts-to-rust-graph`
 
 ```text
-ts-to-rust-graph --root <dir> --project <tsconfig> [--project ...] [--report <new.json>] [--legacy-browser-platform node]
+ts-to-rust-graph --root <dir> --project <tsconfig> [--project ...] [--report <new.json>] [--legacy-browser-platform node] [--workspace-source-map <json>]
 ts-to-rust-graph --root <dir> --project <tsconfig> --entry <file.ts|file.mts> [--output <new.rs>]
 ```
 
@@ -137,3 +137,32 @@ Options that change what the compiled code accepts:
 | `TS_TO_RUST_TEST_EMITTER` | the test suite | Path to a prebuilt emitter, passed as `--emitter` by the tests. |
 
 The compiler reads no other environment variables. The Rust toolchain itself is selected by `rust-toolchain.toml`.
+
+### Project checked-in workspace source in a graph report
+
+By default, discovery uses the selected package export and does not guess the source
+behind a JavaScript distribution file. For a workspace build with known source entry
+points, pass `--workspace-source-map` with a JSON file inside `--root`:
+
+```json
+[
+  {
+    "package": "packages/calculator",
+    "artifact": "dist/calculator.mjs",
+    "source": "src/calculator.ts"
+  }
+]
+```
+
+`package` is the canonical workspace package directory relative to `--root`, not the
+installation alias in `node_modules`. `artifact` and `source` are exact paths inside
+that package. Match each artifact to the package's real build entry rather than
+inferring a name from its extension. The mapping applies only after selecting a
+runtime package export. It cannot expose private subpaths, select different
+conditions, replace an ordinary TypeScript source target, or change type-only
+resolution. A published JS artifact need not be built first. Supply separate
+entries if import and require select different artifact files.
+
+The report records the configured map as `workspaceSources` for auditing.
+This opt-in is specific to graph discovery. It does not change Node, TypeScript,
+bundler package resolution or enable these exports for scalar Rust compilation.

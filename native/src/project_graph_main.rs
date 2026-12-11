@@ -11,6 +11,7 @@ fn run() -> Result<bool, String> {
     let mut entry = None;
     let mut output = None;
     let mut legacy_browser = None;
+    let mut workspace_sources = None;
     while let Some(argument) = arguments.next() {
         let slot = match argument.to_str() {
             Some("--project") => {
@@ -33,13 +34,14 @@ fn run() -> Result<bool, String> {
                 }
                 continue;
             }
+            Some("--workspace-source-map") => &mut workspace_sources,
             Some("--root") => &mut root,
             Some("--report") => &mut report,
             Some("--entry") => &mut entry,
             Some("--output") => &mut output,
             Some("--help") => {
                 println!(
-                    "Usage: ts-to-rust-graph --root <dir> --project <tsconfig> [--project ...] [--report <new.json>] [--legacy-browser-platform node]"
+                    "Usage: ts-to-rust-graph --root <dir> --project <tsconfig> [--project ...] [--report <new.json>] [--legacy-browser-platform node] [--workspace-source-map <json>]"
                 );
                 println!(
                     "       ts-to-rust-graph --root <dir> --project <tsconfig> --entry <file.ts|file.mts> [--output <new.rs>]"
@@ -66,6 +68,9 @@ fn run() -> Result<bool, String> {
         if legacy_browser.is_some() {
             return Err("--legacy-browser-platform only applies to graph discovery".into());
         }
+        if workspace_sources.is_some() {
+            return Err("--workspace-source-map only applies to graph discovery".into());
+        }
         let rust = project_graph::scalar::compile(&root, &projects[0], &entry)?;
         write_output(output, rust.as_bytes())?;
         return Ok(true);
@@ -73,7 +78,12 @@ fn run() -> Result<bool, String> {
     if output.is_some() {
         return Err("--output requires a scalar --entry".into());
     }
-    let graph = project_graph::discover(&root, projects, legacy_browser.unwrap_or_default())?;
+    let graph = project_graph::discover(
+        &root,
+        projects,
+        legacy_browser.unwrap_or_default(),
+        workspace_sources.as_deref(),
+    )?;
     let mut data = serde_json::to_vec_pretty(&graph).map_err(|error| error.to_string())?;
     data.push(b'\n');
     write_output(report, &data)?;

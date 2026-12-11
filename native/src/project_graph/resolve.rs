@@ -1,6 +1,7 @@
 use super::config::{self, Config, Mode};
 use super::syntax::Kind;
 use super::types_versions::{declaration_mapping, version_paths};
+use super::workspace_sources::WorkspaceSources;
 use super::{Result, read};
 use serde_json::{Map, Value};
 use std::collections::BTreeMap;
@@ -30,6 +31,7 @@ pub struct Resolver<'a> {
     root: &'a Path,
     legacy_browser: LegacyBrowserPolicy,
     manifests: BTreeMap<PathBuf, Result<Value>>,
+    workspace_sources: WorkspaceSources,
 }
 
 impl<'a> Resolver<'a> {
@@ -38,7 +40,13 @@ impl<'a> Resolver<'a> {
             root,
             legacy_browser,
             manifests: BTreeMap::new(),
+            workspace_sources: WorkspaceSources::default(),
         }
+    }
+
+    pub fn with_workspace_sources(mut self, workspace_sources: WorkspaceSources) -> Self {
+        self.workspace_sources = workspace_sources;
+        self
     }
 
     pub fn resolve(
@@ -166,6 +174,7 @@ impl<'a> Resolver<'a> {
                 star,
                 &selection,
                 config.allow_js,
+                false,
             );
         }
 
@@ -229,6 +238,7 @@ impl<'a> Resolver<'a> {
                 star,
                 selection,
                 config.allow_js,
+                true,
             );
         }
         let declaration_entry = manifest
@@ -308,6 +318,7 @@ impl<'a> Resolver<'a> {
         star: &str,
         selection: &Selection<'_>,
         allow_js: bool,
+        allow_projection: bool,
     ) -> Result<PathBuf> {
         let target = target
             .strip_prefix("./")
@@ -323,6 +334,26 @@ impl<'a> Resolver<'a> {
         }
         let candidate = scope.join(relative);
         let resolved = self.probe(&candidate, allow_js, selection.type_only, false);
+        if allow_projection
+            && !selection.type_only
+            && resolved.as_ref().map_or_else(
+                |error| matches!(error.as_str(), DECLARATION_ONLY | NO_SOURCE_TARGET),
+                |path| !config::is_source(path, false),
+            )
+            && let Some(source) = self.workspace_sources.target(scope, &target)
+        {
+            if let Ok(path) = &resolved {
+                if !path.starts_with(scope) {
+                    return Err("package target escapes package scope".into());
+                }
+            } else if candidate.is_file() {
+                let actual = config::checked(&candidate, self.root)?;
+                if !actual.starts_with(scope) {
+                    return Err("package target escapes package scope".into());
+                }
+            }
+            return Ok(source);
+        }
         // A declaration sidecar describes the selected artifact but is not its implementation.
         // Prefer an existing source substitution; otherwise use the exact export, not another branch.
         let path = if !selection.type_only
