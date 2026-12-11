@@ -3,7 +3,7 @@
 //! `box` and `unbox`, generated per static type.
 
 use super::{Emitter, Result, Scopes, invalid};
-use crate::ir::{DynOp, Expr};
+use crate::ir::{DynOp, Expr, JsonShape};
 use crate::types::Scalar;
 
 /// Whether an operation returns the `TypeError` JavaScript throws (see `dyn_throwing`).
@@ -22,6 +22,9 @@ pub(super) fn throws(op: DynOp) -> bool {
             | D::CallToString
             | D::ConstructorIs
             | D::Keys
+            | D::Text
+            | D::Number
+            | D::Join
     )
 }
 
@@ -47,7 +50,7 @@ impl Emitter<'_> {
 
     /// A runtime call returning `Result<T, Error>`: its `TypeError` propagates where a
     /// `catch` could see it, and otherwise ends the program as an uncaught error does.
-    fn dyn_throwing(&self, call: String, propagate: bool) -> String {
+    pub(super) fn dyn_throwing(&self, call: String, propagate: bool) -> String {
         if self.catches && !propagate {
             return call;
         }
@@ -57,6 +60,15 @@ impl Emitter<'_> {
             return propagated;
         }
         format!("{MODULE}::uncaught({call})")
+    }
+
+    /// The source of a method call's callee as V8 prints it in a `TypeError`, when the front
+    /// end could render it.
+    fn callee_text(name: Option<&str>) -> String {
+        match name {
+            Some(callee) => format!("::core::option::Option::Some({callee:?})"),
+            None => "::core::option::Option::None".to_owned(),
+        }
     }
 
     /// An omitted argument of an array method: `undefined`.
@@ -105,6 +117,7 @@ impl Emitter<'_> {
         null: bool,
         ty: Option<Scalar>,
         name: Option<&str>,
+        shape: Option<&JsonShape>,
         scope: &Scopes,
         propagate: bool,
     ) -> Result<(Scalar, String)> {
@@ -118,6 +131,7 @@ impl Emitter<'_> {
             D::Join => 1..=2,
             D::IndexOf | D::LastIndexOf | D::Includes => 2..=3,
             D::Slice => 1..=3,
+            D::Parse => 1..=2,
             D::At => 2..=2,
             D::Get
             | D::GetAt
@@ -149,7 +163,10 @@ impl Emitter<'_> {
         Ok(match op {
             D::Box => {
                 let rendered = self.owned_value(&args[0], scope)?;
-                (value, self.boxed(&rendered.rust, rendered.ty, null, 0)?)
+                (
+                    value,
+                    self.boxed(&rendered.rust, rendered.ty, null, 0, shape)?,
+                )
             }
             D::Unbox => {
                 let Some(target) = ty else {
@@ -221,12 +238,24 @@ impl Emitter<'_> {
                     D::HasOwn => "has_own",
                     _ => "has_own_property",
                 };
-                let call = format!("{}.{method}({})", receiver()?, text(1)?);
+                let callee = if op == D::HasOwnProperty {
+                    format!(", {}", Self::callee_text(name))
+                } else {
+                    String::new()
+                };
+                let call = format!("{}.{method}({}{callee})", receiver()?, text(1)?);
                 (Scalar::Bool, self.dyn_throwing(call, propagate))
             }
             D::CallToString => (
                 Scalar::Text,
-                self.dyn_throwing(format!("{}.call_to_string()", receiver()?), propagate),
+                self.dyn_throwing(
+                    format!(
+                        "{}.call_to_string({})",
+                        receiver()?,
+                        Self::callee_text(name)
+                    ),
+                    propagate,
+                ),
             ),
             D::ConstructorIs => {
                 let Some(name) = name else {
@@ -248,7 +277,10 @@ impl Emitter<'_> {
                     }
                     _ => "::core::option::Option::None".to_owned(),
                 };
-                (Scalar::Text, format!("{target}.join({separator})"))
+                (
+                    Scalar::Text,
+                    self.dyn_throwing(format!("{target}.join({separator})"), propagate),
+                )
             }
             D::IndexOf | D::LastIndexOf | D::Includes => {
                 let target = receiver()?;
@@ -306,13 +338,20 @@ impl Emitter<'_> {
                     ),
                 )
             }
+            D::Pop => (value, format!("{}.pop()", receiver()?)),
             D::Push => {
                 let target = receiver()?;
                 let item = self.dyn_value(&args[1], scope)?;
                 (Scalar::F64, format!("{target}.push({item})"))
             }
-            D::Text => (Scalar::Text, format!("{}.to_text()", receiver()?)),
-            D::Number => (Scalar::F64, format!("{}.to_number()", receiver()?)),
+            D::Text => (
+                Scalar::Text,
+                self.dyn_throwing(format!("{}.to_text()", receiver()?), propagate),
+            ),
+            D::Number => (
+                Scalar::F64,
+                self.dyn_throwing(format!("{}.to_number()", receiver()?), propagate),
+            ),
             D::IsFinite => (Scalar::Bool, format!("{}.is_finite()", receiver()?)),
             D::IsInteger => (Scalar::Bool, format!("{}.is_integer()", receiver()?)),
             D::IsSafeInteger => (Scalar::Bool, format!("{}.is_safe_integer()", receiver()?)),
@@ -348,7 +387,29 @@ impl Emitter<'_> {
                 )
             }
             D::Parse => {
-                let call = format!("{module}::json_parse({})", text(0)?);
+                let call = match args.get(1) {
+                    // `JSON.parse(text, reviver)`: the reviver is a closure of the key and value.
+                    Some(reviver) => {
+                        let Expr::Closure { ty, .. } = reviver else {
+                            return invalid("a JSON.parse reviver must be a closure");
+                        };
+                        let fallible = self
+                            .fallible_closures
+                            .contains(&(std::ptr::from_ref(reviver) as usize));
+                        let closure = self.closure(reviver, *ty, fallible, scope)?;
+                        let call = if fallible {
+                            "__tsr_reviver(key.to_vec(), value)".to_owned()
+                        } else {
+                            "::core::result::Result::Ok(__tsr_reviver(key.to_vec(), value))"
+                                .to_owned()
+                        };
+                        format!(
+                            "{{ let mut __tsr_reviver = {closure}; {module}::json_revive({}, &mut |key: &[u16], value| {call}) }}",
+                            text(0)?
+                        )
+                    }
+                    None => format!("{module}::json_parse({})", text(0)?),
+                };
                 (
                     value,
                     if propagate {
@@ -404,11 +465,31 @@ impl Emitter<'_> {
     }
 
     /// A static value of type `ty` as a `dyn` value. `null`: an optional's `None` is `null`.
-    fn boxed(&self, value: &str, ty: Scalar, null: bool, depth: usize) -> Result<String> {
+    /// `shape` orders the properties of the records in it.
+    fn boxed(
+        &self,
+        value: &str,
+        ty: Scalar,
+        null: bool,
+        depth: usize,
+        shape: Option<&JsonShape>,
+    ) -> Result<String> {
         let module = MODULE;
         let empty = if null { "Null" } else { "Undefined" };
         if depth > 16 {
             return invalid("dynamic box nests too deeply");
+        }
+        // The shape of what an optional or an array holds.
+        let inner = match shape {
+            Some(JsonShape::Opt { v, .. } | JsonShape::Array { v }) => Some(&**v),
+            _ => None,
+        };
+        if ty.record_name().is_some() {
+            let Some(JsonShape::Ref { id }) = shape else {
+                return invalid("a boxed record needs its property order");
+            };
+            let function = self.box_record_function(*id, ty)?;
+            return Ok(format!("self::{function}({value})"));
         }
         Ok(match ty {
             Scalar::F64 => format!("{module}::Value::Number({value})"),
@@ -420,14 +501,22 @@ impl Emitter<'_> {
             }
             _ => {
                 let item = format!("__tsr_box_{depth}");
-                if let Some(inner) = ty.defined() {
-                    if let Some(innermost) = inner.defined() {
-                        let defined = self.boxed(&item, innermost, false, depth + 1)?;
+                if let Some(inner_ty) = ty.defined() {
+                    if let Some(innermost) = inner_ty.defined() {
+                        let innermost_shape = match shape {
+                            Some(JsonShape::Opt { v, .. }) => match &**v {
+                                JsonShape::Opt { v, .. } => Some(&**v),
+                                _ => None,
+                            },
+                            _ => None,
+                        };
+                        let defined =
+                            self.boxed(&item, innermost, false, depth + 1, innermost_shape)?;
                         format!(
                             "match {value} {{ ::core::option::Option::Some(::core::option::Option::Some({item})) => {defined}, ::core::option::Option::Some(::core::option::Option::None) => {module}::Value::Null, ::core::option::Option::None => {module}::Value::Undefined }}"
                         )
                     } else {
-                        let defined = self.boxed(&item, inner, false, depth + 1)?;
+                        let defined = self.boxed(&item, inner_ty, false, depth + 1, inner)?;
                         format!(
                             "match {value} {{ ::core::option::Option::Some({item}) => {defined}, ::core::option::Option::None => {module}::Value::{empty} }}"
                         )
@@ -438,7 +527,7 @@ impl Emitter<'_> {
                         let Some(variant) = Scalar::union_variant(member) else {
                             return invalid("unsupported union member");
                         };
-                        let boxed = self.boxed(&item, member, false, depth + 1)?;
+                        let boxed = self.boxed(&item, member, false, depth + 1, None)?;
                         arms.push(format!("{ty}::{variant}({item}) => {boxed}"));
                     }
                     format!("match {value} {{ {} }}", arms.join(", "))
@@ -452,7 +541,18 @@ impl Emitter<'_> {
                         Scalar::F64 => format!("{module}::Value::Number"),
                         Scalar::Bool => format!("{module}::Value::Bool"),
                         Scalar::Text => format!("{module}::Value::Text"),
-                        _ => format!("|{item}| {}", self.boxed(&item, element, false, depth + 1)?),
+                        _ => {
+                            let boxed = self.boxed(&item, element, false, depth + 1, inner)?;
+                            // A record boxes through its function: passed as itself.
+                            match boxed.strip_suffix(&format!("({item})")) {
+                                Some(function)
+                                    if function.starts_with("self::__tsr_box_record_") =>
+                                {
+                                    function.to_owned()
+                                }
+                                _ => format!("|{item}| {boxed}"),
+                            }
+                        }
                     };
                     format!(
                         "{module}::Value::array(::std::iter::IntoIterator::into_iter({value}).map({map}).collect())"
@@ -462,6 +562,61 @@ impl Emitter<'_> {
                 }
             }
         })
+    }
+
+    /// The function making a dynamic object of a record of the json table's entry `id`: its
+    /// fields in the entry's order (generated once).
+    fn box_record_function(&self, id: usize, ty: Scalar) -> Result<String> {
+        let name = format!("__tsr_box_record_{id}");
+        if self.box_functions.borrow().contains_key(&id) {
+            return Ok(name);
+        }
+        let Some(JsonShape::Record {
+            name: record,
+            fields: order,
+        }) = self.json_shapes.get(id)
+        else {
+            return invalid(format!("missing record shape {id}"));
+        };
+        if ty.record_name().as_ref() != Some(record) {
+            return invalid(format!("record shape {record} over {ty}"));
+        }
+        self.box_functions.borrow_mut().insert(id, String::new());
+        let Some(fields) = self.records.get(record.as_str()) else {
+            return invalid(format!("unknown record {record}"));
+        };
+        let mut body = String::new();
+        for item in order {
+            let Some((field, rust)) = fields.iter().find(|(field, _)| field.name == item.field)
+            else {
+                return invalid(format!("unknown record field {}", item.field));
+            };
+            let key: Vec<u16> = item.field.encode_utf16().collect();
+            let key = format!("::std::vec::Vec::from({key:?})");
+            let place = format!("__tsr_record.{rust}");
+            match &item.v {
+                // An unset optional field is a missing property, unless the program never
+                // leaves it missing.
+                JsonShape::Opt { null: false, v } if !item.present => {
+                    let Some(inner) = field.ty.defined() else {
+                        return invalid("an optional field shape over a defined field");
+                    };
+                    let boxed = self.boxed("__tsr_field", inner, false, 1, Some(v))?;
+                    body.push_str(&format!(
+                        "    if let ::core::option::Option::Some(__tsr_field) = {place} {{ __tsr_entries.push(({key}, {boxed})); }}\n"
+                    ));
+                }
+                shape => {
+                    let boxed = self.boxed(&place, field.ty, false, 1, Some(shape))?;
+                    body.push_str(&format!("    __tsr_entries.push(({key}, {boxed}));\n"));
+                }
+            }
+        }
+        let function = format!(
+            "\n#[allow(clippy::vec_init_then_push)]\nfn {name}(__tsr_record: {ty}) -> {MODULE}::Value {{\n    let mut __tsr_entries = ::std::vec::Vec::new();\n{body}    {MODULE}::Value::object(__tsr_entries)\n}}\n"
+        );
+        self.box_functions.borrow_mut().insert(id, function);
+        Ok(name)
     }
 
     /// The static value of type `ty` a `dyn` value holds (TypeScript proved its kind; another

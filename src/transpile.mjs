@@ -404,7 +404,8 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       return { type: local.type, ir: local.cell ? { kind: 'cellget', cell: { kind: 'variable', name: local.name } }
         : { kind: 'variable', name: local.name } };
     },
-    nullishOf, definedOf, unionOf, elementOf, tupleOf: type => tupleOf(type), arrayOf });
+    nullishOf, definedOf, unionOf, elementOf, tupleOf: type => tupleOf(type), arrayOf,
+    boxRecords: (value, node) => boxRecords(value, node) });
   const { numbers: modules, namespaceImports, dependencies, dynamicImports, dynamicAliases, staticModules } = discoverModules(source,
     program, project, allowPackages, fail, compilePackages, units, interop, isHostModule);
   let aliasAnalysis;
@@ -2268,7 +2269,10 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       const argument = node.arguments[index];
       if (declared.flags & ts.TypeFlags.Unknown) {
         if (!argument) fail(node, 'an unknown parameter needs an argument');
-        unknownTypes[index] = valueType(checker.getTypeAtLocation(argument)) ?? (dynamic.isDynamicNode(argument) ? DYN : undefined);
+        // A dynamic value TypeScript types as a record (a view) is passed as the dynamic value.
+        unknownTypes[index] = (dynamic.isDynamicNode(argument) ? DYN : undefined) ?? valueType(checker.getTypeAtLocation(argument));
+        // A record passed as `unknown` becomes a dynamic object (the function reads it as one).
+        if (holdsRecords(unknownTypes[index])) unknownTypes[index] = DYN;
         if (!unknownTypes[index]) fail(argument, 'unsupported argument type: ' + typeName(checker.getTypeAtLocation(argument)));
         return;
       }
@@ -3788,6 +3792,9 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       const value = expression(node.expression, locals);
       if (ts.isAsExpression(node) && ts.isConstTypeReference(node.type) || ts.isSatisfiesExpression(node)) return value;
       const target = valueType(checker.getTypeAtLocation(node));
+      // A dynamic value asserted as a record, class or array type stays dynamic (see
+      // `dynamic.view`).
+      if (value.type === DYN && (!target || dynamic.viewable(target))) return value;
       if (!target) fail(node, 'unsupported type assertion');
       // Owned bytes asserted as a Uint8Array or ArrayBuffer stay owned.
       if (target === 'bytes' && value.type === 'typed<u8>') return value;
@@ -4212,6 +4219,11 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
           return { type: 'text', ir: { kind: 'decodetext', ...decoder, input: input.ir } };
         }
       }
+      // JSON's callbacks (a reviver, a replacer) take dynamic values: lowered by `jsonCall`.
+      if (ts.isPropertyAccessExpression(target) && !q(target) && ts.isIdentifier(target.expression)
+          && target.expression.text === 'JSON' && builtin(target.expression)) {
+        return jsonCall(node, target.name.text, locals);
+      }
       let fn = funcs.get(targetSymbol(target));
       const gathers = fn?.rest || fn?.generic && fn.declaration.parameters.at(-1)?.dotDotDotToken;
       // A function value whose type ends with a rest parameter gathers its arguments too.
@@ -4294,10 +4306,6 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       }
       const owns = ownPropertyTest(node, locals);
       if (owns) return owns;
-      if (ts.isPropertyAccessExpression(target) && !q(target) && ts.isIdentifier(target.expression)
-          && target.expression.text === 'JSON' && builtin(target.expression)) {
-        return jsonCall(node, target.name.text, locals);
-      }
       if (ts.isPropertyAccessExpression(target) && !q(target) && ts.isIdentifier(target.expression)
           && target.expression.text === 'Object' && builtin(target.expression) && target.name.text === 'hasOwn'
           && args.length === 2 && dictOf(args[0].type) && args[1].type === 'text') {
@@ -4498,24 +4506,43 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       // The result is a dynamically typed value; TypeScript's `any` is read as `unknown`.
       const [textNode, reviver, ...more] = node.arguments;
       if (!textNode || more.length || node.arguments.some(ts.isSpreadElement)) fail(node, 'JSON.parse takes a string and a reviver');
-      if (reviver && !isUndefined(reviver)) fail(reviver, 'JSON.parse with a reviver is unsupported');
       const text = expression(textNode, locals);
       if (text.type !== 'text') fail(textNode, 'JSON.parse of a value that is not a string is unsupported');
+      if (reviver && !isUndefined(reviver)) return dynamic.parse(text, jsonCallback(reviver, locals, 'reviver'));
       return dynamic.parse(text);
     }
     if (name !== 'stringify') fail(node, `JSON.${name} is unsupported`);
     const [valueNode, replacer, space, ...rest] = node.arguments;
     if (!valueNode || rest.length || node.arguments.some(ts.isSpreadElement)) fail(node, 'JSON.stringify takes a value, a replacer and a space');
-    if (replacer && !isUndefined(replacer)) fail(replacer, 'JSON.stringify with a replacer is unsupported');
-    const value = expression(valueNode, locals);
+    let value = expression(valueNode, locals);
+    // A replacer works on dynamic values: a static value is boxed first (it must not be used
+    // again, as boxing an array moves it).
+    const replacing = replacer && !isUndefined(replacer);
+    if (replacing) value = dynamic.box(value, valueNode);
     const shape = jsonShape(checker.getTypeAtLocation(valueNode), value.type, valueNode);
     if (shape.t === 'opt' && !shape.null) {
       fail(valueNode, 'JSON.stringify of a value that may be undefined returns undefined, not a string; test it first');
     }
     const ir = { kind: 'jsonstringify', value: value.ir, shape };
+    if (jsonDynamic(shape)) ir.dynamic = true;
     // A dynamic value TypeScript does not prove defined may be `undefined`: an optional string.
     const declared = checker.getTypeAtLocation(valueNode);
-    if (shape.t === 'dyn' && (declared.flags & (ts.TypeFlags.Unknown | ts.TypeFlags.Any) || mayBeEmpty(declared))) ir.optional = true;
+    // A function (an inherited method read as a value) is written as nothing too.
+    if (shape.t === 'dyn' && (declared.flags & (ts.TypeFlags.Unknown | ts.TypeFlags.Any) || mayBeEmpty(declared)
+        || checker.getNonNullableType(declared).getCallSignatures().length)) ir.optional = true;
+    if (replacing) {
+      const bare = stripParens(replacer);
+      if (ts.isArrowFunction(bare) || ts.isFunctionExpression(bare)) {
+        ir.replacer = jsonCallback(bare, locals, 'replacer');
+        // The replacer may return `undefined` for the value itself.
+        ir.optional = true;
+      } else {
+        // An array of property names (strings and numbers; other elements are ignored).
+        const keys = expression(replacer, locals);
+        if (keys.type !== DYN && !elementOf(keys.type)) fail(replacer, 'a JSON.stringify replacer must be a function expression or an array');
+        ir.keys = dynamic.box(keys, replacer).ir;
+      }
+    }
     if (space && !isUndefined(space)) {
       const gap = expression(space, locals);
       if (gap.type !== 'f64' && gap.type !== 'text') fail(space, 'JSON.stringify space must be a number or a string');
@@ -4523,6 +4550,115 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       ir.spacetext = gap.type === 'text';
     }
     return { type: ir.optional ? 'optionaltext' : 'text', ir };
+  }
+
+  // A record (or an optional or array of records) becoming a dynamic value: a new object with
+  // the record's properties in JavaScript's order (the order `JSON.stringify` writes, decided
+  // when lowering ends), holding the record's arrays and records as dynamic values in turn.
+  // The record must not be used again (a fresh object, or a local's last use), as an array
+  // that becomes dynamic must not: then the dynamic object is the only reference, as in
+  // JavaScript. An optional field left unset is a missing property, or one holding
+  // `undefined` when the program never leaves it missing (see `decideBoxedFields`).
+  const boxSites = [];
+  const holdsRecords = type => Boolean(recordOf(type) && !tupleOf(type) && !sharedRecordOf(type)
+    || definedOf(type) && holdsRecords(definedOf(type)) || elementOf(type) && holdsRecords(elementOf(type)));
+  function boxRecords(value, node) {
+    if (!holdsRecords(value.type)) return undefined;
+    const shape = jsonShape(checker.getTypeAtLocation(node), value.type, node);
+    const seen = new Set();
+    (function check(part) {
+      if (['number', 'bool', 'text', 'union', 'dyn'].includes(part.t)) return;
+      if (part.t === 'opt' || part.t === 'array') return check(part.v);
+      if (part.t === 'ref') {
+        if (seen.has(part.id)) return;
+        seen.add(part.id);
+        boxSites.push({ id: part.id, node });
+        return jsonTable[part.id].fields.forEach(field => check(field.v));
+      }
+      fail(node, `a record holding ${part.t === 'tuple' ? 'a tuple' : part.t === 'dict' ? 'a dictionary' : 'this value'} cannot become a dynamically typed value`);
+    })(shape);
+    const bare = stripAssertions(node);
+    if (elementOf(value.type)) value = owned(value, node);
+    else if (value.ir.kind === 'variable') movedRecord(bare, node);
+    else if (!ts.isObjectLiteralExpression(bare) && !ts.isCallExpression(bare) && !ts.isNewExpression(bare)) {
+      fail(node, 'a record read from another value cannot become a dynamically typed value (JavaScript would share the object); copy it into a new object literal');
+    }
+    return { type: DYN, ir: { kind: 'dyn', op: 'box', args: [value.ir], shape } };
+  }
+  // A record local at its last use, declared in this function outside any loop around the use.
+  function movedRecord(identifier, node) {
+    const symbol = ts.isShorthandPropertyAssignment(identifier.parent) && identifier.parent.name === identifier
+      ? checker.getShorthandAssignmentValueSymbol(identifier.parent) : checker.getSymbolAtLocation(identifier);
+    const declaration = symbol?.valueDeclaration;
+    if (!declaration || ts.isParameter(declaration) || !currentFunction
+        || !(declaration.pos >= currentFunction.pos && declaration.end <= currentFunction.end)) {
+      fail(node, 'only a record local of this function (at its last use) or a fresh object can become a dynamically typed value (JavaScript would share it)');
+    }
+    let later = false;
+    (function scan(child) {
+      if (later) return;
+      const referenced = ts.isShorthandPropertyAssignment(child.parent) && child.parent.name === child
+        ? checker.getShorthandAssignmentValueSymbol(child.parent) : checker.getSymbolAtLocation(child);
+      if (ts.isIdentifier(child) && child.pos > node.pos && referenced === symbol) later = true;
+      else ts.forEachChild(child, scan);
+    })(currentFunction);
+    if (later) fail(node, 'a record that becomes a dynamically typed value cannot be used afterwards (JavaScript would share it)');
+    for (let parent = node.parent; parent && parent !== currentFunction; parent = parent.parent) {
+      if (ts.isIterationStatement(parent, false) && !(declaration.pos >= parent.pos && declaration.end <= parent.end)
+          || ts.isFunctionLike(parent) && !(declaration.pos >= parent.pos && declaration.end <= parent.end)) {
+        fail(node, 'a record declared outside a loop or closure cannot become a dynamically typed value inside it');
+      }
+    }
+  }
+  // Each optional field of a boxed record: an unset one is a missing property when no record
+  // the program creates holds an explicit `undefined` there, a property holding `undefined`
+  // when none leaves it missing, and unsupported when both happen.
+  function decideBoxedFields() {
+    const done = new Set();
+    for (const { id, node } of boxSites) {
+      if (done.has(id)) continue;
+      done.add(id);
+      const record = jsonTable[id];
+      for (const field of record.fields) {
+        if (field.v.t !== 'opt' || field.v.null) continue;
+        const facts = presence.get(record.name + '.' + field.field)?.facts ?? new Set();
+        if (!facts.has('undefined')) continue;
+        if (facts.has('missing')) {
+          fail(node, `optional field ${field.field} of ${record.name} is missing in some records and holds an explicit undefined in others: as a dynamically typed object, JavaScript would tell them apart (\`in\`, Object.keys) and the compiled record cannot`);
+        }
+        field.present = true;
+      }
+    }
+  }
+
+  // Whether a JSON shape writes a dynamic value somewhere (which can throw: a circular structure).
+  function jsonDynamic(shape, seen = new Set()) {
+    if (shape.t === 'dyn') return true;
+    if (shape.t === 'ref') {
+      if (seen.has(shape.id)) return false;
+      seen.add(shape.id);
+      return jsonDynamic(jsonTable[shape.id], seen);
+    }
+    if (shape.v && jsonDynamic(shape.v, seen)) return true;
+    return [...(shape.items ?? []), ...(shape.fields ?? [])].some(field => jsonDynamic(field.v, seen));
+  }
+
+  // A reviver of `JSON.parse` or a replacer function of `JSON.stringify`: a closure taking the
+  // key (a string) and the value (dynamic) and returning a dynamic value. `this` (the holder)
+  // and the reviver's third argument (the source text) are unsupported.
+  function jsonCallback(node, locals, role) {
+    const fnNode = stripParens(node);
+    if (!ts.isArrowFunction(fnNode) && !ts.isFunctionExpression(fnNode)) {
+      fail(node, `a JSON ${role} must be an arrow function or a function expression`);
+    }
+    if (fnNode.parameters.length > 2) fail(fnNode.parameters[2], `the third argument of a JSON ${role} is unsupported`);
+    if (ts.isFunctionExpression(fnNode)) {
+      (function scan(child) {
+        if (child.kind === K.ThisKeyword) fail(child, `this in a JSON ${role} (the object holding the value) is unsupported`);
+        if (!ts.isFunctionLike(child) || ts.isArrowFunction(child)) ts.forEachChild(child, scan);
+      })(fnNode.body);
+    }
+    return closureExpression(fnNode, locals, 'fn<dyn;text;dyn>', false, { anyDynamic: true }).ir;
   }
 
   // How JSON.stringify writes a value of the TypeScript type `type` (compiled as `irType`).
@@ -5574,12 +5710,21 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     let callType = op === 'foreach' ? undefined : ['map', 'filter', 'flatmap'].includes(op)
       ? unshared(valueType(checker.getTypeAtLocation(node))) : valueType(checker.getTypeAtLocation(node));
     // Methods of a dynamic array (`any[]`): what they return of its elements is dynamic.
+    let guarded;
     if (element === DYN && (op === 'filter' || op === 'find')) {
-      // A type guard narrows what TypeScript says they return, but they return the elements.
-      if (callType && callType !== DYN) fail(node, `${target.name.text} with a type guard over a dynamically typed array is unsupported; narrow each element instead`);
-      callType = op === 'find' ? optionalOf(DYN) : arrayOf(DYN);
+      // A type guard narrows what TypeScript says they return: the elements found are read
+      // as that type afterwards.
+      const dynamicResult = op === 'find' ? optionalOf(DYN) : arrayOf(DYN);
+      if (callType && callType !== DYN && callType !== dynamicResult) {
+        guarded = callType;
+        const narrowed = op === 'find' ? definedOf(guarded) ?? guarded : elementOf(guarded);
+        if (!narrowed || !dynamic.unboxable(narrowed)) {
+          fail(node, `${target.name.text} with a type guard to ${typeName(checker.getTypeAtLocation(node))} over a dynamically typed array is unsupported (only primitive types are read out of dynamic values)`);
+        }
+      }
+      callType = dynamicResult;
     }
-    if (!callType && element === DYN) callType = { map: arrayOf(DYN), reduce: DYN }[op];
+    if (element === DYN && (op === 'map' ? !elementOf(callType) : !callType)) callType = { map: arrayOf(DYN), reduce: DYN }[op];
     if (op !== 'foreach' && !callType) fail(node, 'unsupported result type: ' + typeName(checker.getTypeAtLocation(node)));
     const result = op === 'map' ? elementOf(callType) : op === 'flatmap' ? callType : op === 'reduce' ? callType
       : op === 'foreach' ? 'optionalnumber' : 'bool';
@@ -5590,6 +5735,17 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     if (op === 'foreach') return { type: 'void', ir: { kind: 'foreach', input: input.ir, callback } };
     const ir = { kind: 'arraycallback', op, input: input.ir, callback };
     if (reduce) ir.initial = coerce(owned(expression(node.arguments[1], locals), node.arguments[1]), result, node.arguments[1]);
+    if (guarded && op === 'find') {
+      return dynamic.unbox({ type: DYN, ir: dynamic.fromOptional(ir) }, guarded, node);
+    }
+    if (guarded) {
+      // Each element the filter kept, read as the type its guard proved.
+      const name = '__tsr_guarded' + forOfEntries++;
+      const narrowed = elementOf(guarded);
+      const read = dynamic.unbox({ type: DYN, ir: { kind: 'variable', name } }, narrowed, node, checker.getTypeArguments(checker.getTypeAtLocation(node))[0]);
+      return { type: guarded, ir: { kind: 'arraycallback', op: 'map', input: ir,
+        callback: { element: name, type: narrowed, body: [{ kind: 'return', value: read.ir }] } } };
+    }
     return { type: callType, ir };
   }
   function lowerCallback(fnNode, locals, { element, result, reduce, truthy, void: isVoid, index: indexType = 'f64',
@@ -5670,8 +5826,11 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       }
       const type = role === 'accumulator' ? result : role === 'index' ? indexType : element;
       const paramType = checker.getTypeAtLocation(param.name);
-      // The `any` element of a dynamic array (`any[]`) is a dynamic value.
-      const declared = type === DYN && paramType.flags & ts.TypeFlags.Any ? DYN : valueType(paramType);
+      // The `any` element of a dynamic array (`any[]`) is a dynamic value, and one TypeScript
+      // types as a record or array is a view of it (see `dynamic.view`).
+      const paramStatic = valueType(paramType);
+      const declared = type === DYN && (paramType.flags & ts.TypeFlags.Any || !paramStatic || dynamic.viewable(paramStatic))
+        ? DYN : paramStatic;
       // A Uint8Array parameter spells a borrowed view; the element of an array of owned bytes is one.
       const borrows = declared === 'bytes' && type === 'typed<u8>' || declared === 'dataview' && type === 'typed<view>';
       if (declared !== type && !borrows) fail(param, `callback parameter has type ${declared ?? 'unsupported'}, expected ${type}`);
@@ -6283,7 +6442,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     if (thisParameter) fail(thisParameter, '`this` is unsupported');
   }
 
-  function closureExpression(fnNode, locals, expected, allowAsync = false) {
+  function closureExpression(fnNode, locals, expected, allowAsync = false, { anyDynamic = false } = {}) {
     rejectThis(fnNode);
     let type = expected;
     if (!type) {
@@ -6348,7 +6507,9 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       }
       // `b?: T` is `T | undefined`, as the function type's parameter is.
       if (param.questionToken && !definedOf(paramType)) fail(param, 'an optional closure parameter needs an optional parameter type');
-      const declared = valueType(checker.getTypeAtLocation(param.name));
+      const paramChecked = checker.getTypeAtLocation(param.name);
+      // An `any` parameter where a dynamic value is passed is that dynamic value.
+      const declared = anyDynamic && paramType === DYN && paramChecked.flags & ts.TypeFlags.Any ? DYN : valueType(paramChecked);
       if (declared !== paramType) fail(param, `closure parameter has type ${declared ?? 'unsupported'}, expected ${paramType}`);
       // A parameter the body assigns (`code -= 0x10000`) is a mutable local copy of the argument.
       const assigned = !isCollection(paramType) && !hasFn(paramType) && ts.isBlock(fnNode.body)
@@ -8807,8 +8968,10 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       // would only be unwrapped again.
       const narrowed = declared && definedOf(declared) === expr.type && ts.isIdentifier(decl.name)
         && (!mutable || !reassigned(decl.name));
-      const type = !narrowed && (decl.type || expr.type === 'undefined' || mutable && declared && definedOf(declared) === expr.type)
+      let type = !narrowed && (decl.type || expr.type === 'undefined' || mutable && declared && definedOf(declared) === expr.type)
         ? declared : expr.type;
+      // A dynamic value declared as a record or array type stays dynamic (see `dynamic.view`).
+      if (expr.type === DYN && (!type || dynamic.viewable(type))) type = DYN;
       if (!type) fail(decl, 'unsupported local type: ' + typeName(checker.getTypeAtLocation(decl.name)));
       if (hasFn(type)) {
         if (mutable || !fnOf(definedOf(type) ?? type)) fail(decl, 'a function value local must be a const holding one function');
@@ -9070,7 +9233,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       const call = expression(update, locals);
       if (call.ir.kind !== 'call' && call.ir.kind !== 'invoke' && call.ir.kind !== 'callfunc' && call.ir.kind !== 'mutate'
           && call.ir.kind !== 'arraypop' && call.ir.kind !== 'arraysplice' && call.ir.kind !== 'host' && !(call.ir.kind === 'datecall' && call.ir.op.startsWith('set'))
-          && !(call.ir.kind === 'dyn' && ['push', 'parse'].includes(call.ir.op))
+          && !(call.ir.kind === 'dyn' && ['push', 'pop', 'parse'].includes(call.ir.op))
           && call.ir.kind !== 'regexpcall' && call.ir.kind !== 'weakcall') {
         fail(update, 'only calls to module functions can be statements');
       }
@@ -13901,6 +14064,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
 
   decideSpreads();
   decideJsonOrders();
+  decideBoxedFields();
   // Only records the emitted code names, directly or through other records' fields.
   const named = text => [...text.matchAll(/record<([A-Za-z0-9]+)>/gu)].map(match => match[1]);
   const classIr = [...(errorRoot ? [errorRoot] : []), ...unionRoots, ...classList].map(info => ({ name: info.name,

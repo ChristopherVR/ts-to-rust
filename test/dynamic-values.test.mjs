@@ -323,6 +323,247 @@ export function arrays(): string {
 }
 `;
 
+const CHANGES = `function attempt(run: () => string): string {
+  try {
+    return run();
+  } catch (error) {
+    return error instanceof TypeError ? 'TypeError: ' + error.message
+      : error instanceof RangeError ? 'RangeError: ' + error.message : 'other';
+  }
+}
+
+export function holes(): string {
+  const data: unknown = JSON.parse('{"list":[1,2,3],"o":{}}');
+  const record = data as Record<string, unknown>;
+  const list = record['list'] as unknown[];
+  const out: string[] = [];
+  list[5] = 'six';
+  out.push(String(list.length), JSON.stringify(list), Object.keys(list).join(), String(3 in list), String(5 in list));
+  delete list[1];
+  out.push(JSON.stringify(list), String(1 in list), String(list[1]), list.join('-'), String(list));
+  out.push(String(list.indexOf(undefined)), String(list.includes(undefined)), String(list.lastIndexOf(undefined)));
+  out.push(JSON.stringify(list.slice(0, 3)), String(list.slice(0, 3).length), String(1 in list.slice(0, 3)));
+  out.push(JSON.stringify(Object.entries(list)), JSON.stringify(Object.values(list)));
+  const seen: string[] = [];
+  list.forEach((item, index) => { seen.push(index + '=' + String(item)); });
+  out.push(seen.join(','));
+  out.push(String(list.filter(item => item !== 'six').length), String(list.some(item => item === undefined)),
+    String(list.every(item => item !== undefined)), String(list.findIndex(item => item === undefined)),
+    String(list.find(item => item === undefined)));
+  list.length = 2;
+  out.push(JSON.stringify(list), String(list.length));
+  list.length = 4;
+  out.push(JSON.stringify(list), String(2 in list));
+  out.push(attempt(() => { list.length = -1; return 'set'; }));
+  out.push(attempt(() => { list.length = 1.5; return 'set'; }));
+  out.push(attempt(() => { delete (list as unknown as Record<string, unknown>)['length']; return 'deleted'; }));
+  for (const item of list) out.push('of:' + String(item));
+  const copy = list.concat([7]);
+  out.push(JSON.stringify(copy), String(1 in copy), String(list.at(1)));
+  return out.join('\\n');
+}
+
+export function writes(): string {
+  const data: unknown = JSON.parse('{"list":[1,2,3,4],"o":{"k":[10,20]}}');
+  const record = data as Record<string, unknown>;
+  const list = record['list'] as unknown[];
+  const out: string[] = [];
+  list.forEach((item, index) => {
+    out.push(String(item));
+    if (index === 0) list.push(5);
+    if (index === 1) list[3] = 'changed';
+  });
+  out.push(JSON.stringify(list));
+  const doubled = list.map(item => typeof item === 'number' ? item * 2 : item);
+  out.push(JSON.stringify(doubled));
+  const kept = list.filter((item, index) => {
+    if (index === 0) list.pop();
+    return true;
+  });
+  out.push(JSON.stringify(kept), JSON.stringify(list));
+  const total = list.reduce((sum: number, item) => sum + (typeof item === 'number' ? item : 0), 0);
+  out.push(String(total));
+  const found = list.find((item, index) => {
+    if (index === 0) list.length = 1;
+    return item === 'changed';
+  });
+  out.push(String(found), JSON.stringify(list));
+  const nested = (record['o'] as Record<string, unknown>)['k'] as unknown[];
+  nested.forEach(item => { (record['o'] as Record<string, unknown>)['seen'] = item; });
+  out.push(JSON.stringify(record));
+  return out.join('\\n');
+}
+
+export function guards(): string {
+  const data: unknown = JSON.parse('[1,"a",null,"b",2,{"x":1}]');
+  const out: string[] = [];
+  if (Array.isArray(data)) {
+    const strings = data.filter((item): item is string => typeof item === 'string');
+    out.push(strings.join('+'), String(strings.length));
+    const numbers = data.filter((item): item is number => typeof item === 'number');
+    out.push(String(numbers.reduce((a, b) => a + b, 0)));
+    const first = data.find((item): item is string => typeof item === 'string');
+    out.push(String(first), String(first?.length));
+    const none = data.find((item): item is boolean => typeof item === 'boolean');
+    out.push(String(none));
+  }
+  return out.join('|');
+}
+
+export function inheritedValues(): string {
+  const data: unknown = JSON.parse('{"a":{"toString":1,"hasOwnProperty":"no","b":{"valueOf":2}},"list":[1]}');
+  const record = data as Record<string, unknown>;
+  const a = record['a'] as Record<string, unknown>;
+  const list = record['list'] as unknown[];
+  const out: string[] = [];
+  out.push(typeof record.toString, String(record.toString === list.toString), String(record.toString === record.valueOf),
+    String(record.hasOwnProperty === a.b), String(record.toString), String((record.constructor as unknown as Record<string, unknown>).name));
+  const holder: Record<string, unknown> = { f: record.toString, g: [record.toString], h: 1 };
+  out.push(String((list.constructor as unknown as Record<string, unknown>).name), String((record.toString as unknown as Record<string, unknown>).length),
+    JSON.stringify(holder), String(JSON.stringify(record.toString)));
+  out.push(attempt(() => a.toString()));
+  out.push(attempt(() => String(a.hasOwnProperty('b'))));
+  out.push(attempt(() => String(a)));
+  out.push(attempt(() => String(Number(a))));
+  out.push(attempt(() => String(a.b)));
+  out.push(attempt(() => String((a.b as Record<string, unknown>).toString())));
+  out.push(attempt(() => String([a].join())));
+  out.push(attempt(() => record['a' + ''] === a ? (record['a'] as Record<string, unknown>).toString() : 'x'));
+  out.push(String(a.constructor === Object), String(record.constructor === Object), String(list.constructor === Array));
+  return out.join('\\n');
+}
+
+export function circular(): string {
+  const out: string[] = [];
+  const a: Record<string, unknown> = {};
+  a['a'] = a;
+  out.push(attempt(() => JSON.stringify(a)));
+  const b: Record<string, unknown> = { x: { y: [1, {}] } };
+  (((b['x'] as Record<string, unknown>)['y'] as unknown[])[1] as Record<string, unknown>)['z'] = b;
+  out.push(attempt(() => JSON.stringify(b)));
+  const c: unknown[] = [1];
+  c.push(c);
+  out.push(attempt(() => JSON.stringify(c)));
+  const g: unknown = JSON.parse('{"a":{"b":{"c":{"d":{"e":{"f":{}}}}}}}');
+  let level = g as Record<string, unknown>;
+  for (const key of ["a", "b", "c", "d", "e", "f"]) level = level[key] as Record<string, unknown>;
+  level["g"] = (g as Record<string, unknown>)["a"];
+  out.push(attempt(() => JSON.stringify(g)));
+  const e: Record<string, unknown> = {};
+  e[''] = e;
+  out.push(attempt(() => JSON.stringify(e)));
+  return out.join('\\n');
+}
+
+interface Holder {
+  name: string;
+  extra: unknown;
+}
+
+export function nestedCircular(): string {
+  const loop: Record<string, unknown> = {};
+  loop['self'] = loop;
+  const holder: Holder = { name: 'h', extra: loop };
+  try {
+    return JSON.stringify(holder);
+  } catch (error) {
+    return error instanceof TypeError ? error.message : 'other';
+  }
+}
+
+export function revivers(): string {
+  const out: string[] = [];
+  const keys: string[] = [];
+  const parsed: unknown = JSON.parse('{"a":[1,2,{"b":3}],"c":"d","e":4}', (key, value) => {
+    keys.push(key);
+    if (key === 'e') return undefined;
+    if (typeof value === 'number') return value * 10;
+    return value;
+  });
+  out.push(JSON.stringify(parsed), keys.join(','));
+  const arrays: unknown = JSON.parse('[1,2,3]', (key: string, value: unknown) => key === '1' ? undefined : value);
+  out.push(JSON.stringify(arrays), String(Array.isArray(arrays) && 1 in arrays));
+  const replaced = JSON.stringify({ a: 1, b: 'x', c: [1, 2] }, (key, value) => {
+    if (key === 'b') return undefined;
+    if (typeof value === 'number') return value + 1;
+    return value;
+  });
+  out.push(String(replaced));
+  const data: unknown = JSON.parse('{"z":1,"a":{"z":2,"q":3},"1":4}');
+  out.push(String(JSON.stringify(data, ['a', 'z', 1, 'missing'])));
+  out.push(String(JSON.stringify(data, ['a', 'z'], 2)));
+  out.push(String(JSON.stringify(data, (key: string, value: unknown) => key === '' ? [value, key] as unknown[] : value, '--')));
+  out.push(String(JSON.stringify(data, () => undefined)));
+  return out.join('\\n');
+}
+
+interface Child {
+  id: number;
+  label?: string;
+}
+
+interface Config {
+  name: string;
+  size: number;
+  tags: string[];
+  child: Child;
+  note?: string | undefined;
+}
+
+interface ViewChild {
+  id: number;
+  label?: string;
+  seen?: boolean;
+}
+
+interface ViewConfig {
+  name: string;
+  size: number;
+  tags: string[];
+  child: ViewChild;
+  note?: string;
+}
+
+export function views(): string {
+  const data: unknown = JSON.parse('{"name":"cfg","size":3,"tags":["a","b"],"child":{"id":7},"extra":true}');
+  const config = data as ViewConfig;
+  const out: string[] = [];
+  out.push(config.name, String(config.size + 1), String(config.tags.length), config.tags.join('/'), String(config.child.id),
+    String(config.child.label), String(config.note));
+  config.child.label = 'set';
+  out.push(JSON.stringify(data));
+  const items = JSON.parse('[{"id":1},{"id":2,"label":"two"}]') as ViewChild[];
+  out.push(items.map(item => String(item.id) + ':' + String(item.label)).join(','));
+  for (const item of items) out.push(String(item.id));
+  const missing = JSON.parse('{}') as ViewConfig;
+  out.push(attempt(() => String(missing.child.id)));
+  return out.join('|');
+}
+
+function describe(value: unknown): string {
+  return JSON.stringify(value) + ':' + (typeof value === 'object' && value !== null ? Object.keys(value).join() : '-');
+}
+
+export function boxing(): string {
+  const out: string[] = [];
+  const config: Config = { name: 'n', size: 2, tags: ['x'], child: { id: 1, label: 'one' }, note: undefined };
+  const dynamicValue: unknown = config;
+  out.push(describe(dynamicValue), String('note' in (dynamicValue as Record<string, unknown>)));
+  const record = dynamicValue as Record<string, unknown>;
+  record['size'] = 5;
+  (record['tags'] as unknown[]).push('y');
+  out.push(JSON.stringify(dynamicValue), String(record === dynamicValue));
+  out.push(describe({ id: 3 } as Child));
+  const children: Child[] = [{ id: 4 }, { id: 5, label: 'five' }];
+  out.push(describe(children));
+  return out.join('|');
+}
+`;
+
+test('holes, writes, type guards, inherited values, circular JSON, revivers, replacers, views and boxed records match Node', async t => {
+  await compareStrings(t, CHANGES, ['holes', 'writes', 'guards', 'inheritedValues', 'circular', 'nestedCircular', 'revivers', 'views', 'boxing']);
+});
+
 test('TypeErrors, inherited properties and array methods of dynamic values match JavaScript', async t => {
   await compareStrings(t, METHODS, ['errors', 'inherited', 'arrays']);
 });
@@ -346,9 +587,13 @@ test('dynamic values outside the exact forms fail at conversion', async t => {
     ['compound assignment', "export function f(): void { const x: Record<string, unknown> = {}; x['a'] ??= 1; }\n", /unsupported|assignment/u],
     ['proto literal', "export function f(): unknown[] { const x: Record<string, unknown> = { __proto__: null }; return [x]; }\n", /__proto__/u],
     ['spread literal', "export function f(): string { const a: Record<string, unknown> = {}; const b: Record<string, unknown> = { ...a }; return JSON.stringify(b); }\n", /plain properties/u],
-    ['reviver', "export function f(): string { const x: unknown = JSON.parse('1', (k, v) => v); return String(x); }\n", /reviver|unsupported/u],
-    ['type guard filter', "export function f(): number { const x: unknown = JSON.parse('[1]'); if (Array.isArray(x)) return x.filter((v): v is number => typeof v === 'number').length; return 0; }\n", /type guard/u],
-    ['callback changing the array', "export function f(): number { const x: unknown = JSON.parse('[1]'); if (Array.isArray(x)) return x.map(v => { x[0] = 2; return 1; }).length; return 0; }\n", /cannot change/u],
-    ['record to dynamic', "interface P { a: number }\nexport function f(p: P): string { const x: Record<string, unknown> = { p }; return JSON.stringify(x); }\n", /unsupported|cannot/u],
+    ['reviver using this', "export function f(): string { const x: unknown = JSON.parse('1', function (k, v) { return this; }); return String(x); }\n", /this/u],
+    ['replacer using this', "export function f(): string { return JSON.stringify({ a: 1 }, function (k, v) { return this; }) ?? ''; }\n", /this/u],
+    ['type guard to a record', "interface P { a: number }\nexport function f(): number { const x: unknown = JSON.parse('[1]'); if (Array.isArray(x)) return x.filter((v): v is P => typeof v === 'object').length; return 0; }\n", /type guard/u],
+    ['record parameter to dynamic', "interface P { a: number }\nexport function f(p: P): string { const x: Record<string, unknown> = { p }; return JSON.stringify(x); }\n", /share/u],
+    ['record used after it became dynamic', "interface P { a: number }\nexport function f(): string { const p: P = { a: 1 }; const x: unknown = p; return JSON.stringify(x) + p.a; }\n", /afterwards/u],
+    ['class instance to dynamic', "class C { a = 1; get b(): number { return 2; } }\nexport function f(): string { const x: unknown = new C(); return JSON.stringify(x); }\n", /class|cannot become/u],
+    ['view passed as a record', "interface P { a: number }\nfunction g(p: P): number { return p.a; }\nexport function f(): number { const x = JSON.parse('{\"a\":1}') as P; return g(x); }\n", /cannot be used as/u],
+    ['optional field missing and undefined', "interface P { a?: number | undefined }\nexport function f(): string { const p: P = {}; const q: P = { a: undefined }; const x: unknown[] = [p, q]; return JSON.stringify(x); }\n", /explicit undefined/u],
   ]);
 });

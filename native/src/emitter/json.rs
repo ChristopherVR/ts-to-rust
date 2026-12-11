@@ -6,23 +6,42 @@
 use super::{Emitter, Result, Scopes, invalid};
 use crate::ir::{Expr, JsonShape, Scalar};
 
+/// What `JSON.stringify` is given besides the value: whether a dynamic value in it can throw
+/// (then the result is fallible, propagated as `propagate` says), and the replacer function or
+/// array of property names.
+pub(super) struct JsonOptions<'a> {
+    pub space: Option<&'a Expr>,
+    pub space_text: bool,
+    pub optional: bool,
+    pub dynamic: bool,
+    pub replacer: Option<&'a Expr>,
+    pub keys: Option<&'a Expr>,
+    pub propagate: bool,
+}
+
 /// `null` as UTF-16 code units.
 const NULL: &str = "out.extend_from_slice(&[110, 117, 108, 108]);";
 /// A comma unless the object was just opened.
 const COMMA: &str = "if *out.last().expect(\"an open object\") != 123 { out.push(44); }";
 
 impl Emitter<'_> {
-    /// `JSON.stringify(value, undefined, space?)`: the string, never `undefined` (the front end
-    /// rejects values that may be).
+    /// `JSON.stringify(value, replacer?, space?)`: the string, never `undefined` unless
+    /// `optional` (the front end rejects static values that may be). A dynamic value in it can
+    /// throw (a circular structure, a replacer), so with `json.dynamic` the result is a
+    /// `Result` handled as `dyn_throwing` handles one.
     pub(super) fn json_stringify(
         &self,
         value: &Expr,
         shape: &JsonShape,
-        space: Option<&Expr>,
-        space_text: bool,
-        optional: bool,
+        json: JsonOptions<'_>,
         scope: &Scopes,
     ) -> Result<String> {
+        if self.json_dynamic(shape, &mut Vec::new())? != json.dynamic {
+            return invalid("JSON.stringify of a dynamic value must be marked dynamic");
+        }
+        if (json.replacer.is_some() || json.keys.is_some()) && !matches!(shape, JsonShape::Dyn) {
+            return invalid("a JSON.stringify replacer needs a dynamic value");
+        }
         // A borrowed record parameter is a reference already.
         let borrowed = matches!(value, Expr::Variable { name } if scope.get(name).is_some_and(|local| local.borrowed));
         let (binding, ty) = match self.place(value, scope)? {
@@ -53,17 +72,49 @@ impl Emitter<'_> {
                 return invalid("JSON dynamic shape over a static value");
             }
             // `undefined` writes nothing, and the result is `undefined`.
-            body.push_str("__tsr_json_defined = __tsr_json_0.json_write(out); ");
+            let keys = match json.keys {
+                Some(keys) => format!(
+                    "::core::option::Option::Some({}::json_keys(&{}))",
+                    super::dynamic::MODULE,
+                    self.expression(keys, scope)?
+                        .expect(Scalar::dynamic(), "JSON.stringify replacer")?
+                ),
+                None => "::core::option::Option::None".to_owned(),
+            };
+            match json.replacer {
+                Some(replacer) => {
+                    let Expr::Closure { ty, .. } = replacer else {
+                        return invalid("a JSON.stringify replacer must be a closure");
+                    };
+                    let fallible = self
+                        .fallible_closures
+                        .contains(&(std::ptr::from_ref(replacer) as usize));
+                    let closure = self.closure(replacer, *ty, fallible, scope)?;
+                    let call = if fallible {
+                        "__tsr_json_replacer(key.to_vec(), value)".to_owned()
+                    } else {
+                        "::core::result::Result::Ok(__tsr_json_replacer(key.to_vec(), value))"
+                            .to_owned()
+                    };
+                    body.push_str(&format!(
+                        "let mut __tsr_json_replacer = {closure}; __tsr_json_written = __tsr_json_0.json_replaced(out, ::core::option::Option::Some(&mut |key: &[u16], value| {call}), {keys}); "
+                    ));
+                }
+                None if json.keys.is_some() => body.push_str(&format!(
+                    "__tsr_json_written = __tsr_json_0.json_replaced(out, ::core::option::Option::None, {keys}); "
+                )),
+                None => body.push_str("__tsr_json_written = __tsr_json_0.json_write(out); "),
+            }
         } else {
-            if optional {
+            if json.optional {
                 return invalid("only a dynamic value's JSON can be undefined");
             }
             self.json_write(shape, ty, "__tsr_json_0", 0, &mut body)?;
         }
         let text = self.text_module();
-        let (gap, result) = match space {
+        let (gap, result) = match json.space {
             Some(space) => {
-                let expected = if space_text {
+                let expected = if json.space_text {
                     Scalar::Text
                 } else {
                     Scalar::F64
@@ -71,7 +122,7 @@ impl Emitter<'_> {
                 let value = self
                     .expression(space, scope)?
                     .expect(expected, "JSON space")?;
-                let gap = if space_text {
+                let gap = if json.space_text {
                     self.require_helpers(&["json_indent", "json_gap_text"]);
                     format!("self::{text}::json_gap_text(&{value})")
                 } else {
@@ -86,7 +137,7 @@ impl Emitter<'_> {
             None => (String::new(), String::from("__tsr_json_out")),
         };
         if top_dynamic {
-            let result = if optional {
+            let result = if json.optional {
                 format!(
                     "if __tsr_json_defined {{ ::core::option::Option::Some({result}) }} else {{ ::core::option::Option::None }}"
                 )
@@ -95,13 +146,50 @@ impl Emitter<'_> {
                     "if __tsr_json_defined {{ {result} }} else {{ panic!(\"JSON.stringify returned undefined where a string was expected\") }}"
                 )
             };
-            return Ok(format!(
-                "{{ {binding} {gap}let mut __tsr_json_out: ::std::vec::Vec<u16> = ::std::vec::Vec::new(); let __tsr_json_defined; {{ let out = &mut __tsr_json_out; {body}}} {result} }}"
-            ));
+            let written = format!(
+                "{{ {binding} {gap}let mut __tsr_json_out: ::std::vec::Vec<u16> = ::std::vec::Vec::new(); let __tsr_json_written; {{ let out = &mut __tsr_json_out; {body}}} __tsr_json_written.map(|__tsr_json_defined| {result}) }}"
+            );
+            return Ok(self.dyn_throwing(written, json.propagate));
+        }
+        if json.dynamic {
+            // A dynamic value inside writes what it can and keeps its error for the end.
+            let written = format!(
+                "{{ {binding} {gap}let mut __tsr_json_out: ::std::vec::Vec<u16> = ::std::vec::Vec::new(); {{ let out = &mut __tsr_json_out; {body}}} {}::json_error().map(|()| {result}) }}",
+                super::dynamic::MODULE
+            );
+            return Ok(self.dyn_throwing(written, json.propagate));
         }
         Ok(format!(
             "{{ {binding} {gap}let mut __tsr_json_out: ::std::vec::Vec<u16> = ::std::vec::Vec::new(); {{ let out = &mut __tsr_json_out; {body}}} {result} }}"
         ))
+    }
+
+    /// Whether a shape writes a dynamic value somewhere (through the records it names).
+    fn json_dynamic(&self, shape: &JsonShape, seen: &mut Vec<usize>) -> Result<bool> {
+        Ok(match shape {
+            JsonShape::Dyn => true,
+            JsonShape::Opt { v, .. } | JsonShape::Array { v } | JsonShape::Dict { v } => {
+                self.json_dynamic(v, seen)?
+            }
+            JsonShape::Tuple { items: fields } | JsonShape::Record { fields, .. } => {
+                let mut any = false;
+                for field in fields {
+                    any |= self.json_dynamic(&field.v, seen)?;
+                }
+                any
+            }
+            JsonShape::Ref { id } => {
+                if seen.contains(id) {
+                    return Ok(false);
+                }
+                seen.push(*id);
+                let Some(inner) = self.json_shapes.get(*id) else {
+                    return invalid(format!("missing JSON record shape {id}"));
+                };
+                self.json_dynamic(inner, seen)?
+            }
+            _ => false,
+        })
     }
 
     /// The type a written value is borrowed as: slices for strings, arrays and typed arrays.
@@ -255,7 +343,7 @@ impl Emitter<'_> {
                     return invalid("JSON dynamic shape over a static value");
                 }
                 // `undefined` in an array is written as null.
-                code.push_str(&format!("if !{var}.json_write(out) {{ {NULL} }} "));
+                code.push_str(&format!("if !{var}.json_nested(out) {{ {NULL} }} "));
             }
             JsonShape::Dict { v } => {
                 let Some(value) = ty.dict_value() else {
@@ -286,10 +374,10 @@ impl Emitter<'_> {
         code: &mut String,
     ) -> Result<()> {
         if matches!(shape, JsonShape::Dyn) {
-            // An `undefined` member is skipped.
-            code.push_str(&format!("if !{var}.is_undefined() {{ {COMMA} {key}"));
-            self.json_write(shape, ty, var, depth, code)?;
-            code.push_str("} ");
+            // A member writing nothing (`undefined`, a function) is taken back.
+            code.push_str(&format!(
+                "{{ let __tsr_json_mark = out.len(); {COMMA} {key}if !{var}.json_nested(out) {{ out.truncate(__tsr_json_mark); }} }} "
+            ));
             return Ok(());
         }
         if let JsonShape::Opt { null: false, v } = shape
@@ -298,10 +386,8 @@ impl Emitter<'_> {
             // An unset optional dynamic property, or one holding `undefined`, is skipped.
             let next = format!("__tsr_json_{}", depth + 1);
             code.push_str(&format!(
-                "if let ::core::option::Option::Some({next}) = {var} && !{next}.is_undefined() {{ {COMMA} {key}"
+                "if let ::core::option::Option::Some({next}) = {var} {{ let __tsr_json_mark = out.len(); {COMMA} {key}if !{next}.json_nested(out) {{ out.truncate(__tsr_json_mark); }} }} "
             ));
-            self.json_write(v, Scalar::dynamic(), &next, depth + 1, code)?;
-            code.push_str("} ");
             return Ok(());
         }
         if let JsonShape::Opt { null: false, v } = shape {

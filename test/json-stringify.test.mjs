@@ -70,8 +70,6 @@ test('JSON.stringify matches JavaScript', async t => {
 
 test('JSON.stringify outside the exact forms fails at conversion', async t => {
   await rejects(t, [
-    ['replacer function', "export function f(): string { return JSON.stringify([1], (k, v) => v); }\n", /unsupported/u],
-    ['replacer array', "export function f(): string { return JSON.stringify({ a: 1 }, ['a']); }\n", /JSON.stringify with a replacer is unsupported/u],
     ['may be undefined', "export function f(x: number | undefined): string { return JSON.stringify(x); }\n", /may be undefined/u],
     ['optional field spread', "interface P { a: number; b?: number }\nexport function f(p: P): string { const q: P = { ...p, b: 1 }; return JSON.stringify(q); }\n", /property order of/u],
     ['conflicting orders', "interface P { a: number; b: number }\nexport function f(): string { const p: P = { a: 1, b: 2 }; const q: P = { b: 1, a: 2 }; return JSON.stringify([p, q]); }\n", /different orders/u],

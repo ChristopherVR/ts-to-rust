@@ -929,16 +929,28 @@ impl<'a> Effects<'a> {
                             | D::Keys
                             | D::Values
                             | D::Entries
+                            | D::Text
+                            | D::Number
+                            | D::Join
                     )
                 {
                     self.fatal = true;
                 }
                 self.expressions(args);
             }
-            Expr::JsonStringify { value, space, .. } => {
+            Expr::JsonStringify {
+                value,
+                space,
+                dynamic,
+                replacer,
+                keys,
+                ..
+            } => {
+                // A circular dynamic value or a replacer throws a `TypeError`.
+                self.fatal |= self.range_errors && *dynamic;
                 self.expression(value);
-                if let Some(space) = space {
-                    self.expression(space);
+                for part in [space, replacer, keys].into_iter().flatten() {
+                    self.expression(part);
                 }
             }
             Expr::NumberFormat { value, digits, .. } => {

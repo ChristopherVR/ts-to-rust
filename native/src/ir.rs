@@ -76,6 +76,10 @@ pub(crate) enum JsonShape {
 pub(crate) struct JsonField {
     pub field: String,
     pub v: JsonShape,
+    /// An optional field that, unset, is an own property holding `undefined` when the record
+    /// becomes a dynamic object (else it is missing). `JSON.stringify` skips it either way.
+    #[serde(default)]
+    pub present: bool,
 }
 
 /// A class. Every class of one hierarchy shares the handle type of its root (`class<Root>`);
@@ -396,6 +400,8 @@ pub(crate) enum DynOp {
     /// The elements of a `dyn` array as an array of `dyn` values, for the array methods that
     /// read it.
     Snapshot,
+    /// `array.pop()`.
+    Pop,
     /// Array methods of a `dyn` array: `[array, separator?]`, `[array, value, from?]`,
     /// `[array, start?, end?]`, `[array, index]`, `[array, ...items]`. A `dyn` `undefined`
     /// operand stands for an omitted argument.
@@ -1015,6 +1021,16 @@ pub(crate) enum Expr {
         /// A `dyn` value that may be `undefined`: the result is an optional string.
         #[serde(default)]
         optional: bool,
+        /// The value holds a dynamic value, which can throw (a circular structure, a
+        /// replacer): the result is fallible.
+        #[serde(default)]
+        dynamic: bool,
+        /// A replacer function (`fn<dyn;text;dyn>`, a closure) of a dynamic value.
+        #[serde(default)]
+        replacer: Option<Box<Expr>>,
+        /// An array replacer (a `dyn` array of property names) of a dynamic value.
+        #[serde(default)]
+        keys: Option<Box<Expr>>,
     },
     /// `Number.isFinite`, `Number.isInteger`, `Number.isNaN`, `Number.isSafeInteger`.
     NumberTest {
@@ -1229,6 +1245,10 @@ pub(crate) enum Expr {
         ty: Option<Scalar>,
         #[serde(default)]
         name: Option<String>,
+        /// `box` of a record: the record's fields in property order (as `JSON.stringify`
+        /// writes them).
+        #[serde(default)]
+        shape: Option<JsonShape>,
     },
     /// A `WeakMap`, `WeakSet`, `WeakRef` or `FinalizationRegistry` operation (see `WeakOp`); a
     /// method's receiver is the first argument, and a constructor names the type it makes.

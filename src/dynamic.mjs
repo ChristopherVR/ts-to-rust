@@ -78,7 +78,33 @@ export function createDynamic(ctx) {
   // Whether an expression is dynamic: by its checked type, or `any` of a dynamic value.
   function isDynamicNode(node) {
     const type = ctx.typeAt(node);
-    return ctx.valueType(type) === DYN || anyLike(type) && declaredDynamic(node) || dynamicEntries(node);
+    return ctx.valueType(type) === DYN || anyLike(type) && declaredDynamic(node) || dynamicEntries(node) || view(node);
+  }
+  // A dynamic value TypeScript types as a record, class or array of them (`data as Config`, a
+  // local bound to one, a property of one): it stays dynamic, a view of the same object, so
+  // its properties are read from it when used (a missing one is `undefined`, and reading
+  // through it throws JavaScript's TypeError), and a change through any alias is seen by all.
+  // Reads TypeScript types as primitives are read out of it (`unbox`).
+  function view(node) {
+    node = ctx.stripParens(node);
+    if (ts.isIdentifier(node)) {
+      const symbol = checker.getSymbolAtLocation(node);
+      // Narrowed to a primitive (a type guard), it is read out as one.
+      return Boolean(symbol && marked.has(symbol)) && !primitive(node);
+    }
+    if (ts.isAsExpression(node) || ts.isNonNullExpression(node) || ts.isSatisfiesExpression(node)
+        || ts.isPropertyAccessExpression(node) || ts.isElementAccessExpression(node)) {
+      // A member of a value narrowed to a primitive (`item.toUpperCase` after a guard) is static.
+      const member = ts.isPropertyAccessExpression(node) || ts.isElementAccessExpression(node);
+      return isDynamicNode(node.expression) && !primitive(node) && !(member && primitive(node.expression));
+    }
+    return false;
+  }
+  // Whether a node's checked type is one a dynamic value is read out as (a primitive, or an
+  // optional or union of them).
+  function primitive(node) {
+    const type = ctx.valueType(ctx.typeAt(node));
+    return type !== undefined && type !== DYN && unboxable(type);
   }
   // `Object.values` and `Object.entries` of a dynamic value: a dynamic array, whatever static
   // type TypeScript gives it (`[string, unknown][]`).
@@ -117,9 +143,10 @@ export function createDynamic(ctx) {
     if (value.type === DYN) return value;
     if (value.type === 'undefined') return { type: DYN, ir: dyn(value.null ? 'null' : 'undefined') };
     if (!boxable(value.type)) {
-      fail(node, `a ${value.type} value cannot become a dynamically typed value (only primitives, `
-        + 'arrays of them and other dynamic values do: a record or class instance has an identity and property order '
-        + 'the dynamic value would not share)');
+      const boxed = node && ctx.boxRecords(value, node);
+      if (boxed) return boxed;
+      fail(node, `a ${value.type} value cannot become a dynamically typed value (only primitives, records, `
+        + 'arrays of them and other dynamic values do: a class instance has methods and a prototype the dynamic value would not have)');
     }
     // An array becomes a new dynamic array: the static one must not be used again.
     if (node && (ctx.elementOf(value.type) || ctx.unionOf(value.type) || ctx.unionOf(ctx.definedOf(value.type)))) {
@@ -134,7 +161,8 @@ export function createDynamic(ctx) {
     if (target === DYN) return value;
     if (!unboxable(target)) {
       fail(node, `a dynamically typed value cannot be used as ${target}: only primitives (and optionals and unions of them) `
-        + 'are read out of a dynamic value; keep it dynamic (unknown or Record<string, unknown>)');
+        + 'are read out of a dynamic value; a record or array type keeps it dynamic only in locals, property reads and callbacks '
+        + '(keep it unknown or Record<string, unknown> where it is passed or returned)');
     }
     const extra = { type: target };
     if (ctx.definedOf(target) && !ctx.nullishOf(target) && declared && nullEmpty(declared)) extra.null = true;
@@ -267,18 +295,27 @@ export function createDynamic(ctx) {
         return undefined;
       }
       const name = ts.isPropertyAccessExpression(callee) ? callee.name.text : undefined;
+      if (name === 'pop' && !node.questionDotToken && !callee.questionDotToken && checker.isArrayType(checker.getTypeAtLocation(callee.expression))) {
+        if (args.length) fail(node, 'pop takes no arguments');
+        const receiver = lower(callee.expression, locals);
+        if (receiver.type === DYN) return { type: DYN, ir: dyn('pop', [receiver.ir]) };
+        return undefined;
+      }
       if (name === 'hasOwnProperty' || name === 'toString') {
         if (node.questionDotToken || callee.questionDotToken) fail(node, `optional calls of ${name} are unsupported`);
         const receiver = lower(callee.expression, locals);
         if (receiver.type !== DYN) return undefined;
+        // V8 names the callee in the TypeError of an own property that is not a function.
+        const printed = calleeText(callee);
+        const extra = printed === undefined ? {} : { name: printed };
         if (name === 'toString') {
           if (args.length) fail(node, 'toString of a dynamically typed value takes no arguments');
-          return { type: 'text', ir: dyn('calltostring', [receiver.ir]) };
+          return { type: 'text', ir: dyn('calltostring', [receiver.ir], extra) };
         }
         const key = lower(one(), locals);
-        if (key.type === 'f64') return { type: 'bool', ir: dyn('hasownproperty', [receiver.ir, { kind: 'numbertext', value: key.ir }]) };
+        if (key.type === 'f64') return { type: 'bool', ir: dyn('hasownproperty', [receiver.ir, { kind: 'numbertext', value: key.ir }], extra) };
         if (key.type !== 'text') fail(args[0], 'hasOwnProperty of a dynamically typed value needs a string or number key');
-        return { type: 'bool', ir: dyn('hasownproperty', [receiver.ir, key.ir]) };
+        return { type: 'bool', ir: dyn('hasownproperty', [receiver.ir, key.ir], extra) };
       }
       // Array methods without callbacks, on the array itself.
       if (name && ARRAY_READS.has(name) && checker.isArrayType(checker.getTypeAtLocation(callee.expression))
@@ -319,58 +356,51 @@ export function createDynamic(ctx) {
         if (name === 'at') return { type: DYN, ir: dyn('at', [receiver.ir, args[0] ? position(args[0]) : { kind: 'nonfinite', value: 'nan' }]) };
         return { type: DYN, ir: dyn('concat', [receiver.ir, ...args.map(arg => dynamicOf(arg, locals).ir)]) };
       }
-      // A method of an array TypeScript proved (`Array.isArray`): the methods that only read
-      // it run on a copy of its elements, which they cannot tell apart while nothing changes it.
-      if (snapshot(callee.expression, locals)) return undefined;
+      // A method of an array TypeScript proved (`Array.isArray`) taking a callback.
+      if (snapshot(callee.expression)) return undefined;
       fail(node, 'calling methods of a dynamically typed value is unsupported (narrow it to a static type first; push, toString, hasOwnProperty and the array methods that only read are supported)');
     }
     return undefined;
   }
 
   // Array methods that read the array without changing it: without callbacks (run by the
-  // runtime), and with callbacks (run by the static array lane on a copy).
+  // runtime), and with callbacks (run by the static array lane over the array in place).
   const ARRAY_READS = new Set(['at', 'concat', 'includes', 'indexOf', 'join', 'lastIndexOf', 'slice']);
   const READING_METHODS = new Set([...ARRAY_READS, 'every', 'filter', 'find', 'findIndex', 'findLast', 'findLastIndex',
     'flatMap', 'forEach', 'map', 'reduce', 'some']);
   // Whether `node` is the dynamic array receiver of an array method taking a callback, which
-  // reads a copy of its elements (checking that the callback cannot change them).
-  function snapshot(node, locals) {
+  // reads its elements in place (its length once, each element when its turn comes, as
+  // JavaScript does, so a callback may change the array).
+  function snapshot(node) {
     const access = node.parent;
     const call = access?.parent;
     if (!access || !ts.isPropertyAccessExpression(access) || access.expression !== node || ARRAY_READS.has(access.name.text)
         || !READING_METHODS.has(access.name.text) || !call || !ts.isCallExpression(call) || call.expression !== access
         || call.questionDotToken || access.questionDotToken || !checker.isArrayType(checker.getTypeAtLocation(node))) return false;
-    for (const arg of call.arguments) unchanging(arg, locals);
     return true;
   }
-  // A callback of an array method reading a copy must not change dynamic values: a change to
-  // the array it iterates would not be seen. Calls that may change them fail.
-  const PURE_CALLS = new Set(['String', 'Number', 'Boolean']);
-  function unchanging(node, locals) {
-    (function scan(child) {
-      if ((ts.isBinaryExpression(child) && child.operatorToken.kind >= K.FirstAssignment
-            && child.operatorToken.kind <= K.LastAssignment
-            && (ts.isPropertyAccessExpression(ctx.stripParens(child.left)) || ts.isElementAccessExpression(ctx.stripParens(child.left))))
-          || ts.isDeleteExpression(child)) {
-        fail(child, 'a callback of an array method on a dynamically typed array cannot change properties');
-      }
-      if (ts.isCallExpression(child)) {
-        const callee = ctx.stripParens(child.expression);
-        const pure = ts.isIdentifier(callee) && PURE_CALLS.has(callee.text) && ctx.builtin(callee)
-          || builtinName(callee, 'Array', ['isArray']) || builtinName(callee, 'Object', ['keys', 'values', 'entries', 'hasOwn'])
-          || builtinName(callee, 'Number', ['isFinite', 'isInteger', 'isSafeInteger', 'isNaN'])
-          || builtinName(callee, 'JSON', ['stringify'])
-          || ts.isPropertyAccessExpression(callee) && !isDynamicNode(callee.expression)
-            && !anyLike(checker.getTypeAtLocation(callee.expression))
-          || ts.isPropertyAccessExpression(callee) && READING_METHODS.has(callee.name.text)
-          || ts.isPropertyAccessExpression(callee) && ['toString', 'hasOwnProperty'].includes(callee.name.text);
-        const dynamicArgs = child.arguments.some(arg => dynamicIn(arg, locals) || anyLike(checker.getTypeAtLocation(arg)));
-        if (!pure && (dynamicArgs || ts.isPropertyAccessExpression(callee))) {
-          fail(child, 'a callback of an array method on a dynamically typed array cannot call what may change dynamic values');
-        }
-      }
-      ts.forEachChild(child, scan);
-    })(node);
+  // An expression as V8's CallPrinter prints a callee in "x is not a function": names, `this`,
+  // property reads (a string literal key as `.key`), element reads of names and numbers,
+  // calls as `f(...)`; type assertions and parentheses vanish. Undefined for other forms.
+  function calleeText(node) {
+    node = ctx.stripParens(node);
+    while (ts.isAsExpression(node) || ts.isNonNullExpression(node) || ts.isSatisfiesExpression?.(node) || ts.isParenthesizedExpression(node)) {
+      node = node.expression;
+    }
+    if (ts.isIdentifier(node)) return node.text;
+    if (node.kind === K.ThisKeyword) return 'this';
+    const base = (ts.isPropertyAccessExpression(node) || ts.isElementAccessExpression(node) || ts.isCallExpression(node))
+      && calleeText(node.expression);
+    if (!base) return undefined;
+    const dot = node.questionDotToken ? '?.' : '.';
+    if (ts.isPropertyAccessExpression(node)) return ts.isPrivateIdentifier(node.name) ? undefined : base + dot + node.name.text;
+    if (ts.isCallExpression(node)) return base + (node.questionDotToken ? '?.' : '') + '(...)';
+    const key = ctx.stripParens(node.argumentExpression);
+    const open = node.questionDotToken ? '?.[' : '[';
+    if (ts.isStringLiteral(key) || ts.isNoSubstitutionTemplateLiteral(key)) return base + dot + key.text;
+    if (ts.isNumericLiteral(key)) return base + open + String(Number(key.text)) + ']';
+    if (ts.isIdentifier(key)) return base + open + key.text + ']';
+    return undefined;
   }
 
   // `value.constructor === Object` (`Array`, `String`, `Number`, `Boolean`).
@@ -474,13 +504,25 @@ export function createDynamic(ctx) {
       return value.type === DYN ? { type: 'text', ir: dyn('typeof', [value.ir]) } : undefined;
     }
     if (ts.isBinaryExpression(node)) return binary(node, locals);
-    if (ts.isObjectLiteralExpression(node) || ts.isArrayLiteralExpression(node)) {
-      const contextual = checker.getContextualType(node);
-      const expected = contextual ? ctx.valueType(contextual) : ctx.valueType(checker.getTypeAtLocation(node));
-      if (expected !== DYN) return undefined;
+    if ((ts.isObjectLiteralExpression(node) || ts.isArrayLiteralExpression(node)) && dynamicLiteral(node)) {
       return ts.isObjectLiteralExpression(node) ? objectLiteral(node, locals) : arrayLiteral(node, locals);
     }
     return undefined;
+  }
+
+  // Whether an object or array literal makes a dynamic value: one expected where a dynamic value
+  // is, or (with no type expected, as inside a literal typed `unknown`) a property or element of
+  // a dynamic literal.
+  function dynamicLiteral(node) {
+    const contextual = checker.getContextualType(node);
+    const expected = contextual ? ctx.valueType(contextual) : ctx.valueType(checker.getTypeAtLocation(node));
+    if (expected === DYN) return true;
+    if (contextual) return false;
+    let parent = node.parent;
+    while (parent && ts.isParenthesizedExpression(parent)) parent = parent.parent;
+    if (parent && ts.isPropertyAssignment(parent) && ts.isObjectLiteralExpression(parent.parent)) return dynamicLiteral(parent.parent);
+    if (parent && ts.isArrayLiteralExpression(parent)) return dynamicLiteral(parent);
+    return false;
   }
 
   // `typeof value === 'word'` of a dynamic value.
@@ -543,7 +585,7 @@ export function createDynamic(ctx) {
       ] }];
   }
 
-  return { snapshot, isDynamic, isDynamicNode, mark: symbol => marked.add(symbol), box, unbox, narrow, unboxable, expression, typeofTest, update, deletion, forOf,
+  return { viewable: target => target !== DYN && !unboxable(target) && !/^fn</u.test(target), snapshot, isDynamic, isDynamicNode, mark: symbol => marked.add(symbol), box, unbox, narrow, unboxable, expression, typeofTest, update, deletion, forOf,
     fromOptional: ir => dyn('fromoptional', [ir]), truthy: value => ({ type: 'bool', ir: dyn('truthy', [value.ir]) }),
-    text: value => dyn('text', [value.ir]), parse: text => ({ type: DYN, ir: dyn('parse', [text.ir]) }) };
+    text: value => dyn('text', [value.ir]), parse: (text, reviver) => ({ type: DYN, ir: dyn('parse', reviver ? [text.ir, reviver] : [text.ir]) }) };
 }
