@@ -5426,7 +5426,9 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
         }
         // A fresh value: a literal, `new` collection or call result, also chosen by a
         // conditional or `??`/`||` whose every operand is fresh (`c ? group(a) : new Uint8Array()`).
-        const fresh = node => {
+        // Inside a choice, a call is fresh only when it calls a function by name (a method
+        // such as `map.get(k)` may return a value another reference holds).
+        const fresh = (node, top) => {
           node = stripAssertions(node);
           if (ts.isConditionalExpression(node)) return fresh(node.whenTrue) && fresh(node.whenFalse);
           if (ts.isBinaryExpression(node) && [K.QuestionQuestionToken, K.BarBarToken].includes(node.operatorToken.kind)) {
