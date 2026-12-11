@@ -3712,3 +3712,63 @@ fn rejects_ambiguous_or_untrusted_workspace_source_map_entries() {
         assert!(result.stdout.is_empty());
     }
 }
+
+#[test]
+fn legacy_package_entries_distinguish_disabled_javascript_from_missing_files() {
+    let fixture = Fixture::create(&[
+        (
+            "tsconfig.json",
+            r#"{"files":["entry.ts"],"compilerOptions":{"moduleResolution":"Bundler"}}"#,
+        ),
+        (
+            "jsconfig.json",
+            r#"{"extends":"./tsconfig.json","compilerOptions":{"allowJs":true}}"#,
+        ),
+        (
+            "entry.ts",
+            "import 'present'; import 'present/extra'; import 'missing';",
+        ),
+        (
+            "node_modules/present/package.json",
+            r#"{"main":"./lib/entry","types":"index.d.ts"}"#,
+        ),
+        (
+            "node_modules/present/index.d.ts",
+            "export declare const value: number;",
+        ),
+        (
+            "node_modules/present/lib/entry.js",
+            "export const value = 1;",
+        ),
+        (
+            "node_modules/present/extra.js",
+            "export const otherValue = 2;",
+        ),
+        (
+            "node_modules/missing/package.json",
+            r#"{"main":"./not-there"}"#,
+        ),
+    ]);
+    let (blocked, _) = fixture.graph("tsconfig.json", 1);
+    for specifier in ["present", "present/extra"] {
+        let entry = edge(&blocked, "entry.ts", specifier);
+        assert_eq!(entry["status"], "unresolved");
+        assert_eq!(
+            entry["diagnostic"],
+            "package JavaScript implementation exists but allowJs is disabled"
+        );
+    }
+    assert_eq!(
+        edge(&blocked, "entry.ts", "missing")["diagnostic"],
+        "module has no supported source target"
+    );
+    let (allowed, _) = fixture.graph("jsconfig.json", 1);
+    assert_eq!(
+        edge(&allowed, "entry.ts", "present")["to"],
+        "node_modules/present/lib/entry.js"
+    );
+    assert_eq!(
+        edge(&allowed, "entry.ts", "present/extra")["to"],
+        "node_modules/present/extra.js"
+    );
+}

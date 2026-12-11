@@ -283,7 +283,7 @@ impl<'a> Resolver<'a> {
                 return Err(NO_SOURCE_TARGET.into());
             }
         }
-        if subpath == "." {
+        let (candidate, extensionless) = if subpath == "." {
             let target = if selection.type_only {
                 declaration_entry
             } else {
@@ -292,19 +292,31 @@ impl<'a> Resolver<'a> {
                     .and_then(Value::as_str)
                     .unwrap_or("index")
             };
-            let candidate = scope.join(target);
-            let path = self.probe(&candidate, config.allow_js, selection.type_only, true)?;
-            if !path.starts_with(scope) {
-                return Err("package target escapes package scope".into());
-            }
-            return Ok(path);
-        }
-        let path = self.probe(
-            &scope.join(subpath.trim_start_matches("./")),
+            (scope.join(target), true)
+        } else {
+            (scope.join(subpath.trim_start_matches("./")), extensionless)
+        };
+        let path = match self.probe(
+            &candidate,
             config.allow_js,
             selection.type_only,
             extensionless,
-        )?;
+        ) {
+            Err(error) if error == NO_SOURCE_TARGET && !config.allow_js && !selection.type_only => {
+                match self.probe(&candidate, true, false, extensionless) {
+                    Ok(path) if path.starts_with(scope) => {
+                        return Err(
+                            "package JavaScript implementation exists but allowJs is disabled"
+                                .into(),
+                        );
+                    }
+                    Ok(_) => return Err("package target escapes package scope".into()),
+                    Err(detail) if detail == NO_SOURCE_TARGET => return Err(error),
+                    Err(detail) => return Err(detail),
+                }
+            }
+            result => result?,
+        };
         if !path.starts_with(scope) {
             return Err("package target escapes package scope".into());
         }
