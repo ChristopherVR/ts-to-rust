@@ -39,6 +39,8 @@ fn is_false(value: &bool) -> bool {
 pub struct Report {
     schema_version: u8,
     mode: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    legacy_browser_platform: Option<&'static str>,
     status: &'static str,
     #[serde(skip_serializing_if = "is_false")]
     truncated: bool,
@@ -100,11 +102,22 @@ struct Edge {
     diagnostic: Option<String>,
 }
 
-pub fn discover(root: &Path, projects: Vec<PathBuf>) -> Result<Report> {
-    discover_with_limits(root, projects, DEFAULT_LIMITS)
+pub use resolve::LegacyBrowserPolicy;
+
+pub fn discover(
+    root: &Path,
+    projects: Vec<PathBuf>,
+    legacy_browser: LegacyBrowserPolicy,
+) -> Result<Report> {
+    discover_with_limits(root, projects, DEFAULT_LIMITS, legacy_browser)
 }
 
-fn discover_with_limits(root: &Path, projects: Vec<PathBuf>, limits: Limits) -> Result<Report> {
+fn discover_with_limits(
+    root: &Path,
+    projects: Vec<PathBuf>,
+    limits: Limits,
+    legacy_browser: LegacyBrowserPolicy,
+) -> Result<Report> {
     if projects.is_empty() {
         return Err("at least one --project is required".into());
     }
@@ -117,11 +130,15 @@ fn discover_with_limits(root: &Path, projects: Vec<PathBuf>, limits: Limits) -> 
     let mut report = Report {
         schema_version: 1,
         mode: "native-discovery",
+        legacy_browser_platform: match legacy_browser {
+            LegacyBrowserPolicy::Unspecified => None,
+            LegacyBrowserPolicy::Node => Some("node"),
+        },
         status: "discovered",
         ..Report::default()
     };
     let mut parser = tree_sitter::Parser::new();
-    let mut resolver = Resolver::new(&root);
+    let mut resolver = Resolver::new(&root, legacy_browser);
     'projects: while let Some(project) = queue.pop_first() {
         let project = config::checked(&project, &root)?;
         if visited.contains(&project) {

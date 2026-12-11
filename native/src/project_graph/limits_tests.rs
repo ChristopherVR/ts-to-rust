@@ -79,7 +79,13 @@ fn a_truncated_graph_keeps_complete_rows_and_identifies_the_first_omission() {
             1,
         ),
     ] {
-        let report = discover_with_limits(&input.0, vec!["main.json".into()], limits).unwrap();
+        let report = discover_with_limits(
+            &input.0,
+            vec!["main.json".into()],
+            limits,
+            Default::default(),
+        )
+        .unwrap();
         assert!(!report.is_complete());
         let report = serde_json::to_value(report).unwrap();
         assert_eq!(report["status"], "blocked");
@@ -115,6 +121,7 @@ fn a_graph_that_fits_exactly_is_not_truncated() {
         &input.0,
         vec!["main.json".into(), input.0.join(".").join("main.json")],
         limits,
+        Default::default(),
     )
     .unwrap();
     assert!(report.is_complete());

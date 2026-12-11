@@ -108,7 +108,7 @@ pub fn compile(root: &Path, project: &Path, entry: &Path) -> Result<String> {
     let mut frontend = Frontend {
         root: &root,
         config,
-        resolver: Resolver::new(&root),
+        resolver: Resolver::new(&root, Default::default()),
         parser: Parser::new(),
         active: BTreeSet::new(),
         compiled: BTreeMap::new(),

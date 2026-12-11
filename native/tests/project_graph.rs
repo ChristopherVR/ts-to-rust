@@ -2694,6 +2694,19 @@ fn legacy_browser_mapping_still_blocks_runtime_without_hiding_type_links() {
         "legacy browser package remapping is not supported"
     );
     assert!(edges[1]["to"].is_null());
+    assert!(report.get("legacyBrowserPlatform").is_none());
+
+    let output = fixture
+        .command("tsconfig.json")
+        .args(["--legacy-browser-platform", "node"])
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{:?}", output);
+    let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+    let edges = report["dependencies"].as_array().unwrap();
+    assert_eq!(edges[0]["to"], "node_modules/library/types.d.mts");
+    assert_eq!(edges[1]["to"], "node_modules/library/runtime.mts");
+    assert_eq!(report["legacyBrowserPlatform"], "node");
 }
 
 #[test]
@@ -3512,4 +3525,48 @@ fn dot_directory_imports_obey_node_esm_and_declaration_boundaries() {
     assert_eq!(edge(&report, "src/entry.mts", ".")["status"], "unresolved");
     assert_eq!(edge(&report, "src/entry.cts", ".")["to"], "src/index.ts");
     assert_eq!(edge(&report, "lib/entry.cts", ".")["to"], "lib/index.d.ts");
+}
+
+#[test]
+fn an_explicit_node_legacy_policy_is_independent_of_typescript_bundler_mode() {
+    let fixture = Fixture::create(&[
+        (
+            "tsconfig.json",
+            r#"{"files":["entry.ts"],"compilerOptions":{"moduleResolution":"Bundler","allowJs":true}}"#,
+        ),
+        ("entry.ts", "import 'dual';"),
+        (
+            "node_modules/dual/package.json",
+            r#"{"main":"index.js","browser":"web.js"}"#,
+        ),
+        ("node_modules/dual/index.js", "export const version = 1;"),
+        ("node_modules/dual/web.js", "export const version = 2;"),
+    ]);
+    let (default, _) = fixture.graph("tsconfig.json", 1);
+    assert!(edge(&default, "entry.ts", "dual")["to"].is_null());
+
+    let output = fixture
+        .command("tsconfig.json")
+        .args(["--legacy-browser-platform", "node"])
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{:?}", output);
+    let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(
+        edge(&report, "entry.ts", "dual")["to"],
+        "node_modules/dual/index.js"
+    );
+
+    for args in [
+        &["--legacy-browser-platform", "browser"][..],
+        &["--legacy-browser-platform", "node", "--entry", "entry.ts"][..],
+    ] {
+        let output = fixture
+            .command("tsconfig.json")
+            .args(args)
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(2));
+        assert!(output.stdout.is_empty());
+    }
 }

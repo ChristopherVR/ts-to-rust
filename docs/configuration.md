@@ -81,9 +81,16 @@ The emitter takes no flags: it reads the JSON IR (at most 16 MiB) on standard in
 ## `ts-to-rust-graph`
 
 ```text
-ts-to-rust-graph --root <dir> --project <tsconfig> [--project ...] [--report <new.json>]
+ts-to-rust-graph --root <dir> --project <tsconfig> [--project ...] [--report <new.json>] [--legacy-browser-platform node]
 ts-to-rust-graph --root <dir> --project <tsconfig> --entry <file.ts|file.mts> [--output <new.rs>]
 ```
+
+In graph discovery, select `--legacy-browser-platform node` to ignore the legacy package
+`browser` field for an explicitly Node-targeted graph. This does not change your
+TypeScript resolution mode, custom conditions, or JavaScript source setting. Omit
+it for the strict default: runtime imports from packages with this field remain
+unresolved. The option does not apply to scalar compilation, and resolving a file
+path does not establish that the compiler can emit its runtime behavior.
 
 | Flag | Value | Meaning |
 |---|---|---|

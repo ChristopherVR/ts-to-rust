@@ -19,15 +19,24 @@ const DECLARATION_ONLY: &str =
     "runtime dependency resolves only to a declaration, not implementation";
 type Package = (PathBuf, Value);
 
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+pub enum LegacyBrowserPolicy {
+    #[default]
+    Unspecified,
+    Node,
+}
+
 pub struct Resolver<'a> {
     root: &'a Path,
+    legacy_browser: LegacyBrowserPolicy,
     manifests: BTreeMap<PathBuf, Result<Value>>,
 }
 
 impl<'a> Resolver<'a> {
-    pub fn new(root: &'a Path) -> Self {
+    pub fn new(root: &'a Path, legacy_browser: LegacyBrowserPolicy) -> Self {
         Self {
             root,
+            legacy_browser,
             manifests: BTreeMap::new(),
         }
     }
@@ -194,7 +203,10 @@ impl<'a> Resolver<'a> {
         extensionless: bool,
     ) -> Result<PathBuf> {
         // The legacy browser field remaps implementations, not TypeScript declarations.
-        if !selection.type_only && manifest.get("browser").is_some() {
+        if !selection.type_only
+            && manifest.get("browser").is_some()
+            && self.legacy_browser == LegacyBrowserPolicy::Unspecified
+        {
             return Err("legacy browser package remapping is not supported".into());
         }
         if config.mode != Mode::NodeLegacy
