@@ -3928,30 +3928,23 @@ pub mod __tsr_regex {
             }
         }
 
-        /// `match.groups` as entries (`undefined` without named groups). A group that did
-        /// not take part is a key with the value `undefined`, which a dictionary of strings
-        /// cannot hold: unsupported.
-        pub fn groups(&self) -> Option<Vec<(Vec<u16>, Vec<u16>)>> {
-            assert!(!self.list, "unsupported: the groups of the array a global match returns are undefined");
-            if self.names.is_empty() {
+        /// `match.groups` as entries, in the order of the names (`undefined` without named
+        /// groups, and for the list of a global match). A group that did not take part has
+        /// the value `undefined`.
+        pub fn groups(&self) -> Option<Vec<GroupEntry>> {
+            if self.list || self.names.is_empty() {
                 return None;
             }
-            let mut entries: Vec<(Vec<u16>, Vec<u16>)> = Vec::new();
-            for (name, _) in self.names.iter() {
-                let key: Vec<u16> = name.encode_utf16().collect();
-                if entries.iter().any(|(seen, _)| *seen == key) {
-                    continue;
-                }
-                let Some(value) = self.group(name) else {
-                    panic!("unsupported: match.groups with the group {name} that did not take part (undefined)");
-                };
-                entries.push((key, value));
-            }
-            Some(entries)
+            Some(group_entries(&self.names, |index| self.get(index)))
+        }
+
+        /// `match.indices`: the match itself, read through `range`, `range_count` and
+        /// `group_range`; `undefined` without the d flag.
+        pub fn indices(&self) -> Option<&Self> {
+            self.indices.then_some(self)
         }
 
         fn ranges(&self) -> &[Option<(usize, usize)>] {
-            assert!(self.indices, "unsupported: match.indices is undefined without the d flag");
             &self.caps
         }
 
@@ -3993,14 +3986,40 @@ pub mod __tsr_regex {
             self.caps.len() as f64
         }
 
-        /// `match.index`: undefined (unsupported here) for the list of a global match.
+        /// `match.index` of a match that is not the list of a global match.
         pub fn index(&self) -> f64 {
-            assert!(
-                !self.list,
-                "unsupported: the index of the array a global match returns is undefined"
-            );
+            assert!(!self.list, "the list of a global match has no index");
             self.index
         }
+
+        /// `match.index`: `undefined` for the list of a global match.
+        pub fn index_of(&self) -> Option<f64> {
+            (!self.list).then_some(self.index)
+        }
+    }
+
+    /// A named group and its capture (`undefined` when it did not take part).
+    pub type GroupEntry = (Vec<u16>, Option<Vec<u16>>);
+
+    /// The entries of a groups object: each name once, in order, with the capture of the
+    /// group of that name that took part.
+    fn group_entries(
+        names: &[(String, usize)],
+        capture: impl Fn(usize) -> Option<Vec<u16>>,
+    ) -> Vec<GroupEntry> {
+        let mut entries: Vec<GroupEntry> = Vec::new();
+        for (name, _) in names {
+            let key: Vec<u16> = name.encode_utf16().collect();
+            if entries.iter().any(|(seen, _)| *seen == key) {
+                continue;
+            }
+            let value = names
+                .iter()
+                .filter(|(candidate, _)| candidate == name)
+                .find_map(|&(_, index)| capture(index));
+            entries.push((key, value));
+        }
+        entries
     }
 
     fn to_match(re: &Regex, input: &Arc<[u16]>, caps: &Captures) -> Match {
@@ -4431,29 +4450,22 @@ pub mod __tsr_regex {
             capture(self.input, self.caps, position)
         }
 
-        /// The named groups argument, after the whole string (only with named groups).
-        pub fn groups(&self, position: usize) -> Vec<(Vec<u16>, Vec<u16>)> {
+        /// The named groups argument, after the whole string (only with named groups): a
+        /// group that did not take part has the value `undefined`.
+        pub fn groups(&self, position: usize) -> Vec<GroupEntry> {
             assert!(
                 position == self.caps.len() + 2 && !self.names.is_empty(),
                 "unsupported: argument {position} of the replacement function is not the named groups"
             );
-            let mut entries: Vec<(Vec<u16>, Vec<u16>)> = Vec::new();
-            for (name, _) in self.names {
-                let key: Vec<u16> = name.encode_utf16().collect();
-                if entries.iter().any(|(seen, _)| *seen == key) {
-                    continue;
-                }
-                let value = self
-                    .names
-                    .iter()
-                    .filter(|(candidate, _)| candidate == name)
-                    .find_map(|&(_, index)| capture(self.input, self.caps, index));
-                let Some(value) = value else {
-                    panic!("unsupported: the named groups argument with the group {name} that did not take part (undefined)");
-                };
-                entries.push((key, value));
-            }
-            entries
+            group_entries(self.names, |index| capture(self.input, self.caps, index))
+        }
+
+        /// The named groups argument where every named group takes part in every match.
+        pub fn defined_groups(&self, position: usize) -> Vec<(Vec<u16>, Vec<u16>)> {
+            self.groups(position)
+                .into_iter()
+                .map(|(key, value)| (key, value.expect("every named group takes part")))
+                .collect()
         }
 
         /// The offset argument.
@@ -4688,16 +4700,33 @@ pub mod __tsr_regex {
             all: bool,
             replace: &mut dyn FnMut(&Found<'_>) -> Vec<u16>,
         ) -> Result<Vec<u16>, Thrown> {
+            let Ok(output) = self.replace_with_try(input, all, &mut |found| {
+                Ok::<_, ::core::convert::Infallible>(replace(found))
+            })?;
+            Ok(output)
+        }
+
+        /// `replace_with` with a replacement function that can throw: its error, from the
+        /// first call that fails, is the inner `Err` (the matches are all found first).
+        pub fn replace_with_try<E>(
+            &self,
+            input: &[u16],
+            all: bool,
+            replace: &mut dyn FnMut(&Found<'_>) -> Result<Vec<u16>, E>,
+        ) -> Result<Result<Vec<u16>, E>, Thrown> {
             let found = self.replaced(input, all)?;
             let names = &self.regex().names;
-            let pieces: Vec<Vec<u16>> = found
-                .iter()
-                .map(|caps| replace(&Found { input, caps, names }))
-                .collect();
+            let mut pieces: Vec<Vec<u16>> = Vec::with_capacity(found.len());
+            for caps in &found {
+                match replace(&Found { input, caps, names }) {
+                    Ok(piece) => pieces.push(piece),
+                    Err(error) => return Ok(Err(error)),
+                }
+            }
             let mut pieces = pieces.into_iter();
-            Ok(splice(input, &found, |_, output| {
+            Ok(Ok(splice(input, &found, |_, output| {
                 output.extend(pieces.next().expect("one piece per match"));
-            }))
+            })))
         }
 
         /// `input.split(re, limit)`, with a sticky copy of the regex.
@@ -4743,6 +4772,16 @@ pub mod __tsr_regex {
         replace: &mut dyn FnMut(&Found<'_>) -> Vec<u16>,
     ) -> Result<Vec<u16>, Thrown> {
         re.replace_with(input, all, replace)
+    }
+
+    /// `input.replace(re, fn)` or `replaceAll` with a function that can throw.
+    pub fn string_replace_with_try<E>(
+        input: &[u16],
+        re: &RegExp,
+        all: bool,
+        replace: &mut dyn FnMut(&Found<'_>) -> Result<Vec<u16>, E>,
+    ) -> Result<Result<Vec<u16>, E>, Thrown> {
+        re.replace_with_try(input, all, replace)
     }
 
     /// `input.split(re, limit)`.
