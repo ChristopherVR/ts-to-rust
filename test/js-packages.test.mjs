@@ -1472,6 +1472,55 @@ test('reads after a call that may null the value match JavaScript', async t => {
   } }], "import { run, local } from 'cleared';\nexport function main(): string { return run(false) + ' ' + run(true) + ' ' + local(false) + ' ' + local(true); }\n", ['--compile-package', 'cleared']);
 });
 
+// A dictionary of records of different shapes (the XML and HTML entity maps) stores no
+// `undefined` for the keys a record lacks: they are absent, so an own-key read is present.
+test('own-key reads of dictionaries of records of different shapes match JavaScript', async t => {
+  await matchesNode(t, [{ entities: {
+    'package.json': JSON.stringify({ name: 'entities', version: '1.0.0', main: 'index.js', types: 'index.d.ts' }),
+    'index.d.ts': "export declare function run(html: boolean, name: string): string;\nexport declare function stored(name: string): string;\n",
+    'index.js': [
+      "'use strict';",
+      'function hasOwn(object, key) {',
+      '\treturn Object.prototype.hasOwnProperty.call(object, key);',
+      '}',
+      "var XML = { amp: '&', lt: '<' };",
+      "var HTML = { amp: '&', lt: '<', copy: '\\u00a9', nbsp: '\\u00a0' };",
+      'function lookup(map, name) {',
+      '\tif (hasOwn(map, name)) {',
+      '\t\treturn map[name];',
+      '\t}',
+      "\treturn '?' + name;",
+      '}',
+      'function decode(text, map) {',
+      '\treturn text.replace(/&\\w+;/g, function (all) {',
+      '\t\tvar key = all.slice(1, -1);',
+      '\t\tif (hasOwn(map, key)) {',
+      '\t\t\treturn map[key];',
+      '\t\t}',
+      '\t\treturn all;',
+      '\t});',
+      '}',
+      'function run(html, name) {',
+      "\tvar text = 'a&' + name + ';b&lt;';",
+      '\tif (html) return decode(text, HTML) + lookup(HTML, name).toUpperCase() + lookup(XML, name).length;',
+      '\treturn decode(text, XML) + lookup(XML, name).toUpperCase();',
+      '}',
+      "var ODD = { gt: undefined, quot: '\"' };",
+      'function odd(name) {',
+      '\tif (Object.prototype.hasOwnProperty.call(ODD, name)) {',
+      '\t\treturn ODD[name];',
+      '\t}',
+      "\treturn 'none';",
+      '}',
+      'function stored(name) {',
+      "\treturn String(odd(name)) + (odd(name) === undefined ? ' undefined' : ' set');",
+      '}',
+      'exports.run = run;',
+      'exports.stored = stored;',
+    ].join('\n'),
+  } }], "import { run, stored } from 'entities';\nexport function main(): string { return run(true, 'copy') + ',' + run(false, 'copy') + ',' + run(true, 'amp') + ',' + run(false, 'nbsp') + ',' + stored('gt') + ',' + stored('quot') + ',' + stored('x'); }\n", ['--compile-package', 'entities']);
+});
+
 // A property every class sets to its own constant tells the classes apart: comparing it
 // narrows to the matching classes (`item.kind === LEAF` also tests `instanceof`, and a guard
 // function testing it is a type predicate). Calls of function values drop arguments no

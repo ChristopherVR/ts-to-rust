@@ -101,10 +101,26 @@ export function inferTypes(model, { seeds, imported, recordClasses = new Map(), 
     a = find(a);
     b = find(b);
     if (a === b) return;
+    const stored = storesUndefined.has(a) || storesUndefined.has(b);
     parent[b] = a;
     changed = true;
     mergeRecords(a, b);
-    add(a, [...facts[b]]);
+    addAbsent(a, [...facts[b]]);
+    if (stored) storesUndefined.add(find(a));
+  }
+  // Slots that may hold a stored `undefined`, as opposed to only the `undefined` of a record
+  // field some records lack (`addAbsent`): a dictionary made of records of different shapes
+  // stores no `undefined` for the keys a record lacks, they are absent.
+  const storesUndefined = new Set();
+  let absentOnly = false;
+  function addAbsent(id, list) {
+    const before = absentOnly;
+    absentOnly = true;
+    try {
+      add(id, list);
+    } finally {
+      absentOnly = before;
+    }
   }
   // Fact kinds whose payload is a slot: an array's elements, a record's root.
   const SLOTTED = ['array:', 'record:'];
@@ -115,6 +131,7 @@ export function inferTypes(model, { seeds, imported, recordClasses = new Map(), 
   function add(id, list) {
     const target = find(id);
     const set = facts[target];
+    if (!absentOnly && list.includes('undefined')) storesUndefined.add(target);
     for (let fact of list) {
       fact = canonicalFact(fact);
       if (set.has(fact) || fact === 'false' && set.has('boolean')) continue;
@@ -206,13 +223,13 @@ export function inferTypes(model, { seeds, imported, recordClasses = new Map(), 
       else {
         into.fields.set(key, field);
         into.optional.add(key);
-        add(field, ['undefined']);
+        addAbsent(field, ['undefined']);
       }
     }
     for (const [key, field] of into.fields) {
       if (!from.fields.has(key)) {
         into.optional.add(key);
-        add(field, ['undefined']);
+        addAbsent(field, ['undefined']);
       }
     }
     for (const key of from.optional) into.optional.add(key);
@@ -238,7 +255,7 @@ export function inferTypes(model, { seeds, imported, recordClasses = new Map(), 
       const field = slot(`field:${find(root)}:${key}`, key);
       info.fields.set(key, field);
       info.optional.add(key);
-      add(field, ['undefined']);
+      addAbsent(field, ['undefined']);
       changed = true;
     }
     return info.fields.get(key);
@@ -2108,7 +2125,12 @@ export function inferTypes(model, { seeds, imported, recordClasses = new Map(), 
         if (recordsOf(object).length && dictionaryKey(node, index, context)) {
           const present = index.every(fact => fact === 'string') && ownKeyGuarded(node);
           if (present) presentReads.set(nodeId(node) + sfx(node, context), recordsOf(object));
-          return recordsOf(object).flatMap(root => present ? read(makeDictionary(root)) : [...read(makeDictionary(root)), 'undefined']);
+          // (A present key reads a stored value: `undefined` only if one is stored.)
+          return recordsOf(object).flatMap(root => {
+            const dict = makeDictionary(root);
+            if (!present) return [...read(dict), 'undefined'];
+            return storesUndefined.has(find(dict)) ? read(dict) : read(dict).filter(fact => fact !== 'undefined');
+          });
         }
         note(node, 'element access on a value that is not an array');
         return [];
@@ -3767,7 +3789,7 @@ export function inferTypes(model, { seeds, imported, recordClasses = new Map(), 
     mayBeEmptyRead: (node, s = '') => emptyReads.has(nodeId(node) + s),
     // A dictionary read of a key an own-key test proved present (see ownKeyGuarded).
     // (Only where no value the dictionary stores is `undefined`: the read then asserts it.)
-    isPresentRead: (node, s = '') => presentReads.get(nodeId(node) + s)?.every(root => !read(makeDictionary(root)).includes('undefined')) ?? false,
+    isPresentRead: (node, s = '') => presentReads.get(nodeId(node) + s)?.every(root => !storesUndefined.has(find(makeDictionary(root)))) ?? false,
     // Whether a property access may reach a member of a package class (or its static): false
     // only when its receiver is known to be something else.
     mayReachMember: node => {
