@@ -5,7 +5,7 @@ import { rejects } from './support/compare.mjs';
 test('unsupported Map and Set types name their key or value', async t => {
   await rejects(t, [
     ['a value', 'const M = new Map<number, TextEncoder>();\nexport function f(): number { return M.size; }',
-      /Map<number, TextEncoder> \(value TextEncoder \(method encode: .*\(parameter input: optional, defaulted and rest parameters of function values are unsupported\)/u],
+      /Map<number, TextEncoder> \(value TextEncoder \(method encodeInto: .*\(result TextEncoderEncodeIntoResult\)/u],
     ['a key', 'export function f(s: Set<object>): number { return s.size; }',
       /Set<object> \(key object: only numbers, strings and booleans\)/u],
   ]);

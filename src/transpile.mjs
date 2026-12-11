@@ -1481,8 +1481,8 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
     if (signature.typeParameters?.length) return ' (generic)';
     for (const param of signature.parameters) {
       const declaration = param.valueDeclaration;
-      if (declaration && ts.isParameter(declaration) && (declaration.dotDotDotToken || declaration.questionToken || declaration.initializer)) {
-        return ` (parameter ${param.name}: optional, defaulted and rest parameters of function values are unsupported)`;
+      if (declaration && ts.isParameter(declaration) && (declaration.dotDotDotToken || declaration.initializer)) {
+        return ` (parameter ${param.name}: defaulted and rest parameters of function values are unsupported)`;
       }
       const paramType = checker.getTypeOfSymbol(param);
       const value = valueType(paramType);
@@ -3465,19 +3465,27 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
   }
 
   function invokeIr(callee, args, node, locals) {
+    // Optional parameters a call leaves out are `undefined` (the checker allows leaving out
+    // only optional ones).
+    const fill = params => {
+      if (args.length > params.length || params.slice(args.length).some(param => !definedOf(param))) {
+        fail(node, 'a function value must be called with exactly its declared parameters');
+      }
+      return params.slice(args.length).map(type => ({ kind: 'undefined', type }));
+    };
     const owned = funcOf(callee.type);
     if (owned) {
-      if (args.length !== owned.params.length) fail(node, 'a function value must be called with exactly its declared parameters');
+      const missing = fill(owned.params);
       return { type: owned.result, ir: { kind: 'callfunc', callee: callee.ir,
-        args: args.map((arg, index) => coerce(arg, owned.params[index], node.arguments[index])) } };
+        args: [...args.map((arg, index) => coerce(arg, owned.params[index], node.arguments[index])), ...missing] } };
     }
     const signature = fnOf(callee.type);
     if (!signature) fail(node.expression, 'expected a function value');
-    if (args.length !== signature.params.length) fail(node, 'a function value must be called with exactly its declared parameters');
+    const missing = fill(signature.params);
     return { type: signature.result, ir: { kind: 'invoke', callee: callee.ir,
-      args: args.map((arg, index) => signature.params[index].startsWith('mut<')
+      args: [...args.map((arg, index) => signature.params[index].startsWith('mut<')
         ? lentArgument(node, index, signature.params[index].slice(4, -1), locals)
-        : coerce(arg, signature.params[index], node.arguments[index])) } };
+        : coerce(arg, signature.params[index], node.arguments[index])), ...missing] } };
   }
 
   // `(f || g)(args);` with a pure, optional function value `f` and a module function `g`: the
@@ -4393,10 +4401,11 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
     const slots = mutSlots.get(signature.declaration);
     for (const [index, param] of signature.parameters.entries()) {
       const declaration = param.valueDeclaration;
-      if (declaration && ts.isParameter(declaration)
-          && (declaration.dotDotDotToken || declaration.questionToken || declaration.initializer)) return undefined;
+      if (declaration && ts.isParameter(declaration) && (declaration.dotDotDotToken || declaration.initializer)) return undefined;
       const value = valueType(checker.getTypeOfSymbol(param));
       if (!value || value === 'void' || hasFn(value)) return undefined;
+      // `name?: T`: the parameter is `T | undefined`, which a call leaving it out passes.
+      if (declaration && ts.isParameter(declaration) && declaration.questionToken && !definedOf(value)) return undefined;
       params.push(slots?.has(index) && isCollection(value) ? `mut<${value === 'bytes' ? 'typed<u8>' : value}>` : value);
     }
     const returned = checker.getReturnTypeOfSignature(signature);
@@ -4843,7 +4852,8 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
     const params = signature.params.map((paramType, index) => {
       const param = fnNode.parameters[index];
       if (!param) return { name: '__tsr_arg' + index };
-      if (!ts.isIdentifier(param.name) || param.initializer || param.dotDotDotToken || param.questionToken) {
+      // `b?: T` is `T | undefined`, as the function type's parameter is.
+      if (!ts.isIdentifier(param.name) || param.initializer || param.dotDotDotToken || param.questionToken && !definedOf(paramType)) {
         fail(param, 'closure parameters must be plain names, without defaults, rest or destructuring');
       }
       const declared = valueType(checker.getTypeAtLocation(param.name));

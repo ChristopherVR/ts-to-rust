@@ -49,3 +49,17 @@ test('function-typed defaults that capture or do not match fail closed', async t
       /does not match|TS2322/u],
   ]);
 });
+
+// An optional parameter of a function type or interface method (`name?: string`) is
+// `string | undefined`; a call through the function value that leaves it out passes undefined.
+test('optional parameters of function values match JavaScript', async t => {
+  await compareStrings(t, `interface Access { move(destination: readonly string[], name?: string): string }
+class Store { constructor(private access: Access) {} move(d: readonly string[], name?: string): string { return this.access.move(d, name) + '|' + this.access.move(d); } }
+export function main(): string {
+  const access: Access = { move: (destination, name) => destination.join('/') + ':' + (name ?? '-') };
+  const s = new Store(access);
+  const f = (a: number, b?: number): number => a + (b ?? 100);
+  const g: (a: string, b?: string) => string = (a, b) => a + (b === undefined ? '?' : b);
+  return s.move(['a', 'b'], 'n') + ';' + s.move([]) + ';' + f(1) + ';' + f(1, 2) + ';' + g('x') + g('x', 'y');
+}`, ['main']);
+});
