@@ -706,12 +706,16 @@ export function inferTypes(model, { seeds, imported, recordClasses = new Map(), 
         return ['class:' + info.order];
       }
     }
+    // Only types a declaration file declares: a JSDoc type of the JavaScript (`@typedef`,
+    // `@param {T}`) is the code's to prove, so its own reads and writes are the evidence.
+    const declared = (type.aliasSymbol ?? type.symbol)?.declarations?.length
+      && (type.aliasSymbol ?? type.symbol).declarations.every(decl => decl.getSourceFile().isDeclarationFile);
     // A declared object type of a string index signature and no other members
     // (`interface Zippable { [path: string]: ... }`, `Record<string, T>`): a dictionary, its
     // values seeded when they are of one kind (the code that writes them is otherwise the
     // evidence). One dictionary per declared type, so a recursive one refers to itself.
     const stringIndex = type.flags & F.Object && checker.getIndexInfosOfType(type).find(info => info.keyType.flags & F.String);
-    if (stringIndex && !checker.getPropertiesOfType(type).length && !type.getCallSignatures().length
+    if (declared && stringIndex && !checker.getPropertiesOfType(type).length && !type.getCallSignatures().length
         && !type.getConstructSignatures().length && !checker.isArrayType(type) && !checker.isTupleType(type)) {
       const key = 'tdict:' + checker.typeToString(type, undefined, ts.TypeFormatFlags.NoTruncation | ts.TypeFormatFlags.UseFullyQualifiedType);
       if (declaredRecords.has(key)) return ['record:' + find(declaredRecords.get(key))];
@@ -726,7 +730,7 @@ export function inferTypes(model, { seeds, imported, recordClasses = new Map(), 
     // A declared object type of data properties (`interface DeflateOptions { level?: ... }`): a
     // record of those fields; an optional one may be missing. One record per declared type.
     const inLibrary = decl => /(^|[\\/])lib\.[\w.]*\.d\.ts$/u.test(decl.getSourceFile().fileName);
-    if (type.flags & F.Object && !type.getCallSignatures().length && !type.getConstructSignatures().length
+    if (declared && type.flags & F.Object && !type.getCallSignatures().length && !type.getConstructSignatures().length
         && !checker.getIndexInfosOfType(type).length && checker.getPropertiesOfType(type).length
         && !(type.symbol?.declarations ?? []).some(inLibrary)) {
       const key = 'trec:' + checker.typeToString(type, undefined, ts.TypeFormatFlags.NoTruncation | ts.TypeFormatFlags.UseFullyQualifiedType);
@@ -1270,6 +1274,8 @@ export function inferTypes(model, { seeds, imported, recordClasses = new Map(), 
     (function visit(node) {
       if (found) return;
       if (ts.isBinaryExpression(node) && ts.isAssignmentOperator(node.operatorToken.kind) && hits(node.left)) found = reaches(node);
+      // `var x = v` again (a redeclaration) assigns `x` too.
+      if (ts.isVariableDeclaration(node) && node.initializer && ts.isIdentifier(node.name) && hits(node.name)) found = reaches(node);
       if ((ts.isPrefixUnaryExpression(node) || ts.isPostfixUnaryExpression(node))
           && (node.operator === K.PlusPlusToken || node.operator === K.MinusMinusToken) && hits(node.operand)) found = reaches(node);
       if ((ts.isForInStatement(node) || ts.isForOfStatement(node)) && !ts.isVariableDeclarationList(node.initializer)
@@ -2813,11 +2819,11 @@ export function inferTypes(model, { seeds, imported, recordClasses = new Map(), 
   // or `let` never assigned after its initializer; a field of records whose every object
   // literal gives it the same numeric literal and that no reachable code assigns (fflate's
   // `st = { l: 1 }`). Undefined otherwise.
-  function constantOf(node, context, seen = new Set()) {
+  function conditionConstant(node, context, seen = new Set()) {
     node = strip(node);
     if (ts.isNumericLiteral(node)) return { value: Number(node.text) };
     if (ts.isPrefixUnaryExpression(node) && node.operator === K.ExclamationToken) {
-      const operand = constantOf(node.operand, context, seen);
+      const operand = conditionConstant(node.operand, context, seen);
       return operand && { value: !operand.value };
     }
     if (ts.isIdentifier(node)) {
@@ -2838,7 +2844,7 @@ export function inferTypes(model, { seeds, imported, recordClasses = new Map(), 
       })(scope ?? decl.getSourceFile());
       if (assigned) return undefined;
       seen.add(decl);
-      return constantOf(decl.initializer, context, seen);
+      return conditionConstant(decl.initializer, context, seen);
     }
     if (ts.isPropertyAccessExpression(node) && !node.questionDotToken) {
       // (Reading from `undefined` or `null` throws before the value matters.)
@@ -2866,7 +2872,7 @@ export function inferTypes(model, { seeds, imported, recordClasses = new Map(), 
   function deadBranch(condition, context) {
     // A pure condition whose value is a known constant.
     if (pureCondition(condition)) {
-      const constant = constantOf(condition, context);
+      const constant = conditionConstant(condition, context);
       if (constant) return !constant.value;
     }
     // A pure condition that is always `undefined` or `null` is always false.

@@ -2502,7 +2502,7 @@ impl<'m> Emitter<'m> {
                     self.require_helpers(&["array_at"]);
                     let read = if typed {
                         format!(
-                            "self::{}::at({emitted}.as_slice(), {index_name}){}",
+                            "self::{}::at(&{emitted}[..], {index_name}){}",
                             self.array_module(),
                             number_map(ty)
                         )
@@ -2598,13 +2598,13 @@ impl<'m> Emitter<'m> {
                     self.line(
                         depth,
                         &format!(
-                            "{emitted}.as_mut_slice().sort_by(|left, right| left.is_nan().cmp(&right.is_nan()).then_with(|| left.total_cmp(right)));"
+                            "{emitted}[..].sort_by(|left, right| left.is_nan().cmp(&right.is_nan()).then_with(|| left.total_cmp(right)));"
                         ),
                     );
                 } else {
                     // Integer elements: an unstable sort cannot be told apart from a stable one.
                     let method = if *sort { "sort_unstable" } else { "reverse" };
-                    self.line(depth, &format!("{emitted}.as_mut_slice().{method}();"));
+                    self.line(depth, &format!("{emitted}[..].{method}();"));
                 }
             }
             Stmt::TypedFill {

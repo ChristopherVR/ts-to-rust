@@ -7021,14 +7021,10 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     })(currentFunction);
     closureRegions.push({ start, end, reads: captures.reads });
     for (const user of earlier) closureRegions.push({ start: user.pos, end: user.end, reads: captures.reads });
-    const passed = references.some(reference => {
-      let node = reference;
-      while (ts.isParenthesizedExpression(node.parent)) node = node.parent;
-      return ts.isCallExpression(node.parent) && node.parent.arguments.includes(node);
-    });
     // Lent to calls as `&mut f` when it changes what it captures, else as `&mut &f`.
-    const binding = bindLocal(nameNode, { type, mutable: false, closure: fnNode, fnMut: captures.writes.size > 0 }, locals);
-    return { kind: 'let', name: binding.name, type, mutable: captures.writes.size > 0 || passed, value: value.ir };
+    // (Its type leads with the lifted locals each call lends, see liftedCaptures.)
+    const binding = bindLocal(nameNode, { type: value.type, mutable: false, closure: fnNode, fnMut: captures.writes.size > 0 }, locals);
+    return { kind: 'let', name: binding.name, type: value.type, mutable: captures.writes.size > 0, value: value.ir };
   }
 
   // A closure passed as an argument borrows what it captures for the call: the call's other

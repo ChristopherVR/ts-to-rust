@@ -1909,9 +1909,10 @@ ${fields.map(field => `  ${field.key}: ${field.type} = undefined;\n`).join('')}}
         if (braces) edits.push({ pos: node.end, end: node.end, text: ' }', after: true });
       }
       // `a && b` of an object-or-undefined `a` used as a value (`opts && opts.out`): `b` or
-      // `undefined`, which `(a ? b : undefined)` says in types the compiler takes.
+      // `undefined`, which `(a ? b : undefined)` says in types the compiler takes. (As a
+      // statement, `a && f()`, its value is unused.)
       if (ts.isBinaryExpression(node) && node.operatorToken.kind === K.AmpersandAmpersandToken
-          && types.emptyAnd(node, env.s) === 'undefined' && !inTest(node) && !(() => {
+          && types.emptyAnd(node, env.s) === 'undefined' && !inTest(node) && !ts.isExpressionStatement(node.parent) && !(() => {
             for (let at = node; ; at = at.parent) {
               if (types.isNanOperand(at, env.s)) return true;
               if (!ts.isParenthesizedExpression(at.parent)) return false;
