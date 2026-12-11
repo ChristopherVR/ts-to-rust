@@ -3190,7 +3190,8 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
       // A typed array iterates its elements as numbers.
       return { type: arrayOf('f64'), ir: { kind: 'typedtoarray', input: expression(node, locals).ir } };
     }
-    if (type === 'text') fail(node, 'spreading a string into characters is unsupported');
+    // A string iterates its code points, each a string.
+    if (type === 'text') return { type: arrayOf('text'), ir: { kind: 'textop', op: 'codepoints', input: expression(node, locals).ir, args: [] } };
     fail(node, 'only arrays, Sets and Map keys or values can be spread');
   }
 
@@ -5889,9 +5890,11 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
       }
       const scope = list.flags & ts.NodeFlags.BlockScoped;
       if (scope !== ts.NodeFlags.Const && scope !== ts.NodeFlags.Let) fail(list, 'for...of requires const or let');
-      const input = expression(node.expression, locals);
+      let input = expression(node.expression, locals);
+      // A string iterates its code points, each a string (computed once: strings are values).
+      if (input.type === 'text') input = { type: arrayOf('text'), ir: { kind: 'textop', op: 'codepoints', input: input.ir, args: [] } };
       const element = input.type === 'bytes' || numericTyped(input.type) ? 'f64' : elementOf(input.type);
-      if (!element) fail(node.expression, 'for...of requires an array or a Uint8Array');
+      if (!element) fail(node.expression, 'for...of requires an array, a typed array or a string');
       const iterated = ts.isIdentifier(node.expression) && checker.getSymbolAtLocation(node.expression);
       const bodyScope = new Map(locals);
       const mutable = scope === ts.NodeFlags.Let;

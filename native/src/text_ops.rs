@@ -19,6 +19,25 @@ mod __tsr_text_ops {
     }
 
     // @end-helper
+    // @helper code_points
+    /// A string's iteration: its code points, a surrogate pair as one element and a lone
+    /// surrogate as another.
+    pub(super) fn code_points(text: &[u16]) -> Vec<Vec<u16>> {
+        let mut points = Vec::new();
+        let mut index = 0;
+        while index < text.len() {
+            let pair = (0xD800..0xDC00).contains(&text[index])
+                && text
+                    .get(index + 1)
+                    .is_some_and(|next| (0xDC00..0xE000).contains(next));
+            let end = index + if pair { 2 } else { 1 };
+            points.push(text[index..end].to_vec());
+            index = end;
+        }
+        points
+    }
+
+    // @end-helper
     // @helper text_index
     /// `text[index]`: the code unit at an integral index inside the string, as a string
     /// (`undefined` otherwise, as the index names no property).

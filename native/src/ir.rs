@@ -144,6 +144,9 @@ pub(crate) enum TextOp {
     Index,
     /// `Number(text)`: StringToNumber.
     ToNumber,
+    /// The string's iteration (`for...of`, spread, `Array.from`): its code points, each a
+    /// string; a lone surrogate is one element.
+    CodePoints,
 }
 
 /// Operations on a `T | null | undefined` value (`Option<Option<T>>`: `None` is

@@ -4218,7 +4218,8 @@ impl<'m> Emitter<'m> {
                     | T::Upper
                     | T::Lower
                     | T::ParseFloat
-                    | T::ToNumber => 0,
+                    | T::ToNumber
+                    | T::CodePoints => 0,
                     T::Repeat | T::Index => 1,
                     _ => 2,
                 };
@@ -4237,6 +4238,7 @@ impl<'m> Emitter<'m> {
                     T::ParseInt => &["parse_int", "text_space", "text_vec"],
                     T::ParseFloat => &["parse_float", "text_space"],
                     T::Index => &["text_index", "text_vec"],
+                    T::CodePoints => &["code_points"],
                     T::ToNumber => &["to_number", "text_space"],
                 };
                 if matches!(op, T::Repeat | T::PadStart | T::PadEnd)
@@ -4335,6 +4337,7 @@ impl<'m> Emitter<'m> {
                         format!("index_at({view}, {})", number(0, "0.0_f64")?),
                     ),
                     T::ToNumber => (Scalar::F64, format!("to_number({view})")),
+                    T::CodePoints => (Scalar::TextArray, format!("code_points({view})")),
                 };
                 (ty, format!("self::{module}::{call}"))
             }
