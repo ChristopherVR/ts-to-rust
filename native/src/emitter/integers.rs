@@ -402,30 +402,82 @@ enum Write<'a> {
     },
 }
 
+/// A binding of a local in the planned body: the address of the statement (or of the name,
+/// for loop and catch bindings) that declares it. Two declarations of one name (`i` in two
+/// loops) are two bindings, planned separately.
+type Binding = usize;
+
+/// The bindings in scope where a write happens, innermost last.
+type Visible<'a> = Vec<(&'a str, Binding)>;
+
+fn resolve(visible: &[(&str, Binding)], name: &str) -> Option<Binding> {
+    visible
+        .iter()
+        .rev()
+        .find(|(bound, _)| *bound == name)
+        .map(|(_, binding)| *binding)
+}
+
 #[derive(Default)]
 struct Collected<'a> {
-    /// Binding statements per name: `(F64 lets, other bindings)`.
-    bindings: HashMap<&'a str, (usize, usize)>,
-    writes: Vec<(&'a str, Write<'a>)>,
+    /// Every binding of the body: its name, and whether it is a number `let`.
+    bindings: HashMap<Binding, (&'a str, bool)>,
+    /// Writes to bindings, with the bindings their values can read.
+    writes: Vec<(Binding, Write<'a>, Visible<'a>)>,
     /// The `for` updates recognized as bounded counters, by address.
     counters: HashSet<usize>,
-    /// Locals changed where the plan cannot follow (inside expressions, other statements).
-    opaque: HashSet<&'a str>,
+    /// Bindings changed where the plan cannot follow (inside expressions, other statements).
+    opaque: HashSet<Binding>,
+    /// The scopes the emitter opens (blocks, loops, branches), as frames of bindings.
+    frames: Vec<Visible<'a>>,
 }
 
 impl<'a> Collected<'a> {
-    fn bind(&mut self, name: &'a str, number: bool) {
-        let entry = self.bindings.entry(name).or_default();
-        if number {
-            entry.0 += 1;
-        } else {
-            entry.1 += 1;
+    fn visible(&self) -> Visible<'a> {
+        self.frames.iter().flatten().copied().collect()
+    }
+
+    fn lookup(&self, name: &str) -> Option<Binding> {
+        self.frames
+            .iter()
+            .rev()
+            .find_map(|frame| resolve(frame, name))
+    }
+
+    fn bind(&mut self, name: &'a str, binding: Binding, number: bool) {
+        self.bindings.insert(binding, (name, number));
+        if self.frames.is_empty() {
+            self.frames.push(Vec::new());
+        }
+        self.frames
+            .last_mut()
+            .expect("a frame was pushed")
+            .push((name, binding));
+    }
+
+    fn write(&mut self, name: &str, write: Write<'a>) {
+        if let Some(binding) = self.lookup(name) {
+            let visible = self.visible();
+            self.writes.push((binding, write, visible));
+        }
+    }
+
+    fn changed(&mut self, names: HashSet<&str>) {
+        for name in names {
+            if let Some(binding) = self.lookup(name) {
+                self.opaque.insert(binding);
+            }
         }
     }
 
     fn expression(&mut self, expr: &'a Expr) {
-        self.opaque
-            .extend(crate::effects::expression_assigned(expr));
+        self.changed(crate::effects::expression_assigned(expr));
+    }
+
+    fn block(&mut self, body: &'a [Stmt]) {
+        self.frames.push(Vec::new());
+        self.statements(body);
+        self.frames.pop();
     }
 
     fn statements(&mut self, body: &'a [Stmt]) {
@@ -435,13 +487,16 @@ impl<'a> Collected<'a> {
     }
 
     fn statement(&mut self, statement: &'a Stmt) {
+        let address = std::ptr::from_ref(statement) as usize;
         match statement {
             Stmt::Let {
                 name, ty, value, ..
             } => {
-                self.bind(name, *ty == Scalar::F64);
+                // The value reads the bindings in scope before this one.
                 self.expression(value);
-                self.writes.push((name, Write::Set(value)));
+                let visible = self.visible();
+                self.bind(name, address, *ty == Scalar::F64);
+                self.writes.push((address, Write::Set(value), visible));
             }
             Stmt::Assign { name, op, value } => {
                 self.expression(value);
@@ -455,19 +510,19 @@ impl<'a> Collected<'a> {
                     },
                     Some(binary) => Write::Compound(binary, value),
                 };
-                self.writes.push((name, write));
+                self.write(name, write);
             }
-            Stmt::Declare { name, .. } => self.bind(name, false),
+            Stmt::Declare { name, .. } => self.bind(name, address, false),
             Stmt::If { test, yes, no } => {
                 self.expression(test);
-                self.statements(yes);
+                self.block(yes);
                 if let Some(no) = no {
-                    self.statements(no);
+                    self.block(no);
                 }
             }
             Stmt::While { test, body, .. } => {
                 self.expression(test);
-                self.statements(body);
+                self.block(body);
             }
             Stmt::For {
                 init,
@@ -476,29 +531,33 @@ impl<'a> Collected<'a> {
                 body,
                 ..
             } => {
+                self.frames.push(Vec::new());
                 self.statements(init);
                 if let Some(test) = test {
                     self.expression(test);
                 }
-                self.statements(body);
+                self.block(body);
                 if let ([Stmt::Assign { name, op, value }], Some(test)) = (update.as_slice(), test)
                     && let Some(write) = counter(name, *op, value, test)
                     && !crate::effects::assigned_names(body).contains(name.as_str())
                     && !crate::effects::expression_assigned(test).contains(name.as_str())
                 {
-                    self.writes.push((name, write));
+                    self.write(name, write);
                     self.counters
                         .insert(std::ptr::from_ref(&update[0]) as usize);
                 } else {
                     self.statements(update);
                 }
+                self.frames.pop();
             }
             Stmt::ForOf {
                 name, input, body, ..
             } => {
-                self.bind(name, false);
                 self.expression(input);
-                self.statements(body);
+                self.frames.push(Vec::new());
+                self.bind(name, std::ptr::from_ref(name) as usize, false);
+                self.block(body);
+                self.frames.pop();
             }
             Stmt::ForOfMap {
                 key,
@@ -507,27 +566,31 @@ impl<'a> Collected<'a> {
                 body,
                 ..
             } => {
-                for name in [key, value].into_iter().flatten() {
-                    self.bind(name, false);
-                }
                 self.expression(input);
-                self.statements(body);
+                self.frames.push(Vec::new());
+                for name in [key, value].into_iter().flatten() {
+                    self.bind(name, std::ptr::from_ref(name) as usize, false);
+                }
+                self.block(body);
+                self.frames.pop();
             }
-            Stmt::GenStep { name, .. } => self.bind(name, false),
+            Stmt::GenStep { name, .. } => self.bind(name, address, false),
             Stmt::Try {
                 body,
                 handler,
                 finally,
             } => {
-                self.statements(body);
+                self.block(body);
                 if let Some(handler) = handler {
+                    self.frames.push(Vec::new());
                     if let Some(name) = &handler.name {
-                        self.bind(name, false);
+                        self.bind(name, std::ptr::from_ref(name) as usize, false);
                     }
-                    self.statements(&handler.body);
+                    self.block(&handler.body);
+                    self.frames.pop();
                 }
                 if let Some(finally) = finally {
-                    self.statements(finally);
+                    self.block(finally);
                 }
             }
             Stmt::Return { value } | Stmt::Expr { value } => self.expression(value),
@@ -538,8 +601,7 @@ impl<'a> Collected<'a> {
             | Stmt::ContinueTo { .. }
             | Stmt::Unreachable => {}
             other => {
-                self.opaque
-                    .extend(crate::effects::assigned_names(std::slice::from_ref(other)));
+                self.changed(crate::effects::assigned_names(std::slice::from_ref(other)));
             }
         }
     }
@@ -620,12 +682,14 @@ enum State {
 }
 
 struct PlanEnv<'p, 'a> {
-    states: &'p HashMap<&'a str, State>,
+    states: &'p HashMap<Binding, State>,
+    /// The bindings the evaluated expression can read.
+    visible: &'p [(&'a str, Binding)],
 }
 
 impl Env for PlanEnv<'_, '_> {
     fn local(&self, name: &str) -> Eval {
-        match self.states.get(name) {
+        match resolve(self.visible, name).and_then(|binding| self.states.get(&binding)) {
             Some(State::Known(range, _)) => Eval::Int(*range),
             Some(State::Unknown) => Eval::Pending,
             Some(State::Out) | None => Eval::Not,
@@ -714,46 +778,44 @@ fn written(write: &Write<'_>, current: Range, env: &dyn Env) -> Eval {
     }
 }
 
-/// The number locals of a function body held as integers, by name. `outer` names bindings
-/// already in scope (parameters): a local sharing a name with one is left alone, as are
-/// locals used inside closures and callbacks.
-/// The plan for a function body: its integer locals by name, and the addresses of the `for`
-/// updates of bounded counters (whose results the plan's ranges already cover).
+/// The plan for a function body: its integer locals by binding (the address of their `let`),
+/// and the addresses of the `for` updates of bounded counters (whose results the plan's
+/// ranges already cover). `outer` names bindings already in scope (parameters): a local
+/// sharing a name with one is left alone, as are locals used inside closures and callbacks.
 #[derive(Default)]
 pub(super) struct Plan {
-    locals: HashMap<String, IntLocal>,
+    locals: HashMap<Binding, IntLocal>,
     counters: HashSet<usize>,
 }
 
 pub(super) fn plan(body: &[Stmt], outer: impl Fn(&str) -> bool) -> Plan {
     let mut collected = Collected::default();
-    collected.statements(body);
+    collected.block(body);
     let nested = crate::effects::nested_names(body);
-    let mut states: HashMap<&str, State> = collected
+    let mut states: HashMap<Binding, State> = collected
         .bindings
         .iter()
-        .filter(|(name, (numbers, others))| {
-            *numbers > 0
-                && *others == 0
+        .filter(|(binding, (name, number))| {
+            *number
                 && !nested.contains(*name)
-                && !collected.opaque.contains(*name)
+                && !collected.opaque.contains(*binding)
                 && !outer(name)
         })
-        .map(|(name, _)| (*name, State::Unknown))
+        .map(|(binding, _)| (*binding, State::Unknown))
         .collect();
-    // Writes to names that are not candidates do not matter.
-    let writes: Vec<&(&str, Write<'_>)> = collected
+    // Writes to bindings that are not candidates do not matter.
+    let writes: Vec<&(Binding, Write<'_>, Visible<'_>)> = collected
         .writes
         .iter()
-        .filter(|(name, _)| states.contains_key(name))
+        .filter(|(binding, ..)| states.contains_key(binding))
         .collect();
-    let mut names: Vec<&str> = states.keys().copied().collect();
-    names.sort_unstable();
+    let mut bindings: Vec<Binding> = states.keys().copied().collect();
+    bindings.sort_unstable();
     let mut stable = false;
     for _ in 0..64 {
         let mut changed = false;
-        for &name in &names {
-            let state = states[name];
+        for &binding in &bindings {
+            let state = states[&binding];
             if state == State::Out {
                 continue;
             }
@@ -761,10 +823,13 @@ pub(super) fn plan(body: &[Stmt], outer: impl Fn(&str) -> bool) -> Plan {
                 State::Known(range, _) => Some(range),
                 _ => None,
             };
-            let env = PlanEnv { states: &states };
             let mut joined: Option<Range> = None;
             let mut out = false;
-            for (_, write) in writes.iter().filter(|(target, _)| *target == name) {
+            for (_, write, visible) in writes.iter().filter(|(target, ..)| *target == binding) {
+                let env = PlanEnv {
+                    states: &states,
+                    visible,
+                };
                 // A compound update needs the value it starts from.
                 let eval = match (write, current) {
                     (Write::Set(_), _) | (_, Some(_)) => {
@@ -797,7 +862,7 @@ pub(super) fn plan(body: &[Stmt], outer: impl Fn(&str) -> bool) -> Plan {
                 }
             };
             if next != state {
-                states.insert(name, next);
+                states.insert(binding, next);
                 changed = true;
             }
         }
@@ -808,9 +873,9 @@ pub(super) fn plan(body: &[Stmt], outer: impl Fn(&str) -> bool) -> Plan {
     }
     let locals = states
         .into_iter()
-        .filter_map(|(name, state)| match state {
+        .filter_map(|(binding, state)| match state {
             State::Known(range, _) if stable => Some((
-                name.to_owned(),
+                binding,
                 IntLocal {
                     ty: IntTy::fitting(range),
                     range,
@@ -941,9 +1006,13 @@ impl Emitter<'_> {
         *self.int_plan.borrow_mut() = plan(body, |name| scope.get(name).is_some());
     }
 
-    /// The plan for a `let` of `name`, unless it is never read.
-    pub(super) fn planned_int(&self, name: &str) -> Option<IntLocal> {
-        self.int_plan.borrow().locals.get(name).copied()
+    /// The plan for the `let` statement `statement`.
+    pub(super) fn planned_int(&self, statement: &Stmt) -> Option<IntLocal> {
+        self.int_plan
+            .borrow()
+            .locals
+            .get(&(std::ptr::from_ref(statement) as usize))
+            .copied()
     }
 
     fn int_range(&self, expr: &Expr, scope: &Scopes) -> Option<Range> {
@@ -1457,12 +1526,13 @@ impl Emitter<'_> {
     /// `let name = value` of a planned integer local; None when the local is not planned.
     pub(super) fn int_let(
         &self,
+        statement: &Stmt,
         name: &str,
         mutable: bool,
         value: &Expr,
         scope: &mut Scopes,
     ) -> Result<Option<String>> {
-        let Some(local) = self.planned_int(name) else {
+        let Some(local) = self.planned_int(statement) else {
             return Ok(None);
         };
         let value = self.planned_value(value, local, scope)?;

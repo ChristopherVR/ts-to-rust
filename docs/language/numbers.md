@@ -65,7 +65,7 @@ pub fn crc32(data: &[u8]) -> f64 {
 }
 ```
 
-Locals used inside closures or callbacks, and locals changed inside expressions (`x = i++`), stay `f64`.
+Each declaration is planned on its own: two loops that both declare `i` get separate ranges, so one that counts by `0.5` or goes negative leaves the other an integer. Locals used inside closures or callbacks, and locals changed inside expressions (`x = i++`), stay `f64`.
 
 ## Exponentiation
 

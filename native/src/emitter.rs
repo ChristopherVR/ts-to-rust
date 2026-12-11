@@ -8,8 +8,11 @@ pub(crate) mod host;
 mod integers;
 pub(crate) mod interop;
 mod json;
+mod locks;
+mod moves;
 mod promises;
 mod regexp;
+mod views;
 mod weak;
 
 use crate::CompileError;
@@ -218,6 +221,18 @@ pub(crate) struct Emitter<'m> {
     generators: generators::GeneratorState,
     /// Packages kept as JavaScript (interop mode).
     interop: Option<&'m interop::Interop>,
+    /// The emitted local whose object the statements being emitted hold locked as `o`.
+    held: RefCell<Option<String>>,
+    /// A loop element given away by one statement (by address): `(statement, emitted name)`.
+    moving: RefCell<Vec<(usize, String)>>,
+    /// The emitted local the statement being emitted moves instead of cloning.
+    move_now: RefCell<Option<String>>,
+    /// `const word = match[0]` statements (by address) of loops over regex matches, with the
+    /// buffer the loop reuses for the capture.
+    capture_buffers: RefCell<Vec<(usize, String)>>,
+    /// The `map.get(key)` (by address) that reads the entry a `map.set(key, ..)` being emitted
+    /// updates: it reads the closure parameter `__tsr_entry` (see `locks::same_entry`).
+    entry_read: std::cell::Cell<Option<usize>>,
 }
 
 /// How a function-valued local is held in Rust.
@@ -422,6 +437,11 @@ impl<'m> Emitter<'m> {
             promises: promise_state,
             generators: generators::GeneratorState::default(),
             interop: module.interop.as_ref(),
+            held: RefCell::new(None),
+            moving: RefCell::default(),
+            move_now: RefCell::new(None),
+            capture_buffers: RefCell::default(),
+            entry_read: std::cell::Cell::new(None),
         };
         for record in &module.records {
             emitter.record(&record.name, &mut Vec::new())?;
@@ -1446,6 +1466,11 @@ impl<'m> Emitter<'m> {
                     continue;
                 }
             }
+            let held = self.held_writes(&items[index..], scope, depth)?;
+            if held > 0 {
+                index += held;
+                continue;
+            }
             if let Stmt::Let { name, ty, .. } = &items[index]
                 && ty.signature().is_none()
             {
@@ -1594,6 +1619,30 @@ impl<'m> Emitter<'m> {
         depth: usize,
         in_loop: Loop,
     ) -> Result<()> {
+        let address = node as *const Stmt as usize;
+        let moved = self
+            .moving
+            .borrow()
+            .iter()
+            .find(|(statement, _)| *statement == address)
+            .map(|(_, name)| name.clone());
+        if moved.is_some() {
+            let previous = self.move_now.replace(moved);
+            let outcome = self.statement_body(node, scope, result, depth, in_loop);
+            *self.move_now.borrow_mut() = previous;
+            return outcome;
+        }
+        self.statement_body(node, scope, result, depth, in_loop)
+    }
+
+    fn statement_body(
+        &self,
+        node: &Stmt,
+        scope: &mut Scopes,
+        result: Scalar,
+        depth: usize,
+        in_loop: Loop,
+    ) -> Result<()> {
         match node {
             Stmt::Let {
                 name,
@@ -1606,6 +1655,46 @@ impl<'m> Emitter<'m> {
             }
             Stmt::Let {
                 name,
+                ty: Scalar::Text,
+                mutable: false,
+                value: Expr::Unwrap { value: capture },
+                ..
+            } if matches!(&**capture, Expr::MatchGet { .. })
+                && let Some(buffer) = self
+                    .capture_buffers
+                    .borrow()
+                    .iter()
+                    .find(|(statement, _)| *statement == node as *const Stmt as usize)
+                    .map(|(_, buffer)| buffer.clone()) =>
+            {
+                // A capture copied into a buffer the loop reuses, read through a reference.
+                self.unread_let.set(false);
+                let Expr::MatchGet { input, index } = &**capture else {
+                    unreachable!("matched a capture read")
+                };
+                let (receiver, ty) = self.receiver(input, scope)?;
+                if !ty.is_match() {
+                    return invalid("capture read requires a regex match");
+                }
+                self.bind_local(
+                    scope,
+                    name,
+                    Local {
+                        ty: Scalar::Text,
+                        mutable: false,
+                        borrowed: true,
+                    },
+                )?;
+                let name = self.emitted_name(name, scope);
+                self.line(
+                    depth,
+                    &format!(
+                        "let {name}: &::std::vec::Vec<u16> = {{ {buffer}.clear(); {buffer}.extend_from_slice({receiver}.slice({index}).expect({UNWRAP_MESSAGE})); &{buffer} }};"
+                    ),
+                );
+            }
+            Stmt::Let {
+                name,
                 ty,
                 mutable,
                 value,
@@ -1614,7 +1703,7 @@ impl<'m> Emitter<'m> {
                 let unread = self.unread_let.replace(false);
                 if *ty == Scalar::F64
                     && !unread
-                    && let Some(line) = self.int_let(name, *mutable, value, scope)?
+                    && let Some(line) = self.int_let(node, name, *mutable, value, scope)?
                 {
                     self.line(depth, &line);
                     return Ok(());
@@ -1996,7 +2085,7 @@ impl<'m> Emitter<'m> {
                 body,
                 labels,
             } => {
-                let (element, items) = match self.expression_type(input, scope)? {
+                let (element, items, taken) = match self.expression_type(input, scope)? {
                     Scalar::Bytes => (
                         Scalar::F64,
                         format!(
@@ -2004,6 +2093,7 @@ impl<'m> Emitter<'m> {
                             self.render_expression(input, scope, true)?
                                 .expect(Scalar::Bytes, "iterated bytes")?
                         ),
+                        false,
                     ),
                     ty if ty
                         .typed()
@@ -2016,7 +2106,51 @@ impl<'m> Emitter<'m> {
                                 self.array_view(input, scope)?,
                                 number_map(ty)
                             ),
+                            false,
                         )
+                    }
+                    ty if !*mutable
+                        && let Expr::RegexCall {
+                            op: RegexOp::MatchAll,
+                            regex,
+                            input: searched,
+                            args,
+                        } = input
+                        && args.is_empty()
+                        && *regex < self.regexes.len()
+                        && moves::only_match_reads(body, name) =>
+                    {
+                        // Matches only read are found one at a time, borrowing the string.
+                        self.used_regexes.borrow_mut().insert(*regex);
+                        let searched = self.text_view(searched, scope)?;
+                        for statement in moves::copied_captures(body, name) {
+                            let buffer =
+                                format!("__tsr_capture_{}", self.capture_buffers.borrow().len());
+                            self.line(
+                                depth,
+                                &format!("let mut {buffer}: ::std::vec::Vec<u16> = ::std::vec::Vec::new();"),
+                            );
+                            self.capture_buffers
+                                .borrow_mut()
+                                .push((statement as *const Stmt as usize, buffer));
+                        }
+                        let element = ty.element().expect("matchAll gives an array");
+                        (
+                            element,
+                            format!("self::__tsr_regex::matches(&__TSR_REGEX_{regex}, {searched})"),
+                            false,
+                        )
+                    }
+                    ty if !*mutable
+                        && ty.element().is_some_and(Scalar::is_owned)
+                        && self.takes_elements(input, name, body) =>
+                    {
+                        // A fresh array's elements are taken out of it, for the body to keep.
+                        let items = self
+                            .expression(input, scope)?
+                            .expect(ty, "iterated array")?;
+                        let element = ty.element().expect("checked element");
+                        (element, format!("({items}).into_iter()"), true)
                     }
                     ty => {
                         let Some(element) = ty.element() else {
@@ -2033,6 +2167,7 @@ impl<'m> Emitter<'m> {
                         (
                             element,
                             format!("{}.iter(){adapter}", self.array_view(input, scope)?),
+                            false,
                         )
                     }
                 };
@@ -2044,11 +2179,17 @@ impl<'m> Emitter<'m> {
                         Local {
                             ty: element,
                             mutable: *mutable,
-                            borrowed: element.is_owned() && !*mutable,
+                            borrowed: element.is_owned() && !*mutable && !taken,
                         },
                     )?;
                     let qualifier = if *mutable { "mut " } else { "" };
+                    let source = name;
                     let name = self.emitted_name(name, scope).to_owned();
+                    if taken && let Some(last) = moves::last_use(body, source) {
+                        self.moving
+                            .borrow_mut()
+                            .push((last as *const Stmt as usize, name.clone()));
+                    }
                     let header = self.output.borrow().len();
                     self.line(depth, &format!("for {qualifier}{name} in {items} {{"));
                     self.loop_body(header, depth, Loop::Plain, labels, || {
@@ -2930,19 +3071,46 @@ impl<'m> Emitter<'m> {
         then: &Expr,
         scope: &Scopes,
     ) -> Result<(Scalar, String)> {
+        self.chain(input, name, then, true, scope)
+    }
+
+    /// `input?.then`; `in_place` allows reading a field of an object under its lock.
+    fn chain(
+        &self,
+        input: &Expr,
+        name: &str,
+        then: &Expr,
+        in_place: bool,
+        scope: &Scopes,
+    ) -> Result<(Scalar, String)> {
         let input_ty = self.expression_type(input, scope)?;
         let Some(defined) = input_ty.defined() else {
             return invalid("optional chain requires an optional value");
         };
         // An owned value in a place is borrowed; anything else is matched by value.
         let place = self.place(input, scope)?;
-        let borrowed = defined.is_owned() && place.is_some();
         let callable = defined
             .signature()
             .map(|_| self.optional_function(input, scope))
             .transpose()?;
+        // A field of an object tested by code that runs nothing of the program (`o.x?.length`,
+        // `!!o.prefix`) is read under the object's lock instead of copied out.
+        let field = match input {
+            Expr::Load { target }
+                if in_place
+                    && place.is_none()
+                    && callable.is_none()
+                    && defined.is_owned()
+                    && views::inert(then) =>
+            {
+                Some(target)
+            }
+            _ => None,
+        };
+        let borrowed = defined.is_owned() && (place.is_some() || field.is_some());
         let scrutinee = match (&place, borrowed, &callable) {
             (_, _, Some((rust, _))) => rust.clone(),
+            _ if field.is_some() => "\u{1}field.as_ref()".to_owned(),
             (Some((place, _)), true, _) => format!("{place}.as_ref()"),
             (Some((place, _)), false, _) => place.clone(),
             (None, _, _) => self.expression(input, scope)?.rust,
@@ -2964,7 +3132,17 @@ impl<'m> Emitter<'m> {
                 .borrow_mut()
                 .insert(emitted.clone(), local);
         }
-        let value = self.expression(then, &inner)?;
+        // The value matched by value is given to its only read instead of cloned.
+        let moves = !borrowed
+            && callable.is_none()
+            && crate::effects::expression_reads(then).get(name) == Some(&1)
+            && !crate::effects::expression_nested(then).contains(name);
+        let previous = moves.then(|| self.move_now.replace(Some(emitted.clone())));
+        let value = self.expression(then, &inner);
+        if let Some(previous) = previous {
+            *self.move_now.borrow_mut() = previous;
+        }
+        let value = value?;
         let (result, method) = if value.ty.defined().is_some() {
             (value.ty, "and_then")
         } else {
@@ -2992,8 +3170,25 @@ impl<'m> Emitter<'m> {
                 },
             ));
         }
+        if let Some(target) = field {
+            let read = format!("({scrutinee}).{method}(|{emitted}| {body})");
+            if !read.contains("with(") && !read.contains("with_mut(") && !body.contains('?') {
+                let (_, rust) = self.load_view(
+                    target,
+                    Vec::new(),
+                    |field| read.replace("\u{1}field", field),
+                    scope,
+                )?;
+                return Ok((result, rust));
+            }
+            // Not inert after all: read the field out and test the copy.
+            return self.chain(input, name, then, false, scope);
+        }
         // `input?.` read as a whole from a value: the value itself (`.map(|x| x.clone())`).
-        if !borrowed && method == "map" && *body == format!("{emitted}.clone()") {
+        if !borrowed
+            && method == "map"
+            && (*body == format!("{emitted}.clone()") || *body == emitted)
+        {
             return Ok((result, scrutinee));
         }
         if body.contains('?') {
@@ -4878,6 +5073,35 @@ impl<'m> Emitter<'m> {
         if let Some((place, Scalar::Text)) = self.place(expression, scope)? {
             return Ok(format!("{place}.as_slice()"));
         }
+        // A capture of a regex match read in place.
+        if let Expr::Unwrap { value } = expression
+            && let Expr::MatchGet { input, index } = &**value
+        {
+            let (receiver, ty) = self.receiver(input, scope)?;
+            if !ty.is_match() {
+                return invalid("capture read requires a regex match");
+            }
+            return Ok(format!(
+                "{receiver}.slice({index}).expect({UNWRAP_MESSAGE})"
+            ));
+        }
+        // A trimmed string read in place: the part of its input that trimming keeps.
+        if let Expr::TextOp { op, input, args } = expression
+            && args.is_empty()
+            && let Some((start, end)) = match op {
+                crate::ir::TextOp::Trim => Some((true, true)),
+                crate::ir::TextOp::TrimStart => Some((true, false)),
+                crate::ir::TextOp::TrimEnd => Some((false, true)),
+                _ => None,
+            }
+        {
+            let input = self.text_view(input, scope)?;
+            self.require_helpers(&["trimmed", "text_space"]);
+            return Ok(format!(
+                "self::{}::trimmed({input}, {start}, {end})",
+                self.text_module()
+            ));
+        }
         // A narrowed optional string read in place, without copying it.
         if let Expr::Unwrap { value } = expression
             && let Some((place, Scalar::OptionalText)) = self.place(value, scope)?
@@ -5038,7 +5262,7 @@ impl<'m> Emitter<'m> {
                 } else if global_data {
                     // A copied value read out of its `LazyLock`.
                     format!("*{name}")
-                } else if ty.is_owned() {
+                } else if ty.is_owned() && self.move_now.borrow().as_deref() != Some(name) {
                     format!("{name}.clone()")
                 } else {
                     name.to_owned()
@@ -5210,7 +5434,9 @@ impl<'m> Emitter<'m> {
                     });
                 }
                 let helpers: &[&'static str] = match op {
-                    T::Trim | T::TrimStart | T::TrimEnd => &["trim", "text_space", "text_vec"],
+                    T::Trim | T::TrimStart | T::TrimEnd => {
+                        &["trim", "trimmed", "text_space", "text_vec"]
+                    }
                     T::Upper | T::Lower => &["change_case", "text_vec"],
                     T::LocaleUpper | T::LocaleLower => &["locale_case", "change_case", "text_vec"],
                     T::Substring => &["substring", "text_clamped", "text_integer", "text_vec"],
@@ -5909,18 +6135,24 @@ impl<'m> Emitter<'m> {
                 };
                 let (operands, query) = self.locked_key(key_ty, key, scope)?;
                 let has = matches!(expr, Expr::MapHas { .. });
-                let (_, rust) = self.load_view(
-                    target,
-                    operands,
-                    |map| {
-                        if has {
-                            format!("{map}.has({query})")
-                        } else {
-                            format!("{map}.get({query})")
-                        }
-                    },
-                    scope,
-                )?;
+                let rust =
+                    if !has && self.entry_read.get() == Some(std::ptr::from_ref(expr) as usize) {
+                        "__tsr_entry".to_owned()
+                    } else {
+                        self.load_view(
+                            target,
+                            operands,
+                            |map| {
+                                if has {
+                                    format!("{map}.has({query})")
+                                } else {
+                                    format!("{map}.get({query})")
+                                }
+                            },
+                            scope,
+                        )?
+                        .1
+                    };
                 if has {
                     (Scalar::Bool, rust)
                 } else {
@@ -6558,7 +6790,16 @@ impl<'m> Emitter<'m> {
                 (then.ty, text)
             }
             Expr::ObjNew { class, fields } => self.object_new(class, fields, scope)?,
-            Expr::Load { target } => self.load(target, scope)?,
+            Expr::Load { target } => {
+                let (ty, rust) = self.load(target, scope)?;
+                // `*o.ref_x()` under a held lock: an operand needs the dereference grouped.
+                let rust = if rust.starts_with('*') {
+                    wrap(rust)
+                } else {
+                    rust
+                };
+                (ty, rust)
+            }
             Expr::InstanceOf { value, class } => {
                 (Scalar::Bool, self.instance_of(value, class, scope)?)
             }
@@ -6822,7 +7063,16 @@ impl<'m> Emitter<'m> {
                 (ty, format!("::core::option::Option::Some({})", value.rust))
             }
             Expr::Nullish { op, value } => {
-                let value = self.owned_value(value, scope)?;
+                // `null` and `undefined` tests match the value in place: their patterns bind
+                // nothing, so nothing is moved or copied.
+                let place = match op {
+                    NullishOp::IsNull | NullishOp::IsEmpty => self.place(value, scope)?,
+                    _ => None,
+                };
+                let value = match place {
+                    Some((rust, ty)) => Rendered { ty, rust },
+                    None => self.owned_value(value, scope)?,
+                };
                 let inner = value.ty.defined();
                 let nullish = inner.is_some_and(|inner| inner.defined().is_some());
                 match op {
@@ -7177,12 +7427,22 @@ impl<'m> Emitter<'m> {
                 let text = self.text_view(value, scope)?;
                 (Scalar::Bool, wrap(format!("!{text}.is_empty()")))
             }
+            Expr::Truthy { value }
+                if self.expression_type(value, scope)? == Scalar::OptionalText =>
+            {
+                // Tested in place: a non-empty string is truthy.
+                let view = self.optional_text_view(value, 1, scope)?;
+                (
+                    Scalar::Bool,
+                    format!("{view}.is_some_and(|text| !text.is_empty())"),
+                )
+            }
             Expr::Truthy { value } => {
                 if let Some((place, ty)) = self.place(value, scope)?
                     && ty.is_owned()
-                    && ty
-                        .defined()
-                        .is_some_and(|inner| inner.is_composite() || inner.signature().is_some())
+                    && ty.defined().is_some_and(|inner| {
+                        inner.is_composite() || inner.signature().is_some() || inner.is_class()
+                    })
                 {
                     return Ok(Rendered {
                         ty: Scalar::Bool,
@@ -7309,6 +7569,19 @@ impl<'m> Emitter<'m> {
                     "!="
                 };
                 (Scalar::Bool, wrap(format!("{left} {op} {right}")))
+            }
+            Expr::Binary { op, left, right }
+                if matches!(
+                    op,
+                    Binary::Eq | Binary::Ne | Binary::RustEq | Binary::RustNe
+                ) && let Some(rust) = self.optional_text_equality(
+                    left,
+                    right,
+                    matches!(op, Binary::Ne | Binary::RustNe),
+                    scope,
+                )? =>
+            {
+                (Scalar::Bool, wrap(rust))
             }
             Expr::Binary { op, left, right }
                 if matches!(
@@ -7904,12 +8177,18 @@ impl<'m> Emitter<'m> {
                         },
                     ))
                 };
-                let (left_ty, left) = optional(self.render_expression(left, scope, false)?)?;
-                let (right_ty, right) = optional(self.render_expression(right, scope, false)?)?;
-                if left_ty != right_ty {
-                    return invalid("strict equality of different types");
+                if let Some(rust) =
+                    self.text_byte_equality(left, right, *op == Binary::Ne, scope)?
+                {
+                    (Scalar::Bool, wrap(rust))
+                } else {
+                    let (left_ty, left) = optional(self.render_expression(left, scope, false)?)?;
+                    let (right_ty, right) = optional(self.render_expression(right, scope, false)?)?;
+                    if left_ty != right_ty {
+                        return invalid("strict equality of different types");
+                    }
+                    (Scalar::Bool, binary_source(left, *op, right))
                 }
-                (Scalar::Bool, binary_source(left, *op, right))
             }
             Expr::Math { name, value } => {
                 let arg = self

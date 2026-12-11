@@ -54,6 +54,33 @@ struct Effects<'a> {
     caught_invoked: Vec<&'a str>,
     /// Names used inside closures, callbacks and other nested bodies.
     nested: HashSet<&'a str>,
+    /// How many times each local is read as a value, outside nested bodies.
+    reads: HashMap<&'a str, usize>,
+    /// How many of those reads are the regex match of a capture, `index` or `length` read.
+    match_reads: HashMap<&'a str, usize>,
+}
+
+/// How many times a body reads each local as a value, and how many of those reads only take
+/// a capture, the index or the length of a regex match (reads inside closures, callbacks and
+/// other nested bodies are not counted: see `nested_names`).
+pub(crate) fn read_counts(body: &[Stmt]) -> (HashMap<&str, usize>, HashMap<&str, usize>) {
+    let mut effects = Effects::default();
+    effects.statements(body);
+    (effects.reads, effects.match_reads)
+}
+
+/// Every name used inside an expression's closures, callbacks and other nested bodies.
+pub(crate) fn expression_nested(expr: &Expr) -> HashSet<&str> {
+    let mut effects = Effects::default();
+    effects.expression(expr);
+    effects.nested
+}
+
+/// How many times an expression reads each local as a value (outside nested bodies).
+pub(crate) fn expression_reads(expr: &Expr) -> HashMap<&str, usize> {
+    let mut effects = Effects::default();
+    effects.expression(expr);
+    effects.reads
 }
 
 /// Every local name a body reads or writes.
@@ -229,6 +256,12 @@ impl<'a> Effects<'a> {
         self.tries.extend(inner.tries);
         self.caught_invoked.extend(inner.caught_invoked);
         self.nested.extend(inner.nested);
+        for (name, count) in inner.reads {
+            *self.reads.entry(name).or_default() += count;
+        }
+        for (name, count) in inner.match_reads {
+            *self.match_reads.entry(name).or_default() += count;
+        }
         self.data_view |= inner.data_view;
         self.throws |= inner.throws;
         self.has_try |= inner.has_try;
@@ -882,12 +915,8 @@ impl<'a> Effects<'a> {
             | Expr::NumberText { value }
             | Expr::NumberRadix { value, .. }
             | Expr::NumberTest { value, .. }
-            | Expr::MatchGet { input: value, .. }
             | Expr::MatchGroups { input: value }
             | Expr::MatchList { input: value, .. }
-            | Expr::MatchIndex { input: value, .. }
-            | Expr::MatchLength { input: value }
-            | Expr::MatchGroup { input: value, .. }
             | Expr::DictValues { input: value }
             | Expr::DictEntries { input: value, .. }
             | Expr::ByteLength { input: value }
@@ -1025,8 +1054,18 @@ impl<'a> Effects<'a> {
                     self.value_assigned.insert(name);
                 }
             }
+            Expr::MatchGet { input, .. }
+            | Expr::MatchIndex { input, .. }
+            | Expr::MatchLength { input }
+            | Expr::MatchGroup { input, .. } => {
+                if let Expr::Variable { name } = &**input {
+                    *self.match_reads.entry(name).or_default() += 1;
+                }
+                self.expression(input);
+            }
             Expr::Variable { name } | Expr::Move { name } | Expr::Copy { name } => {
                 self.names.insert(name);
+                *self.reads.entry(name).or_default() += 1;
             }
             Expr::Literal { .. }
             | Expr::NonFinite { .. }

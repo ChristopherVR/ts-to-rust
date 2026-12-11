@@ -63,6 +63,8 @@ Reading an array, dictionary, Map or Set held in a field copies it, so a read th
 
 A method returning an array field (`guides(): string[] { return this.lines; }`) returns a copy when the sharing cannot be observed: the class is not exported and has no base or subclass, its instances are only receivers, arguments of compiled functions and `const` locals holding a `new` object (never stored, returned or aliased), and every call is the last use of such a local in its function, outside closures and outside any loop that does not also create it.
 
+Consecutive statements that write fields of one local object (`this.words++; this.counts.set(word, (this.counts.get(word) ?? 0) + 1);`) take its lock once, when their values are built only from locals, literals, operators and that object's own fields. A value that calls a function or method, or reads another object, ends the run, so a method that changes the same object sees every earlier write. `map.set(key, f(map.get(key)))` on a field, with the same local key in both, looks the key up once. Optional-chain and truthiness tests of a field (`!!this.prefix`, `node.prefix?.length`) and comparisons of a string field with a local or literal read the field under the lock instead of copying it.
+
 (In packages compiled from source, collections whose sharing can be observed become shared handles instead; see [shared collections](../modules/javascript-packages.md#shared-collections). Reads of a collection field such as `length`, element and key reads, `has`, `Object.keys`/`values`, `join` and `slice` then run under the object's lock on the stored collection instead of copying it out.)
 
 ## Classes extending Array

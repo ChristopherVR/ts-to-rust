@@ -755,6 +755,7 @@ impl<'m> Emitter<'m> {
             }
         };
         let read = match &place.accessor {
+            Some(field) if self.holds(&place) => copy(&format!("o.ref_{field}()")),
             Some(field) => format!(
                 "{}.with(|o| {})",
                 place.receiver,
@@ -779,6 +780,7 @@ impl<'m> Emitter<'m> {
     ) -> Result<(Scalar, String)> {
         let place = self.place_of(target, scope)?;
         let mut body = match &place.accessor {
+            Some(field) if self.holds(&place) => read(&format!("o.ref_{field}()")),
             Some(field) => format!(
                 "{}.with(|o| {})",
                 place.receiver,
@@ -806,6 +808,7 @@ impl<'m> Emitter<'m> {
     pub(super) fn load_len(&self, target: &Target, method: &str, scope: &Scopes) -> Result<String> {
         let place = self.place_of(target, scope)?;
         let read = match &place.accessor {
+            Some(field) if self.holds(&place) => format!("o.ref_{field}().{method}"),
             Some(field) => format!("{}.with(|o| o.ref_{field}().{method})", place.receiver),
             None => format!("{}.with(|v| v.{method})", place.receiver),
         };
@@ -845,6 +848,7 @@ impl<'m> Emitter<'m> {
     /// `object.x = value`: the value is evaluated first, then written under a brief lock.
     pub(super) fn store(&self, target: &Target, value: &Expr, scope: &Scopes) -> Result<String> {
         let mut place = self.place_of(target, scope)?;
+        let held = self.holds(&place);
         let rendered = self
             .owned_value(value, scope)?
             .expect(place.ty, "stored value")?;
@@ -860,6 +864,7 @@ impl<'m> Emitter<'m> {
             temp
         };
         let write = match &place.accessor {
+            Some(field) if held => format!("*o.mut_{field}() = {value}"),
             Some(field) => format!(
                 "{}.with_mut(|o| *o.mut_{field}() = {value})",
                 place.receiver
@@ -882,6 +887,7 @@ impl<'m> Emitter<'m> {
         scope: &Scopes,
     ) -> Result<(Scalar, String)> {
         let mut place = self.place_of(target, scope)?;
+        let held = self.holds(&place);
         let ty = place.ty;
         let mut temps = Vec::new();
         let mut temp = |rust: String, place: &mut Place| {
@@ -914,6 +920,23 @@ impl<'m> Emitter<'m> {
                 };
                 // A string local the value does not assign is read where the entry is stored.
                 let borrowed = self.borrowed_key(key_ty, key, &[value], scope)?;
+                if held
+                    && let Some(view) = &borrowed
+                    && let Some(read) = super::locks::same_entry(target, key, value)
+                {
+                    // `map.set(k, f(map.get(k)))` under the held lock: one lookup.
+                    self.entry_read.set(Some(std::ptr::from_ref(read) as usize));
+                    let value = self.owned_value(value, scope);
+                    self.entry_read.set(None);
+                    let value = value?.expect(value_ty, "Map value")?;
+                    return Ok((
+                        Scalar::Void,
+                        format!(
+                            "o.mut_{}().update_ref({view}, |__tsr_entry| {value})",
+                            place.accessor.as_deref().unwrap_or_default()
+                        ),
+                    ));
+                }
                 let key = match borrowed {
                     Some(_) => String::new(),
                     None => {
@@ -1002,10 +1025,16 @@ impl<'m> Emitter<'m> {
                     None => "v".to_owned(),
                 };
                 let binding = if place.accessor.is_some() { "o" } else { "v" };
-                let change = format!(
-                    "{}.with_mut(|{binding}| {{ let n = {target}; let old = *n; *n = old + ({delta}f64); {result} }})",
-                    place.receiver
-                );
+                let change = if held {
+                    format!(
+                        "{{ let n = {target}; let old = *n; *n = old + ({delta}f64); {result} }}"
+                    )
+                } else {
+                    format!(
+                        "{}.with_mut(|{binding}| {{ let n = {target}; let old = *n; *n = old + ({delta}f64); {result} }})",
+                        place.receiver
+                    )
+                };
                 return Ok((Scalar::F64, wrap_prelude(&place.prelude, change)));
             }
             (Mutation::TypedSet, [index, value]) => {
@@ -1229,7 +1258,9 @@ impl<'m> Emitter<'m> {
             None => "v".to_owned(),
         };
         let binding = if place.accessor.is_some() { "o" } else { "v" };
-        let change = if call.ends_with(';') {
+        let change = if held {
+            format!("{target}.{}", call.trim_end_matches(';'))
+        } else if call.ends_with(';') {
             format!(
                 "{}.with_mut(|{binding}| {{ {target}.{call} }})",
                 place.receiver
@@ -1253,6 +1284,14 @@ impl<'m> Emitter<'m> {
                 | Mutation::SetIndex
                 | Mutation::SetLength
         )
+    }
+
+    /// Whether `place` is a field of the object the enclosing statements hold locked as `o`
+    /// (see `locks`): its reads and writes then go through `o` without locking again.
+    fn holds(&self, place: &Place) -> bool {
+        place.prelude.is_empty()
+            && place.accessor.is_some()
+            && self.held.borrow().as_deref() == Some(place.receiver.as_str())
     }
 
     /// `Handle::new(Root::Class { .. })`: a new object of a concrete class.

@@ -236,3 +236,213 @@ export function ties(): string {
 }
 `, ['sorted', 'ties']);
 });
+
+// Consecutive writes to fields of one object run under one lock; a write whose value calls a
+// method (which may touch the same object) is emitted on its own, so the call sees every
+// earlier write. `map.set(k, f(map.get(k)))` updates the entry with one lookup.
+test('field writes under one lock match JavaScript, including re-entrant calls', async t => {
+  await compareStrings(t, `
+class Tally {
+  private readonly counts = new Map<string, number>();
+  private readonly order: string[] = [];
+  total = 0;
+  scaled = 1;
+  last = '';
+  zero = 0;
+  add(word: string): void {
+    this.total++;
+    this.scaled = this.scaled * -0.5 + this.total;
+    this.last = word;
+    this.counts.set(word, (this.counts.get(word) ?? 0) + 1);
+    this.order.push(word);
+  }
+  // The second write reads a method result that changes the same object.
+  bump(): number {
+    this.total += 10;
+    return this.total;
+  }
+  reentrant(): string {
+    this.total = 1;
+    this.scaled = this.bump() + this.total;
+    this.zero = -0;
+    this.zero = this.zero * 1;
+    return String(this.total) + ',' + String(this.scaled) + ',' + String(1 / this.zero);
+  }
+  nan(): string {
+    this.scaled = NaN;
+    this.scaled = this.scaled + 1;
+    this.total = this.total - this.total;
+    return String(this.scaled) + ',' + String(this.total);
+  }
+  // A set whose value reads another key, or two reads of the same key, is not one lookup.
+  mixed(a: string, b: string): string {
+    this.counts.set(a, (this.counts.get(b) ?? 100) + 1);
+    this.counts.set(b, (this.counts.get(b) ?? 0) + (this.counts.get(b) ?? 0) + 2);
+    this.counts.set(a, this.counts.has(a) ? 7 : 8);
+    return this.dump();
+  }
+  dump(): string {
+    const parts: string[] = [];
+    for (const [word, count] of this.counts) parts.push(word + '=' + String(count));
+    return parts.join(' ') + ' | ' + this.order.join(',') + ' | ' + String(this.total) + ' ' + String(this.scaled) + ' ' + this.last;
+  }
+}
+
+export function tallied(): string {
+  const tally = new Tally();
+  for (const word of 'the cat and the hat and the bat'.split(' ')) tally.add(word);
+  return tally.dump();
+}
+
+export function reentered(): string {
+  const tally = new Tally();
+  return tally.reentrant() + ' ' + tally.nan() + ' ' + tally.mixed('x', 'y') + ' ' + tally.mixed('y', 'x');
+}
+`, ['tallied', 'reentered']);
+});
+
+// A trimmed string compared or measured is read in place; the whitespace set is ECMAScript's,
+// and surrogates (paired or lone) are never trimmed.
+test('trim comparisons and case mapping handle every whitespace and surrogates', async t => {
+  await compareStrings(t, `
+const SAMPLES = ['', ' ', '\\t\\n\\v\\f\\r ', '\\u00a0\\u1680\\u2000\\u200a\\u2028\\u2029\\u202f\\u205f\\u3000\\ufeff',
+  ' a ', '\\u200b', '\\ud83d\\ude00 ', ' \\ud800', '\\udc00 ', 'x\\u3000y', '\\u180e'];
+
+export function trims(): string {
+  const out: string[] = [];
+  for (const sample of SAMPLES) {
+    out.push(String(sample.trim() === ''), String(sample.trimStart().length), String(sample.trimEnd().length),
+      String(sample.trim() === sample), String(sample.trim() < 'b'));
+  }
+  return out.join(',');
+}
+
+export function cases(): string {
+  const words = ['\\ud801\\udc00\\ud801\\udc28', 'ΣΑΣ', 'İstanbul', 'straße', '\\ud800A\\udc00b', 'ǅ'];
+  const units = (text: string): string => {
+    const out: number[] = [];
+    for (let i = 0; i < text.length; i++) out.push(text.charCodeAt(i));
+    return out.join('.');
+  };
+  return words.map(word => units(word.toLowerCase()) + '/' + units(word.toUpperCase())).join(' ');
+}
+`, ['trims', 'cases']);
+});
+
+// A fresh array's strings are moved into the call or array that takes them last; earlier
+// uses still see the string.
+test('loops over fresh arrays move their strings only at the last use', async t => {
+  await compareStrings(t, `
+function shout(text: string): string {
+  return text.toUpperCase() + '!';
+}
+
+export function moved(): string {
+  const out: string[] = [];
+  const lengths: number[] = [];
+  for (const part of 'a,bb,,ccc'.split(',')) {
+    lengths.push(part.length);
+    out.push(shout(part));
+  }
+  for (const part of 'x y'.split(' ')) out.push(part);
+  for (const part of ['p', 'q'].map(item => item + item)) {
+    const kept = part;
+    out.push(kept + part);
+  }
+  return out.join('|') + ' ' + lengths.join(',');
+}
+`, ['moved']);
+});
+
+// matchAll iterated in place: captures, index and length of each match, empty matches,
+// surrogate pairs in unicode mode, non-ASCII first characters, and captures kept in a Map.
+test('matchAll loops read matches in place and match JavaScript', async t => {
+  await compareStrings(t, `
+export function captures(): string {
+  const out: string[] = [];
+  for (const match of 'k1=v1; k2=v2;k3='.matchAll(/(\\w+)=(\\w*)/g)) {
+    out.push(String(match.index) + ':' + (match[1] ?? '-') + '>' + (match[2] ?? '-') + '#' + String(match.length));
+  }
+  for (const match of 'aXbXX'.matchAll(/X*/g)) out.push(String(match.index) + '[' + (match[0] ?? '') + ']');
+  for (const match of 'a\\ud83d\\ude00b\\ud800c'.matchAll(/./gu)) out.push(String(match.index) + '=' + String(match[0]?.length));
+  for (const match of 'a\\ud83d\\ude00b'.matchAll(/[^a]/gu)) out.push('u' + String(match.index));
+  for (const match of 'café naïve über'.matchAll(/[à-ü]+/g)) out.push(match[0] ?? '');
+  for (const match of 'One two THREE'.matchAll(/t[a-z]+/gi)) out.push(match[0] ?? '');
+  return out.join(' ');
+}
+
+export function counted(): string {
+  const counts = new Map<string, number>();
+  for (const match of 'the cat, the hat; the end'.matchAll(/[a-z]+/g)) {
+    const word = match[0]!;
+    counts.set(word, (counts.get(word) ?? 0) + word.length);
+  }
+  const parts: string[] = [];
+  for (const [word, count] of counts) parts.push(word + count);
+  return parts.join(',') + ' ' + 'a\\ud83d\\ude00b\\ud83d\\ude00'.split(/(?:)/u).length + ' ' + 'x1y22z'.split(/\\d+/).join('|');
+}
+`, ['captures', 'counted']);
+});
+
+// Integer ranges are planned per declaration: a binding that leaves the integers (a fraction,
+// a sum that keeps growing) does not keep another binding of the same name in f64.
+test('integer planning is per binding and stays exact', async t => {
+  await compareStrings(t, `
+export function shadowed(): string {
+  const bytes = new Uint8Array([3, 1, 4, 1, 5, 9, 2, 6]);
+  const out: number[] = [];
+  for (let i = 0; i < bytes.length; i++) out.push(bytes[i]! << 1);
+  for (let i = 0.5; i < 3; i += 0.75) out.push(i);
+  let total = 0;
+  for (let i = bytes.length - 1; i >= 0; i--) total += bytes[i]! * i;
+  if (bytes.length > 0) {
+    let k = 1;
+    for (let j = 0; j < 40; j++) k *= 3;
+    out.push(k);
+  }
+  if (bytes.length > 1) {
+    let k = 2147483647;
+    k += 1;
+    out.push(k, k | 0);
+  }
+  let i = -0;
+  out.push(1 / i);
+  i = 2 ** 53;
+  out.push(i + 1, total);
+  return out.join(',');
+}
+`, ['shadowed']);
+});
+
+// Optional fields under one lock, read in place by optional chains and truthiness tests.
+test('optional fields of objects read in place match JavaScript', async t => {
+  await compareStrings(t, `
+class Item {
+  inc?: number;
+  prefix: string | null = null;
+  next: Item | null = null;
+  name?: string;
+  touch(): void {
+    this.inc = (this.inc ?? 0) + 1;
+    this.inc = this.inc! + 1;
+    this.prefix = this.prefix === null ? '' : this.prefix + 'p';
+  }
+}
+
+export function fields(): string {
+  const item = new Item();
+  const out: string[] = [];
+  for (let round = 0; round < 3; round++) {
+    out.push(String(!!item.prefix), String(item.prefix?.length), String(item.name?.length), String(!!item.next));
+    item.touch();
+    if (round === 1) {
+      item.next = new Item();
+      item.name = '\\ud83d\\ude00';
+    }
+  }
+  const empty: string | undefined = '';
+  out.push(String(item.inc), String(item.prefix === 'pp'), String(item.prefix !== 'p'), String(item.name === '\\ud83d\\ude00'), String(empty === undefined));
+  return out.join(',');
+}
+`, ['fields']);
+});

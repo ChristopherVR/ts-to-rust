@@ -1072,6 +1072,16 @@ pub mod __tsr_regex {
         pub fn length(&self) -> f64 {
             self.caps.len() as f64
         }
+
+        /// `match.index` (a lazily found match is never the list of a global match).
+        pub fn index(&self) -> f64 {
+            self.index
+        }
+
+        /// `match.index` read through an optional chain.
+        pub fn index_of(&self) -> Option<f64> {
+            Some(self.index)
+        }
     }
 
     /// The matches `replace` substitutes: every match of a global regex, else the first.
