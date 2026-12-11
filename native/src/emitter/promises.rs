@@ -125,7 +125,7 @@ impl Emitter<'_> {
                 owns,
             } => {
                 let promised = self.promise_of(*result)?;
-                let (prelude, mut inner, opening) = self.captures(body, scope, *owns)?;
+                let (prelude, mut inner, opening) = self.captures(body, scope, *owns, false)?;
                 let returns = if *adopt { promised } else { *result };
                 let text = self.body_text(body, &mut inner, returns, true, &opening)?;
                 let spawn = if *adopt { "spawn_promise" } else { "spawn" };
@@ -454,12 +454,14 @@ impl Emitter<'_> {
 
     /// What a body that runs later captures: copies made before it (the prelude), the scope
     /// it sees them in, and the borrows that open it. With `owns`, it is a whole function's
-    /// body and moves the parameters in instead of copying them.
-    fn captures(
+    /// body and moves the parameters in instead of copying them. With `copy_bytes` (a
+    /// generator's body, which the frontend checks), borrowed bytes are copied too.
+    pub(super) fn captures(
         &self,
         body: &[Stmt],
         scope: &Scopes,
         owns: bool,
+        copy_bytes: bool,
     ) -> Result<(Vec<String>, Scopes, Vec<String>)> {
         let mut used = crate::effects::used_names(body)
             .into_iter()
@@ -481,6 +483,14 @@ impl Emitter<'_> {
                 return invalid(format!(
                     "an async function or promise callback cannot capture the function value {name}"
                 ));
+            }
+            if copy_bytes && matches!(local.ty, Scalar::Bytes | Scalar::DataView) {
+                // A private copy, read through a borrow as the original was.
+                prelude.push(format!("let __tsr_own_{emitted} = {emitted}.to_vec();"));
+                opening.push(format!(
+                    "let {emitted}: &[::core::primitive::u8] = &__tsr_own_{emitted};"
+                ));
+                continue;
             }
             if matches!(local.ty, Scalar::Bytes | Scalar::DataView) || local.ty.lent().is_some() {
                 return invalid(format!(
@@ -523,7 +533,7 @@ impl Emitter<'_> {
 
     /// The statements of a body that runs on its own: an async block's, a callback's or an
     /// executor's. It returns `Result<returns, Error>`: a `throw` or failing call leaves it.
-    fn body_text(
+    pub(super) fn body_text(
         &self,
         body: &[Stmt],
         inner: &mut Scopes,
@@ -601,7 +611,7 @@ impl Emitter<'_> {
         if *result != returns || declared.len() > params.len() {
             return invalid("callback does not match its use");
         }
-        let (prelude, mut inner, opening) = self.captures(body, scope, false)?;
+        let (prelude, mut inner, opening) = self.captures(body, scope, false, false)?;
         let used = crate::effects::used_names(body);
         let mut signature = Vec::with_capacity(params.len());
         for (index, ty) in params.iter().enumerate() {

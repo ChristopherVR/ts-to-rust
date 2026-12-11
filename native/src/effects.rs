@@ -271,6 +271,17 @@ impl<'a> Effects<'a> {
                     self.callback(callback);
                 }
                 Stmt::Break | Stmt::Continue | Stmt::Declare { .. } | Stmt::Unreachable => {}
+                Stmt::Yield { value } => self.expression(value),
+                Stmt::YieldFrom { input } => {
+                    self.fatal = true;
+                    self.throws = true;
+                    self.expression(input);
+                }
+                Stmt::GenStep { iter, .. } => {
+                    self.fatal = true;
+                    self.throws = true;
+                    self.names.insert(iter);
+                }
                 Stmt::Throw { message: value, .. } | Stmt::ThrowObject { value } => {
                     self.fatal = true;
                     self.throws = true;
@@ -373,10 +384,27 @@ impl<'a> Effects<'a> {
     fn expression(&mut self, expr: &'a Expr) {
         match expr {
             Expr::Closure { .. } => self.closure(None, expr),
-            Expr::Async { .. } | Expr::Detached { .. } | Expr::PromiseNew { .. } => {
+            Expr::Async { .. }
+            | Expr::Detached { .. }
+            | Expr::PromiseNew { .. }
+            | Expr::Generator { .. } => {
                 self.throws = true;
                 self.closure(None, expr);
             }
+            // The first entry of a Map or Set is read in place.
+            Expr::GenNext { input }
+                if matches!(&**input, Expr::GenFromArray { input }
+                    if matches!(**input, Expr::MapKeys { .. } | Expr::MapValues { .. })) =>
+            {
+                self.expression(input);
+            }
+            // Resuming a generator runs its body, which may throw.
+            Expr::GenNext { input } | Expr::GenReturn { input } | Expr::GenDrain { input } => {
+                self.fatal = true;
+                self.throws = true;
+                self.expression(input);
+            }
+            Expr::GenFromArray { input } => self.expression(input),
             Expr::FnRef { .. } => {}
             Expr::ObjNew { fields, .. } => self.expressions(fields),
             Expr::Load { target } => self.target(target),
@@ -755,7 +783,8 @@ pub(crate) fn nested_body(expr: &Expr) -> Option<&[Stmt]> {
         Expr::Closure { body, .. }
         | Expr::Async { body, .. }
         | Expr::Detached { body, .. }
-        | Expr::PromiseNew { body, .. } => Some(body),
+        | Expr::PromiseNew { body, .. }
+        | Expr::Generator { body, .. } => Some(body),
         _ => None,
     }
 }
@@ -936,5 +965,17 @@ pub(crate) fn is_promise_expression(expr: &Expr) -> bool {
             | Expr::Detached { .. }
             | Expr::QueueMicrotask { .. }
             | Expr::SetTimeout { .. }
+    )
+}
+
+/// Whether an expression is one of the generator operations (rendered by emitter/generators.rs).
+pub(crate) fn is_generator_expression(expr: &Expr) -> bool {
+    matches!(
+        expr,
+        Expr::Generator { .. }
+            | Expr::GenNext { .. }
+            | Expr::GenReturn { .. }
+            | Expr::GenDrain { .. }
+            | Expr::GenFromArray { .. }
     )
 }

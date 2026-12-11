@@ -1,5 +1,6 @@
 mod classes;
 mod errors;
+mod generators;
 pub(crate) mod interop;
 mod promises;
 
@@ -164,6 +165,8 @@ pub(crate) struct Emitter<'m> {
     caught: RefCell<HashSet<String>>,
     /// Promises and async functions.
     promises: promises::PromiseState,
+    /// Generators and iteration.
+    generators: generators::GeneratorState,
     /// Packages kept as JavaScript (interop mode).
     interop: Option<&'m interop::Interop>,
 }
@@ -340,6 +343,7 @@ impl<'m> Emitter<'m> {
             try_labels: std::cell::Cell::new(0),
             caught: RefCell::default(),
             promises: promise_state,
+            generators: generators::GeneratorState::default(),
             interop: module.interop.as_ref(),
         };
         for record in &module.records {
@@ -360,6 +364,7 @@ impl<'m> Emitter<'m> {
         if emitter.throws
             || emitter.output.borrow().contains("self::__tsr_async::")
             || emitter.output.borrow().contains("self::__tsr_func::")
+            || emitter.output.borrow().contains("self::__tsr_gen::")
         {
             if emitter.uses_global_name("__tsr_error") {
                 return invalid("module binding conflicts with the error helper");
@@ -448,6 +453,16 @@ impl<'m> Emitter<'m> {
                 .output
                 .borrow_mut()
                 .push_str(include_str!("async_runtime.rs"));
+        }
+        if emitter.output.borrow().contains("self::__tsr_gen::") {
+            if emitter.uses_global_name("__tsr_gen") {
+                return invalid("module binding conflicts with the generator runtime");
+            }
+            emitter.output.borrow_mut().push('\n');
+            emitter
+                .output
+                .borrow_mut()
+                .push_str(include_str!("generator_runtime.rs"));
         }
         if emitter.output.borrow().contains("self::__tsr_date::") {
             if emitter.uses_global_name("__tsr_date") {
@@ -1484,6 +1499,7 @@ impl<'m> Emitter<'m> {
                             ..
                         }
                 ) && !crate::effects::is_promise_expression(value)
+                    && !matches!(value, Expr::GenReturn { .. })
                 {
                     return invalid("only calls can be statements");
                 }
@@ -1718,6 +1734,9 @@ impl<'m> Emitter<'m> {
                 self.line(depth, &statement);
             }
             Stmt::Try { .. } => self.try_statement(node, scope, result, depth, in_loop)?,
+            Stmt::Yield { .. } | Stmt::YieldFrom { .. } | Stmt::GenStep { .. } => {
+                self.generator_statement(node, scope, depth)?
+            }
             Stmt::Store { target, value } => {
                 let store = self.store(target, value, scope)?;
                 self.line(depth, &store);
@@ -2023,6 +2042,12 @@ impl<'m> Emitter<'m> {
             };
             let header = if test.is_some() {
                 format!("while {condition} {{")
+            } else if body
+                .iter()
+                .any(|statement| matches!(statement, Stmt::GenStep { .. }))
+            {
+                // A `for...of` over an iterator whose body always leaves the loop.
+                "#[allow(clippy::never_loop)] loop {".to_owned()
             } else {
                 "loop {".to_owned()
             };
@@ -4062,6 +4087,17 @@ impl<'m> Emitter<'m> {
                 wrap(format!("{left} {op} {right}"))
             }
         };
+        if crate::effects::is_generator_expression(expr) {
+            let rendered = self.generator_expression(expr, scope, propagate)?;
+            return Ok(Rendered {
+                rust: if parenthesize {
+                    wrap(rendered.rust)
+                } else {
+                    rendered.rust
+                },
+                ty: rendered.ty,
+            });
+        }
         if crate::effects::is_promise_expression(expr) {
             let rendered = self.promise_expression(expr, scope, propagate)?;
             return Ok(Rendered {
@@ -4091,6 +4127,13 @@ impl<'m> Emitter<'m> {
             | Expr::Detached { .. }
             | Expr::QueueMicrotask { .. }
             | Expr::SetTimeout { .. } => unreachable!("promise expressions are rendered above"),
+            Expr::Generator { .. }
+            | Expr::GenNext { .. }
+            | Expr::GenReturn { .. }
+            | Expr::GenDrain { .. }
+            | Expr::GenFromArray { .. } => {
+                unreachable!("generator expressions are rendered above")
+            }
             Expr::Literal { ty, value } => (*ty, literal(*ty, value)?),
             Expr::NonFinite { value } => (
                 Scalar::F64,
@@ -6941,7 +6984,9 @@ fn continues(body: &[Stmt]) -> bool {
 }
 
 fn breaks(body: &[Stmt]) -> bool {
-    loop_control(body, |statement| matches!(statement, Stmt::Break))
+    loop_control(body, |statement| {
+        matches!(statement, Stmt::Break | Stmt::GenStep { .. })
+    })
 }
 
 fn visibility(exported: bool) -> &'static str {

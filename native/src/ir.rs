@@ -1011,6 +1011,33 @@ pub(crate) enum Expr {
         callback: Box<Expr>,
         delay: Box<Expr>,
     },
+    // Generators and iteration (see native/src/emitter/generators.rs).
+    /// A generator function's body: a `gen<yields>` that runs it lazily, one `yield` per
+    /// `next()`. With `owns`, it is a whole function's body and takes over the function's
+    /// parameters.
+    Generator {
+        yields: Scalar,
+        body: Vec<Stmt>,
+        #[serde(default)]
+        owns: bool,
+    },
+    /// `iterator.next()`: the next value (`optional<T>`), `undefined` once done.
+    GenNext {
+        input: Box<Expr>,
+    },
+    /// `iterator.return()` as a statement: completes the generator (running its `finally`
+    /// blocks).
+    GenReturn {
+        input: Box<Expr>,
+    },
+    /// Every value an iterator has left, as an array (spread, `Array.from`).
+    GenDrain {
+        input: Box<Expr>,
+    },
+    /// An array's (copied) elements as an iterator (an array where an `Iterable` is expected).
+    GenFromArray {
+        input: Box<Expr>,
+    },
     /// An owned function value (`func<..>`) made from a closure (which owns copies of what it
     /// captures; locals it shares with its function are cells) or a module function.
     Func {
@@ -1179,6 +1206,22 @@ pub(crate) enum Stmt {
     },
     Break,
     Continue,
+    /// `yield value` in a generator body, as a statement. Resumed by `return()`, the body
+    /// returns from here.
+    Yield {
+        value: Expr,
+    },
+    /// `yield* input` of an iterator (forwarding `return()` to it) or of an array.
+    YieldFrom {
+        input: Expr,
+    },
+    /// The next value of the iterator local `iter`, bound to `name`, or `break` out of the
+    /// enclosing loop when it is done (the step of a `for...of` over an iterator).
+    GenStep {
+        iter: String,
+        name: String,
+        mutable: bool,
+    },
     /// `throw new Error(message)` and the other built-in error constructors.
     Throw {
         name: String,

@@ -72,6 +72,9 @@ enum Def {
     Cell(Scalar),
     /// A JavaScript `Date`: a shared handle to a mutable time value, compared by identity.
     Date,
+    /// A generator object (or another iterator compiled as one) yielding values of a type: a
+    /// shared handle.
+    Gen(Scalar),
 }
 
 /// The element kind of an owned typed array.
@@ -209,6 +212,29 @@ impl Scalar {
             | Def::Resolver(_)
             | Def::Promise(_) => None,
             _ => Some(Self::intern(Def::Promise(value))),
+        }
+    }
+
+    /// A generator object yielding `value`.
+    pub(crate) fn generator(value: Self) -> Option<Self> {
+        match value.def() {
+            Def::Bytes
+            | Def::DataView
+            | Def::Void
+            | Def::Never
+            | Def::Fn(..)
+            | Def::Mut(_)
+            | Def::Resolver(_)
+            | Def::Cell(_) => None,
+            _ => Some(Self::intern(Def::Gen(value))),
+        }
+    }
+
+    /// The type a generator object yields.
+    pub(crate) fn yielded(self) -> Option<Self> {
+        match self.def() {
+            Def::Gen(value) => Some(value),
+            _ => None,
         }
     }
 
@@ -645,6 +671,8 @@ impl Scalar {
                     Self::map(Self::parse(key)?, Self::parse(value)?)?
                 } else if let Some(inner) = inner("promise<") {
                     Self::promise(Self::parse(inner)?)?
+                } else if let Some(inner) = inner("gen<") {
+                    Self::generator(Self::parse(inner)?)?
                 } else if let Some(inner) = inner("resolver<") {
                     let value = Self::promise(Self::parse(inner)?)?.promised()?;
                     Self::intern(Def::Resolver(value))
@@ -746,6 +774,7 @@ impl fmt::Display for Scalar {
             Def::Func(..) => write!(f, "self::__TsrFn{}", self.0),
             Def::Cell(value) => write!(f, "self::__tsr_cell::Cell<{value}>"),
             Def::Date => f.write_str("self::__tsr_date::Date"),
+            Def::Gen(value) => write!(f, "self::__tsr_gen::Gen<{value}>"),
         }
     }
 }
