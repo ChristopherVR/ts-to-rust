@@ -331,6 +331,44 @@ export function createGeneratorLowering(ctx) {
     }
   }
 
+  // What a generator function written inside another function captures: its body runs
+  // later, from next(), and keeps copies, exact only while the originals cannot change. (A
+  // local that the body, or code after the generator function, changes is shared with it
+  // through a cell.)
+  function checkCaptures(fnNode, locals) {
+    const fn = ctx.currentFunction();
+    (function scan(node) {
+      if (ts.isIdentifier(node)) {
+        const symbol = ctx.referenced(node);
+        const local = symbol && locals.get(symbol);
+        if (local && !local.cell && !local.caught) {
+          if (ctx.hasFn(local.type)) fail(node, `a generator cannot capture the function value ${node.text}`);
+          if (local.type === 'bytes' || local.type === 'dataview') fail(node, `a generator cannot capture the borrowed bytes ${node.text}`);
+          if (changes(symbol, local)) fail(node, `a generator cannot capture ${node.text}, which changes (JavaScript would share the variable)`);
+          const declaration = symbol.valueDeclaration;
+          if ((ctx.isComposite(local.type) || ctx.hasFn(local.type)) && declaration && ts.isParameter(declaration)
+              && declaration.parent === fn && mayOutlive(fn)) {
+            fail(node, `a generator cannot capture the parameter ${node.text}: its caller may change it later`);
+          }
+        }
+      }
+      ts.forEachChild(node, scan);
+    })(fnNode.body);
+  }
+
+  // `(function* () { ... })()`: a generator made where it is written.
+  function immediate(node, fnNode, locals) {
+    if (fnNode.name || fnNode.parameters.length || node.arguments.length) {
+      fail(node, 'a generator function called where it is written must be anonymous and take no arguments');
+    }
+    if (fnNode.modifiers?.some(modifier => modifier.kind === K.AsyncKeyword)) fail(fnNode, 'async generators are unsupported');
+    const type = ctx.valueType(ctx.typeAt(node));
+    if (!generatorParts(type)) fail(node, 'unsupported generator type: ' + checker.typeToString(ctx.typeAt(node)));
+    checkCaptures(fnNode, locals);
+    const ir = ctx.withFunction(fnNode, () => body(fnNode, new Map(locals), type));
+    return { type, ir: { ...ir, owns: false } };
+  }
+
   // The arguments of a call of a generator function, which its body keeps.
   function checkArguments(node) {
     const signature = checker.getResolvedSignature(node);
@@ -359,6 +397,8 @@ export function createGeneratorLowering(ctx) {
     if (ts.isYieldExpression(node)) return yieldValue(node, locals);
     if (ts.isCallExpression(node)) {
       const callee = node.expression;
+      const called = ctx.stripParens(callee);
+      if (ts.isFunctionExpression(called) && called.asteriskToken) return immediate(node, called, locals);
       if (ts.isPropertyAccessExpression(callee) && !callee.questionDotToken && !node.questionDotToken
           && ['next', 'return', 'throw'].includes(callee.name.text)) {
         const receiverType = ctx.typeAt(callee.expression);
@@ -478,5 +518,6 @@ export function createGeneratorLowering(ctx) {
     ];
   }
 
-  return { valueType, body, statement, expression, fromArray, forOf, checkArguments, isGenerator, resultOf, containsIterator, checkSuspendedLoop };
+  return { valueType, body, statement, expression, fromArray, forOf, checkArguments, checkCaptures, isGenerator, resultOf, containsIterator,
+    checkSuspendedLoop };
 }

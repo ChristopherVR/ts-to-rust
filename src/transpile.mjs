@@ -390,6 +390,17 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
     currentFunction: () => currentFunction, pushedArrays: () => pushedArrays,
     collectionType: node => collectionType(node), iterableArray: (node, locals) => iterableArray(node, locals),
     recordFields: type => recordFields(type), errorValue: (node, locals) => promises.errorValue(node, locals),
+    withFunction: (fnNode, lower) => {
+      const savedTruthy = truthyReturn;
+      truthyReturn = false;
+      closureStack.push(fnNode);
+      try {
+        return lower();
+      } finally {
+        closureStack.pop();
+        truthyReturn = savedTruthy;
+      }
+    },
   });
   let ctorState;
   const FIELD_MUTATORS = new Set(['push', 'set', 'add', 'delete', 'clear', 'pop', 'shift', 'unshift', 'splice', 'sort',
@@ -4642,7 +4653,9 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
     })(fn);
     const inside = (outer, node) => node.pos >= outer.pos && node.end <= outer.end;
     for (const fnNode of nested) {
-      const kind = closureKind(fnNode);
+      // A generator's body runs later, from next(): it keeps what it captures as an owned
+      // closure does.
+      const kind = fnNode.asteriskToken ? 'owned' : closureKind(fnNode);
       if (kind === 'argument') continue;
       const captured = new Map();
       (function visit(node) {
@@ -4836,8 +4849,8 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
     }
     const signature = fnOf(type);
     if (!signature) fail(fnNode, 'unsupported function type: ' + typeName(checker.getTypeAtLocation(fnNode)));
-    if (fnNode.asteriskToken || fnNode.modifiers?.some(modifier => modifier.kind === K.AsyncKeyword)) {
-      fail(fnNode, 'async and generator function values are unsupported (async arrows are supported as callbacks)');
+    if (fnNode.modifiers?.some(modifier => modifier.kind === K.AsyncKeyword)) {
+      fail(fnNode, 'async function values are unsupported (async arrows are supported as callbacks)');
     }
     if (fnNode.typeParameters?.length) fail(fnNode, 'generic closures are unsupported');
     if (ts.isFunctionExpression(fnNode) && fnNode.name) fail(fnNode, 'named function expressions are unsupported');
@@ -4869,7 +4882,11 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
     let body;
     try {
       const result = signature.result;
-      if (ts.isBlock(fnNode.body)) {
+      if (fnNode.asteriskToken) {
+        // A generator function: each call makes a generator owning copies of what it captures.
+        generators.checkCaptures(fnNode, locals);
+        body = [{ kind: 'return', value: { ...generators.body(fnNode, scope, result), owns: false } }];
+      } else if (ts.isBlock(fnNode.body)) {
         body = lowerList(fnNode.body.statements, scope, result);
         if (result === 'void' && body.at(-1)?.kind === 'return') body.pop();
       } else if (result === 'void') {

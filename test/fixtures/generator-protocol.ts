@@ -250,3 +250,62 @@ export function optionalValues(): string {
   for (let step = it.next(); !step.done; step = it.next()) parts.push(step.value === undefined ? 'undefined' : String(step.value));
   return parts.join(',');
 }
+
+// Generator functions written inside functions: declarations, expressions and immediately called
+// ones, owning copies of what they capture (a local they or later code change is shared).
+
+class Picture {
+  constructor(readonly name: string) {}
+}
+
+function* pagePictures(page: Picture[]): Generator<Picture> {
+  yield* page;
+}
+
+export function localGenerator(): string {
+  const pages: Picture[][] = [[new Picture('a'), new Picture('b')], [new Picture('c')]];
+  const extra = new Picture('x');
+  const indices = [1, 0];
+  function* selectedPictures() {
+    for (const index of indices) {
+      yield* pagePictures([...pages[index]!]);
+      if (index === 0) yield extra;
+    }
+  }
+  const names: string[] = [];
+  for (const picture of selectedPictures()) names.push(picture.name);
+  return names.join(',');
+}
+
+export function generatorExpression(): string {
+  const base = 10;
+  const counter = function* (n: number): Generator<number> {
+    for (let i = 0; i < n; i++) yield base + i;
+  };
+  return [...counter(3)].join(',') + ' ' + [...counter(2)].join(',');
+}
+
+export function immediatelyCalled(): string {
+  const words = ['a', 'b'];
+  const it = (function* () {
+    for (const word of words) yield word.toUpperCase();
+    yield 'end';
+  })();
+  return [...it].join(',');
+}
+
+export function sharedCounter(): string {
+  let count = 0;
+  function* ticks(): Generator<number> {
+    while (count < 3) {
+      count++;
+      yield count;
+    }
+  }
+  const it = ticks();
+  const first = it.next();
+  count = 1;
+  const rest = [...it];
+  const head = first.done ? -1 : first.value;
+  return head + ' ' + rest.join(',') + ' ' + count;
+}

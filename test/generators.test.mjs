@@ -20,7 +20,7 @@ test('the generator protocol matches Node', async t => {
   const source = readFileSync(new URL('./fixtures/generator-protocol.ts', import.meta.url), 'utf8');
   await compareStrings(t, source, ['sentValues', 'returnValues', 'throwIn', 'throwBeforeStart', 'explicitReturn',
     'returnIntoFinally', 'finallyOverrides', 'delegation', 'arrayDelegation', 'valueOfEither', 'spreadIgnoresReturn',
-    'optionalValues']);
+    'optionalValues', 'localGenerator', 'generatorExpression', 'immediatelyCalled', 'sharedCounter']);
 });
 
 // A generator object is a Send + Sync handle: it can move to another thread and resume there.
@@ -73,7 +73,12 @@ test('generator features outside the supported subset fail at conversion', async
     ['a field holding an iterator', gen + 'export class C { it: Generator<number> = g(); }', /fields holding iterators/u],
     ['a field iterated across a yield', 'export class C { xs: number[] = []; *g(): Generator<number> { for (const x of this.xs) yield x; } }',
       /iterating a field or module state across a yield/u],
-    ['a local generator function', 'export function f(): number { function* inner(): Generator<number> { yield 1; } return [...inner()].length; }',
-      /generator function values are unsupported/u],
+    ['a local generator capturing a changed array', 'export function f(): number { const xs = [1];\n'
+      + 'function* g(): Generator<number> { yield* xs; }\nconst it = g(); xs.push(2); return [...it].length; }',
+    /a generator cannot capture xs, which changes/u],
+    ['a local generator capturing a parameter it outlives', 'export function f(xs: number[]): Generator<number> {\n'
+      + 'function* g(): Generator<number> { yield* xs; }\nreturn g(); }', /a generator cannot capture the parameter xs/u],
+    ['an immediately called generator with arguments', 'export function f(): number { return [...(function* (n: number) { yield n; })(1)].length; }',
+      /must be anonymous and take no arguments/u],
   ]);
 });
