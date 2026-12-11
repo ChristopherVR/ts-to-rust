@@ -555,7 +555,8 @@ export function emitPackage(model, types, rootNames, { errors, memberNames, extr
   function scanCalls(root, s) {
     (function visit(node) {
       // Dead statements lower to nothing and run no copies.
-      if (ts.isStatement(node) && ts.isBlock(node.parent) && (types.isDead(node, s) || types.isBuiltinDefault(node))) return;
+      if (ts.isStatement(node) && (ts.isBlock(node.parent) || ts.isIfStatement(node.parent) && node !== node.parent.expression)
+          && (types.isDead(node, s) || types.isBuiltinDefault(node))) return;
       if (ts.isIdentifier(node) && !constantRead(node.parent)) {
         const decl = specializedAt(node);
         if (decl) {
@@ -823,6 +824,15 @@ ${fields.map(field => `  ${field.key}: ${field.type} = undefined;\n`).join('')}}
           // A value computed at load time, as a literal.
           const inferred = types.binding(info, classRef);
           const value = info.constant.value;
+          // A text codec is the module's own (the compiled lane keeps codecs private and typed by
+          // their constructor).
+          if (/^new Text(En|De)coder\(/u.test(info.constant.text)) {
+            if (exportsUsed.some(exported => declarationOf.get(exportedSymbol(module, exported.name)) === declaration)) {
+              jsFail(info.declaration, 'a text codec cannot be exported');
+            }
+            out.add(`const ${info.name} = ${info.constant.text};\n`, info.declaration.getStart(source));
+            return;
+          }
           const annotation = inferred.error && (value instanceof RegExp || typeof value === 'object' && value !== null && !Array.isArray(value))
             ? '' : ': ' + typed(inferred, info.declaration, info.name);
           out.add(`export const ${info.name}${annotation} = ${info.constant.text};\n`, info.declaration.getStart(source));
@@ -1300,6 +1310,21 @@ ${fields.map(field => `  ${field.key}: ${field.type} = undefined;\n`).join('')}}
   // `Array.prototype.indexOf.call(list, item)` on instances of one array-like class hierarchy
   // declared in this module. The predicate or item is a parameter, whose type the helper takes;
   // a predicate declared with one parameter ignores the index and list JavaScript also passes.
+  // A module's helper changing an element of one typed array kind by `delta` (see collectEdits).
+  function incrementHelper(node, kind) {
+    const module = [...model.modules.values()].find(candidate => candidate.source === node.getSourceFile());
+    const key = JSON.stringify([module.file, 'increment', kind]);
+    if (!arrayLikeHelpers.has(key)) {
+      const name = `increment${kind}Builtin${arrayLikeHelpers.size}`;
+      arrayLikeHelpers.set(key, { name, module, text: `export function ${name}(list: ${kind}, index: number, delta: number, prefix: boolean): number {
+  const old: number = list[index] ?? NaN;
+  list[index] = old + delta;
+  return prefix ? old + delta : old;
+}
+` });
+    }
+    return arrayLikeHelpers.get(key).name;
+  }
   function arrayLikeHelper(node, classRef, typed) {
     const method = arrayPrototypeCall(node, types.builtinAlias);
     if (method !== 'filter' && method !== 'indexOf' && method !== 'find' || node.arguments.length !== 2) return undefined;
@@ -1589,6 +1614,29 @@ ${fields.map(field => `  ${field.key}: ${field.type} = undefined;\n`).join('')}}
         }
       }
       // A branch inference proves unreachable is an empty block.
+      // An `if` with a pure condition and an unreachable branch is its other branch (so
+      // TypeScript sees, for one, that a function ends in its `return`).
+      if (ts.isIfStatement(node) && types.isPureCondition(node.expression)) {
+        const live = types.isDead(node.thenStatement, env.s) ? node.elseStatement
+          : node.elseStatement && types.isDead(node.elseStatement, env.s) ? node.thenStatement : undefined;
+        // A block branch stands in for the `if` when nothing in it is block-scoped (the compiled
+        // lane has no bare blocks).
+        const lexical = statement => ts.isVariableStatement(statement) && statement.declarationList.flags & ts.NodeFlags.BlockScoped
+          || ts.isClassDeclaration(statement) || ts.isFunctionDeclaration(statement);
+        const inList = ts.isBlock(node.parent) || ts.isSourceFile(node.parent) || ts.isCaseOrDefaultClause(node.parent);
+        const flat = live && (!ts.isBlock(live) || !live.statements.some(lexical) && (inList || live.statements.length === 1));
+        if (flat || types.isDead(node.thenStatement, env.s) && !node.elseStatement) {
+          if (!live) {
+            edits.push({ pos: node.getStart(source), end: node.end, text: ';' });
+            return;
+          }
+          const [start, end] = ts.isBlock(live) ? [live.getStart(source) + 1, live.end - 1] : [live.getStart(source), live.end];
+          edits.push({ pos: node.getStart(source), end: start, text: '' });
+          edits.push({ pos: end, end: node.end, text: '' });
+          visit(live);
+          return;
+        }
+      }
       if (ts.isStatement(node) && ts.isIfStatement(node.parent) && node !== node.parent.expression && types.isDead(node, env.s)) {
         edits.push({ pos: node.getStart(source), end: node.end, text: '{}' });
         return;
@@ -1657,7 +1705,13 @@ ${fields.map(field => `  ${field.key}: ${field.type} = undefined;\n`).join('')}}
         }
       }
       // `a && b` whose `a` is always falsy is `a`: `b` never runs.
-      if (ts.isBinaryExpression(node) && node.operatorToken.kind === K.AmpersandAmpersandToken && types.isDead(node.right, env.s)) {
+      if (ts.isBinaryExpression(node) && node.operatorToken.kind === K.BarBarToken && types.isDead(node.left, env.s)) {
+        edits.push({ pos: node.getStart(source), end: node.right.getStart(source), text: '(' });
+        edits.push({ pos: node.right.end, end: node.end, text: ')' });
+        visit(node.right);
+        return;
+      }
+      if (ts.isBinaryExpression(node) && [K.AmpersandAmpersandToken, K.BarBarToken].includes(node.operatorToken.kind) && types.isDead(node.right, env.s)) {
         edits.push({ pos: node.getStart(source), end: node.left.getStart(source), text: '(' });
         edits.push({ pos: node.left.end, end: node.end, text: ')' });
         visit(node.left);
@@ -1676,6 +1730,72 @@ ${fields.map(field => `  ${field.key}: ${field.type} = undefined;\n`).join('')}}
         const close = node.end - 1;
         edits.push({ pos: close, end: close, text: '0' });
       }
+      // A numeric operand that may be `undefined` is NaN (ToNumber), and an argument a built-in
+      // rejects when it is `undefined` is asserted.
+      if (ts.isExpression(node) && types.isNanOperand(node, env.s)) {
+        edits.push({ pos: node.getStart(source), end: node.getStart(source), text: '(' });
+        edits.push({ pos: node.end, end: node.end, text: ' ?? NaN)', after: true });
+      }
+      // `list[i]++` of a typed array: `list[i] += 1` as a statement, otherwise a helper that
+      // stores the changed element and returns the old (postfix) or new (prefix) number.
+      if ((ts.isPrefixUnaryExpression(node) || ts.isPostfixUnaryExpression(node))
+          && (node.operator === K.PlusPlusToken || node.operator === K.MinusMinusToken)
+          && ts.isElementAccessExpression(strip(node.operand)) && types.typedElementKind(strip(node.operand), env.s)) {
+        const target = strip(node.operand);
+        const kind = types.typedElementKind(target, env.s);
+        const delta = node.operator === K.PlusPlusToken ? '1' : '-1';
+        let statement = node.parent;
+        while (ts.isParenthesizedExpression(statement)) statement = statement.parent;
+        if (ts.isExpressionStatement(statement) || ts.isForStatement(statement) && statement.incrementor === node) {
+          edits.push({ pos: node.getStart(source), end: target.getStart(source), text: '' });
+          edits.push({ pos: target.end, end: node.end, text: ` ${delta === '1' ? '+' : '-'}= 1`, after: true });
+        } else {
+          const name = incrementHelper(node, kind);
+          edits.push({ pos: node.getStart(source), end: target.getStart(source), text: `${name}(` });
+          edits.push({ pos: target.expression.end, end: target.argumentExpression.getStart(source), text: ', ' });
+          edits.push({ pos: target.argumentExpression.end, end: node.end, text: `, ${delta}, ${ts.isPrefixUnaryExpression(node)})`, after: true });
+        }
+        visit(target.expression);
+        visit(target.argumentExpression);
+        return;
+      }
+      // A typed array element read not proved inside the array, whose value is used other than
+      // as an operand (where outside the array it is NaN, see isNanOperand) or in an equality
+      // test: asserted, so a read outside the array stops the program rather than continuing
+      // differently.
+      if (ts.isElementAccessExpression(node) && types.isUncheckedElement(node, env.s) && !types.isNanOperand(node, env.s)
+          && !isWriteTarget(node) && !(ts.isBinaryExpression(node.parent) && [K.QuestionQuestionToken, K.EqualsEqualsEqualsToken,
+            K.ExclamationEqualsEqualsToken, K.EqualsEqualsToken, K.ExclamationEqualsToken].includes(node.parent.operatorToken.kind))
+          && !ts.isTypeOfExpression(node.parent) && !(model.inBounds(node) || types.isEvidenceInBounds(node, env.s))) {
+        // As a condition, NaN is falsy as `undefined` is.
+        let outer = node;
+        while (ts.isParenthesizedExpression(outer.parent)) outer = outer.parent;
+        const parent = outer.parent;
+        const condition = ts.isPrefixUnaryExpression(parent) && parent.operator === K.ExclamationToken
+          || (ts.isIfStatement(parent) || ts.isWhileStatement(parent) || ts.isDoStatement(parent) || ts.isConditionalExpression(parent)) && parent.condition === outer
+          || (ts.isIfStatement(parent) || ts.isWhileStatement(parent) || ts.isDoStatement(parent)) && parent.expression === outer
+          || ts.isForStatement(parent) && parent.condition === outer;
+        if (condition) {
+          edits.push({ pos: node.getStart(source), end: node.getStart(source), text: '(' });
+          edits.push({ pos: node.end, end: node.end, text: ' ?? NaN)', after: true });
+        } else edits.push({ pos: node.end, end: node.end, text: '!', after: true });
+      }
+      if (ts.isExpression(node) && types.isNumberOperand(node, env.s)) {
+        edits.push({ pos: node.getStart(source), end: node.getStart(source), text: 'Number(' });
+        edits.push({ pos: node.end, end: node.end, text: ')', after: true });
+      }
+      // `String.fromCharCode.apply(null, list)` of a built-in that ignores its receiver, over an
+      // array or typed array: `String.fromCharCode(...list)` reads the same elements.
+      if (ts.isCallExpression(node) && node.arguments.length === 2 && ts.isPropertyAccessExpression(strip(node.expression))
+          && strip(node.expression).name.text === 'apply' && [K.NullKeyword].includes(strip(node.arguments[0]).kind)
+          && ['String.fromCharCode', 'String.fromCodePoint', 'Math.max', 'Math.min'].includes(strip(strip(node.expression).expression).getText(source))
+          && types.isListArgument(node.arguments[1], env.s)) {
+        const callee = strip(node.expression);
+        edits.push({ pos: callee.expression.end, end: node.arguments[1].getStart(source), text: '(...' });
+        visit(node.arguments[1]);
+        return;
+      }
+      if (ts.isExpression(node) && types.assertsArgument(node, env.s)) edits.push({ pos: node.end, end: node.end, text: '!', after: true });
       // An array-like element write whose index may be `undefined` asserts it.
       if (ts.isElementAccessExpression(node) && types.assertsIndex(node, env.s)) {
         edits.push({ pos: node.argumentExpression.end, end: node.argumentExpression.end, text: '!', after: true });

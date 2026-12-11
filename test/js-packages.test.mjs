@@ -1277,6 +1277,67 @@ test('defaulted built-in parameters and empty array-like fallbacks match JavaScr
   } }], "import { run } from 'tree';\nexport function main(): string { return run(); }\n", ['--compile-package', 'tree']);
 });
 
+// Code in the style of fflate: aliases of typed array constructors, function-valued `var`s
+// with optional parameters, an Error given a `code`, element increments used as values,
+// element reads outside the array (NaN in arithmetic), booleans added as numbers, a local read
+// after its assignment, `String.fromCharCode.apply` over a typed array, a codec behind a
+// feature test, and a Blob feature test evaluated at load time.
+test('typed array code in the style of fflate matches JavaScript', async t => {
+  await matchesNode(t, [{ bits: {
+    'package.json': JSON.stringify({ name: 'bits', version: '1.0.0', main: 'index.js', types: 'index.d.ts' }),
+    'index.d.ts': 'export declare function run(d: Uint8Array): string;\nexport declare const blob: boolean;\n',
+    'index.js': [
+      "'use strict';",
+      'var u8 = Uint8Array, u16 = Uint16Array;',
+      "var ec = ['zero', 'one', 'two'];",
+      'var err = function (ind, msg, nt) {',
+      '\tvar e = new Error(msg || ec[ind]);',
+      '\te.code = ind;',
+      '\tif (!nt)',
+      '\t\tthrow e;',
+      '\treturn e;',
+      '};',
+      "var td = typeof TextDecoder != 'undefined' && new TextDecoder();",
+      'var max = function (a) {',
+      '\tvar m = a[0];',
+      '\tfor (var i = 1; i < a.length; ++i) {',
+      '\t\tif (a[i] > m)',
+      '\t\t\tm = a[i];',
+      '\t}',
+      '\treturn m;',
+      '};',
+      'var counts = function (d) {',
+      '\tvar l = new u16(4);',
+      '\tfor (var i = 0; i < d.length; ++i)',
+      '\t\tl[d[i]]++;',
+      '\tvar le = new u16(4), out = [];',
+      '\tfor (var j = 0; j < d.length; ++j)',
+      '\t\tout.push(le[d[j]]++ << 1, --le[d[j]] + 10);',
+      '\treturn l.join(",") + "|" + out.join(",");',
+      '};',
+      'function run(d) {',
+      '\tvar m;',
+      '\tm = max(d);',
+      '\tvar t = new u8(m);',
+      '\tvar flags = (d.length > 2) + (d[0] == 3);',
+      '\tvar far = (d[10] | 0) + (d[1] - d[20]);',
+      '\tvar text = String.fromCharCode.apply(null, new u8([72, d[1] + 104]));',
+      '\tvar caught = "";',
+      '\ttry {',
+      '\t\terr(1);',
+      '\t}',
+      '\tcatch (e) {',
+      '\t\tcaught = "threw";',
+      '\t}',
+      "\tvar decoded = td ? td.decode(new u8([104, 105])) : '-';",
+      "\treturn [counts(d), t.length, flags, far, text, caught, decoded].join(' ');",
+      '}',
+      "exports.blob = typeof Blob != 'undefined' && new Blob([new u8(2), 'ab']).size === 4;",
+      'exports.run = run;',
+    ].join('\n'),
+  } }], "import { run, blob } from 'bits';\nexport function main(): string { return run(new Uint8Array([3, 1, 2, 3, 0])) + ' ' + blob; }\n", ['--compile-package', 'bits']);
+});
+
 // A stack seeded with a plain record and then given class instances: the record is an instance
 // of the class with only its own fields (reads through the stack touch only its fields and
 // properties a fresh instance lacks). `test && value` is `false` or the value, and

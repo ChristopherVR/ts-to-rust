@@ -365,18 +365,57 @@ export function unwrapModule(source) {
 // The function's `name` is the variable's either way. Undefined when no variable qualifies.
 export function functionVars(source) {
   const text = source.text;
+  // Whether a name at `node` is declared by an enclosing function, catch clause or block
+  // (shadowing the module's binding).
+  const isFunction = node => ts.isFunctionDeclaration(node) || ts.isFunctionExpression(node) || ts.isArrowFunction(node)
+    || ts.isMethodDeclaration(node) || ts.isGetAccessorDeclaration(node) || ts.isSetAccessorDeclaration(node) || ts.isConstructorDeclaration(node);
+  const bindsIn = (scope, name) => {
+    let found = false;
+    const named = declaration => declaration.name && ts.isIdentifier(declaration.name) && declaration.name.text === name;
+    if (isFunction(scope)) {
+      if (scope.parameters.some(parameter => !ts.isIdentifier(parameter.name) || named(parameter))) return true;
+      if (ts.isFunctionExpression(scope) && named(scope)) return true;
+      (function visit(child) {
+        if (found || child !== scope && isFunction(child) && !ts.isFunctionDeclaration(child)) return;
+        if (child !== scope && ts.isFunctionDeclaration(child)) {
+          if (named(child)) found = true;
+          return;
+        }
+        if (ts.isVariableDeclarationList(child) && !(child.flags & ts.NodeFlags.BlockScoped) && child.declarations.some(item => !ts.isIdentifier(item.name) || named(item))) found = true;
+        ts.forEachChild(child, visit);
+      })(scope.body ?? scope);
+      return found;
+    }
+    if (ts.isCatchClause(scope)) return Boolean(scope.variableDeclaration && (!ts.isIdentifier(scope.variableDeclaration.name) || named(scope.variableDeclaration)));
+    if (ts.isBlock(scope) || ts.isForStatement(scope) || ts.isForInStatement(scope) || ts.isForOfStatement(scope)) {
+      const statements = ts.isBlock(scope) ? scope.statements : [];
+      const list = ts.isBlock(scope) ? undefined : scope.initializer;
+      if (list && ts.isVariableDeclarationList(list) && list.flags & ts.NodeFlags.BlockScoped && list.declarations.some(item => !ts.isIdentifier(item.name) || named(item))) return true;
+      return statements.some(statement => (ts.isClassDeclaration(statement) && named(statement))
+        || ts.isVariableStatement(statement) && statement.declarationList.flags & ts.NodeFlags.BlockScoped
+          && statement.declarationList.declarations.some(item => !ts.isIdentifier(item.name) || named(item)));
+    }
+    return false;
+  };
+  const shadowed = (node, name) => {
+    for (let scope = node.parent; scope && !ts.isSourceFile(scope); scope = scope.parent) if (bindsIn(scope, name)) return true;
+    return false;
+  };
+  // Module-level declarations of each name, and names whose module binding code changes.
   const counts = new Map();
-  let changed = new Set();
+  const changed = new Set();
+  for (const statement of source.statements) {
+    const names = ts.isVariableStatement(statement) ? statement.declarationList.declarations.map(item => ts.isIdentifier(item.name) ? item.name.text : '')
+      : (ts.isFunctionDeclaration(statement) || ts.isClassDeclaration(statement)) && statement.name ? [statement.name.text] : [];
+    for (const name of names) counts.set(name, (counts.get(name) ?? 0) + 1);
+  }
   (function visit(node) {
-    if (ts.isIdentifier(node)) {
+    if (ts.isIdentifier(node) && !shadowed(node, node.text)) {
       const parent = node.parent;
-      const declares = (ts.isVariableDeclaration(parent) || ts.isParameter(parent) || ts.isFunctionDeclaration(parent)
-        || ts.isFunctionExpression(parent) || ts.isClassDeclaration(parent) || ts.isBindingElement(parent)) && parent.name === node;
-      if (declares) counts.set(node.text, (counts.get(node.text) ?? 0) + 1);
       const target = parent && (ts.isBinaryExpression(parent) && ts.isAssignmentOperator(parent.operatorToken.kind) && stripParens(parent.left) === node
         || (ts.isPrefixUnaryExpression(parent) || ts.isPostfixUnaryExpression(parent)) && [ts.SyntaxKind.PlusPlusToken, ts.SyntaxKind.MinusMinusToken].includes(parent.operator)
-        || ts.isForInStatement(parent) || ts.isForOfStatement(parent));
-      if (target || node.text === 'arguments' || ts.isShorthandPropertyAssignment(parent)) changed.add(node.text);
+        || (ts.isForInStatement(parent) || ts.isForOfStatement(parent)) && parent.initializer === node);
+      if (target || node.text === 'arguments') changed.add(node.text);
     }
     ts.forEachChild(node, visit);
   })(source);

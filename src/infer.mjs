@@ -1201,6 +1201,92 @@ export function inferTypes(model, { seeds, imported, recordClasses = new Map(), 
     })(region);
     return found;
   }
+  // Operators that convert both operands to numbers (`+` only when neither is a string).
+  const NUMERIC_OPERATORS = new Set([K.MinusToken, K.AsteriskToken, K.SlashToken, K.PercentToken, K.AsteriskAsteriskToken,
+    K.LessThanLessThanToken, K.GreaterThanGreaterThanToken, K.GreaterThanGreaterThanGreaterThanToken, K.AmpersandToken, K.BarToken,
+    K.CaretToken, K.LessThanToken, K.GreaterThanToken, K.LessThanEqualsToken, K.GreaterThanEqualsToken]);
+  const nanOperands = new Set();
+  // Typed array element reads not proved inside the array (outside it they read `undefined`).
+  const uncheckedElements = new Set();
+  // Typed array element accesses: the typed array kinds of their receiver.
+  const typedElements = new Map();
+  const isUnchecked = (node, context) => {
+    node = strip(node);
+    return ts.isElementAccessExpression(node) && uncheckedElements.has(nodeId(node) + sfx(node, context));
+  };
+  const listArguments = new Set();
+  const numberOperands = new Set();
+  // Arguments a built-in method rejects with a TypeError when they are `undefined` or `null`
+  // (`bytes.set(source)`): the lowering asserts them, as it asserts a receiver.
+  const assertedArguments = new Set();
+
+  // ---- Assignment narrowing ----
+  // A read of a local that a plain assignment (or initialized declaration) gave a value earlier
+  // in the same straight-line code, with no other write between, has the facts of that value,
+  // as TypeScript narrows a declared union on assignment. Code is followed back through enclosing
+  // blocks and `if` statements; loops, `catch`, `case` and function boundaries end the search.
+  const assignmentFacts = new Map();
+  const isSymbolAt = (node, symbol) => ts.isIdentifier(node) && model.resolve(checker.getSymbolAtLocation(node)) === symbol;
+  function writesLocal(node, symbol) {
+    let found = false;
+    (function visit(child) {
+      if (found) return;
+      if (ts.isBinaryExpression(child) && ts.isAssignmentOperator(child.operatorToken.kind) && isSymbolAt(strip(child.left), symbol)) found = true;
+      else if ((ts.isPrefixUnaryExpression(child) || ts.isPostfixUnaryExpression(child))
+          && (child.operator === K.PlusPlusToken || child.operator === K.MinusMinusToken) && isSymbolAt(strip(child.operand), symbol)) found = true;
+      else if (ts.isVariableDeclaration(child) && isSymbolAt(child.name, symbol)) found = true;
+      else if ((ts.isForInStatement(child) || ts.isForOfStatement(child)) && isSymbolAt(strip(child.initializer), symbol)) found = true;
+      else ts.forEachChild(child, visit);
+    })(node);
+    return found;
+  }
+  // The assignment a statement ends by giving the local its value, 'write' when it changes it
+  // otherwise, or undefined.
+  function lastAssignment(statement, symbol) {
+    if (ts.isVariableStatement(statement)) {
+      const declarations = statement.declarationList.declarations.filter(declaration => isSymbolAt(declaration.name, symbol));
+      if (!declarations.length) return writesLocal(statement, symbol) ? 'write' : undefined;
+      const last = declarations.at(-1);
+      return last.initializer && !writesLocal(last.initializer, symbol) ? last : 'write';
+    }
+    if (!ts.isExpressionStatement(statement)) return writesLocal(statement, symbol) ? 'write' : undefined;
+    const list = [];
+    (function flatten(expression) {
+      expression = strip(expression);
+      if (ts.isBinaryExpression(expression) && expression.operatorToken.kind === K.CommaToken) {
+        flatten(expression.left);
+        flatten(expression.right);
+      } else list.push(expression);
+    })(statement.expression);
+    for (const expression of list.reverse()) {
+      if (ts.isBinaryExpression(expression) && expression.operatorToken.kind === K.EqualsToken && isSymbolAt(strip(expression.left), symbol)
+          && !writesLocal(expression.right, symbol)) return expression;
+      if (writesLocal(expression, symbol)) return 'write';
+    }
+    return undefined;
+  }
+  function assignedFacts(node, context) {
+    const symbol = model.resolve(checker.getSymbolAtLocation(node));
+    const declaration = symbol?.valueDeclaration;
+    if (!declaration || !ts.isVariableDeclaration(declaration)) return undefined;
+    const fn = enclosingFunction(node);
+    if (!fn || enclosingFunction(declaration) !== fn || changedByClosure(symbol)) return undefined;
+    for (let current = node; current.parent && current.parent !== fn;) {
+      const parent = current.parent;
+      if (ts.isBlock(parent)) {
+        for (let index = parent.statements.indexOf(current) - 1; index >= 0; index--) {
+          const found = lastAssignment(parent.statements[index], symbol);
+          if (found === 'write') return undefined;
+          if (found) return assignmentFacts.get(nodeId(found) + sfx(found, context));
+        }
+      } else if (ts.isIterationStatement(parent, false) || ts.isCatchClause(parent) || ts.isCaseClause(parent) || ts.isDefaultClause(parent)
+          || ts.isCaseBlock(parent) || isFunctionNode(parent) || ts.isLabeledStatement(parent)
+          || ts.isTryStatement(parent) && current !== parent.tryBlock) return undefined;
+      else if (parent.getChildren().some(child => child !== current && writesLocal(child, symbol))) return undefined;
+      current = parent;
+    }
+    return undefined;
+  }
   // A local changed by a closure cannot be narrowed.
   const closureAssigned = new Map();
   function changedByClosure(symbol) {
@@ -2094,7 +2180,8 @@ export function inferTypes(model, { seeds, imported, recordClasses = new Map(), 
         return context.thisClasses.map(info => 'class:' + info.order);
       case K.Identifier: {
         if (node.text === 'undefined') return ['undefined'];
-        const facts = narrowedRead(node, bindingFacts(checker.getSymbolAtLocation(node), node, context), context);
+        const assigned = assignedFacts(node, context);
+        const facts = narrowedRead(node, assigned ?? bindingFacts(checker.getSymbolAtLocation(node), node, context), context);
         capturedRead(node, model.resolve(checker.getSymbolAtLocation(node)), facts);
         return facts;
       }
@@ -2190,6 +2277,9 @@ export function inferTypes(model, { seeds, imported, recordClasses = new Map(), 
         const operand = typeOf(node.operand, context);
         updateReads.set(nodeId(node) + sfx(node, context), operand);
         if (node.operator === K.ExclamationToken) return ['boolean'];
+        if ([K.MinusToken, K.PlusToken, K.TildeToken].includes(node.operator) && isUnchecked(node.operand, context)) {
+          nanOperands.add(nodeId(node.operand) + sfx(node, context));
+        }
         if ((node.operator === K.PlusPlusToken || node.operator === K.MinusMinusToken)) assignTo(node.operand, ['number'], context);
         return operand.length || node.operator !== K.PlusToken ? ['number'] : ['number'];
       }
@@ -2288,6 +2378,8 @@ export function inferTypes(model, { seeds, imported, recordClasses = new Map(), 
         }
         // A typed array element (the lowering compares one read outside the array as `undefined`).
         if (librariesOf(object).length && librariesOf(object).every(name => TYPED_ARRAY_NAMES.includes(name)) && index.every(fact => fact === 'number')) {
+          if (!model.inBounds(node)) uncheckedElements.add(nodeId(node) + sfx(node, context));
+          typedElements.set(nodeId(node) + sfx(node, context), [...new Set(librariesOf(object))]);
           return ['number'];
         }
         // A record read with a computed key is a dictionary; a missing key reads `undefined`.
@@ -2329,6 +2421,7 @@ export function inferTypes(model, { seeds, imported, recordClasses = new Map(), 
     if (operator === K.EqualsToken) {
       const value = typeOf(node.right, context);
       flowsFrom(node.right, value, node);
+      assignmentFacts.set(nodeId(node) + sfx(node, context), value);
       assignTo(node.left, value, context);
       return value;
     }
@@ -2337,6 +2430,11 @@ export function inferTypes(model, { seeds, imported, recordClasses = new Map(), 
       const right = typeOf(node.right, context);
       let value = ['number'];
       if (operator === K.PlusEqualsToken && (left.includes('string') || right.includes('string'))) value = ['string'];
+      // An element read outside a typed array is `undefined`, which the operator makes NaN.
+      if (operator !== K.EqualsToken && !value.includes('string') && isUnchecked(node.right, context)
+          && ![K.BarBarEqualsToken, K.QuestionQuestionEqualsToken, K.AmpersandAmpersandEqualsToken].includes(operator)) {
+        nanOperands.add(nodeId(node.right) + sfx(node, context));
+      }
       if (operator === K.BarBarEqualsToken || operator === K.QuestionQuestionEqualsToken || operator === K.AmpersandAmpersandEqualsToken) {
         value = [...left, ...right];
         flowsFrom(node.right, right, node);
@@ -2346,6 +2444,16 @@ export function inferTypes(model, { seeds, imported, recordClasses = new Map(), 
     }
     const left = typeOf(node.left, context);
     const right = typeOf(node.right, context);
+    // A numeric operand that may be `undefined` converts it to NaN, as JavaScript's ToNumber does:
+    // the lowering reads `(x ?? NaN)`.
+    // A boolean operand is converted with `Number(x)` (also exact).
+    const numeric = facts => facts.length && facts.every(fact => ['number', 'undefined', 'boolean', 'false'].includes(fact));
+    if ((NUMERIC_OPERATORS.has(operator) || operator === K.PlusToken) && numeric(left) && numeric(right)) {
+      for (const [side, facts] of [[node.left, left], [node.right, right]]) {
+        if (facts.includes('boolean') || facts.includes('false')) numberOperands.add(nodeId(side) + sfx(node, context));
+        else if (facts.includes('undefined') || isUnchecked(side, context)) nanOperands.add(nodeId(side) + sfx(node, context));
+      }
+    }
     if (operator === K.InKeyword) collectionUse(node.right, right, context);
     if (operator === K.InKeyword) observe(right);
     if (operator === K.InstanceOfKeyword) observe(left);
@@ -2370,6 +2478,16 @@ export function inferTypes(model, { seeds, imported, recordClasses = new Map(), 
       // `a || b` is a truthy `a` or `b`; `b` is never evaluated when `a` is always truthy.
       case K.BarBarToken: {
         if (left.length && left.every(truthyOnly)) return left;
+        // A pure `a` that is always truthy (`!x` of an `x` always `undefined`): `b` never runs.
+        if (pureCondition(node.left) && deadBranch(node.left, context) === false) {
+          deadCode.add(nodeId(node.right) + sfx(node, context));
+          return left;
+        }
+        // A pure `a` that is always falsy (`undefined`): the value is always `b`.
+        if (pureCondition(node.left) && deadBranch(node.left, context) === true) {
+          deadCode.add(nodeId(node.left) + sfx(node, context));
+          return right;
+        }
         const empty = emptyInstanceClass(node, left);
         if (empty) {
           emptyFallbacks.set(nodeId(node) + sfx(node, context), empty);
@@ -2703,6 +2821,17 @@ export function inferTypes(model, { seeds, imported, recordClasses = new Map(), 
 
   function call(node, context) {
     const callee = strip(node.expression);
+    // `String.fromCharCode.apply(null, list)` over an array or typed array: the lowering spreads
+    // the list (`String.fromCharCode(...list)`), and the call returns what the built-in does.
+    if (ts.isPropertyAccessExpression(callee) && callee.name.text === 'apply' && node.arguments.length === 2
+        && strip(node.arguments[0]).kind === K.NullKeyword
+        && ['String.fromCharCode', 'String.fromCodePoint', 'Math.max', 'Math.min'].includes(strip(callee.expression).getText())) {
+      const list = typeOf(node.arguments[1], context);
+      if (list.length && list.every(fact => fact.startsWith('array:') || fact.startsWith('lib:') && TYPED_ARRAY_NAMES.includes(fact.slice(4)))) {
+        listArguments.add(nodeId(node.arguments[1]) + sfx(node, context));
+        return strip(callee.expression).getText().startsWith('String') ? ['string'] : ['number'];
+      }
+    }
     // `f.apply(this, arguments)` forwarding exactly the enclosing function's parameters: the
     // call `f(a, b, c)` (see forwardedArguments).
     const forwarded = forwardedArguments(node);
@@ -2859,6 +2988,9 @@ export function inferTypes(model, { seeds, imported, recordClasses = new Map(), 
       }
       if (librariesOf(receiver).length && receiver.every(fact => fact.startsWith('lib:'))) {
         const argumentFacts = node.arguments.map(argument => typeOf(argument, context));
+        if (key === 'set' && librariesOf(receiver).every(name => TYPED_ARRAY_NAMES.includes(name)) && argumentFacts[0]?.some(isEmpty)) {
+          assertedArguments.add(nodeId(node.arguments[0]) + sfx(node, context));
+        }
         node.arguments.forEach((argument, index) => collectionUse(argument, argumentFacts[index], context));
         return libraryMember(receiver, key);
       }
@@ -3098,6 +3230,7 @@ export function inferTypes(model, { seeds, imported, recordClasses = new Map(), 
       if (declaration.initializer) {
         const value = typeOf(declaration.initializer, context);
         flowsFrom(declaration.initializer, value, declaration);
+        assignmentFacts.set(nodeId(declaration) + sfx(declaration, context), value);
         add(target, value);
       } else add(target, ['undefined']);
       if (usedOutsideItsBlock(symbol)) add(target, ['undefined']);
@@ -3331,6 +3464,12 @@ export function inferTypes(model, { seeds, imported, recordClasses = new Map(), 
     dictionaryWrites.clear();
     foldedComparisons.clear();
     narrowedReads.clear();
+    nanOperands.clear();
+    uncheckedElements.clear();
+    typedElements.clear();
+    listArguments.clear();
+    numberOperands.clear();
+    assertedArguments.clear();
     evidenceIndexes.clear();
     emptyFallbacks.clear();
     emptyElements.clear();
@@ -4174,6 +4313,17 @@ export function inferTypes(model, { seeds, imported, recordClasses = new Map(), 
     // Whether the receiver of a property or element access may be `null` or `undefined` (in
     // some copy): JavaScript throws a TypeError there.
     mayBeEmpty: node => (receivers.get(node) ?? []).some(isEmpty),
+    isNanOperand: (node, s = '') => nanOperands.has(nodeId(node) + s),
+    isUncheckedElement: (node, s = '') => uncheckedElements.has(nodeId(node) + s),
+    // The one typed array kind an element access reads (`Uint16Array`), or undefined.
+    typedElementKind: (node, s = '') => {
+      const kinds = typedElements.get(nodeId(node) + s);
+      return kinds?.length === 1 ? kinds[0] : undefined;
+    },
+    isListArgument: (node, s = '') => listArguments.has(nodeId(node) + s),
+    isNumberOperand: (node, s = '') => numberOperands.has(nodeId(node) + s),
+    isPureCondition: node => pureCondition(node),
+    assertsArgument: (node, s = '') => assertedArguments.has(nodeId(node) + s),
     // The element type of an array-like hierarchy root's index storage, or undefined.
     isStringReceiver: node => {
       const facts = receivers.get(node);
