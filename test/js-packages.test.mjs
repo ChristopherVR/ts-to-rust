@@ -1263,19 +1263,95 @@ test('records that are class instances, known-false values and replace callbacks
   } }], "import { run } from 'stack';\nexport function main(): string { return run('a:b c:d pop pop e'); }\n", ['--compile-package', 'stack']);
 });
 
+// Regular expressions a package builds at run time from values known at compile time (its
+// grammar's `reg`, `new RegExp(re.source, re.flags + 'm')`) lower as literals; a local holding
+// `false` or a match is a nullable match when only its truth tells them apart.
+test('regular expressions built from compile-time values and known-false matches match JavaScript', async t => {
+  await matchesNode(t, [{ grammar: {
+    'package.json': JSON.stringify({ name: 'grammar', version: '1.0.0', main: 'index.js', types: 'index.d.ts' }),
+    'index.d.ts': 'export declare function run(text: string): string;\n',
+    'grammar.js': [
+      "'use strict';",
+      'var UNICODE = true;',
+      'function reg(args) {',
+      '\treturn new RegExp(',
+      '\t\tArray.prototype.slice.call(arguments).map(function (part) {',
+      "\t\t\treturn typeof part === 'string' ? part : part.source;",
+      "\t\t}).join(''),",
+      "\t\tUNICODE ? 'u' : ''",
+      '\t);',
+      '}',
+      "var Name = reg('[A-Za-z_\\\\u00C0-\\\\u{10FFFF}]', /[\\w.\\-]*/);",
+      'exports.reg = reg;',
+      'exports.Name = Name;',
+    ].join('\n'),
+    'index.js': [
+      "'use strict';",
+      "var g = require('./grammar');",
+      'function check(text) {',
+      "\tvar end = text.indexOf('>');",
+      "\tvar strict = g.reg('^', g.Name, '$');",
+      '\tvar m = end > 0 && strict.exec(text.slice(0, end));',
+      '\tif (!m) {',
+      "\t\tvar loose = end > 0 && g.reg('^', g.Name).exec(text);",
+      '\t\tif (loose) {',
+      '\t\t\tm = loose;',
+      '\t\t} else {',
+      "\t\t\treturn 'bad';",
+      '\t\t}',
+      '\t}',
+      "\treturn m[0] + ':' + new RegExp(strict.source, strict.flags + 'm').test(text.slice(0, end));",
+      '}',
+      'function run(text) {',
+      "\treturn text.split(' ').map(check).join(' ');",
+      '}',
+      'exports.run = run;',
+    ].join('\n'),
+  } }], "import { run } from 'grammar';\nexport function main(): string { return run('ab> a-b> 1x> été> a\\nb> x+y> none'); }\n", ['--compile-package', 'grammar']);
+});
+
+// `for (k in x)` over a local that may be null or undefined runs no iteration; inside the
+// body `x` is an object.
+test('for...in over a dictionary that may be null matches JavaScript', async t => {
+  await matchesNode(t, [{ merge: {
+    'package.json': JSON.stringify({ name: 'merge', version: '1.0.0', main: 'index.js', types: 'index.d.ts' }),
+    'index.d.ts': 'export declare function run(keys: string): string;\n',
+    'index.js': [
+      "'use strict';",
+      'function hasOwn(object, key) {',
+      '\treturn Object.prototype.hasOwnProperty.call(object, key);',
+      '}',
+      'function assign(target, source) {',
+      '\tfor (var key in source) {',
+      '\t\tif (hasOwn(source, key)) target[key] = source[key];',
+      '\t}',
+      '\treturn target;',
+      '}',
+      "var EXTRA = { c: 'C', b: 'B', a: 'A' };",
+      'function run(keys) {',
+      '\tvar extra = null;',
+      '\tif (keys) extra = EXTRA;',
+      "\tvar target = assign({ a: 'x' }, extra);",
+      "\treturn Object.keys(target).map(function (key) { return key + '=' + target[key]; }).join(' ');",
+      '}',
+      'exports.run = run;',
+    ].join('\n'),
+  } }], "import { run } from 'merge';\nexport function main(): string { return run('') + ';' + run('b,a,c'); }\n", ['--compile-package', 'merge']);
+});
+
 // The goal: a program building a DOM with @xmldom/xmldom, compiled together with the
 // unmodified package source as installed, prints what Node prints with the real package.
 // The goal: DOMParser, compiled from xmldom's own source, parses OOXML parts exactly like Node.
-// Until every construct it needs compiles, it fails closed at the first one (the grammar's
-// `reg` reading `arguments`; it then builds regular expressions at run time); once it compiles, the Rust must print
-// what Node prints.
+// Until every construct it needs compiles, it fails closed (now at the type check of the
+// lowered package: values inference leaves possibly undefined); once it compiles, the Rust
+// must print what Node prints.
 test('xmldom DOMParser parses and serializes OOXML parts like Node', async t => {
   const source = readFileSync(join(fixtures, '..', 'xmldom-parts', 'entry.ts'), 'utf8');
   const { write, compile } = workspace(t, [{ installed: '@xmldom/xmldom' }]);
   write('entry.ts', source);
   const result = compile('--compile-package', '@xmldom/xmldom');
   if (result.status !== 0) {
-    assert.match(result.stderr, /xmldom[\\/]lib[\\/]grammar\.js:\d+:\d+: `arguments` is unsupported/u);
+    assert.match(result.stderr, /xmldom[\\/]lib[\\/]conventions\.js:377:\d+: TS2345: Argument of type 'string \| undefined'/u);
     return;
   }
   await matchesNode(t, [{ installed: '@xmldom/xmldom' }], source, ['--compile-package', '@xmldom/xmldom']);

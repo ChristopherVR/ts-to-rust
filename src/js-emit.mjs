@@ -10,6 +10,7 @@ import { dirname, relative } from 'node:path';
 import ts from 'typescript';
 import { JsError, jsFail, ownersOf, strip, SymbolMap } from './js-model.mjs';
 import { arrayPrototypeCall } from './infer.mjs';
+import { JsFunction } from './js-eval.mjs';
 
 const K = ts.SyntaxKind;
 const isFunctionNode = node => ts.isFunctionExpression(node) || ts.isFunctionDeclaration(node) || ts.isArrowFunction(node)
@@ -73,6 +74,242 @@ export function emitPackage(model, types, rootNames, { errors, memberNames, extr
     })(module.source);
   }
   const splitCache = new Map();
+
+  // ---- Regular expressions built at run time ----
+  // `new RegExp(source, flags)` and calls of package functions returning a regular expression
+  // (`g.reg('^', g.QName_group, g.S_OPT, '$')`) whose operands are known at compile time are
+  // evaluated then (src/js-eval.mjs, on the load-time heap) and lower as regular expression
+  // literals: both create a fresh object on every evaluation. The evaluation may read module
+  // bindings and properties that no run-time code writes, may not change any load-time object,
+  // and reads a regular expression only through its immutable `source` and flags. A local it
+  // reads must be assigned once, by a declaration whose initializer folds the same way; a
+  // parameter of a nested function must receive only arguments that fold, from calls in the
+  // package: the expression then folds once per argument and selects the result by the
+  // argument's `source` and `flags`.
+  let runtimeWrites;
+  function writtenAtRunTime() {
+    if (runtimeWrites) return runtimeWrites;
+    runtimeWrites = { names: new Set(), keys: new Set(), symbols: new Set() };
+    for (const module of model.modules.values()) {
+      (function visit(node, inside) {
+        let target;
+        if (ts.isBinaryExpression(node) && ts.isAssignmentOperator(node.operatorToken.kind)) target = strip(node.left);
+        if ((ts.isPrefixUnaryExpression(node) || ts.isPostfixUnaryExpression(node))
+            && (node.operator === K.PlusPlusToken || node.operator === K.MinusMinusToken)) target = strip(node.operand);
+        if (ts.isDeleteExpression(node)) target = strip(node.expression);
+        if (target && ts.isIdentifier(target)) {
+          runtimeWrites.symbols.add(checker.getSymbolAtLocation(target));
+          if (inside) runtimeWrites.names.add(target.text);
+        }
+        if (inside && target && ts.isPropertyAccessExpression(target)) runtimeWrites.keys.add(target.name.text);
+        if (inside && ts.isCallExpression(node) && ts.isPropertyAccessExpression(node.expression)
+            && /^define(Property|Properties)$|^assign$/u.test(node.expression.name.text)) runtimeWrites.keys.add('*');
+        ts.forEachChild(node, child => visit(child, inside || isFunctionNode(child)));
+      })(module.source, false);
+    }
+    return runtimeWrites;
+  }
+  const IMMUTABLE_REGEXP = new Set(['source', 'flags', 'global', 'ignoreCase', 'multiline', 'sticky', 'unicode', 'unicodeSets', 'dotAll', 'hasIndices']);
+  function regexBuilder(node) {
+    if (ts.isNewExpression(node) || ts.isCallExpression(node)) {
+      const callee = strip(node.expression);
+      if (ts.isIdentifier(callee) && callee.text === 'RegExp' && !checker.getSymbolAtLocation(callee)?.declarations?.some(decl => !decl.getSourceFile().isDeclarationFile)) return true;
+      if (ts.isCallExpression(node) && (ts.isIdentifier(callee) || ts.isPropertyAccessExpression(callee))) {
+        const decl = model.valueAt(callee)?.valueDeclaration;
+        // A package function: when the call folds to a fresh regular expression.
+        if (decl && ts.isFunctionDeclaration(decl) && model.functions.has(model.resolve(checker.getSymbolAtLocation(decl.name)))) return true;
+      }
+    }
+    return false;
+  }
+  const folds = new Map();
+  // { text } (the literal, or a selection over a parameter), or { error }.
+  function foldRegex(node) {
+    if (!foldsReady) settleFolds();
+    return folds.get(node) ?? { error: 'not a fold' };
+  }
+  let foldsReady = false, exportFilesCache;
+  function exportFiles() {
+    if (!exportFilesCache) {
+      exportFilesCache = new Map();
+      for (const file of model.modules.keys()) {
+        const value = model.exportsOf(file);
+        if (value !== null && typeof value === 'object' && !exportFilesCache.has(value)) exportFilesCache.set(value, file);
+      }
+    }
+    return exportFilesCache;
+  }
+  // The exports object of a module is stable when run-time code (outside the folds) only reads
+  // its properties, and calls through it only functions that do not use `this`: nothing can
+  // change it then. Each fold that read one unstable is undone, which can make more unstable.
+  function settleFolds() {
+    foldsReady = true;
+    for (const module of model.modules.values()) {
+      (function visit(node) {
+        // Load-time code was evaluated already.
+        if (regexBuilder(node) && ts.findAncestor(node.parent, isFunctionNode)) folds.set(node, computeFold(node));
+        ts.forEachChild(node, visit);
+      })(module.source);
+    }
+    const unstable = new Set();
+    for (;;) {
+      const live = [...folds].filter(([, fold]) => !fold.error);
+      const folded = new Set(live.map(([node]) => node));
+      const found = unstableExports(folded);
+      const added = [...found].filter(file => !unstable.has(file));
+      if (!added.length) break;
+      for (const file of added) unstable.add(file);
+      for (const [node, fold] of live) {
+        if ([...fold.dependsOn].some(file => unstable.has(file))) folds.set(node, { error: 'a module it reads may change at run time' });
+      }
+    }
+  }
+  function usesThis(fn) {
+    let found = false;
+    (function visit(node) {
+      if (node.kind === K.ThisKeyword) found = true;
+      if (!found && (!isFunctionNode(node) || node === fn || ts.isArrowFunction(node))) ts.forEachChild(node, visit);
+    })(fn);
+    return found;
+  }
+  function unstableExports(folded) {
+    const unstable = new Set();
+    for (const module of model.modules.values()) {
+      (function visit(node, inside) {
+        if (folded.has(node)) return;
+        if (inside && ts.isIdentifier(node)) {
+          const symbol = checker.getSymbolAtLocation(node);
+          const namespace = symbol && module.namespaces.get(symbol);
+          if (namespace && namespace.declaration.name !== node) {
+            const access = node.parent;
+            let ok = ts.isPropertyAccessExpression(access) && access.expression === node && !isWriteTarget(access)
+              && !ts.isDeleteExpression(access.parent);
+            if (ok && ts.isCallExpression(access.parent) && access.parent.expression === access) {
+              const decl = model.valueAt(access)?.valueDeclaration;
+              ok = Boolean(decl) && isFunctionNode(decl) && !usesThis(decl);
+            }
+            if (!ok) unstable.add(namespace.target);
+          }
+          if ((node.text === 'exports' || node.text === 'module') && !(ts.isPropertyAccessExpression(node.parent) && node.parent.name === node)
+              && !symbol?.declarations?.some(decl => ts.isVariableDeclaration(decl) || ts.isParameter(decl) || ts.isFunctionDeclaration(decl))) unstable.add(module.file);
+        }
+        ts.forEachChild(node, child => visit(child, inside || isFunctionNode(child)));
+      })(module.source, false);
+    }
+    return unstable;
+  }
+  // The values an expression can have at compile time: [{ value, when }] where `when` names the
+  // parameter value it holds for ({ parameter, value }), or { error }.
+  function foldValues(node, depth = 0) {
+    if (depth > 8) return { error: 'too deep' };
+    const free = [];
+    (function visit(child) {
+      if (ts.isIdentifier(child) && !(ts.isPropertyAccessExpression(child.parent) && child.parent.name === child)) {
+        const symbol = checker.getSymbolAtLocation(child);
+        const decl = symbol?.valueDeclaration;
+        if (decl && ts.findAncestor(decl.parent, isFunctionNode)) {
+          if (!free.some(item => item.symbol === symbol)) free.push({ symbol, decl, name: child.text, uses: [] });
+          free.find(item => item.symbol === symbol).uses.push(child);
+        }
+      }
+      if (isFunctionNode(child)) return;
+      ts.forEachChild(child, visit);
+    })(node);
+    // Each local: its possible values.
+    const options = [];
+    const dependsOn = new Set();
+    // A read the declaration runs before: later in its block, in the same function.
+    const after = (decl, use) => {
+      const statement = ts.isVariableDeclarationList(decl.parent) && ts.isVariableStatement(decl.parent.parent) ? decl.parent.parent : undefined;
+      return Boolean(statement) && use.pos >= statement.end && use.end <= statement.parent.end
+        && ts.findAncestor(use.parent, isFunctionNode) === ts.findAncestor(decl.parent, isFunctionNode);
+    };
+    for (const { symbol, decl, name, uses } of free) {
+      if (ts.isVariableDeclaration(decl) && decl.initializer && symbol.declarations.length === 1
+          && !writtenAtRunTime().symbols.has(symbol) && uses.every(use => after(decl, use))) {
+        const inner = foldValues(decl.initializer, depth + 1);
+        if (inner.error) return inner;
+        for (const file of inner.dependsOn) dependsOn.add(file);
+        if (inner.length !== 1) return { error: `${name} has several values` };
+        options.push({ name, values: [{ value: inner[0].value }] });
+      } else if (ts.isParameter(decl) && ts.isIdentifier(decl.name) && !writtenAtRunTime().symbols.has(symbol)
+          && !ts.isSourceFile(decl.parent.parent)) {
+        const sources = types.argumentsOf(decl);
+        if (!sources) return { error: `parameter ${name} takes values from outside the package's calls` };
+        const values = [];
+        for (const source of sources) {
+          if (source === 'missing') {
+            values.push({ value: undefined });
+            continue;
+          }
+          const inner = foldValues(source, depth + 1);
+          if (inner.error) return inner;
+          for (const file of inner.dependsOn) dependsOn.add(file);
+          for (const item of inner) if (!values.some(other => other.value === item.value)) values.push({ value: item.value });
+        }
+        options.push({ name, values, parameter: decl });
+      } else return { error: `${name} is not a constant` };
+    }
+    if (options.filter(option => option.values.length > 1).length > 1) return { error: 'more than one varying parameter' };
+    const varying = options.find(option => option.values.length > 1);
+    const results = [];
+    results.dependsOn = dependsOn;
+    for (const choice of varying ? varying.values : [undefined]) {
+      const bindings = new Map(options.map(option => [option.name, option === varying ? choice.value : option.values[0].value]));
+      const result = model.fold(node, bindings);
+      if (result.error) return { error: result.error };
+      const writes = writtenAtRunTime();
+      for (const name of result.names) if (writes.names.has(name)) return { error: `${name} changes at run time` };
+      for (const { object, key } of result.reads) {
+        if (model.isBuiltin(object)) continue;
+        if (object instanceof RegExp) {
+          if (!IMMUTABLE_REGEXP.has(key)) return { error: `a regular expression's ${key} may change at run time` };
+          continue;
+        }
+        const exported = exportFiles().get(object);
+        if (exported) {
+          dependsOn.add(exported);
+          continue;
+        }
+        // A function object: only a write of that name could change it.
+        if (object instanceof JsFunction && !writes.keys.has(key) && !writes.keys.has('*')) continue;
+        return { error: `property ${key} may change at run time` };
+      }
+      results.push({ value: result.value, fresh: result.fresh, when: varying && { parameter: varying.parameter, name: varying.name, value: choice.value } });
+    }
+    return results;
+  }
+  // The local a value is stored into whose `false` is `null`.
+  function falseIsNullSink(node) {
+    while (ts.isParenthesizedExpression(node.parent)) node = node.parent;
+    const parent = node.parent;
+    let decl;
+    if (ts.isVariableDeclaration(parent) && parent.initializer === node) decl = parent;
+    else if (ts.isBinaryExpression(parent) && parent.operatorToken.kind === K.EqualsToken && parent.right === node && ts.isIdentifier(strip(parent.left))) {
+      decl = checker.getSymbolAtLocation(strip(parent.left))?.valueDeclaration;
+    }
+    return Boolean(decl && ts.isVariableDeclaration(decl) && ts.isIdentifier(decl.name) && types.falseIsNull(decl, env.s));
+  }
+  const regexText = value => `/${value.source}/${value.flags}`;
+  function computeFold(node) {
+    const results = foldValues(node);
+    if (results.error) return results;
+    if (!results.every(({ value }) => value instanceof RegExp && value.lastIndex === 0)) return { error: 'not a regular expression' };
+    if (!results.every(({ fresh }) => fresh)) return { error: 'the value exists at load time' };
+    if (results.length === 1) return { text: regexText(results[0].value), dependsOn: results.dependsOn };
+    // Selected by the parameter's source and flags (all the evaluation read of it).
+    const { name } = results[0].when;
+    const arms = [];
+    for (const { value, when } of results) {
+      if (!(when.value instanceof RegExp)) return { error: `parameter ${name} holds a value other than a regular expression` };
+      const test = `${name}.source === ${JSON.stringify(when.value.source)} && ${name}.flags === ${JSON.stringify(when.value.flags)}`;
+      const existing = arms.find(arm => arm.test === test);
+      if (existing && existing.text !== regexText(value)) return { error: `the result depends on more than ${name}'s source and flags` };
+      if (!existing) arms.push({ test, text: regexText(value) });
+    }
+    const last = arms.pop();
+    return { text: '(' + arms.map(arm => `${arm.test} ? ${arm.text} : `).join('') + last.text + ')', dependsOn: results.dependsOn };
+  }
   const exportNodes = new Set([...model.modules.values()].flatMap(module => [...module.exports.values()].map(exported => exported.node)));
   const entry = model.modules.get(model.pkg.entry);
 
@@ -125,6 +362,7 @@ export function emitPackage(model, types, rootNames, { errors, memberNames, extr
       // Statements dead in every copy (and the opening default of an unpassed parameter) lower
       // to nothing: what only they name is not reachable.
       if (ts.isStatement(child) && (types.isDeadEverywhere(child) || types.isBuiltinDefault(child))) return;
+      if (regexBuilder(child) && !foldRegex(child).error) return;
       if (ts.isIdentifier(child)) {
         const symbol = checker.getSymbolAtLocation(child);
         if (symbol) mark(model.resolve(symbol));
@@ -521,6 +759,8 @@ export function emitPackage(model, types, rootNames, { errors, memberNames, extr
       out.add(`import { ${name === local ? name : `${name} as ${local}`} } from '${specifierFrom(module.file, from)}';\n`);
     }
     out.append(body);
+    // A module whose every export folded away is still a module its importers name.
+    if (!/^(export|import) /mu.test(out.text)) out.add('export {};\n');
     return { path: virtualPath(module.file), origin: module.file, text: out.text, map: out.map, source };
   }
 
@@ -582,6 +822,15 @@ export function emitPackage(model, types, rootNames, { errors, memberNames, extr
   }
 
   // ---- Functions ----
+  function alwaysThrows(fn) {
+    if (!fn.body || !ts.isBlock(fn.body) || !fn.body.statements.length || !ts.isThrowStatement(fn.body.statements.at(-1))) return false;
+    let returns = false;
+    (function visit(node) {
+      if (ts.isReturnStatement(node)) returns = true;
+      else if (node === fn.body || !isFunctionNode(node)) ts.forEachChild(node, visit);
+    })(fn.body);
+    return !returns;
+  }
   function signature(fn, classRef, typed, { result = true } = {}) {
     const parts = [];
     let trailingOptional = true;
@@ -609,7 +858,8 @@ export function emitPackage(model, types, rootNames, { errors, memberNames, extr
     let returns = '';
     if (result) {
       const inferred = types.result(fn, classRef, env.s);
-      returns = inferred.error === 'no evidence' ? 'void' : typed(inferred, fn, 'the result');
+      // A function that never returns (it ends with `throw` and has no `return`) is `never`.
+      returns = inferred.error === 'no evidence' ? (alwaysThrows(fn) ? 'never' : 'void') : typed(inferred, fn, 'the result');
       if (returns === 'undefined') returns = 'void';
     }
     return { params: parts, returns };
@@ -846,15 +1096,20 @@ export function emitPackage(model, types, rootNames, { errors, memberNames, extr
       if (!skipsBase(info)) {
         edits.push({ pos: ctor.body.getStart(source) + 1, end: ctor.body.getStart(source) + 1, text: ' super();' });
       } else {
-        // JavaScript never runs the base constructor here: the base skips its own body.
-        if (info.base.superCall || info.base.extendsError || basePrologue(info.base)) {
+        // JavaScript never runs the base constructor here: the base skips its own body. A base's
+        // prologue (prototype data of fields moved onto a base) still runs: those values are what
+        // the instance reads through its prototype chain unless a class below overrides them,
+        // whose own prologue then runs later.
+        if (info.base.superCall || info.base.extendsError) {
           jsFail(ctor, 'a derived constructor function must call its base constructor (Base.call(this, ...))');
         }
         const args = [...info.base.decl.parameters.map(() => 'undefined'), 'true'];
         edits.push({ pos: ctor.body.getStart(source) + 1, end: ctor.body.getStart(source) + 1, text: ` super(${args.join(', ')});` });
       }
     }
-    // A base constructor that a subclass skips takes a flag that skips its body.
+    // A base constructor that a subclass skips takes a flag that skips its body (after the
+    // prologue below).
+    const skipEdits = [];
     if ([...model.classes.values()].some(sub => sub.base === info && skipsBase(sub))) {
       const statements = ctor.body.statements;
       if (!statements.length) {
@@ -862,11 +1117,11 @@ export function emitPackage(model, types, rootNames, { errors, memberNames, extr
       } else if (statements.length === 1 && ts.isIfStatement(statements[0]) && !statements[0].elseStatement) {
         // One `if` without `else`: conjoin its condition rather than nest it.
         const condition = statements[0].expression;
-        edits.push({ pos: condition.getStart(source), end: condition.getStart(source), text: '__tsr_skipBody === undefined && (' });
-        edits.push({ pos: condition.end, end: condition.end, text: ')', after: true });
+        skipEdits.push({ pos: condition.getStart(source), end: condition.getStart(source), text: '__tsr_skipBody === undefined && (' });
+        skipEdits.push({ pos: condition.end, end: condition.end, text: ')', after: true });
       } else {
-        edits.push({ pos: ctor.body.getStart(source) + 1, end: ctor.body.getStart(source) + 1, text: ' if (__tsr_skipBody === undefined) {', after: true });
-        edits.push({ pos: ctor.body.end - 1, end: ctor.body.end - 1, text: '}' });
+        skipEdits.push({ pos: ctor.body.getStart(source) + 1, end: ctor.body.getStart(source) + 1, text: ' if (__tsr_skipBody === undefined) {', after: true });
+        skipEdits.push({ pos: ctor.body.end - 1, end: ctor.body.end - 1, text: '}' });
       }
       params.push('__tsr_skipBody?: boolean');
     }
@@ -879,6 +1134,7 @@ export function emitPackage(model, types, rootNames, { errors, memberNames, extr
       const at = info.superCall ? info.superCall.statement.end : ctor.body.getStart(source) + 1;
       edits.push({ pos: at, end: at, text: prologue.join(''), after: true });
     }
+    edits.push(...skipEdits);
     out.add(`  constructor(${params.join(', ')}) `, ctor.getStart(source));
     bodyText(ctor, out, classRef, typed, edits);
     out.add('\n');
@@ -1086,6 +1342,33 @@ export function emitPackage(model, types, rootNames, { errors, memberNames, extr
           edits.push({ pos: name.getStart(source), end: name.end, text: `(${typedParams.join(', ')}) => ${name.text}(${params.join(', ')})` });
         }
       }
+      // A regular expression built at run time from values known at compile time: a literal.
+      if (regexBuilder(node)) {
+        const folded = foldRegex(node);
+        if (folded.text) {
+          edits.push({ pos: node.getStart(source), end: node.end, text: folded.text });
+          return;
+        }
+      }
+      // `false` stored in a local whose `false` is `null` (see infer's falseAsNull).
+      // `a && b` with a boolean `a` is `a ? b : null` there.
+      const booleanOnly = operand => {
+        const type = checker.getTypeAtLocation(operand);
+        return (type.isUnion() ? type.types : [type]).every(part => part.flags & ts.TypeFlags.BooleanLike);
+      };
+      if ((node.kind === K.FalseKeyword || ts.isBinaryExpression(node) && node.operatorToken.kind === K.AmpersandAmpersandToken && booleanOnly(node.left))
+          && falseIsNullSink(node)) {
+        if (node.kind === K.FalseKeyword) {
+          edits.push({ pos: node.getStart(source), end: node.end, text: 'null' });
+          return;
+        }
+        edits.push({ pos: node.getStart(source), end: node.getStart(source), text: '(' });
+        edits.push({ pos: node.operatorToken.getStart(source), end: node.operatorToken.end, text: '?' });
+        edits.push({ pos: node.end, end: node.end, text: ' : null)', after: true });
+        visit(node.left);
+        visit(node.right);
+        return;
+      }
       // An object literal that is an instance of a class: the class's factory for its fields.
       if (ts.isObjectLiteralExpression(node) && types.recordClass(node)) {
         const info = types.recordClass(node);
@@ -1179,6 +1462,18 @@ export function emitPackage(model, types, rootNames, { errors, memberNames, extr
         if (!types.convertsKey(argument, env.s)) continue;
         edits.push({ pos: argument.getStart(source), end: argument.getStart(source), text: 'String(' });
         edits.push({ pos: argument.end, end: argument.end, text: ')', after: true });
+      }
+      // `for (k in x)` over a local that may be null or undefined runs no iteration then: the
+      // loop is guarded (not where the guard would take an enclosing `if`'s `else`, or a label).
+      if (ts.isForInStatement(node) && ts.isIdentifier(node.expression) && !ts.isLabeledStatement(node.parent)
+          && !(ts.isIfStatement(node.parent) && node.parent.thenStatement === node && node.parent.elseStatement)
+          && types.mayBeEmptyRead(node.expression, env.s)) {
+        edits.push({ pos: node.getStart(source), end: node.getStart(source), text: `if (${node.expression.text} != null) ` });
+      }
+      // The object a `for...in` iterates, read in its body, is neither null nor undefined.
+      if (ts.isIdentifier(node) && !isAssignmentTarget(node) && !ts.isShorthandPropertyAssignment(node.parent)
+          && types.isIteratedObjectRead(node)) {
+        edits.push({ pos: node.end, end: node.end, text: '!', after: true });
       }
       // A hoisted field read through a handle whose every instance has assigned it.
       // An update (`x.n++`, `x.n += 1`) reads it first.
@@ -1369,6 +1664,8 @@ export function emitPackage(model, types, rootNames, { errors, memberNames, extr
         for (const declaration of node.declarations) {
           if (!ts.isIdentifier(declaration.name)) continue;
           const symbol = checker.getSymbolAtLocation(declaration.name);
+          // `var x` redeclaring a parameter is the parameter.
+          if (symbol?.declarations?.some(ts.isParameter)) continue;
           if (!found.has(symbol)) found.set(symbol, declaration);
         }
       }
@@ -1383,7 +1680,10 @@ export function emitPackage(model, types, rootNames, { errors, memberNames, extr
     const source = list.getSourceFile();
     const flags = list.flags & ts.NodeFlags.BlockScoped;
     const fn = ts.findAncestor(list, isFunctionNode) ?? source;
-    if (flags === 0 && fn !== source && hoistedVars(fn).length) {
+    // `var x` redeclaring a parameter `x` is the parameter.
+    const redeclares = declaration => ts.isIdentifier(declaration.name)
+      && checker.getSymbolAtLocation(declaration.name)?.declarations?.some(ts.isParameter);
+    if (flags === 0 && fn !== source && (hoistedVars(fn).length || list.declarations.every(redeclares))) {
       // Declared at the top of the function: the declaration list becomes assignments.
       const keyword = list.getFirstToken(source);
       const kept = list.declarations.filter(declaration => declaration.initializer

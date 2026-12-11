@@ -9136,7 +9136,8 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
         // A getter may narrow the optional result of the getter it overrides (the dispatcher
         // wraps it).
         const narrows = which === 'get' && inherited
-          && (definedOf(inherited.result) ?? nullishOf(inherited.result)) === signature.result;
+          && ((definedOf(inherited.result) ?? nullishOf(inherited.result)) === signature.result
+            || nullishOf(inherited.result) && optionalOf(nullishOf(inherited.result)) === signature.result);
         if (inherited && !narrows && JSON.stringify([inherited.params, inherited.result]) !== JSON.stringify([signature.params, signature.result])) {
           fail(decl, 'an overriding accessor must keep the type of the accessor it overrides');
         }
@@ -9324,6 +9325,8 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
     const call = fn => {
       const ir = { kind: 'call', name: fn.name, args: [self, ...args.map(arg => ({ kind: 'variable', name: arg.name }))] };
       if (fn.result !== binding.result && nullishOf(binding.result) === fn.result) return { kind: 'some', value: { kind: 'some', value: ir } };
+      // `T | null` into `T | null | undefined`: null stays null.
+      if (fn.result !== binding.result && nullishOf(binding.result) && optionalOf(nullishOf(binding.result)) === fn.result) return { kind: 'some', value: ir };
       return fn.result !== binding.result && definedOf(binding.result) === fn.result ? { kind: 'some', value: ir } : ir;
     };
     const leave = fn => binding.result === 'void'

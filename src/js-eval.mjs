@@ -339,6 +339,7 @@ export function evaluatePackage(pkg, sourceOf) {
   for (const [name, impl] of Object.entries(mutatingArrayMethods)) {
     method(ArrayPrototype, name, (self, args, node) => {
       if (!Array.isArray(self)) throw new Unsupported(node, `Array.prototype.${name} on a non-array`);
+      guardWrite(self, node);
       mutatedArrays.add(self);
       return impl(self, args, node);
     }, 1);
@@ -357,7 +358,10 @@ export function evaluatePackage(pkg, sourceOf) {
       if (name === 'localeCompare') throw new Unsupported(node, 'localeCompare depends on the host locale');
       const hostArgs = args.map(arg => {
         if (isPrimitive(arg) && typeof arg !== 'symbol') return arg;
-        if (arg instanceof RegExp) return arg;
+        if (arg instanceof RegExp) {
+          if (arg.global || arg.sticky) guardWrite(arg, node);
+          return arg;
+        }
         if (isCallable(arg) && (name === 'replace' || name === 'replaceAll')) {
           return (...matched) => {
             if (matched.some(part => typeof part === 'object' && part !== null)) {
@@ -404,6 +408,7 @@ export function evaluatePackage(pkg, sourceOf) {
       if (!(self instanceof RegExp) || !args.every(arg => isPrimitive(arg) && typeof arg !== 'symbol')) {
         throw new Unsupported(node, `RegExp.prototype.${name} with an object`);
       }
+      if (self.global || self.sticky) guardWrite(self, node);
       const result = RegExp.prototype[name].apply(self, args);
       if (Array.isArray(result) && result.groups !== undefined) throw new Unsupported(node, 'named groups are unsupported at load time');
       return result;
@@ -504,6 +509,7 @@ export function evaluatePackage(pkg, sourceOf) {
   }
   function get(base, key, node) {
     if (++steps > STEP_BUDGET) throw new Unsupported(node, 'load-time evaluation exceeds its step budget');
+    if (folding && base !== null && typeof base === 'object' && folding.preexisting.has(base)) folding.reads.push({ object: base, key: String(key) });
     if (base === undefined || base === null) throwError(errors.get('TypeError'), `Cannot read properties of ${base} (reading '${String(key)}')`, node);
     if (typeof base === 'string') {
       if (key === 'length') return base.length;
@@ -564,8 +570,15 @@ export function evaluatePackage(pkg, sourceOf) {
     return found !== undefined;
   }
   let site;
+  // Compile-time evaluation of run-time code (see `fold`): it may read the load-time heap but
+  // never change it, and it records what it read.
+  let folding;
+  function guardWrite(object, node) {
+    if (folding && folding.preexisting.has(object)) throw new Unsupported(node, 'the evaluation changes load-time state');
+  }
   function set(base, key, value, node, strict) {
     if (++steps > STEP_BUDGET) throw new Unsupported(node, 'load-time evaluation exceeds its step budget');
+    if (base !== null && typeof base === 'object') guardWrite(base, node);
     if (base === undefined || base === null) throwError(errors.get('TypeError'), `Cannot set properties of ${base}`, node);
     if (isPrimitive(base)) {
       if (strict) throwError(errors.get('TypeError'), `Cannot create property '${String(key)}' on ${typeof base}`, node);
@@ -618,6 +631,7 @@ export function evaluatePackage(pkg, sourceOf) {
     base.mutated = true;
   }
   function defineProperty(object, key, descriptor, node) {
+    guardWrite(object, node);
     if (!(descriptor instanceof JsObject)) throwError(errors.get('TypeError'), 'Property description must be an object', node);
     if (object.builtin) throw new Unsupported(node, 'defining a member of a built-in object is unsupported');
     const field = name => has(descriptor, name, node) ? { value: get(descriptor, name, node) } : undefined;
@@ -790,6 +804,11 @@ export function evaluatePackage(pkg, sourceOf) {
       throw new Unsupported(node, `the global ${name} is unsupported at load time`);
     }
     if (binding.value === UNINITIALIZED) throwError(errors.get('ReferenceError'), `Cannot access '${name}' before initialization`, node);
+    if (folding) {
+      let owner = scope;
+      while (owner && !owner.vars.has(name)) owner = owner.parent;
+      if (owner !== globalScope && folding.preexisting.has(owner)) folding.names.add(name);
+    }
     return binding;
   }
 
@@ -1463,6 +1482,7 @@ export function evaluatePackage(pkg, sourceOf) {
 
   evaluateModule(pkg.entry);
   for (const file of pkg.modules.keys()) evaluateModule(file);
+  let preexisting, builtins;
 
   return {
     modules: states,
@@ -1472,6 +1492,65 @@ export function evaluatePackage(pkg, sourceOf) {
     builtinName: value => value instanceof JsBuiltin ? value.name : undefined,
     // Call the top-level function `name` of a module with primitive arguments, as at load time:
     // { value } or { error }. The caller passes only functions that cannot change the heap.
+    // Evaluate an expression of run-time code at compile time, in the scope of its module, with
+    // `bindings` (name -> value) for the locals it reads: { value, names, reads } or { error }.
+    // `names`: module and closure bindings it read; `reads`: property names it read on
+    // load-time objects (`regexp:source` for a regular expression's). It may not change any
+    // load-time object (nor a bound value), nor run longer than the step budget.
+    fold: (file, node, bindings = new Map()) => {
+      const state = states.get(file);
+      if (!state?.scope) return { error: 'the module was not evaluated' };
+      if (!preexisting) {
+        preexisting = new WeakSet();
+        const seen = new Set();
+        const visit = value => {
+          if (value === null || (typeof value !== 'object' && typeof value !== 'function') || seen.has(value)) return;
+          seen.add(value);
+          if (value instanceof Scope) {
+            preexisting.add(value);
+            for (const binding of value.vars.values()) visit(binding.value);
+            visit(value.parent);
+            return;
+          }
+          preexisting.add(value);
+          if (Array.isArray(value)) value.forEach(visit);
+          else if (value instanceof JsObject) {
+            visit(value.proto);
+            for (const prop of value.props.values()) {
+              visit(prop.value);
+              visit(prop.get);
+              visit(prop.set);
+            }
+            if (value instanceof JsFunction) visit(value.scope);
+          }
+        };
+        visit(globalScope);
+        // What the global scope reaches is built in: compiled code cannot change it.
+        builtins = new WeakSet([...seen].filter(value => !(value instanceof Scope)));
+        for (const module of states.values()) visit(module.scope);
+      }
+      const scope = new Scope(state.scope, true);
+      scope.strict = true;
+      for (const [name, value] of bindings) scope.declare(name, value, false);
+      const saved = steps;
+      steps = 0;
+      folding = { preexisting, names: new Set(), reads: [] };
+      for (const value of bindings.values()) if (value !== null && typeof value === 'object') preexisting.add(value);
+      try {
+        const value = evaluate(node, scope);
+        return { value, fresh: !preexisting.has(value), names: folding.names, reads: folding.reads };
+      } catch (error) {
+        if (error instanceof Unsupported) return { error: error.message };
+        if (error instanceof Thrown) return { error: 'the evaluation throws' };
+        throw error;
+      } finally {
+        folding = undefined;
+        steps = saved;
+      }
+    },
+    // The final `module.exports` of a module, and whether an object is a built-in one.
+    exportsOf: file => states.get(file)?.module.props.get('exports')?.value,
+    isBuiltin: object => Boolean(builtins?.has(object)),
     callFunction: (file, name, args) => {
       const value = states.get(file)?.scope.vars.get(name)?.value;
       if (!(value instanceof JsFunction)) return { error: `${name} is not a function of the module` };

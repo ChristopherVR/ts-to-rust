@@ -729,6 +729,10 @@ export function buildModel(program, pkg, { errors } = {}) {
   model.inBounds = boundsProver(model);
   // A load-time call of a top-level function declaration (see heap.callFunction).
   model.evaluateCall = (fn, args) => heap.callFunction(fileOf.get(fn.getSourceFile()), fn.name.text, args);
+  // A compile-time evaluation of an expression of run-time code (see heap.fold).
+  model.fold = (node, bindings) => heap.fold(fileOf.get(node.getSourceFile()), node, bindings);
+  model.exportsOf = file => heap.exportsOf(file);
+  model.isBuiltin = object => heap.isBuiltin(object);
   return model;
 }
 
