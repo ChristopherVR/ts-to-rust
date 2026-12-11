@@ -64,7 +64,7 @@ test('async, generic, curried and rest arrow shapes cannot replace existing outp
       /for await over an array keeps a copy of ns, which changes later/u],
     ['export const f = <T>(n: T): T => n;', /non-generic|at least one supported export/u],
     ['export const f = (n: number) => (g: (x: number) => number) => g(n);', /unsupported result type/u],
-    ['export const f = (...[n]: number[]): number => n ?? 0;', /without rest/u],
+    ['export const f = (...[n]: number[]): number => n ?? 0;', /rest parameter must be a plain name/u],
     ['export const singular = 1 / 0;', /must produce a finite number/u],
     ['export const atLoad = Math.random();', /module initializer only supports/u],
   ]) {

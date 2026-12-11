@@ -235,7 +235,7 @@ test('function values fail closed where Rust would differ from JavaScript', t =>
     [apply + 'export function entry(): number { return apply(1, function () { return arguments.length; }); }', /`arguments` is unsupported/u],
     ['export function entry(n: number): number { const g = (k: number): number => k > 0 ? g(k - 1) : 0; return g(n); }', /recursion/u],
     [apply + 'export function entry(): number { let n = 0; return apply(n, () => n++); }', /another argument that uses it/u],
-    ['function run(f: (x: number) => number): number { return f(1); }\nexport function entry(): number { return run((x = 2) => x); }', /plain names/u],
+    ['function run(f: (x: number) => number): number { return f(1); }\nexport function entry(): number { return run((...xs) => xs.length); }', /rest parameters of closures/u],
     ['function id<T>(x: T): T { return x; }\nfunction run(f: (x: number) => number): number { return f(1); }\nexport function entry(): number { return run(id); }', /generic function cannot be used as a value/u],
     ['interface B { items: number[] }\nfunction run(f: () => B): number { return f().items.length; }\nexport function entry(): number { const out: number[] = [1]; return run(() => ({ items: out })); }', /cannot move a captured/u],
     ['function check(n: number): number { if (n > 1) throw new Error("x"); return n; }\nconst T: ((x: number) => number)[] = [x => check(x)];\nexport function entry(): number { return T[0]!(1); }', /cannot throw/u],

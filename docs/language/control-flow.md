@@ -11,7 +11,7 @@ title: Values and control flow
 - A `for` initializer declares locals or assigns existing ones, and its update is a comma list of such standalone updates; `continue` still runs the update, as in JavaScript.
 - Generated loops use labels only when the body needs them, so they build with warnings denied.
 - Chained assignments `a = b = v` (`v` evaluated once) and `const x = (o.f = v)`.
-- `let x: T;` without an initializer declares a number, boolean, string or record local that TypeScript proves is assigned before it is read (a Rust `let mut x: T;`); when `T` admits `undefined` it starts as `undefined`. Collections and function values still need an initializer.
+- `let x: T;` without an initializer declares a number, boolean, string or record local that TypeScript proves is assigned before it is read (a Rust `let mut x: T;`); when `T` admits `undefined` it starts as `undefined`, also an optional array or tuple (`let last: [number, number] | undefined;`). Other collections and function values still need an initializer.
 - A local that code decided away never reads is bound to `_`.
 - Discriminated unions (told apart by a string, number or boolean literal property, such as `ok: true` / `ok: false`) and `switch` statements (without fall-through), including `switch` over an optional number; a discriminant other than a local or field read is evaluated once, before the cases.
 - `for (const key in dict)` visits the keys present when the loop starts, in JavaScript's order, skipping a key deleted before the loop reaches it. `index in list` of an array-like class tests its index storage.

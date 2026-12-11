@@ -11783,9 +11783,10 @@ function analyzeSource(source, program, project, { allowPackages = [], compilePa
     const defaults = [];
     const params = implementation.parameters.map((parameter, index) => {
       const allowed = [K10.PublicKeyword, K10.PrivateKeyword, K10.ProtectedKeyword, K10.ReadonlyKeyword];
-      if (parameter.modifiers?.length && !(propertyModifiers && parameter.modifiers.every((modifier) => allowed.includes(modifier.kind))) || parameter.dotDotDotToken && (index !== implementation.parameters.length - 1 || parameter.questionToken) || parameter.dotDotDotToken && !typescript_default.isIdentifier(parameter.name) || typescript_default.isIdentifier(parameter.name) && parameter.name.text === "this") {
+      if (parameter.modifiers?.length && !(propertyModifiers && parameter.modifiers.every((modifier) => allowed.includes(modifier.kind))) || parameter.dotDotDotToken && (index !== implementation.parameters.length - 1 || parameter.questionToken) || typescript_default.isIdentifier(parameter.name) && parameter.name.text === "this") {
         fail2(parameter, "only named or destructured parameters without modifiers (and a named rest parameter last) are supported");
       }
+      if (parameter.dotDotDotToken && !typescript_default.isIdentifier(parameter.name)) fail2(parameter, "a rest parameter must be a plain name (destructured rest parameters are unsupported)");
       if (!typescript_default.isIdentifier(parameter.name) && parameter.modifiers?.length) fail2(parameter, "a parameter property must be a name");
       const declared = checker.getTypeAtLocation(parameter);
       let type = declared.flags & typescript_default.TypeFlags.Unknown ? unknownTypes[index] : valueType(declared);
@@ -12116,25 +12117,32 @@ function analyzeSource(source, program, project, { allowPackages = [], compilePa
     }
   }
   if ([...symbols.values()].some((binding) => binding.state)) {
+    const underCall = (node, root2) => {
+      for (let parent = node.parent; parent && node !== root2; node = parent, parent = parent.parent) {
+        if (typescript_default.isCallExpression(parent) || typescript_default.isNewExpression(parent) || typescript_default.isTaggedTemplateExpression(parent)) return true;
+      }
+      return false;
+    };
     const reachesState = (start) => {
       const seen = /* @__PURE__ */ new Set();
       let found = false;
-      (function visit(node) {
+      (function visit(node, top) {
         if (found) return;
+        if (top && node !== start && typescript_default.isFunctionLike(node) && !underCall(node, start)) return;
         if (typescript_default.isIdentifier(node)) {
           const symbol = canonical(checker.getSymbolAtLocation(node));
           if (symbols.get(symbol)?.state) found = true;
-          for (const declaration of symbol?.declarations ?? []) {
+          for (const declaration of top && !underCall(node, start) ? [] : symbol?.declarations ?? []) {
             if (found || seen.has(declaration) || !modules.has(declaration.getSourceFile())) continue;
             const body = typescript_default.isFunctionLike(declaration) ? declaration : typescript_default.isVariableDeclaration(declaration) && declaration.initializer && typescript_default.isFunctionLike(stripAssertions(declaration.initializer)) ? declaration.initializer : void 0;
             if (body) {
               seen.add(declaration);
-              visit(body);
+              visit(body, false);
             }
           }
         }
-        typescript_default.forEachChild(node, visit);
-      })(start);
+        typescript_default.forEachChild(node, (child) => visit(child, top));
+      })(start, true);
       return found;
     };
     for (const module of modules.keys()) {
@@ -13451,10 +13459,16 @@ function analyzeSource(source, program, project, { allowPackages = [], compilePa
     }
     fail2(node, "hasOwnProperty.call is supported on dictionaries, array-like objects and records");
   }
+  function fillOptional(args, params, node) {
+    if (args.length > params.length) fail2(node, "a function value must be called with at most its declared parameters");
+    const missing = params.slice(args.length);
+    if (!missing.every((type) => definedOf(type) || nullishOf(type))) fail2(node, "a function value must be called with its required parameters");
+    return [...args, ...missing.map((type) => ({ type, ir: { kind: "undefined", type } }))];
+  }
   function invokeIr(callee, args, node, locals) {
     const owned2 = funcOf(callee.type);
     if (owned2) {
-      if (args.length !== owned2.params.length) fail2(node, "a function value must be called with exactly its declared parameters");
+      args = fillOptional(args, owned2.params, node);
       return { type: owned2.result, ir: {
         kind: "callfunc",
         callee: callee.ir,
@@ -13463,7 +13477,7 @@ function analyzeSource(source, program, project, { allowPackages = [], compilePa
     }
     const signature2 = fnOf(callee.type);
     if (!signature2) fail2(node.expression, "expected a function value");
-    if (args.length !== signature2.params.length) fail2(node, "a function value must be called with exactly its declared parameters");
+    args = fillOptional(args, signature2.params, node);
     return { type: signature2.result, ir: {
       kind: "invoke",
       callee: callee.ir,
@@ -14273,8 +14287,11 @@ function analyzeSource(source, program, project, { allowPackages = [], compilePa
     const slots = mutSlots.get(signature2.declaration);
     for (const [index, param] of signature2.parameters.entries()) {
       const declaration = param.valueDeclaration;
-      if (declaration && typescript_default.isParameter(declaration) && (declaration.dotDotDotToken || declaration.questionToken || declaration.initializer)) return void 0;
-      const value = valueType(checker.getTypeOfSymbol(param));
+      if (declaration && typescript_default.isParameter(declaration) && declaration.dotDotDotToken) return void 0;
+      const optional = declaration && typescript_default.isParameter(declaration) && (declaration.questionToken || declaration.initializer);
+      let value = valueType(checker.getTypeOfSymbol(param));
+      if (optional && value && !definedOf(value) && !nullishOf(value) && value !== "unit") value = optionalOf(value);
+      if (optional && !(definedOf(value) || nullishOf(value))) return void 0;
       if (!value || value === "void" || hasFn(value)) return void 0;
       params.push(slots?.has(index) && isCollection(value) ? `mut<${value === "bytes" ? "typed<u8>" : value}>` : value);
     }
@@ -14505,12 +14522,22 @@ function analyzeSource(source, program, project, { allowPackages = [], compilePa
   }
   function functionReference(fn, node) {
     if (fn.generic) fail2(node, "a generic function cannot be used as a value; wrap the call in an arrow function");
-    if (fn.defaults.some(Boolean)) fail2(node, "a function with default parameter values cannot be used as a value");
     if (fn.rest) fail2(node, "a function with a rest parameter cannot be used as a value");
     const changes = mutatedParams.get(fn.declaration) ?? NO_CHANGES;
     const params = fn.params.map((type2, index) => changes.has(index) && isCollection(type2) ? `mut<${type2}>` : type2);
     const type = `fn<${[fn.result, ...params].join(";")}>`;
     if (fn.params.some(hasFn)) fail2(node, "a function taking function values cannot itself be used as a value");
+    if (fn.defaults.some(Boolean) || fn.thisType) {
+      if (fn.thisType || params.some((param) => param.startsWith("mut<"))) fail2(node, "this function cannot be used as a value");
+      const names = params.map((_, index) => "__tsr_arg" + index);
+      const call = { kind: "call", name: fn.name, args: names.map((name) => ({ kind: "variable", name })) };
+      return { type, ir: {
+        kind: "closure",
+        type,
+        params: names.map((name) => ({ name })),
+        body: [fn.result === "void" ? { kind: "expr", value: call } : { kind: "return", value: call }]
+      } };
+    }
     return { type, ir: { kind: "fnref", name: fn.name } };
   }
   function referenced(node) {
@@ -14646,7 +14673,6 @@ function analyzeSource(source, program, project, { allowPackages = [], compilePa
         unpacked.push({ param, entry: { type: paramType, ir: { kind: "variable", name } } });
         return { name };
       }
-      if (param.questionToken) fail2(param, "closure parameters must be plain names");
       const declared = valueType(checker.getTypeAtLocation(param.name));
       if (declared !== paramType) fail2(param, `closure parameter has type ${declared ?? "unsupported"}, expected ${paramType}`);
       const binding = bindLocal(param.name, { type: paramType, mutable: false, parameter: true }, scope);
@@ -15714,7 +15740,7 @@ function analyzeSource(source, program, project, { allowPackages = [], compilePa
       if (!decl.initializer && mutable && typescript_default.isIdentifier(decl.name)) {
         const checked = checker.getTypeAtLocation(decl.name);
         const type2 = valueType(checked);
-        if (!type2 || isCollection(definedOf(type2) ?? type2) || hasFn(type2) || type2 === "bytes" || type2 === "dataview") {
+        if (!type2 || isCollection(type2) || hasFn(type2) || type2 === "bytes" || type2 === "dataview") {
           fail2(decl, "a local without an initializer must have a supported value type: " + typeName(checked));
         }
         if (isCell(checker.getSymbolAtLocation(decl.name))) {

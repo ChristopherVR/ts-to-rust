@@ -1733,10 +1733,10 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
       const allowed = [K.PublicKeyword, K.PrivateKeyword, K.ProtectedKeyword, K.ReadonlyKeyword];
       if (parameter.modifiers?.length && !(propertyModifiers && parameter.modifiers.every(modifier => allowed.includes(modifier.kind)))
           || parameter.dotDotDotToken && (index !== implementation.parameters.length - 1 || parameter.questionToken)
-          || parameter.dotDotDotToken && !ts.isIdentifier(parameter.name)
           || ts.isIdentifier(parameter.name) && parameter.name.text === 'this') {
         fail(parameter, 'only named or destructured parameters without modifiers (and a named rest parameter last) are supported');
       }
+      if (parameter.dotDotDotToken && !ts.isIdentifier(parameter.name)) fail(parameter, 'a rest parameter must be a plain name (destructured rest parameters are unsupported)');
       if (!ts.isIdentifier(parameter.name) && parameter.modifiers?.length) fail(parameter, 'a parameter property must be a name');
       const declared = checker.getTypeAtLocation(parameter);
       // A method's `unknown` parameter (not compiled per use) takes dynamic values.
@@ -2142,11 +2142,20 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
   // so an initializer that reads mutable module state, or calls a function that may reach it,
   // would observe (or make) changes at a different time.
   if ([...symbols.values()].some(binding => binding.state)) {
+    // A function the initializer only stores (`{ sha1: sha1 }`, `[() => count]`) does not run
+    // while it is built; one under a call (`xs.map(f)`, `f()`) may.
+    const underCall = (node, root) => {
+      for (let parent = node.parent; parent && node !== root; node = parent, parent = parent.parent) {
+        if (ts.isCallExpression(parent) || ts.isNewExpression(parent) || ts.isTaggedTemplateExpression(parent)) return true;
+      }
+      return false;
+    };
     const reachesState = start => {
       const seen = new Set();
       let found = false;
-      (function visit(node) {
+      (function visit(node, top) {
         if (found) return;
+        if (top && node !== start && ts.isFunctionLike(node) && !underCall(node, start)) return;
         if (ts.isIdentifier(node)) {
           const symbol = canonical(checker.getSymbolAtLocation(node));
           const binding = symbols.get(symbol);
@@ -2154,19 +2163,19 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
           const handle = binding?.state && handleOf(binding.type) && binding.declaration.parent.flags & ts.NodeFlags.Const
             && !((ts.isPropertyAccessExpression(node.parent) || ts.isElementAccessExpression(node.parent)) && node.parent.expression === node);
           if (binding?.state && !handle) found = true;
-          for (const declaration of symbol?.declarations ?? []) {
+          for (const declaration of top && !underCall(node, start) ? [] : symbol?.declarations ?? []) {
             if (found || seen.has(declaration) || !modules.has(declaration.getSourceFile())) continue;
             const body = ts.isFunctionLike(declaration) ? declaration
               : ts.isVariableDeclaration(declaration) && declaration.initializer
                 && ts.isFunctionLike(stripAssertions(declaration.initializer)) ? declaration.initializer : undefined;
             if (body) {
               seen.add(declaration);
-              visit(body);
+              visit(body, false);
             }
           }
         }
-        ts.forEachChild(node, visit);
-      })(start);
+        ts.forEachChild(node, child => visit(child, top));
+      })(start, true);
       return found;
     };
     for (const module of modules.keys()) {
@@ -3895,6 +3904,7 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
     fail(node, 'hasOwnProperty.call is supported on dictionaries, array-like objects and records');
   }
 
+  // Trailing optional parameters a call leaves out are `undefined`.
   function invokeIr(callee, args, node, locals) {
     // Optional parameters a call leaves out are `undefined` (the checker allows leaving out
     // only optional ones).
@@ -4987,8 +4997,13 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
     const slots = mutSlots.get(signature.declaration);
     for (const [index, param] of signature.parameters.entries()) {
       const declaration = param.valueDeclaration;
-      if (declaration && ts.isParameter(declaration) && (declaration.dotDotDotToken || declaration.initializer)) return undefined;
-      const value = valueType(checker.getTypeOfSymbol(param));
+      if (declaration && ts.isParameter(declaration) && declaration.dotDotDotToken) return undefined;
+      // An optional parameter (`value?: string`, or one with a default) takes `undefined` when
+      // a call leaves it out.
+      const optional = declaration && ts.isParameter(declaration) && (declaration.questionToken || declaration.initializer);
+      let value = valueType(checker.getTypeOfSymbol(param));
+      if (optional && value && !definedOf(value) && !nullishOf(value) && value !== 'unit') value = optionalOf(value);
+      if (optional && !(definedOf(value) || nullishOf(value))) return undefined;
       if (!value || value === 'void' || hasFn(value)) return undefined;
       // `name?: T`: the parameter is `T | undefined`, which a call leaving it out passes.
       if (declaration && ts.isParameter(declaration) && declaration.questionToken && !definedOf(value)) return undefined;
@@ -5330,12 +5345,21 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
   // A module function used as a value.
   function functionReference(fn, node) {
     if (fn.generic) fail(node, 'a generic function cannot be used as a value; wrap the call in an arrow function');
-    if (fn.defaults.some(Boolean)) fail(node, 'a function with default parameter values cannot be used as a value');
+    // Defaulted parameters take `undefined` (an Option) like optional ones.
     if (fn.rest) fail(node, 'a function with a rest parameter cannot be used as a value');
     const changes = mutatedParams.get(fn.declaration) ?? NO_CHANGES;
     const params = fn.params.map((type, index) => changes.has(index) && isCollection(type) ? `mut<${type}>` : type);
     const type = `fn<${[fn.result, ...params].join(';')}>`;
     if (fn.params.some(hasFn)) fail(node, 'a function taking function values cannot itself be used as a value');
+    if (fn.defaults.some(Boolean) || fn.thisType) {
+      if (fn.thisType || params.some(param => param.startsWith('mut<'))) fail(node, 'this function cannot be used as a value');
+      // A function with defaulted parameters takes `undefined` for them: as a value it is a
+      // closure that passes its arguments on (an omitted one is `undefined` and takes the default).
+      const names = params.map((_, index) => '__tsr_arg' + index);
+      const call = { kind: 'call', name: fn.name, args: names.map(name => ({ kind: 'variable', name })) };
+      return { type, ir: { kind: 'closure', type, params: names.map(name => ({ name })),
+        body: [fn.result === 'void' ? { kind: 'expr', value: call } : { kind: 'return', value: call }] } };
+    }
     return { type, ir: { kind: 'fnref', name: fn.name } };
   }
 
@@ -7306,10 +7330,11 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
       if (settled.length) return [...settled, ...declarationsIr({ ...list, flags: list.flags, declarations: [decl] }, locals)];
       if (!decl.initializer && mutable && ts.isIdentifier(decl.name)) {
         // `let x: T;`: TypeScript proves `x` is assigned before any read unless `T` admits
-        // `undefined`, in which case it starts as `undefined`.
+        // `undefined`, in which case it starts as `undefined` (also an optional collection, as
+        // `let pair: [number, number] | undefined = undefined` would).
         const checked = checker.getTypeAtLocation(decl.name);
         const type = valueType(checked);
-        if (!type || isCollection(definedOf(type) ?? type) || hasFn(type) || type === 'bytes' || type === 'dataview') {
+        if (!type || isCollection(type) || hasFn(type) || type === 'bytes' || type === 'dataview') {
           fail(decl, 'a local without an initializer must have a supported value type: ' + typeName(checked));
         }
         // `let x!: T` of a number, string or boolean in a lowered JavaScript package: assigned
