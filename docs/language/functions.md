@@ -8,8 +8,9 @@ title: Functions and closures
 
 - Exported named functions and module-level `const` arrows with explicit parameter and return types.
 - Functions may return nothing (`void`), fall off the end when their result type includes `undefined`, and appear as call statements.
-- A parameter the body assigns (`namespace = namespace || null;`, `count += 1`) is copied into a mutable local, as JavaScript parameters are locals.
+- A parameter the body assigns (`namespace = namespace || null;`, `count += 1`), also one with a default (`if (n < 1) n = 16;`), is copied into a mutable local, as JavaScript parameters are locals.
 - A local may reuse the name of a module function the current function does not call.
+- A collection local owns its initializer when it is fresh: a literal, `new` collection or call result, or a conditional or `??`/`||` whose operands are all fresh (`packed ? group(n) : new Uint8Array()`, `pick(xs) ?? fail('empty')`).
 - `const f = (x: number) => ...` and nested `function f() {}` declarations become local closures.
 
 ### `never`
@@ -50,7 +51,7 @@ A parameter of a function type `(a: A) => R` takes `&mut dyn FnMut(A') -> R`, wh
 Owned function values are `Arc<dyn Fn(..) -> Result<R, Error> + Send + Sync>` (in a `Func` newtype, behind a `__TsrFnN` type alias per signature; calling one may fail, so its callers return `Result`). They are used where a borrowed closure cannot be:
 
 - class fields and record fields of function type (`assign: (a: A) => R`, `onError?: (m: string) => void`);
-- interface members declared as methods (`pair(index: number): FcLcb`): an object literal or a class instance implementing the interface is a record of function values, an instance's members calling its methods on the shared object;
+- interface members declared as methods (`pair(index: number): FcLcb`): an object literal or a class instance implementing the interface is a record of function values; a method written in an object literal (`{ get(name) { ... } }`) that does not use `this` is such a function value, like an arrow property; an instance's members calling its methods on the shared object;
 - function parameters the body stores, returns or captures in a value;
 - functions returning a closure that captures their parameters or locals;
 - local closures used as values.

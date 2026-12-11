@@ -48,7 +48,7 @@ These are known, documented differences. Each is either unobservable to a well-t
 
 ## Not supported yet
 
-Unsupported TypeScript fails at conversion. Among the larger gaps:
+Unsupported TypeScript fails at conversion; an unsupported type names the part that fails it, down to a method's parameter or result (`Store (method find: (path: string | readonly string[]) => number (parameter path: string | readonly string[]))`). Among the larger gaps:
 
 - `WeakMap`/`WeakSet`.
 - Async generators and `for await`; `Promise.allSettled`; `setInterval`, `clearTimeout`, `setImmediate`, `process.nextTick`.

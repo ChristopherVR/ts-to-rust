@@ -19,6 +19,7 @@ A lock is held only while a field is read, written or changed in place: argument
 - `extends` with `super(...)` and `super.method()`.
 - Overriding with dynamic dispatch through base-typed handles (closed-world: a dispatcher function tests the object's class, deepest override first).
 - `instanceof` across the hierarchy.
+- Classes imported as types only (`import type { C }`): the class's module is compiled with the program, since its instances' methods and accessors live there.
 - `this` in methods, accessors, constructors and arrow functions inside them.
 - `object.n++` (and `--`, prefix or postfix) of a number field as a value.
 - `new C(args)`.

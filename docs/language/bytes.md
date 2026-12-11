@@ -15,13 +15,13 @@ Required parameters typed as the built-in `Uint8Array` (also `Uint8Array | Uint8
 
 ## Owned typed arrays
 
-`Uint8Array` locals, results and record fields, and `Uint32Array`/`Int32Array` parameters, locals and results are Rust `Vec<u8>`/`Vec<u32>`/`Vec<i32>`. Supported:
+`Uint8Array` locals, results and record fields, and `Int8Array`/`Uint16Array`/`Int16Array`/`Uint32Array`/`Int32Array` parameters, locals, results and record fields are Rust `Vec<u8>`/`Vec<i8>`/`Vec<u16>`/`Vec<i16>`/`Vec<u32>`/`Vec<i32>`. Supported:
 
 - `new Uint8Array(length | numberArray | typedArray)`. A length is ToIndex: negative lengths panic with JavaScript's RangeError message.
 - `Uint8Array.of(a, b, ...)` (also `Uint32Array.of`, `Int32Array.of`; each number converted as the array stores it).
 - `Uint8Array.from(source, mapFn?)` (also `Uint32Array.from`, `Int32Array.from`) of a number array or typed array, with `mapFn(value, index)` over an array source; each result converted as the typed array stores it.
 - `.length`, `.byteLength`, element reads (`undefined` when out of range).
-- Element writes and `x[i] = f(x[i])` with ToUint8/ToUint32/ToInt32 wrapping (writes outside the array are ignored, as in JavaScript).
+- Element writes, `x[i] = f(x[i])` and `x[i]++`/`x[i]--` statements (also on number arrays, where they are `x[i] += 1`) with ToUint8/ToInt8/ToUint16/ToInt16/ToUint32/ToInt32 wrapping (writes outside the array are ignored, as in JavaScript).
 - `.set(source, offset?)` (a RangeError panic when the source does not fit), `.fill(value, start?, end?)`, `.slice` (a copy), `.subarray` (a borrowed window), `for...of` and returning.
 - `[...bytes]` and `Array.from(bytes)` of a `Uint8Array`, `Uint32Array` or `Int32Array` give a number array.
 
@@ -39,6 +39,8 @@ Required parameters typed as the built-in `Uint8Array` (also `Uint8Array | Uint8
 `ArrayBuffer | Uint8Array` is a `Uint8Array`: compiled code has no `ArrayBuffer` values (`bytes.buffer` is only accepted inside the `DataView` idioms), so `x instanceof Uint8Array` of such a value is `true`, `x instanceof ArrayBuffer` is `false`, and the conditional `x instanceof Uint8Array ? x : new Uint8Array(x)` is `x`.
 
 ### Not supported
+
+A callback over an array of owned `Uint8Array`s (`chunks.map((chunk: Uint8Array) => chunk.length)`) may declare its parameter `Uint8Array`: it borrows the element.
 
 Typed arrays over shared buffers (`new Uint8Array(buffer, offset)`), `sort`/`reverse`/`copyWithin` on typed arrays and aliasing a typed array fail at conversion. Operations that panic on a RangeError fail at conversion inside a `try` block with a `catch` clause.
 

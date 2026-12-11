@@ -13,6 +13,7 @@ Checked `string` parameters, locals and results use owned Rust `Vec<u16>`: JavaS
 - String literals, template literals, concatenation and append, strict equality.
 - `.length`, `.charCodeAt()`, `.charAt()`, `str[i]` (`undefined` out of range), `.slice()`.
 - `s.charCodeAt()` (and `charAt`, `codePointAt`) with no argument reads position 0, as JavaScript defaults it.
+- `text.codePointAt(i)` is the code point at a code unit index (a surrogate pair combined, a lone surrogate as itself) and `undefined` out of range, as `Option<f64>`.
 - `String.fromCharCode()` and `String.fromCodePoint()`. A value that is not an integer code point is a RangeError for `fromCodePoint`, which panics; inside a `try` block with a `catch` clause it fails at conversion.
 - `.startsWith(needle, position?)`, `.endsWith(needle, position?)`, `.includes(needle, position?)`, `.indexOf(needle, position?)`. Search needles must be strings and positions must be numeric; the default end of `.endsWith()` is the input's length.
 - `trim`, `trimStart`, `trimEnd`, `toUpperCase`, `toLowerCase`, `substring`, `padStart`, `padEnd`, `repeat`, `lastIndexOf` and `split`.

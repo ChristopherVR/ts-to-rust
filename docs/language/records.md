@@ -27,6 +27,13 @@ A required property (`a: T | undefined`) is always present, and its spread copie
 
 With `exactOptionalPropertyTypes` off an optional field may hold an explicit `undefined`; the rule above still decides spreads from the whole program's records, so the lowering keeps JavaScript's semantics under either setting.
 
+
+## Records whose fields change
+
+Records whose fields code changes (`name.localSheet = itab - 1`, `group.count++`, `group.titles.push(t)`, `target.titles = [...]`, `ctx.map.set(k, v)`, anywhere in the program) are objects with identity instead of values: JavaScript shares an object with every reference to it, so a copy would show. Such a record lowers like a class without methods (a shared `Arc<RwLock<..>>` handle, see [Classes](./classes.md)): its object literals create objects, every reference (locals, parameters, array elements, Map values, fields of other records) aliases the object, `===` compares identity, and its fields are read, written, incremented and changed in place under the object's lock, with the class field rules (a collection field read that the surrounding statement may change, or that is stored or returned, fails at conversion).
+
+Spreading such an object copies its fields when every field is required and none is a collection (JavaScript would share the collection and skip a missing field); destructuring reads its fields except collections. Union records, tuples, module data and records converted from class instances cannot change; changing them fails at conversion. A field of an optional object changes in place once the checker proves it present (`if (previous) previous.items.push(x)`).
+
 ## Tuples
 
 - A tuple of one element type (`readonly [number, number]`, also with element names) is an array of that type.
