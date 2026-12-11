@@ -4,6 +4,8 @@ on:
     branches: [main]
   pull_request:
   workflow_dispatch:
+  # The release workflow (release.yml) runs these jobs before publishing.
+  workflow_call:
 permissions:
   contents: read
 jobs:
@@ -15,10 +17,10 @@ jobs:
     runs-on: ${{ matrix.os }}
     timeout-minutes: 45
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
-      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
         with:
           node-version: 24.14.1
           package-manager-cache: false
@@ -28,3 +30,14 @@ jobs:
       - run: cargo test --locked
       - run: npm ci --ignore-scripts
       - run: npm test
+  package:
+    # The crates.io package: its file list, and a build of it alone (what `cargo install` does).
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - run: rustup show active-toolchain
+      - run: cargo package --locked --list
+      - run: cargo publish --dry-run --locked

@@ -1,0 +1,53 @@
+# Changelog
+
+All notable changes to ts-to-rust are listed here. Each release has a `## X.Y.Z` section; the
+release workflow uses it as the GitHub release notes.
+
+## 0.1.0
+
+The first release on crates.io. ts-to-rust is in early development: it compiles an explicitly
+documented subset of TypeScript, and anything outside it stops the conversion with the source
+position and a reason instead of producing approximate code.
+
+Installing and running:
+
+- `cargo install ts-to-rust` installs the `ts-to-rust` command, with the native emitter linked in
+  and the JavaScript front end built in. Converting needs Node.js 22 or newer and TypeScript
+  5.9.x installed in the converted project; generated code needs neither.
+- Commands: convert one entry and its imports to one Rust module, `project` (audit a whole
+  project), `infer` (inference coverage of a JavaScript package) and `emit` (the emitter alone).
+- The `ts-to-rust` library exposes the emitter: `emit` and `compile` turn the front end's JSON
+  IR into Rust source.
+
+What compiles:
+
+- Numbers with JavaScript's exact `f64` semantics, `bigint`, `Math` (bit-identical to V8 where
+  supported), integer and comparison operators.
+- UTF-16 strings, string methods, template literals and regular expressions with literal
+  patterns.
+- Arrays, tuples, records, dictionaries, `Map` and `Set` as Rust values, with observable aliasing
+  rejected; `Uint8Array` and other typed arrays, `DataView`, `TextEncoder` and `TextDecoder`.
+- Functions, closures, owned function values, generics and rest parameters.
+- Classes with inheritance and accessors (as thread-safe shared handles), `Error` subclasses,
+  `throw` and `try`/`catch`/`finally` (as `Result`).
+- `async`/`await`, promises, `setTimeout` and `queueMicrotask`, in Node's job order.
+- Generators, `yield` and `for...of` over iterators.
+- `Date` with UTC semantics and ISO parsing.
+- Module data computed at compile time, and mutable module state.
+- Host APIs: `atob`/`btoa`, `structuredClone`, and Web Crypto (`crypto.getRandomValues`,
+  `crypto.subtle`).
+
+Modules and packages:
+
+- Relative imports, tsconfig path aliases, package exports and import cycles.
+- TypeScript packages compiled with the program (`--allow-package`) or under their own
+  `tsconfig.json` (`--package-source`).
+- Untyped CommonJS packages compiled from their JavaScript with inferred types
+  (`--compile-package`); `@xmldom/xmldom`'s DOM and serializer compile this way.
+- Opt-in interop mode (`--interop-package`), which keeps a package as JavaScript run by QuickJS
+  embedded in the generated code.
+
+Generated code is deterministic, free of `unsafe`, `Send + Sync`, and depends only on `std`
+unless it uses host APIs or interop mode (it then lists its crates in a `.deps.toml` file).
+Known differences from Node.js and missing features are listed in
+[Semantics and limitations](https://christophervr.github.io/ts-to-rust/limitations).
