@@ -38,11 +38,19 @@ export function mixed(): string {
   parts.push(sorted.join(''));
   return parts.join(' ');
 }
+
+// Two tuple types with the same length.
+function flip(pair: readonly [string, number]): [number, string] { return [pair[1], pair[0]]; }
+
+export function flipped(): string {
+  const [n, s] = flip(['k', 3]);
+  return s + n + SITES[2]![0];
+}
 `;
 
 
 test('tuple element reads by literal index, and destructuring in declarations and for...of', async t => {
-  await compareStrings(t, SOURCE, ['tuples', 'mixed']);
+  await compareStrings(t, SOURCE, ['tuples', 'mixed', 'flipped']);
 });
 
 test('tuple pop and mutable tuple destructuring fail closed', async t => {
