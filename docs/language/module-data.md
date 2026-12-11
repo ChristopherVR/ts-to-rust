@@ -9,7 +9,7 @@ title: Module data and state
 - Exported number/boolean constants and named functions or module-level `const` arrows with explicit parameter and return types.
 - Constant initializers can use checked constants and finite numeric arithmetic directly; anything else is computed at compile time (below).
 - A module that only declares, imports and re-exports types (interfaces, type aliases, `export type { ... }`) has no run-time part: TypeScript erases it, and it compiles to an empty Rust module. Any other module must export at least one supported item.
-- Default imports and exports are not supported yet.
+- Default exports of declarations, names and expressions (an expression is a module constant named `default`); see [Default exports](../modules/resolution.md#default-exports).
 
 ## Module data computed at compile time
 

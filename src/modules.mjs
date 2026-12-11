@@ -167,6 +167,7 @@ export function discoverModules(source, program, project, allowPackages, fail, c
 
   function visit(module) {
     if (numbers.has(module)) return;
+    checkModuleSyntax(module, fail);
     numbers.set(module, numbers.size);
     pending.add(module);
     stack.push(module);
@@ -207,11 +208,11 @@ export function discoverModules(source, program, project, allowPackages, fail, c
           if (importsClass(clause)) visitDependency(statement.moduleSpecifier, statement);
           continue;
         }
-        if (!clause?.namedBindings || clause.name || statement.attributes) {
-          fail(statement, 'default imports, module attributes, and side-effect-only imports are unsupported');
+        if (!clause || statement.attributes) {
+          fail(statement, 'module attributes and side-effect-only imports are unsupported');
         }
         const bindings = clause.namedBindings;
-        if (ts.isNamespaceImport(bindings)) {
+        if (bindings && ts.isNamespaceImport(bindings)) {
           const symbol = checker.getSymbolAtLocation(bindings.name);
           if (!symbol) fail(bindings, 'unresolved module namespace');
           namespaceImports.add(symbol);
@@ -230,9 +231,10 @@ export function discoverModules(source, program, project, allowPackages, fail, c
 
   function importsClass(clause) {
     const bindings = clause.namedBindings;
-    if (!bindings || !ts.isNamedImports(bindings)) return false;
-    return bindings.elements.some(element => {
-      const symbol = checker.getSymbolAtLocation(element.name);
+    const names = [...clause.name ? [clause.name] : [],
+      ...bindings && ts.isNamedImports(bindings) ? bindings.elements.map(element => element.name) : []];
+    return names.some(name => {
+      const symbol = checker.getSymbolAtLocation(name);
       const target = symbol && symbol.flags & ts.SymbolFlags.Alias ? checker.getAliasedSymbol(symbol) : symbol;
       return Boolean(target && target.flags & ts.SymbolFlags.Class);
     });
@@ -241,6 +243,34 @@ export function discoverModules(source, program, project, allowPackages, fail, c
   visit(source);
   for (const [module, members] of component) checkCycle(module, members);
   return { numbers, namespaceImports, dependencies };
+}
+
+// Module-level constructs whose JavaScript behavior depends on the host's module loader, which
+// compiled code does not have: modules are linked at compile time, functions are items and
+// module data is computed at compile time or built on first use (see docs/modules/resolution.md).
+function checkModuleSyntax(module, fail) {
+  (function scan(node, inFunction) {
+    if (ts.isCallExpression(node) && node.expression.kind === K.ImportKeyword) {
+      const [specifier] = node.arguments;
+      if (!specifier || !ts.isStringLiteralLike(specifier) || node.arguments.length > 1) {
+        fail(node, 'dynamic import() needs one string literal specifier; a computed specifier cannot be linked at compile time');
+      }
+      // Node settles import() after a number of its loader's own jobs (Node 24: 8 for a loaded
+      // module, 11 for a new one; a bundle's Promise.resolve().then(...): 2), so no exact order
+      // relative to the program's other jobs exists to reproduce.
+      fail(node, 'dynamic import() is unsupported: when its promise settles relative to other promise jobs depends on '
+        + 'the host module loader (its version and whether the program is bundled); import the module statically');
+    }
+    if (ts.isMetaProperty(node) && node.keywordToken === K.ImportKeyword) {
+      fail(node, 'import.meta is unsupported: compiled code has no module URL or loader (import.meta.url '
+        + 'would name the source file on the machine that ran it)');
+    }
+    if (!inFunction && (ts.isAwaitExpression(node) || ts.isForOfStatement(node) && node.awaitModifier)) {
+      fail(node, 'top-level await is unsupported: compiled modules have no run-time initialization to suspend '
+        + '(module data is computed at compile time or built on first use); await inside an async function');
+    }
+    ts.forEachChild(node, child => scan(child, inFunction || ts.isFunctionLike(node) || ts.isClassStaticBlockDeclaration(node)));
+  })(module, false);
 }
 
 export function typeOnlyStatement(node) {

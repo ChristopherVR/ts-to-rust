@@ -9,7 +9,29 @@ title: Module resolution
 - Named and namespace imports of supported values, relative specifiers and project-selected tsconfig `paths` aliases, plus named and star re-exports. TypeScript resolves them; the compiler checks every direct dependency, including barrels, for unsupported runtime behavior.
 - Type-only declarations are erased normally; namespace objects are not runtime values. A module of types only compiles to an empty Rust module.
 - Checked package subpaths and private imports support exact keys, wildcards, and conditional targets. Static CommonJS TypeScript (`.cts`) supports `import = require(...)`, named scalar exports, and `export =` of a local scalar binding. Dependencies must resolve to checked source.
-- Default imports or exports, namespace re-export objects and dynamic module loading are not supported yet.
+- Default exports and imports, below.
+- Namespace imports (`import * as ns`) are read by member (`ns.name`). A namespace object used as a value (passed, stored, indexed with `ns[key]`) fails at conversion: it is a live view of the module's bindings with its own identity, which a copied record would not be. Namespace re-exports (`export * as ns from`) fail too.
+- `export *` re-exports every name of the module but `default`; a name the module declares or re-exports by name wins over a star, and one binding reached through several stars is one export. Where two stars export a name from different bindings, ECMAScript leaves the name out (importing it is an error), while TypeScript rejects the module (TS2308), so it fails at conversion.
+- `import type`, `export type` and inline `type` specifiers (`import { type T, value }`) are erased; a class imported as a type only still compiles its module (its instances' methods live there). A default-exported interface is a type like any other.
+
+### Default exports
+
+Every form of default export compiles, and `import x from`, `import x, { y } from`, `import x, * as ns from`, `import { default as x } from`, `export { default } from`, `export { default as y } from` and `export { x as default }` reach it:
+
+- `export default function name()` and `export default class Name` are the declaration, under its own name; the entry module's Rust API exposes the function as `default` too.
+- `export default function ()` and `export default (...) => ...` are a function named `default`.
+- `export default name` exports that binding.
+- `export default <expression>` is a module constant named `default`, computed as any other module data (literally, or at compile time).
+- An anonymous `export default class {}` fails at conversion (class expressions are not supported); name the class.
+
+### Module loading
+
+Compiled modules are linked at compile time and have no run-time loading step, so the parts of ECMAScript that observe the loader fail at conversion with the reason:
+
+- Dynamic `import()`. Its promise settles after the host loader's own promise jobs, and how many depends on the host: Node 24 settles an `import()` of a module already loaded after eight jobs and of a new module after eleven, while a bundle's `Promise.resolve().then(...)` takes two. With no single order to reproduce against the program's other promise jobs, an `import()` with a string literal specifier fails, as does one with a computed specifier (which cannot be linked at all). Import the module statically.
+- `import.meta` (`import.meta.url` names the source file on the machine that ran it).
+- Top-level `await` (and `for await` at the top level): a compiled module has no initialization to suspend, since its data is computed at compile time or built on first use ([Module data](../language/module-data.md)).
+- Side-effect-only imports (`import './setup.js'`) and import attributes.
 
 ### Import cycles
 

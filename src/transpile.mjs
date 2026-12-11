@@ -505,8 +505,13 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
           const target = dependencies.get(statement.moduleSpecifier);
           for (const name of availableValueNames(target)) if (name !== 'default') names.add(name);
         }
+      } else if (ts.isExportAssignment(statement) && !statement.isExportEquals) {
+        names.add('default');
       } else if (statement.modifiers?.some(modifier => modifier.kind === K.ExportKeyword)) {
-        if ((ts.isFunctionDeclaration(statement) || ts.isClassDeclaration(statement)) && statement.name) names.add(statement.name.text);
+        const isDefault = statement.modifiers.some(modifier => modifier.kind === K.DefaultKeyword);
+        if ((ts.isFunctionDeclaration(statement) || ts.isClassDeclaration(statement)) && statement.name) {
+          names.add(isDefault ? 'default' : statement.name.text);
+        }
         if (ts.isVariableStatement(statement)) {
           for (const declaration of statement.declarationList.declarations) {
             if (ts.isIdentifier(declaration.name)) names.add(declaration.name.text);
@@ -1902,13 +1907,16 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
     return undefined;
   }
 
-  function declareCallable(owner, nameNode, implementation, moduleIndex, exported) {
-    if (!nameNode || !implementation.body
-        || implementation.modifiers?.some(modifier => modifier.kind !== K.ExportKeyword && modifier.kind !== K.AsyncKeyword)) {
+  // `defaultSymbol`: the module's `default` export, for an anonymous default-exported function
+  // (`export default function (...) {}`, `export default (...) => ...`), named `default`.
+  function declareCallable(owner, nameNode, implementation, moduleIndex, exported, defaultSymbol) {
+    if (!nameNode && !defaultSymbol || !implementation.body
+        || implementation.modifiers?.some(modifier => modifier.kind !== K.ExportKeyword && modifier.kind !== K.DefaultKeyword
+          && modifier.kind !== K.AsyncKeyword)) {
       fail(implementation, 'expected a named, synchronous function implementation');
     }
     const module = owner.getSourceFile();
-    const name = moduleBindingName(nameNode);
+    const name = nameNode ? moduleBindingName(nameNode) : 'default';
     const base = { name: module === source ? name : joinName('__tsr_m' + moduleIndex, name),
       module, exported, declaration: implementation };
     // Generic functions, and functions with `unknown` parameters, are compiled once per
@@ -1917,8 +1925,61 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
       .some(parameter => checker.getTypeAtLocation(parameter).flags & ts.TypeFlags.Unknown);
     const binding = generic ? { ...base, generic: true, instances: new Map() }
       : { ...base, ...signatureOf(implementation) };
-    declare(nameNode, binding, funcs);
+    if (nameNode) declare(nameNode, binding, funcs);
+    else funcs.set(defaultSymbol, binding);
     callables.set(owner, { binding, implementation });
+  }
+
+  // `export default <expression>`. A name (`export default LIMIT`) re-exports that binding under
+  // the name `default`, an alias the checker resolves. A function or arrow is an anonymous
+  // function named `default`. Any other expression is evaluated once, as the module loads, into
+  // an unnamed constant: it lowers as a module constant named `default` (its declaration stands
+  // in for a `const default = <expression>` that JavaScript cannot spell).
+  function declareDefaultExpression(statement, module, index, root) {
+    const expression = stripParens(statement.expression);
+    if (ts.isIdentifier(expression)) {
+      // The default export holds the binding's value when the module loads, while the compiled
+      // name would read the binding itself: they differ for a binding that can change.
+      const declaration = canonical(checker.getSymbolAtLocation(expression))?.valueDeclaration;
+      if (declaration && ts.isVariableDeclaration(declaration) && ts.isVariableDeclarationList(declaration.parent)
+          && !(declaration.parent.flags & ts.NodeFlags.Const)) {
+        fail(statement, `export default ${expression.text} exports the value ${expression.text} has when the module loads, `
+          + 'and the binding can change; export a const, or the binding itself with export { name as default }');
+      }
+      return;
+    }
+    const symbol = defaultExportOf(module);
+    if (!symbol) fail(statement, 'unresolved default export');
+    if (ts.isArrowFunction(expression) || ts.isFunctionExpression(expression)) {
+      if (expression.name) fail(expression, 'a named function expression as the default export is unsupported; declare it as a function');
+      declareCallable(statement, undefined, expression, index, root, symbol);
+      return;
+    }
+    if (ts.isClassExpression(expression)) fail(expression, 'class expressions are unsupported; export a class declaration as default');
+    const declaration = { kind: K.VariableDeclaration, pos: statement.pos, end: statement.end, parent: statement,
+      name: statement.expression, initializer: statement.expression, defaultExport: true,
+      getSourceFile: () => module, getStart: () => statement.getStart() };
+    const binding = { declaration, name: 'default', module, exported: root };
+    const initializer = statement.expression;
+    if (isRegexLiteral(stripAssertions(initializer))) {
+      fail(statement, 'a regular expression as the default export is unsupported; declare it as a const');
+    } else if (isEncoder(initializer) || isDecoder(initializer)) {
+      fail(statement, 'TextEncoder and TextDecoder objects must remain private');
+    } else if (isDataInitializer(initializer) || isComposite(declaration) || isDataReference(declaration)) {
+      const type = ownedType(checker.getTypeAtLocation(initializer));
+      if (!type || ['f64', 'bool', 'text', 'bytes', 'dataview'].includes(type)) {
+        fail(statement, 'unsupported module constant type: ' + unsupportedType(checker.getTypeAtLocation(initializer)));
+      }
+      Object.assign(binding, { data: true, type, irName: root ? 'default' : joinName('__tsr_m' + index, 'default') });
+    }
+    symbols.set(symbol, binding);
+    constants.set(declaration, binding);
+  }
+
+  // The symbol of a module's `default` export.
+  function defaultExportOf(module) {
+    const symbol = checker.getSymbolAtLocation(module);
+    return symbol && checker.getExportsOfModule(symbol).find(item => item.escapedName === 'default');
   }
 
   // Type parameter -> Rust value type, while lowering one instance of a generic function.
@@ -2078,11 +2139,10 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
         if (commonJsReservedExports.has(name)) fail(module, 'reserved CommonJS export name: ' + name);
       }
     }
-    const assignments = module.statements.filter(ts.isExportAssignment);
+    const assignments = module.statements.filter(statement => ts.isExportAssignment(statement) && statement.isExportEquals);
     let exportedBinding;
     if (assignments.length) {
       const item = assignments[0];
-      if (!item.isExportEquals) fail(item, 'default exports are unsupported');
       if (!module.fileName.endsWith('.cts') || assignments.length !== 1 || !ts.isIdentifier(item.expression)) {
         fail(item, 'only static CommonJS export = of a local scalar binding is supported');
       }
@@ -2100,6 +2160,10 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
       }
       // `declare const brand: unique symbol;` and other ambient declarations have no run-time value.
       if (ts.isVariableStatement(statement) && statement.modifiers?.some(modifier => modifier.kind === K.DeclareKeyword)) continue;
+      if (ts.isExportAssignment(statement) && !statement.isExportEquals) {
+        declareDefaultExpression(statement, module, index, root);
+        continue;
+      }
       if (ts.isImportDeclaration(statement) || ts.isExportAssignment(statement)
           || ts.isExportDeclaration(statement) || typeOnlyStatement(statement)) continue;
       if (ts.isVariableStatement(statement)) {
@@ -2172,9 +2236,10 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
       } else if (ts.isFunctionDeclaration(statement) && statement.modifiers?.some(modifier => modifier.kind === K.DeclareKeyword)) {
         // An ambient function has no run-time value (decorators are erased this way).
       } else if (ts.isFunctionDeclaration(statement)) {
-        const exported = ensureModifiers(statement, [K.ExportKeyword, K.AsyncKeyword]) && root;
+        const exported = ensureModifiers(statement, [K.ExportKeyword, K.DefaultKeyword, K.AsyncKeyword]) && root;
         declareCallable(statement, statement.name, statement, index,
-          exported || root && exportedBinding === checker.getSymbolAtLocation(statement.name));
+          exported || root && Boolean(statement.name) && exportedBinding === checker.getSymbolAtLocation(statement.name),
+          statement.name ? undefined : defaultExportOf(module));
       } else if ((ts.isForStatement(statement) || ts.isForOfStatement(statement) || ts.isWhileStatement(statement)
           || ts.isIfStatement(statement) || ts.isBlock(statement) || ts.isExpressionStatement(statement))
           && fillsModuleData(statement)) {
@@ -2234,6 +2299,7 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
       for (const statement of module.statements) {
         const initializers = ts.isVariableStatement(statement)
           ? statement.declarationList.declarations.map(declaration => declaration.initializer)
+          : ts.isExportAssignment(statement) && !statement.isExportEquals ? [statement.expression]
           : ts.isClassDeclaration(statement)
             ? statement.members.filter(member => ts.isPropertyDeclaration(member)
               && member.modifiers?.some(modifier => modifier.kind === K.StaticKeyword)).map(member => member.initializer)
@@ -3014,6 +3080,11 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
       }
       const binding = symbols.get(symbol);
       if (!binding && funcs.get(symbol)) return functionReference(funcs.get(symbol), node);
+      if (!binding && ts.isIdentifier(node) && namespaceImports.has(checker.getSymbolAtLocation(node))) {
+        // A module namespace object is a live view of the module's bindings, with its own
+        // identity; only its members (`ns.name`) are compiled.
+        fail(node, 'a module namespace object used as a value is unsupported; read its members (ns.name) or import the names');
+      }
       if (!binding) fail(node, 'unsupported expression; expected an initialized scalar binding or namespace constant');
       if (binding.state) return stateRead(node, binding);
       if (binding.data) {
@@ -9234,10 +9305,10 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
       classList.push(info);
       return;
     }
-    if (!node.name) fail(node, 'anonymous (default-exported) classes are unsupported');
+    if (!node.name) fail(node, 'anonymous default-exported classes are unsupported; name the class');
     for (const modifier of node.modifiers ?? []) {
       if (ts.isDecorator(modifier)) fail(modifier, 'decorators are unsupported');
-      if (modifier.kind !== K.ExportKeyword && modifier.kind !== K.AbstractKeyword) {
+      if (modifier.kind !== K.ExportKeyword && modifier.kind !== K.DefaultKeyword && modifier.kind !== K.AbstractKeyword) {
         fail(modifier, 'unsupported class modifier: ' + modifier.getText());
       }
     }
@@ -12073,6 +12144,8 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
         }
       } else if (ts.isFunctionDeclaration(statement) && callables.has(statement)) {
         emitCallable(callables.get(statement));
+      } else if (ts.isExportAssignment(statement) && callables.has(statement)) {
+        emitCallable(callables.get(statement));
       }
     }
   }
@@ -12096,7 +12169,9 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
       }
       const variable = symbols.get(actual);
       const fn = funcs.get(actual);
-      if (variable?.regex) {
+      if (variable?.state) {
+        fail(element.declarations?.[0] ?? source, 'exporting mutable module state (a live binding) is unsupported: ' + name);
+      } else if (variable?.regex) {
         // Re-exported regex constants have no Rust value to export.
       } else if (variable?.data) {
         usedData.add(variable);
@@ -12119,6 +12194,7 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
       }
     }
   }
+  const constantName = binding => binding.declaration.defaultExport ? 'default' : binding.declaration.name.text;
   // A data constant's value: lowered from its initializer, or else, when it is plain data, the
   // value Node computes for it when the modules load (see src/const-eval.mjs).
   function dataValue(binding) {
@@ -12126,11 +12202,11 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
     if (topLevelCode.length) {
       // Top-level code may have changed any module data after its initializer ran.
       evaluateModules ??= createModuleEvaluator(program, checker, source, new Set(modules.keys()));
-      const result = evaluateModules(binding.module, binding.declaration.name.text);
+      const result = evaluateModules(binding.module, constantName(binding), binding.declaration.defaultExport);
       const literal = !result.error && materialize(result.value, binding.type, initializer);
       if (!literal) {
         fail(topLevelCode[0], 'top-level statements run when the modules load at compile time, and the data constant '
-          + binding.declaration.name.text + ' could not be computed from them' + (result.error ? ': ' + result.error : ''));
+          + constantName(binding) + ' could not be computed from them' + (result.error ? ': ' + result.error : ''));
       }
       return literal;
     }
@@ -12141,7 +12217,7 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
     } catch (error) {
       for (const item of [...usedData]) if (!before.has(item)) usedData.delete(item);
       evaluateModules ??= createModuleEvaluator(program, checker, source, new Set(modules.keys()));
-      const result = evaluateModules(binding.module, binding.declaration.name.text);
+      const result = evaluateModules(binding.module, constantName(binding), binding.declaration.defaultExport);
       const literal = !result.error && materialize(result.value, binding.type, initializer);
       if (!literal) throw error;
       return literal;
