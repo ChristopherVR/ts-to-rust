@@ -87,10 +87,18 @@ export function transpileForEvaluation(text, fileName, options = {}) {
 
 // Loads CommonJS modules `sources` (file -> text; `links`: file -> specifier -> file) from
 // `entry` in a fresh deterministic context, after `prelude` has run there.
-export function runModules(sources, links, entry, prelude = '') {
-  const context = vm.createContext(Object.create(null), { codeGeneration: { strings: true, wasm: false } });
+export function runModules(sources, links, entry, prelude = '', asyncFiles = []) {
+  // With async modules (`asyncFiles`), the context runs its own promise jobs after each evaluation.
+  const context = vm.createContext(Object.create(null), { codeGeneration: { strings: true, wasm: false },
+    ...asyncFiles.length ? { microtaskMode: 'afterEvaluate' } : {} });
   vm.runInContext(HARDEN + prelude, context, { timeout: TIME_BUDGET_MS });
-  context.__tsr_args = [sources, links, entry];
+  context.__tsr_args = [sources, links, entry, asyncFiles];
+  if (asyncFiles.length) {
+    const { cache, state } = vm.runInContext(`${ASYNC_LOADER}(...globalThis.__tsr_args)`, context, { timeout: TIME_BUDGET_MS });
+    if (state.error !== undefined) throw state.error;
+    if (!state.done) throw new Error('top-level await waits for something other than promise jobs');
+    return { cache, context };
+  }
   const cache = vm.runInContext(`${LOADER}(...globalThis.__tsr_args)`, context, { timeout: TIME_BUDGET_MS });
   return { cache, context };
 }
@@ -106,6 +114,57 @@ export function moduleLinks(module, checker, modules) {
     if (target && ts.isSourceFile(target) && modules.has(target)) links[specifier.text] = target.fileName;
   }
   return links;
+}
+
+// The loader for modules with top-level `await`, in the order ECMAScript evaluates a module graph
+// with async modules: depth first, each module after the modules it imports; a module waiting
+// for an async module it imports runs once that finishes, and the others run at once. The
+// context's promise jobs run until loading ends (or fails).
+const ASYNC_LOADER = `
+(function (sources, links, entry, asyncFiles) {
+  'use strict';
+  const cache = new Map();
+  const pending = new Map();
+  const state = { done: false, error: undefined };
+  function load(file) {
+    if (cache.has(file)) return pending.get(file);
+    const module = { exports: {} };
+    cache.set(file, module);
+    const waits = [];
+    for (const specifier of Object.keys(links[file])) {
+      const wait = load(links[file][specifier]);
+      if (wait) waits.push(wait);
+    }
+    const factory = (0, eval)('(' + (asyncFiles.includes(file) ? 'async ' : '') + 'function (exports, require, module) {'
+      + sources[file]
+      + '\\n;module.__tsr_read = function (__tsr_name) { return eval(__tsr_name); };'
+      + '\\nmodule.__tsr_has = function (__tsr_name) { try { eval(__tsr_name); return true; } catch (e) { return !(e instanceof ReferenceError); } };\\n})');
+    const require = specifier => {
+      const target = links[file][specifier];
+      if (target === undefined) throw new Error('cannot load ' + specifier + ' at compile time');
+      return cache.get(target).exports;
+    };
+    const run = () => factory.call(undefined, module.exports, require, module);
+    const wait = waits.length ? (async () => { for (const each of waits) await each; await run(); })()
+      : asyncFiles.includes(file) ? run() : (run(), undefined);
+    pending.set(file, wait);
+    return wait;
+  }
+  (async () => {
+    await load(entry);
+    for (const file of Object.keys(sources)) await load(file);
+  })().then(() => { state.done = true; }, error => { state.error = error; });
+  return { cache, state };
+})
+`;
+
+// Whether a module has top-level `await`.
+function awaitsAtTopLevel(module) {
+  return (function scan(node) {
+    if (ts.isAwaitExpression(node)) return true;
+    if (ts.isFunctionLike(node) || ts.isClassStaticBlockDeclaration(node)) return false;
+    return Boolean(ts.forEachChild(node, scan));
+  })(module);
 }
 
 // Evaluates the modules reachable from `source` (all in `modules`) once, on first use.
@@ -148,8 +207,9 @@ export function createModuleEvaluator(program, checker, source, modules) {
       sources[file] = transpileForEvaluation(evaluatedTexts.get(program)?.get(file) ?? module.text, file, options);
       links[file] = moduleLinks(module, checker, modules);
     }
+    const asyncFiles = [...modules].filter(awaitsAtTopLevel).map(module => module.fileName);
     try {
-      loaded = { cache: runModules(sources, links, source.fileName).cache };
+      loaded = { cache: runModules(sources, links, source.fileName, '', asyncFiles).cache };
     } catch (error) {
       loaded = { error: String(error?.message ?? error) };
     }

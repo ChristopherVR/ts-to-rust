@@ -25,6 +25,8 @@ export function discoverModules(source, program, project, allowPackages, fail, c
   const dependencies = new Map();
   // `import('...')` calls: each is loaded after the static graph (see `dynamicImport`).
   const dynamicCalls = [];
+  // Modules with top-level await.
+  const asyncModules = new Map();
   const dynamicImports = new Map();
   const dynamicAliases = new Map();
   // The modules the program's static graph loads before it runs (when it has import() calls).
@@ -176,7 +178,9 @@ export function discoverModules(source, program, project, allowPackages, fail, c
 
   function visit(module) {
     if (numbers.has(module)) return;
-    checkModuleSyntax(module, fail, call => dynamicCalls.push(call));
+    checkModuleSyntax(module, fail, call => dynamicCalls.push(call), (module, node) => {
+      if (!asyncModules.has(module)) asyncModules.set(module, node);
+    });
     numbers.set(module, numbers.size);
     pending.add(module);
     stack.push(module);
@@ -379,9 +383,17 @@ export function discoverModules(source, program, project, allowPackages, fail, c
       entry.height = entry.loaded ? 0 : height(entry.target);
     }
     const name = module => module.fileName.split(/[\\/]/u).pop();
+    for (const [module, node] of asyncModules) {
+      if (!staticModules.has(module)) {
+        fail(node, 'top-level await in a module that import() loads is unsupported: it changes when the import settles');
+      }
+    }
     for (const target of targets.keys()) {
       if (loaded.has(target)) continue;
       for (const module of closure(target)) {
+        if (asyncModules.has(module)) {
+          fail(targets.get(target), 'import() of a module whose graph has top-level await is unsupported: Node evaluates it asynchronously, which changes when the import settles');
+        }
         if (module !== target && targets.has(module) && !loaded.has(module)) {
           fail(targets.get(module), `import() of ${name(module)}, which import() of ${name(target)} also loads, is unsupported: `
             + 'when it settles depends on which import runs first');
@@ -473,7 +485,12 @@ export function discoverModules(source, program, project, allowPackages, fail, c
 // Module-level constructs whose JavaScript behavior depends on the host's module loader, which
 // compiled code does not have: modules are linked at compile time, functions are items and
 // module data is computed at compile time or built on first use (see docs/modules/resolution.md).
-function checkModuleSyntax(module, fail, dynamicImport) {
+function stripParentheses(node) {
+  while (ts.isParenthesizedExpression(node)) node = node.expression;
+  return node;
+}
+
+function checkModuleSyntax(module, fail, dynamicImport, asyncModule) {
   (function scan(node, inFunction) {
     if (ts.isCallExpression(node) && node.expression.kind === K.ImportKeyword) {
       const [specifier] = node.arguments;
@@ -487,9 +504,23 @@ function checkModuleSyntax(module, fail, dynamicImport) {
       fail(node, 'import.meta is unsupported: compiled code has no module URL or loader (import.meta.url '
         + 'would name the source file on the machine that ran it)');
     }
-    if (!inFunction && (ts.isAwaitExpression(node) || ts.isForOfStatement(node) && node.awaitModifier)) {
-      fail(node, 'top-level await is unsupported: compiled modules have no run-time initialization to suspend '
-        + '(module data is computed at compile time or built on first use); await inside an async function');
+    if (!inFunction && ts.isForOfStatement(node) && node.awaitModifier) fail(node, 'top-level for await is unsupported');
+    if (!inFunction && ts.isAwaitExpression(node)) {
+      // `const name = await value;`: module data, computed at compile time by loading the
+      // modules as Node does, each module with top-level await after the modules it imports.
+      let initializer = node;
+      while (ts.isParenthesizedExpression(initializer.parent)) initializer = initializer.parent;
+      const declaration = initializer.parent;
+      if (!(ts.isVariableDeclaration(declaration) && declaration.initializer === initializer
+          && declaration.parent.flags & ts.NodeFlags.Const && ts.isVariableStatement(declaration.parent.parent)
+          && declaration.parent.parent.parent === module)) {
+        fail(node, 'top-level await is supported as `const name = await value;` (module data computed at compile time)');
+      }
+      const operand = stripParentheses(node.expression);
+      if (ts.isCallExpression(operand) && operand.expression.kind === K.ImportKeyword) {
+        fail(node, 'import() at the top level is unsupported; import the module statically');
+      }
+      asyncModule(module, node);
     }
     ts.forEachChild(node, child => scan(child, inFunction || ts.isFunctionLike(node) || ts.isClassStaticBlockDeclaration(node)));
   })(module, false);

@@ -1299,7 +1299,8 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
   }
   // A constant of a record, array or dictionary type, whatever builds it (for example a call).
   function isComposite(declaration) {
-    if (!declaration.initializer || !ts.isCallExpression(stripAssertions(declaration.initializer))) return false;
+    const initializer = declaration.initializer && stripAssertions(declaration.initializer);
+    if (!initializer || !(ts.isCallExpression(initializer) || ts.isAwaitExpression(initializer))) return false;
     const type = valueType(checker.getTypeAtLocation(declaration.name));
     return Boolean(type && (recordOf(definedOf(type) ?? type) || isCollection(definedOf(type) ?? type)));
   }
@@ -2173,6 +2174,11 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
         const exported = hasExport && root;
         const list = statement.declarationList;
         const state = (list.flags & ts.NodeFlags.BlockScoped) === ts.NodeFlags.Let;
+        // `const name = await value;` (top-level await): computed when the modules load at
+        // compile time, as top-level code is (see src/const-eval.mjs).
+        if (list.declarations.some(declaration => declaration.initializer && ts.isAwaitExpression(stripParens(declaration.initializer)))) {
+          topLevelCode.push(statement);
+        }
         for (const declaration of state ? list.declarations : declarations(list)) {
           if (classExpressionOf(declaration)) continue;
           const publicBinding = exported || root && exportedBinding === checker.getSymbolAtLocation(declaration.name);

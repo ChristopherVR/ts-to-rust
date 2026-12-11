@@ -161,6 +161,21 @@ export async function run(): Promise<string> {
   'helper.cts': 'function helper(n: number): number { return n + 1; }\nexport = helper;\n',
 }, ['run'], ['run: 1 2 3 4 5 6 7 8 9 10 11 a40 b40 12 13 14 15 16 17 18 19 20 21 c50 22 23 24 25 26 27 28 29 d 30'], true));
 
+// `const name = await value;` at the top level: module data, computed at compile time by loading
+// the modules as Node does (a module after the async modules it imports).
+test('top-level await computes module data as Node does', t => traces(t, `import { TABLE, SCALE } from './table.js';
+async function compute(n: number): Promise<number> { await 0; return n * 3; }
+export const BASE = await compute(5);
+const WORDS: string[] = await words();
+async function words(): Promise<string[]> { const w = ['a', 'b']; await 0; w.push('c' + SCALE); return w; }
+export async function run(): Promise<string> {
+  return BASE + ' ' + WORDS.join(',') + ' ' + TABLE.join(',') + ' ' + SCALE;
+}
+`, {
+  'table.ts': 'async function build(): Promise<number[]> { const t: number[] = []; for (let i = 0; i < 4; i++) { await i; t.push(i * i); } return t; }\n'
+    + 'export const TABLE: readonly number[] = await build();\nexport const SCALE = TABLE.length * 2;\n',
+}, ['run'], ['run: 15 a,b,c8 0,1,4,9 8']));
+
 const USE = "export async function f(): Promise<number> {\n";
 test('import() that cannot settle exactly fails at conversion', t => rejects(t, [
   ['a computed specifier', `const P = './entry.js';\n${USE}const m = await import(P); return m.N; }\nexport const N = 1;`,
@@ -176,6 +191,15 @@ test('import() that cannot settle exactly fails at conversion', t => rejects(t, 
   ['a namespace that is a thenable', `export function then(): void {}\n${USE}await import('./entry.js'); return 1; }`,
     /import\(\) of a module that exports then is unsupported/u],
 ]));
+
+test('top-level await that changes when an import settles fails at conversion', async t => {
+  const { write, compile } = workspace(t);
+  write('entry.ts', "export async function f(): Promise<number> { const { A } = await import('./a.js'); return A; }\n");
+  write('a.ts', 'async function g(): Promise<number> { return 1; }\nexport const A = await g();\n');
+  const result = compile();
+  assert.notEqual(result.status, 0, 'expected a conversion error');
+  assert.match(result.stderr, /top-level await in a module that import\(\) loads is unsupported/u);
+});
 
 test('import() of modules whose loading order is unknown fails at conversion', async t => {
   const { write, compile } = workspace(t);

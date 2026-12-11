@@ -57,5 +57,6 @@ test('module edges that cannot be compiled exactly fail at conversion', t => rej
     /a module initializer that uses mutable module state/u],
   ['a side-effect import', "import './entry.js';\nexport const N = 1;", /side-effect-only imports are unsupported/u],
   ['import.meta', 'export function f(): string { return import.meta.url; }', /import\.meta is unsupported/u],
-  ['top-level await', 'export const N: number = await Promise.resolve(1);', /top-level await is unsupported/u],
+  ['top-level await as a statement', 'async function f(): Promise<void> {}\nawait f();\nexport const N = 1;',
+    /top-level await is supported as `const name = await value;`/u],
 ]));

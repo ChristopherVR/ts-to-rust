@@ -42,12 +42,16 @@ What the program reads from the module's namespace is what Node gives: the names
 
 Module evaluation has nothing to observe: compiled modules run no code when they load (module data is computed at compile time or built on first use), and top-level code of a module only `import()` loads fails at conversion. These fail at conversion as well, with the reason: a computed specifier (it cannot be linked at compile time); the promise used in any other way (`import('./m.js').then(...)`, `Promise.all` over imports); a module that exports `then` (its namespace is a thenable the import would adopt); an `import()` of a module that another `import()` target also loads statically, since which import runs first would decide when it settles; a module whose static graph loads a package kept as JavaScript ([interop](./interop.md)), whose loading runs in the package engine; an `import()` of an interop package; `import()` inside a CommonJS module (TypeScript emits it as a `require` in a promise job); and reading a function straight off an import's result (`(await import(...)).f`; destructure it instead).
 
+### Top-level await
+
+`const name = await value;` at the top level of a module of the program's static graph is module data, computed at compile time ([Module data](../language/module-data.md)): the compiler loads the modules as Node evaluates a graph with async modules (depth first, each module after the modules it imports, a module that waits for an async module it imports running once that one finishes) and takes the value. The program's exported functions run after loading, as they run in Node after the entry module's evaluation. The awaited value must come from the program's own code (compile-time evaluation has no host: no timers, I/O or `Promise` global), and what it computes follows the module-data rules (no mutable module state). Top-level `await` in a module that only `import()` loads, or in the graph an `import()` loads first, fails at conversion: Node evaluates such a module asynchronously, which changes when the import settles.
+
 ### Module loading
 
 The other parts of ECMAScript that observe the loader fail at conversion with the reason:
 
 - `import.meta` (`import.meta.url` names the source file on the machine that ran it).
-- Top-level `await` (and `for await` at the top level): a compiled module has no initialization to suspend, since its data is computed at compile time or built on first use ([Module data](../language/module-data.md)).
+- Top-level `await` other than `const name = await value;`, and `for await` at the top level: a compiled module has no initialization to suspend.
 - Side-effect-only imports (`import './setup.js'`) and import attributes.
 
 ### Import cycles
