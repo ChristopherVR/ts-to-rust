@@ -84,7 +84,7 @@ fn reads_only(body: &[Stmt], name: &str) -> bool {
                 && reads_only(yes, name)
                 && no.as_ref().is_none_or(|no| reads_only(no, name))
         }
-        Stmt::While { test, body } => reads_fields(test, name) && reads_only(body, name),
+        Stmt::While { test, body, .. } => reads_fields(test, name) && reads_only(body, name),
         Stmt::Break | Stmt::Continue => true,
         _ => false,
     })
