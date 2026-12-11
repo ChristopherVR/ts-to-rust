@@ -27,6 +27,15 @@ const hostRequire = createRequire(import.meta.url);
 const hostGlobals = new Set(Object.getOwnPropertyNames(globalThis));
 const hostGlobal = name => hostGlobals.has(name);
 
+// The compiled program is a Node.js host (see docs/modules/javascript-packages.md): the Node.js
+// version programs are verified against, which `process.version` gives at load time.
+export const NODE_VERSION = 'v24.14.1';
+
+// Host constructors whose instances are deterministic values, built at load time by the host
+// engine (`new ArrayBuffer(0)`, `new Blob([buffer]).size` in feature tests).
+const HOST_CONSTRUCTORS = new Set(['ArrayBuffer', 'Int8Array', 'Uint8Array', 'Uint8ClampedArray', 'Int16Array', 'Uint16Array',
+  'Int32Array', 'Uint32Array', 'Float32Array', 'Float64Array', 'DataView', 'Blob'].map(name => globalThis[name]));
+
 const K = ts.SyntaxKind;
 const STEP_BUDGET = 20_000_000;
 
@@ -70,6 +79,16 @@ export class JsFunction extends JsObject {
     this.node = node;
     this.scope = scope;
     this.strict = strict;
+  }
+}
+// An object of the host engine (an ArrayBuffer, a typed array, a Blob) made at load time by a
+// host constructor: its primitive properties read as on the host.
+export class JsHost extends JsObject {
+  constructor(proto, host) {
+    super(proto);
+    this.host = host;
+    this.builtin = true;
+    this.extensible = false;
   }
 }
 export class JsBuiltin extends JsObject {
@@ -284,9 +303,16 @@ export function evaluatePackage(pkg, sourceOf) {
   method(ObjectPrototype, 'hasOwnProperty', (self, [key], node) => hasOwn(self, propertyKey(key, node), node), 1);
 
   // Array
-  const ArrayCtor = builtin('Array', (self, args, node) => {
-    throw new Unsupported(node, 'Array() is unsupported at load time');
-  });
+  // `Array(n)` and `new Array(n)`: n holes (a RangeError unless n is a valid length);
+  // `Array(a, b)` or of one non-number: those elements.
+  const makeArray = (args, node) => {
+    if (args.length === 1 && typeof args[0] === 'number') {
+      if (args[0] !== args[0] >>> 0) throwError(errors.get('RangeError'), 'Invalid array length', node);
+      return new Array(args[0]);
+    }
+    return [...args];
+  };
+  const ArrayCtor = builtin('Array', (self, args, node) => makeArray(args, node), makeArray, 1);
   ArrayCtor.props.set('prototype', dataProp(ArrayPrototype, false, false, false));
   method(ArrayCtor, 'isArray', (self, [value]) => Array.isArray(value), 1);
   const element = (list, index) => list[index];
@@ -420,6 +446,12 @@ export function evaluatePackage(pkg, sourceOf) {
   const SymbolCtor = builtin('Symbol', (self, [description], node) => Symbol(description === undefined ? undefined : toStr(description, node)),
     (args, node) => throwError(errors.get('TypeError'), 'Symbol is not a constructor', node));
   SymbolCtor.props.set('iterator', dataProp(Symbol.iterator, false, false, false));
+  // The global symbol registry is deterministic: `Symbol.for(key)` is the host's registered symbol.
+  for (const name of ['asyncIterator', 'hasInstance', 'isConcatSpreadable', 'match', 'matchAll', 'replace', 'search', 'species', 'split',
+    'toPrimitive', 'toStringTag', 'unscopables']) {
+    SymbolCtor.props.set(name, dataProp(Symbol[name], false, false, false));
+  }
+  method(SymbolCtor, 'for', (self, [key], node) => Symbol.for(toStr(key, node)), 1);
 
   // JSON
   const JSONObject = new JsObject(ObjectPrototype);
@@ -439,17 +471,102 @@ export function evaluatePackage(pkg, sourceOf) {
   // Boolean: the conversion only (a wrapper object from `new Boolean` is unsupported).
   const BooleanCtor = builtin('Boolean', (self, [value]) => truthy(value), undefined, 1);
 
+  // Function: its prototype is readable; making a function from source text is `eval`.
+  const compileSource = (_self, _args, node) => {
+    throw new Unsupported(node, 'Function() compiles source text at run time (eval), which is unsupported');
+  };
+  const FunctionCtor = builtin('Function', compileSource, (args, node) => compileSource(undefined, args, node), 1);
+  FunctionCtor.props.set('prototype', dataProp(FunctionPrototype, false, false, false));
+  FunctionPrototype.props.set('constructor', dataProp(FunctionCtor, true, false, true));
+
   for (const [ctor, host] of [[ObjectCtor, Object], [ArrayCtor, Array], [StringCtor, String], [NumberCtor, Number], [RegExpCtor, RegExp],
-    [BooleanCtor, Boolean],
+    [BooleanCtor, Boolean], [FunctionCtor, Function],
     [SymbolCtor, Symbol], [JSONObject, JSON], [MathObject, Math], ...[...errors].map(([name, ctor]) => [ctor, globalThis[name]])]) {
     ctor.builtin = true;
     hostPrototypes.set(ctor, host);
   }
   const globals = new Map([
     ['Object', ObjectCtor], ['Array', ArrayCtor], ['String', StringCtor], ['Number', NumberCtor], ['RegExp', RegExpCtor],
-    ['Boolean', BooleanCtor], ['Symbol', SymbolCtor], ['JSON', JSONObject], ['Math', MathObject], ['undefined', undefined], ['NaN', NaN], ['Infinity', Infinity],
+    ['Boolean', BooleanCtor], ['Function', FunctionCtor], ['Symbol', SymbolCtor], ['JSON', JSONObject], ['Math', MathObject], ['undefined', undefined], ['NaN', NaN], ['Infinity', Infinity],
     ...errors,
   ]);
+
+  // ---- Node.js host ----
+  const hostNames = new Map([[Object.prototype, 'Object.prototype'], [Function.prototype, 'Function.prototype'],
+    [Array.prototype, 'Array.prototype'], [String.prototype, 'String.prototype'], [Number.prototype, 'Number.prototype'],
+    [RegExp.prototype, 'RegExp.prototype'], ...['Object', 'Function', 'Array', 'String', 'Number', 'Boolean', 'RegExp', 'Symbol', 'JSON',
+      'Math', 'Error'].map(name => [globalThis[name], name])]);
+  // A member of a host object, through its prototype chain, without running accessors:
+  // { value } or { get, set }, or undefined.
+  function hostMember(object, key) {
+    for (let current = object; current !== null && current !== undefined; current = Object.getPrototypeOf(current)) {
+      const descriptor = Object.getOwnPropertyDescriptor(current, key);
+      if (descriptor) return descriptor;
+    }
+    return undefined;
+  }
+  // Host functions the evaluator does not model, one opaque value per name (identity is kept).
+  const hostValues = new Map();
+  function hostValue(name, host) {
+    // One value per host object, whatever name reaches it (`require('buffer').Buffer === Buffer`).
+    if (hostValues.has(host)) return hostValues.get(host);
+    const unavailable = (_self, _args, at) => {
+      throw new Unsupported(at, `the host function ${name} cannot run at load time`);
+    };
+    const hostConstruct = HOST_CONSTRUCTORS.has(host) ? (args, at) => {
+      const hostArgs = args.map(arg => hostArgument(arg, at));
+      return new JsHost(ObjectPrototype, hostCall(() => new host(...hostArgs), at));
+    } : (args, at) => unavailable(undefined, args, at);
+    let fn;
+    if (typeof host === 'function') fn = builtin(name, unavailable, hostConstruct);
+    else {
+      fn = new JsObject(ObjectPrototype);
+      fn.builtin = true;
+      fn.name = name;
+    }
+    fn.opaque = host;
+    fn.hostGlobal = name;
+    fn.extensible = false;
+    hostValues.set(host, fn);
+    return fn;
+  }
+  // An argument of a host constructor: a primitive, a host object, or an array or plain data
+  // object of those.
+  function hostArgument(value, node) {
+    if (isPrimitive(value) && typeof value !== 'symbol') return value;
+    if (value instanceof JsHost) return value.host;
+    if (Array.isArray(value)) return value.map(item => hostArgument(item, node));
+    if (value instanceof JsObject && !isCallable(value) && value.proto === ObjectPrototype) {
+      const object = {};
+      for (const key of ownKeys(value)) {
+        const prop = value.props.get(key);
+        if (typeof key === 'symbol' || !('value' in prop)) throw new Unsupported(node, 'a host constructor argument with an accessor or symbol key');
+        if (prop.enumerable) object[key] = hostArgument(prop.value, node);
+      }
+      return object;
+    }
+    throw new Unsupported(node, 'this argument of a host constructor is unsupported at load time');
+  }
+  // `process`: the compiled program runs on Node.js ${NODE_VERSION}. Its version is known;
+  // `process.env`, `argv`, `platform` and the rest are state of the machine the program runs
+  // on, which load-time code cannot read (see processObject in get). `nextTick` is an opaque
+  // host function.
+  const processObject = new JsObject(ObjectPrototype);
+  processObject.builtin = true;
+  processObject.extensible = false;
+  processObject.props.set('version', dataProp(NODE_VERSION, true, true, true));
+  const versionsObject = new JsObject(ObjectPrototype);
+  versionsObject.builtin = true;
+  versionsObject.extensible = false;
+  versionsObject.props.set('node', dataProp(NODE_VERSION.slice(1), false, true, false));
+  processObject.props.set('versions', dataProp(versionsObject, true, true, true));
+  processObject.props.set('nextTick', dataProp(hostValue('process.nextTick', process.nextTick), true, true, true));
+  processObject.hostGlobal = 'process';
+  // `global` and `globalThis`: the global object, whose properties are the global bindings.
+  const globalObject = new JsObject(ObjectPrototype);
+  globalObject.builtin = true;
+  globalObject.extensible = false;
+  globalObject.globalObject = true;
 
   // ---- Conversions ----
   function hostCall(fn, node) {
@@ -500,7 +617,24 @@ export function evaluatePackage(pkg, sourceOf) {
       const prop = current.props.get(key);
       if (prop) return { prop, holder: current };
       const host = hostPrototypes.get(current);
-      if (host && Object.hasOwn(host, key) && key !== '__proto__') return { unsupported: true };
+      if (current.opaque) {
+        // A host global the evaluator does not model: a member the host has is opaque too (a
+        // function) or a primitive constant; one it lacks reads `undefined`.
+        const member = typeof key === 'symbol' ? undefined : hostMember(current.opaque, key);
+        if (!member) return undefined;
+        if (typeof member.value === 'function') return { prop: dataProp(hostValue(`${current.name}.${key}`, member.value)), holder: current, host: true };
+        if ('value' in member && isPrimitive(member.value) && typeof member.value !== 'symbol') return { prop: dataProp(member.value), holder: current, host: true };
+        return { unsupported: true };
+      }
+      if (host && Object.hasOwn(host, key) && key !== '__proto__') {
+        // A method of a built-in prototype the evaluator does not model (`{}.toString`) is an
+        // opaque host function: it can be stored, and calling it fails closed.
+        const member = Object.getOwnPropertyDescriptor(host, key);
+        if (typeof member.value === 'function' && current.builtin && !errorPrototypes.has(current)) {
+          return { prop: dataProp(hostValue(`${hostNames.get(host) ?? '?'}.${String(key)}`, member.value)), holder: current, host: true };
+        }
+        return { unsupported: true };
+      }
       if (current === ObjectPrototype && key === '__proto__') return { unsupported: true };
       // Node gives every error an own, machine-specific `stack`.
       if (key === 'stack' && errorPrototypes.has(current)) return { unsupported: true };
@@ -538,6 +672,20 @@ export function evaluatePackage(pkg, sourceOf) {
     if (base instanceof RegExp) {
       if (REGEXP_FIELDS.includes(key)) return base[key];
       return getFrom(RegExpPrototype, key, base, node);
+    }
+    if (base instanceof JsHost) {
+      const value = typeof key === 'symbol' ? undefined : base.host[key];
+      if (isPrimitive(value) && typeof value !== 'symbol') return value;
+      throw new Unsupported(node, `the member ${String(key)} of a host ${Object.prototype.toString.call(base.host).slice(8, -1)} is unsupported at load time`);
+    }
+    if (base === processObject && typeof key === 'string' && !base.props.has(key) && key in process) {
+      throw new Unsupported(node, `process.${key} is state of the machine the program runs on: initialization that reads it runs at run time, which compiled packages do not support yet`);
+    }
+    if (base === globalObject && typeof key === 'string') {
+      const binding = globalScope.vars.get(key);
+      if (binding) return binding.value;
+      if (!hostGlobal(key)) return undefined;
+      return lookupName(key, node, globalScope).value;
     }
     return getFrom(base, key, base, node);
   }
@@ -597,11 +745,19 @@ export function evaluatePackage(pkg, sourceOf) {
       base.lastIndex = value;
       return;
     }
+    if (base instanceof JsHost && ArrayBuffer.isView(base.host) && !(base.host instanceof DataView) && arrayIndex(key) !== undefined
+        && typeof value === 'number') {
+      // An element write of a typed array (a table filled at load time).
+      if (base.frozen) throw new Unsupported(node, 'changing a typed array compiled code holds');
+      base.host[arrayIndex(key)] = value;
+      base.mutated = true;
+      return;
+    }
     if (base.builtin) throw new Unsupported(node, `changing the built-in object member ${String(key)} at load time is unsupported`);
     let found = lookup(base, key);
     // Built-in prototype members are writable data properties (`__proto__` aside): assignment
     // creates an own property that shadows them.
-    if (found?.unsupported) {
+    if (found?.unsupported || found?.host) {
       if (key === '__proto__') throw new Unsupported(node, 'assignment to __proto__ is unsupported');
       found = undefined;
     }
@@ -791,16 +947,23 @@ export function evaluatePackage(pkg, sourceOf) {
   }
   const globalScope = new Scope(undefined, true);
   for (const [name, value] of globals) globalScope.declare(name, value, false);
+  globalScope.declare('process', processObject, false);
+  globalScope.declare('global', globalObject, false);
+  globalScope.declare('globalThis', globalObject, false);
 
   function lookupName(name, node, scope) {
     const binding = scope.find(name);
     if (!binding) {
       // A name Node.js does not define at all (`document` in a browser feature test) throws.
       if (!hostGlobal(name)) throwError(errors.get('ReferenceError'), `${name} is not defined`, node);
-      if (name === 'console' || name === 'process' || name === 'globalThis' || name === 'window' || name === 'Date'
-          || name === 'setTimeout' || name === 'eval' || name === 'Function') {
+      if (name === 'console' || name === 'window' || name === 'Date' || name === 'eval') {
         throw new Unsupported(node, `${name} is not available at load time (I/O, host state or non-determinism)`);
       }
+      const value = globalThis[name];
+      if (name === 'Reflect') return { value: hostValue(name, value), mutable: false };
+      // Other host functions (`Promise`, `setImmediate`, typed arrays) are opaque values that
+      // load-time code may test and store; calling one, unless modelled, fails closed.
+      if (typeof value === 'function') return { value: hostValue(name, value), mutable: false };
       throw new Unsupported(node, `the global ${name} is unsupported at load time`);
     }
     if (binding.value === UNINITIALIZED) throwError(errors.get('ReferenceError'), `Cannot access '${name}' before initialization`, node);
@@ -1142,8 +1305,17 @@ export function evaluatePackage(pkg, sourceOf) {
   ]);
   function instanceOf(value, ctor, node) {
     if (!isCallable(ctor)) throwError(errors.get('TypeError'), "Right-hand side of 'instanceof' is not callable", node);
+    // A `Symbol.hasInstance` method other than Function.prototype's decides.
+    const custom = lookup(ctor, Symbol.hasInstance);
+    if (custom?.unsupported) throw new Unsupported(node, 'instanceof through this built-in is unsupported at load time');
+    if (custom && !custom.host) return truthy(call(getFrom(ctor, Symbol.hasInstance, ctor, node), ctor, [value], node));
     if (ctor === RegExpCtor) return value instanceof RegExp;
     if (ctor === ArrayCtor) return Array.isArray(value);
+    if (ctor.opaque) {
+      if (value instanceof JsHost) return value.host instanceof ctor.opaque;
+      if (isPrimitive(value)) return false;
+      throw new Unsupported(node, `instanceof ${ctor.name} of a load-time object is unsupported`);
+    }
     if (Array.isArray(value) || value instanceof RegExp) {
       if (ctor === ObjectCtor) return true;
       if (ctor instanceof JsBuiltin) return false;
@@ -1405,10 +1577,8 @@ export function evaluatePackage(pkg, sourceOf) {
         continue;
       }
       if (typeof value === 'function') {
-        const unavailable = (_self, _args, at) => {
-          throw new Unsupported(at, `the Node.js built-in ${name}.${key} cannot run at compile time`);
-        };
-        const fn = builtin(`${name}.${key}`, unavailable, args => unavailable(undefined, args, node));
+        // Opaque, as a host global is: its own members exist as on the host (`Buffer.from`).
+        const fn = hostValue(`${name}.${key}`, value);
         fn.nodeBuiltin = `${name}.${key}`;
         exportsObject.props.set(key, dataProp(fn));
       } else {
@@ -1429,7 +1599,8 @@ export function evaluatePackage(pkg, sourceOf) {
     const target = pkg.modules.get(file)?.requires.get(specifier);
     if (!target) throw new Unsupported(node, `require('${specifier}') is not a module of the package`);
     const state = evaluateModule(target);
-    if (state.status === 'running') throw new Unsupported(node, `require('${specifier}') is cyclic; partially initialized exports are unsupported`);
+    // A cycle gives the exports the module has so far, as Node.js does.
+    if (state.status === 'running') return get(state.module, 'exports', node);
     if (state.status === 'failed') {
       throw new Unsupported(node, `require('${specifier}') loads a module whose initialization cannot be evaluated (${state.failure.message})`);
     }

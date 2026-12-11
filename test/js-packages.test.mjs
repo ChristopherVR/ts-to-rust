@@ -675,7 +675,7 @@ export function main(): number {
 
 test('load-time code outside the evaluated subset fails closed', t => {
   const cases = [
-    [{ 'index.js': 'var x = 1;\nif (Math.random() > 2) x = 2;\nexports.x = x;\n' }, 'x', /index\.js:2:5: unsupported top-level statement in a JavaScript module: the built-in member random/u],
+    [{ 'index.js': 'var x = 1;\nif (Math.random() > 2) x = 2;\nexports.x = x;\n' }, 'x', /index\.js:2:5: unsupported top-level statement in a JavaScript module: the host function Math\.random cannot run at load time/u],
     [{ 'index.js': "'use strict';\nfunction F() {}\nF.prototype.m = function () { return 1; };\nObject.freeze(F.prototype);\nF.prototype.n = 2;\nexports.F = F;\n" }, 'F',
       /index\.js:5:1: unsupported top-level statement in a JavaScript module: initialization throws an uncaught exception: Cannot add property n/u],
     [{ 'index.js': "function F() {}\n['a'].forEach(function (k) { F.prototype[k] = function () { return k; }; });\nexports.F = F;\n" }, 'F',
