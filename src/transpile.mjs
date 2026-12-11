@@ -438,7 +438,7 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
     const tableOfFunctions = ts.getObjectFlags(type) & ts.ObjectFlags.Mapped;
     for (const property of properties) {
       if (property.flags & ts.SymbolFlags.Accessor || property.flags & ts.SymbolFlags.Method && tableOfFunctions
-          || !/^[A-Za-z_][A-Za-z0-9_]*$/u.test(property.name) || RESERVED.has(property.name)) {
+          || !/^[A-Za-z_][A-Za-z0-9_]*$/u.test(property.name)) {
         recordsByType.delete(type);
         return undefined;
       }
@@ -488,7 +488,7 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
       if (member.getCallSignatures().length || checker.getIndexInfosOfType(member).length) return undefined;
       for (const property of checker.getPropertiesOfType(member)) {
         if (property.flags & (ts.SymbolFlags.Method | ts.SymbolFlags.Accessor)
-            || !/^[A-Za-z_][A-Za-z0-9_]*$/u.test(property.name) || RESERVED.has(property.name)) return undefined;
+            || !/^[A-Za-z_][A-Za-z0-9_]*$/u.test(property.name)) return undefined;
         const type = valueType(checker.getTypeOfSymbol(property));
         if (!type || type === 'bytes' || type === 'dataview' || hasFn(type)) return undefined;
         const defined = definedOf(type) ?? type;

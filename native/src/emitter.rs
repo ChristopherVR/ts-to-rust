@@ -281,7 +281,10 @@ impl<'m> Emitter<'m> {
             let mut fields = Vec::with_capacity(record.fields.len());
             let mut seen = HashSet::new();
             for field in &record.fields {
-                identifier(&field.name)?;
+                // A Rust keyword (`type`) is emitted with a trailing `_`.
+                if identifier(&field.name).is_err() {
+                    identifier(&format!("{}_", field.name))?;
+                }
                 if matches!(field.ty, Scalar::Bytes | Scalar::DataView) {
                     return invalid("record fields cannot hold borrowed byte views");
                 }
