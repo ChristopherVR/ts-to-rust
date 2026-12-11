@@ -7,6 +7,7 @@ import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { test } from 'node:test';
 import { build } from 'esbuild';
+import { compareStrings } from './support/compare.mjs';
 
 const cli = fileURLToPath(new URL('../bin/ts-to-rust.mjs', import.meta.url));
 const require = createRequire(import.meta.url);
@@ -229,4 +230,42 @@ test('string primitives and looped append match the executable JavaScript refere
   success(run('rustfmt', ['--edition=2024', 'generated.rs']));
   success(run('clippy-driver', ['--edition=2024', '-D', 'warnings', 'main.rs', '-o', executable]));
   assert.equal(success(run(executable, [])).replaceAll('\r\n', '\n'), expected);
+});
+
+// TextDecoder objects as values (src/host.mjs): kept in a Map behind `| null`, made from labels
+// known only at run time (every encoding the host layer has, and a catchable RangeError for a
+// label that names none), compared by identity, and with the default label.
+test('TextDecoder values in maps and results match JavaScript', async t => {
+  await compareStrings(t, `const LABELS: Readonly<Record<number, string>> = { 1251: 'windows-1251', 1252: 'windows-1252', 1200: 'utf-16le', 65001: ' UTF-8 ', 9: 'no-such-label' };
+const decoders = new Map<number, TextDecoder | null>();
+function decoderFor(codePage: number): TextDecoder | null {
+  if (decoders.has(codePage)) return decoders.get(codePage)!;
+  let decoder: TextDecoder | null = null;
+  const label = LABELS[codePage];
+  if (label) {
+    try {
+      decoder = new TextDecoder(label, { ignoreBOM: true });
+    } catch {
+      decoder = null;
+    }
+  }
+  decoders.set(codePage, decoder);
+  return decoder;
+}
+function decodeText(bytes: Uint8Array, codePage: number): string {
+  const decoder = decoderFor(codePage);
+  return decoder ? decoder.decode(bytes) : 'none';
+}
+function codes(text: string): string {
+  const out: number[] = [];
+  for (let i = 0; i < text.length; i++) out.push(text.charCodeAt(i));
+  return out.join(',');
+}
+export function main(): string {
+  const bytes = Uint8Array.of(0xc0, 0x80, 0x41, 0xe9);
+  const parts = [1251, 1252, 1200, 65001, 9, 7].map(page => codes(decodeText(bytes, page)));
+  const same = decoderFor(1252) === decoderFor(1252);
+  const fresh = new TextDecoder() === new TextDecoder();
+  return parts.join(' ') + '|' + String(same) + String(fresh) + '|' + (decoderFor(1251)?.encoding ?? '') + '|' + String(decoders.size);
+}`, ['main']);
 });

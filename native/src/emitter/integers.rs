@@ -1590,7 +1590,7 @@ impl Emitter<'_> {
 }
 
 /// `text` without parentheses enclosing all of it.
-fn unparen(text: &str) -> &str {
+pub(super) fn unparen(text: &str) -> &str {
     let Some(inner) = text
         .strip_prefix('(')
         .and_then(|rest| rest.strip_suffix(')'))

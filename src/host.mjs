@@ -334,7 +334,7 @@ export function createHost(ctx) {
     const given = args[0] && !(ts.isIdentifier(strip(args[0])) && strip(args[0]).text === 'undefined') ? strip(args[0]) : undefined;
     // A literal label Node.js rejects, or that names an encoding the layer lacks, fails here.
     if (given && ts.isStringLiteralLike(given)) literalEncoding(given, given.text);
-    const label = given ? lower(given, locals, 'text', 'the TextDecoder label') : { kind: 'literal', type: 'text', value: 'utf-8' };
+    const label = given ? lower(given, locals, 'text', 'the TextDecoder label') : { kind: 'textliteral', units: Array.from('utf-8', char => char.charCodeAt(0)) };
     const flags = { fatal: { kind: 'literal', type: 'bool', value: 'false' }, ignoreBOM: { kind: 'literal', type: 'bool', value: 'false' } };
     if (args[1]) {
       const properties = literalProperties(args[1], 'TextDecoder options', ['fatal', 'ignoreBOM']);

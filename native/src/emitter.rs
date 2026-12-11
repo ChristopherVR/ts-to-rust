@@ -4330,7 +4330,7 @@ impl<'m> Emitter<'m> {
             // `x / x`, `x - x` and `x === x` are meaningful in JavaScript (NaN), but Clippy's
             // `eq_op` rejects equal operands; a call on one side hides the equality from it.
             let left = if left == right && !matches!(op, Binary::Add | Binary::Mul) {
-                format!("::core::convert::identity({left})")
+                format!("::core::convert::identity({})", integers::unparen(&left))
             } else {
                 left
             };

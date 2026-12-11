@@ -13,13 +13,23 @@ pub mod __tsr_host_encoding {
     use super::__tsr_error::Error;
     use ::std::vec::Vec;
 
-    /// A `TextDecoder`: its encoding (an index of `NAMES`) and options.
-    #[derive(Clone, Debug, PartialEq, Eq)]
+    /// A `TextDecoder`: its encoding (an index of `NAMES`) and options. It is an object with
+    /// identity: copies of one decoder are `===`, two decoders made alike are not.
+    #[derive(Clone, Debug)]
     pub struct TextDecoder {
         encoding: u8,
         fatal: bool,
         ignore_bom: bool,
+        identity: ::std::sync::Arc<()>,
     }
+
+    impl PartialEq for TextDecoder {
+        fn eq(&self, other: &Self) -> bool {
+            ::std::sync::Arc::ptr_eq(&self.identity, &other.identity)
+        }
+    }
+
+    impl Eq for TextDecoder {}
 
     fn units(text: &str) -> Vec<u16> {
         text.encode_utf16().collect()
@@ -70,6 +80,7 @@ pub mod __tsr_host_encoding {
             encoding,
             fatal,
             ignore_bom,
+            identity: ::std::sync::Arc::new(()),
         })
     }
 
