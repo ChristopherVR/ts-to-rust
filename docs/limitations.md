@@ -6,6 +6,27 @@ title: Semantics and limitations
 
 The compiler's contract is that a converted program behaves as it does in Node.js. This page collects the places where that contract has deliberate edges, and the features that are not supported yet.
 
+## Status by area
+
+| Area | Status |
+|---|---|
+| Numbers, `bigint`, `Math`, integer operators | Supported (`cbrt`, `imul`, `fround`, `clz32` not yet) |
+| Strings, template literals, regular expressions | Supported, UTF-16 exact; literal patterns only |
+| Arrays, tuples, records, dictionaries, `Map`, `Set` | Supported as values; observable aliasing is rejected; no `WeakMap`/`WeakSet` |
+| `Uint8Array`/`Uint32Array`/`Int32Array`, `DataView`, `TextEncoder`/`TextDecoder` | Supported (no shared `ArrayBuffer`s, no streaming decode) |
+| Functions, closures, owned function values, generics, rest parameters | Supported |
+| Classes, inheritance, accessors, `Error` subclasses | Supported (no generic classes, decorators or mixins; reference cycles leak for now) |
+| `throw`, `try`/`catch`/`finally` | Supported |
+| `async`/`await`, promises, `setTimeout`, `queueMicrotask` | Supported with Node's job order (no async generators, `for await`, `setInterval`) |
+| `Date` | UTC semantics and ISO parsing; local time fails at conversion |
+| Modules, path aliases, package exports, import cycles | Supported (no default imports/exports, no dynamic `import()`) |
+| TypeScript packages from source (`--package-source`) | Supported; packages cannot yet import other packages |
+| JavaScript packages from source (`--compile-package`) | CommonJS packages; xmldom's DOM and serializer compile, its `DOMParser` does not yet |
+| Interop mode (`--interop-package`) | Supported for synchronous APIs; no `Promise` results yet |
+| Host APIs (`fetch`, `fs`, workers, `crypto.subtle`, streams) | Not yet: needs a host platform layer |
+
+The construct-by-construct reference, including every case that fails at conversion, is in [Language support](language/index.md).
+
 ## Where compiled code differs from Node
 
 These are known, documented differences. Each is either unobservable to a well-typed program or rejected where a program could observe it.
