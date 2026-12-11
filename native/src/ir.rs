@@ -1315,6 +1315,11 @@ pub(crate) enum Stmt {
         name: String,
         args: Vec<Expr>,
     },
+    /// `target.reverse()` or `target.sort()` (numeric order) of a typed array, as a statement.
+    TypedReorder {
+        name: String,
+        sort: bool,
+    },
     /// `target.fill(value, start?, end?)`.
     TypedFill {
         name: String,

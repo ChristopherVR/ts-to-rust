@@ -1912,6 +1912,18 @@ impl<'m> Emitter<'m> {
                 let line = self.host_update(name, op, args, scope)?;
                 self.line(depth, &line);
             }
+            Stmt::TypedReorder { name, sort } => {
+                let (emitted, ty) = self.mutable_sequence(name, scope, "typed array reorder")?;
+                if ty
+                    .typed()
+                    .is_none_or(|kind| kind == crate::types::Typed::View)
+                {
+                    return invalid("reverse and sort require a typed array");
+                }
+                // Integer elements: an unstable sort cannot be told apart from a stable one.
+                let method = if *sort { "sort_unstable" } else { "reverse" };
+                self.line(depth, &format!("{emitted}.as_mut_slice().{method}();"));
+            }
             Stmt::TypedFill {
                 name,
                 value,

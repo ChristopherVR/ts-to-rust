@@ -323,6 +323,10 @@ impl<'a> Effects<'a> {
                     }
                     self.expressions(args);
                 }
+                Stmt::TypedReorder { name, .. } => {
+                    self.names.insert(name);
+                    self.assigned.insert(name);
+                }
                 Stmt::TypedFill {
                     name,
                     value,

@@ -23,6 +23,8 @@ Required parameters typed as the built-in `Uint8Array` (also `Uint8Array | Uint8
 - `.length`, `.byteLength`, element reads (`undefined` when out of range).
 - Element writes, `x[i] = f(x[i])` and `x[i]++`/`x[i]--` statements (also on number arrays, where they are `x[i] += 1`) with ToUint8/ToInt8/ToUint16/ToInt16/ToUint32/ToInt32 wrapping (writes outside the array are ignored, as in JavaScript).
 - `.set(source, offset?)` (a RangeError panic when the source does not fit), `.fill(value, start?, end?)`, `.slice` (a copy), `.subarray` (a borrowed window), `for...of` and returning.
+- `.join(separator?)`, `.indexOf(x)`, `.lastIndexOf(x)` and `.includes(x)`, as on a number array of the elements (also on borrowed `Uint8Array`s).
+- `.reverse()` and `.sort()` (numeric order) as statements on a local or a parameter the function changes; their result (the receiver itself) cannot be used, and `sort` with a comparator fails at conversion.
 - `[...bytes]` and `Array.from(bytes)` of a `Uint8Array`, `Uint32Array` or `Int32Array` give a number array.
 
 ### Ownership rules
@@ -42,7 +44,7 @@ Required parameters typed as the built-in `Uint8Array` (also `Uint8Array | Uint8
 
 A callback over an array of owned `Uint8Array`s (`chunks.map((chunk: Uint8Array) => chunk.length)`) may declare its parameter `Uint8Array`: it borrows the element.
 
-Typed arrays over shared buffers (`new Uint8Array(buffer, offset)`), `sort`/`reverse`/`copyWithin` on typed arrays and aliasing a typed array fail at conversion. Operations that panic on a RangeError fail at conversion inside a `try` block with a `catch` clause.
+Typed arrays over shared buffers (`new Uint8Array(buffer, offset)`), `copyWithin`, the results of `sort`/`reverse` and aliasing a typed array fail at conversion. Operations that panic on a RangeError fail at conversion inside a `try` block with a `catch` clause.
 
 ## `DataView`
 

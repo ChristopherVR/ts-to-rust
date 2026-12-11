@@ -4621,6 +4621,22 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
         return { type: input.type, ir };
       }
     }
+    if ((receiverType === 'bytes' || numericTyped(receiverType)) && (['includes', 'indexOf', 'lastIndexOf'].includes(name)
+        && node.arguments.length === 1 || name === 'join' && node.arguments.length <= 1)) {
+      // Read-only methods of a typed array: its elements as numbers, searched or joined as a
+      // number array is (integer elements: no NaN, and -0 is stored as 0).
+      const input = expression(target.expression, locals);
+      const numbers = { kind: 'typedtoarray', input: input.ir };
+      const argument = node.arguments[0] && expression(node.arguments[0], locals);
+      if (name === 'join') {
+        if (argument && argument.type !== 'text') fail(node.arguments[0], 'join needs a string separator');
+        return { type: 'text', ir: { kind: 'arrayjoin', input: numbers,
+          separator: argument?.ir ?? { kind: 'textliteral', units: [44] } } };
+      }
+      if (argument.type !== 'f64') fail(node.arguments[0], `${name} needs a number argument`);
+      return { type: name === 'includes' ? 'bool' : 'f64',
+        ir: { kind: 'arraysearch', op: name.toLowerCase(), input: numbers, needle: argument.ir } };
+    }
     if (elementOf(receiverType) && ['includes', 'indexOf', 'lastIndexOf'].includes(name) && node.arguments.length === 1) {
       // `includes` compares with SameValueZero (NaN is found), `indexOf` and `lastIndexOf` with
       // `===`. The array is read after the argument is evaluated, as in JavaScript.
@@ -5951,6 +5967,10 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
       if (values[1]) ir.start = values[1].ir;
       if (values[2]) ir.end = values[2].ir;
       return [ir];
+    }
+    if ((method === 'reverse' || method === 'sort') && !args.length) {
+      // As a statement: the result (the same typed array) is not used.
+      return [{ kind: 'typedreorder', name: target.local.name, sort: method === 'sort' }];
     }
     fail(update, `typed array ${method} is unsupported`);
   }
