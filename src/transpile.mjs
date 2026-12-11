@@ -8,6 +8,7 @@ import { checkInteropPackages, createInterop } from './interop.mjs';
 import { loadUnits, unitContext, UnitMap, unitNotes, unitOptions } from './package-units.mjs';
 import { createModuleEvaluator } from './const-eval.mjs';
 import { createPromiseLowering } from './promises.mjs';
+import { createGeneratorLowering, yieldedOf } from './generators.mjs';
 import { alwaysCaptured, compileRegex, RegexError } from './regex.mjs';
 
 const K = ts.SyntaxKind;
@@ -56,6 +57,8 @@ const mapOf = type => /^map<(f64|bool|text),(.*)>$/u.exec(type ?? '')?.slice(1);
 const setOf = type => /^set<(f64|bool|text)>$/u.exec(type ?? '')?.[1];
 const keyOf = type => mapOf(type)?.[0] ?? setOf(type);
 const COLLECTIONS = new Set(['Map', 'ReadonlyMap', 'Set', 'ReadonlySet']);
+// The key of a class's `[Symbol.iterator]()` method among its members.
+const ITERATOR_KEY = '@@iterator';
 // `typed<u8>`, `typed<i8>`, `typed<u16>`, `typed<i16>`, `typed<u32>`, `typed<i32>`: owned typed arrays (a Rust `Vec`); `typed<view>`: the
 // owned bytes of a DataView over its own whole buffer. A borrowed Uint8Array is `bytes`.
 const typedOf = type => /^typed<(u8|i8|u16|i16|u32|i32|view)>$/u.exec(type ?? '')?.[1];
@@ -328,6 +331,19 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
         truthyReturn = savedTruthy;
       }
     },
+  });
+  // Generators and iteration (see src/generators.mjs).
+  const generators = createGeneratorLowering({
+    checker, fail, isDefaultLibrary, hasFn, elementOf, definedOf, optionalOf,
+    isComposite: type => isCollection(type) || Boolean(recordOf(type)),
+    valueType: type => valueType(type), ownedType: type => ownedType(type),
+    coerce: (value, target, node) => coerce(value, target, node), owned: (value, node) => owned(value, node),
+    expression: (node, locals) => expression(node, locals), lowerList: (list, locals, result) => lowerList(list, locals, result),
+    typeAt: node => typeAt(node), stripParens: node => stripParens(node), referenced: node => referenced(node),
+    isWriteSite: (node, local) => isWriteSite(node, local), dataRoot: node => dataRoot(node),
+    currentFunction: () => currentFunction, pushedArrays: () => pushedArrays,
+    collectionType: node => collectionType(node), iterableArray: (node, locals) => iterableArray(node, locals),
+    recordFields: type => recordFields(type),
   });
   let ctorState;
   const FIELD_MUTATORS = new Set(['push', 'set', 'add', 'delete', 'clear', 'pop', 'shift', 'unshift', 'splice', 'sort',
@@ -658,6 +674,8 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
     if (handle) return handle;
     const promised = promises.valueType(type);
     if (promised !== undefined) return promised || undefined;
+    const iterator = generators.valueType(type);
+    if (iterator !== undefined) return iterator || undefined;
     const instance = classInstance(type);
     if (instance) return classType(instance);
     if (type.isIntersection()) {
@@ -849,6 +867,12 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
     if (classOf(value.type) && recordOf(target)) return methodRecord(value, target, node);
     const adopted = promises.coerce(value, target, node);
     if (adopted) return adopted;
+    const iterated = generators.fromArray(value, target, node);
+    if (iterated) return iterated;
+    if (yieldedOf(target) && classOf(value.type)) {
+      const iterator = classIterator(value, node);
+      if (iterator.type === target) return iterator.ir;
+    }
     const union = unionAt(target);
     if (union && union.members.includes(value.type)) {
       // A member flowing into a union (or an optional or nullable union).
@@ -1173,6 +1197,7 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
         || isCollection(definedOf(type) ?? type) && !numericTyped(type)) {
       fail(declaration, 'unsupported module state type: ' + typeName(checker.getTypeAtLocation(declaration.name)));
     }
+    if (generators.containsIterator(type)) fail(declaration, 'module state holding an iterator is unsupported');
     if (!initializer && !definedOf(type)) fail(declaration, 'module state without an initializer must admit undefined');
     const name = moduleBindingName(declaration.name);
     return { declaration, name, module, exported: false, data: true, state: true, type,
@@ -1489,10 +1514,10 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
 
   function declareCallable(owner, nameNode, implementation, moduleIndex, exported) {
     if (!nameNode || !implementation.body
-        || implementation.asteriskToken
         || implementation.modifiers?.some(modifier => modifier.kind !== K.ExportKeyword && modifier.kind !== K.AsyncKeyword)) {
       fail(implementation, 'expected a named, synchronous function implementation');
     }
+    if (implementation.asteriskToken && promises.isAsync(implementation)) fail(implementation, 'async generators are unsupported');
     const module = owner.getSourceFile();
     const name = moduleBindingName(nameNode);
     const base = { name: module === source ? name : joinName('__tsr_m' + moduleIndex, name),
@@ -1971,6 +1996,8 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
     if (ts.isClassExpression(node)) fail(node, 'class expressions are unsupported');
     const promised = promises.expression(node, locals);
     if (promised) return promised;
+    const iterated = generators.expression(node, locals);
+    if (iterated) return iterated;
     if (ts.isIdentifier(node) && node.text === 'arguments' && !locals.get(checker.getSymbolAtLocation(node))
         && !checker.getSymbolAtLocation(node)?.declarations?.some(decl => !isDefaultLibrary(decl.getSourceFile()))) {
       fail(node, '`arguments` is unsupported');
@@ -2080,6 +2107,8 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
       const contextual = checker.getContextualType(node);
       let type = contextual && valueType(contextual);
       if (definedOf(type)) type = definedOf(type);
+      // An array where an iterable is expected: its elements are the iterated values.
+      if (yieldedOf(type)) type = arrayOf(yieldedOf(type));
       if (!tupleOf(type) && !elementOf(type)) type = valueType(checker.getTypeAtLocation(node)) ?? type;
       if (tupleOf(type)) {
         const fields = tupleOf(type);
@@ -3303,6 +3332,16 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
       return { type: arrayOf(value), ir: { kind: 'mapvalues', input } };
     }
     const type = valueType(typeAt(node));
+    if (classOf(type)) {
+      const iterator = classIterator(expression(node, locals), node);
+      return { type: arrayOf(yieldedOf(iterator.type)), ir: { kind: 'gendrain', input: iterator.ir } };
+    }
+    if (yieldedOf(type)) {
+      // Every value an iterator has left (a generator runs to its end).
+      const input = expression(node, locals);
+      if (!yieldedOf(input.type)) fail(node, 'expected an iterator');
+      return { type: arrayOf(yieldedOf(input.type)), ir: { kind: 'gendrain', input: input.ir } };
+    }
     if (setOf(type)) return { type: arrayOf(setOf(type)), ir: { kind: 'mapkeys', input: expression(node, locals).ir } };
     if (mapOf(type)) fail(node, 'spreading a Map makes [key, value] entries, which are unsupported; use keys() or values()');
     if (elementOf(type)) return expression(node, locals);
@@ -3544,6 +3583,7 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
     try {
       const statements = ts.isBlock(node.statement) ? node.statement.statements : [node.statement];
       const body = lowerList(statements, bodyScope, result, true);
+      generators.checkSuspendedLoop(node, input.ir);
       const ir = { kind: 'forofmap', input: input.ir, body };
       if (key) ir.key = key;
       if (value) ir.value = value;
@@ -5599,6 +5639,8 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
     }
     const promised = promises.statement(update, locals);
     if (promised) return promised;
+    const yielded = generators.statement(update, locals);
+    if (yielded) return yielded;
     if (ts.isBinaryExpression(update) && update.operatorToken.kind === K.EqualsToken && !chainValues.has(update.right)
         && ts.isBinaryExpression(stripParens(update.right)) && stripParens(update.right).operatorToken.kind === K.EqualsToken) {
       // `a = b = value;`: the value is evaluated once and is the value of every assignment
@@ -6096,6 +6138,7 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
       const mutable = (list.flags & ts.NodeFlags.BlockScoped) === ts.NodeFlags.Let;
       const local = bindLocal(list.declarations[0].name, { type: 'text', mutable }, bodyScope);
       const body = lowerList((ts.isBlock(node.statement) ? node.statement.statements : [node.statement]), bodyScope, result, true);
+      generators.checkSuspendedLoop(node, input.ir);
       const present = { kind: 'dicthas', input: again.ir, key: { kind: 'variable', name: local.name }, inherited: false };
       return [{ kind: 'forof', name: local.name, mutable, input: { kind: 'dictkeys', input: input.ir }, body: [{ kind: 'if', test: present, yes: body }] }];
     }
@@ -6106,23 +6149,119 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
       const list = node.initializer;
       const pattern = ts.isVariableDeclarationList(list) && list.declarations.length === 1
         && ts.isArrayBindingPattern(list.declarations[0].name) ? list.declarations[0].name : undefined;
+      const fields = ts.isVariableDeclarationList(list) && list.declarations.length === 1
+        && ts.isObjectBindingPattern(list.declarations[0].name) ? list.declarations[0].name : undefined;
       if (!ts.isVariableDeclarationList(list) || list.declarations.length !== 1
-          || !(ts.isIdentifier(list.declarations[0].name) || pattern) || list.declarations[0].type) {
+          || !(ts.isIdentifier(list.declarations[0].name) || pattern || fields) || list.declarations[0].type) {
         fail(list, 'for...of requires one const or let binding');
       }
       const scope = list.flags & ts.NodeFlags.BlockScoped;
       if (scope !== ts.NodeFlags.Const && scope !== ts.NodeFlags.Let) fail(list, 'for...of requires const or let');
-      let input = expression(node.expression, locals);
+      // `array.entries()`, `array.keys()`, `array.values()`: the array, with the index counted.
+      let iteratedNode = node.expression;
+      let arrayMethod;
+      {
+        const call = stripParens(node.expression);
+        if (ts.isCallExpression(call) && ts.isPropertyAccessExpression(call.expression) && !q(call) && !q(call.expression)
+            && !call.arguments.length && ['entries', 'keys', 'values'].includes(call.expression.name.text)
+            && elementOf(valueType(typeAt(call.expression.expression)))) {
+          arrayMethod = call.expression.name.text;
+          iteratedNode = call.expression.expression;
+        }
+      }
+      let input = expression(iteratedNode, locals);
+      input = classIterator(input, node.expression) ?? input;
+      const statements = ts.isBlock(node.statement) ? node.statement.statements : [node.statement];
+      if (yieldedOf(input.type)) {
+        // An iterator: `next()` until it is done, `return()` when the body leaves early.
+        const element = yieldedOf(input.type);
+        const bodyScope = new Map(locals);
+        const mutable = scope === ts.NodeFlags.Let;
+        const unpacked = [];
+        let name;
+        if (pattern || fields) {
+          if (mutable) fail(list, 'destructuring for...of bindings must be const');
+          name = '__tsr_entry' + forOfEntries++;
+          bodyScope.set(Symbol(name), { name, type: element, mutable: false, parameter: true });
+          const entry = { type: element, ir: { kind: 'variable', name } };
+          if (fields && recordOf(element)) unpacked.push(...objectPattern(fields, entry, false, bodyScope));
+          else if (pattern && tupleOf(element)) unpacked.push(...tuplePattern(pattern, entry, false, bodyScope));
+          else fail(pattern ?? fields, 'for...of destructuring requires record or tuple values');
+        } else {
+          name = bindLocal(list.declarations[0].name, { type: element, mutable }, bodyScope).name;
+        }
+        const body = [...unpacked, ...lowerList(statements, bodyScope, result, true)];
+        return generators.forOf(input, { name, mutable }, body);
+      }
       // A string iterates its code points, each a string (computed once: strings are values).
       if (input.type === 'text') input = { type: arrayOf('text'), ir: { kind: 'textop', op: 'codepoints', input: input.ir, args: [] } };
       const element = input.type === 'bytes' || numericTyped(input.type) ? 'f64' : elementOf(input.type);
       if (!element) fail(node.expression, 'for...of requires an array, a typed array or a string');
-      const iterated = ts.isIdentifier(node.expression) && checker.getSymbolAtLocation(node.expression);
+      const iterated = ts.isIdentifier(iteratedNode) && checker.getSymbolAtLocation(iteratedNode);
+      if (arrayMethod === 'entries' || arrayMethod === 'keys') {
+        // Each step binds the index (a number) and, for entries(), the element.
+        if (scope !== ts.NodeFlags.Const) fail(list, `for...of over ${arrayMethod}() requires a const binding`);
+        const declared = list.declarations[0].name;
+        let indexName;
+        let elementName;
+        if (arrayMethod === 'keys') {
+          if (!ts.isIdentifier(declared)) fail(declared, 'for...of over keys() binds one name');
+          indexName = declared;
+        } else {
+          if (!pattern || pattern.elements.length > 2 || pattern.elements.some(item => !ts.isOmittedExpression(item)
+              && (!ts.isIdentifier(item.name) || item.dotDotDotToken || item.initializer))) {
+            fail(declared, 'for...of over entries() binds [index, element] names');
+          }
+          const [first, second] = pattern.elements;
+          if (first && !ts.isOmittedExpression(first)) indexName = first.name;
+          if (second && !ts.isOmittedExpression(second)) elementName = second.name;
+        }
+        const bodyScope = new Map(locals);
+        const counter = '__tsr_index' + forOfEntries++;
+        const prefix = [];
+        if (indexName) {
+          const index = bindLocal(indexName, { type: 'f64', mutable: false }, bodyScope);
+          prefix.push({ kind: 'let', name: index.name, type: 'f64', mutable: false, value: { kind: 'variable', name: counter } });
+        }
+        prefix.push({ kind: 'assign', name: counter, op: '+=', value: { kind: 'literal', type: 'f64', value: '1' } });
+        let name;
+        if (elementName) {
+          name = bindLocal(elementName, { type: element, mutable: false }, bodyScope).name;
+        } else {
+          name = '__tsr_entry' + forOfEntries++;
+          bodyScope.set(Symbol(name), { name, type: element, mutable: false, parameter: true });
+        }
+        if (iterated) iterating.add(iterated);
+        try {
+          const body = [...prefix, ...lowerList(statements, bodyScope, result, true)];
+          generators.checkSuspendedLoop(node, input.ir);
+          const start = { kind: 'let', name: counter, type: 'f64', mutable: true, value: { kind: 'literal', type: 'f64', value: '0' } };
+          if (!elementName) {
+            // Only the indices: a counting loop (the body cannot change the array's length).
+            if (!isPure(iteratedNode)) fail(iteratedNode, `for...of over ${arrayMethod}() needs a variable or property read`);
+            body.splice(body.indexOf(prefix.at(-1)), 1);
+            return [{ kind: 'for', init: [start], update: [prefix.at(-1)], body,
+              test: { kind: 'binary', op: '<', left: { kind: 'variable', name: counter },
+                right: { kind: 'arraylength', input: input.ir } } }];
+          }
+          return [start, { kind: 'forof', name, mutable: false, input: input.ir, body }];
+        } finally {
+          if (iterated) iterating.delete(iterated);
+        }
+      }
       const bodyScope = new Map(locals);
       const mutable = scope === ts.NodeFlags.Let;
       let local;
       const unpacked = [];
-      if (pattern) {
+      if (fields) {
+        // `for (const { a, b } of records)`: each element is destructured like a const declaration.
+        if (mutable) fail(list, 'destructuring for...of bindings must be const');
+        if (!recordOf(element)) fail(fields, 'for...of destructuring of fields requires record elements');
+        const name = '__tsr_entry' + forOfEntries++;
+        local = { name };
+        bodyScope.set(Symbol(name), { name, type: element, mutable: false, parameter: true });
+        unpacked.push(...objectPattern(fields, { type: element, ir: { kind: 'variable', name } }, false, bodyScope));
+      } else if (pattern) {
         // `for (const [a, b] of pairs)`: each element is destructured like a const declaration.
         if (mutable) fail(list, 'destructuring for...of bindings must be const');
         const name = '__tsr_entry' + forOfEntries++;
@@ -6140,6 +6279,7 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
       try {
         const body = [...unpacked,
           ...lowerList((ts.isBlock(node.statement) ? node.statement.statements : [node.statement]), bodyScope, result, true)];
+        generators.checkSuspendedLoop(node, input.ir);
         return [{ kind: 'forof', name: local.name, mutable, input: input.ir, body }];
       } finally {
         if (iterated) iterating.delete(iterated);
@@ -6568,6 +6708,21 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
     for (const info of ordered) bindMembers(info);
   }
 
+  // A class instance iterated (for...of, spread, an iterable argument): a call of its
+  // `[Symbol.iterator]()` method, which must return an iterator. Undefined for other values.
+  function classIterator(value, node) {
+    let type = checker.getNonNullableType(typeAt(node));
+    if (type.flags & ts.TypeFlags.TypeParameter && type.isThisType) type = checker.getBaseConstraintOfType(type) ?? type;
+    const info = classInstance(type);
+    if (!info || !classOf(value.type)) return undefined;
+    let member;
+    for (let current = info; current && !member; current = current.base) member = current.members.get(ITERATOR_KEY);
+    if (!member) fail(node, 'iterating an object needs a [Symbol.iterator]() method');
+    const fn = dispatch(member, 'method');
+    if (!yieldedOf(fn.result)) fail(member.decl, '[Symbol.iterator]() must return an iterator (for example, be a generator method)');
+    return { type: fn.result, ir: { kind: 'call', name: fn.name, args: [value.ir] } };
+  }
+
   function collectMembers(info) {
     const ctors = info.node.members.filter(ts.isConstructorDeclaration);
     if (ctors.length > 1 || ctors.some(ctor => !ctor.body)) fail(ctors[0], 'constructor overloads are unsupported');
@@ -6590,9 +6745,16 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
         if (modifier.kind === K.AsyncKeyword && member.asteriskToken) fail(modifier, 'async generators are unsupported');
       }
       const name = member.name;
-      if (!name || ts.isComputedPropertyName(name)) fail(member, 'computed member names are unsupported');
-      if (!ts.isIdentifier(name) && !ts.isPrivateIdentifier(name)) fail(name, 'member names must be identifiers or #private names');
-      const key = name.text;
+      // `[Symbol.iterator]()`: the method for...of, spread and iterable parameters call.
+      const iteratorKey = name && ts.isComputedPropertyName(name) && ts.isPropertyAccessExpression(name.expression)
+        && ts.isIdentifier(name.expression.expression) && name.expression.expression.text === 'Symbol'
+        && name.expression.name.text === 'iterator' && builtin(name.expression.expression);
+      if (iteratorKey && !(ts.isMethodDeclaration(member) && !member.modifiers?.some(modifier => modifier.kind === K.StaticKeyword))) {
+        fail(member, '[Symbol.iterator] must be an instance method');
+      }
+      if (!name || ts.isComputedPropertyName(name) && !iteratorKey) fail(member, 'computed member names are unsupported');
+      if (!iteratorKey && !ts.isIdentifier(name) && !ts.isPrivateIdentifier(name)) fail(name, 'member names must be identifiers or #private names');
+      const key = iteratorKey ? ITERATOR_KEY : name.text;
       const isStatic = Boolean(member.modifiers?.some(modifier => modifier.kind === K.StaticKeyword));
       const isAbstract = Boolean(member.modifiers?.some(modifier => modifier.kind === K.AbstractKeyword));
       const slot = (isStatic ? 'static ' : '') + key;
@@ -6626,6 +6788,7 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
         let type = ownedType(declared);
         if (type && member.questionToken && !definedOf(type)) type = optionalOf(type);
         if (!type) fail(member, 'unsupported field type: ' + unsupportedType(declared));
+        if (generators.containsIterator(type)) fail(member, 'fields holding iterators are unsupported');
         type = toFunc(type);
         if (!type || hasFn(type)) fail(member, 'fields holding functions that take functions or change a parameter are unsupported');
         if (type === 'bytes' || type === 'dataview') fail(member, 'fields holding a Uint8Array or DataView are unsupported');
@@ -6654,7 +6817,6 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
         continue;
       }
       if (ts.isMethodDeclaration(member)) {
-        if (member.asteriskToken) fail(member, 'generator methods are unsupported');
         if (member.questionToken) fail(member, 'optional methods are unsupported');
         if (member.typeParameters?.length) fail(member, 'generic methods are unsupported');
         if (!member.body && !isAbstract) fail(member, 'overloaded methods are unsupported');
@@ -6765,7 +6927,8 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
     for (const member of info.methods) {
       if (member.kind === 'method') {
         const signature = signatureOf(member.decl);
-        member.binding = { name: memberFnName(joinName(`${prefix}${member.static ? '_static' : ''}`, snake(member.key))),
+        const key = member.key === ITERATOR_KEY ? 'symbol_iterator' : snake(member.key);
+        member.binding = { name: memberFnName(joinName(`${prefix}${member.static ? '_static' : ''}`, key)),
           module: info.node.getSourceFile(), declaration: member.decl, ...signature,
           thisType: member.static ? undefined : thisType };
         if (member.base?.binding && JSON.stringify([member.base.binding.params, member.base.binding.defaults, member.base.binding.result])
@@ -8076,7 +8239,10 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
       rebound.push({ kind: 'let', name: local.name, type: local.type, mutable: true, value: { kind: 'variable', name: entry.name } });
     });
     const body = implementation.body;
-    if (promises.isAsync(implementation)) {
+    if (implementation.asteriskToken) {
+      emitFunction(fn.name, params, fn.result, [{ kind: 'return', value: generators.body(implementation, locals, fn.result, rebound) }],
+        fn.exported);
+    } else if (promises.isAsync(implementation)) {
       emitFunction(fn.name, params, fn.result, [{ kind: 'return', value: promises.asyncBody(implementation, locals, fn.result, rebound) }],
         fn.exported);
     } else if (ts.isBlock(body)) {
