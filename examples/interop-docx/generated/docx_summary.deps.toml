@@ -1,0 +1,3 @@
+# Cargo dependencies of docx_summary.rs.
+[dependencies]
+rquickjs = { version = "=0.15.0", features = ["loader"] }

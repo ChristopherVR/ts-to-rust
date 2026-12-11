@@ -28,6 +28,8 @@ export const EXAMPLES = {
   'async-pipeline': { entry: 'ts/pipeline.ts', output: 'generated/pipeline.rs', args: [] },
   'xml-build': { entry: 'ts/package-parts.ts', output: 'generated/package_parts.rs', flags: ['--compile-package', '@xmldom/xmldom'], args: [] },
   parallel: { entry: 'ts/mandelbrot.ts', output: 'generated/mandelbrot.rs', args: [] },
+  'interop-docx': { entry: 'ts/docx-summary.ts', output: 'generated/docx_summary.rs',
+    flags: ['--interop-package', 'jszip', '--interop-package', '@xmldom/xmldom'], args: [] },
 };
 
 function run(command, args, options = {}) {

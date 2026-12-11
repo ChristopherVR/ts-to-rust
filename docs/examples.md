@@ -20,6 +20,7 @@ commits the generated module next to its source, so you can read exactly what th
 | [async-pipeline](https://github.com/ChristopherVR/ts-to-rust/tree/main/examples/async-pipeline) | `async`/`await`, `Promise.all`/`race`, `setTimeout` and microtasks in Node's exact order |
 | [xml-build](https://github.com/ChristopherVR/ts-to-rust/tree/main/examples/xml-build) | OOXML package parts built with `@xmldom/xmldom`, compiled from its JavaScript source |
 | [parallel](https://github.com/ChristopherVR/ts-to-rust/tree/main/examples/parallel) | A compiled renderer called from every core with `std::thread::scope` |
+| [interop-docx](https://github.com/ChristopherVR/ts-to-rust/tree/main/examples/interop-docx) | A `.docx` read with `jszip` and `@xmldom/xmldom` kept as JavaScript ([interop mode](modules/interop.md)), running in embedded QuickJS |
 
 ## Layout
 
@@ -36,7 +37,7 @@ examples/<name>/
 ```
 
 The host crate includes the generated module with a `#[path]` attribute, so it needs no build
-script and no dependencies:
+script and no dependencies (except `interop-docx`, whose module embeds the `rquickjs` engine):
 
 ```rust
 #[rustfmt::skip]

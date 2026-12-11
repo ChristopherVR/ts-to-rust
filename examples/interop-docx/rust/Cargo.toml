@@ -1,0 +1,11 @@
+[package]
+name = "interop-docx"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+# The JavaScript engine the generated module embeds for the interop packages.
+rquickjs = { version = "=0.15.0", features = ["loader"] }
+
+[workspace]
