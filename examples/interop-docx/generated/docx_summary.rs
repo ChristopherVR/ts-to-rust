@@ -100,11 +100,11 @@ fn __tsr_async_summarize(path: ::std::vec::Vec<::core::primitive::u16>) -> self:
     lines.push(self::__tsr_text_ops::concat(::std::vec![100, 111, 99, 117, 109, 101, 110, 116, 46, 120, 109, 108, 32, 114, 111, 117, 110, 100, 32, 116, 114, 105, 112, 58, 32], (if again.as_slice() == document_xml.as_slice() { ::std::vec![105, 100, 101, 110, 116, 105, 99, 97, 108] } else { ::std::vec![99, 104, 97, 110, 103, 101, 100] }).as_slice()));
     let bytes: ::std::vec::Vec<u8> = self::__tsr_async::wait(__tsr_js_op15_method_generate_async(zip.clone(), &Record { type_: ::std::vec![117, 105, 110, 116, 56, 97, 114, 114, 97, 121], compression: ::std::vec![68, 69, 70, 76, 65, 84, 69] })?).await?;
     let reread: self::__tsr_js::Object = self::__tsr_async::wait(__tsr_js_op4_method_default_load_async(bytes.as_slice())?).await?;
-    let count: self::__tsr_cell::Cell<f64> = self::__tsr_cell::Cell::new(0_f64);
+    let count: self::__tsr_cell::Cell<f64> = <self::__tsr_cell::Cell<f64>>::new(0_f64);
     __tsr_js_op16_method_for_each(reread.clone(), { let count = count.clone(); self::__TsrFn18 { 0: ::std::sync::Arc::new(move |___tsr_arg0: ::std::vec::Vec<::core::primitive::u16>, ___tsr_arg1: self::__tsr_js::Object| -> ::core::result::Result<(), self::__tsr_error::Error> {
     { let __tsr_value = count.get() + 1_f64; count.set(__tsr_value) };
     ::core::result::Result::Ok(())
-}) } })?;
+}), 1: ::core::default::Default::default() } })?;
     lines.push(self::__tsr_text_ops::concat(self::__tsr_text_ops::concat(self::__tsr_text_ops::concat(self::__tsr_text_ops::concat(::std::vec![114, 101, 119, 114, 105, 116, 116, 101, 110, 58, 32], (self::__tsr_int_ops::number_text(bytes.as_slice().len() as f64)).as_slice()), [32, 98, 121, 116, 101, 115, 44, 32].as_slice()), (self::__tsr_int_ops::number_text(count.get())).as_slice()), [32, 101, 110, 116, 114, 105, 101, 115].as_slice()));
     ::core::result::Result::Ok(lines.as_slice().join([10].as_slice()))
 })
@@ -37651,11 +37651,12 @@ pub type __TsrFn18 = self::__tsr_func::Func<dyn Fn(::std::vec::Vec<::core::primi
 
 #[allow(dead_code)]
 pub mod __tsr_func {
-    pub struct Func<F: ?Sized>(pub ::std::sync::Arc<F>);
+    /// The closure, and the environment object holding the objects it captured.
+    pub struct Func<F: ?Sized>(pub ::std::sync::Arc<F>, pub ());
 
     impl<F: ?Sized> Clone for Func<F> {
         fn clone(&self) -> Self {
-            Self(::std::sync::Arc::clone(&self.0))
+            Self(::std::sync::Arc::clone(&self.0), ())
         }
     }
 
