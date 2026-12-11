@@ -126,6 +126,73 @@ fn node_free_binary_discovers_references_jsonc_extends_tsx_and_aliases() {
 }
 
 #[test]
+fn missing_path_aliases_fall_through_to_package_resolution() {
+    let fixture = Fixture::create(&[
+        (
+            "tsconfig.json",
+            r##"{"files":["entry.ts"],"compilerOptions":{"moduleResolution":"Bundler","module":"ESNext","paths":{"pkg":["./missing/*","./also-missing.ts"],"present":["./missing.ts","./local.ts"],"#local":["./missing.ts"],"closed":["./missing.ts"],"declared":["./only.d.ts","./local.ts"],"javascript":["./local-js.js"]}}}"##,
+        ),
+        (
+            "entry.ts",
+            "import 'pkg'; import 'present'; import '#local'; import 'closed'; import 'declared'; import 'javascript';",
+        ),
+        (
+            "package.json",
+            r##"{"type":"module","imports":{"#local":"./private.js"}}"##,
+        ),
+        ("private.ts", "export const value = 10;"),
+        ("local.ts", "export const value = 20;"),
+        ("only.d.ts", "export declare const value: number;"),
+        ("local-js.js", "export const value = 60;"),
+        (
+            "node_modules/javascript/package.json",
+            r#"{"main":"entry"}"#,
+        ),
+        (
+            "node_modules/javascript/entry.ts",
+            "export const value = 70;",
+        ),
+        (
+            "node_modules/pkg/package.json",
+            r#"{"exports":{".":{"types":"./entry.d.ts","import":"./entry.js"}}}"#,
+        ),
+        ("node_modules/pkg/entry.ts", "export const value = 30;"),
+        (
+            "node_modules/pkg/entry.d.ts",
+            "export declare const value: number;",
+        ),
+        ("node_modules/present/package.json", r#"{"main":"entry"}"#),
+        ("node_modules/present/entry.ts", "export const value = 40;"),
+        (
+            "node_modules/closed/package.json",
+            r#"{"exports":{".":null}}"#,
+        ),
+        ("node_modules/closed/index.ts", "export const value = 50;"),
+    ]);
+    let (report, first) = fixture.graph("tsconfig.json", 1);
+    for (alias, actual) in [
+        ("pkg", "node_modules/pkg/entry.ts"),
+        ("present", "local.ts"),
+        ("#local", "private.ts"),
+    ] {
+        assert_eq!(edge(&report, "entry.ts", alias)["to"], actual);
+    }
+    assert_eq!(
+        edge(&report, "entry.ts", "closed")["diagnostic"],
+        "package subpath explicitly blocked by metadata"
+    );
+    assert_eq!(
+        edge(&report, "entry.ts", "declared")["diagnostic"],
+        "runtime dependency resolves only to a declaration, not implementation"
+    );
+    assert_eq!(
+        edge(&report, "entry.ts", "javascript")["diagnostic"],
+        "path alias JavaScript target exists but allowJs is disabled"
+    );
+    assert_eq!(fixture.graph("tsconfig.json", 1).1.stdout, first.stdout);
+}
+
+#[test]
 fn declarations_follow_type_imports_and_reexports_without_requiring_implementations() {
     let fixture = Fixture::create(&[
         (

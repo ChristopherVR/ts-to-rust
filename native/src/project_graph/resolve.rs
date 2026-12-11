@@ -85,11 +85,24 @@ impl<'a> Resolver<'a> {
                     .as_ref()
                     .unwrap_or(owner)
                     .join(value.replace('*', star));
-                if let Ok(path) = self.probe(&target, config.allow_js, kind_is_type, true) {
-                    return Ok(path);
+                match self.probe(&target, config.allow_js, kind_is_type, true) {
+                    Ok(path) => return Ok(path),
+                    Err(error) if error == NO_SOURCE_TARGET => {
+                        if !config.allow_js {
+                            match self.probe(&target, true, kind_is_type, true) {
+                                Ok(_) => return Err(
+                                    "path alias JavaScript target exists but allowJs is disabled"
+                                        .into(),
+                                ),
+                                Err(error) if error == NO_SOURCE_TARGET => {}
+                                Err(error) => return Err(error),
+                            }
+                        }
+                    }
+                    Err(error) => return Err(error),
                 }
             }
-            return Err("configured TypeScript path alias has no usable source target".into());
+            // Missing substitutions do not prevent ordinary package resolution.
         }
         if let Some(base) = &config.base_url
             && !name.starts_with('#')

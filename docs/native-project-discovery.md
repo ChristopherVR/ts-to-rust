@@ -29,9 +29,10 @@ entries and ordered conditions. Include and exclude patterns are relative to the
 configuration that declares them, even when inherited separately. Patterns may
 select neighboring folders inside the declared root. Discovery walks their literal
 subtrees within the existing limits; patterns cannot leave the root or use parent
-segments after a wildcard. A matching TypeScript path alias wins over a package
-import map, including aliases beginning with `#`; this allows a clean checkout
-to use its actual source instead of requiring build output under `dist`. Sources
+segments after a wildcard. A path alias that resolves to source wins over package
+lookup, including aliases beginning with `#`. If all its substitutions are
+missing, normal package import/export resolution continues. A declaration-only
+runtime target or a target outside the requested root still fails. Sources
 and manifests must resolve inside the requested repository. Type-only wildcard
 re-exports (`export type * from` and `export type * as Namespace from`) are
 reported as type dependencies, including when they resolve to declarations. They
