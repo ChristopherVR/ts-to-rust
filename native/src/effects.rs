@@ -463,6 +463,12 @@ impl<'a> Effects<'a> {
     fn expression(&mut self, expr: &'a Expr) {
         match expr {
             Expr::Closure { .. } => self.closure(None, expr),
+            Expr::Expect { value, message, .. } => {
+                self.fatal = true;
+                self.throws = true;
+                self.expression(value);
+                self.expression(message);
+            }
             Expr::Async { .. }
             | Expr::Detached { .. }
             | Expr::PromiseNew { .. }

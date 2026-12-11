@@ -1912,6 +1912,78 @@ test('constructs around xmldom\'s parse loop match JavaScript', async t => {
   } }], "import { run } from 'blk';\nexport function main(): string { return run('abcxdef', true, false) + ' ' + run('xbz', false, true); }\n", ['--compile-package', 'blk']);
 });
 
+// The rest of xmldom's parse loop: a nested function calling another that changes locals
+// declared after the caller (and called directly as well), a closure that changes nothing
+// lent to a call while another closure uses it, `x.f` of a value that may be undefined inside
+// a try block (a TypeError the catch clause reports), and a switch on a computed character.
+test('closures sharing state, caught property reads and computed switches match JavaScript', async t => {
+  await matchesNode(t, [{ loop: {
+    'package.json': JSON.stringify({ name: 'loop', version: '1.0.0', main: 'index.js', types: 'index.d.ts' }),
+    'index.d.ts': 'export function run(text: string): string;',
+    'index.js': [
+      "'use strict';",
+      'function Box(name) {',
+      '\tthis.name = name;',
+      '}',
+      'function find(text, at) {',
+      "\treturn text.charAt(at) === '!' ? undefined : new Box(text.charAt(at));",
+      '}',
+      'function each(text, fn) {',
+      "\tvar out = '';",
+      '\tfor (var k = 0; k < text.length; k++) out += fn(text.charAt(k));',
+      '\treturn out;',
+      '}',
+      'function run(text) {',
+      '\tvar out = [];',
+      '\tvar start = 0;',
+      '\tfunction upper(c) {',
+      "\t\treturn c === 'a' ? 'A' : c;",
+      '\t}',
+      '\tfunction emit(end) {',
+      '\t\tif (end > start) {',
+      '\t\t\tmark(start);',
+      "\t\t\tout.push(each(text.substring(start, end), upper) + '@' + column);",
+      '\t\t\tstart = end;',
+      '\t\t}',
+      '\t}',
+      '\tvar lineStart = 0;',
+      '\tvar column = 0;',
+      '\tfunction mark(p) {',
+      "\t\tvar nl = text.lastIndexOf('\\n', p);",
+      '\t\tif (nl >= 0) lineStart = nl + 1;',
+      '\t\tcolumn = p - lineStart + 1;',
+      '\t}',
+      '\tfor (var i = 0; i < text.length; i++) {',
+      '\t\ttry {',
+      '\t\t\tswitch (text.charAt(i + 1)) {',
+      "\t\t\t\tcase '<':",
+      '\t\t\t\t\temit(i + 1);',
+      '\t\t\t\t\tbreak;',
+      "\t\t\t\tcase '?':",
+      '\t\t\t\t\tmark(i);',
+      "\t\t\t\t\tout.push(each(text.substring(i, i + 2), upper) + '#' + column);",
+      '\t\t\t\t\tbreak;',
+      "\t\t\t\tcase '!':",
+      '\t\t\t\t\tvar box = find(text, i + 1);',
+      '\t\t\t\t\tout.push(box.name);',
+      '\t\t\t\t\tbreak;',
+      "\t\t\t\tcase '=':",
+      '\t\t\t\t\tvar other = find(text, i);',
+      '\t\t\t\t\tout.push(other.name);',
+      '\t\t\t\t\tbreak;',
+      '\t\t\t}',
+      '\t\t} catch (e) {',
+      "\t\t\tout.push('error: ' + e);",
+      '\t\t}',
+      '\t}',
+      '\temit(text.length);',
+      "\treturn out.join(',').split('\\n').join('/');",
+      '}',
+      'exports.run = run;',
+    ].join('\n'),
+  } }], "import { run } from 'loop';\nexport function main(): string { return run('ab<c\\nda?b!x=y<a') + ' ' + run('a') + ' ' + run('<<'); }\n", ['--compile-package', 'loop']);
+});
+
 // A property every class sets to its own constant tells the classes apart: comparing it
 // narrows to the matching classes (`item.kind === LEAF` also tests `instanceof`, and a guard
 // function testing it is a type predicate). Calls of function values drop arguments no

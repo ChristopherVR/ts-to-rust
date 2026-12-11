@@ -1639,6 +1639,17 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
       && node.expression.name.text === 'stringify';
   }
 
+  // The property name `x!.f` (or `x!['f']`) reads of the asserted value, if that is its use.
+  function readProperty(node) {
+    let use = node;
+    while (ts.isParenthesizedExpression(use.parent)) use = use.parent;
+    const parent = use.parent;
+    if (ts.isPropertyAccessExpression(parent) && parent.expression === use && !parent.questionDotToken) return parent.name.text;
+    if (ts.isElementAccessExpression(parent) && parent.expression === use && !parent.questionDotToken
+        && ts.isStringLiteral(parent.argumentExpression)) return parent.argumentExpression.text;
+    return undefined;
+  }
+
   function insideCaughtBlock(node) {
     for (let child = node, parent = node.parent; parent; child = parent, parent = parent.parent) {
       if (ts.isTryStatement(parent) && parent.catchClause && child === parent.tryBlock) return true;
@@ -2561,6 +2572,16 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
     }
     if (ts.isNonNullExpression(node)) {
       const value = expression(node.expression, locals);
+      // `x!.f` in a try block with a catch clause: reading `f` of `undefined` (or `null`) throws
+      // a TypeError the catch clause sees.
+      const read = (definedOf(value.type) || nullishOf(value.type)) && insideCaughtBlock(node) && readProperty(node);
+      if (read !== undefined && read !== false) {
+        const units = text => ({ kind: 'textliteral', units: Array.from(text, char => char.charCodeAt(0)) });
+        const expect = (ir, empty) => ({ kind: 'expect', value: ir, name: 'TypeError',
+          message: units(`Cannot read properties of ${empty} (reading '${read}')`) });
+        if (nullishOf(value.type)) return { type: nullishOf(value.type), ir: expect(expect(value.ir, 'undefined'), 'null') };
+        return { type: definedOf(value.type), ir: expect(value.ir, 'undefined') };
+      }
       if (nullishOf(value.type)) {
         if (insideCaughtBlock(node)) fail(node, 'a non-null assertion inside a try block with a catch clause is unsupported');
         return { type: nullishOf(value.type), ir: { kind: 'unwrap', value: { kind: 'unwrap', value: value.ir } } };
@@ -3010,14 +3031,16 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
       // Owned bytes asserted as a Uint8Array or ArrayBuffer stay owned.
       if (target === 'bytes' && value.type === 'typed<u8>') return value;
       // An assertion that removes `undefined` (`x as string` of a `string | undefined`) asserts
-      // it, as `x!` does.
+      // it, as `x!` does. In lowered package code it is a fact inference proved, which no catch
+      // clause can see fail.
+      const proved = Boolean(originOf(node.getSourceFile(), node.getStart()));
       if (definedOf(value.type) === target) {
-        if (insideCaughtBlock(node)) fail(node, 'a non-null assertion inside a try block with a catch clause is unsupported');
+        if (!proved && insideCaughtBlock(node)) fail(node, 'a non-null assertion inside a try block with a catch clause is unsupported');
         return { type: target, ir: { kind: 'unwrap', value: value.ir } };
       }
       // `x as T | null` of a `T | null | undefined` asserts it is not `undefined`.
       if (nullishOf(value.type) && optionalOf(nullishOf(value.type)) === target) {
-        if (insideCaughtBlock(node)) fail(node, 'a non-null assertion inside a try block with a catch clause is unsupported');
+        if (!proved && insideCaughtBlock(node)) fail(node, 'a non-null assertion inside a try block with a catch clause is unsupported');
         return { type: target, ir: { kind: 'unwrap', value: value.ir } };
       }
       return { type: target, ir: coerce(value, target, node) };
@@ -5123,12 +5146,12 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
       ts.forEachChild(node, visit);
     })(fn);
     const inside = (outer, node) => node.pos >= outer.pos && node.end <= outer.end;
+    // What each nested function captures directly, and the nested function declarations it calls.
+    const direct = new Map();
+    const calls = new Map();
     for (const fnNode of nested) {
-      // A generator's body runs later, from next(): it keeps what it captures as an owned
-      // closure does.
-      const kind = fnNode.asteriskToken ? 'owned' : closureKind(fnNode);
-      if (kind === 'argument') continue;
       const captured = new Map();
+      const called = new Set();
       (function visit(node) {
         if (ts.isIdentifier(node)) {
           const symbol = referenced(node);
@@ -5139,9 +5162,41 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
             entry.write ||= isChange(node);
             captured.set(symbol, entry);
           }
+          if (decl && ts.isFunctionDeclaration(decl) && decl !== fnNode && nested.includes(decl)) called.add(decl);
         }
         ts.forEachChild(node, visit);
       })(fnNode.body);
+      direct.set(fnNode, captured);
+      calls.set(fnNode, called);
+    }
+    // A function that calls another also uses what that one captures, and a call of it is a use
+    // (or change) of those captures.
+    const capturesOf = new Map();
+    for (const fnNode of nested) {
+      const captured = new Map();
+      const seen = new Set();
+      (function add(node) {
+        if (seen.has(node)) return;
+        seen.add(node);
+        for (const [symbol, { write }] of direct.get(node)) {
+          const entry = captured.get(symbol) ?? { write: false };
+          entry.write ||= write;
+          captured.set(symbol, entry);
+        }
+        calls.get(node).forEach(add);
+      })(fnNode);
+      capturesOf.set(fnNode, captured);
+    }
+    const calledCapture = (node, symbol) => {
+      const decl = ts.isIdentifier(node) && referenced(node)?.valueDeclaration;
+      return decl && ts.isFunctionDeclaration(decl) ? capturesOf.get(decl)?.get(symbol) : undefined;
+    };
+    for (const fnNode of nested) {
+      // A generator's body runs later, from next(): it keeps what it captures as an owned
+      // closure does.
+      const kind = fnNode.asteriskToken ? 'owned' : closureKind(fnNode);
+      if (kind === 'argument') continue;
+      const captured = capturesOf.get(fnNode);
       const end = kind === 'local' ? closureLifetime(fnNode) : Infinity;
       for (const [symbol, { write }] of captured) {
         let usedOutside = false;
@@ -5152,10 +5207,15 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
         }
         (function visit(node) {
           if (node === fnNode) return;
+          const during = node.pos >= fnNode.end && node.pos <= end || loops.some(loop => inside(loop, node));
           if (ts.isIdentifier(node) && referenced(node) === symbol && node !== symbol.valueDeclaration.name) {
-            const during = node.pos >= fnNode.end && node.pos <= end || loops.some(loop => inside(loop, node));
             if (during) usedOutside = true;
             if (during && isChange(node)) changedOutside = true;
+          }
+          const viaCall = during && !inside(node, fnNode) && calledCapture(node, symbol);
+          if (viaCall && node !== referenced(node).valueDeclaration.name) {
+            usedOutside = true;
+            if (viaCall.write) changedOutside = true;
           }
           ts.forEachChild(node, visit);
         })(fn);
@@ -5300,7 +5360,8 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
     }
     const callable = fnOf(definedOf(local.type) ?? local.type);
     if (ts.isCallExpression(parent) && parent.arguments.includes(node)) {
-      if (callable) return true;
+      // A local closure that changes nothing it captures is lent shared (`&mut &f`).
+      if (callable) return !(local.closure && !local.fnMut);
       if (changedArguments(parent).has(parent.arguments.indexOf(node))) return true;
     }
     if (ts.isCallExpression(parent) && parent.expression === node && callable) {
@@ -5475,9 +5536,10 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
       }
     }
     const name = nameOf(nameNode);
+    const start = Math.max(fnNode.end, movedAfter.get(fnNode) ?? 0);
     (function scan(node) {
       if (node === fnNode) return;
-      if (ts.isIdentifier(node) && (node.pos >= fnNode.end && node.end <= end || inEarlier(node))) {
+      if (ts.isIdentifier(node) && (node.pos >= start && node.end <= end || inEarlier(node))) {
         const captured = referenced(node);
         const local = captured && locals.get(captured);
         if (local && captures.writes.has(captured)) {
@@ -5489,15 +5551,11 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
       }
       ts.forEachChild(node, scan);
     })(currentFunction);
-    closureRegions.push({ start: fnNode.end, end, reads: captures.reads });
+    closureRegions.push({ start, end, reads: captures.reads });
     for (const user of earlier) closureRegions.push({ start: user.pos, end: user.end, reads: captures.reads });
-    const passed = references.some(reference => {
-      let node = reference;
-      while (ts.isParenthesizedExpression(node.parent)) node = node.parent;
-      return ts.isCallExpression(node.parent) && node.parent.arguments.includes(node);
-    });
+    // Lent to calls as `&mut f` when it changes what it captures, else as `&mut &f`.
     const binding = bindLocal(nameNode, { type, mutable: false, closure: fnNode, fnMut: captures.writes.size > 0 }, locals);
-    return { kind: 'let', name: binding.name, type, mutable: captures.writes.size > 0 || passed, value: value.ir };
+    return { kind: 'let', name: binding.name, type, mutable: captures.writes.size > 0, value: value.ir };
   }
 
   // A closure passed as an argument borrows what it captures for the call: the call's other
@@ -7703,7 +7761,8 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
     return false;
   }
 
-  // `switch` over a side-effect-free discriminant, lowered to an if/else chain. Empty cases
+  // `switch`, lowered to an if/else chain (a discriminant other than a local or field read is
+  // evaluated once, first). Empty cases
   // share the next body; any other fall-through, and `break` other than a case's last
   // statement, fails closed. Cases covering every literal of the discriminant's type make
   // the last one the final `else`, as the checker proves no other value reaches it.
@@ -7713,7 +7772,20 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
     const pure = value => ts.isIdentifier(value) || value.kind === K.ThisKeyword
       || ts.isNonNullExpression(value) && pure(value.expression)
       || ts.isPropertyAccessExpression(value) && !q(value) && pure(value.expression);
-    if (!pure(subject)) fail(node.expression, 'switch requires a local or field read as its discriminant');
+    if (!pure(subject) && !chainValues.has(subject)) {
+      const value = expression(subject, locals);
+      if (!['f64', 'text', 'bool'].includes(definedOf(value.type) ?? value.type)) {
+        fail(node.expression, 'switch cases compare numbers, strings or booleans');
+      }
+      const temp = '__tsr_switch' + chainCount++;
+      chainValues.set(subject, { type: value.type, ir: { kind: 'variable', name: temp } });
+      try {
+        return [{ kind: 'let', name: temp, type: value.type, mutable: false, value: value.ir },
+          ...switchIr(node, locals, result, inLoop)];
+      } finally {
+        chainValues.delete(subject);
+      }
+    }
     const nested = inLoop === true || inLoop === 'switch-in-loop' ? 'switch-in-loop' : 'switch';
     const groups = [];
     let tests = [];
@@ -7848,6 +7920,9 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
   // earliest of them when only function declarations lie between, or else those declarations
   // move after it when nothing between refers to them. `usedEarlier` maps it to them.
   const usedEarlier = new Map();
+  // A user moved after the function it calls is lowered after the statements in between:
+  // `movedAfter` maps it to the end of that function, where its calls can begin.
+  const movedAfter = new Map();
   function hoistDeclarations(statements) {
     const order = [...statements];
     const declared = order.filter(statement => ts.isFunctionDeclaration(statement) && statement.name && statement.body);
@@ -7883,7 +7958,10 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
       })(currentFunction);
       if (blocked) continue;
       const moved = order.filter(statement => users.has(statement));
-      for (const user of moved) order.splice(order.indexOf(user), 1);
+      for (const user of moved) {
+        order.splice(order.indexOf(user), 1);
+        movedAfter.set(user, Math.max(movedAfter.get(user) ?? 0, fn.end));
+      }
       order.splice(order.indexOf(fn) + 1, 0, ...moved);
       usedEarlier.set(fn, users);
     }

@@ -3319,6 +3319,11 @@ impl<'m> Emitter<'m> {
                         let emitted = self.emitted_name(name, scope);
                         self.function_locals.borrow().get(emitted).copied()
                     });
+                // A closure bound without `mut` changes nothing it captures: lent shared.
+                let shared = local.is_some_and(|local| local.kind == FunctionKind::Closure)
+                    && crate::effects::function_value_name(bare)
+                        .and_then(|name| scope.get(name))
+                        .is_some_and(|local| !local.mutable);
                 match (own_fallible, fallible) {
                     (true, false) => {
                         invalid("a function value that can throw is passed where it cannot")
@@ -3334,7 +3339,11 @@ impl<'m> Emitter<'m> {
                     (false, true) => {
                         // Borrow a local closure (or copy a `fn` pointer) once, outside the wrapper.
                         let held = self.fresh_local_name("__tsr_function", scope);
-                        let borrow = if local.is_some() { "&mut " } else { "" };
+                        let borrow = match local {
+                            Some(_) if shared => "&",
+                            Some(_) => "&mut ",
+                            None => "",
+                        };
                         Ok(format!(
                             "&mut {{ let {held} = {borrow}{callee}; move {} }}",
                             self.failing_wrapper(&held, ty, scope)?
@@ -3344,6 +3353,7 @@ impl<'m> Emitter<'m> {
                     _ if local.is_some_and(|local| local.kind == FunctionKind::Parameter) => {
                         Ok(callee)
                     }
+                    _ if shared => Ok(format!("&mut &{callee}")),
                     _ if local.is_some() => Ok(format!("&mut {callee}")),
                     _ => Ok(format!("&mut ({callee})")),
                 }
@@ -6622,6 +6632,26 @@ impl<'m> Emitter<'m> {
                     return invalid("only optional values can be unwrapped");
                 };
                 (defined, format!("{}.expect({UNWRAP_MESSAGE})", value.rust))
+            }
+            Expr::Expect {
+                value,
+                name,
+                message,
+            } => {
+                let value = self.render_expression(value, scope, true)?;
+                let Some(defined) = value.ty.defined() else {
+                    return invalid("only optional values can be unwrapped");
+                };
+                let error = self.thrown(name, message, scope)?;
+                let held = self.fresh_local_name("__tsr_defined", scope);
+                (
+                    defined,
+                    format!(
+                        "match {} {{ ::core::option::Option::Some({held}) => {held}, ::core::option::Option::None => {} }}",
+                        value.rust,
+                        self.throw_statement(&error).trim_end_matches(';')
+                    ),
+                )
             }
             Expr::Truthy { value } if self.expression_type(value, scope)? == Scalar::Text => {
                 let text = self.text_view(value, scope)?;

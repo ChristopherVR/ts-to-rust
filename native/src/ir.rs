@@ -816,6 +816,13 @@ pub(crate) enum Expr {
     Unwrap {
         value: Box<Expr>,
     },
+    /// The defined value of an optional, else a throw of the built-in error `name` (`x!.f`
+    /// inside a `try` block with a `catch` clause: JavaScript's TypeError reading `f`).
+    Expect {
+        value: Box<Expr>,
+        name: String,
+        message: Box<Expr>,
+    },
     /// `undefined` where an optional of `type` is expected; `annotated` names the type in
     /// the Rust code, for a value whose use does not fix it.
     Undefined {
