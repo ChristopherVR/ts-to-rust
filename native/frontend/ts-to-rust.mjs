@@ -11218,6 +11218,7 @@ function analyzeSource(source, program, project, { allowPackages = [], compilePa
   const methodRecordHelpers = /* @__PURE__ */ new Map();
   let classByConstructor;
   const materializedObjects = /* @__PURE__ */ new Set();
+  const reassignedLets = /* @__PURE__ */ new Map();
   const genericTemplates = [];
   const genericDecls = keyed();
   const pendingClasses = [];
@@ -17504,7 +17505,30 @@ function analyzeSource(source, program, project, { allowPackages = [], compilePa
   }
   function classExpressionOf(declaration) {
     const initializer = declaration.initializer && stripParens2(declaration.initializer);
-    return initializer && typescript_default.isClassExpression(initializer) && typescript_default.isIdentifier(declaration.name) && typescript_default.isVariableStatement(declaration.parent.parent) && typescript_default.isSourceFile(declaration.parent.parent.parent) && (declaration.parent.flags & typescript_default.NodeFlags.BlockScoped) === typescript_default.NodeFlags.Const ? initializer : void 0;
+    if (!initializer || !typescript_default.isClassExpression(initializer) || !typescript_default.isIdentifier(declaration.name) || !typescript_default.isVariableStatement(declaration.parent.parent) || !typescript_default.isSourceFile(declaration.parent.parent.parent)) return void 0;
+    const scoped = declaration.parent.flags & typescript_default.NodeFlags.BlockScoped;
+    if (scoped === typescript_default.NodeFlags.Const) return initializer;
+    return scoped === typescript_default.NodeFlags.Let && !moduleLetReassigned(declaration) ? initializer : void 0;
+  }
+  function moduleLetReassigned(declaration) {
+    if (reassignedLets.has(declaration)) return reassignedLets.get(declaration);
+    const symbol = checker.getSymbolAtLocation(declaration.name);
+    let found = false;
+    for (const module of modules.keys()) {
+      (function scan(node) {
+        if (found) return;
+        if (typescript_default.isIdentifier(node) && node !== declaration.name && checker.getSymbolAtLocation(node) === symbol) {
+          let target = node;
+          while (typescript_default.isParenthesizedExpression(target.parent) || typescript_default.isArrayLiteralExpression(target.parent) || typescript_default.isObjectLiteralExpression(target.parent) || typescript_default.isShorthandPropertyAssignment(target.parent) || typescript_default.isPropertyAssignment(target.parent) && target.parent.initializer === target || typescript_default.isSpreadElement(target.parent) || typescript_default.isSpreadAssignment(target.parent)) target = target.parent;
+          const parent = target.parent;
+          const written = typescript_default.isBinaryExpression(parent) && parent.left === target && typescript_default.isAssignmentOperator(parent.operatorToken.kind) || (typescript_default.isPrefixUnaryExpression(parent) || typescript_default.isPostfixUnaryExpression(parent)) && [K10.PlusPlusToken, K10.MinusMinusToken].includes(parent.operator) || (typescript_default.isForOfStatement(parent) || typescript_default.isForInStatement(parent)) && parent.initializer === target;
+          if (written) found = true;
+        }
+        typescript_default.forEachChild(node, scan);
+      })(module);
+    }
+    reassignedLets.set(declaration, found);
+    return found;
   }
   function declareClass(node, moduleIndex, exported, binding = void 0) {
     if (binding) {
@@ -17557,10 +17581,28 @@ function analyzeSource(source, program, project, { allowPackages = [], compilePa
       classBySymbol.set(symbol, template);
       classByNode.set(node, template);
       genericTemplates.push(template);
+      if (node.members.some(isStaticMember)) {
+        const name = className(node.name.text);
+        template.statics = {
+          node,
+          tsName: node.name.text,
+          name,
+          moduleIndex,
+          exported,
+          abstract: true,
+          fields: [],
+          members: /* @__PURE__ */ new Map(),
+          statics: /* @__PURE__ */ new Map(),
+          redeclared: [],
+          methods: [],
+          staticsOf: template,
+          based: true,
+          depth: 0
+        };
+        template.statics.root = template.statics;
+      }
       for (const member of node.members) {
-        if (typescript_default.isClassStaticBlockDeclaration(member) || member.modifiers?.some((modifier) => modifier.kind === K10.StaticKeyword)) {
-          fail2(member, "static members of generic classes are unsupported");
-        }
+        if (isStaticMember(member)) continue;
         genericDecls.set(member, template);
         if (typescript_default.isConstructorDeclaration(member)) {
           for (const param of member.parameters) if (typescript_default.getModifiers(param)?.length) genericDecls.set(param, template);
@@ -17585,6 +17627,9 @@ function analyzeSource(source, program, project, { allowPackages = [], compilePa
     classBySymbol.set(symbol, info);
     classByNode.set(node, info);
     classList.push(info);
+  }
+  function isStaticMember(member) {
+    return typescript_default.isClassStaticBlockDeclaration(member) || Boolean(member.modifiers?.some((modifier) => modifier.kind === K10.StaticKeyword));
   }
   function classOfType(type, node) {
     const info = type?.symbol && classBySymbol.get(type.symbol);
@@ -18017,6 +18062,11 @@ function analyzeSource(source, program, project, { allowPackages = [], compilePa
         }
       }
     }
+    for (const template of genericTemplates) {
+      if (!template.statics) continue;
+      classPhase(template.statics, "collected", collectMembers);
+      classPhase(template.statics, "bound", bindMembers);
+    }
     membersReady = true;
     for (const module of modules.keys()) {
       (function scan(node) {
@@ -18227,7 +18277,7 @@ function analyzeSource(source, program, project, { allowPackages = [], compilePa
       info.items.ir = fieldIrName(info, "__tsr_items");
       info.fields.push(info.items);
     }
-    const ctors = info.node.members.filter(typescript_default.isConstructorDeclaration);
+    const ctors = info.staticsOf ? [] : info.node.members.filter(typescript_default.isConstructorDeclaration);
     if (ctors.length > 1 || ctors.some((ctor) => !ctor.body)) fail2(ctors[0], "constructor overloads are unsupported");
     info.ctor = ctors[0];
     if (info.ctor && info.ctor.parameters.some((param) => typescript_default.getDecorators(param)?.length)) {
@@ -18236,6 +18286,7 @@ function analyzeSource(source, program, project, { allowPackages = [], compilePa
     const kinds = /* @__PURE__ */ new Map();
     for (const member of info.node.members) {
       if (typescript_default.isSemicolonClassElement(member) || typescript_default.isConstructorDeclaration(member)) continue;
+      if (info.template && isStaticMember(member) || info.staticsOf && !isStaticMember(member)) continue;
       if (typescript_default.isIndexSignatureDeclaration(member)) {
         indexStorage(info, member);
         continue;
@@ -18346,10 +18397,19 @@ function analyzeSource(source, program, project, { allowPackages = [], compilePa
         info.methods.push(method);
         continue;
       }
-      if (isStatic) fail2(member, "static accessors are unsupported");
-      let accessor = info.members.get(key);
+      if (isStatic && isAbstract) fail2(member, "abstract static accessors are unsupported");
+      let accessor = (isStatic ? info.statics : info.members).get(key);
       if (!accessor) {
-        accessor = { kind: "accessor", key, class: info, abstract: isAbstract };
+        accessor = { kind: "accessor", key, class: info, abstract: isAbstract, static: isStatic };
+        if (isStatic) {
+          info.statics.set(key, accessor);
+          info.methods.push(accessor);
+          const which2 = typescript_default.isGetAccessorDeclaration(member) ? "get" : "set";
+          if (!member.body) fail2(member, "an accessor needs a body");
+          accessor[which2] = member;
+          memberByDecl2.set(member, accessor);
+          continue;
+        }
         const previous = !typescript_default.isPrivateIdentifier(name) && inheritedMember(info, key);
         if (previous && previous.kind !== "accessor") fail2(member, "an accessor cannot override an inherited field or method: " + key);
         accessor.base = previous || void 0;
@@ -18483,11 +18543,11 @@ function analyzeSource(source, program, project, { allowPackages = [], compilePa
           fail2(decl, "unsupported field type: " + unsupportedType(checker.getTypeAtLocation(decl)));
         }
         member[which + "Binding"] = {
-          name: memberFnName(joinName(`${prefix}_${which}`, snake(member.key))),
+          name: memberFnName(joinName(`${prefix}${member.static ? "_static" : ""}_${which}`, snake(member.key))),
           module: info.node.getSourceFile(),
           declaration: decl,
           ...signature2,
-          thisType,
+          thisType: member.static ? void 0 : thisType,
           subst: info.subst
         };
         const inherited = member.base?.[which + "Binding"];
@@ -18584,6 +18644,11 @@ function analyzeSource(source, program, project, { allowPackages = [], compilePa
     const member = memberAt(node);
     if (!member) return void 0;
     if (member.kind === "method") fail2(node, "a method cannot be used as a value; wrap the call in an arrow function");
+    if (member.kind === "accessor" && member.static) {
+      if (!member.get) fail2(node, "reading a property that only has a setter is unsupported");
+      staticReceiver(node.expression, member);
+      return { type: member.getBinding.result, ir: { kind: "call", name: member.getBinding.name, args: [] } };
+    }
     if (member.kind === "accessor") {
       if (!member.get) fail2(node, "reading a property that only has a setter is unsupported");
       const object2 = expression(node.expression, locals);
@@ -18956,7 +19021,7 @@ function analyzeSource(source, program, project, { allowPackages = [], compilePa
     const named2 = stripParens2(receiver);
     const info = (typescript_default.isIdentifier(named2) || typescript_default.isPropertyAccessExpression(named2)) && classBySymbol.get(targetSymbol(named2));
     if (!info) fail2(receiver, "static members must be named through their class (`this` in static methods is unsupported)");
-    if (assigning && info !== member.class) fail2(receiver, "assigning a static field through a subclass is unsupported");
+    if (assigning && info !== member.class && info.statics !== member.class) fail2(receiver, "assigning a static field through a subclass is unsupported");
   }
   function fieldTarget(access, member, locals, assigning = false) {
     if (member.kind === "static") {
@@ -18973,6 +19038,11 @@ function analyzeSource(source, program, project, { allowPackages = [], compilePa
     if (member.kind === "accessor") {
       if (op !== "=") fail2(left, "compound assignment through an accessor is unsupported");
       if (!member.set) fail2(left, "assigning a property that only has a getter is unsupported");
+      if (member.static) {
+        staticReceiver(left.expression, member);
+        const fn2 = member.setBinding;
+        return [{ kind: "expr", value: { kind: "call", name: fn2.name, args: [coerce(value, fn2.params[0], valueNode)] } }];
+      }
       const object = expression(left.expression, locals);
       const fn = dispatch(member, "set");
       return [{ kind: "expr", value: { kind: "call", name: fn.name, args: [object.ir, coerce(value, fn.params[0], valueNode)] } }];
@@ -19872,6 +19942,7 @@ function analyzeSource(source, program, project, { allowPackages = [], compilePa
       if (typescript_default.isClassDeclaration(statement)) {
         const info = classBySymbol.get(checker.getSymbolAtLocation(statement.name));
         if (!info.generic) emitClass(info);
+        else if (info.statics) emitClass(info.statics);
       } else if (typescript_default.isVariableStatement(statement)) {
         for (const declaration of statement.declarationList.declarations) {
           const expression2 = classExpressionOf(declaration);

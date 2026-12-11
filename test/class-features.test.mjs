@@ -256,6 +256,38 @@ export function moduleObjects(): string {
   return \`\${shared.bump()} \${shared.label} \${Registry.main.count} \${Registry.total()} \${Registry.all.length}\`;
 }
 
+// Static accessors, static members shared by every instantiation of a generic class, and a
+// module-level let holding a class expression that nothing assigns again.
+class Config {
+  static #level = 1;
+  static names: string[] = [];
+  static get level(): number { return Config.#level; }
+  static set level(v: number) { Config.#level = Math.max(0, v); Config.names.push('set' + v); }
+  static get summary(): string { return \`\${Config.level}:\${Config.names.join('/')}\`; }
+}
+class SubConfig extends Config {}
+class Tagged<T> {
+  static created = 0;
+  static ids: string[] = [];
+  static readonly kind = 'tagged';
+  static { Tagged.created = 100; }
+  readonly id: number;
+  constructor(readonly value: T) { Tagged.created++; this.id = Tagged.created; Tagged.ids.push(String(this.id)); }
+  static report(): string { return \`\${Tagged.kind}:\${Tagged.created}:\${Tagged.ids.join('|')}\`; }
+  static get total(): number { return Tagged.created; }
+}
+let Shape2 = class { constructor(public x: number) {} twice(): number { return this.x * 2; } };
+class Shape3 extends Shape2 { more(): number { return this.twice() + 1; } }
+export function staticMembers(): string {
+  const before = Config.level;
+  Config.level = 5;
+  Config.level = -2;
+  const a = new Tagged(1);
+  const b = new Tagged('x');
+  return \`\${before} \${Config.level} \${Config.summary} \${SubConfig.level} \${a.id} \${b.id} \${Tagged.report()} \${Tagged.total} \`
+    + \`\${new Shape2(2).twice() + new Shape3(5).more()}\`;
+}
+
 // Class instances passed where an interface of methods is expected, named or not.
 interface Shape { area(): number; name(): string }
 class Square implements Shape {
@@ -317,14 +349,14 @@ test('class features fail closed where they would differ from JavaScript', t => 
     ['class L extends Array<number> {}\nfunction total(xs: number[]): number { return xs.length; }\nexport function f(): number { return total(new L()); }', /expected array<f64>, got class<L>/u],
     ['class P { n = 0; }\nclass R { static a = new P(); static b: P[] = [R.a, new P()]; }\nexport function f(): number { return R.a.n + (R.b[0]?.n ?? 0); }', /shared by two values/u],
     ['class A { m<T>(x: T): T { return x; } }\nclass B extends A { override m<T>(x: T): T { return x; } }\nexport function f(): number { return new B().m(1); }', /a generic method cannot override a method/u],
-    ['class G<T> { static n = 0; constructor(readonly v: T) {} }\nexport function f(): number { return new G(1).v; }', /static members of generic classes are unsupported/u],
     ['class Base { k = 1; }\nclass G<T> extends Base { constructor(readonly v: T) { super(); } }\nfunction make<T>(v: T): G<T> { return new G(v); }\nexport function f(): number { return make(1).k; }', /must be instantiated with concrete types outside generic code/u],
     ['class A { n = 0; set v(x: number) { this.n = x; } }\nclass B extends A { y(): number { return super.v; } }\nexport function f(): number { return new B().y(); }', /the base class defines no getter v/u],
     ['class A { m(): number { return 1; } }\nclass B extends A { y(): number { const g = super.m; return g(); } }\nexport function f(): number { return new B().y(); }', /a method cannot be used as a value/u],
     ['let counter = 0;\nclass A { static n = 0; static { counter++; A.n = counter; } }\nexport function f(): number { return A.n; }', /a static initialization block may only use its class/u],
     ['class A { static #n = 0; static { A.#n = 2; } static get(): number { return A.#n; } }\nexport function f(): number { return A.get(); }', /#private static field of a class with a static block/u],
     ['export function f(): number { const C = class { x = 1; }; return new C().x; }', /class expressions are unsupported/u],
-    ['let C = class { x = 1; };\nexport function f(): number { return new C().x; }', /unsupported module state type/u],
+    ['let C = class { x = 1; };\nexport function f(): number { C = class { x = 2; }; return new C().x; }', /unsupported module state type/u],
+    ['class C { static #v = 1; static get n(): number { return C.#v; } static set n(x: number) { C.#v = x; } }\nexport function f(): number { C.n += 2; return C.n; }', /compound assignment through an accessor is unsupported/u],
   ]) {
     write('entry.ts', source);
     const result = compile();

@@ -14,14 +14,14 @@ A lock is held only while a field is read, written or changed in place: argument
 
 - Fields with initializers, optional, `readonly`, `#private`, `private` and `protected` fields, parameter properties.
 - Constructors, methods, getters and setters, also `#private` ones.
-- Static fields (lazily initialized shared cells) and static methods, also `#private` ones. A static field whose initializer creates objects (`static main = new Registry()`) holds what it has once the modules have loaded (see [Objects made while the modules load](#objects-made-while-the-modules-load)).
+- Static fields (lazily initialized shared cells), static methods and static accessors, also `#private` ones. A static field whose initializer creates objects (`static main = new Registry()`) holds what it has once the modules have loaded (see [Objects made while the modules load](#objects-made-while-the-modules-load)).
 - Static initialization blocks (see [Static blocks](#static-blocks)).
 - Abstract classes and methods; abstract `readonly` properties (an abstract getter: each concrete subclass implements it with `get`; a subclass field of that name fails).
 - `extends` with `super(...)`, `super.method()`, and `super.x` / `super.x = v` of a base class's accessor (called on this object without dispatch, as JavaScript looks it up from the base prototype).
 - Generic classes and generic methods (see [Generic classes](#generic-classes)).
 - Classes extending `Array<T>` (see [Classes extending Array](#classes-extending-array)).
 - Module constants holding objects (`const registry = new Registry()`).
-- Class expressions held by a module-level `const` (`const Point = class { ... }`): the class is named by the constant, and can be extended and tested with `instanceof`.
+- Class expressions held by a module-level `const` (`const Point = class { ... }`), or a `let` that no code assigns again: the class is named by the binding, and can be extended and tested with `instanceof`.
 - Overriding with dynamic dispatch through base-typed handles (closed-world: a dispatcher function tests the object's class, deepest override first).
 - `instanceof` across the hierarchy.
 - Classes imported as types only (`import type { C }`): the class's module is compiled with the program, since its instances' methods and accessors live there.
@@ -39,7 +39,9 @@ Generic methods (`nest<T>(parse: () => T): T`, also static ones) are compiled on
 
 `x instanceof Box` is true for every instantiation of `Box` in `x`'s hierarchy (in JavaScript there is one class `Box`); it tests each of them, so with more than one the operand must be a name or other pure expression.
 
-Fail at conversion: static members of generic classes (JavaScript shares them between instantiations), more than 32 instantiations of one class, and a generic class that belongs to a hierarchy (it extends a class other than `Error`, or another class extends it) instantiated only inside generic code (dispatch is decided as calls are lowered, so every class of a hierarchy must be known before).
+Static members of a generic class (their types cannot name its type parameters) belong to the class, which every instantiation shares as in JavaScript: they are compiled once.
+
+Fail at conversion: more than 32 instantiations of one class, and a generic class that belongs to a hierarchy (it extends a class other than `Error`, or another class extends it) instantiated only inside generic code (dispatch is decided as calls are lowered, so every class of a hierarchy must be known before).
 
 ## Static blocks
 
@@ -108,4 +110,4 @@ Cost: a hierarchy that cannot be part of a cycle has none. For a cyclic one, the
 
 ## Not supported
 
-Class expressions other than a module-level `const`'s, decorators, mixins and `extends` of other values, subclassing built-ins other than `Error` and `Array`, index signatures other than the one numeric signature above, computed member names and other computed member access, static accessors, `accessor` and `declare` fields, overloads, methods used as values, `this` in static methods, `super.field` (a field is the object's own property: `undefined` in JavaScript) and `super.method` as a value, fields redeclared in subclasses (other than `Error`'s `name` and `message`), `return` in constructors, a base constructor using `this` other than for its fields, and methods changing collection parameters in place fail at conversion.
+Class expressions other than one a module-level binding holds, decorators, mixins and `extends` of other values, subclassing built-ins other than `Error` and `Array`, index signatures other than the one numeric signature above, computed member names and other computed member access, abstract static accessors, `accessor` and `declare` fields, overloads, methods used as values, `this` in static methods, `super.field` (a field is the object's own property: `undefined` in JavaScript) and `super.method` as a value, fields redeclared in subclasses (other than `Error`'s `name` and `message`), `return` in constructors, a base constructor using `this` other than for its fields, and methods changing collection parameters in place fail at conversion.

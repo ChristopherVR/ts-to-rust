@@ -54,7 +54,7 @@ Unsupported TypeScript fails at conversion; an unsupported type names the part t
 - Async generators and `for await`; `Promise.allSettled`; `setInterval`, `clearTimeout`, `setImmediate`, `process.nextTick`.
 - Labelled loop control.
 - Default imports or exports, namespace re-export objects, dynamic module loading (`import()`), and cycles of modules that read each other while loading.
-- Decorators, class expressions other than a module-level `const`'s, mixins, subclassing built-ins other than `Error` and `Array`, static members of generic classes.
+- Decorators, class expressions other than one a module-level binding holds (and nothing assigns again), mixins, subclassing built-ins other than `Error` and `Array`.
 - `Date` local time and string conversions.
 - `Math.cbrt`, `Math.imul`, `Math.fround`, `Math.clz32`.
 - Symbol descriptions, `Symbol.for` and well-known symbols.
