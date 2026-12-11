@@ -6,7 +6,7 @@ title: Classes
 
 ## Representation
 
-Instances are objects with JavaScript identity. Every class of one hierarchy has the Rust type of its root, `Root = Handle<RootTsrObject>`, a shared `Arc<RwLock<..>>` handle that is `Send + Sync`. Copying a handle aliases the object (as in JavaScript), so instances can be locals, parameters, results, record fields, array elements and Map values, and `===` compares identity. The object is an enum with one variant per concrete class holding the fields of its whole chain. Methods are module functions taking `this: &Root`.
+Instances are objects with JavaScript identity. Every class of one hierarchy has the Rust type of its root, `Root = Handle<RootTsrObject>`, a shared `Arc<RwLock<..>>` handle that is `Send + Sync`, freed by reference counting and, for objects that can form cycles, by a [cycle collector](#reference-cycles). Copying a handle aliases the object (as in JavaScript), so instances can be locals, parameters, results, record fields, array elements and Map values, and `===` compares identity. The object is an enum with one variant per concrete class holding the fields of its whole chain. Methods are module functions taking `this: &Root`.
 
 A lock is held only while a field is read, written or changed in place: arguments and values are evaluated into temporaries first, so no lock is held across a call and re-entrant methods cannot deadlock.
 
@@ -59,7 +59,19 @@ TypeScript's narrowing of an optional field (`if (this.x !== undefined) use(this
 
 ## Reference cycles
 
-Reference cycles between objects (such as parent pointers) are not collected yet and leak until a cycle collector lands; `Handle::downgrade` is the hook for weak back-references.
+Objects are freed by reference counting when their last handle goes away, and reference cycles (parent pointers, objects that refer to each other through fields, arrays, records, `Map` values or dictionaries) are reclaimed by a cycle collector, as JavaScript's garbage collector would. JavaScript has no finalizers here (`WeakRef` and `FinalizationRegistry` are unsupported), so when an unreachable object is reclaimed cannot be observed.
+
+The compiler decides per hierarchy whether its objects can be part of a cycle: when the fields of its classes can hold, directly or through arrays, optionals, records, dictionaries and `Map` values, a handle of a hierarchy whose fields lead back to it. Only those hierarchies pay for the collector (`const CYCLIC: bool = true` in their `impl Object`), and a collection only follows the fields that can lead back.
+
+The collector is a synchronous trial deletion in the style of Bacon and Rajan, in the `__tsr_object` runtime:
+
+- Dropping a handle of a cyclic hierarchy that is not the object's last makes the object a candidate: it is buffered once, as a weak reference, in a buffer of the current thread.
+- Creating an object of a cyclic hierarchy runs a collection when the buffer holds enough candidates (at least 1024, and at least as many as the objects the previous collection visited, so collection work stays proportional to the program's). `__tsr_object::collect()` runs one at once. One collection runs at a time across threads.
+- A collection finds every object reachable from the candidates through those fields, write-locks them, and counts the references among them. An object is alive when it has more handles than those internal references (a local, a static, a thrown error or another value holds it) or when an alive object reaches it; an object whose lock is held by anyone (another thread, or the current thread in the middle of a field write) counts as alive. The rest is unreachable: its values are dropped under the locks, which frees the cycle.
+
+Handles held only through values the collector does not trace (promises, generators, owned function values, shared cells) keep their objects alive, so a cycle through such a value is not reclaimed. A candidate buffered by a thread is collected by that thread. Debug builds count live objects (`__tsr_object::live_objects()`), which the tests use to check that cycles built in loops are reclaimed.
+
+Cost: a hierarchy that cannot be part of a cycle has none. For a cyclic one, the hot paths (`with`, `with_mut`, cloning) are unchanged, dropping a non-last handle checks a flag, and reclaiming a garbage cycle costs about 0.2 µs per object on top of freeing it.
 
 ## Not supported
 

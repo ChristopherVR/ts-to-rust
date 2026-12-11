@@ -111,7 +111,7 @@ export function empty(): string {
 }
 `, ['--compile-package', 'shapes']);
   // The package's classes are shared handles, like TypeScript classes.
-  assert.match(generated, /Arc<::std::sync::RwLock<T>>/u);
+  assert.match(generated, /pub struct Handle<T: Object>\(Arc<Node<T>>\);/u);
 });
 
 // A package with plain functions, `module.exports = {...}`, an accessor and JavaScript's

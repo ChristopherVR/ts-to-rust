@@ -34,7 +34,7 @@ The generated module is self-contained: the parts of the runtime a program uses 
 
 | Submodule | What it provides | Source |
 |---|---|---|
-| `__tsr_object` | `Handle<T>`, the `Arc<RwLock<T>>` behind class instances | `native/src/emitter/classes.rs` |
+| `__tsr_object` | `Handle<T>`, the `Arc<RwLock<T>>` behind class instances, and their cycle collector | `native/src/object_runtime.rs` |
 | `__tsr_error` | The `Error` value thrown and caught (`name`, `message`, thrown object) | `native/src/emitter/errors.rs` |
 | `__tsr_text_ops` | UTF-16 string operations, `Number(text)` | `native/src/text_ops.rs` |
 | `__tsr_array_ops`, `__tsr_typed_ops`, `__tsr_int_ops` | Array indexing, typed array conversions (ToUint8...), integer operators (ToInt32...) | `native/src/array_ops.rs`, `typed_ops.rs`, `int_ops.rs` |
@@ -69,7 +69,7 @@ TypeScript types decide the Rust representation. The rule throughout: JavaScript
 | `Record<string, T>` | An insertion-ordered dictionary | JavaScript property order. |
 | `Record<string, unknown>`, `unknown`, `object`, `JSON.parse` results | `__tsr_dyn::Value` | A tagged value; arrays and objects are `Arc<RwLock<..>>` handles with JavaScript property order. See [dynamically typed values](language/dynamic-values.md). |
 | `Map<K, V>`, `Set<K>` | `__tsr_map` | Insertion-ordered, SameValueZero keys. |
-| Class instance | `Handle<RootTsrObject>` = `Arc<RwLock<..>>` | JavaScript identity; `===` compares identity. |
+| Class instance | `Handle<RootTsrObject>` = `Arc<RwLock<..>>` | JavaScript identity; `===` compares identity; cycles are collected. |
 | Function-typed parameter | `&mut dyn FnMut(..) -> R` | Borrowed closure. |
 | Stored or returned function value | `Func<dyn Fn(..) -> Result<R, Error> + Send + Sync>`, a newtype over `Arc` | "Owned function value". |
 | `Date` | `Arc<RwLock<f64>>` handle | Identity and a mutable time value. |
@@ -87,7 +87,7 @@ Arrays, records, dictionaries, `Map`s and `Set`s are **values**: a parameter bor
 
 ### Shared cells and owned functions
 
-A closure that outlives the call that created it (stored in a field, returned, or used as a value) is an **owned function value**, an `Arc<dyn Fn(..) -> Result<R, Error> + Send + Sync>` (wrapped in a `Func` newtype). A local such a closure changes, or one assigned after the closure is made, becomes a **shared cell** (`Cell<T>`, an `Arc<Mutex<T>>`) that the function and every closure read and write in place, so `let count = 0; return () => ++count;` keeps counting. Mutable module-level state uses the same idea: a private `static` cell (`LazyLock<Handle<T>>`). See [Functions and closures](language/functions.md) and [Module data and state](language/module-data.md).
+A closure that outlives the call that created it (stored in a field, returned, or used as a value) is an **owned function value**, an `Arc<dyn Fn(..) -> Result<R, Error> + Send + Sync>` (wrapped in a `Func` newtype). A local such a closure changes, or one assigned after the closure is made, becomes a **shared cell** (`Cell<T>`, an `Arc<Mutex<T>>`) that the function and every closure read and write in place, so `let count = 0; return () => ++count;` keeps counting. Mutable module-level state uses the same idea: a private `static` cell (`LazyLock<Static<T>>`, an `RwLock`). See [Functions and closures](language/functions.md) and [Module data and state](language/module-data.md).
 
 ### Errors as `Result`
 

@@ -1,0 +1,449 @@
+/// Class instances, embedded in generated code that uses them (see docs/language/classes.md).
+///
+/// An object has JavaScript reference identity behind an `Arc<RwLock<..>>` handle. Copies of a
+/// handle alias one object. A lock is held only inside `with` / `with_mut`, for a field read,
+/// write or in-place change, never across a call.
+///
+/// Reference counting frees an object when its last handle goes away. Objects that can be part
+/// of a reference cycle (their hierarchy's fields can lead back to the hierarchy: `CYCLIC`) are
+/// also reclaimed by a synchronous trial-deletion collector in the style of Bacon and Rajan:
+///
+/// - Dropping a handle that is not the object's last makes the object a candidate root of a
+///   garbage cycle; it is buffered once (a weak reference in a buffer of the current thread).
+/// - Creating an object of a cyclic class runs a collection once the buffer holds `threshold`
+///   candidates (at least `MIN_THRESHOLD`, and at least as many as the objects the previous
+///   collection visited, so the work stays proportional to the program's). One collection runs
+///   at a time across threads.
+/// - A collection numbers every object reachable from the candidates through traced fields,
+///   write-locks them (`try_write`: an object locked by anyone, including the current thread
+///   in the middle of a field write, is treated as alive), and counts the references among
+///   them. An object is alive when its handle count exceeds those internal references (a
+///   handle is held elsewhere: a local, a static, an untraced value) or when an alive object
+///   reaches it. The rest is garbage: nothing outside reaches it, and while its locks are held
+///   nothing can obtain a handle to it. Its values are dropped under the locks, which drops the
+///   handles among them, and the objects are freed when the collection lets go of them.
+///
+/// JavaScript has no finalizers here, so when a cycle is reclaimed is unobservable; a
+/// collection only frees objects the program can no longer reach.
+pub mod __tsr_object {
+    #![allow(dead_code)]
+
+    use ::std::cell::{Cell, RefCell};
+    use ::std::sync::atomic::{AtomicBool, Ordering};
+    use ::std::sync::{Arc, PoisonError, RwLock, RwLockWriteGuard, TryLockError, Weak};
+    use ::std::vec::Vec;
+
+    /// The object type of one class hierarchy (the enum of its concrete classes).
+    pub trait Object: 'static {
+        /// Whether an object of this type can be part of a reference cycle.
+        const CYCLIC: bool = false;
+
+        /// Passes every handle held by a field that can lead back to this hierarchy.
+        fn trace(&self, _tracer: &mut Tracer) {}
+    }
+
+    /// What a collection does with the handles a traced object holds: number the objects not
+    /// seen yet (discovery), or list the numbers of those in the subgraph (counting).
+    pub struct Tracer {
+        counting: bool,
+        next: u32,
+        found: Vec<Arc<dyn Erased>>,
+        edges: Vec<u32>,
+    }
+
+    impl Tracer {
+        fn visit<T: Object>(&mut self, node: &Arc<Node<T>>) {
+            let mark = node.mark.load(Ordering::Relaxed);
+            if self.counting {
+                if mark != 0 {
+                    self.edges.push(mark - 1);
+                }
+            } else if mark == 0 {
+                self.next += 1;
+                node.mark.store(self.next, Ordering::Relaxed);
+                self.found.push(node.clone());
+            }
+        }
+    }
+
+    struct Node<T> {
+        /// Whether the object is in a candidate buffer.
+        buffered: AtomicBool,
+        /// Its number plus one in the running collection's subgraph, 0 outside one (written
+        /// only by the collection holding `COLLECTING`).
+        mark: ::std::sync::atomic::AtomicU32,
+        /// `None` once a collection has reclaimed the object (nothing can read it then).
+        value: RwLock<Option<T>>,
+    }
+
+    #[cfg(debug_assertions)]
+    static LIVE: ::std::sync::atomic::AtomicUsize = ::std::sync::atomic::AtomicUsize::new(0);
+
+    /// The number of objects not yet freed (debug builds only).
+    #[cfg(debug_assertions)]
+    pub fn live_objects() -> usize {
+        LIVE.load(Ordering::SeqCst)
+    }
+
+    impl<T> Drop for Node<T> {
+        fn drop(&mut self) {
+            #[cfg(debug_assertions)]
+            LIVE.fetch_sub(1, Ordering::SeqCst);
+        }
+    }
+
+    pub struct Handle<T: Object>(Arc<Node<T>>);
+
+    /// Passes an operand evaluated before a lock is taken into the read made under it.
+    pub fn operand<A, R>(value: A, read: impl FnOnce(A) -> R) -> R {
+        read(value)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn reclaimed() -> ! {
+        ::core::panic!("an object reclaimed as unreachable was used")
+    }
+
+    impl<T: Object> Handle<T> {
+        pub fn new(value: T) -> Self {
+            if T::CYCLIC {
+                poll();
+            }
+            #[cfg(debug_assertions)]
+            LIVE.fetch_add(1, Ordering::SeqCst);
+            Self(Arc::new(Node {
+                buffered: AtomicBool::new(false),
+                mark: ::std::sync::atomic::AtomicU32::new(0),
+                value: RwLock::new(Some(value)),
+            }))
+        }
+
+        /// Reads the object under a shared lock released when `read` returns.
+        #[inline]
+        pub fn with<R>(&self, read: impl FnOnce(&T) -> R) -> R {
+            let guard = self.0.value.read().unwrap_or_else(PoisonError::into_inner);
+            match &*guard {
+                Some(value) => read(value),
+                None => reclaimed(),
+            }
+        }
+
+        /// Changes the object under an exclusive lock released when `write` returns.
+        #[inline]
+        pub fn with_mut<R>(&self, write: impl FnOnce(&mut T) -> R) -> R {
+            let mut guard = self.0.value.write().unwrap_or_else(PoisonError::into_inner);
+            match &mut *guard {
+                Some(value) => write(value),
+                None => reclaimed(),
+            }
+        }
+
+        /// JavaScript `===` on objects: the same object.
+        #[inline]
+        pub fn same(&self, other: &Self) -> bool {
+            Arc::ptr_eq(&self.0, &other.0)
+        }
+
+        /// Passes this handle to a collection tracing the object holding it.
+        pub fn trace(&self, tracer: &mut Tracer) {
+            tracer.visit(&self.0);
+        }
+    }
+
+    impl<T: Object> Clone for Handle<T> {
+        #[inline]
+        fn clone(&self) -> Self {
+            Self(Arc::clone(&self.0))
+        }
+    }
+
+    impl<T: Object> Drop for Handle<T> {
+        #[inline]
+        fn drop(&mut self) {
+            // Another handle remains: the object may now only be held by a garbage cycle.
+            if T::CYCLIC
+                && Arc::strong_count(&self.0) > 1
+                && !self.0.buffered.load(Ordering::Relaxed)
+                && !self.0.buffered.swap(true, Ordering::Relaxed)
+            {
+                let weak: Weak<Node<T>> = Arc::downgrade(&self.0);
+                buffer(weak);
+            }
+        }
+    }
+
+    impl<T: Object> PartialEq for Handle<T> {
+        fn eq(&self, other: &Self) -> bool {
+            self.same(other)
+        }
+    }
+
+    impl<T: Object> Eq for Handle<T> {}
+
+    impl<T: Object> ::core::fmt::Debug for Handle<T> {
+        fn fmt(&self, f: &mut ::core::fmt::Formatter<'_>) -> ::core::fmt::Result {
+            write!(f, "[object {:p}]", Arc::as_ptr(&self.0))
+        }
+    }
+
+    /// A static class field: a lazily initialized shared cell.
+    pub struct Static<T>(RwLock<T>);
+
+    impl<T> Static<T> {
+        pub fn new(value: T) -> Self {
+            Self(RwLock::new(value))
+        }
+
+        pub fn with<R>(&self, read: impl FnOnce(&T) -> R) -> R {
+            read(&self.0.read().unwrap_or_else(PoisonError::into_inner))
+        }
+
+        pub fn with_mut<R>(&self, write: impl FnOnce(&mut T) -> R) -> R {
+            write(&mut self.0.write().unwrap_or_else(PoisonError::into_inner))
+        }
+    }
+
+    /// An object seen by the collector, whatever its class.
+    trait Erased {
+        fn unbuffer(&self);
+        /// Marks it as buffered for good: it is being reclaimed.
+        fn retire(&self);
+        fn mark(&self) -> u32;
+        /// Numbers it (discovery) or clears its number.
+        fn number(&self, mark: u32);
+        fn try_read_trace(&self, tracer: &mut Tracer);
+        fn try_lock(&self) -> Option<Box<dyn Locked + '_>>;
+    }
+
+    /// An object write-locked by the collector.
+    trait Locked {
+        fn trace(&self, tracer: &mut Tracer);
+        /// Drops the value of an unreachable object.
+        fn clear(&mut self);
+    }
+
+    impl<T: Object> Erased for Node<T> {
+        fn unbuffer(&self) {
+            self.buffered.store(false, Ordering::Relaxed);
+        }
+
+        fn retire(&self) {
+            self.buffered.store(true, Ordering::Relaxed);
+        }
+
+        fn mark(&self) -> u32 {
+            self.mark.load(Ordering::Relaxed)
+        }
+
+        fn number(&self, mark: u32) {
+            self.mark.store(mark, Ordering::Relaxed);
+        }
+
+        fn try_read_trace(&self, tracer: &mut Tracer) {
+            let guard = match self.value.try_read() {
+                Ok(guard) => guard,
+                Err(TryLockError::Poisoned(poisoned)) => poisoned.into_inner(),
+                Err(TryLockError::WouldBlock) => return,
+            };
+            if let Some(value) = &*guard {
+                value.trace(tracer);
+            }
+        }
+
+        fn try_lock(&self) -> Option<Box<dyn Locked + '_>> {
+            match self.value.try_write() {
+                Ok(guard) => Some(Box::new(guard)),
+                Err(TryLockError::Poisoned(poisoned)) => Some(Box::new(poisoned.into_inner())),
+                Err(TryLockError::WouldBlock) => None,
+            }
+        }
+    }
+
+    impl<T: Object> Locked for RwLockWriteGuard<'_, Option<T>> {
+        fn trace(&self, tracer: &mut Tracer) {
+            if let Some(value) = &**self {
+                value.trace(tracer);
+            }
+        }
+
+        fn clear(&mut self) {
+            drop((**self).take());
+        }
+    }
+
+    /// Fewest buffered candidates that start a collection.
+    const MIN_THRESHOLD: usize = 1024;
+
+    /// Held by the one collection running at a time (of any thread).
+    static COLLECTING: ::std::sync::Mutex<()> = ::std::sync::Mutex::new(());
+
+    struct Collector {
+        roots: RefCell<Vec<Weak<dyn Erased>>>,
+        threshold: Cell<usize>,
+    }
+
+    impl Drop for Collector {
+        // A thread ending: its candidates are collected now. Handles dropped meanwhile cannot
+        // be buffered any more; their objects are left unbuffered for other threads.
+        fn drop(&mut self) {
+            let roots = ::core::mem::take(self.roots.get_mut());
+            if !roots.is_empty() {
+                let _running = COLLECTING.lock().unwrap_or_else(PoisonError::into_inner);
+                scan(roots);
+            }
+        }
+    }
+
+    ::std::thread_local! {
+        static COLLECTOR: Collector = const {
+            Collector {
+                roots: RefCell::new(Vec::new()),
+                threshold: Cell::new(MIN_THRESHOLD),
+            }
+        };
+    }
+
+    fn buffer(node: Weak<dyn Erased>) {
+        let refused = COLLECTOR
+            .try_with(|collector| match collector.roots.try_borrow_mut() {
+                Ok(mut roots) => {
+                    roots.push(node);
+                    None
+                }
+                Err(_) => Some(node),
+            })
+            .unwrap_or(None);
+        if let Some(node) = refused.and_then(|node| node.upgrade()) {
+            node.unbuffer();
+        }
+    }
+
+    /// Collects the garbage cycles among the buffered candidates of this thread now, waiting
+    /// for a collection another thread is running.
+    pub fn collect() {
+        let _ = COLLECTOR.try_with(|collector| {
+            let running = COLLECTING.lock().unwrap_or_else(PoisonError::into_inner);
+            run(collector, running);
+        });
+    }
+
+    #[inline]
+    fn poll() {
+        let _ = COLLECTOR.try_with(|collector| {
+            if collector.roots.borrow().len() >= collector.threshold.get() {
+                // Another thread is collecting: keep the candidates for a later poll.
+                let running = match COLLECTING.try_lock() {
+                    Ok(running) => running,
+                    Err(::std::sync::TryLockError::Poisoned(poisoned)) => poisoned.into_inner(),
+                    Err(::std::sync::TryLockError::WouldBlock) => return,
+                };
+                run(collector, running);
+            }
+        });
+    }
+
+    fn run(collector: &Collector, running: ::std::sync::MutexGuard<'_, ()>) {
+        let roots = ::core::mem::take(&mut *collector.roots.borrow_mut());
+        // Clearing garbage drops handles, which may buffer new candidates (objects outside
+        // it) for the next collection.
+        let visited = scan(roots);
+        drop(running);
+        collector.threshold.set(visited.max(MIN_THRESHOLD));
+    }
+
+    /// Trial deletion over the objects reachable from `roots`, freeing the unreachable ones.
+    /// Returns how many objects it visited.
+    fn scan(roots: Vec<Weak<dyn Erased>>) -> usize {
+        // Discover the subgraph: every object reachable from a candidate through traced
+        // fields, numbered in `nodes` order (its mark is its index plus one), each held once by
+        // `nodes`.
+        let mut nodes: Vec<Arc<dyn Erased>> = Vec::with_capacity(roots.len());
+        for root in roots {
+            if let Some(node) = root.upgrade() {
+                node.unbuffer();
+                if node.mark() == 0 {
+                    nodes.push(node);
+                    node_number(&nodes);
+                }
+            }
+        }
+        let mut tracer = Tracer {
+            counting: false,
+            next: nodes.len() as u32,
+            found: Vec::new(),
+            edges: Vec::new(),
+        };
+        let mut next = 0;
+        while next < nodes.len() {
+            nodes[next].try_read_trace(&mut tracer);
+            next += 1;
+            nodes.append(&mut tracer.found);
+        }
+        // Lock every object, then count the references among them. From here until the
+        // garbage is cleared, no object of the subgraph can change its fields, and a handle
+        // to an object whose every reference is internal cannot be obtained (only cloned from
+        // another handle to it, or read from a field holding it).
+        let mut locked: Vec<Option<Box<dyn Locked + '_>>> =
+            nodes.iter().map(|node| node.try_lock()).collect();
+        tracer.counting = true;
+        let mut internal = vec![0u32; nodes.len()];
+        let mut starts = Vec::with_capacity(nodes.len() + 1);
+        for guard in &locked {
+            starts.push(tracer.edges.len());
+            if let Some(guard) = guard {
+                let from = tracer.edges.len();
+                guard.trace(&mut tracer);
+                for &to in &tracer.edges[from..] {
+                    internal[to as usize] += 1;
+                }
+            }
+        }
+        starts.push(tracer.edges.len());
+        // Alive: an object the collector could not lock, one with a handle held from outside
+        // the subgraph (`nodes` holds one handle to each), and everything those reach.
+        let mut alive = vec![false; nodes.len()];
+        let mut pending = Vec::new();
+        for (position, node) in nodes.iter().enumerate() {
+            if locked[position].is_none()
+                || Arc::strong_count(node) - 1 > internal[position] as usize
+            {
+                alive[position] = true;
+                pending.push(position);
+            }
+        }
+        while let Some(position) = pending.pop() {
+            for &to in &tracer.edges[starts[position]..starts[position + 1]] {
+                if !alive[to as usize] {
+                    alive[to as usize] = true;
+                    pending.push(to as usize);
+                }
+            }
+        }
+        // The garbage: marked as buffered (dropping handles to it buffers nothing), then its
+        // values dropped, which drops the handles among them and those to objects outside.
+        // `nodes` still holds every object, so none is freed while its lock is held.
+        for (position, node) in nodes.iter().enumerate() {
+            if !alive[position] {
+                node.retire();
+            }
+        }
+        for (position, guard) in locked.iter_mut().enumerate() {
+            if let (false, Some(guard)) = (alive[position], guard) {
+                guard.clear();
+            }
+        }
+        drop(locked);
+        for node in &nodes {
+            node.number(0);
+        }
+        nodes.len()
+    }
+
+    /// Numbers the object just pushed to `nodes`.
+    fn node_number(nodes: &[Arc<dyn Erased>]) {
+        if let Some(node) = nodes.last() {
+            node.number(nodes.len() as u32);
+        }
+    }
+}

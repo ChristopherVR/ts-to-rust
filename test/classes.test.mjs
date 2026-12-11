@@ -293,7 +293,7 @@ test('classes match JavaScript: shared handles, dispatch, statics and errors', a
   const lines = names.map(name => outcome(js[name]));
   success(compile());
   const generated = readFileSync(join(root, 'generated.rs'), 'utf8');
-  assert.match(generated, /Arc<::std::sync::RwLock<T>>/u);
+  assert.match(generated, /pub struct Handle<T: Object>\(Arc<Node<T>>\);/u);
   write('main.rs', [
     '#[allow(dead_code, unused_imports)]',
     'mod generated;',

@@ -218,8 +218,9 @@ impl<'m> Emitter<'m> {
                 self.check_type(field.ty, &mut Vec::new())?;
             }
         }
+        let cycles = self.cycle_groups(&roots);
         let mut text = String::new();
-        for root in roots {
+        for root in roots.iter().copied() {
             let object = format!("{root}TsrObject");
             writeln!(
                 text,
@@ -308,12 +309,197 @@ impl<'m> Emitter<'m> {
                 )
                 .expect("writing to a String");
             }
+            text.push_str(&self.object_impl(root, &variants, &cycles));
         }
         self.output.borrow_mut().push_str(&text);
         Ok(())
     }
 
-    /// `static NAME: LazyLock<Handle<T>>` for a static class field.
+    /// The class hierarchies each hierarchy's fields can reach, directly or through arrays,
+    /// optionals, records, dictionaries and Map values: for each hierarchy that can be part of
+    /// a reference cycle, the hierarchies on a cycle with it (its strongly connected component).
+    fn cycle_groups(&self, roots: &[&str]) -> HashMap<String, HashSet<String>> {
+        let mut direct: HashMap<&str, HashSet<String>> = HashMap::new();
+        for name in &self.class_order {
+            let info = &self.classes[name];
+            let reached = direct.entry(info.root.as_str()).or_default();
+            for (field, _) in &info.chain {
+                self.handle_roots(field.ty, reached, &mut Vec::new());
+            }
+        }
+        let closure = |from: &str| {
+            let mut seen: HashSet<String> = HashSet::new();
+            let mut pending: Vec<String> = direct
+                .get(from)
+                .map(|set| set.iter().cloned().collect())
+                .unwrap_or_default();
+            while let Some(next) = pending.pop() {
+                if seen.insert(next.clone())
+                    && let Some(more) = direct.get(next.as_str())
+                {
+                    pending.extend(more.iter().cloned());
+                }
+            }
+            seen
+        };
+        let reach: HashMap<&str, HashSet<String>> =
+            roots.iter().map(|root| (*root, closure(root))).collect();
+        let mut groups = HashMap::new();
+        for root in roots {
+            if !reach[root].contains(*root) {
+                continue;
+            }
+            let group = reach[root]
+                .iter()
+                .filter(|other| {
+                    reach
+                        .get(other.as_str())
+                        .is_some_and(|back| back.contains(*root))
+                })
+                .cloned()
+                .collect();
+            groups.insert((*root).to_owned(), group);
+        }
+        groups
+    }
+
+    /// The roots of the class handles a value of type `ty` can hold.
+    fn handle_roots(&self, ty: Scalar, out: &mut HashSet<String>, records: &mut Vec<String>) {
+        if let Some(root) = ty.class_name() {
+            out.insert(root);
+        } else if let Some(inner) = ty
+            .defined()
+            .or_else(|| ty.element())
+            .or_else(|| ty.dict_value())
+            .or_else(|| ty.map_value())
+        {
+            self.handle_roots(inner, out, records);
+        } else if let Some(name) = ty.record_name()
+            && !records.contains(&name)
+            && let Some(fields) = self.records.get(name.as_str())
+        {
+            records.push(name);
+            for (field, _) in fields {
+                self.handle_roots(field.ty, out, records);
+            }
+            records.pop();
+        }
+    }
+
+    /// Statements (lines) passing every handle a value (a place or reference) holds into the
+    /// hierarchies of `group` to `__tsr_tracer`, or None when it holds none.
+    fn trace_value(
+        &self,
+        ty: Scalar,
+        value: &str,
+        group: &HashSet<String>,
+        records: &mut Vec<String>,
+        depth: usize,
+    ) -> Option<Vec<String>> {
+        let binding = format!("__tsr_v{depth}");
+        let block = |head: String, body: Vec<String>| {
+            let mut lines = vec![format!("{head} {{")];
+            lines.extend(body.into_iter().map(|line| format!("    {line}")));
+            lines.push("}".to_owned());
+            lines
+        };
+        if let Some(root) = ty.class_name() {
+            return group
+                .contains(&root)
+                .then(|| vec![format!("{value}.trace(__tsr_tracer);")]);
+        }
+        if let Some(mut inner) = ty.defined() {
+            // `T | null | undefined` is matched in one pattern.
+            let mut pattern = format!("Some({binding})");
+            while let Some(deeper) = inner.defined() {
+                pattern = format!("Some({pattern})");
+                inner = deeper;
+            }
+            let body = self.trace_value(inner, &binding, group, records, depth + 1)?;
+            return Some(block(format!("if let {pattern} = {value}.as_ref()"), body));
+        }
+        for (inner, iterate) in [
+            (ty.element(), "iter"),
+            (ty.map_value(), "values"),
+            (ty.dict_value(), "each"),
+        ] {
+            if let Some(inner) = inner {
+                let body = self.trace_value(inner, &binding, group, records, depth + 1)?;
+                if iterate == "each" {
+                    self.require_helpers(&["dict_each"]);
+                }
+                return Some(block(format!("for {binding} in {value}.{iterate}()"), body));
+            }
+        }
+        let name = ty.record_name()?;
+        if records.contains(&name) {
+            // A record holding itself (through an array): its deeper handles stay untraced,
+            // which only keeps their objects alive.
+            return None;
+        }
+        let fields = self.records.get(name.as_str())?;
+        records.push(name);
+        let lines: Vec<String> = fields
+            .iter()
+            .filter_map(|(field, emitted)| {
+                self.trace_value(
+                    field.ty,
+                    &format!("{value}.{emitted}"),
+                    group,
+                    records,
+                    depth,
+                )
+            })
+            .flatten()
+            .collect();
+        records.pop();
+        (!lines.is_empty()).then_some(lines)
+    }
+
+    /// `impl Object for RootTsrObject`: whether the hierarchy can be part of a cycle, and how a
+    /// collection finds the handles of its fields that can lead back to it.
+    fn object_impl(
+        &self,
+        root: &str,
+        variants: &[&'m str],
+        cycles: &HashMap<String, HashSet<String>>,
+    ) -> String {
+        let object = format!("{root}TsrObject");
+        let Some(group) = cycles.get(root) else {
+            return format!("\nimpl self::__tsr_object::Object for {object} {{}}\n");
+        };
+        let mut arms = Vec::new();
+        for variant in variants {
+            let mut bindings = Vec::new();
+            let mut body = Vec::new();
+            for (index, (field, emitted)) in self.classes[variant].chain.iter().enumerate() {
+                let local = format!("__tsr_f{index}");
+                if let Some(lines) = self.trace_value(field.ty, &local, group, &mut Vec::new(), 0) {
+                    bindings.push(format!("{emitted}: {local}"));
+                    body.extend(lines);
+                }
+            }
+            if !body.is_empty() {
+                let body: String = body
+                    .iter()
+                    .map(|line| format!("                {line}\n"))
+                    .collect();
+                arms.push(format!(
+                    "            Self::{variant} {{ {}, .. }} => {{\n{body}            }}",
+                    bindings.join(", "),
+                ));
+            }
+        }
+        if arms.len() < variants.len() {
+            arms.push("            _ => {}".to_owned());
+        }
+        format!(
+            "\nimpl self::__tsr_object::Object for {object} {{\n    const CYCLIC: bool = true;\n\n    fn trace(&self, __tsr_tracer: &mut self::__tsr_object::Tracer) {{\n        match self {{\n{}\n        }}\n    }}\n}}\n",
+            arms.join("\n")
+        )
+    }
+
+    /// `static NAME: LazyLock<Static<T>>` for a static class field.
     pub(super) fn static_item(
         &self,
         name: &str,
@@ -332,7 +518,7 @@ impl<'m> Emitter<'m> {
         let emitted = &self.emitted_globals[name];
         writeln!(
             self.output.borrow_mut(),
-            "\n{}static {emitted}: ::std::sync::LazyLock<self::__tsr_object::Handle<{ty}>> = ::std::sync::LazyLock::new(|| self::__tsr_object::Handle::new({value}));",
+            "\n{}static {emitted}: ::std::sync::LazyLock<self::__tsr_object::Static<{ty}>> = ::std::sync::LazyLock::new(|| self::__tsr_object::Static::new({value}));",
             super::visibility(exported)
         )
         .expect("writing to a String cannot fail");
@@ -854,66 +1040,4 @@ fn wrap_prelude(prelude: &[String], value: String) -> String {
 }
 
 /// The runtime of shared objects.
-pub(super) const OBJECT_MODULE: &str = r#"
-pub mod __tsr_object {
-    //! Class instances: objects with JavaScript reference identity behind `Arc<RwLock<..>>`
-    //! handles (`Send + Sync`). Copies of a handle alias one object. A lock is held only inside
-    //! `with` / `with_mut`, for a field read, write or in-place change, never across a call.
-    //! Reference cycles between objects are not collected yet: they leak.
-    #![allow(dead_code)]
-
-    pub struct Handle<T>(::std::sync::Arc<::std::sync::RwLock<T>>);
-
-    /// Passes an operand evaluated before a lock is taken into the read made under it.
-    pub fn operand<A, R>(value: A, read: impl FnOnce(A) -> R) -> R {
-        read(value)
-    }
-
-    impl<T> Handle<T> {
-        pub fn new(value: T) -> Self {
-            Self(::std::sync::Arc::new(::std::sync::RwLock::new(value)))
-        }
-
-        /// Reads the object under a shared lock released when `read` returns.
-        pub fn with<R>(&self, read: impl FnOnce(&T) -> R) -> R {
-            read(&self.0.read().unwrap_or_else(::std::sync::PoisonError::into_inner))
-        }
-
-        /// Changes the object under an exclusive lock released when `write` returns.
-        pub fn with_mut<R>(&self, write: impl FnOnce(&mut T) -> R) -> R {
-            write(&mut self.0.write().unwrap_or_else(::std::sync::PoisonError::into_inner))
-        }
-
-        /// JavaScript `===` on objects: the same object.
-        pub fn same(&self, other: &Self) -> bool {
-            ::std::sync::Arc::ptr_eq(&self.0, &other.0)
-        }
-
-        /// A reference that does not keep the object alive: the hook for back-pointers once a
-        /// cycle collector lands.
-        pub fn downgrade(&self) -> ::std::sync::Weak<::std::sync::RwLock<T>> {
-            ::std::sync::Arc::downgrade(&self.0)
-        }
-    }
-
-    impl<T> ::core::clone::Clone for Handle<T> {
-        fn clone(&self) -> Self {
-            Self(::std::sync::Arc::clone(&self.0))
-        }
-    }
-
-    impl<T> ::core::cmp::PartialEq for Handle<T> {
-        fn eq(&self, other: &Self) -> bool {
-            self.same(other)
-        }
-    }
-
-    impl<T> ::core::cmp::Eq for Handle<T> {}
-
-    impl<T> ::core::fmt::Debug for Handle<T> {
-        fn fmt(&self, f: &mut ::core::fmt::Formatter<'_>) -> ::core::fmt::Result {
-            write!(f, "[object {:p}]", ::std::sync::Arc::as_ptr(&self.0))
-        }
-    }
-}
-"#;
+pub(super) const OBJECT_MODULE: &str = include_str!("../object_runtime.rs");

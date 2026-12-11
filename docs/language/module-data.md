@@ -31,7 +31,7 @@ The compile-time context is a determinism measure, not a security boundary (Node
 
 ## Mutable module state
 
-JavaScript module state is one shared global, so a module-level `let` of a number, boolean, string, record, class handle or optional of these, and a `const` typed array (`const W = new Uint32Array(80)`) that function code writes into, lower to a private `static` cell (`LazyLock<Handle<T>>`, the `Send + Sync` handle of class instances).
+JavaScript module state is one shared global, so a module-level `let` of a number, boolean, string, record, class handle or optional of these, and a `const` typed array (`const W = new Uint32Array(80)`) that function code writes into, lower to a private `static` cell (`LazyLock<Static<T>>`, a `Send + Sync` `RwLock` cell of the class runtime).
 
 As with object fields, a lock is held only while one value is read or written: operands, indexes and values are evaluated into temporaries first, so no lock is held across a call or across another access to the same state, and re-entrant code cannot deadlock (`count = count + reset()` reads the old value first, as JavaScript does).
 

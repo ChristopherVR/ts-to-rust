@@ -15,7 +15,7 @@ The compiler's contract is that a converted program behaves as it does in Node.j
 | Arrays, tuples, records, dictionaries, `Map`, `Set` | Supported as values; observable aliasing is rejected; no `WeakMap`/`WeakSet` |
 | `Uint8Array`/`Uint32Array`/`Int32Array`, `DataView`, `TextEncoder`/`TextDecoder` | Supported (no shared `ArrayBuffer`s, no streaming decode) |
 | Functions, closures, owned function values, generics, rest parameters | Supported |
-| Classes, inheritance, accessors, `Error` subclasses | Supported (no generic classes, decorators or mixins; reference cycles leak for now) |
+| Classes, inheritance, accessors, `Error` subclasses | Supported (no generic classes, decorators or mixins); reference cycles are collected |
 | `throw`, `try`/`catch`/`finally` | Supported |
 | `async`/`await`, promises, `setTimeout`, `setInterval`, `queueMicrotask` | Supported with Node's job order (no async generators, `for await`) |
 | `Date` | UTC semantics and ISO parsing; local time fails at conversion |
@@ -40,7 +40,7 @@ These are known, documented differences. Each is either unobservable to a well-t
 | `Math.random` | V8's xorshift128+ with a random seed | The same generator with its own random seed; sequences differ, as between Node runs | [Numbers](language/numbers.md#math) |
 | `**`, `Math.pow` | The C library's `pow` | The C library's `pow`; last-bit results can differ between platforms, in V8 as in compiled code | [Exponentiation](language/numbers.md#exponentiation) |
 | Timers | Real time | A virtual clock: programs never sleep, order is the same | [Async](language/async.md#timers) |
-| Reference cycles | Collected by the GC | Leak until a cycle collector lands | [Classes](language/classes.md#reference-cycles) |
+| Reference cycles through promises, generators or function values | Collected by the GC | Leak (cycles through fields, arrays, records, dictionaries and `Map` values are collected) | [Classes](language/classes.md#reference-cycles) |
 | Writing NaN with `setFloat32`/`setFloat64` | Writes V8's NaN payload | Panics | [Bytes](language/bytes.md#dataview) |
 | Dates in local time | Use the host time zone | Fail at conversion; parsing a local date-time string panics | [Dates](language/dates.md#local-time) |
 | Unhandled rejections | Print and exit | Panic with `Uncaught (in promise) <error>` | [Async](language/async.md#unhandled-rejections-and-uncaught-errors) |

@@ -532,6 +532,7 @@ impl<'m> Emitter<'m> {
             if emitter.uses_global_name("__tsr_object") {
                 return invalid("module binding conflicts with the object helper");
             }
+            emitter.output.borrow_mut().push('\n');
             emitter.output.borrow_mut().push_str(classes::OBJECT_MODULE);
         }
         // The interop runtime shares the event loop's job queue (and runs timers on it).

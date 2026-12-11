@@ -137,6 +137,13 @@ pub mod __tsr_dict {
         }
 
         // @end-helper
+        // @helper dict_each
+        /// The values by reference, in storage order (a cycle collection's trace).
+        pub fn each(&self) -> impl Iterator<Item = &T> {
+            self.entries.iter().map(|(_, value)| value)
+        }
+
+        // @end-helper
         // @helper dict_values
         pub fn values(&self) -> Vec<T> {
             self.ordered()

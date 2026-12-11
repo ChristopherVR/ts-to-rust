@@ -1,0 +1,177 @@
+import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { createRequire } from 'node:module';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { test } from 'node:test';
+import { build } from 'esbuild';
+
+const cli = fileURLToPath(new URL('../bin/ts-to-rust.mjs', import.meta.url));
+const require = createRequire(import.meta.url);
+const TSCONFIG = JSON.stringify({ compilerOptions: { strict: true, noUncheckedIndexedAccess: true,
+  exactOptionalPropertyTypes: true, target: 'ES2022', module: 'ESNext', moduleResolution: 'Bundler' }, include: ['*.ts'] });
+
+// Objects that form reference cycles in loops: parent pointers, cycles through records, Map
+// values and dictionaries, cycles between two hierarchies, and a cycle a static keeps alive.
+const SOURCE = `
+export class Tree {
+  children: Tree[] = [];
+  parent: Tree | undefined;
+  constructor(readonly label: string) {}
+  add(label: string): Tree {
+    const child = new Tree(label);
+    child.parent = this;
+    this.children.push(child);
+    return child;
+  }
+  path(): string { return this.parent ? this.parent.path() + '/' + this.label : this.label; }
+}
+interface Edge { to: Peer; weight: number }
+class Peer {
+  edges: Edge[] = [];
+  byName = new Map<string, Peer>();
+  named: Record<string, Peer> = {};
+  constructor(readonly id: number) {}
+}
+class Owner { pet: Pet | undefined; constructor(readonly name: string) {} }
+class Pet { owner: Owner; constructor(owner: Owner) { this.owner = owner; owner.pet = this; } }
+class Leaf { n = 1; }
+class Registry { static kept: Tree | undefined; }
+
+export function trees(n: number): number {
+  let total = 0;
+  for (let i = 0; i < n; i++) {
+    const root = new Tree('r' + i);
+    root.add('a').add('b');
+    root.add('c');
+    total += root.children.length;
+  }
+  return total;
+}
+export function peers(n: number): number {
+  let total = 0;
+  for (let i = 0; i < n; i++) {
+    const a = new Peer(i);
+    const b = new Peer(i + 1);
+    a.edges.push({ to: b, weight: 1 });
+    b.byName.set('a', a);
+    b.named['self'] = b;
+    total += a.edges.length;
+  }
+  return total;
+}
+export function pets(n: number): number {
+  let total = 0;
+  for (let i = 0; i < n; i++) {
+    const pet = new Pet(new Owner('o' + i));
+    total += pet.owner.pet === pet ? 1 : 0;
+  }
+  return total;
+}
+export function leaves(n: number): number {
+  let total = 0;
+  for (let i = 0; i < n; i++) total += new Leaf().n;
+  return total;
+}
+// A cycle reachable from a static and one held by the caller survive every collection.
+export function keep(): Tree {
+  const root = new Tree('kept');
+  root.add('child').add('grandchild');
+  Registry.kept = root;
+  const other = new Tree('held');
+  other.add('x');
+  return other;
+}
+export function kept(): string {
+  const root = Registry.kept;
+  return root ? root.children[0]!.children[0]!.path() : 'gone';
+}
+export function forget(): void { Registry.kept = undefined; }
+export function chain(): Tree {
+  const root = new Tree('t');
+  root.add('u').add('v');
+  return root.children[0]!.children[0]!;
+}
+`;
+
+const MAIN = `
+#[allow(dead_code, unused_imports)]
+mod generated;
+use generated::__tsr_object::{collect, live_objects};
+
+fn show(text: Vec<u16>) -> String { String::from_utf16(&text).unwrap() }
+
+fn main() {
+    let base = live_objects();
+    println!("{}", generated::trees(5000.0));
+    println!("{}", generated::peers(5000.0));
+    println!("{}", generated::pets(5000.0));
+    println!("{}", generated::leaves(5000.0));
+    // Collections ran while the loops allocated: far fewer objects than were created remain.
+    assert!(live_objects() - base < 3000, "live {}", live_objects() - base);
+    collect();
+    assert_eq!(live_objects(), base, "every cycle is reclaimed");
+
+    // A cycle held from outside survives, and stays usable.
+    let held = generated::keep();
+    for _ in 0..3 { generated::trees(2000.0); collect(); }
+    println!("{}", show(generated::kept()));
+    println!("{}", show(generated::tree_path(&held.clone())));
+    // The deepest node of a chain keeps the whole chain alive through its parent pointers.
+    let leaf = generated::chain();
+    generated::trees(2000.0);
+    collect();
+    println!("{}", show(generated::tree_path(&leaf)));
+    drop(leaf);
+    drop(held);
+    generated::forget();
+    collect();
+    assert_eq!(live_objects(), base, "released cycles are reclaimed");
+
+    // Handles are Send + Sync: cycles built and dropped on other threads are reclaimed there,
+    // and a cycle created on one thread and dropped on another is reclaimed by whichever thread
+    // buffered it as a candidate.
+    let threads: Vec<_> = (0..4)
+        .map(|_| std::thread::spawn(|| { generated::trees(3000.0); generated::pets(3000.0); collect(); }))
+        .collect();
+    for thread in threads { thread.join().unwrap(); }
+    let sent = generated::chain();
+    std::thread::spawn(move || { drop(sent); collect(); }).join().unwrap();
+    collect();
+    assert_eq!(live_objects(), base, "cycles of other threads are reclaimed");
+    println!("ok");
+}
+`;
+
+test('reference cycles between objects are reclaimed without changing results', async t => {
+  const root = mkdtempSync(join(tmpdir(), 'ts-rust-cycles-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const run = (command, args) => {
+    const result = spawnSync(command, args, { cwd: root, encoding: 'utf8', timeout: 240_000, windowsHide: true });
+    assert.ifError(result.error);
+    assert.equal(result.status, 0, result.stderr || result.stdout);
+    return result.stdout.trim();
+  };
+  writeFileSync(join(root, 'tsconfig.json'), TSCONFIG);
+  writeFileSync(join(root, 'entry.ts'), SOURCE);
+  await build({ absWorkingDir: root, entryPoints: ['entry.ts'], outfile: 'bundle.cjs',
+    bundle: true, platform: 'node', format: 'cjs', logLevel: 'silent' });
+  const js = require(join(root, 'bundle.cjs'));
+  const expected = [js.trees(5000), js.peers(5000), js.pets(5000), js.leaves(5000)].map(String);
+  const held = js.keep();
+  expected.push(js.kept(), held.path(), js.chain().path(), 'ok');
+  const emitter = process.env.TS_TO_RUST_TEST_EMITTER;
+  run(process.execPath, [cli, '--project', 'tsconfig.json', '--input', 'entry.ts', '--output', 'generated.rs',
+    ...(emitter ? ['--emitter', emitter] : [])]);
+  const generated = readFileSync(join(root, 'generated.rs'), 'utf8');
+  // Only hierarchies that can be part of a cycle are traced.
+  assert.match(generated, /impl self::__tsr_object::Object for TreeTsrObject \{\n {4}const CYCLIC: bool = true;/u);
+  assert.match(generated, /impl self::__tsr_object::Object for LeafTsrObject \{\}/u);
+  writeFileSync(join(root, 'main.rs'), MAIN);
+  const executable = join(root, process.platform === 'win32' ? 'main.exe' : 'main');
+  // Debug assertions on: the live-object counter is compiled in.
+  run('clippy-driver', ['--edition=2024', '-Dwarnings', '-Cdebug-assertions=on', 'main.rs', '-o', executable]);
+  assert.deepEqual(run(executable, []).split(/\r?\n/u), expected);
+});
