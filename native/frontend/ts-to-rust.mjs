@@ -10944,7 +10944,8 @@ function createInterop(names, env) {
       }
       const asyncArrow = (typescript_default.isArrowFunction(bare) || typescript_default.isFunctionExpression(bare)) && bare.modifiers?.some((modifier) => modifier.kind === K7.AsyncKeyword);
       const declaredCallback = asyncArrow && describe(declared, arg, where, true);
-      const value = asyncArrow ? env.asyncClosure(bare, locals, declaredCallback.scalar) : env.expression(arg, locals);
+      const ownParameters = !asyncArrow && (typescript_default.isArrowFunction(bare) || typescript_default.isFunctionExpression(bare)) && restCallback(declared);
+      const value = asyncArrow ? env.asyncClosure(bare, locals, declaredCallback.scalar) : ownParameters ? env.closure(bare, locals, env.valueType(checker.getTypeAtLocation(bare))) : env.expression(arg, locals);
       const described = declaredCallback || boundaryOf(declared, actual, value, arg, where);
       if (described.scalar === "void") fail3(arg, `parameter ${position + 1} of ${label} is void`);
       if (described.scalar.startsWith("fn<")) {
@@ -10971,9 +10972,10 @@ function createInterop(names, env) {
     const parts = type.isUnion() ? type.types.filter((part) => !(part.flags & (F2.Null | F2.Undefined))) : [type];
     return parts.length === 1 && parts[0] !== type ? isDynamic(parts[0]) : Boolean(type.flags & F2.Object) && !checker.getPropertiesOfType(type).length && !type.getCallSignatures().length && !type.getConstructSignatures().length && !checker.getIndexInfosOfType(type).length;
   }
+  const restCallback = (type) => type.getCallSignatures().length === 1 && Boolean(type.getCallSignatures()[0].declaration?.parameters?.some((param) => param.dotDotDotToken));
   function boundaryOf(declared, actual, value, node, where) {
     if (!isDynamic(declared)) {
-      if (value.type.startsWith("fn<") && declared.getCallSignatures().length === 1 && declared.getCallSignatures()[0].declaration?.parameters?.some((param) => param.dotDotDotToken)) {
+      if (value.type.startsWith("fn<") && restCallback(declared)) {
         return describe(actual, node, where, true);
       }
       const described = declared.isUnion() ? attempt(() => describe(declared, node, where, true)) : describe(declared, node, where, true);
@@ -17078,6 +17080,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     checkClosureArguments: (node, args, locals) => checkClosureArguments(node, args, locals),
     recordFields: (name) => recordList.find((record) => record.name === name).fields,
     ownedFunction: (value, type, node) => ownedFunction(value, type, node),
+    closure: (node, locals, type) => closureExpression(node, locals, type),
     asyncClosure: (node, locals, type) => closureExpression(node, locals, type, true)
   });
   const host = createHost({

@@ -276,7 +276,8 @@ pub mod __tsr_js {
         Bytes(Vec<u8>),
         /// Another typed array's elements.
         Numbers(Typed, Vec<f64>),
-        BigInt(i128),
+        /// A bigint's decimal digits (UTF-16), `-` first when negative.
+        BigInt(Vec<u16>),
         /// A `Date`'s time value.
         Date(f64),
         Map(Vec<(Value, Value)>),
@@ -13401,8 +13402,8 @@ module.exports = {
                 Value::Numbers(kind, numbers) => self
                     .method::<q::Value>("typed", (kind.name(), numbers))
                     .map_err(|e| self.thrown(e))?,
-                Value::BigInt(value) => self
-                    .method::<q::Value>("bigint", (value.to_string(),))
+                Value::BigInt(digits) => self
+                    .method::<q::Value>("bigint", (self.string(digits).map_err(|e| self.thrown(e))?,))
                     .map_err(|e| self.thrown(e))?,
                 Value::Dict(entries) => {
                     let keys = q::Array::new(ctx.clone()).map_err(|e| self.thrown(e))?;
@@ -13826,17 +13827,10 @@ module.exports = {
                     if !value.is_big_int() {
                         return Err(mismatch());
                     }
-                    let text: String = self
+                    let text: q::Value = self
                         .method("bigintText", (value.clone(),))
                         .map_err(|e| self.thrown(e))?;
-                    Value::BigInt(text.parse().map_err(|_| {
-                        Thrown::new(
-                            "RangeError",
-                            &::std::format!(
-                                "interop boundary: {what} of {label} ({text}n) is outside the bigint range Rust holds"
-                            ),
-                        )
-                    })?)
+                    Value::BigInt(self.units(&text)?)
                 }
                 Ty::Union(members) => {
                     let Some(index) = members.iter().position(|member| self.has_type(member, &value))

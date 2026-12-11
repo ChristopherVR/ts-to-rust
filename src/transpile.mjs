@@ -369,6 +369,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     q: node => q(node), checkClosureArguments: (node, args, locals) => checkClosureArguments(node, args, locals),
     recordFields: name => recordList.find(record => record.name === name).fields,
     ownedFunction: (value, type, node) => ownedFunction(value, type, node),
+    closure: (node, locals, type) => closureExpression(node, locals, type),
     asyncClosure: (node, locals, type) => closureExpression(node, locals, type, true) });
   // Host APIs that are not ECMAScript (src/host.mjs).
   const host = createHost({ checker, fail, isDefaultLibrary, expression: (node, locals) => expression(node, locals),

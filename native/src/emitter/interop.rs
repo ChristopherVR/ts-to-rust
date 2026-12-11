@@ -713,7 +713,10 @@ impl Emitter<'_> {
                 };
                 (format!("[{}]", kind.rust()), to)
             }
-            JsType::BigInt => ("i128".to_owned(), format!("{VALUE}::BigInt(*value)")),
+            JsType::BigInt => (
+                ty.to_string(),
+                format!("{VALUE}::BigInt(self::__tsr_bigint::to_text(value, 10.0))"),
+            ),
             JsType::Dyn => (ty.to_string(), dyn_to_js()),
             JsType::Dict { of } => {
                 self.require_helpers(&["dict_order", "dict_keys", "dict_values"]);
@@ -847,7 +850,7 @@ impl Emitter<'_> {
                 }
             }
             JsType::BigInt => format!(
-                "match value {{ {VALUE}::BigInt(value) => ::core::result::Result::Ok(value), _ => ::core::result::Result::Err(self::__tsr_js::unexpected()) }}"
+                "match value {{ {VALUE}::BigInt(digits) => ::core::result::Result::Ok(self::__tsr_bigint::from_text(&digits)), _ => ::core::result::Result::Err(self::__tsr_js::unexpected()) }}"
             ),
             JsType::Dict { of } => format!(
                 "match value {{ {VALUE}::Dict(entries) => ::core::result::Result::Ok(self::__tsr_dict::Dict::from_entries(entries.into_iter().map(|(key, item)| __tsr_js_from_{of}(item).map(|item| (key, item))).collect::<::core::result::Result<::std::vec::Vec<_>, _>>()?)), _ => ::core::result::Result::Err(self::__tsr_js::unexpected()) }}"

@@ -702,7 +702,11 @@ export function createInterop(names, env) {
       const asyncArrow = (ts.isArrowFunction(bare) || ts.isFunctionExpression(bare))
         && bare.modifiers?.some(modifier => modifier.kind === K.AsyncKeyword);
       const declaredCallback = asyncArrow && describe(declared, arg, where, true);
-      const value = asyncArrow ? env.asyncClosure(bare, locals, declaredCallback.scalar) : env.expression(arg, locals);
+      // A function literal for a callback type with a rest parameter takes its own parameters
+      // (JavaScript passes it every argument; it uses those it declares; see `boundaryOf`).
+      const ownParameters = !asyncArrow && (ts.isArrowFunction(bare) || ts.isFunctionExpression(bare)) && restCallback(declared);
+      const value = asyncArrow ? env.asyncClosure(bare, locals, declaredCallback.scalar)
+        : ownParameters ? env.closure(bare, locals, env.valueType(checker.getTypeAtLocation(bare))) : env.expression(arg, locals);
       const described = declaredCallback || boundaryOf(declared, actual, value, arg, where);
       if (described.scalar === 'void') fail(arg, `parameter ${position + 1} of ${label} is void`);
       if (described.scalar.startsWith('fn<')) {
@@ -738,12 +742,15 @@ export function createInterop(names, env) {
 
   // The boundary type an argument crosses as: its declared type, or, when that is `any`,
   // `unknown` or a union the boundary cannot tell apart, the type the argument has.
+  // A callback type with a rest parameter.
+  const restCallback = type => type.getCallSignatures().length === 1
+    && Boolean(type.getCallSignatures()[0].declaration?.parameters?.some(param => param.dotDotDotToken));
+
   function boundaryOf(declared, actual, value, node, where) {
     if (!isDynamic(declared)) {
       // A callback type with a rest parameter takes the program function's own parameters
       // (JavaScript passes it every argument; it uses those it declares).
-      if (value.type.startsWith('fn<') && declared.getCallSignatures().length === 1
-          && declared.getCallSignatures()[0].declaration?.parameters?.some(param => param.dotDotDotToken)) {
+      if (value.type.startsWith('fn<') && restCallback(declared)) {
         return describe(actual, node, where, true);
       }
       const described = declared.isUnion() ? attempt(() => describe(declared, node, where, true)) : describe(declared, node, where, true);

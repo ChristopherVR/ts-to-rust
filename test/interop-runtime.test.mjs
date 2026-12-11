@@ -25,7 +25,8 @@ export function dynamic(): string {
 }
 
 export function bigints(): string {
-  return String(big(5n) === 16n) + ' ' + String(big(12345678901234567890n) === 37037036703703703671n) + ' ' + String(Number(big(0n - 7n)));
+  return String(big(5n) === 16n) + ' ' + String(big(12345678901234567890n) === 37037036703703703671n) + ' ' + String(Number(big(0n - 7n)))
+    + ' ' + String(big(2n ** 200n)) + ' ' + String(big(-(3n ** 150n)));
 }
 
 export function enums(): string {
