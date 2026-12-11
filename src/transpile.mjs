@@ -358,6 +358,10 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
   // Synthetic abstract roots joining class hierarchies that a union type mixes (see
   // `mergeClassUnions`).
   const unionRoots = [];
+  // Object types in unions with classes (see `mergeClassUnions`): symbol -> placeholder, and
+  // symbol -> the synthetic class sharing its objects.
+  const unionRecordParts = new Map();
+  const unionRecordMembers = new Map();
   let currentThis;
   // Async functions and promises (see src/promises.mjs).
   const promises = createPromiseLowering({
@@ -830,7 +834,7 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
       if (defined.some(part => libraryType(part, 'Uint8Array')) && defined.some(part => libraryType(part, 'Uint8ClampedArray'))) {
         defined = defined.filter(part => !libraryType(part, 'Uint8ClampedArray'));
       }
-      const instances = defined.map(classInstance);
+      const instances = defined.map(part => classInstance(part) ?? unionRecordMembers.get(part.symbol));
       if (defined.length > 1 && instances.every(Boolean)) {
         // Classes of one hierarchy share its handle type.
         if (new Set(instances.map(info => info.root)).size !== 1) return undefined;
@@ -928,6 +932,21 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
   }
 
   // The compiled class whose instances have this type.
+  // Whether `a` and `b` are one handle type: a record shared under a union root and the root's
+  // class type (or optionals of them).
+  function sameHandle(a, b) {
+    const handle = type => {
+      const shared = sharedRecordOf(type);
+      const info = shared && sharedRecords.get(shared);
+      if (info?.unionBase) return { handle: classType(info), optional: Boolean(definedOf(type)) };
+      const inner = definedOf(type) ?? type;
+      return classOf(inner) ? { handle: inner, optional: inner !== type } : undefined;
+    };
+    const [x, y] = [handle(a), handle(b)];
+    return Boolean(x && y && x.handle === y.handle && x.optional === y.optional
+      && (sharedRecordOf(a) || sharedRecordOf(b)));
+  }
+
   function classInstance(type) {
     if (!(type.flags & ts.TypeFlags.Object) || !type.symbol || !(type.symbol.flags & ts.SymbolFlags.Class)
         || type.getConstructSignatures().length) return undefined;
@@ -939,6 +958,9 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
   // optional, or `undefined` into an optional.
   function coerce(value, target, node) {
     if (value.type === target) return value.ir;
+    // A record in a union with classes is an object of the union's handle type (see
+    // `shareUnionRecords`), so the union and the record are the same value.
+    if (sameHandle(value.type, target)) return value.ir;
     const ownedFn = funcOf(target) ? target : funcOf(definedOf(target)) ? definedOf(target) : undefined;
     if (ownedFn && value.type === fnFromFunc(ownedFn)) {
       // A closure or module function becomes an owned function value.
@@ -3019,6 +3041,9 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
         // `in` also finds the names every object inherits from Object.prototype.
         return { type: 'bool', ir: { kind: 'dicthas', input: right.ir, key: left.ir, inherited: true } };
       }
+      const held = operator === K.InKeyword && classOf(definedOf(right.type) ?? right.type) === undefined ? undefined
+        : operator === K.InKeyword && memberIn(node, right);
+      if (held) return held;
       fail(node, 'unsupported binary operator: ' + node.operatorToken.getText());
     }
     if (ts.isConditionalExpression(node)) {
@@ -7702,12 +7727,13 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
     }
   }
 
-  function shareRecord(name) {
+  function shareRecord(name, unionBase) {
     if (sharedRecords.has(name)) return;
     const record = recordList.find(candidate => candidate.name === name);
     const info = { synthetic: true, sharedRecord: true, tsName: name, name, abstract: false, fields: [], members: new Map(),
       statics: new Map(), redeclared: [], methods: [], depth: 0, irNames: new Set() };
-    info.root = info;
+    info.root = unionBase ?? info;
+    if (unionBase) info.unionBase = unionBase;
     for (const { name: key, type } of record.fields) {
       const field = { kind: 'field', key, ir: fieldIrName(info, key), type, class: info };
       info.fields.push(field);
@@ -7723,8 +7749,8 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
   }
 
   function sharedClassIr() {
-    return [...sharedRecords.values()].map(info => ({ name: info.name, abstract: false, error: false,
-      fields: info.fields.map(field => ({ name: field.ir, type: field.type })) }));
+    return [...sharedRecords.values()].map(info => ({ name: info.name, ...(info.unionBase ? { base: info.unionBase.name } : {}),
+      abstract: false, error: false, fields: info.fields.map(field => ({ name: field.ir, type: field.type })) }));
   }
 
   // The field of a shared record that a property access reads, if it is one.
@@ -7809,6 +7835,7 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
     }
     for (const info of ordered) collectMembers(info);
     for (const info of ordered) bindMembers(info);
+    shareUnionRecords();
   }
 
   // `A | B` of classes from different hierarchies: their top classes get one synthetic abstract
@@ -7831,11 +7858,29 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
       const [x, y] = [find(a), find(b)];
       if (x !== y) parent.set(y, x);
     };
+    // A plain object type in a union with a class (`Shape | { kind: 'circle', ... }`): its
+    // objects become shared objects of a synthetic class under the union's root (see
+    // `shareUnionRecords`).
+    const recordPart = part => {
+      if (!(part.flags & ts.TypeFlags.Object) || !part.symbol || part.symbol.flags & ts.SymbolFlags.Class
+          || checker.isArrayType(part) || checker.isTupleType(part) || part.getCallSignatures().length
+          || part.getConstructSignatures().length || checker.getIndexInfosOfType(part).length
+          || part.symbol.declarations?.every(declaration => isDefaultLibrary(declaration.getSourceFile()))) return undefined;
+      let placeholder = unionRecordParts.get(part.symbol);
+      if (!placeholder) {
+        const name = (part.aliasSymbol?.name ?? part.symbol.name).replace(/[^A-Za-z0-9_]/gu, '');
+        placeholder = { recordPart: true, type: part, name: /^[A-Za-z]/u.test(name) ? name : 'Object' };
+        unionRecordParts.set(part.symbol, placeholder);
+      }
+      return placeholder;
+    };
     const consider = type => {
       if (!type?.isUnion?.()) return;
       const parts = type.types.filter(part => !(part.flags & (ts.TypeFlags.Undefined | ts.TypeFlags.Null)));
-      const infos = parts.map(part => part.flags & ts.TypeFlags.Object && part.symbol && part.symbol.flags & ts.SymbolFlags.Class
+      const classes = parts.map(part => part.flags & ts.TypeFlags.Object && part.symbol && part.symbol.flags & ts.SymbolFlags.Class
         && !part.getConstructSignatures().length ? classBySymbol.get(part.symbol) : undefined);
+      if (!classes.some(Boolean)) return;
+      const infos = parts.map((part, index) => classes[index] ?? recordPart(part));
       if (infos.length < 2 || !infos.every(Boolean)) return;
       const tops = [...new Set(infos.map(top))];
       if (tops.length < 2 || tops.some(info => info === errorRoot || info.synthetic)) return;
@@ -7865,12 +7910,29 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
     }
   }
 
+  // The record members of unions with classes, once classes are resolved: each record is
+  // shared (its objects have identity, as JavaScript objects do) by a synthetic class under the
+  // union's root, so `instanceof` tells the members apart and narrowing works as for classes.
+  function shareUnionRecords() {
+    for (const placeholder of unionRecordParts.values()) {
+      if (!placeholder.unionBase) continue;
+      const declaration = placeholder.type.symbol.declarations?.[0];
+      const record = recordOf(recordType(placeholder.type) ?? '');
+      if (!record || unionRecordNames.has(record) || tupleRecords.has(record)) {
+        fail(declaration, 'an object type in a union with a class must be a plain record type');
+      }
+      if (sharedRecords.has(record)) fail(declaration, 'an object type in a union with a class must belong to one union');
+      shareRecord(record, placeholder.unionBase);
+      unionRecordMembers.set(placeholder.type.symbol, sharedRecords.get(record));
+    }
+  }
+
   // A member that `node` (`x.m`, of a union of classes from merged hierarchies) names in each
   // class of the union: the classes, in the union's order, with the member each one has.
   function unionMember(node) {
     const type = checker.getNonNullableType(typeAt(node.expression));
     if (!type.isUnion()) return undefined;
-    const parts = type.types.map(classInstance);
+    const parts = type.types.map(part => classInstance(part) ?? unionRecordMembers.get(part.symbol));
     if (parts.length < 2 || !parts.every(Boolean) || new Set(parts.map(info => info.root)).size !== 1
         || !parts[0].root.unionRoot) return undefined;
     const key = node.name.text;
@@ -7912,6 +7974,32 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
         yes: branches[index].ir, no: ir };
     }
     return { type: branches[0].type, ir };
+  }
+
+  // `'key' in x` of an object of a union root (classes and shared records): whether its class has
+  // the member, tested over every class of the root that has it. A missing optional field and one
+  // holding undefined are the same compiled value, so an optional field fails.
+  function memberIn(node, object) {
+    const key = stripParens(node.left);
+    const type = definedOf(object.type) ?? object.type;
+    const root = [...classList, ...sharedRecords.values(), ...unionRoots].find(info => classType(info) === type && info.root.unionRoot)?.root;
+    if (!root || !ts.isStringLiteral(key) || definedOf(object.type)) return undefined;
+    const classes = [...classList, ...sharedRecords.values()].filter(info => info.root === root && !info.abstract);
+    const having = [];
+    for (const info of classes) {
+      let member;
+      for (let current = info; current && !member; current = current.base) member = current.members.get(key.text);
+      if (!member) continue;
+      if (member.kind === 'field' && (definedOf(member.type) || nullishOf(member.type))) {
+        fail(node, `'${key.text}' in an object whose ${key.text} field is optional is unsupported (a missing field and undefined are one value)`);
+      }
+      having.push(info);
+    }
+    if (['toString', 'valueOf', 'constructor', 'hasOwnProperty', 'isPrototypeOf', 'propertyIsEnumerable',
+      'toLocaleString', '__proto__'].includes(key.text)) fail(node, `'${key.text}' in an object finds Object.prototype's member`);
+    if (!isPure(node.right)) fail(node.right, "'key' in an object needs the object held by a name");
+    const tests = having.map(info => ({ kind: 'instanceof', value: object.ir, class: info.name }));
+    return { type: 'bool', ir: tests.length ? tests.reduce((left, right) => ({ kind: 'binary', op: '||', left, right })) : FALSE };
   }
 
   // A class instance iterated (for...of, spread, an iterable argument): a call of its
@@ -9835,6 +9923,12 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
       throw new Error(`${source.fileName}: module data ${item.name} holds an object whose fields change, which module data cannot be`);
     }
   }
-  return JSON.parse(JSON.stringify(ir).replace(/record<([A-Za-z0-9]+)>/gu,
-    (match, name) => sharedRecords.has(name) ? `class<${name}>` : match));
+  // An object literal of a record shared under a union root makes an object of the record's
+  // own class (the type alone names the root).
+  const literals = JSON.stringify(ir, (key, value) => {
+    const name = value?.kind === 'recordliteral' && recordOf(value.type);
+    return name && sharedRecords.get(name)?.unionBase ? { kind: 'objnew', class: name, fields: value.fields } : value;
+  });
+  return JSON.parse(literals.replace(/record<([A-Za-z0-9]+)>/gu,
+    (match, name) => sharedRecords.has(name) ? `class<${sharedRecords.get(name).root.name}>` : match));
 }

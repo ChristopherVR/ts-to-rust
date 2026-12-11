@@ -1,3 +1,4 @@
+import { readFileSync } from 'node:fs';
 import { test } from 'node:test';
 import { compareStrings, rejects } from './support/compare.mjs';
 
@@ -52,4 +53,17 @@ test('union members that cannot be read exactly fail closed', async t => {
     ['a computed receiver', 'function get(): U { return new A(); }\nexport function f(): number { return get().n; }', /needs the object held by a name/u],
     ['different member types', 'export function f(u: U): string { return String(u.t); }', /one type/u],
   ], PREFIX);
+});
+
+// A record type in a union with a class: its objects are shared objects of a synthetic class
+// under the union's root, so instanceof, a shared discriminant and `'key' in` narrow it, a change
+// through one name shows through the union (objects have identity in JavaScript).
+test('unions of a class and a record match JavaScript', async t => {
+  await compareStrings(t, readFileSync(new URL('./fixtures/class-record-unions.ts', import.meta.url), 'utf8'), ['main', 'plain']);
+});
+
+test('in of an optional field of a class and record union fails at conversion', async t => {
+  await rejects(t, [['optional', `class A { constructor(public a: number) {} }
+interface B { b?: number; n: number }
+export function f(x: A | B): number { return 'b' in x ? 1 : 0; }`, /field is optional/u]]);
 });

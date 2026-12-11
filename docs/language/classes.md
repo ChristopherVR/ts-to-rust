@@ -46,7 +46,12 @@ Classes extending `Error` share a root holding `name` (`"Error"` unless the clas
 
 ## Unions of classes
 
-A union of classes from different hierarchies (`type Entry = Storage | Stream`, written in a type annotation, an alias or a conditional value) gives those hierarchies one synthetic abstract root, so every value of the union is one handle type: `instanceof`, narrowing by a discriminant field (`entry.kind === 'storage'`) and `===` work as within one hierarchy. A field, accessor or method that every class of the union has is read or called by testing the class (`entry instanceof Storage ? ... : ...`); its types must agree in every class, and the object must be held by a name (a pure expression). Writing a member through the union, unions with `Error` classes and unions of classes with records fail at conversion.
+A union of classes from different hierarchies (`type Entry = Storage | Stream`, written in a type annotation, an alias or a conditional value) gives those hierarchies one synthetic abstract root, so every value of the union is one handle type: `instanceof`, narrowing by a discriminant field (`entry.kind === 'storage'`) and `===` work as within one hierarchy. A field, accessor or method that every class of the union has is read or called by testing the class (`entry instanceof Storage ? ... : ...`); its types must agree in every class, and the object must be held by a name (a pure expression). Writing a member through the union, and unions with `Error` classes, fail at conversion.
+
+A record type in a union with a class (`type Figure = Shape | Circle`, with `interface Circle { kind: 'circle'; radius: number }`) joins the union's root: its objects are shared objects of a synthetic class, with identity as JavaScript objects have, so a change through one name shows through the others.
+- **Narrowing:** `instanceof` of the class, a discriminant field every member has, and `'radius' in figure` all narrow the union.
+- **How `in` is compiled:** it tests the classes of the root that have the member. If that member is an optional field, it fails at conversion, because a missing field and one holding `undefined` are one compiled value.
+- **Restrictions:** the record must be a plain record type, not a union of records or a tuple, and it must belong to one such union.
 
 ## Narrowing of fields
 
