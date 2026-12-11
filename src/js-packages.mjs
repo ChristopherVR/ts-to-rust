@@ -79,13 +79,14 @@ export function builtinModuleName(specifier) {
 }
 
 // Node.js built-in modules compiled from an npm package that implements them in JavaScript
-// (the browserify packages): `require('events')` in a compiled package loads the `events`
+// (the packages bundlers use): `require('events')` in a compiled package loads the `events`
 // package from source. `--builtin-package NAME=PACKAGE` changes an entry, `NAME=` removes it.
+// `buffer` is not mapped: the npm `buffer` package makes its Buffer a Uint8Array with another
+// prototype, which load-time evaluation does not model; Node.js's own module is opaque instead.
 export const DEFAULT_BUILTIN_PACKAGES = Object.freeze({
   events: 'events',
   util: 'util',
-  stream: 'readable-stream',
-  buffer: 'buffer',
+  stream: 'stream-browserify',
   string_decoder: 'string_decoder',
 });
 

@@ -77,9 +77,9 @@ test('load time sees a Node.js host: process, host functions and host constructo
       'exports.custom = [1 instanceof Writable, new Writable() instanceof Writable].join(",");',
     ].join('\n'),
   } });
-  // `buffer=`: Node.js's own `buffer` module (the npm `buffer` package's load-time feature test
-  // makes a Uint8Array subclass, which fails closed).
-  const { heap, exports, pkg } = evaluate(root, 'host', ['buffer=']);
+  // `buffer` is Node.js's own module by default (the npm `buffer` package's load-time feature
+  // test makes a Uint8Array subclass, which fails closed).
+  const { heap, exports, pkg } = evaluate(root, 'host');
   assert.equal(failure(heap, pkg.entry), undefined);
   const value = exports(pkg.entry);
   const read = key => value.props.get(key).value;
@@ -193,14 +193,16 @@ test('Node.js built-in modules compile from the npm packages of the built-in map
   // `--builtin-package events=` keeps the built-in; `NAME=PACKAGE` replaces an entry.
   const kept = loadPackage('uses', root, undefined, { builtinPackages: builtinPackageMap(['events=']) });
   assert.equal(kept.modules.get(kept.entry).builtins.get('events'), 'events');
-  assert.deepEqual([...builtinPackageMap(['node:util=util', 'stream=stream-browserify']).entries()].sort(),
-    [['buffer', 'buffer'], ['events', 'events'], ['stream', 'stream-browserify'], ['string_decoder', 'string_decoder'], ['util', 'util']]);
+  assert.deepEqual([...builtinPackageMap().entries()].sort(),
+    [['events', 'events'], ['stream', 'stream-browserify'], ['string_decoder', 'string_decoder'], ['util', 'util']]);
+  assert.deepEqual([...builtinPackageMap(['node:util=util', 'stream=readable-stream', 'buffer=buffer']).entries()].sort(),
+    [['buffer', 'buffer'], ['events', 'events'], ['stream', 'readable-stream'], ['string_decoder', 'string_decoder'], ['util', 'util']]);
   assert.throws(() => builtinPackageMap(['left-pad=x']), /Node\.js built-in module NAME/u);
   assert.throws(() => builtinPackageMap(['events']), /NAME=PACKAGE/u);
-  // A mapped package requiring the built-in it stands for has no module to load: the pinned
-  // readable-stream requires `stream`, which maps to it.
+  // A mapped package requiring the built-in it stands for has no module to load: with
+  // stream=readable-stream, the pinned readable-stream requires `stream`, which maps to it.
   const wants = project(t, { wants: { 'package.json': manifest('wants'), 'index.js': "module.exports = require('stream');\n" } });
-  assert.throws(() => loadPackage('wants', wants, wants),
+  assert.throws(() => loadPackage('wants', wants, wants, { builtinPackages: builtinPackageMap(['stream=readable-stream']) }),
     /readable\.js:1:14: require\('stream'\) is the Node\.js built-in stream, which compiles from the package readable-stream \(see --builtin-package\); readable-stream requires it itself/u);
 });
 

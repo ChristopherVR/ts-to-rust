@@ -30,16 +30,17 @@ The compiled program is a Node.js host, but Node.js's built-in modules are part 
 |---|---|
 | `events` | `events` (3.3.0) |
 | `util` | `util` (0.10.4) |
-| `stream` | `readable-stream` |
-| `buffer` | `buffer` (5.7.1) |
+| `stream` | `stream-browserify` (2.0.2, over `readable-stream` 2) |
 | `string_decoder` | `string_decoder` (1.3.0) |
+
+`buffer` is not mapped by default: Node.js's own module stays opaque at load time (below).
 
 The package is the copy pinned with the compiler (its `devDependencies`) when the compiler runs from its repository, otherwise the one the project installs (found from the requiring module, as Node.js would find a dependency). `--builtin-package NAME=PACKAGE` changes an entry and `--builtin-package NAME=` removes one, so the module stays Node.js's own (opaque at load time, as below). A built-in the map does not name is never compiled.
 
 A mapped package stands in for the built-in only where it behaves the same for what the program uses; where it cannot, compilation fails and names the module:
 
-- A mapped package that requires the built-in it stands for (`readable-stream` 2 requires `stream` for its base class) would load itself: `require('stream') is the Node.js built-in stream, which compiles from the package readable-stream (see --builtin-package); readable-stream requires it itself, so no compiled module provides it`.
-- `buffer` 5 tests at load time whether a `Uint8Array` can be given another prototype (its `Buffer` is a `Uint8Array` subclass made that way), which load-time evaluation does not model: its initialization fails closed. `--builtin-package buffer=` keeps Node.js's `buffer` module, whose members load-time feature tests see (`Buffer.from && Buffer.alloc` in `safe-buffer`).
+- A mapped package that requires the built-in it stands for would load itself, and fails: with `--builtin-package stream=readable-stream`, `require('stream') is the Node.js built-in stream, which compiles from the package readable-stream (see --builtin-package); readable-stream requires it itself, so no compiled module provides it`. (`stream-browserify` requires `readable-stream`, whose `require('stream')` then gives `stream-browserify`'s partially initialized exports, its `Stream` class, as a bundle does.)
+- The npm `buffer` package (`--builtin-package buffer=buffer`) tests at load time whether a `Uint8Array` can be given another prototype (its `Buffer` is a `Uint8Array` subclass made that way), which load-time evaluation does not model: its initialization fails closed. Node.js's `buffer` module, the default, is opaque: load-time feature tests see its members (`Buffer.from && Buffer.alloc` in `safe-buffer`).
 - `util` 0.10's `debuglog` reads `process.env.NODE_DEBUG`, state of the machine the program runs on: a package calling it at load time (`readable-stream`) fails closed (see [Step 2](#step-2-compile-time-evaluation)).
 
 Dynamic `require`, ESM packages and JSON modules fail closed. An export the program imports whose value cannot be lowered (a function value assigned at load time, such as `exports.select = function () {...}`) fails right after the object model is read, before inference. It then
