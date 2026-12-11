@@ -894,6 +894,13 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
       // `Record<string, T>` and `{ [key: string]: T }`: a string-keyed dictionary. A numeric key
       // (`Record<number, T>`) is the property name JavaScript converts it to (ToString).
       const value = ownedType(indexes[0].type);
+      // A match's `groups`: a group that did not take part is `undefined` (the declared
+      // `string` notwithstanding).
+      const declaration = type.symbol?.declarations?.[0];
+      if (value === 'text' && declaration && ts.isTypeLiteralNode(declaration) && ts.isPropertySignature(declaration.parent)
+          && declaration.parent.name.getText() === 'groups' && isDefaultLibrary(declaration.getSourceFile())) {
+        return 'dict<optionaltext>';
+      }
       return value && value !== 'bytes' && value !== 'dataview' ? `dict<${value}>` : undefined;
     }
     if (['RegExpExecArray', 'RegExpMatchArray'].includes(type.symbol?.name ?? type.aliasSymbol?.name)
@@ -2914,12 +2921,22 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
         return { type: 'f64', ir: { kind: 'regexpcall', op: 'setlastindex', args: [re.ir, value.ir] } };
       }
       const local = ts.isIdentifier(target) && locals.get(checker.getSymbolAtLocation(target));
-      if (local && local.mutable && !local.cell && !local.closure && !isCollection(definedOf(local.type) ?? local.type)
-          && !hasFn(local.type)) {
+      // A collection's value is the object the local now holds: read here only (its length,
+      // an element, a test against undefined), where a copy of it is the same.
+      const collection = local && isCollection(definedOf(local.type) ?? local.type);
+      if (local && local.cell && !hasFn(local.type)) {
+        // A local shared with closures: the cell takes the value.
+        const value = coerce(owned(expression(node.right, locals), node.right), local.type, node.right);
+        return { type: local.type, ir: { kind: 'assignvalue', name: local.name, value, cell: true } };
+      }
+      if (local && local.mutable && !local.closure && !hasFn(local.type) && (!collection || readOnlyUse(node))) {
         const value = coerce(owned(expression(node.right, locals), node.right), local.type, node.right);
         return { type: local.type, ir: { kind: 'assignvalue', name: local.name, value } };
       }
-      fail(node, 'an assignment used as a value needs a mutable local that holds no array, dictionary, Map, Set or function');
+      if (collection) {
+        fail(node, 'an array, dictionary, Map or Set assigned as a value is only read in place (its length, an element, a test against undefined): JavaScript keeps one object');
+      }
+      fail(node, 'an assignment used as a value needs a mutable local that holds no function');
     }
     if ((ts.isPostfixUnaryExpression(node) || ts.isPrefixUnaryExpression(node))
         && (node.operator === K.PlusPlusToken || node.operator === K.MinusMinusToken)) {
@@ -4415,10 +4432,10 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
       params = fn.params;
       call = args => ({ kind: 'call', name: fn.name, args });
     } else {
-      // A local closure, passed by name (the replacement borrows it).
+      // A local closure or function parameter, passed by name (the replacement borrows it).
       const local = locals.get(checker.getSymbolAtLocation(fnNode));
       if (!local) return undefined;
-      const signature = local.closure && fnOf(local.type);
+      const signature = fnOf(local.type);
       if (!signature || signature.result !== 'text') check(undefined);
       signature.params.forEach((type, index) => check(type, index));
       return { kind: 'variable', name: local.name };
@@ -4438,14 +4455,17 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
     const roles = ['text'];
     for (let group = 1; group <= program.groups; group++) roles.push(group);
     roles.push('f64', 'text');
-    // With named groups, an object of them follows (a dictionary of strings here).
-    if (program.names.length) roles.push('dict<text>');
+    // With named groups, an object of them follows: a dictionary of strings, `undefined` for a
+    // group that did not take part (typed `string` only when every named group always does).
+    const groupsAlways = program.names.every(([, index]) => always.has(index));
+    if (program.names.length) roles.push('groups');
+    const groupsType = type => type === 'dict<optionaltext>' || type === 'dict<text>' && groupsAlways;
     if (ts.isIdentifier(fnNode)) {
       // Called with as many of the arguments as it declares (JavaScript passes them all; the
       // others are unobservable to it).
       const named = namedReplacement(fnNode, locals, (type, index) => {
         const role = roles[index];
-        if (type !== undefined && index < roles.length && (type === role
+        if (type !== undefined && index < roles.length && (type === role || role === 'groups' && groupsType(type)
             || typeof role !== 'string' && (type === 'optionaltext' || type === 'text' && always.has(role)))) return;
         fail(fnNode, 'the replacement function does not take what the match passes it (the match, captures, offset, string and named groups) or does not return a string');
       });
@@ -4456,12 +4476,14 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
       fail(fnNode.parameters[roles.length], 'a replacement function receives the match, the captures, the offset, the string and the named groups');
     }
     const params = fnNode.parameters.map((param, index) => {
-      if (typeof roles[index] === 'string') {
-        if (roles[index] === 'dict<text>' && valueType(checker.getTypeAtLocation(param.name)) !== 'dict<text>') {
-          fail(param, 'the named groups argument is an object of strings: type it Record<string, string>');
+      if (roles[index] === 'groups') {
+        const declared = valueType(checker.getTypeAtLocation(param.name));
+        if (!groupsType(declared)) {
+          fail(param, 'the named groups argument holds undefined for a group that did not take part: type it Record<string, string | undefined>');
         }
-        return roles[index];
+        return declared;
       }
+      if (typeof roles[index] === 'string') return roles[index];
       const declared = valueType(checker.getTypeAtLocation(param.name));
       if (declared === 'optionaltext') return declared;
       if (declared === 'text' && always.has(roles[index])) return declared;
@@ -4489,6 +4511,15 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
     }
   }
 
+  // The pattern and flags of a literal (or `new RegExp` of string literals).
+  function regexParts(literal) {
+    const text = literal.text;
+    const end = ts.isRegularExpressionLiteral(literal) && text.lastIndexOf('/');
+    return ts.isRegularExpressionLiteral(literal) ? [text.slice(1, end), text.slice(end + 1)]
+      : [literal.arguments[0].text, literal.arguments[1]?.text ?? ''];
+  }
+  const runtimeRegexes = new Set();
+
   function regexOf(node) {
     node = stripAssertions(node);
     let literal = node;
@@ -4505,17 +4536,20 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
       literal = stripAssertions(declaration.initializer);
       fresh = false;
     }
-    if (!isRegexLiteral(literal)) return undefined;
+    if (!isRegexLiteral(literal) || runtimeRegexes.has(literal)) return undefined;
     if (!fresh && /[gy]/u.test(regexFlags(literal)) && regexNeedsValue(declaration)) return undefined;
     if (!regexIds.has(literal)) {
-      const text = literal.text;
-      const end = ts.isRegularExpressionLiteral(literal) && text.lastIndexOf('/');
-      const [source, flags] = ts.isRegularExpressionLiteral(literal) ? [text.slice(1, end), text.slice(end + 1)]
-        : [literal.arguments[0].text, literal.arguments[1]?.text ?? ''];
+      const [source, flags] = regexParts(literal);
       let program;
       try {
         program = compileRegex(source, flags);
       } catch (error) {
+        // A property of strings: the literal is a RegExp compiled at run time (with the
+        // Unicode data of native/src/regex_unicode.rs).
+        if (error instanceof RegexError && error.runtime) {
+          runtimeRegexes.add(literal);
+          return undefined;
+        }
         if (error instanceof RegexError) fail(literal, error.message);
         throw error;
       }
@@ -5863,7 +5897,12 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
     const isRegExpGlobal = target => ts.isIdentifier(target) && target.text === 'RegExp' && builtin(target);
     const isRegExp = target => valueType(typeAt(target)) === 'regexp';
     if (ts.isRegularExpressionLiteral(node) || isRegexLiteral(node)) {
-      return { type: 'regexp', ir: { kind: 'regexpliteral', regex: regexOf(node).id } };
+      const fixed = regexOf(node);
+      if (fixed) return { type: 'regexp', ir: { kind: 'regexpliteral', regex: fixed.id } };
+      // Compiled at run time (Node has checked the pattern).
+      const units = text => ({ kind: 'textliteral', units: Array.from({ length: text.length }, (_, index) => text.charCodeAt(index)) });
+      const [source, flags] = regexParts(node);
+      return { type: 'regexp', ir: { kind: 'regexpnew', pattern: units(source), flags: units(flags), checked: true } };
     }
     if ((ts.isNewExpression(node) || ts.isCallExpression(node)) && isRegExpGlobal(node.expression)) {
       const args = node.arguments ?? [];
@@ -5947,8 +5986,8 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
           const params = fnNode.parameters.map(param => {
             if (!ts.isIdentifier(param.name) || param.dotDotDotToken) fail(param, 'a replacement function takes plain parameters');
             const declared = valueType(checker.getTypeAtLocation(param.name));
-            if (!['text', 'optionaltext', 'f64', 'dict<text>'].includes(declared)) {
-              fail(param, 'a replacement function receives strings (the match, captures and string), the offset and the named groups (Record<string, string>)');
+            if (!['text', 'optionaltext', 'f64', 'dict<optionaltext>', 'dict<text>'].includes(declared)) {
+              fail(param, 'a replacement function receives strings (the match, captures and string), the offset and the named groups (Record<string, string | undefined>)');
             }
             return declared;
           });
@@ -5956,7 +5995,7 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
           return { type: 'text', ir: call(all ? 'replaceallwith' : 'replacewith', [input, re, replacer]) };
         }
         const named = namedReplacement(args[1], locals, type => {
-          if (!['text', 'optionaltext', 'f64', 'dict<text>'].includes(type)) {
+          if (!['text', 'optionaltext', 'f64', 'dict<optionaltext>', 'dict<text>'].includes(type)) {
             fail(args[1], 'a replacement function receives strings (the match, captures and string), the offset and the named groups, and returns a string');
           }
         });
@@ -6070,8 +6109,46 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
     fail(node, 'unsupported regular expression call: ' + name);
   }
 
+  // Whether the value of `node` is only read where it stands: a property or element of it, or
+  // a comparison of it with undefined or null.
+  function readOnlyUse(node) {
+    let current = node;
+    while (ts.isParenthesizedExpression(current.parent)) current = current.parent;
+    const parent = current.parent;
+    if ((ts.isPropertyAccessExpression(parent) || ts.isElementAccessExpression(parent)) && parent.expression === current) {
+      // Not a method call (which may change it) other than a few that read.
+      const call = ts.isCallExpression(parent.parent) && parent.parent.expression === parent;
+      const name = ts.isPropertyAccessExpression(parent) ? parent.name.text : undefined;
+      if (call) return ['includes', 'indexOf', 'lastIndexOf', 'join', 'at', 'has', 'get'].includes(name);
+      return !isWriteTarget(parent);
+    }
+    if (ts.isBinaryExpression(parent) && [K.EqualsEqualsEqualsToken, K.ExclamationEqualsEqualsToken, K.EqualsEqualsToken,
+      K.ExclamationEqualsToken].includes(parent.operatorToken.kind)) {
+      const other = parent.left === current ? parent.right : parent.left;
+      return other.kind === K.NullKeyword || ts.isIdentifier(other) && other.text === 'undefined';
+    }
+    return false;
+  }
+  // Whether `node` is assigned, incremented or deleted.
+  function isWriteTarget(node) {
+    let current = node;
+    while (ts.isParenthesizedExpression(current.parent)) current = current.parent;
+    const parent = current.parent;
+    if (ts.isBinaryExpression(parent) && parent.left === current
+        && parent.operatorToken.kind >= K.FirstAssignment && parent.operatorToken.kind <= K.LastAssignment) return true;
+    if ((ts.isPrefixUnaryExpression(parent) || ts.isPostfixUnaryExpression(parent))
+        && [K.PlusPlusToken, K.MinusMinusToken].includes(parent.operator)) return true;
+    return ts.isDeleteExpression(parent);
+  }
+
   // Reads of a regex match: m[n], m.index, m.length, m.groups.name (with ?. or !).
   function matchRead(node, locals) {
+    // A property that is always `undefined`, as the declared type (or the chain) has it.
+    const undefinedRead = type => {
+      const wanted = valueType(checker.getTypeAtLocation(node));
+      const target = inChain(node) || !definedOf(wanted ?? '') ? type : wanted;
+      return { type: target, ir: { kind: 'undefined', type: target, annotated: true } };
+    };
     // A capture group or named group read is typed as defined after narrowing, or (with
     // noUncheckedIndexedAccess off) always: only the first is a proof that it matched.
     const typed = (type, ir, unchecked = false) => {
@@ -6104,26 +6181,38 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
     if (ts.isPropertyAccessExpression(node) && !q(node) && isMatch(node.expression)
         && (node.name.text === 'index' || node.name.text === 'length')) {
       const input = expression(node.expression, locals);
-      // The strings of a global match of a static program are an array.
-      if (elementOf(input.type) === 'text') return undefined;
-      const ir = { kind: node.name.text === 'index' ? 'matchindex' : 'matchlength', input: input.ir };
-      // Inside an optional chain the read is defined; the chain adds `undefined`.
-      if (inChain(node)) return { type: 'f64', ir };
-      return typed('f64', ir);
+      const index = node.name.text === 'index';
+      // `index` of a `RegExpMatchArray` is `undefined` for the list of a global match.
+      const optional = index && Boolean(checker.getSymbolAtLocation(node.name)?.flags & ts.SymbolFlags.Optional);
+      // The strings of a global match of a static program are an array: no index.
+      if (elementOf(input.type) === 'text') {
+        return optional && input.ir.kind === 'variable' ? undefinedRead('optionalnumber') : undefined;
+      }
+      const ir = index ? { kind: 'matchindex', input: input.ir, optional } : { kind: 'matchlength', input: input.ir };
+      const type = optional ? 'optionalnumber' : 'f64';
+      // Inside an optional chain the read is as typed; the chain adds `undefined`.
+      if (inChain(node)) return { type, ir };
+      return typed(type, ir);
     }
     if (ts.isPropertyAccessExpression(node) && !q(node) && isMatch(node.expression) && node.name.text === 'groups') {
       const input = expression(node.expression, locals);
-      // The strings of a global match of a static program are an array.
-      if (elementOf(input.type) === 'text') return undefined;
-      return typed(optionalOf('dict<text>'), { kind: 'matchgroups', input: input.ir });
+      // The strings of a global match of a static program are an array: no groups.
+      if (elementOf(input.type) === 'text') {
+        return input.ir.kind === 'variable' ? undefinedRead(optionalOf('dict<optionaltext>')) : undefined;
+      }
+      return typed(optionalOf('dict<optionaltext>'), { kind: 'matchgroups', input: input.ir });
     }
-    if (ts.isPropertyAccessExpression(node)) {
+    // `match.groups.name` or `match.groups['name']`.
+    const groupName = ts.isPropertyAccessExpression(node) ? node.name.text
+      : ts.isElementAccessExpression(node) && ts.isStringLiteralLike(node.argumentExpression) ? node.argumentExpression.text
+        : undefined;
+    if (groupName !== undefined) {
       let groups = node.expression;
       if (ts.isNonNullExpression(groups)) groups = groups.expression;
       if (ts.isPropertyAccessExpression(groups) && groups.name.text === 'groups' && !q(groups)
           && isMatch(groups.expression)) {
         const input = expression(groups.expression, locals);
-        return typed('optionaltext', { kind: 'matchgroup', input: input.ir, name: node.name.text }, true);
+        return typed('optionaltext', { kind: 'matchgroup', input: input.ir, name: groupName }, true);
       }
     }
     // `match.indices[i]`, `match.indices.groups.name` and `match.indices.length` (the d flag),
@@ -6133,23 +6222,27 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
       return ts.isPropertyAccessExpression(inner) && inner.name.text === 'indices' && isMatch(inner.expression)
         ? inner.expression : undefined;
     };
+    // `match.indices` is `undefined` without the d flag: `?.` after it gives `undefined`,
+    // `!` asserts it (failing like any non-null assertion).
+    const indicesOptional = read => Boolean(read.questionDotToken);
     const pair = optionalOf(arrayOf('f64'));
     if (ts.isElementAccessExpression(node) && indicesOf(node.expression)) {
       const input = expression(indicesOf(node.expression), locals);
       const index = expression(node.argumentExpression, locals);
       if (index.type !== 'f64') fail(node.argumentExpression, 'an indices index must be a number');
-      return typed(pair, { kind: 'matchrange', input: input.ir, index: index.ir }, true);
+      return typed(pair, { kind: 'matchrange', input: input.ir, index: index.ir, optional: indicesOptional(node) }, true);
     }
     if (ts.isPropertyAccessExpression(node) && node.name.text === 'length' && indicesOf(node.expression)) {
       const input = expression(indicesOf(node.expression), locals);
-      return { type: 'f64', ir: { kind: 'matchrange', input: input.ir } };
+      const optional = indicesOptional(node);
+      return typed(optional ? 'optionalnumber' : 'f64', { kind: 'matchrange', input: input.ir, optional });
     }
     if (ts.isPropertyAccessExpression(node)) {
       let groups = node.expression;
       if (ts.isNonNullExpression(groups)) groups = groups.expression;
       if (ts.isPropertyAccessExpression(groups) && groups.name.text === 'groups' && indicesOf(groups.expression)) {
         const input = expression(indicesOf(groups.expression), locals);
-        return typed(pair, { kind: 'matchrange', input: input.ir, name: node.name.text }, true);
+        return typed(pair, { kind: 'matchrange', input: input.ir, name: node.name.text, optional: indicesOptional(groups) }, true);
       }
     }
     return undefined;

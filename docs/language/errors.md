@@ -42,7 +42,12 @@ A `RangeError` from a built-in operation (such as `repeat` with a negative count
 - `repeat` with a negative or infinite count or a result longer than JavaScript strings can be;
 - `padStart`/`padEnd` beyond that length (a literal count or length proved to be in range stays infallible);
 - `DataView` range errors and fatal `TextDecoder` errors, with JavaScript's names and messages.
-- the `SyntaxError` of `new RegExp` with an invalid pattern or flags and the `TypeError` of `matchAll` and `replaceAll` with a regex that is not global (see [Regular expressions](strings.md#regexp-objects)), with V8's messages.
+
+The errors of regular expressions and `normalize` are errors in every module, like a `throw`: the function returns them and a `try` here or in a caller can catch them.
+
+- the `SyntaxError` of `new RegExp` with an invalid pattern or flags and the `TypeError` of `matchAll` and `replaceAll` with a regex that is not global (see [Regular expressions](strings.md#regexp-objects)), with V8's messages;
+- the `RangeError` of `normalize` (`Invalid string length`) for a result longer than JavaScript strings can be (a literal short enough stays infallible);
+- an error a replacement function throws.
 
 Operations that still panic on a RangeError (for example `String.fromCodePoint` of an invalid code point, `BigInt` of a non-integer, negative typed array lengths) fail at conversion inside a `try` block with a `catch` clause, because the catch could observe the difference.
 

@@ -179,8 +179,12 @@ pub(crate) enum RegexNode {
         negate: bool,
         body: Box<RegexNode>,
     },
+    /// A back reference; a name used by several groups (in different alternatives) refers to
+    /// each of them: `index` and `others`.
     Backref {
         index: usize,
+        #[serde(default)]
+        others: Vec<usize>,
     },
 }
 
@@ -221,6 +225,13 @@ pub(crate) enum TextOp {
     CodePoints,
     /// `a.localeCompare(b)` without locales or options, for ASCII strings (ICU root collation).
     LocaleCompare,
+}
+
+impl TextOp {
+    /// One of the normalization forms of `normalize`.
+    pub(crate) fn is_normalize(self) -> bool {
+        matches!(self, Self::Nfc | Self::Nfd | Self::Nfkc | Self::Nfkd)
+    }
 }
 
 /// Operations on a `T | null | undefined` value (`Option<Option<T>>`: `None` is
@@ -803,10 +814,13 @@ pub(crate) enum Expr {
     Unwrap {
         value: Box<Expr>,
     },
-    /// `undefined` where an optional of `type` is expected.
+    /// `undefined` where an optional of `type` is expected; `annotated` names the type in
+    /// the Rust code, for a value whose use does not fix it.
     Undefined {
         #[serde(rename = "type")]
         ty: Scalar,
+        #[serde(default)]
+        annotated: bool,
     },
     /// A defined value flowing into an optional.
     Some {
@@ -908,11 +922,13 @@ pub(crate) enum Expr {
         delta: f64,
         prefix: bool,
     },
-    /// `name = value` used as a value, on a mutable local that is not a collection: the
-    /// assigned value.
+    /// `name = value` used as a value: the assigned value (a copy of a collection, read in
+    /// place). With `cell`, the local is a cell shared with closures.
     AssignValue {
         name: String,
         value: Box<Expr>,
+        #[serde(default)]
+        cell: bool,
     },
     /// `items.slice(start, end)`: a fresh array.
     ArraySlice {
@@ -946,17 +962,23 @@ pub(crate) enum Expr {
         input: Box<Expr>,
     },
     /// `match.indices[index]` (with `index`), `match.indices.groups.name` (with `name`) or
-    /// `match.indices.length` (neither), under the `d` flag.
+    /// `match.indices.length` (neither). `match.indices` is `undefined` without the `d`
+    /// flag: `optional` reads it with `?.` (giving `undefined`), otherwise it is asserted.
     MatchRange {
         input: Box<Expr>,
         #[serde(default)]
         index: Option<Box<Expr>>,
         #[serde(default)]
         name: Option<String>,
+        #[serde(default)]
+        optional: bool,
     },
-    /// `match.index`.
+    /// `match.index`; `optional` for the `index` of a `RegExpMatchArray`, which is
+    /// `undefined` for the list of a global match.
     MatchIndex {
         input: Box<Expr>,
+        #[serde(default)]
+        optional: bool,
     },
     /// `match.length`.
     MatchLength {

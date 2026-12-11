@@ -1,4 +1,4 @@
-use crate::ir::{Expr, Item, Module, Stmt, Target, TextOp};
+use crate::ir::{Expr, Item, Module, RegExpOp, RegexOp, Stmt, Target, TextOp};
 use std::collections::{HashMap, HashSet};
 
 /// Which functions, function-typed parameters and closures can fail.
@@ -34,6 +34,8 @@ struct Effects<'a> {
     names: HashSet<&'a str>,
     /// Locals the body changes: assignments, pushes, keyed sets and increments.
     assigned: HashSet<&'a str>,
+    /// Locals assigned by an assignment used as a value.
+    value_assigned: HashSet<&'a str>,
     /// Names called as function values.
     invoked: Vec<&'a str>,
     /// `(chain name, input name)` of optional chains over a local.
@@ -59,6 +61,20 @@ pub(crate) fn assigned_names(body: &[Stmt]) -> HashSet<&str> {
     let mut effects = Effects::default();
     effects.statements(body);
     effects.assigned
+}
+
+/// The locals of a module's functions that an assignment used as a value assigns (their
+/// first value may go unread).
+pub(crate) fn value_assigned_names(module: &Module) -> HashSet<String> {
+    let mut names = HashSet::new();
+    for item in &module.items {
+        if let Item::Function { body, .. } = item {
+            let mut effects = Effects::default();
+            effects.statements(body);
+            names.extend(effects.value_assigned.into_iter().map(str::to_owned));
+        }
+    }
+    names
 }
 
 pub(crate) fn used_names(body: &[Stmt]) -> HashSet<&str> {
@@ -180,6 +196,7 @@ impl<'a> Effects<'a> {
     fn absorb(&mut self, inner: Self, caught: bool) {
         self.names.extend(inner.names);
         self.assigned.extend(inner.assigned);
+        self.value_assigned.extend(inner.value_assigned);
         self.chains.extend(inner.chains);
         self.passed.extend(inner.passed);
         self.closures.extend(inner.closures);
@@ -410,6 +427,23 @@ impl<'a> Effects<'a> {
         self.nested.extend(inner.names);
     }
 
+    /// A replacement function, called during the call: its failures are the caller's.
+    fn replacement(&mut self, function: &'a Expr) {
+        match function {
+            Expr::Closure { body, .. } => {
+                let mut inner = self.nested();
+                inner.statements(body);
+                self.fatal |= inner.fatal;
+                self.throws |= inner.throws;
+                self.calls.extend(inner.calls);
+                self.invoked.extend(inner.invoked);
+            }
+            Expr::Variable { name } => self.invoked.push(name),
+            Expr::FnRef { name } => self.calls.push(name),
+            _ => {}
+        }
+    }
+
     /// A closure's captures are uses of the enclosing body; its failures are its own.
     fn closure(&mut self, local: Option<&'a str>, closure: &'a Expr) {
         if let Some(body) = nested_body(closure) {
@@ -419,6 +453,7 @@ impl<'a> Effects<'a> {
             self.nested.extend(inner.names.iter().copied());
             self.names.extend(inner.names);
             self.assigned.extend(inner.assigned);
+            self.value_assigned.extend(inner.value_assigned);
             self.throws |= inner.throws;
             self.data_view |= inner.data_view;
             self.closures.push((local, closure));
@@ -674,6 +709,12 @@ impl<'a> Effects<'a> {
                 self.expression(end);
             }
             Expr::TextOp { op, input, args } => {
+                // normalize's RangeError is an error in every module, like the errors of regular
+                // expressions; the other string RangeErrors only where the module catches.
+                if op.is_normalize() && text_op_throws(*op, input, args) {
+                    self.fatal = true;
+                    self.throws = true;
+                }
                 self.fatal |= self.range_errors && text_op_throws(*op, input, args);
                 self.expression(input);
                 self.expressions(args);
@@ -700,7 +741,10 @@ impl<'a> Effects<'a> {
                 checked,
             } => {
                 // A SyntaxError for an invalid pattern or flags.
-                self.fatal |= self.range_errors && !checked;
+                if !checked {
+                    self.fatal = true;
+                    self.throws = true;
+                }
                 self.expression(pattern);
                 if let Some(flags) = flags {
                     self.expression(flags);
@@ -708,13 +752,28 @@ impl<'a> Effects<'a> {
             }
             Expr::RegExpCall { op, args } => {
                 // A TypeError for a regex that is not global.
-                self.fatal |= self.range_errors && op.throws();
+                if op.throws() {
+                    self.fatal = true;
+                    self.throws = true;
+                }
                 self.expressions(args);
+                if matches!(op, RegExpOp::ReplaceWith | RegExpOp::ReplaceAllWith)
+                    && let Some(function) = args.get(2)
+                {
+                    self.replacement(function);
+                }
             }
-            Expr::RegexCall { input, args, .. } => {
+            Expr::RegexCall {
+                op, input, args, ..
+            } => {
                 self.expression(input);
                 for arg in args {
                     self.expression(arg);
+                }
+                if *op == RegexOp::ReplaceWith
+                    && let Some(function) = args.first()
+                {
+                    self.replacement(function);
                 }
             }
             Expr::DictLiteral { entries, .. } => {
@@ -770,7 +829,7 @@ impl<'a> Effects<'a> {
             | Expr::MatchGet { input: value, .. }
             | Expr::MatchGroups { input: value }
             | Expr::MatchList { input: value, .. }
-            | Expr::MatchIndex { input: value }
+            | Expr::MatchIndex { input: value, .. }
             | Expr::MatchLength { input: value }
             | Expr::MatchGroup { input: value, .. }
             | Expr::DictValues { input: value }
@@ -889,10 +948,14 @@ impl<'a> Effects<'a> {
                 self.names.insert(name);
                 self.assigned.insert(name);
             }
-            Expr::AssignValue { name, value } => {
+            Expr::AssignValue { name, value, cell } => {
                 self.expression(value);
                 self.names.insert(name);
-                self.assigned.insert(name);
+                // A cell changes what it holds, not the local.
+                if !cell {
+                    self.assigned.insert(name);
+                    self.value_assigned.insert(name);
+                }
             }
             Expr::Variable { name } | Expr::Move { name } | Expr::Copy { name } => {
                 self.names.insert(name);

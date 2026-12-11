@@ -71,10 +71,12 @@ test('assignments used as values and lastIndex writes match JavaScript', async t
   await compareStrings(t, ASSIGNMENTS, ['execLoop', 'lastIndexExpr']);
 });
 
-test('assignments to collections and function locals used as values fail at conversion', t => {
+test('assignments of collections kept as values and of function locals fail at conversion', t => {
   rejects(t, [
-    ['an array local', 'export function f(): number { let a: number[] = []; let n = 0; if ((a = [1]).length > 0) n = 1; return n + a.length; }',
-      /assignment used as a value/u],
+    ['an array kept', 'export function f(): number { let a: number[] = []; const b = (a = [1]); b.push(2); return a.length; }',
+      /only read in place/u],
+    ['a function local', 'export function f(): number { let g = (x: number) => x; const h = (x: number) => x + 1; return (g = h)(1); }',
+      /function/u],
   ]);
 });
 
@@ -137,11 +139,6 @@ test('the v flag matches JavaScript', async t => {
   await compareStrings(t, SETS, ['literals', 'dynamic', 'flagsOf'], { 'tsconfig.json': ES2024 });
 });
 
-test('properties of strings fail at conversion', t => {
-  rejects(t, [
-    ['RGI_Emoji', 'export function f(s: string): boolean { return new RegExp("\\\\p{RGI_Emoji}", "v").test(s); }', /property of strings/u],
-  ]);
-});
 
 // The array a global match of a literal returns, passed where a match is expected.
 const INTEROP = String.raw`
@@ -156,4 +153,171 @@ export function interop(): string {
 
 test('global literal matches pass as matches', async t => {
   await compareStrings(t, INTEROP, ['interop']);
+});
+
+// Groups and indices that are undefined: a group that did not take part, the list of a global
+// match, indices without the d flag; duplicate names in different alternatives (ES2025).
+const UNDEFINED = String.raw`
+export function groupsUndefined(): string {
+  const m = 'b'.match(/(?<a>a)?(?<b>b)/);
+  const g = m?.groups;
+  const out: string[] = [];
+  if (g) {
+    out.push(String(g['a']), String(g['b']), String('a' in g), Object.keys(g).join(','), String(g.a === undefined));
+  }
+  const re = new RegExp('(?<x>x)|(?<y>y)', 'g');
+  for (const mm of 'xy'.matchAll(re)) {
+    const gg = mm.groups;
+    out.push(gg ? (gg['x'] ?? '-') + (gg['y'] ?? '-') : 'none');
+  }
+  return out.join('|');
+}
+export function groupsArgument(): string {
+  const a = 'ab'.replace(/(?<p>a)|(?<q>b)/g, (all: string, p: string | undefined, q: string | undefined, at: number, s: string, gs: Record<string, string | undefined>) => '[' + (gs['p'] ?? '-') + (gs['q'] ?? '-') + ']');
+  const re = new RegExp('(?<p>a)|(?<q>b)', 'g');
+  const b = 'ab'.replace(re, (all: string, p: string | undefined, q: string | undefined, at: number, s: string, gs: Record<string, string | undefined>) => '<' + (gs['p'] ?? '-') + (gs['q'] ?? '-') + '>');
+  return a + b;
+}
+export function listUndefined(): string {
+  const re = new RegExp('a', 'g');
+  const m = 'aXa'.match(re);
+  return [String(m?.index), String(m?.groups === undefined), String(m?.length)].join(',');
+}
+export function indicesWithout(): string {
+  const m = /(a)(b)?/.exec('xa');
+  const d = /(a)(b)?/d.exec('xa');
+  return [String(m?.indices?.[0]?.join('-')), String(m?.indices?.length), String(d?.indices?.[1]?.join('-')), String(d?.indices?.[2] === undefined), String(d?.indices?.length), String(m?.indices?.groups?.x === undefined)].join(';');
+}
+export function duplicateNames(): string {
+  const r1 = /(?<n>a)|(?<n>b)/;
+  const r2 = new RegExp('(?:(?<n>c)|d)(?:e|(?<n>f))\\k<n>');
+  const out = [String('b'.match(r1)?.groups?.['n']), String('a'.match(r1)?.groups?.n), String(r2.exec('dff')?.groups?.['n']), String(r2.test('dfe'))];
+  out.push('xb'.replace(/(?<n>a)|(?<n>b)/, '[$<n>]'), String(/(?:(?<n>a)|(?<n>b))\k<n>/.test('bb')));
+  return out.join(',');
+}
+`;
+
+test('undefined groups, indices and indexes and duplicate group names match JavaScript', async t => {
+  await compareStrings(t, UNDEFINED, ['groupsUndefined', 'groupsArgument', 'listUndefined', 'indicesWithout', 'duplicateNames']);
+});
+
+// The properties of strings of the v flag, in literals (compiled at run time) and patterns.
+const EMOJI = String.raw`
+function at(text: string, marker: string): string {
+  return text.indexOf(marker) + ':' + text.lastIndexOf(marker) + ':' + text.length;
+}
+const FAMILY = '\u{1F468}\u200D\u{1F469}\u200D\u{1F467}';
+const SAMPLE = 'a' + FAMILY + 'b\u{1F1FA}\u{1F1F8}c#\uFE0F\u20E3d\u{1F44D}\u{1F3FD}e\u{1F3F4}\u{E0067}\u{E0062}\u{E0073}\u{E0063}\u{E0074}\u{E007F}f\u2764\uFE0Fg\u263Ah\u{1F600}';
+export function literals(): string {
+  const all: string[] = [];
+  for (const m of SAMPLE.matchAll(/\p{RGI_Emoji}/gv)) all.push(m[0]);
+  const parts = [String(all.length), at(SAMPLE.replace(/\p{RGI_Emoji_Flag_Sequence}/gv, '<F>'), '<F>'), at(SAMPLE.replace(/[\p{Emoji_Keycap_Sequence}\p{RGI_Emoji_Tag_Sequence}]/gv, '<K>'), '<K>'),
+    String(SAMPLE.split(/\p{RGI_Emoji_ZWJ_Sequence}/v).length), String(/^\p{Basic_Emoji}$/v.test('\u263A')), String(/^\p{Basic_Emoji}$/v.test('\u2764\uFE0F')),
+    String(SAMPLE.replace(/\p{RGI_Emoji_Modifier_Sequence}/gv, '<M>').length), String(/^[\p{RGI_Emoji}--\q{\u{1F600}}]$/v.test('\u{1F600}'))];
+  return parts.join('|') + all.map(e => e.length).join(',');
+}
+export function dynamic(name: string, flags: string): string {
+  const re = new RegExp('\\p{' + name + '}', flags);
+  const found: string[] = [];
+  for (const m of SAMPLE.matchAll(re)) found.push(m.index + ':' + m[0].length);
+  return found.join(',');
+}
+export function dynamicAll(): string {
+  return ['RGI_Emoji', 'Basic_Emoji', 'Emoji_Keycap_Sequence', 'RGI_Emoji_Modifier_Sequence', 'RGI_Emoji_Flag_Sequence', 'RGI_Emoji_Tag_Sequence', 'RGI_Emoji_ZWJ_Sequence']
+    .map(name => dynamic(name, 'gv') + '/' + dynamic(name, 'gvi')).join(' ');
+}
+export function errors(): string {
+  const out: string[] = [];
+  for (const p of ['\\P{RGI_Emoji}', '[^\\p{RGI_Emoji}]', '\\p{RGI_Emoji}', '[\\p{RGI_Emoji}&&\\p{Basic_Emoji}]', '\\p{rgi_emoji}', '[^[\\p{RGI_Emoji}--\\q{x}]]']) {
+    for (const f of ['v', 'u']) {
+      try {
+        const re = new RegExp(p, f);
+        out.push('ok' + re.source.length);
+      } catch (e) {
+        out.push(e instanceof Error ? e.name + ':' + e.message : 'x');
+      }
+    }
+  }
+  return out.join('\n');
+}
+`;
+
+test('properties of strings match JavaScript', async t => {
+  await compareStrings(t, EMOJI, ['literals', 'dynamicAll', 'errors'], { 'tsconfig.json': ES2024 });
+});
+
+// Assignments as values of collections and shared cells; function parameters and throwing
+// functions as replacements; regex errors caught in a caller, without a try where they occur.
+const VALUES = String.raw`
+export function collections(): string {
+  const source: number[][] = [[1, 2], [3], [], [4, 5, 6]];
+  let row: number[] = [];
+  let i = 0;
+  const out: number[] = [];
+  while ((row = source[i++] ?? []).length > 0) out.push(row.length);
+  let set = new Set<number>();
+  if ((set = new Set([1, 2, 2])).size > 1) out.push(set.size);
+  if ((set = new Set<number>()).has(1)) out.push(-1);
+  let names: string[] = [];
+  const first = (names = ['x', 'y'])[0] ?? '';
+  return out.join(',') + first + names.length;
+}
+export function cells(): string {
+  let count = 0;
+  let label = 'a';
+  const bump = () => { count += 1; label += '!'; };
+  bump();
+  const seen = (count = 10) + 1;
+  const text = (label = 'z') + label;
+  bump();
+  return [String(seen), String(count), text, label].join(',');
+}
+function shout(s: string): string { return s.toUpperCase(); }
+function guarded(s: string): string {
+  if (s === 'x') throw new Error('no x');
+  return '[' + s + ']';
+}
+export function viaParam(f: (s: string) => string, input: string): string {
+  return input.replace(/[a-z]/g, f) + input.replace(new RegExp('b', 'g'), f);
+}
+export function params(): string {
+  return viaParam(shout, 'abc') + viaParam(s => s + s, 'ab');
+}
+export function throwing(input: string): string {
+  try {
+    return input.replace(/[a-z]/g, guarded) + input.replace(new RegExp('[a-z]', 'g'), (s: string) => { if (s === 'y') throw new RangeError('y!'); return s; });
+  } catch (e) {
+    return e instanceof Error ? e.name + ':' + e.message : 'other';
+  }
+}
+export function throwingAll(): string {
+  return [throwing('ab'), throwing('axb'), throwing('ayb')].join('|');
+}
+export function uncaught(input: string): string {
+  return input.replace(/q/g, guarded);
+}
+export function syntax(p: string): string {
+  try {
+    return new RegExp(p).source;
+  } catch (e) {
+    return e instanceof SyntaxError ? 'SyntaxError:' + e.message : 'other';
+  }
+}
+function compile(p: string): RegExp {
+  return new RegExp(p, 'g');
+}
+export function outside(): string {
+  try {
+    return compile('(').source;
+  } catch (e) {
+    return e instanceof Error ? e.name + ':' + e.message : 'other';
+  }
+}
+export function errorsAll(): string {
+  return [syntax('a('), syntax('[b-a]'), syntax('ok'), outside(), uncaught('qq')].join('|');
+}
+`;
+
+test('assignments, replacement functions and regex errors match JavaScript', async t => {
+  await compareStrings(t, VALUES, ['collections', 'cells', 'params', 'throwingAll', 'errorsAll']);
 });

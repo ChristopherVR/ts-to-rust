@@ -5,7 +5,7 @@ pub mod __tsr_regex_compile {
     //! SyntaxError messages, building the same programs `src/regex.mjs` builds for literals.
     //! Case-insensitive classes and `\p{..}` sets come from `__tsr_regex_unicode`, generated
     //! with Node. With the `v` flag (unicodeSets), classes nest and take set operations and
-    //! strings (`\q{..}`); properties of strings (`\p{RGI_Emoji}`) are unsupported and panic.
+    //! strings (`\q{..}`, and the properties of strings such as `\p{RGI_Emoji}`).
 
     use super::__tsr_regex::{Node, RegExp, Regex, Thrown, UNBOUNDED};
     use super::__tsr_regex_unicode as data;
@@ -256,16 +256,49 @@ pub mod __tsr_regex_compile {
     const INVALID_SET_OPERATION: &str = "Invalid set operation in character class";
     const NEGATED_CLASS_WITH_STRINGS: &str = "Negated character class may contain strings";
 
-    /// The properties of strings of the `v` flag.
-    const STRING_PROPERTIES: [&str; 7] = [
-        "Basic_Emoji",
-        "Emoji_Keycap_Sequence",
-        "RGI_Emoji_Modifier_Sequence",
-        "RGI_Emoji_Flag_Sequence",
-        "RGI_Emoji_Tag_Sequence",
-        "RGI_Emoji_ZWJ_Sequence",
-        "RGI_Emoji",
-    ];
+    /// A property of strings of the `v` flag (`RGI_Emoji` is the union of the others): its
+    /// single code points and its longer strings.
+    fn string_property(name: &str) -> Option<(Ranges, Vec<Vec<u32>>)> {
+        let parts: Vec<&(&str, usize, &str)> = if name == "RGI_Emoji" {
+            data::STRING_PROPERTIES.iter().collect()
+        } else {
+            data::STRING_PROPERTIES
+                .iter()
+                .filter(|(candidate, ..)| *candidate == name)
+                .collect()
+        };
+        if parts.is_empty() {
+            return None;
+        }
+        let mut ranges = Vec::new();
+        let mut strings = Vec::new();
+        for &&(_, set, encoded) in &parts {
+            ranges.extend(decode_set(data::SETS[set]));
+            let numbers = decode(encoded);
+            let mut numbers = numbers.iter().copied();
+            let count = numbers.next().unwrap_or(0);
+            let mut previous: Vec<u32> = Vec::new();
+            for _ in 0..count {
+                let shared = numbers.next().expect("a shared prefix") as usize;
+                let rest = numbers.next().expect("a length");
+                let mut string = previous[..shared].to_vec();
+                let mut before = string.last().copied().unwrap_or(0x1F000);
+                for _ in 0..rest {
+                    let zigzag = numbers.next().expect("a code point");
+                    let code = if zigzag % 2 == 0 {
+                        before + zigzag / 2
+                    } else {
+                        before - zigzag.div_ceil(2)
+                    };
+                    string.push(code);
+                    before = code;
+                }
+                strings.push(string.clone());
+                previous = string;
+            }
+        }
+        Some((normalize(ranges), strings))
+    }
 
     /// A class of the `v` flag: characters (case-closed under `i`), strings that are not one
     /// character long, and whether its syntax may contain strings (a negated class may not).
@@ -296,14 +329,14 @@ pub mod __tsr_regex_compile {
         Set(Ranges),
     }
 
-    /// A group being parsed: its capture index (for a group that does not capture, the
-    /// number of captures started before it; 0 for the pattern) and the number of captures
-    /// started at its last `|`. A name may repeat when its earlier group's index lies in
-    /// `capture..=alternatives` of an enclosing frame (V8's rule, which differs from the
-    /// specification's).
+    /// A group being parsed (V8's parser state): its capture index (for a group that does not
+    /// capture, the number of captures started before it; 0 for the pattern) and the interval
+    /// of capture indexes that cannot take part with it, inherited from the enclosing group
+    /// and widened at each `|`. A name may repeat when its earlier group's index lies in the
+    /// interval of the repeating group (V8's rule, which differs from the specification's).
     struct Frame {
         capture: usize,
-        alternatives: usize,
+        interval: (usize, usize),
     }
 
     struct Parser {
@@ -327,8 +360,8 @@ pub mod __tsr_regex_compile {
         references: Vec<String>,
         /// The `v` flag.
         sets: bool,
-        /// A property of strings was used (unsupported once the pattern parses).
-        string_property: bool,
+        /// The strings of the property of strings `class_escape` just read.
+        property_strings: Option<Vec<Vec<u32>>>,
     }
 
     fn is_digit(c: u32) -> bool {
@@ -437,7 +470,12 @@ pub mod __tsr_regex_compile {
                 }
                 self.pos += 1;
                 let groups = self.groups;
-                self.frames.last_mut().expect("a frame").alternatives = groups;
+                let frame = self.frames.last_mut().expect("a frame");
+                if frame.interval.1 != 0 {
+                    frame.interval.1 = groups;
+                } else {
+                    frame.interval = (frame.capture, groups);
+                }
             }
             Ok(if items.len() == 1 {
                 items.pop().expect("one alternative")
@@ -629,6 +667,10 @@ pub mod __tsr_regex_compile {
                 return Err(ESCAPE_AT_END);
             }
             if let Some(set) = self.class_escape(false)? {
+                if let Some(strings) = self.property_strings.take() {
+                    let set = self.property_set(set, strings);
+                    return Ok(self.set_node(set));
+                }
                 return Ok(self.atom_set(set));
             }
             let next = char::from_u32(next).unwrap_or('\u{0}');
@@ -708,13 +750,17 @@ pub mod __tsr_regex_compile {
                 's' | 'S' => SPACE.to_vec(),
                 'w' | 'W' if self.unicode && self.ignore_case => closure(WORD.to_vec(), true),
                 'w' | 'W' => WORD.to_vec(),
-                'p' if self.sets && self.string_property_at(self.pos + 2) => {
+                'p' if self.sets && self.string_property_at(self.pos + 2).is_some() => {
+                    let (ranges, strings) = self
+                        .string_property_at(self.pos + 2)
+                        .expect("a property of strings");
                     while !self.is('}') {
                         self.pos += 1;
                     }
                     self.pos += 1;
-                    self.string_property = true;
-                    return Ok(Some(Vec::new()));
+                    // The caller takes the strings (a class operand or an atom).
+                    self.property_strings = Some(strings);
+                    return Ok(Some(ranges));
                 }
                 'p' | 'P' if self.sets && self.ignore_case => {
                     // With `v` and `i`, a complement is of the case-closed set.
@@ -755,18 +801,33 @@ pub mod __tsr_regex_compile {
             }))
         }
 
-        /// Whether `{name}` at `at` names a property of strings.
-        fn string_property_at(&self, at: usize) -> bool {
+        /// The property of strings `{name}` at `at` names, if it names one.
+        fn string_property_at(&self, at: usize) -> Option<(Ranges, Vec<Vec<u32>>)> {
             if self.chars.get(at) != Some(&('{' as u32)) {
-                return false;
+                return None;
             }
             let name: Option<String> = self.chars[at + 1..]
                 .iter()
                 .take_while(|&&c| c != '}' as u32)
                 .map(|&c| char::from_u32(c))
                 .collect();
-            let closed = self.chars[at + 1..].contains(&('}' as u32));
-            closed && name.is_some_and(|name| STRING_PROPERTIES.contains(&name.as_str()))
+            if !self.chars[at + 1..].contains(&('}' as u32)) {
+                return None;
+            }
+            string_property(&name?)
+        }
+
+        /// A class set of a property of strings' code points and strings (a `v` class
+        /// operand), case-closed under `i`.
+        fn property_set(&self, ranges: Ranges, strings: Vec<Vec<u32>>) -> ClassSet {
+            let mut set = self.leaf(ranges);
+            let mut seen = ::std::collections::HashSet::new();
+            set.strings = strings
+                .into_iter()
+                .filter(|string| seen.insert(self.key(string)))
+                .collect();
+            set.may_strings = true;
+            set
         }
 
         /// A set of the `v` flag's class as a single character atom, or an alternation of its
@@ -776,17 +837,11 @@ pub mod __tsr_regex_compile {
                 return Node::Set(Cow::Owned(set.ranges));
             }
             let mut strings = set.strings;
-            strings.sort_by_key(|string| ::core::cmp::Reverse(string.len()));
-            let empty = strings.last().is_some_and(Vec::is_empty);
-            if empty {
-                strings.pop();
-            }
-            let mut items: Vec<Node> = strings
-                .iter()
-                .map(|string| {
-                    Node::Seq(string.iter().map(|&c| self.atom_set(singleton(c))).collect())
-                })
-                .collect();
+            let empty = strings.iter().any(Vec::is_empty);
+            strings.retain(|string| !string.is_empty());
+            // The strings as a tree of their common prefixes: at each point the longer strings
+            // come first, so the strings that match are tried longest first.
+            let mut items = self.string_tree(&strings, 0);
             if !set.ranges.is_empty() {
                 items.push(Node::Set(Cow::Owned(set.ranges)));
             }
@@ -794,6 +849,43 @@ pub mod __tsr_regex_compile {
                 items.push(Node::Seq(Vec::new()));
             }
             Node::Alt(items)
+        }
+
+        /// Alternatives matching `strings` (that share their first `depth` characters) from
+        /// their character at `depth`, longest first.
+        fn string_tree(&self, strings: &[Vec<u32>], depth: usize) -> Vec<Node> {
+            let mut groups: Vec<(u32, Vec<Vec<u32>>)> = Vec::new();
+            for string in strings {
+                let key = self.key(&string[depth..=depth])[0];
+                match groups.iter_mut().find(|(candidate, _)| *candidate == key) {
+                    Some((_, group)) => group.push(string.clone()),
+                    None => groups.push((key, vec![string.clone()])),
+                }
+            }
+            groups
+                .into_iter()
+                .map(|(_, group)| {
+                    let atom = self.atom_set(singleton(group[0][depth]));
+                    let ends = group.iter().any(|string| string.len() == depth + 1);
+                    let longer: Vec<Vec<u32>> = group
+                        .into_iter()
+                        .filter(|string| string.len() > depth + 1)
+                        .collect();
+                    if longer.is_empty() {
+                        return atom;
+                    }
+                    let mut rest = self.string_tree(&longer, depth + 1);
+                    if ends {
+                        rest.push(Node::Seq(Vec::new()));
+                    }
+                    let rest = if rest.len() == 1 {
+                        rest.pop().expect("one alternative")
+                    } else {
+                        Node::Alt(rest)
+                    };
+                    Node::Seq(vec![atom, rest])
+                })
+                .collect()
         }
 
         /// A set of characters as a `v` class operand: case-closed under `i`.
@@ -974,15 +1066,12 @@ pub mod __tsr_regex_compile {
                 if self.next() == 'q' as u32 {
                     return self.string_disjunction().map(Operand::Set);
                 }
-                let before = ::core::mem::take(&mut self.string_property);
                 let escape = self.class_escape(true)?;
-                let strings = self.string_property;
-                // Kept until the pattern has parsed (its errors come first).
-                self.string_property |= before;
                 if let Some(set) = escape {
-                    let mut set = self.leaf(set);
-                    set.may_strings = strings;
-                    return Ok(Operand::Set(set));
+                    return Ok(Operand::Set(match self.property_strings.take() {
+                        Some(strings) => self.property_set(set, strings),
+                        None => self.leaf(set),
+                    }));
                 }
             }
             if self.is('[') {
@@ -1366,9 +1455,10 @@ pub mod __tsr_regex_compile {
                     name = Some(self.group_name()?);
                 }
             }
+            let interval = self.frames.last().expect("a frame").interval;
             self.frames.push(Frame {
                 capture: if capture { index } else { self.groups },
-                alternatives: 0,
+                interval,
             });
             let body = self.disjunction();
             (self.ignore_case, self.multiline, self.dot_all) = saved;
@@ -1378,13 +1468,11 @@ pub mod __tsr_regex_compile {
             }
             self.pos += 1;
             if let Some(name) = name {
-                let conflict = self.names.iter().any(|(other, earlier)| {
-                    *other == name
-                        && !self
-                            .frames
-                            .iter()
-                            .any(|frame| (frame.capture..=frame.alternatives).contains(earlier))
-                });
+                let (first, last) = self.frames.last().expect("a frame").interval;
+                let conflict = self
+                    .names
+                    .iter()
+                    .any(|(other, earlier)| *other == name && !(first..=last).contains(earlier));
                 if conflict {
                     return Err(DUPLICATE_CAPTURE_GROUP_NAME);
                 }
@@ -1651,11 +1739,11 @@ pub mod __tsr_regex_compile {
             names: Vec::new(),
             frames: vec![Frame {
                 capture: 0,
-                alternatives: 0,
+                interval: (0, 0),
             }],
             references: Vec::new(),
             sets,
-            string_property: false,
+            property_strings: None,
         };
         parser.scan();
         let parsed = parser.disjunction().and_then(|node| {
@@ -1682,10 +1770,6 @@ pub mod __tsr_regex_compile {
             text.extend(message.encode_utf16());
             syntax_error(text)
         })?;
-        assert!(
-            !parser.string_property,
-            "unsupported: a property of strings (\\p{{RGI_Emoji}} and the like) in a regular expression"
-        );
         resolve(&mut node, &parser.references, &names);
         Ok(Regex {
             source: Cow::Owned(escape_source(pattern)),

@@ -3,11 +3,17 @@
 // value), computed with this Node's own regular expression engine so that patterns compiled at
 // run time match exactly as Node does. Run with the Node version the compiler targets:
 //
-//   node scripts/regex-unicode.mjs
+//   node scripts/regex-unicode.mjs [emoji data directory]
+//
+// The properties of strings (`\p{RGI_Emoji}` and the others of the `v` flag) are sets of
+// sequences no code point loop can find: their candidates come from the Unicode emoji data files
+// of Node's Unicode version (emoji-sequences.txt and emoji-zwj-sequences.txt, read from the
+// directory given or fetched from unicode.org), and each one is kept exactly when Node matches it.
 //
 // The property spellings below are every name and value alias V8 accepts in `\p{..}` (checked
 // against Node when the script runs: a spelling Node rejects stops the script).
-import { writeFileSync } from 'node:fs';
+import { readFileSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
 
 const MAX = 0x10ffff;
 const BINARY = [
@@ -357,6 +363,105 @@ function caseFolds(classes) {
   });
 }
 
+// The properties of strings, in the order regex_compile.rs names them; RGI_Emoji is the union
+// of the others (checked).
+const STRING_PROPERTIES = ['Basic_Emoji', 'Emoji_Keycap_Sequence', 'RGI_Emoji_Modifier_Sequence',
+  'RGI_Emoji_Flag_Sequence', 'RGI_Emoji_Tag_Sequence', 'RGI_Emoji_ZWJ_Sequence'];
+async function emojiCandidates() {
+  const files = ['emoji-sequences.txt', 'emoji-zwj-sequences.txt'];
+  const directory = process.argv[2];
+  const texts = await Promise.all(files.map(async file => {
+    if (directory) return readFileSync(join(directory, file), 'utf8');
+    const url = `https://www.unicode.org/Public/${process.versions.unicode}.0/emoji/${file}`;
+    const response = await fetch(url);
+    if (!response.ok) throw new Error(`fetching ${url}: ${response.status}`);
+    return response.text();
+  }));
+  const candidates = new Set();
+  for (const text of texts) {
+    for (const line of text.split('\n')) {
+      const field = /^([0-9A-F][0-9A-F .]*?)\s*;/.exec(line)?.[1];
+      if (!field) continue;
+      const codes = field.split(/\s+/).map(hex => parseInt(hex, 16));
+      if (field.includes('..')) {
+        const [low, high] = field.split('..').map(hex => parseInt(hex, 16));
+        for (let code = low; code <= high; code++) candidates.add(String.fromCodePoint(code));
+      } else {
+        candidates.add(String.fromCodePoint(...codes));
+      }
+    }
+  }
+  return [...candidates].filter(candidate => [...candidate].length > 1);
+}
+// Each property: its single code points (an index of `SETS`) and its longer strings, sorted.
+async function stringProperties() {
+  const candidates = await emojiCandidates();
+  const singles = body => {
+    const probe = new RegExp(`^\\p{${body}}$`, 'v');
+    const out = [];
+    let start = -1;
+    for (let code = 0; code <= MAX + 1; code++) {
+      const inside = code <= MAX && probe.test(String.fromCodePoint(code));
+      if (inside && start < 0) start = code;
+      if (!inside && start >= 0) {
+        out.push([start, code - 1]);
+        start = -1;
+      }
+    }
+    return out;
+  };
+  const strings = body => {
+    const probe = new RegExp(`^\\p{${body}}$`, 'v');
+    return candidates.filter(candidate => probe.test(candidate)).map(text => [...text].map(char => char.codePointAt(0)))
+      .sort((a, b) => {
+        for (let index = 0; index < Math.min(a.length, b.length); index++) if (a[index] !== b[index]) return a[index] - b[index];
+        return a.length - b.length;
+      });
+  };
+  const properties = STRING_PROPERTIES.map(name => ({ name, singles: singles(name), strings: strings(name) }));
+  const union = new Set(properties.flatMap(({ strings }) => strings.map(codes => codes.join())));
+  const all = strings('RGI_Emoji');
+  const allSingles = singles('RGI_Emoji').join();
+  if (all.length !== union.size || all.some(codes => !union.has(codes.join()))
+      || allSingles !== properties.flatMap(({ singles }) => singles).join()) {
+    throw new Error('RGI_Emoji is not the union of the other properties of strings');
+  }
+  // The Unicode data names every sequence Node accepts: a sequence of two code points that the
+  // files leave out (a code point and a variation selector, say) would be one Node matches here.
+  for (const { name, singles } of properties) {
+    const probe = new RegExp(`^\\p{${name}}$`, 'v');
+    for (const [low, high] of singles) {
+      for (let code = low; code <= high; code++) {
+        for (const tail of [0xfe0f, 0x20e3, 0x1f3fb, 0x200d]) {
+          const text = String.fromCodePoint(code, tail);
+          if (probe.test(text) && !candidates.includes(text)) throw new Error(`${name} has ${text} beyond the files`);
+        }
+      }
+    }
+  }
+  return properties;
+}
+// Strings sorted, each as the length of the prefix it shares with the one before, the number of
+// code points after it and those code points (each as the zigzag-encoded difference from the
+// code point before it, or from 0x1F000 for the first).
+function encodeStrings(strings) {
+  const numbers = [strings.length];
+  let previous = [];
+  for (const codes of strings) {
+    let shared = 0;
+    while (shared < codes.length && shared < previous.length && codes[shared] === previous[shared]) shared++;
+    numbers.push(shared, codes.length - shared);
+    let before = shared ? codes[shared - 1] : 0x1f000;
+    for (const code of codes.slice(shared)) {
+      const delta = code - before;
+      numbers.push(delta < 0 ? -2 * delta - 1 : 2 * delta);
+      before = code;
+    }
+    previous = codes;
+  }
+  return numbers;
+}
+
 const sets = [];
 const setIds = new Map();
 function setId(list) {
@@ -403,6 +508,7 @@ const encodeClasses = list => encode(list.flatMap(members => [members.length, me
   ...members.slice(1).map((code, index) => code - members[index] - 1)]));
 const names = entries => entries.map(([name, id]) => `(${JSON.stringify(name)}, ${id})`).join(', ');
 
+const strings = await stringProperties();
 const lone = table([...BINARY, ...GENERAL_CATEGORY], '');
 const general = table(GENERAL_CATEGORY, 'gc=');
 const script = table(SCRIPT, 'sc=');
@@ -432,6 +538,13 @@ const lines = [
   `    pub static SCRIPT: &[(&str, usize)] = &[${names(script)}];`,
   '    /// `\\p{Script_Extensions=Value}` (also `scx=`).',
   `    pub static SCRIPT_EXTENSIONS: &[(&str, usize)] = &[${names(extensions)}];`,
+  '    /// The properties of strings (`v` flag) other than `RGI_Emoji`, their union: the name, its',
+  '    /// single code points (an index of `SETS`) and its longer strings, sorted: their count,',
+  '    /// then each one\'s prefix shared with the string before, the number of code points after',
+  '    /// it and those code points as zigzag differences from the one before (from U+1F000 first).',
+  `    pub static STRING_PROPERTIES: &[(&str, usize, &str)] = &[`,
+  ...strings.map(({ name, singles, strings }) => `        (${JSON.stringify(name)}, ${setId(singles)}, ${JSON.stringify(encode(encodeStrings(strings)))}),`),
+  '    ];',
   '    /// The code points of each property value as sorted, disjoint ranges: the first low',
   '    /// bound, then each range\'s length minus one and the gap (minus two) to the next range.',
   '    pub static SETS: &[&str] = &[',

@@ -265,7 +265,12 @@ export function compileRegex(pattern, flags) {
         name += String.fromCodePoint(chars[pos++]);
       }
       pos++;
-      if (sets && STRING_PROPERTIES.has(name)) unsupported(`the property of strings \\p{${name}} is unsupported`);
+      if (sets && STRING_PROPERTIES.has(name)) {
+        // Compiled at run time instead (see regexOf in transpile.mjs).
+        const error = new RegexError(`the property of strings \\p{${name}} is compiled at run time`);
+        error.runtime = true;
+        throw error;
+      }
       const set = foldedForSets(property(name));
       return char === 'p' ? set : complement(set, max);
     }
@@ -459,7 +464,7 @@ export function compileRegex(pattern, flags) {
           }
           pos++;
           if (!/^[A-Za-z_$][A-Za-z0-9_$]*$/u.test(name)) unsupported('unsupported group name ' + name);
-          if (names.some(([existing]) => existing === name)) unsupported('duplicate group name ' + name);
+          // A name may repeat in different alternatives (Node has checked where).
           const index = ++groups;
           names.push([name, index]);
           const body = disjunction();
@@ -554,7 +559,9 @@ export function compileRegex(pattern, flags) {
     if (reference.name !== undefined) {
       const found = names.find(([name]) => name === reference.name);
       if (!found) unsupported('unknown group name ' + reference.name);
-      reference.index = found[1];
+      const all = names.filter(([name]) => name === reference.name).map(([, index]) => index);
+      reference.index = all[0];
+      if (all.length > 1) reference.others = all.slice(1);
       delete reference.name;
     }
     if (reference.index > groups) unsupported('back reference to a missing group (an octal escape in Annex B)');

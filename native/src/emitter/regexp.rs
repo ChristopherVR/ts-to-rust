@@ -14,7 +14,7 @@ impl Emitter<'_> {
     /// A call that returns `Result<T, Thrown>`: its error propagates as the JavaScript error
     /// in a module that catches errors, and panics as uncaught otherwise.
     fn regexp_result(&self, call: String, propagate: bool) -> Result<String> {
-        if self.catches && (self.current_fallible.get() || self.catching()) {
+        if self.current_fallible.get() || self.catching() {
             let call = format!(
                 "{call}.map_err(|error| self::__tsr_error::Error::new(error.name, error.message))"
             );
@@ -215,8 +215,9 @@ impl Emitter<'_> {
                 }
             }
             R::ReplaceWith | R::ReplaceAllWith => {
-                let call = self.regexp_replace_with(op == R::ReplaceAllWith, args, scope)?;
-                (Scalar::Text, self.regexp_result(call, propagate)?)
+                let call =
+                    self.regexp_replace_with(op == R::ReplaceAllWith, args, scope, propagate)?;
+                (Scalar::Text, call)
             }
             R::Split => {
                 let limit = match args.get(2) {
@@ -235,8 +236,14 @@ impl Emitter<'_> {
     /// `s.replace(re, fn)` with a `RegExp` value: the function's parameters take the match,
     /// the captures, the offset and the string by position, checked at run time against the
     /// regex's group count (see `Found`).
-    fn regexp_replace_with(&self, all: bool, args: &[Expr], scope: &Scopes) -> Result<String> {
-        let (function, ty) = self.replacement(&args[2], scope)?;
+    fn regexp_replace_with(
+        &self,
+        all: bool,
+        args: &[Expr],
+        scope: &Scopes,
+        propagate: bool,
+    ) -> Result<String> {
+        let (function, ty, fallible) = self.replacement(&args[2], scope)?;
         let Some((types, Scalar::Text)) = ty.signature() else {
             return invalid("a replacement function returns a string");
         };
@@ -249,17 +256,34 @@ impl Emitter<'_> {
                 Scalar::Text => Ok(format!("{found}.text({index})")),
                 Scalar::OptionalText => Ok(format!("{found}.optional({index})")),
                 Scalar::F64 => Ok(format!("{found}.number({index})")),
-                groups if Scalar::dict(Scalar::Text) == Some(groups) => Ok(format!(
+                groups if Scalar::dict(Scalar::OptionalText) == Some(groups) => Ok(format!(
                     "&self::__tsr_dict::Dict::from_entries({found}.groups({index}))"
+                )),
+                // Declared as strings: a group that did not take part panics.
+                groups if Scalar::dict(Scalar::Text) == Some(groups) => Ok(format!(
+                    "&self::__tsr_dict::Dict::from_entries({found}.defined_groups({index}))"
                 )),
                 _ => invalid("unsupported replacement function parameter"),
             })
             .collect::<Result<Vec<_>>>()?;
         let input = self.text_view(&args[0], scope)?;
         let re = self.regexp_operand(&args[1], scope)?;
-        Ok(format!(
+        if fallible {
+            // The error of the matches (a TypeError of replaceAll) first, then the function's.
+            let call = format!(
+                "{{ let mut {replace} = {function}; {MODULE}::string_replace_with_try({input}, {re}, {all}, &mut |{found}: &{MODULE}::Found<'_>| {replace}({})) }}.map_err(|error| self::__tsr_error::Error::new(error.name, error.message)).and_then(|replaced| replaced)",
+                arguments.join(", ")
+            );
+            return if propagate {
+                self.must_propagate(&call)
+            } else {
+                Ok(call)
+            };
+        }
+        let call = format!(
             "{{ let mut {replace} = {function}; {MODULE}::string_replace_with({input}, {re}, {all}, &mut |{found}: &{MODULE}::Found<'_>| {replace}({})) }}",
             arguments.join(", ")
-        ))
+        );
+        self.regexp_result(call, propagate)
     }
 }
