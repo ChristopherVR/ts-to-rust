@@ -2805,6 +2805,9 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
           : { kind: 'variable', name: local.name } };
         if (local.type === 'unit') return { type: 'undefined', ir: null };
         if (local.type === 'nullunit') return { type: 'undefined', ir: null, null: true };
+        // A cell is changed by closures, which TypeScript's narrowing ignores (a call in between
+        // may run one): it is read at its declared type.
+        if (local.cell) return read;
         if (nullishOf(local.type) && ts.isIdentifier(node)) return narrowNullish(read, node);
         if (unionAt(local.type) && ts.isIdentifier(node)) return narrowUnion(read, node);
         // TypeScript proved this read of an optional local is defined (for example after an

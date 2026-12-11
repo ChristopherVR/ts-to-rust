@@ -1431,6 +1431,47 @@ test('named groups of a match that may not take part match JavaScript', async t 
   } }], "import { run } from 'groups';\nexport function main(): string { return run('S12') + ',' + run('P7') + ',' + run('x'); }\n", ['--compile-package', 'groups']);
 });
 
+// A member read narrows later reads of the same reference only when nothing in between can
+// change it: a call that may null a property (or a closure that may null a local) keeps the
+// later read possibly null, as in JavaScript.
+test('reads after a call that may null the value match JavaScript', async t => {
+  await matchesNode(t, [{ cleared: {
+    'package.json': JSON.stringify({ name: 'cleared', version: '1.0.0', main: 'index.js', types: 'index.d.ts' }),
+    'index.d.ts': 'export declare function run(flag: boolean): string;\nexport declare function local(flag: boolean): string;\n',
+    'index.js': [
+      "'use strict';",
+      'function Box() {',
+      '\tthis.item = { v: 1 };',
+      '}',
+      'function run(flag) {',
+      '\tvar b = new Box();',
+      '\tfunction clear() {',
+      '\t\tb.item = null;',
+      '\t}',
+      '\tvar first = b.item.v;',
+      '\tif (flag) clear();',
+      '\tvar after = b.item;',
+      "\treturn first + ':' + (after === null ? 'gone' : after.v);",
+      '}',
+      'function Leaf() {',
+      '\tthis.v = 2;',
+      '}',
+      'function local(flag) {',
+      '\tvar o = new Leaf();',
+      '\tfunction drop() {',
+      '\t\to = null;',
+      '\t}',
+      '\tvar n = o.v;',
+      '\tif (flag) drop();',
+      '\tvar after = o;',
+      "\treturn n + ':' + (after === null ? 'gone' : after.v);",
+      '}',
+      'exports.run = run;',
+      'exports.local = local;',
+    ].join('\n'),
+  } }], "import { run, local } from 'cleared';\nexport function main(): string { return run(false) + ' ' + run(true) + ' ' + local(false) + ' ' + local(true); }\n", ['--compile-package', 'cleared']);
+});
+
 // A property every class sets to its own constant tells the classes apart: comparing it
 // narrows to the matching classes (`item.kind === LEAF` also tests `instanceof`, and a guard
 // function testing it is a type predicate). Calls of function values drop arguments no

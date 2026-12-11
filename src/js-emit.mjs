@@ -1587,6 +1587,23 @@ export function emitPackage(model, types, rootNames, { errors, memberNames, extr
         edits.push({ pos: node.getStart(source), end: node.getStart(source), text: `(${node.arguments[0].text} == null ? ${missing} : ` });
         edits.push({ pos: node.end, end: node.end, text: ')', after: true });
       }
+      // A local that closures assign is read at its declared type (`(o as Leaf | null)`): the
+      // checker's narrowing ignores that a call in between may run such a closure, and would
+      // carry that into copies (`const after = o`).
+      if (ts.isIdentifier(node) && !isAssignmentTarget(node) && !ts.isShorthandPropertyAssignment(node.parent)
+          && !(ts.isVariableDeclaration(node.parent) && node.parent.name === node) && !(ts.isParameter(node.parent) && node.parent.name === node)) {
+        const symbol = checker.getSymbolAtLocation(node);
+        const declaration = symbol?.valueDeclaration;
+        if (declaration && ts.isVariableDeclaration(declaration) && ts.isIdentifier(declaration.name)
+            && ts.findAncestor(declaration, isFunctionNode) && types.changedByClosure(symbol)) {
+          const inferred = types.variable(declaration, classRef, env.s);
+          if (!inferred.error && inferred.nullable) {
+            edits.push({ pos: node.getStart(source), end: node.getStart(source), text: '(' });
+            // (Before any assertion of the read itself, which then applies to the cast.)
+            edits.push({ pos: node.end, end: node.end, text: ` as ${typed(inferred, declaration, 'variable ' + declaration.name.text)})` });
+          }
+        }
+      }
       // A dictionary read of a key an own-key test just proved present.
       if (ts.isElementAccessExpression(node) && !isAssignmentTarget(node) && types.isPresentRead(node, env.s)) {
         edits.push({ pos: node.end, end: node.end, text: '!', after: true });

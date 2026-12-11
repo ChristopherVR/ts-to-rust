@@ -67,7 +67,7 @@ export function arrayPrototypeCall(node, alias) {
 const isFunctionNode = node => ts.isFunctionExpression(node) || ts.isFunctionDeclaration(node) || ts.isArrowFunction(node)
   || ts.isMethodDeclaration(node) || ts.isGetAccessorDeclaration(node) || ts.isSetAccessorDeclaration(node);
 
-export function inferTypes(model, { seeds, imported, recordClasses = new Map(), assignedVars = new Set() } = {}) {
+export function inferTypes(model, { seeds, imported, recordClasses = new Map(), assignedVars = new Set(), neverReturning = new Set() } = {}) {
   const { checker, classes } = model;
   const owners = ownersOf(model);
   const classByOrder = new Map([...classes.values()].map(info => [info.order, info]));
@@ -1011,6 +1011,35 @@ export function inferTypes(model, { seeds, imported, recordClasses = new Map(), 
   // Whether `region` may change the reference before `use` reads it: an assignment that ends
   // before the read, or one in a loop inside `region` that also contains the read (a later
   // iteration reaches the read again). Without `use`, any assignment in `region`.
+  // Whether evaluating `region` (up to `use`, when given) may run code other than its own
+  // operators: a call, `new`, a tagged template, `delete`, `await`, `yield`, or a property
+  // access by a name some class declares an accessor for (nested functions are only created).
+  function runsCode(region, use) {
+    let found = false;
+    (function visit(node) {
+      if (found || use && node.pos >= use.pos) return;
+      if (node !== region && isFunctionNode(node)) return;
+      // An expression containing the read (`f(a.k)`) runs only after it.
+      const around = use && node.pos <= use.pos && node.end >= use.end;
+      if (!around && (ts.isCallExpression(node) || ts.isNewExpression(node) || ts.isTaggedTemplateExpression(node)
+          || ts.isDeleteExpression(node) || ts.isAwaitExpression(node) || ts.isYieldExpression(node)
+          || (ts.isPropertyAccessExpression(node) && accessorNamed(node.name.text))
+          || ts.isElementAccessExpression(node))) {
+        found = true;
+        return;
+      }
+      ts.forEachChild(node, visit);
+    })(region);
+    return found;
+  }
+  // The part of a statement evaluated on paths that continue past it: only the condition of an
+  // `if` without `else` whose branch never completes.
+  function reaching(statement) {
+    return ts.isIfStatement(statement) && !statement.elseStatement && neverCompletes(statement.thenStatement) ? statement.expression : statement;
+  }
+  function accessorNamed(key) {
+    return [...classes.values()].some(info => info.members.get(key)?.kind === 'accessor');
+  }
   function assigns(region, ref, use) {
     const loops = [];
     if (use) {
@@ -1721,11 +1750,14 @@ export function inferTypes(model, { seeds, imported, recordClasses = new Map(), 
         for (let i = index - 1; i >= 0; i--) {
           const statement = statements[i];
           // A statement that always reads a member of the reference (`ref.x`) has thrown a
-          // TypeError unless the reference held an object (as TypeScript trusts narrowing,
-          // calls in between are taken to leave it alone).
+          // TypeError unless the reference held an object. Nothing in between may change it:
+          // no assignment to it, and for a property (`a.k`, `this.k`) no code that could run
+          // anything else (a call, `new`, a tagged template, `delete`, an accessor).
           // (Applied last, where nothing else narrows the read.)
           if (dereferences(statement, ref)
-              && !statements.slice(i + 1, index).some(later => assigns(later, ref)) && !assigns(statements[index], ref, node)) {
+              && !statements.slice(i + 1, index).some(later => assigns(later, ref)) && !assigns(statements[index], ref, node)
+              && (ref.symbol || ![statement, ...statements.slice(i + 1, index)].map(reaching).some(runsCode)
+                && !runsCode(statements[index], node))) {
             dereferenced = true;
           }
           if (!ts.isIfStatement(statement)) continue;
@@ -2506,6 +2538,7 @@ export function inferTypes(model, { seeds, imported, recordClasses = new Map(), 
       if (!specializable(direct)) {
         // A nested function of the copy the call runs in.
         const s = sfx(direct, context);
+        noteTargets(node, context, [direct], true);
         flowArguments(direct, node.arguments, context, [s]);
         return read(returnSlot(direct, s));
       }
@@ -2516,6 +2549,7 @@ export function inferTypes(model, { seeds, imported, recordClasses = new Map(), 
       if (receiver) add(receiverSlot(direct, s), receiver);
       flowArguments(direct, node.arguments, context, [s]);
       if (s) walkVariant(direct, s);
+      noteTargets(node, context, [direct], true);
       return read(returnSlot(direct, s));
     }
     // `Array.prototype.m.call(list, ...args)`: an array method on an array or array-like.
@@ -2545,6 +2579,11 @@ export function inferTypes(model, { seeds, imported, recordClasses = new Map(), 
       const instances = classesOf(receiver);
       if (instances.length) {
         const result = [];
+        // Complete when every value is an instance (or null or undefined, which throw) and each
+        // class has the method.
+        noteTargets(node, context, instances.flatMap(info => methodsOf(info, key).filter(member => member.kind === 'method').map(member => member.fn)),
+          receiver.every(fact => fact.startsWith('class:') || isEmpty(fact))
+            && instances.every(info => methodsOf(info, key).some(member => member.kind === 'method')));
         for (const info of instances) {
           const methods = methodsOf(info, key).filter(member => member.kind === 'method');
           // A function value held by a property (`this.assign = options.assign || assign`).
@@ -2628,6 +2667,37 @@ export function inferTypes(model, { seeds, imported, recordClasses = new Map(), 
     return shifted.get(node);
   }
 
+  // The functions a call may run (`complete`: no other code), from its latest evaluation.
+  const callTargets = new Map();
+  function noteTargets(call, context, fns, complete) {
+    const key = nodeId(call) + sfx(call, context);
+    callTargets.set(key, { call, fns: new Set([...(callTargets.get(key)?.fns ?? []), ...fns]), complete });
+  }
+  // Whether a call never returns: everything it may run always throws (ends abruptly without
+  // a `return`).
+  function neverReturns(call) {
+    if (neverReturning.has(call)) return true;
+    const id = String(nodeId(call));
+    const entries = [...callTargets].filter(([key]) => key === id || key.startsWith(id + '@')).map(([, entry]) => entry);
+    return entries.length > 0 && entries.every(entry => entry.complete && entry.fns.size > 0 && [...entry.fns].every(alwaysThrows));
+  }
+  function alwaysThrows(fn) {
+    if (!fn.body || !ts.isBlock(fn.body) || !endsAbruptly(fn.body)) return false;
+    let returns = false;
+    (function visit(node) {
+      if (returns || node !== fn && isFunctionNode(node)) return;
+      if (ts.isReturnStatement(node)) returns = true;
+      ts.forEachChild(node, visit);
+    })(fn);
+    return !returns;
+  }
+  // Whether a statement never completes normally: it ends abruptly, or its last statement
+  // calls something that never returns.
+  function neverCompletes(statement) {
+    if (endsAbruptly(statement)) return true;
+    const last = ts.isBlock(statement) ? statement.statements.at(-1) : statement;
+    return Boolean(last && ts.isExpressionStatement(last) && ts.isCallExpression(strip(last.expression)) && neverReturns(strip(last.expression)));
+  }
   // Calls of function values: the functions each may call.
   const valueCalls = new Map();
   function callFunctions(list, args, context, call) {
@@ -2981,7 +3051,7 @@ export function inferTypes(model, { seeds, imported, recordClasses = new Map(), 
       if (literals.length && recordAsClass(root, target, literals)) for (const node of literals) converted.set(node, target);
     }
   }
-  if (converted.size > recordClasses.size) return inferTypes(model, { seeds, imported, recordClasses: converted, assignedVars });
+  if (converted.size > recordClasses.size) return inferTypes(model, { seeds, imported, recordClasses: converted, assignedVars, neverReturning });
 
   // ---- Hoisted vars assigned before every read ----
   // A `var` read outside the block that declares it (`tagStart`, assigned at the top of a
@@ -3014,7 +3084,14 @@ export function inferTypes(model, { seeds, imported, recordClasses = new Map(), 
   for (const [symbol, outside] of outsideBlock) {
     if (outside && !proved.has(symbol) && provesAssigned(symbol)) proved.add(symbol);
   }
-  if (proved.size > assignedVars.size) return inferTypes(model, { seeds, imported, recordClasses, assignedVars: proved });
+  if (proved.size > assignedVars.size) return inferTypes(model, { seeds, imported, recordClasses, assignedVars: proved, neverReturning });
+  // Calls proved never to return: known from the start of a fresh run, so that narrowing past
+  // them holds in every pass (facts that entered before the proof would stay).
+  const never = new Set(neverReturning);
+  for (const { call } of callTargets.values()) {
+    if (neverReturns(call)) never.add(call);
+  }
+  if (never.size > neverReturning.size) return inferTypes(model, { seeds, imported, recordClasses, assignedVars, neverReturning: never });
   function factsAt(node) {
     const id = String(nodeId(node));
     const lists = [...readFacts].filter(([key]) => key === id || key.startsWith(id + '@')).map(([, facts]) => facts);
@@ -3672,6 +3749,8 @@ export function inferTypes(model, { seeds, imported, recordClasses = new Map(), 
     stored: (info, key, classRef) => resultFor(propertySlot(info, key), classRef),
     declaringClass,
     isHoisted,
+    // A local or parameter some nested function assigns.
+    changedByClosure: symbol => changedByClosure(model.resolve(symbol)),
     // A hoisted `var` proved assigned before every read outside its block (see provesAssigned).
     isProvedAssigned: declaration => ts.isIdentifier(declaration.name) && assignedVars.has(checker.getSymbolAtLocation(declaration.name)),
     isDefiniteRead: (node, s = '') => definiteReads.has(nodeId(node) + s),
