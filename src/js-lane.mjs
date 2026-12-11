@@ -18,8 +18,14 @@ import { emitPackage, mapPosition, virtualPath } from './js-emit.mjs';
 // Typed module source file -> its JavaScript origin, for diagnostics.
 const origins = new WeakMap();
 
+// Modules whose program text the compiler rewrote (decorators and mixins, src/class-rewrite.mjs).
+const rewritten = new WeakMap();
+export function setRewrittenOrigin(sourceFile, file) {
+  rewritten.set(sourceFile, file);
+}
+
 export function originOf(sourceFile, position) {
-  const file = origins.get(sourceFile);
+  const file = origins.get(sourceFile) ?? rewritten.get(sourceFile);
   if (!file) return undefined;
   const js = file.source;
   const { line, character } = js.getLineAndCharacterOfPosition(mapPosition(file, position));

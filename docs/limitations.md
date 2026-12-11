@@ -15,7 +15,7 @@ The compiler's contract is that a converted program behaves as it does in Node.j
 | Arrays, tuples, records, dictionaries, `Map`, `Set` | Supported as values; observable aliasing is rejected; no `WeakMap`/`WeakSet` |
 | `Uint8Array`/`Uint32Array`/`Int32Array`, `DataView`, `TextEncoder`/`TextDecoder` | Supported (no shared `ArrayBuffer`s, no streaming decode) |
 | Functions, closures, owned function values, generics, rest parameters | Supported |
-| Classes, inheritance, accessors, `Error` subclasses | Supported, also generic classes, classes extending `Array`, static blocks and module-level class expressions (no decorators or mixins); reference cycles are collected |
+| Classes, inheritance, accessors, `Error` subclasses | Supported, also generic classes, classes extending `Array`, static blocks, module-level class expressions, classes in functions, decorators (standard and `experimentalDecorators`), `accessor` fields and mixins; reference cycles are collected |
 | `throw`, `try`/`catch`/`finally` | Supported |
 | `async`/`await`, promises, `setTimeout`, `setInterval`, `queueMicrotask` | Supported with Node's job order (no async generators, `for await`) |
 | `Date` | UTC semantics and ISO parsing; local time fails at conversion |
@@ -54,7 +54,7 @@ Unsupported TypeScript fails at conversion; an unsupported type names the part t
 - Async generators and `for await`; `Promise.allSettled`; `setInterval`, `clearTimeout`, `setImmediate`, `process.nextTick`.
 - Labelled loop control.
 - Default imports or exports, namespace re-export objects, dynamic module loading (`import()`), and cycles of modules that read each other while loading.
-- Decorators, class expressions other than one a module-level binding holds (and nothing assigns again), mixins, subclassing built-ins other than `Error` and `Array`.
+- Class decorators replacing the class, decorator metadata at run time, mixins applied other than in an `extends` clause or a module-level `const`, classes in functions that capture the function's variables or have static state, subclassing built-ins other than `Error` and `Array` (see [Classes](language/classes.md#decorators)).
 - `Date` local time and string conversions.
 - `Math.cbrt`, `Math.imul`, `Math.fround`, `Math.clz32`.
 - Symbol descriptions, `Symbol.for` and well-known symbols.

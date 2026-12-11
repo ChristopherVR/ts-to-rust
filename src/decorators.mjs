@@ -1,0 +1,938 @@
+// Decorators: TC39 standard decorators (TypeScript 5's default) and `experimentalDecorators`,
+// chosen by the project's tsconfig as tsc chooses.
+//
+// A decorated class is defined while its module loads, and modules load at compile time (see
+// src/const-eval.mjs): the compiler runs the modules as tsc emits them, decorators included,
+// in the deterministic context, so every decorator expression, decorator call, initializer
+// added with `addInitializer` that runs as the class is defined, and change it makes to module
+// data or static fields happens in exactly the order tsc's output runs it. The instrumented
+// run records what each decorator returned.
+//
+// What remains for run time is what the decorators left on the class: methods, getters and
+// setters they replaced, initializer functions for instance fields and accessors, and
+// initializers for each new instance. Each such function is one written in the compiled
+// modules (a function expression, arrow, function declaration or object literal method),
+// identified in the run, together with the values its closure captured. The compiler writes
+// the class again with those functions specialized into members (the decorator's `target`
+// becomes the original member under another name, a captured `context.name` or other primitive
+// becomes a literal, a captured variable the functions change becomes module state), and the
+// rewritten program is checked and compiled as usual. Anything else fails closed.
+import ts from 'typescript';
+import { moduleLinks, runModules, transpileForEvaluation } from './const-eval.mjs';
+import { applyEdits, blank, emitNode } from './source-edits.mjs';
+import { afterImports } from './rewrite-imports.mjs';
+
+const K = ts.SyntaxKind;
+
+const PRELUDE = `
+const __tsr_rec = { apps: [], fns: new Map() };
+globalThis.__tsr_rec = __tsr_rec;
+globalThis.__tsr_fn = function (id, f, caps) {
+  if (typeof f === 'function' && !__tsr_rec.fns.has(f)) __tsr_rec.fns.set(f, { id, caps });
+  return f;
+};
+globalThis.__tsr_obj = function (o, list) {
+  for (const [key, kind, id, caps] of list) {
+    const d = Object.getOwnPropertyDescriptor(o, key);
+    const f = d && (kind === 'get' ? d.get : kind === 'set' ? d.set : d.value);
+    if (typeof f === 'function' && !__tsr_rec.fns.has(f)) __tsr_rec.fns.set(f, { id, caps });
+  }
+  return o;
+};
+globalThis.__tsr_dec = function (id, d) {
+  if (typeof d !== 'function') return d;
+  return function (...args) {
+    const app = { id, args, inits: [] };
+    const desc = args[2];
+    if (desc && typeof desc === 'object') app.before = { value: desc.value, get: desc.get, set: desc.set };
+    const context = args[1];
+    if (context && typeof context === 'object' && typeof context.addInitializer === 'function') {
+      const add = context.addInitializer;
+      context.addInitializer = function (f) { app.inits.push(f); return add.call(this, f); };
+    }
+    __tsr_rec.apps.push(app);
+    app.result = d.apply(this, args);
+    return app.result;
+  };
+};
+`;
+
+function isFunctionValue(node) {
+  return ts.isFunctionExpression(node) || ts.isArrowFunction(node);
+}
+
+// The innermost function-like node or source file declaring `node`'s scope.
+function scopeOf(node) {
+  let current = node.parent;
+  while (current && !ts.isFunctionLike(current) && !ts.isSourceFile(current) && !ts.isClassStaticBlockDeclaration(current)) {
+    current = current.parent;
+  }
+  return current;
+}
+
+function inside(node, container) {
+  return node.pos >= container.pos && node.end <= container.end && node.getSourceFile() === container.getSourceFile();
+}
+
+// Whether `node` is an identifier used as a value (not a property name, declaration name or type).
+function valueIdentifier(node) {
+  const parent = node.parent;
+  if (ts.isPropertyAccessExpression(parent) && parent.name === node) return false;
+  if ((ts.isPropertyAssignment(parent) || ts.isMethodDeclaration(parent) || ts.isPropertyDeclaration(parent)
+    || ts.isGetAccessorDeclaration(parent) || ts.isSetAccessorDeclaration(parent) || ts.isPropertySignature(parent)
+    || ts.isMethodSignature(parent) || ts.isEnumMember(parent)) && parent.name === node) return false;
+  if (ts.isBindingElement(parent) && parent.propertyName === node) return false;
+  if ((ts.isLabeledStatement(parent) || ts.isBreakOrContinueStatement(parent)) && parent.label === node) return false;
+  for (let current = parent; current; current = current.parent) {
+    if (ts.isTypeNode(current) && !ts.isExpressionWithTypeArguments(current) && !ts.isTypeQueryNode(current)) return false;
+    if (ts.isTypeQueryNode(current)) return false;
+    if (ts.isStatement(current) || ts.isFunctionLike(current)) break;
+  }
+  return true;
+}
+
+function symbolOf(checker, node) {
+  if (ts.isShorthandPropertyAssignment(node.parent) && node.parent.name === node) {
+    return checker.getShorthandAssignmentValueSymbol(node.parent);
+  }
+  return checker.getSymbolAtLocation(node);
+}
+
+function declarationOf(symbol) {
+  return symbol?.valueDeclaration ?? symbol?.declarations?.[0];
+}
+
+// The variables a function's closure captures: identifiers it reads whose declaration is in an
+// enclosing function (not module level, not inside the function itself), by symbol.
+function capturesOf(checker, fn) {
+  const found = new Map();
+  (function visit(node) {
+    if (ts.isIdentifier(node) && valueIdentifier(node)) {
+      const symbol = symbolOf(checker, node);
+      const declaration = declarationOf(symbol);
+      if (declaration && declaration.getSourceFile() === fn.getSourceFile() && !inside(declaration, fn)) {
+        const scope = scopeOf(declaration);
+        if (scope && !ts.isSourceFile(scope) && !found.has(symbol)) found.set(symbol, { symbol, name: node.text, declaration });
+      }
+    }
+    ts.forEachChild(node, visit);
+  })(fn);
+  return [...found.values()];
+}
+
+// Whether `fn`'s own `this` (outside nested non-arrow functions) is used.
+function usesThis(fn) {
+  let found = false;
+  (function visit(node) {
+    if (found) return;
+    if (node.kind === K.ThisKeyword) found = true;
+    if (node !== fn && (ts.isFunctionDeclaration(node) || ts.isFunctionExpression(node) || ts.isClassLike(node)
+      || ts.isMethodDeclaration(node) || ts.isAccessor(node))) return;
+    ts.forEachChild(node, visit);
+  })(fn.body ?? fn);
+  return found;
+}
+
+// Whether module `file` declares or imports `name` at its top level.
+// The block whose runs give captured variable `declaration` a fresh binding each (undefined
+// when that cannot be marked: a loop head, a catch clause, an expression-bodied arrow).
+function tokenBlock(declaration) {
+  let node = declaration;
+  while (ts.isBindingElement(node) || ts.isObjectBindingPattern(node) || ts.isArrayBindingPattern(node)) node = node.parent;
+  if (ts.isParameter(node)) return node.parent.body && ts.isBlock(node.parent.body) ? node.parent.body : undefined;
+  if (ts.isVariableDeclaration(node) && ts.isVariableDeclarationList(node.parent) && ts.isVariableStatement(node.parent.parent)) {
+    const list = node.parent;
+    if (!(list.flags & ts.NodeFlags.BlockScoped)) {
+      const fn = scopeOf(node);
+      return fn && !ts.isSourceFile(fn) && fn.body && ts.isBlock(fn.body) ? fn.body : undefined;
+    }
+    const container = list.parent.parent;
+    return ts.isBlock(container) ? container : undefined;
+  }
+  return undefined;
+}
+
+// Whether a variable is assigned or changed in place inside a function nested in its scope.
+const writtenCache = new WeakMap();
+function writtenInClosures(symbol, declaration) {
+  if (writtenCache.has(symbol)) return writtenCache.get(symbol);
+  const scope = scopeOf(declaration);
+  let found = false;
+  (function visit(node, nested) {
+    if (found) return;
+    if (nested && ts.isIdentifier(node) && node.text === symbol.name && written(node)) found = true;
+    ts.forEachChild(node, child => visit(child, nested || ts.isFunctionLike(node) && node !== scope));
+  })(scope, false);
+  writtenCache.set(symbol, found);
+  return found;
+}
+
+function moduleLevelName(file, name) {
+  return file.locals?.has(ts.escapeLeadingUnderscores(name));
+}
+
+function literalOf(value) {
+  switch (typeof value) {
+    case 'string': return JSON.stringify(value);
+    case 'boolean': return String(value);
+    case 'undefined': return 'undefined';
+    case 'bigint': return value < 0n ? `(${value}n)` : `${value}n`;
+    case 'number':
+      if (Number.isNaN(value)) return 'NaN';
+      if (Object.is(value, -0)) return '(-0)';
+      if (value === Infinity) return 'Infinity';
+      if (value === -Infinity) return '(-Infinity)';
+      return value < 0 ? `(${value})` : String(value);
+    default:
+      if (value === null) return 'null';
+      return undefined;
+  }
+}
+
+function plainLiteral(value) {
+  const scalar = literalOf(value);
+  if (scalar !== undefined) return scalar;
+  if (Array.isArray(value) && Object.getPrototypeOf(Object.getPrototypeOf(value)) !== null) {
+    const items = value.map(literalOf);
+    if (items.every(item => item !== undefined) && Object.keys(value).length === value.length) return `[${items.join(', ')}]`;
+  }
+  return undefined;
+}
+
+const MUTATORS = new Set(['push', 'pop', 'shift', 'unshift', 'splice', 'sort', 'reverse', 'fill', 'copyWithin']);
+
+// Whether `node` (an identifier) is written: assigned, incremented, or changed in place.
+function written(node) {
+  let target = node;
+  while (ts.isParenthesizedExpression(target.parent)) target = target.parent;
+  const parent = target.parent;
+  if (ts.isBinaryExpression(parent) && parent.left === target && ts.isAssignmentOperator(parent.operatorToken.kind)) return true;
+  if ((ts.isPrefixUnaryExpression(parent) || ts.isPostfixUnaryExpression(parent))
+    && (parent.operator === K.PlusPlusToken || parent.operator === K.MinusMinusToken)) return true;
+  if (ts.isPropertyAccessExpression(parent) && parent.expression === target && MUTATORS.has(parent.name.text)) return true;
+  if (ts.isElementAccessExpression(parent) && parent.expression === target) {
+    const outer = parent.parent;
+    if (ts.isBinaryExpression(outer) && outer.left === parent && ts.isAssignmentOperator(outer.operatorToken.kind)) return true;
+  }
+  return false;
+}
+
+export function lowerDecorators({ program, checker, entry, files, fail, edits, runtimeNodes, decoratorNodes, generatedNames,
+  evaluationExtras, importer, fresh: freshName }) {
+  const options = program.getCompilerOptions();
+  const legacy = Boolean(options.experimentalDecorators);
+  const decorated = [];
+  const decoratorInfo = [];
+  const fnNodes = [];
+  const fnCaptures = [];
+  const accessorClasses = new Set();
+  const instrument = new Map([...files].map(file => [file, []]));
+  const scopeTokens = new Map();
+  // Captured variables the specialized functions change, by symbol (one cell each).
+  const sharedCells = new Map();
+  const accessorsDone = new Set();
+
+  // ---- Static collection: decorators, classes, and every function a decorator may return.
+  for (const file of files) {
+    (function visit(node, depth) {
+      if (ts.isClassLike(node)) {
+        const own = [];
+        const classDecorators = ts.canHaveDecorators(node) ? ts.getDecorators(node) ?? [] : [];
+        for (const decorator of classDecorators) own.push({ decorator, member: undefined });
+        for (const member of node.members) {
+          if (ts.canHaveDecorators(member)) for (const decorator of ts.getDecorators(member) ?? []) own.push({ decorator, member });
+          if (ts.isFunctionLike(member)) {
+            for (const parameter of member.parameters) {
+              for (const decorator of ts.getDecorators(parameter) ?? []) own.push({ decorator, member, parameter });
+            }
+          }
+          if (member.modifiers?.some(modifier => modifier.kind === K.AccessorKeyword)) accessorClasses.add(node);
+        }
+        if (own.length) {
+          if (!ts.isClassDeclaration(node) || !node.name) fail(own[0].decorator, 'decorators on class expressions are unsupported');
+          if (!ts.isSourceFile(node.parent)) fail(own[0].decorator, 'decorated classes must be declared at module level');
+          if (options.emitDecoratorMetadata) fail(own[0].decorator, 'emitDecoratorMetadata is unsupported (it needs the reflect-metadata polyfill)');
+          if (node.typeParameters?.length) fail(own[0].decorator, 'decorators on generic classes are unsupported');
+          const info = { node, decorators: own };
+          decorated.push(info);
+          for (const item of own) {
+            const id = decoratorInfo.length;
+            decoratorInfo.push({ ...item, class: info });
+            decoratorNodes.push(item.decorator);
+            const expression = item.decorator.expression;
+            instrument.get(file).push({ start: expression.getStart(file), end: expression.getStart(file),
+              text: `(__tsr_dec(${id}, (`, order: depth });
+            instrument.get(file).push({ start: expression.end, end: expression.end, text: ')))', order: -depth });
+          }
+        }
+      }
+      if (isFunctionValue(node) || ts.isFunctionDeclaration(node) && node.body) {
+        const id = fnNodes.length;
+        fnNodes.push(node);
+        const captures = capturesOf(checker, node);
+        fnCaptures.push(captures);
+        const thunk = thunkOf(captures);
+        if (ts.isFunctionDeclaration(node)) {
+          if (node.name) {
+            const container = node.parent;
+            const statements = container.statements ?? [];
+            let at = statements[0]?.getStart(file) ?? node.getStart(file);
+            // After a directive prologue ('use strict').
+            for (const statement of statements) {
+              if (ts.isExpressionStatement(statement) && ts.isStringLiteral(statement.expression)) at = statement.end;
+              else break;
+            }
+            if (ts.isSourceFile(container) || ts.isBlock(container) || ts.isModuleBlock(container) || ts.isCaseClause(container)
+                || ts.isDefaultClause(container)) {
+              instrument.get(file).push({ start: at, end: at, text: `\n__tsr_fn(${id}, ${node.name.text}, ${thunk});\n`, order: depth });
+            }
+          }
+        } else {
+          instrument.get(file).push({ start: node.getStart(file), end: node.getStart(file), text: `__tsr_fn(${id}, (`, order: depth });
+          instrument.get(file).push({ start: node.end, end: node.end, text: `), ${thunk})`, order: -depth });
+        }
+      }
+      if (ts.isObjectLiteralExpression(node)) {
+        const list = [];
+        for (const property of node.properties) {
+          if (!(ts.isMethodDeclaration(property) || ts.isAccessor(property)) || !property.body) continue;
+          if (!(ts.isIdentifier(property.name) || ts.isStringLiteral(property.name))) continue;
+          const id = fnNodes.length;
+          fnNodes.push(property);
+          const captures = capturesOf(checker, property);
+          fnCaptures.push(captures);
+          const kind = ts.isGetAccessorDeclaration(property) ? 'get' : ts.isSetAccessorDeclaration(property) ? 'set' : 'value';
+          list.push(`[${JSON.stringify(property.name.text)}, '${kind}', ${id}, ${thunkOf(captures)}]`);
+        }
+        if (list.length) {
+          instrument.get(file).push({ start: node.getStart(file), end: node.getStart(file), text: '__tsr_obj((', order: depth });
+          instrument.get(file).push({ start: node.end, end: node.end, text: `), [${list.join(', ')}])`, order: -depth });
+        }
+      }
+      ts.forEachChild(node, child => visit(child, depth + 1));
+    })(file, 0);
+  }
+  // A token object per run of a block whose variables closures capture: two closures share a
+  // variable exactly when they captured it with the same token.
+  for (const [block, id] of scopeTokens) {
+    const file = block.getSourceFile();
+    const at = block.getStart(file) + 1;
+    instrument.get(file).push({ start: at, end: at, text: ` const __tsr_s${id} = {};`, order: -1000 });
+  }
+  function thunkOf(captures) {
+    return `() => [${captures.map(capture => {
+      const token = tokenBlock(capture.declaration);
+      let id;
+      if (token) {
+        if (!scopeTokens.has(token)) scopeTokens.set(token, scopeTokens.size);
+        id = scopeTokens.get(token);
+      }
+      return `[() => ${capture.name}, () => ${id === undefined ? 'undefined' : '__tsr_s' + id}]`;
+    }).join(', ')}]`;
+  }
+  const decoratedNodes = new Set(decorated.map(info => info.node));
+  if (!decorated.length) {
+    lowerAccessors();
+    return;
+  }
+
+  // ---- Definition time: load the modules as tsc emits them, decorators instrumented.
+  const sources = Object.create(null);
+  const links = Object.create(null);
+  for (const file of files) {
+    sources[file.fileName] = transpileForEvaluation(applyEdits(file.text, instrument.get(file)).text, file.fileName, options);
+    links[file.fileName] = moduleLinks(file, checker, files);
+  }
+  let records;
+  try {
+    records = runModules(sources, links, entry.fileName, PRELUDE).context.__tsr_rec;
+  } catch (error) {
+    fail(decorated[0].decorators[0].decorator, 'decorated classes are defined while the modules load, at compile time, '
+      + 'and the modules cannot load there: ' + String(error?.message ?? error));
+  }
+  const tags = records.fns;
+  const captured = new Map();
+  function capturesNow(tag) {
+    if (!captured.has(tag)) {
+      captured.set(tag, tag.caps().map(([read, token]) => {
+        try {
+          return { value: read(), token: token() };
+        } catch {
+          return { uninitialized: true };
+        }
+      }));
+    }
+    return captured.get(tag);
+  }
+
+  // ---- Group the recorded applications by class and member.
+  const contexts = new Map();
+  for (const info of decorated) info.members = new Map();
+  for (const app of records.apps) {
+    const item = decoratorInfo[app.id];
+    const key = item.parameter ?? item.member ?? item.class.node;
+    if (!item.class.members.has(key)) item.class.members.set(key, { node: key, item, apps: [] });
+    item.class.members.get(key).apps.push(app);
+    if (!legacy && app.args[1] && typeof app.args[1] === 'object') contexts.set(app.args[1], app.args[1]);
+  }
+
+  for (const info of decorated) lowerClass(info);
+  lowerAccessors();
+
+  // ---- Rewriting one decorated class.
+  function lowerClass(info) {
+    const node = info.node;
+    const file = node.getSourceFile();
+    const className = node.name.text;
+    const fileEdits = edits.get(file);
+    const appended = [];
+    const moduleCells = [];
+    const originals = new Map();
+    const specialized = new Map();
+    const instanceInits = [];
+    const fresh = freshName;
+    for (const { decorator } of info.decorators) fileEdits.push(blank(file.text, decorator.getStart(file), decorator.end));
+    const memberName = member => member.name.text;
+    const isStatic = member => Boolean(member.modifiers?.some(modifier => modifier.kind === K.StaticKeyword));
+    const renamedFor = (member, kind) => {
+      const name = memberName(member);
+      const base = `__tsr_d_${className}_${kind === 'method' ? '' : kind + '_'}${name.replace(/^#/u, '')}`;
+      return (name.startsWith('#') ? '#' : '') + fresh(base);
+    };
+    // The modifiers of `member` as text, without decorators, `override` (unless kept) and `async`.
+    const modifiersOf = (member, keepOverride) => (member.modifiers ?? [])
+      .filter(modifier => !ts.isDecorator(modifier) && modifier.kind !== K.AsyncKeyword && modifier.kind !== K.AccessorKeyword
+        && (keepOverride || modifier.kind !== K.OverrideKeyword))
+      .map(modifier => modifier.getText(file) + ' ').join('');
+    const typeText = (declaration, owner) => {
+      if (declaration.type) return declaration.type.getText(file);
+      const type = checker.getTypeAtLocation(declaration);
+      const text = checker.typeToString(checker.getBaseTypeOfLiteralType(type), declaration, ts.TypeFormatFlags.NoTruncation);
+      if (/\bany\b|=>|\{|\bimport\(/u.test(text)) fail(owner ?? declaration, 'annotate the type of a decorated member');
+      return text;
+    };
+    // Parameters of a generated member standing for `member`'s own (by position).
+    const parametersOf = member => member.parameters.filter(parameter => !(ts.isIdentifier(parameter.name) && parameter.name.text === 'this'))
+      .map((parameter, index) => ({
+        name: `__tsr_p${index}`,
+        rest: Boolean(parameter.dotDotDotToken),
+        optional: Boolean(parameter.questionToken || parameter.initializer),
+        text: `${parameter.dotDotDotToken ? '...' : ''}__tsr_p${index}${!parameter.dotDotDotToken && (parameter.questionToken || parameter.initializer) ? '?' : ''}: ${typeText(parameter, member)}`,
+      }));
+
+    // The member a function value found in the run stands for: an original member, or a
+    // function written in the compiled modules specialized into a member for `role`.
+    // One function may stand for several members (a module function two decorators return):
+    // it is specialized once per member it replaces.
+    function memberFor(fn, role) {
+      if (originals.has(fn)) return originals.get(fn);
+      const owner = role.kind === 'helper' ? node : role.member ?? node;
+      if (!specialized.has(owner)) specialized.set(owner, new Map());
+      if (specialized.get(owner).has(fn)) return specialized.get(owner).get(fn);
+      const tag = tags.get(fn);
+      if (!tag) fail(role.member ?? node, 'a decorator must return a function written in the compiled modules (not a bound or built-in function)');
+      const name = role.name ?? fresh(`__tsr_d_${className}_fn`);
+      const result = { name, static: role.static, kind: role.kind };
+      specialized.get(owner).set(fn, result);
+      appended.push(specialize(fn, tag, { ...role, name }));
+      return result;
+    }
+
+    function specialize(fn, tag, role) {
+      const fnNode = fnNodes[tag.id];
+      runtimeNodes.push(fnNode);
+      const values = capturesNow(tag);
+      const captures = new Map(fnCaptures[tag.id].map((capture, index) => [capture.symbol, { ...capture, ...values[index] }]));
+      const fnFile = fnNode.getSourceFile();
+      const own = fnNode.parameters.filter(parameter => !(ts.isIdentifier(parameter.name) && parameter.name.text === 'this'));
+      if (ts.isArrowFunction(fnNode) && usesThis(fnNode)) {
+        fail(fnNode, 'an arrow function a decorator returns cannot use `this` (it is the decorator\'s own)');
+      }
+      if (role.kind === 'fieldInit' && usesThis(fnNode)) {
+        fail(fnNode, 'a field initializer a decorator returns cannot use `this` here: it runs before the object has its fields');
+      }
+      const thisText = role.static ? className : 'this';
+      let restName;
+      const prologue = [];
+      const generated = role.parameters ?? [];
+      own.forEach((parameter, index) => {
+        if (!ts.isIdentifier(parameter.name) || parameter.initializer) {
+          fail(parameter, 'parameters of a function a decorator returns must be plain names');
+        }
+        if (parameter.dotDotDotToken) {
+          if (role.kind !== 'helper' && own.length !== 1) fail(parameter, 'a rest parameter of a function a decorator returns must be its only parameter');
+          restName = parameter.name.text;
+          return;
+        }
+        if (role.kind === 'helper') return;
+        const slot = generated[index];
+        if (!slot || slot.rest) fail(parameter, 'the function a decorator returns takes more parameters than the member it replaces');
+        prologue.push(`let ${parameter.name.text} = ${slot.name};`);
+      });
+      const spreadRest = () => generated.map(slot => (slot.rest ? '...' : '') + slot.name).join(', ');
+      const restSymbol = restName && checker.getSymbolAtLocation(own[own.length - 1].name);
+
+      const importName = (symbol, reference) => importer.nameIn(file, symbol, reference, 'the function a decorator returns');
+
+      function captureText(capture, reference) {
+        if (capture.uninitialized) fail(reference, `${reference.text} is not initialized when the decorated class is defined`);
+        const value = capture.value;
+        if (typeof value === 'function') {
+          fail(reference, `${reference.text} holds a function: call it with .call(this, ...) or .apply(this, args)`);
+        }
+        if (contexts.has(value)) fail(reference, 'a decorator context object can only be read at run time for name, kind, static and private');
+        if (writtenInClosures(capture.symbol, capture.declaration)) {
+          // One module-level cell per captured variable (per run of its block).
+          if (!sharedCells.has(capture.symbol)) sharedCells.set(capture.symbol, new Map());
+          const cells = sharedCells.get(capture.symbol);
+          const key = capture.token ?? 'unknown';
+          if (cells.has(key)) {
+            const known = cells.get(key);
+            if (capture.token === undefined) fail(reference, `${reference.text} is changed by functions decorators return, and it is unknown which of them share it`);
+            if (known.file !== file) fail(reference, `${reference.text} is shared by functions decorators return in two modules, which is unsupported`);
+            return known.name;
+          }
+          const literal = plainLiteral(value);
+          if (literal === undefined) fail(reference, `${reference.text} must hold a primitive or an array of primitives`);
+          const name = fresh(`__tsr_d_${className}_${capture.name}`);
+          const type = checker.typeToString(checker.getTypeAtLocation(capture.declaration), capture.declaration, ts.TypeFormatFlags.NoTruncation);
+          moduleCells.push(Array.isArray(value) ? `const ${name}: ${type} = ${literal};` : `let ${name}: ${type} = ${literal};`);
+          cells.set(key, { name, file });
+          return name;
+        }
+        const literal = plainLiteral(value);
+        if (literal === undefined) fail(reference, `${reference.text} must hold a primitive or an array of primitives when the class is defined`);
+        return literal;
+      }
+
+      // A call of a captured function: the original member, another link of a chain, or a
+      // helper written in the compiled modules.
+      function callText(call, capture) {
+        const callee = call.expression;
+        const value = capture.value;
+        if (typeof value !== 'function') return undefined;
+        if (ts.isPropertyAccessExpression(callee) && ['call', 'apply'].includes(callee.name.text)) {
+          const target = memberFor(value, { kind: 'chain', member: role.member, static: role.static, parameters: role.parameters,
+            memberNode: role.memberNode, name: undefined, chainOf: role });
+          const [receiver, ...rest] = call.arguments;
+          if (!receiver) fail(call, 'call the original member with a receiver');
+          const receiverText = receiver.kind === K.ThisKeyword ? thisText : `(${emit(receiver)})`;
+          let args;
+          if (callee.name.text === 'apply') {
+            if (rest.length !== 1 || !ts.isIdentifier(rest[0]) || checker.getSymbolAtLocation(rest[0]) !== restSymbol) {
+              fail(call, 'apply the original member to the rest parameter of the function that replaces it');
+            }
+            args = spreadRest();
+          } else {
+            args = rest.map(argument => emit(argument)).join(', ');
+          }
+          const access = target.kind === 'getter' ? `${receiverText}.${target.name}()`
+            : target.kind === 'setter' ? `${receiverText}.${target.name}(${args})`
+              : `${receiverText}.${target.name}(${args})`;
+          return access;
+        }
+        if (callee === capture.reference) {
+          if (originals.has(value)) fail(call, 'call the original member with .call(this, ...) so it has its receiver');
+          const target = memberFor(value, { kind: 'helper', static: true, member: role.member });
+          return `${className}.${target.name}(${call.arguments.map(argument => emit(argument)).join(', ')})`;
+        }
+        return undefined;
+      }
+
+      const override = child => {
+        if (child.kind === K.ThisKeyword && role.static) return thisText;
+        if (ts.isSpreadElement(child) && restName && ts.isIdentifier(child.expression)
+            && checker.getSymbolAtLocation(child.expression) === restSymbol) {
+          if (role.kind === 'helper') return undefined;
+          return spreadRest();
+        }
+        if (ts.isCallExpression(child)) {
+          let callee = child.expression;
+          if (ts.isPropertyAccessExpression(callee) && ['call', 'apply'].includes(callee.name.text)) callee = callee.expression;
+          if (ts.isIdentifier(callee)) {
+            const capture = captures.get(symbolOf(checker, callee));
+            if (capture && !capture.uninitialized && typeof capture.value === 'function') {
+              const text = callText(child, { ...capture, reference: callee });
+              if (text !== undefined) return text;
+            }
+          }
+          // `target.get.call(this)`: a function held by a captured object (an accessor's target).
+          if (ts.isPropertyAccessExpression(callee) && ts.isIdentifier(callee.expression) && callee !== child.expression) {
+            const capture = captures.get(symbolOf(checker, callee.expression));
+            const value = capture && !capture.uninitialized && capture.value && typeof capture.value === 'object'
+              ? capture.value[callee.name.text] : undefined;
+            if (typeof value === 'function') {
+              const text = callText(child, { ...capture, value, reference: callee });
+              if (text !== undefined) return text;
+            }
+          }
+        }
+        if (ts.isPropertyAccessExpression(child) && ts.isIdentifier(child.expression)) {
+          const capture = captures.get(symbolOf(checker, child.expression));
+          if (capture && !capture.uninitialized && contexts.has(capture.value)) {
+            const property = child.name.text;
+            if (!['name', 'kind', 'static', 'private'].includes(property)) {
+              fail(child, `context.${property} is unsupported at run time (only name, kind, static and private)`);
+            }
+            return literalOf(capture.value[property]);
+          }
+        }
+        // `args.length` and `args[0]` of a member whose calls always pass every argument.
+        const fixedArity = generated.every(slot => !slot.rest && !slot.optional);
+        if (restName && role.kind !== 'helper' && fixedArity && ts.isIdentifier(child.expression ?? child)
+            && checker.getSymbolAtLocation(child.expression) === restSymbol) {
+          if (ts.isPropertyAccessExpression(child) && child.name.text === 'length') return String(generated.length);
+          if (ts.isElementAccessExpression(child) && ts.isNumericLiteral(child.argumentExpression)
+              && !written(child) && generated[Number(child.argumentExpression.text)]) {
+            return generated[Number(child.argumentExpression.text)].name;
+          }
+        }
+        if (ts.isIdentifier(child) && valueIdentifier(child)) {
+          const symbol = symbolOf(checker, child);
+          if (restName && symbol === restSymbol && role.kind !== 'helper') {
+            fail(child, 'the rest parameter of a function a decorator returns can only be spread into a call'
+            + (fixedArity ? ', or read for its length or an element at a literal index' : ' (the member has optional or rest parameters, so calls may pass fewer)'));
+          }
+          const capture = captures.get(symbol);
+          if (capture) return captureText(capture, child);
+          const declaration = declarationOf(symbol);
+          if (declaration && !inside(declaration, fnNode)) {
+            const declFile = declaration.getSourceFile();
+            if (ts.isTypeParameterDeclaration(declaration)) fail(child, 'a function a decorator returns cannot use the decorator\'s type parameters');
+            // A module-level name of another module than the class's: imported under an alias.
+            if (fnFile !== file && (files.has(declFile) || symbol.flags & ts.SymbolFlags.Alias)) return importName(symbol, child);
+            if (fnFile !== file && moduleLevelName(file, child.text)) {
+              fail(child, `${child.text} names something else in the decorated class's module`);
+            }
+          }
+          return undefined;
+        }
+        if (ts.isIdentifier(child) && ts.isTypeReferenceNode(child.parent) && child.parent.typeName === child) {
+          const symbol = checker.getSymbolAtLocation(child);
+          const declaration = declarationOf(symbol);
+          if (declaration && ts.isTypeParameterDeclaration(declaration) && !inside(declaration, fnNode)) {
+            fail(child, 'a function a decorator returns cannot use the decorator\'s type parameters');
+          }
+          if (declaration && !inside(declaration, fnNode) && fnFile !== file
+              && (files.has(declaration.getSourceFile()) || symbol.flags & ts.SymbolFlags.Alias)) return importName(symbol, child);
+        }
+        return undefined;
+      };
+      const emit = child => emitNode(child, override);
+
+      const body = fnNode.body;
+      let bodyText = ts.isBlock(body) ? emit(body).slice(1, -1) : `return (${emit(body)});`;
+      bodyText = prologue.join(' ') + bodyText;
+      const asyncText = fnNode.modifiers?.some(modifier => modifier.kind === K.AsyncKeyword) ? 'async ' : '';
+      const star = fnNode.asteriskToken ? '*' : '';
+      const member = role.memberNode;
+      switch (role.kind) {
+        case 'method':
+        case 'chain': {
+          const base = role.chainOf ?? role;
+          if (base.kind === 'getter' || base.kind === 'setter') return accessorText(base);
+          const returnType = member.type ? `: ${member.type.getText(file)}` : '';
+          return `${role.final ? modifiersOf(member, true) : base.static ? 'static ' : ''}${asyncText}${star}${role.name}(${(base.parameters ?? []).map(slot => slot.text).join(', ')})${returnType} {${bodyText}}`;
+        }
+        case 'getter':
+        case 'setter':
+          return accessorText(role);
+        case 'fieldInit':
+          return `static ${role.name}(${role.parameters.map(slot => slot.text).join(', ')}): ${role.valueType} {${bodyText}}`;
+        case 'init':
+          return `${role.name}(): void {${bodyText}}`;
+        case 'helper': {
+          if (usesThis(fnNode)) fail(fnNode, 'a function a decorator calls without a receiver cannot use `this`');
+          const parameters = own.map(parameter => emit(parameter)).join(', ');
+          const returnType = fnNode.type ? `: ${emit(fnNode.type)}` : '';
+          return `static ${asyncText}${star}${role.name}(${parameters})${returnType} {${bodyText}}`;
+        }
+        default:
+          throw new Error('unknown role ' + role.kind);
+      }
+      function accessorText(base) {
+        const valueType = base.valueType;
+        if (base.kind === 'getter') {
+          if (own.length) fail(fnNode, 'a getter a decorator returns takes no parameters');
+          if (role.final) return `${modifiersOf(member, true)}get ${role.name}(): ${valueType} {${bodyText}}`;
+          return `${base.static ? 'static ' : ''}${role.name}(): ${valueType} {${bodyText}}`;
+        }
+        if (role.final) return `${modifiersOf(member, true)}set ${role.name}(${base.parameters[0].text}) {${bodyText}}`;
+        return `${base.static ? 'static ' : ''}${role.name}(${base.parameters[0].text}): void {${bodyText}}`;
+      }
+    }
+
+    // Renames original member `member` (a method or accessor) so replacements can call it.
+    function renameOriginal(member, fn, kind) {
+      const name = renamedFor(member, kind === 'method' ? 'method' : kind === 'getter' ? 'get' : 'set');
+      const nameStart = member.name.getStart(file);
+      const keywordStart = kind === 'method' ? nameStart
+        : member.getChildren(file).find(child => child.kind === K.GetKeyword || child.kind === K.SetKeyword).getStart(file);
+      const overrideModifier = member.modifiers?.find(modifier => modifier.kind === K.OverrideKeyword);
+      if (overrideModifier) fileEdits.push(blank(file.text, overrideModifier.getStart(file), overrideModifier.end));
+      fileEdits.push({ start: keywordStart, end: member.name.end, text: name });
+      if (kind === 'getter' && !member.type) fileEdits.push({ start: member.parameters.end + 1, end: member.parameters.end + 1, text: `: ${typeText(member, member)}` });
+      if (kind === 'setter') fileEdits.push({ start: member.parameters.end + 1, end: member.parameters.end + 1, text: ': void' });
+      originals.set(fn, { name, static: isStatic(member), kind: 'method' });
+      return name;
+    }
+
+    const instanceFields = node.members.some(member => !isStatic(member) && (ts.isPropertyDeclaration(member)
+      || ts.isConstructorDeclaration(member) && member.parameters.some(parameter => ts.getModifiers(parameter)?.some(modifier =>
+        [K.PublicKeyword, K.PrivateKeyword, K.ProtectedKeyword, K.ReadonlyKeyword].includes(modifier.kind)))));
+
+    for (const entry of info.members.values()) {
+      const member = entry.item.member;
+      const apps = entry.apps;
+      if (!member) {
+        // A class decorator: it may only observe or record the class (definition time).
+        for (const app of apps) {
+          if (app.result !== undefined && app.result !== app.args[0]) {
+            fail(entry.item.decorator, 'a class decorator replacing the class is unsupported');
+          }
+        }
+        continue;
+      }
+      if (entry.item.parameter) continue;
+      if (legacy) lowerLegacyMember(member, apps);
+      else lowerStandardMember(member, apps);
+    }
+    if (instanceInits.length) {
+      if (instanceFields) {
+        fail(info.decorators[0].decorator, 'initializers decorators add for each instance run before the fields are initialized, which is unsupported in a class with instance fields');
+      }
+      const calls = instanceInits.map(name => `this.${name}();`).join(' ');
+      const ctor = node.members.find(ts.isConstructorDeclaration);
+      const extended = node.heritageClauses?.some(clause => clause.token === K.ExtendsKeyword);
+      if (ctor) {
+        const statements = ctor.body.statements;
+        const superCall = extended && statements.find(statement => ts.isExpressionStatement(statement) && ts.isCallExpression(statement.expression)
+          && statement.expression.expression.kind === K.SuperKeyword);
+        if (extended && (!superCall || superCall !== statements[0])) fail(ctor, 'call super(...) first in a class whose decorators add initializers');
+        const at = superCall ? superCall.end : ctor.body.getStart(file) + 1;
+        fileEdits.push({ start: at, end: at, text: ' ' + calls });
+      } else if (extended) {
+        fail(node, 'a subclass whose decorators add initializers needs a constructor calling super(...)');
+      } else {
+        appended.push(`constructor() { ${calls} }`);
+      }
+    }
+    // When decorators could reach the class as it is defined (a class decorator, a decorator of a
+    // static field, or an initializer added for the class), its static fields take the values
+    // they have once the modules have loaded, as after a static block.
+    // Legacy decorators receive the class (or its prototype, whose constructor it is) itself.
+    const reachesClass = legacy || [...info.members.values()].some(entry => !entry.item.member
+      || ts.isPropertyDeclaration(entry.item.member) && isStatic(entry.item.member)
+      || entry.apps.some(app => app.inits.length && (legacy || app.args[1]?.static)));
+    if (reachesClass) appended.push('static {}');
+    const close = node.end - 1;
+    fileEdits.push({ start: close, end: close, text: '\n' + appended.join('\n') + '\n', order: 1 });
+    // Module data the decorators filled takes its value from the modules loaded at compile time,
+    // as after top-level code filling it.
+    fileEdits.push({ start: node.end, end: node.end, text: '\n{}', order: 1 });
+    if (moduleCells.length) {
+      const at = afterImports(file);
+      fileEdits.push({ start: at, end: at, text: moduleCells.join('\n') + '\n', order: -1 });
+      if (!evaluationExtras.has(file)) evaluationExtras.set(file, []);
+      evaluationExtras.get(file).push(...moduleCells);
+    }
+
+    function lowerStandardMember(member, apps) {
+      const context = apps[0].args[1];
+      const kind = context.kind;
+      const isStaticMember = Boolean(context.static);
+      if (kind === 'method' || kind === 'getter' || kind === 'setter') {
+        const original = apps[0].args[0];
+        let current = original;
+        for (const app of apps) {
+          if (app.args[0] !== current) fail(member, 'decorators applied out of order');
+          if (typeof app.result === 'function') current = app.result;
+          else if (app.result !== undefined) fail(member, 'a method decorator must return a function or undefined');
+        }
+        if (!isStaticMember) for (const app of apps) instanceInits.push(...initializersOf(app, member));
+        if (current === original) return;
+        if (member.typeParameters?.length) fail(member, 'decorators replacing generic methods are unsupported');
+        const parameters = kind === 'getter' ? [] : parametersOf(member);
+        const valueType = kind === 'getter' ? typeText(member, member) : kind === 'setter' ? typeText(member.parameters[0], member) : undefined;
+        const roleKind = kind;
+        renameOriginal(member, original, kind);
+        // The chain: each result calls the one before it; the last takes the member's name.
+        const chain = apps.filter(app => typeof app.result === 'function').map(app => app.result);
+        chain.forEach((fn, index) => {
+          const final = index === chain.length - 1;
+          memberFor(fn, { kind: roleKind, final, static: isStaticMember, parameters, valueType, member, memberNode: member,
+            name: final ? memberName(member) : fresh(`__tsr_d_${className}_${memberName(member).replace(/^#/u, '')}_link`) });
+        });
+        if (kind === 'method') {
+          // The original declaration keeps its body under its new name; drop `async`/`*` only
+          // from the generated member (they belong to the function the decorator returned).
+        }
+        return;
+      }
+      if (kind === 'field') {
+        const transforms = apps.map(app => app.result).filter(result => result !== undefined);
+        if (transforms.some(result => typeof result !== 'function')) fail(member, 'a field decorator must return a function or undefined');
+        const inits = apps.flatMap(app => initializersOf(app, member));
+        if (isStaticMember) return;
+        if (inits.length) fail(member, 'initializers a field decorator adds for each instance are unsupported');
+        if (!transforms.length) return;
+        if (!member.initializer) fail(member, 'a field a decorator transforms needs an initializer');
+        const valueType = typeText(member, member);
+        let text = emitNode(member.initializer, () => undefined);
+        // Applied in the order the decorators are written (the reverse of the order they ran).
+        for (const fn of [...transforms].reverse()) {
+          const target = memberFor(fn, { kind: 'fieldInit', static: true, member, memberNode: member, valueType,
+            parameters: [{ name: '__tsr_p0', text: `__tsr_p0: ${valueType}` }], name: fresh(`__tsr_d_${className}_init_${memberName(member).replace(/^#/u, '')}`) });
+          text = `${className}.${target.name}(${text})`;
+        }
+        fileEdits.push({ start: member.initializer.getStart(file), end: member.initializer.end, text });
+        return;
+      }
+      if (kind === 'accessor') {
+        lowerAccessor(member, apps);
+        return;
+      }
+      fail(member, 'unsupported decorator kind: ' + kind);
+    }
+
+    function initializersOf(app, member) {
+      return app.inits.map((fn, index) => {
+        if (typeof fn !== 'function') fail(member, 'addInitializer needs a function');
+        return memberFor(fn, { kind: 'init', static: false, member, memberNode: member,
+          name: fresh(`__tsr_d_${className}_init${index}`) }).name;
+      });
+    }
+
+    function lowerLegacyMember(member, apps) {
+      const first = apps[0];
+      const [target, key] = first.args;
+      if (ts.isPropertyDeclaration(member)) {
+        for (const app of apps) if (app.result !== undefined) fail(member, 'a property decorator returning a value is unsupported');
+        return;
+      }
+      if (!first.before) fail(member, 'unsupported decorator');
+      const after = Object.getOwnPropertyDescriptor(target, key);
+      const statik = typeof target === 'function';
+      if (ts.isMethodDeclaration(member)) {
+        if (after.value === first.before.value) return;
+        if (member.typeParameters?.length) fail(member, 'decorators replacing generic methods are unsupported');
+        if (typeof after.value !== 'function') fail(member, 'a method decorator must leave a function');
+        renameOriginal(member, first.before.value, 'method');
+        memberFor(after.value, { kind: 'method', final: true, static: statik, parameters: parametersOf(member), member, memberNode: member,
+          name: memberName(member) });
+        return;
+      }
+      if (ts.isAccessor(member)) {
+        // Both halves of an accessor pair share one descriptor: lower each that changed.
+        const pair = node.members.filter(other => ts.isAccessor(other) && other.name.getText(file) === member.name.getText(file)
+          && isStatic(other) === statik);
+        for (const half of pair) {
+          const getter = ts.isGetAccessorDeclaration(half);
+          const before = getter ? first.before.get : first.before.set;
+          const now = getter ? after.get : after.set;
+          if (now === before) continue;
+          if (typeof now !== 'function') fail(member, 'an accessor decorator must leave the accessor\'s functions');
+          const kind = getter ? 'getter' : 'setter';
+          const valueType = getter ? typeText(half, half) : typeText(half.parameters[0], half);
+          renameOriginal(half, before, kind);
+          memberFor(now, { kind, final: true, static: statik, parameters: getter ? [] : parametersOf(half), valueType, member: half,
+            memberNode: half, name: memberName(half) });
+        }
+        return;
+      }
+      fail(member, 'unsupported decorator target');
+    }
+
+    function lowerAccessor(member, apps) {
+      const statik = isStatic(member);
+      if (statik) fail(member, 'decorators on static accessor fields are unsupported');
+      const valueType = typeText(member, member);
+      const name = memberName(member);
+      const storage = statik ? fresh(`__tsr_d_${className}_${name.replace(/^#/u, '')}_storage`) : '#' + fresh(`__tsr_d_${name.replace(/^#/u, '')}`);
+      const access = `${statik ? className : 'this'}.${storage}`;
+      const originalGet = apps[0].args[0].get;
+      const originalSet = apps[0].args[0].set;
+      let get = originalGet;
+      let set = originalSet;
+      const inits = [];
+      for (const app of apps) {
+        if (app.result === undefined) continue;
+        if (typeof app.result !== 'object' || app.result === null) fail(member, 'an accessor decorator must return an object or undefined');
+        if (app.result.get) get = app.result.get;
+        if (app.result.set) set = app.result.set;
+        if (app.result.init) inits.push(app.result.init);
+      }
+      const extra = apps.flatMap(app => app.inits);
+      if (extra.length && !statik) fail(member, 'initializers an accessor decorator adds for each instance are unsupported');
+      const modifiers = modifiersOf(member, true);
+      let initializer = member.initializer ? emitNode(member.initializer, () => undefined) : undefined;
+      if (inits.length && !statik) {
+        if (!initializer) fail(member, 'an accessor a decorator initializes needs an initializer');
+        for (const fn of [...inits].reverse()) {
+          const target = memberFor(fn, { kind: 'fieldInit', static: true, member, memberNode: member, valueType,
+            parameters: [{ name: '__tsr_p0', text: `__tsr_p0: ${valueType}` }], name: fresh(`__tsr_d_${className}_init_${name.replace(/^#/u, '')}`) });
+          initializer = `${className}.${target.name}(${initializer})`;
+        }
+      }
+      const parts = [`${statik ? 'static ' : ''}${storage}${initializer === undefined ? '!' : ''}: ${valueType}${initializer === undefined ? '' : ' = ' + initializer};`];
+      const getName = get === originalGet ? undefined : fresh(`__tsr_d_${className}_get_${name.replace(/^#/u, '')}`);
+      const setName = set === originalSet ? undefined : fresh(`__tsr_d_${className}_set_${name.replace(/^#/u, '')}`);
+      if (getName) {
+        parts.push(`${statik ? 'static ' : ''}${getName}(): ${valueType} { return ${access}; }`);
+        originals.set(originalGet, { name: getName, static: statik, kind: 'method' });
+        memberFor(get, { kind: 'getter', final: true, static: statik, parameters: [], valueType, member, memberNode: member, name });
+      } else {
+        parts.push(`${modifiers}get ${name}(): ${valueType} { return ${access}; }`);
+      }
+      const setParameters = [{ name: '__tsr_p0', text: `__tsr_p0: ${valueType}` }];
+      if (setName) {
+        parts.push(`${statik ? 'static ' : ''}${setName}(__tsr_v: ${valueType}): void { ${access} = __tsr_v; }`);
+        originals.set(originalSet, { name: setName, static: statik, kind: 'method' });
+        memberFor(set, { kind: 'setter', final: true, static: statik, parameters: setParameters, valueType, member, memberNode: member, name });
+      } else {
+        parts.push(`${modifiers}set ${name}(__tsr_v: ${valueType}) { ${access} = __tsr_v; }`);
+      }
+      accessorsDone.add(member);
+      const start = member.modifiers?.find(modifier => !ts.isDecorator(modifier))?.getStart(file) ?? member.name.getStart(file);
+      fileEdits.push({ start, end: member.end, text: parts.join(' ') });
+    }
+  }
+
+  // ---- `accessor` fields no decorator changes: a private field and an accessor pair.
+  function lowerAccessors() {
+    for (const classNode of accessorClasses) {
+      const file = classNode.getSourceFile();
+      for (const member of classNode.members) {
+        if (accessorsDone.has(member) || !member.modifiers?.some(modifier => modifier.kind === K.AccessorKeyword)) continue;
+        if (!ts.isIdentifier(member.name) && !ts.isPrivateIdentifier(member.name)) fail(member.name, 'computed member names are unsupported');
+        const statik = member.modifiers.some(modifier => modifier.kind === K.StaticKeyword);
+        if (statik && !classNode.name) fail(member, 'static accessors of anonymous classes are unsupported');
+        const name = member.name.text;
+        let valueType;
+        if (member.type) valueType = member.type.getText(file);
+        else {
+          valueType = checker.typeToString(checker.getBaseTypeOfLiteralType(checker.getTypeAtLocation(member)), member, ts.TypeFormatFlags.NoTruncation);
+          if (/\bany\b|=>|\{|\bimport\(/u.test(valueType)) fail(member, 'annotate the type of an accessor field');
+        }
+        const storageName = freshName(`__tsr_a_${name.replace(/^#/u, '')}`);
+        const storage = statik ? storageName : '#' + storageName;
+        if (statik && decoratedNodes.has(classNode)) {
+          // The class's statics take their values from the modules as written, where the
+          // storage is the accessor's own: read it through the accessor.
+          if (!evaluationExtras.has(file)) evaluationExtras.set(file, []);
+          evaluationExtras.get(file).push(`Object.defineProperty(${classNode.name.text}, ${JSON.stringify(storageName)}, { get() { return ${classNode.name.text}.${name}; } });`);
+        }
+        const access = `${statik ? classNode.name.text : 'this'}.${storage}`;
+        const modifiers = (member.modifiers ?? []).filter(modifier => !ts.isDecorator(modifier) && modifier.kind !== K.AccessorKeyword)
+          .map(modifier => modifier.getText(file) + ' ').join('');
+        const initializer = member.initializer ? ' = ' + member.initializer.getText(file) : '';
+        const text = `${statik ? 'static ' : ''}${storage}${initializer ? '' : '!'}: ${valueType}${initializer}; `
+          + `${modifiers}get ${name}(): ${valueType} { return ${access}; } `
+          + `${modifiers}set ${name}(__tsr_v: ${valueType}) { ${access} = __tsr_v; }`;
+        const start = member.modifiers.find(modifier => !ts.isDecorator(modifier)).getStart(file);
+        edits.get(file).push({ start, end: member.end, text });
+      }
+    }
+  }
+}
+

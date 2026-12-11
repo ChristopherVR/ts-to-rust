@@ -431,8 +431,8 @@ test('classes fail closed where Rust would differ from JavaScript', t => {
   const { write, compile } = workspace(t);
   const counter = 'class Counter { items: number[] = []; count = 0; add(n: number): void { this.items.push(n); } }\n';
   for (const [source, message] of [
-    ['export function f(): number { const C = class { x = 1; }; return new C().x; }', /class expressions are unsupported/u],
-    ['function dec(target: unknown, context: ClassDecoratorContext): void {}\n@dec class A { x = 1; }\nexport function f(): number { return new A().x; }', /decorators are unsupported/u],
+    ['export function f(k: number): number { const C = class { x = k; }; return new C().x; }', /class expressions are unsupported/u],
+    ['function dec<T extends new (...args: any[]) => object>(t: T, c: ClassDecoratorContext) { return class extends t {}; }\n@dec class A { x = 1; }\nexport function f(): number { return new A().x; }', /a class decorator replacing the class is unsupported/u],
     ['function make() { return class { x = 1; }; }\nclass A extends make() {}\nexport function f(): number { return new A().x; }', /extends must name a class declared in the compiled modules/u],
     ['class Bag extends Map<string, number> {}\nexport function f(): number { return new Bag().size; }', /subclassing the built-in Map is unsupported/u],
     ['class D { [key: string]: number; }\nexport function f(): number { return 1; }', /only numeric index signatures are supported on classes/u],

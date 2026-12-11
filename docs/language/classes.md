@@ -22,6 +22,9 @@ A lock is held only while a field is read, written or changed in place: argument
 - Classes extending `Array<T>` (see [Classes extending Array](#classes-extending-array)).
 - Module constants holding objects (`const registry = new Registry()`).
 - Class expressions held by a module-level `const` (`const Point = class { ... }`), or a `let` that no code assigns again: the class is named by the binding, and can be extended and tested with `instanceof`.
+- Classes declared in functions that capture nothing from the function (see [Classes in functions](#classes-in-functions)).
+- Decorators, both TC39 standard decorators and `experimentalDecorators` (see [Decorators](#decorators)), and `accessor` fields (see [Accessor fields](#accessor-fields)).
+- Mixins: functions returning a class expression that extends their parameter (see [Mixins](#mixins)).
 - Overriding with dynamic dispatch through base-typed handles (closed-world: a dispatcher function tests the object's class, deepest override first).
 - `instanceof` across the hierarchy.
 - Classes imported as types only (`import type { C }`): the class's module is compiled with the program, since its instances' methods and accessors live there.
@@ -77,6 +80,53 @@ A method returning an array field (`guides(): string[] { return this.lines; }`) 
 
 A module constant made with `new` (`const registry = new Registry()`), and a static field whose initializer creates objects (`static all = [new Counter('a')]`), hold the objects as they are once the modules have loaded: the modules are evaluated at compile time ([as for module data](module-data.md)), and each object is rebuilt from its fields' values, with the class it was made with. Functions then change these objects in place like any other. An object reached from two constants or fields (`static b = [Pins.a, new Pin('b')]`, or `static x = sharedPin` for a module constant `sharedPin`) is rebuilt once and shared, so `Pins.b[0] === Pins.a` holds and a change through one shows through the other. An exported `const` holding an object exports that object (a static the Rust side reads with `with`), since its binding never changes. A class's `static #x` fields filled by its static blocks are read through a reader the compile-time evaluator adds to the class. Fail at conversion: an object that reaches itself (a cycle of objects made while the modules load), objects with `#private` instance fields, `Error` objects, fields holding function values, and an exported `let`.
 
+## Decorators
+
+Both kinds of decorators TypeScript compiles are supported, chosen by the project's tsconfig as tsc chooses: TC39 standard decorators (TypeScript 5's default) and, with `experimentalDecorators`, the legacy ones (`emitDecoratorMetadata` fails at conversion: it needs the `reflect-metadata` polyfill). Node runs no decorators itself; the reference is tsc's output for the project's options, run in Node.
+
+A decorated class is defined while its module loads, and modules load at compile time ([as for module data](module-data.md)): the compiler loads them as tsc emits them, decorators included, in the deterministic compile-time context. So every decorator expression and decorator call, every initializer a class or static decorator adds with `addInitializer`, and every change they make to module data and static fields happens in exactly the order tsc's output runs it, and the program sees the result (a registry a class decorator fills, a trace of the decorators' order, a static field a decorator initialized). Like other code that runs as modules load, decorators may not use `console`, `Date`, `Math.random` or I/O there.
+
+What decorators leave on the class for run time is compiled into it. Each function a decorator returns or adds must be a function written in the compiled modules (a function expression, an arrow, a function declaration or an object literal method), and the compiler writes the class again with it as a member:
+
+- A method, getter or setter a decorator replaces (`@logged greet(...)`, the TC39 example with `target.call(this, ...args)`; or with `experimentalDecorators`, `descriptor.value = function (...) { ... original.apply(this, args) }`) becomes the member under its name; the original keeps its body under a generated name, and each `.call(this, ...)` or `.apply(this, args)` of the original (or of the previous replacement, when decorators stack) calls it. Static methods and accessors and `#private` methods work alike.
+- A field decorator's initializer function (`(initial) => initial * 2`) is applied to the field's initial value, in the order tsc applies them. On static fields, it ran at compile time.
+- An `accessor` field's decorator may replace its getter and setter and transform its initial value (`{ get, set, init }`).
+- Initializers a method decorator adds with `addInitializer` for each instance run when the object is made, after `super(...)`.
+- The variables the function captures from the decorator take the values they have once the modules have loaded: `context.name` (also `kind`, `static`, `private`), a factory's arguments and other primitives become literals, arrays of primitives become array literals, and a captured variable the functions change (a call counter) becomes module state, one per decorator call that created it (two functions share it when JavaScript shares it).
+- Names the function uses from its own module are imported into the class's module (a function the decorators' module does not export is exported for it, unless that module is the entry).
+
+Functions used only as decorators run only at compile time and are not compiled.
+
+Fail at conversion: a class decorator returning a new class, decorators on class expressions, on generic classes and on classes not declared at module level, decorators on static `accessor` fields, a decorator returning a function not written in the compiled modules (`.bind(...)`), arrow functions using `this` as replacements, a field initializer function using `this`, initializers added for each instance in a class with instance fields (they run before the fields are initialized), capturing objects other than arrays of primitives and the context (`context.access`, `context.metadata` and `addInitializer` at run time), calling the original member other than with `.call`/`.apply` on a receiver, a legacy property decorator returning a value, and replacements whose types the class's members cannot have (the rewritten class must type-check; TypeScript reports where it does not). `context.metadata` is `undefined`, as with tsc's output on Node (which defines no `Symbol.metadata`).
+
+## Accessor fields
+
+`accessor x = 1` (also `static`, `#private`, decorated or not) is a private field with a getter and a setter, as JavaScript defines it.
+
+## Mixins
+
+A mixin is a function returning a class expression that extends its parameter:
+
+```ts
+type Constructor<T = {}> = new (...args: any[]) => T;
+function Timestamped<TBase extends Constructor>(Base: TBase) {
+  return class extends Base {
+    stamp = Date.now();
+  };
+}
+class User { constructor(public name: string) {} }
+class Admin extends Timestamped(Tagged(User, 'admin')) {}
+const StampedUser = Timestamped(User);
+```
+
+Each call makes a new class in JavaScript, so each application in the program (in a class's `extends` clause, as a module-level `const`, or as the base of another application) becomes a class of its own: the class expression's members, with the base parameter replaced by the class passed, the mixin's other parameters by the arguments (which must be literals) and its type parameter by the base's type. A mixin constructor `constructor(...args: any[]) { super(...args); ... }` takes the base constructor's parameters. The mixin's static fields belong to each application, as in JavaScript. `instanceof`, overriding, `super` calls and dispatch then work through the chain as for any hierarchy. A class expression may also be returned as `class Mixed extends Base { ... } return Mixed;`.
+
+Fail at conversion: applying a mixin anywhere else (inside a function, or `new (Mixin(Base))()`), arguments other than literals, generic or decorated mixin classes, a base with overloaded or rest constructor parameters when the mixin has a constructor, and a mixin's use of locals of the function other than its parameters.
+
+## Classes in functions
+
+A class declared in a function (`class Point { ... }` or `const Point = class { ... }`) is a new class each time the declaration runs in JavaScript. When that cannot be observed, the class is compiled once, at module level: it captures nothing from the function (its members use only themselves, module-level names and their own parameters), it has no static fields or blocks (static methods are fine), and the function only constructs it, extends it with another such class, calls its static methods or names it as a type. `instanceof` with such a class, or using it as a value, fails at conversion.
+
 ## Error classes
 
 Classes extending `Error` share a root holding `name` (`"Error"` unless the class sets it) and `message`. `throw new MyError(...)` returns an `Err` whose `Display` matches `toString`, and the error carries the thrown object (`error.value`, an `Arc<dyn Any + Send + Sync>`). See [Errors and exceptions](errors.md).
@@ -114,4 +164,4 @@ Cost: a hierarchy that cannot be part of a cycle has none. For a cyclic one, the
 
 ## Not supported
 
-Class expressions other than one a module-level binding holds, decorators, mixins and `extends` of other values, subclassing built-ins other than `Error` and `Array`, index signatures other than the one numeric signature above, computed member names and other computed member access, abstract static accessors, `accessor` and `declare` fields, overloads, methods used as values, `this` in static methods, `super.field` (a field is the object's own property: `undefined` in JavaScript) and `super.method` as a value, fields redeclared in subclasses (other than `Error`'s `name` and `message`), `return` in constructors, a base constructor using `this` other than for its fields, and methods changing collection parameters in place fail at conversion.
+Class expressions other than one a module-level binding holds, a mixin returns or a function declares as above, the decorator and mixin cases listed above, `extends` of other values, subclassing built-ins other than `Error` and `Array`, index signatures other than the one numeric signature above, computed member names and other computed member access, abstract static accessors, `declare` fields, overloads, methods used as values, `this` in static methods, `super.field` (a field is the object's own property: `undefined` in JavaScript) and `super.method` as a value, fields redeclared in subclasses (other than `Error`'s `name` and `message`), `return` in constructors, a base constructor using `this` other than for its fields, and methods changing collection parameters in place fail at conversion.

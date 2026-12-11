@@ -8,6 +8,7 @@ import { createHost, hostRoots, isHostModule } from './host.mjs';
 import { checkInteropPackages, createInterop } from './interop.mjs';
 import { loadUnits, packageSourceFiles, unitContext, UnitMap, unitNotes, unitOptions } from './package-units.mjs';
 import { createModuleEvaluator, PRIVATE_STATIC_READER } from './const-eval.mjs';
+import { rewriteClasses } from './class-rewrite.mjs';
 import { createPromiseLowering, promisedOf } from './promises.mjs';
 import { createGeneratorLowering, generatorParts, stepOf, yieldedOf } from './generators.mjs';
 import { createDynamic, DYN } from './dynamic.mjs';
@@ -15,6 +16,7 @@ import { alwaysCaptured, compileRegex, RegexError } from './regex.mjs';
 import { createByteAliases } from './byte-aliases.mjs';
 
 const K = ts.SyntaxKind;
+const LOCAL_CLASS = 'class expressions are unsupported here (a class in a function compiles when it captures nothing from the function, has no static fields, and is only constructed, extended or called for static methods; see Classes in functions in docs/language/classes.md)';
 const NAME = /^[A-Za-z_][A-Za-z0-9_]*$/u;
 const RESERVED = new Set(('_ as break const continue crate else enum extern false fn for if impl in let loop match mod move mut pub ref return self Self static struct super trait true type unsafe use where while async await dyn abstract become box do final gen macro override priv try typeof unsized virtual yield').split(' '));
 const arithmetic = new Map([[K.PlusToken, '+'], [K.MinusToken, '-'], [K.AsteriskToken, '*'], [K.SlashToken, '/'], [K.PercentToken, '%']]);
@@ -272,11 +274,22 @@ export function analyzeFile(input, project, { allowPackages = [], compilePackage
   const units = packageSources.length ? loadUnits(packageSources, baseHost) : undefined;
   if (units?.owner(resolve(input))) throw new Error('Input belongs to a package compiled from source: ' + input);
   const host = units ? units.wrapHost(baseHost(options), options) : baseHost(options);
-  const program = ts.createProgram({ rootNames: hostRoots(input, options), options, host });
-  const source = program.getSourceFile(input);
+  let program = ts.createProgram({ rootNames: hostRoots(input, options), options, host });
+  let source = program.getSourceFile(input);
   if (!source) throw new Error('Input TypeScript file could not be loaded: ' + input);
   const diagnostics = ts.getPreEmitDiagnostics(program).filter(d => d.category === ts.DiagnosticCategory.Error);
   if (diagnostics.length) throw new Error(diagnostics.map(formatDiagnostic).join('\n'));
+  // Decorated classes, `accessor` fields and mixins are written another way first (see
+  // src/class-rewrite.mjs); the rewritten program must check too.
+  const rewritten = !units && rewriteClasses(program, source, host, fail);
+  if (rewritten) {
+    program = rewritten;
+    source = program.getSourceFile(input);
+    const errors = ts.getPreEmitDiagnostics(program).filter(d => d.category === ts.DiagnosticCategory.Error);
+    if (errors.length) {
+      throw new Error(errors.map(error => formatDiagnostic(error) + ' (in the class as the compiler rewrote it for its decorators or mixins)').join('\n'));
+    }
+  }
 
   return analyzeSource(source, program, project, { allowPackages, compilePackages, interopPackages,
     units: units && unitContext(program, units) });
@@ -2102,6 +2115,8 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
         }
       } else if (ts.isClassDeclaration(statement)) {
         // Declared above.
+      } else if (ts.isFunctionDeclaration(statement) && statement.modifiers?.some(modifier => modifier.kind === K.DeclareKeyword)) {
+        // An ambient function has no run-time value (decorators are erased this way).
       } else if (ts.isFunctionDeclaration(statement)) {
         const exported = ensureModifiers(statement, [K.ExportKeyword, K.AsyncKeyword]) && root;
         declareCallable(statement, statement.name, statement, index,
@@ -2450,7 +2465,7 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
     if (isFunctionValue(node)) return closureExpression(node, locals);
     if (node.kind === K.ThisKeyword) return thisValue(node);
     if (node.kind === K.SuperKeyword) fail(node, '`super` is only supported in super(...) and super.method() calls');
-    if (ts.isClassExpression(node)) fail(node, 'class expressions are unsupported');
+    if (ts.isClassExpression(node)) fail(node, LOCAL_CLASS);
     const promised = promises.expression(node, locals);
     if (promised) return promised;
     const iterated = generators.expression(node, locals);
@@ -8552,6 +8567,7 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
       if (!target || node.label) fail(node, 'only unlabelled break/continue inside a supported loop are allowed');
       return [{ kind: ts.isBreakStatement(node) ? 'break' : 'continue' }];
     }
+    if (ts.isClassDeclaration(node)) fail(node, LOCAL_CLASS.replace('class expressions are', 'class declarations in functions are'));
     fail(node, 'unsupported statement: ' + K[node.kind]);
   }
 
@@ -11580,7 +11596,7 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
             usedData.add(constants.get(declaration));
           }
         }
-      } else if (ts.isFunctionDeclaration(statement)) {
+      } else if (ts.isFunctionDeclaration(statement) && callables.has(statement)) {
         emitCallable(callables.get(statement));
       }
     }

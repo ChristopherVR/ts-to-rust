@@ -64,6 +64,48 @@ const LOADER = `
 })
 `;
 
+// The text a module is evaluated from instead of its program text: the source as written, for
+// a module whose program text the compiler rewrote (decorators, see src/decorators.mjs).
+const evaluatedTexts = new WeakMap();
+export function setEvaluatedTexts(program, texts) {
+  evaluatedTexts.set(program, texts);
+}
+
+// The JavaScript TypeScript emits for a module, as the compile-time context runs it.
+export function transpileForEvaluation(text, fileName, options = {}) {
+  return ts.transpileModule(text, {
+    fileName,
+    compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022, esModuleInterop: false,
+      importsNotUsedAsValues: undefined, verbatimModuleSyntax: false, isolatedModules: false, sourceMap: false,
+      experimentalDecorators: Boolean(options.experimentalDecorators), emitDecoratorMetadata: false },
+    reportDiagnostics: false,
+    transformers: { before: [privateStaticReaders] },
+  }).outputText;
+}
+
+// Loads CommonJS modules `sources` (file -> text; `links`: file -> specifier -> file) from
+// `entry` in a fresh deterministic context, after `prelude` has run there.
+export function runModules(sources, links, entry, prelude = '') {
+  const context = vm.createContext(Object.create(null), { codeGeneration: { strings: true, wasm: false } });
+  vm.runInContext(HARDEN + prelude, context, { timeout: TIME_BUDGET_MS });
+  context.__tsr_args = [sources, links, entry];
+  const cache = vm.runInContext(`${LOADER}(...globalThis.__tsr_args)`, context, { timeout: TIME_BUDGET_MS });
+  return { cache, context };
+}
+
+// The import and export specifiers of `module` naming modules of `modules`: specifier -> file.
+export function moduleLinks(module, checker, modules) {
+  const links = Object.create(null);
+  for (const statement of module.statements) {
+    const specifier = (ts.isImportDeclaration(statement) || ts.isExportDeclaration(statement))
+      && statement.moduleSpecifier && ts.isStringLiteral(statement.moduleSpecifier) ? statement.moduleSpecifier : undefined;
+    if (!specifier) continue;
+    const target = checker.getSymbolAtLocation(specifier)?.valueDeclaration;
+    if (target && ts.isSourceFile(target) && modules.has(target)) links[specifier.text] = target.fileName;
+  }
+  return links;
+}
+
 // Evaluates the modules reachable from `source` (all in `modules`) once, on first use.
 // The reader of a class's `static #x` the compiler asks for (`C.#x` cannot be named outside the
 // class): each class with private static fields gains a static method `__tsr_private`, taking a
@@ -98,30 +140,14 @@ export function createModuleEvaluator(program, checker, source, modules) {
     loaded = { error: 'not loaded' };
     const sources = Object.create(null);
     const links = Object.create(null);
+    const options = program.getCompilerOptions();
     for (const module of modules) {
       const file = module.fileName;
-      sources[file] = ts.transpileModule(module.text, {
-        fileName: file,
-        compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022, esModuleInterop: false,
-          importsNotUsedAsValues: undefined, verbatimModuleSyntax: false, isolatedModules: false, sourceMap: false },
-        reportDiagnostics: false,
-        transformers: { before: [privateStaticReaders] },
-      }).outputText;
-      links[file] = Object.create(null);
-      for (const statement of module.statements) {
-        const specifier = (ts.isImportDeclaration(statement) || ts.isExportDeclaration(statement))
-          && statement.moduleSpecifier && ts.isStringLiteral(statement.moduleSpecifier) ? statement.moduleSpecifier : undefined;
-        if (!specifier) continue;
-        const target = checker.getSymbolAtLocation(specifier)?.valueDeclaration;
-        if (target && ts.isSourceFile(target) && modules.has(target)) links[file][specifier.text] = target.fileName;
-      }
+      sources[file] = transpileForEvaluation(evaluatedTexts.get(program)?.get(file) ?? module.text, file, options);
+      links[file] = moduleLinks(module, checker, modules);
     }
     try {
-      const context = vm.createContext(Object.create(null), { codeGeneration: { strings: true, wasm: false } });
-      vm.runInContext(HARDEN, context, { timeout: TIME_BUDGET_MS });
-      context.__tsr_args = [sources, links, source.fileName];
-      const cache = vm.runInContext(`${LOADER}(...globalThis.__tsr_args)`, context, { timeout: TIME_BUDGET_MS });
-      loaded = { cache };
+      loaded = { cache: runModules(sources, links, source.fileName).cache };
     } catch (error) {
       loaded = { error: String(error?.message ?? error) };
     }
