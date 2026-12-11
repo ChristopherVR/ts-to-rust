@@ -142,3 +142,18 @@ test('properties of strings fail at conversion', t => {
     ['RGI_Emoji', 'export function f(s: string): boolean { return new RegExp("\\\\p{RGI_Emoji}", "v").test(s); }', /property of strings/u],
   ]);
 });
+
+// The array a global match of a literal returns, passed where a match is expected.
+const INTEROP = String.raw`
+function first(m: RegExpMatchArray | null): string { return m ? m[0] + ':' + m.length : 'none'; }
+export function interop(): string {
+  const s = 'a1b22c333';
+  const all = s.match(/\d+/g);
+  const one = s.match(/\d+/);
+  return [first(all), first(one), first(s.match(/x/g)), String(all?.length), (all ?? ['-']).join('+')].join(',');
+}
+`;
+
+test('global literal matches pass as matches', async t => {
+  await compareStrings(t, INTEROP, ['interop']);
+});
