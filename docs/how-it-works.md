@@ -43,6 +43,7 @@ The generated module is self-contained: the parts of the runtime a program uses 
 | `__tsr_regex` | A backtracking ECMAScript regex matcher over UTF-16 | `native/src/regex.rs` |
 | `__tsr_data_view`, `__tsr_decode_text` | `DataView` reads, `TextDecoder` | `native/src/data_view.rs`, `text_decode.rs` |
 | `__tsr_async` | Promises, microtasks, timers and the event loop | `native/src/async_runtime.rs` |
+| `__tsr_gen` | Generator objects: resumable bodies, `next()`, `return()` | `native/src/generator_runtime.rs` |
 | `__tsr_date` | `Date` objects with V8's UTC semantics and ISO parsing | `native/src/date.rs` |
 | `__tsr_func` | Owned function values (`Func`) and shared cells (`Cell`) | `native/src/emitter.rs` |
 | `__tsr_js` | The QuickJS interop runtime (interop mode only) | `native/src/emitter/interop_runtime.rs` |
@@ -71,6 +72,7 @@ TypeScript types decide the Rust representation. The rule throughout: JavaScript
 | Stored or returned function value | `Func<dyn Fn(..) -> Result<R, Error> + Send + Sync>`, a newtype over `Arc` | "Owned function value". |
 | `Date` | `Arc<RwLock<f64>>` handle | Identity and a mutable time value. |
 | `Promise<T>` | `Arc<Mutex<..>>` promise handle | Driven by the embedded event loop. |
+| `Generator<T>`, `Iterable<T>` | `Arc<Mutex<..>>` generator handle | An `async` block polled once per `next()`. |
 | `throw` | `Result<T, Error>` | Callers propagate with `?`. |
 | Return type `never` | `Result<Infallible, Error>` (`!` when it cannot throw) | A call diverges. |
 | `undefined` or `null` alone | `()` | Nothing is stored. |

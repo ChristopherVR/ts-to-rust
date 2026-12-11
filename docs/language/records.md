@@ -81,4 +81,4 @@ so nothing can observe that JavaScript changed the stored array itself.
 
 ### Not supported
 
-Changing a collection while it is iterated, object keys (reference identity), `[key, value]` tuples outside `for...of`, iterator objects, changing a Map or Set read out of another value, and `WeakMap`/`WeakSet` fail at conversion. A Map or Set type with an unsupported key or value names it in the error.
+Changing a collection while it is iterated, object keys (reference identity), `[key, value]` tuples outside `for...of`, iterator objects (other than reading a Map's or Set's first entry, `map.keys().next()`; see [Generators and iteration](generators.md)), changing a Map or Set read out of another value, and `WeakMap`/`WeakSet` fail at conversion. A Map or Set type with an unsupported key or value names it in the error.
