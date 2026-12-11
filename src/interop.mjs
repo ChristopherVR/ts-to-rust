@@ -381,6 +381,8 @@ export function createInterop(names, env) {
     if (type === 'bool') return addType({ t: 'boolean' }, 'bool');
     if (type === 'bigint') return addType({ t: 'bigint' }, 'bigint');
     if (type === 'jsobject') return addType({ t: 'any' }, 'jsobject');
+    // A dynamically typed value of the program (unknown data): copied as the plain value it holds.
+    if (type === 'dyn') return addType({ t: 'dyn' }, 'dyn');
     if (type === 'symbol') return addType({ t: 'symbol' }, 'symbol');
     if (type === 'date') return addType({ t: 'date' }, 'date');
     const keyed = /^map<(f64|text|bool),(.*)>$/u.exec(type);
@@ -756,6 +758,7 @@ export function createInterop(names, env) {
     }
     // `null` or `undefined` for a parameter of any type: passed as itself.
     if (value.type === 'undefined') return describeScalar('nullish<jsobject>', node, where);
+    if (value.type === 'dyn') return describeScalar('dyn', node, where);
     return attempt(() => describe(actual, node, where, false)) ?? describeScalar(value.type, node, where);
   }
 

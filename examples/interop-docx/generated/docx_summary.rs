@@ -241,6 +241,9 @@ pub mod __tsr_js {
         BigInt,
         /// `any` or `unknown`: any value, held by Rust as a handle.
         Any,
+        /// A program's dynamically typed value: undefined, null, a boolean, a number, a string,
+        /// an array or a plain object of them, copied.
+        Dynamic,
         /// A string-keyed object used as a dictionary (`Record<string, T>`), copied.
         Dict(&'static Ty),
         /// A tuple: an array of the element types, in order.
@@ -942,6 +945,11 @@ pub mod __tsr_js {
       return new RegExp(text.slice(1, end), text.slice(end + 1));
     },
     isPlain: value => isObject(value) && typeof value !== 'function' && !Array.isArray(value) && !(value instanceof Promise),
+    isData: value => {
+      if (!isObject(value) || typeof value === 'function' || Array.isArray(value)) return false;
+      const prototype = Object.getPrototypeOf(value);
+      return prototype === Object.prototype || prototype === null;
+    },
     entries(object) {
       const out = [];
       for (const key of Object.keys(object)) out.push(key, object[key]);
@@ -13534,6 +13542,17 @@ module.exports = {
         fn has_type(&self, ty: &Ty, value: &q::Value<'js>) -> bool {
             match ty {
                 Ty::Void | Ty::Any => true,
+                Ty::Dynamic => {
+                    value.is_undefined()
+                        || value.is_null()
+                        || value.is_bool()
+                        || value.is_number()
+                        || value.is_string()
+                        || value.is_array()
+                        || self
+                            .method::<bool>("isData", (value.clone(),))
+                            .unwrap_or(false)
+                }
                 Ty::Number => value.is_number(),
                 Ty::String => value.is_string(),
                 Ty::Boolean => value.is_bool(),
@@ -13674,6 +13693,40 @@ module.exports = {
                     self.hold(value)?
                 }
                 Ty::Any => self.hold(value)?,
+                Ty::Dynamic => {
+                    if !self.has_type(ty, &value) {
+                        return Err(mismatch());
+                    }
+                    if let Some(array) = value.as_array() {
+                        let mut items = Vec::with_capacity(array.len());
+                        for index in 0..array.len() {
+                            let item: q::Value = array.get(index).map_err(|e| self.thrown(e))?;
+                            items.push(self.from_js(ty, item, label, what)?);
+                        }
+                        Value::Array(items)
+                    } else if value.is_object() {
+                        let flat: Vec<q::Value> = self
+                            .method("entries", (value.clone(),))
+                            .map_err(|e| self.thrown(e))?;
+                        let mut entries = Vec::with_capacity(flat.len() / 2);
+                        let mut flat = flat.into_iter();
+                        while let (Some(key), Some(item)) = (flat.next(), flat.next()) {
+                            let key = self.units(&key)?;
+                            entries.push((key, self.from_js(ty, item, label, what)?));
+                        }
+                        Value::Dict(entries)
+                    } else if value.is_undefined() {
+                        Value::Undefined
+                    } else if value.is_null() {
+                        Value::Null
+                    } else if let Some(value) = value.as_bool() {
+                        Value::Bool(value)
+                    } else if let Some(value) = value.as_number() {
+                        Value::Number(value)
+                    } else {
+                        Value::String(self.units(&value)?)
+                    }
+                }
                 Ty::Function(..) => return Err(mismatch()),
                 Ty::Date => {
                     if !self.has_type(ty, &value) {
@@ -13827,6 +13880,7 @@ module.exports = {
             Ty::Typed(kind) => ::std::format!("a {}", kind.name()),
             Ty::BigInt => "a bigint".into(),
             Ty::Any => "any value".into(),
+            Ty::Dynamic => "a plain data value (a primitive, an array or a plain object)".into(),
             Ty::Union(members) => members
                 .iter()
                 .map(|member| describe(member))

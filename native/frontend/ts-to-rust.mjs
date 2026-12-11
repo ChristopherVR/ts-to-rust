@@ -8389,6 +8389,7 @@ function createInterop(names, env) {
     if (type === "bool") return addType({ t: "boolean" }, "bool");
     if (type === "bigint") return addType({ t: "bigint" }, "bigint");
     if (type === "jsobject") return addType({ t: "any" }, "jsobject");
+    if (type === "dyn") return addType({ t: "dyn" }, "dyn");
     if (type === "symbol") return addType({ t: "symbol" }, "symbol");
     if (type === "date") return addType({ t: "date" }, "date");
     const keyed = /^map<(f64|text|bool),(.*)>$/u.exec(type);
@@ -8714,6 +8715,7 @@ function createInterop(names, env) {
       fail3(node, `${where} is typed ${checker.typeToString(declared)}; a function passed for it needs a declared function type`);
     }
     if (value.type === "undefined") return describeScalar("nullish<jsobject>", node, where);
+    if (value.type === "dyn") return describeScalar("dyn", node, where);
     return attempt(() => describe(actual, node, where, false)) ?? describeScalar(value.type, node, where);
   }
   function resolvedSignature(node, label) {

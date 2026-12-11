@@ -125,6 +125,9 @@ pub(crate) enum JsType {
     BigInt,
     /// `any` or `unknown`: a handle to any value.
     Any,
+    /// A program's dynamically typed value (`unknown` data): copied as the plain JavaScript
+    /// value it holds (primitives, arrays and plain objects).
+    Dyn,
     Dict {
         of: usize,
     },
@@ -272,6 +275,7 @@ impl Emitter<'_> {
                 .filter(|_| ["u8", "i8", "u16", "i16", "u32", "i32"].contains(&kind.as_str())),
             JsType::BigInt => Some(Scalar::bigint()),
             JsType::Any => Some(Scalar::js_object()),
+            JsType::Dyn => Some(Scalar::dynamic()),
             JsType::Dict { of } => Scalar::dict(self.js_scalar_at(*of, depth + 1)?),
             JsType::Tuple { name, elements } => {
                 let Some(record) = self.records.get(name.as_str()) else {
@@ -518,6 +522,7 @@ impl Emitter<'_> {
             ),
             JsType::BigInt => "BigInt".to_owned(),
             JsType::Any => "Any".to_owned(),
+            JsType::Dyn => "Dynamic".to_owned(),
             JsType::Dict { of } => format!("Dict(&__TSR_JS_TY_{of})"),
             JsType::Tuple { elements, .. } => format!("Tuple(&[{}])", type_refs(elements)),
             JsType::Union { members } => format!("Union(&[{}])", type_refs(members)),
@@ -709,6 +714,7 @@ impl Emitter<'_> {
                 (format!("[{}]", kind.rust()), to)
             }
             JsType::BigInt => ("i128".to_owned(), format!("{VALUE}::BigInt(*value)")),
+            JsType::Dyn => (ty.to_string(), dyn_to_js()),
             JsType::Dict { of } => {
                 self.require_helpers(&["dict_order", "dict_keys", "dict_values"]);
                 (
@@ -797,6 +803,7 @@ impl Emitter<'_> {
                     parts.join(", ")
                 )
             }
+            JsType::Dyn => dyn_from_js(),
             JsType::Handle { .. } | JsType::Any => format!(
                 "match value {{ {VALUE}::Object(value) => ::core::result::Result::Ok(value), _ => ::core::result::Result::Err(self::__tsr_js::unexpected()) }}"
             ),
@@ -1009,4 +1016,22 @@ fn raw_string(text: &str) -> String {
     }
     let hashes = "#".repeat(hashes);
     format!("r{hashes}\"{text}\"{hashes}")
+}
+
+/// The body of the conversion of a dynamic value to JavaScript: a copy, as a static array or
+/// record crosses. A cycle has no copy, so it stops the program with a message.
+fn dyn_to_js() -> String {
+    let dynamic = super::dynamic::MODULE;
+    format!(
+        "fn convert(value: &{dynamic}::Value, seen: &mut ::std::vec::Vec<usize>) -> {VALUE} {{\n        let entries = |at: usize, seen: &mut ::std::vec::Vec<usize>| {{\n            if seen.contains(&at) {{\n                ::std::panic!(\"a cyclic dynamically typed value cannot be copied to JavaScript\");\n            }}\n            seen.push(at);\n            let entries = value.entries().unwrap_or_default().into_iter().map(|(key, item)| (key, convert(&item, seen))).collect::<::std::vec::Vec<_>>();\n            seen.pop();\n            entries\n        }};\n        match value {{\n            {dynamic}::Value::Undefined => {VALUE}::Undefined,\n            {dynamic}::Value::Null => {VALUE}::Null,\n            {dynamic}::Value::Bool(value) => {VALUE}::Bool(*value),\n            {dynamic}::Value::Number(value) => {VALUE}::Number(*value),\n            {dynamic}::Value::Text(units) => {VALUE}::String(units.clone()),\n            {dynamic}::Value::Array(items) => {VALUE}::Array(entries(::std::sync::Arc::as_ptr(items) as usize, seen).into_iter().map(|(_, item)| item).collect()),\n            {dynamic}::Value::Object(object) => {VALUE}::Dict(entries(::std::sync::Arc::as_ptr(object) as usize, seen)),\n        }}\n    }}\n    convert(value, &mut ::std::vec::Vec::new())"
+    )
+}
+
+/// The body of the conversion of a plain JavaScript value (checked by the runtime) to a new
+/// dynamic value.
+fn dyn_from_js() -> String {
+    let dynamic = super::dynamic::MODULE;
+    format!(
+        "fn convert(value: {VALUE}) -> ::core::result::Result<{dynamic}::Value, {THROWN}> {{\n        ::core::result::Result::Ok(match value {{\n            {VALUE}::Undefined => {dynamic}::Value::Undefined,\n            {VALUE}::Null => {dynamic}::Value::Null,\n            {VALUE}::Bool(value) => {dynamic}::Value::Bool(value),\n            {VALUE}::Number(value) => {dynamic}::Value::Number(value),\n            {VALUE}::String(units) => {dynamic}::Value::Text(units),\n            {VALUE}::Array(items) => {dynamic}::Value::array(items.into_iter().map(convert).collect::<::core::result::Result<_, _>>()?),\n            {VALUE}::Dict(entries) => {dynamic}::Value::object(entries.into_iter().map(|(key, item)| convert(item).map(|item| (key, item))).collect::<::core::result::Result<_, _>>()?),\n            _ => return ::core::result::Result::Err(self::__tsr_js::unexpected()),\n        }})\n    }}\n    convert(value)"
+    )
 }
