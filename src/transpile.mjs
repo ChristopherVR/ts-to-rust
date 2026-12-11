@@ -5197,6 +5197,36 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
     return statements;
   }
 
+  // `const [all, first, second] = match` (also a `for...of` binding over `matchAll`): each name is
+  // the read `match[i]`, from a match evaluated once. The whole match is always a string; a
+  // capture is `undefined` when its group did not take part, so it needs a type that admits it.
+  function matchPattern(pattern, expr, locals) {
+    const statements = [];
+    let source = expr.ir;
+    if (source.kind !== 'variable') {
+      const name = '__tsr_match' + locals.size;
+      statements.push({ kind: 'let', name, type: expr.type, mutable: false, value: expr.ir });
+      source = { kind: 'variable', name };
+      locals.set(Symbol(name), { name, type: expr.type, mutable: false });
+    }
+    pattern.elements.forEach((item, index) => {
+      if (ts.isOmittedExpression(item)) return;
+      if (!ts.isIdentifier(item.name) || item.propertyName || item.dotDotDotToken || item.initializer) {
+        fail(item, 'destructuring a regular expression match supports plain names only');
+      }
+      const declared = valueType(checker.getTypeAtLocation(item.name));
+      const read = { kind: 'matchget', input: source, index };
+      if (!(declared === 'optionaltext' || declared === 'text' && index === 0)) {
+        fail(item, 'a destructured capture group may be undefined, but its checked type '
+          + typeName(checker.getTypeAtLocation(item.name)) + ' excludes undefined (noUncheckedIndexedAccess is off)');
+      }
+      const local = bindLocal(item.name, { type: declared, mutable: false }, locals);
+      statements.push({ kind: 'let', name: local.name, type: declared, mutable: false,
+        value: declared === 'text' ? { kind: 'unwrap', value: read } : read });
+    });
+    return statements;
+  }
+
   function declarationsIr(list, locals) {
     const scope = list.flags & ts.NodeFlags.BlockScoped;
     if (scope !== ts.NodeFlags.Const && scope !== ts.NodeFlags.Let) fail(list, 'only const or let local declarations are supported');
@@ -5265,6 +5295,7 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
       const expr = expression(decl.initializer, locals);
       if (ts.isArrayBindingPattern(decl.name) && elementOf(expr.type)) return arrayPattern(decl, expr, mutable, locals);
       if (ts.isArrayBindingPattern(decl.name) && tupleOf(expr.type)) return tuplePattern(decl.name, expr, mutable, locals);
+      if (ts.isArrayBindingPattern(decl.name) && expr.type === 'match' && !mutable) return matchPattern(decl.name, expr, locals);
       if (ts.isObjectBindingPattern(decl.name) && recordOf(expr.type) && !tupleOf(expr.type)) {
         return objectPattern(decl.name, expr, mutable, locals);
       }
@@ -5990,6 +6021,7 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
         bodyScope.set(Symbol(name), { name, type: element, mutable: false, parameter: true });
         const entry = { type: element, ir: { kind: 'variable', name } };
         if (tupleOf(element)) unpacked.push(...tuplePattern(pattern, entry, false, bodyScope));
+        else if (element === 'match') unpacked.push(...matchPattern(pattern, entry, bodyScope));
         else if (!elementOf(element)) fail(pattern, 'for...of destructuring requires array or tuple elements');
         else unpacked.push(...arrayPattern({ name: pattern, initializer: ts.factory.createIdentifier(name) }, entry, false, bodyScope));
       } else {
