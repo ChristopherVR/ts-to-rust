@@ -2049,7 +2049,8 @@ ${fields.map(field => `  ${field.key}: ${field.type} = undefined;\n`).join('')}}
       }
       if (ts.isExpression(node) && types.isNumberOperand(node, env.s)) {
         edits.push({ pos: node.getStart(source), end: node.getStart(source), text: 'Number(' });
-        edits.push({ pos: node.end, end: node.end, text: ')', after: true });
+        // (It wraps every edit inside the operand: its parenthesis closes last.)
+        edits.push({ pos: node.end, end: node.end, text: ')', after: true, outermost: true });
       }
       // `String.fromCharCode.apply(null, list)` of a built-in that ignores its receiver, over an
       // array or typed array: `String.fromCharCode(...list)` reads the same elements.
@@ -2413,7 +2414,7 @@ ${fields.map(field => `  ${field.key}: ${field.type} = undefined;\n`).join('')}}
       if (braces) edits.push({ pos: statement.end, end: statement.end, text: ' }', after: true });
     }
     // Two insertions at one position keep their order: the parameter type before `)`.
-    edits.sort((a, b) => a.pos - b.pos || (a.after ? 1 : 0) - (b.after ? 1 : 0));
+    edits.sort((a, b) => a.pos - b.pos || (a.after ? 1 : 0) - (b.after ? 1 : 0) || (a.outermost ? 1 : 0) - (b.outermost ? 1 : 0));
   }
 
   // The `var`s of a function that cannot become block-scoped: each is declared with `let` at

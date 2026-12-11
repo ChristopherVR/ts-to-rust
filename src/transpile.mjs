@@ -52,10 +52,10 @@ const definedOf = type => type === 'optionalnumber' ? 'f64' : type === 'optional
 // `T | null | undefined`: an optional of an optional in Rust (None is undefined, Some(None) null).
 const nullishOf = type => /^nullish<(.*)>$/u.exec(type ?? '')?.[1];
 const recordOf = type => /^record<(.*)>$/u.exec(type ?? '')?.[1];
-// `union<f64;text>`: a union of `f64`, `bool` and `text`, and at most one array type
-// (`union<text;array<text>>`, last) or one class handle type (`union<text;class<Element>>`,
-// last), with two or more members (a Rust enum).
-const UNION_ORDER = ['f64', 'bool', 'text'];
+// `union<f64;text>`: a union of `f64`, `bool`, `text` and `date`, or of the primitives and at
+// most one array type (`union<text;array<text>>`, last) or one class handle type
+// (`union<text;class<Element>>`, last), with two or more members (a Rust enum).
+const UNION_ORDER = ['f64', 'bool', 'text', 'date'];
 // Split a type list at its top-level `;`.
 function splitTypes(inner) {
   const parts = [];
@@ -77,6 +77,7 @@ const unionOf = type => {
   const members = splitTypes(type.slice(6, -1));
   const arrays = members.filter(member => /^(array|class)<.*>$/u.test(member));
   return members.length > 1 && arrays.length <= 1 && members.at(-1) === (arrays[0] ?? members.at(-1))
+    && !(arrays.length && members.includes('date'))
     && members.every(member => UNION_ORDER.includes(member) || arrays.includes(member)) ? members : undefined;
 };
 const unionType = members => `union<${[...UNION_ORDER.filter(member => members.includes(member)),
@@ -1148,7 +1149,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       // Or with one class (`LiteElement | string`): `typeof` and `instanceof` tell it apart.
       const other = member => elementOf(member) && !hasFn(member) || /^class<[^<>]*>$/u.test(member);
       if (types.size > 1 && [...types].every(member => UNION_ORDER.includes(member))
-          || types.size > 1 && [...types].filter(member => !UNION_ORDER.includes(member)).length === 1
+          || types.size > 1 && !types.has('date') && [...types].filter(member => !UNION_ORDER.includes(member)).length === 1
           && [...types].some(other)
           && [...types].every(member => UNION_ORDER.includes(member) || other(member))) {
         const union = unionType([...types]);
@@ -3932,6 +3933,8 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       }
       // `+x` is ToNumber: a number as it is, a boolean as 0 or 1 (`+!dict`).
       if (node.operator === K.PlusToken && arg.type === 'f64') return arg;
+      // `+date` is its time value (valueOf).
+      if (node.operator === K.PlusToken && arg.type === 'date') return { type: 'f64', ir: { kind: 'datecall', op: 'gettime', args: [arg.ir] } };
       if (node.operator === K.PlusToken && arg.type === 'bool') {
         return { type: 'f64', ir: { kind: 'conditional', test: arg.ir, yes: numberIr('f64', '1'), no: numberIr('f64', '0') } };
       }
@@ -4046,6 +4049,32 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
         || [left.type, right.type].every(type => type === scalar || type === optionalOf(scalar))
           && ![node.left, node.right].some(side => typeAt(side).isUnion() && typeAt(side).types.some(part => part.flags & ts.TypeFlags.Null)))) {
         operator = operator === K.EqualsEqualsToken ? K.EqualsEqualsEqualsToken : K.ExclamationEqualsEqualsToken;
+      }
+      // `u == n` / `u != n` of a (possibly optional) union and a number: by the member held.
+      // A string is converted to a number, a boolean to 0 or 1; `undefined` and a Date (whose
+      // primitive is its time string, never numeric text) are unequal to every number.
+      if ((operator === K.EqualsEqualsToken || operator === K.ExclamationEqualsToken)
+          && [[left, right, node.left, node.right], [right, left, node.right, node.left]].some(([u, n]) =>
+            unionOf(definedOf(u.type) ?? u.type) && n.type === 'f64')) {
+        const [u, n, uNode, nNode] = unionOf(definedOf(left.type) ?? left.type) && right.type === 'f64'
+          ? [left, right, node.left, node.right] : [right, left, node.right, node.left];
+        if (!isPure(uNode) || !isPure(nNode)) fail(node, 'loose equality of a union needs operands without side effects');
+        const members = unionOf(definedOf(u.type) ?? u.type);
+        const held = definedOf(u.type) ? { kind: 'unwrap', value: u.ir } : u.ir;
+        const number = member => {
+          const get = { kind: 'union', op: 'get', value: held, type: member };
+          if (member === 'f64') return get;
+          if (member === 'text') return { kind: 'textop', op: 'tonumber', input: get, args: [] };
+          if (member === 'bool') return { kind: 'conditional', test: get, yes: numberIr('f64', '1'), no: numberIr('f64', '0') };
+          return undefined;
+        };
+        const equal = member => number(member)
+          ? { kind: 'binary', op: '===', left: number(member), right: n.ir } : FALSE;
+        let ir = members.slice(0, -1).reduceRight((rest, member) => ({ kind: 'conditional',
+          test: { kind: 'union', op: 'is', value: held, type: member }, yes: equal(member), no: rest }), equal(members.at(-1)));
+        if (definedOf(u.type)) ir = { kind: 'conditional', test: { kind: 'isundefined', value: u.ir, negate: false }, yes: FALSE, no: ir };
+        if (operator === K.ExclamationEqualsToken) ir = { kind: 'unary', op: '!', value: ir };
+        return { type: 'bool', ir };
       }
       if (operator === K.PlusToken && (left.type === 'text' || right.type === 'text')) {
         // JavaScript evaluates both operands before converting either; the left one converts first.
@@ -4332,6 +4361,8 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
           if (value.type === 'bool') {
             return { type: 'f64', ir: { kind: 'conditional', test: value.ir, yes: numberIr('f64', '1'), no: numberIr('f64', '0') } };
           }
+          // A Date's time value (valueOf).
+          if (value.type === 'date') return { type: 'f64', ir: { kind: 'datecall', op: 'gettime', args: [value.ir] } };
           const primitive = objectPrimitive(value, node.arguments[0], 'number');
           if (primitive) return primitiveNumber(primitive, node);
         }
@@ -7534,7 +7565,24 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       if (args.length > 1) return { type: 'date', ir: dateCall('newlocal', numbers(args, 'new Date')) };
       if (ts.isSpreadElement(args[0])) fail(args[0], 'new Date takes no spread arguments');
       const value = expression(args[0], locals);
-      const op = { f64: 'newtime', date: 'newcopy', text: 'newparse' }[value.type];
+      const ops = { f64: 'newtime', date: 'newcopy', text: 'newparse' };
+      const members = unionOf(value.type);
+      if (members) {
+        // `new Date(u)` of a union (`Date | string | number`): by the member it holds.
+        if (!members.every(member => ops[member])) fail(args[0], 'new Date needs a number, a string or a Date');
+        // An operand other than a variable or property (`m || now`, a call) is evaluated once,
+        // bound to a name.
+        const operand = stripParens(args[0]);
+        const name = (ts.isIdentifier(operand) || ts.isPropertyAccessExpression(operand)) && isPure(operand)
+          ? undefined : '__tsr_chain' + chainCount++;
+        const held = name ? { kind: 'variable', name } : value.ir;
+        const make = member => dateCall(ops[member], [{ kind: 'union', op: 'get', value: held, type: member }]);
+        const ir = members.slice(0, -1).reduceRight((rest, member) => ({ kind: 'conditional',
+          test: { kind: 'union', op: 'is', value: held, type: member }, yes: make(member), no: rest }), make(members.at(-1)));
+        return { type: 'date', ir: name
+          ? { kind: 'unwrap', value: { kind: 'optionalchain', input: { kind: 'some', value: value.ir }, name, then: ir } } : ir };
+      }
+      const op = ops[value.type];
       if (!op) fail(args[0], 'new Date needs a number, a string or a Date');
       return { type: 'date', ir: dateCall(op, [value.ir]) };
     }
@@ -8291,7 +8339,8 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     const union = unionAt(value.type);
     if (union && !nullishOf(value.type)) {
       // A primitive union: which member it holds (and, optional, whether it is undefined).
-      const member = { number: 'f64', boolean: 'bool', string: 'text', object: unionArray(union.type) ?? unionObject(union.type) }[literal.text];
+      const member = { number: 'f64', boolean: 'bool', string: 'text',
+        object: unionArray(union.type) ?? unionObject(union.type) ?? (union.members.includes('date') ? 'date' : undefined) }[literal.text];
       const holds = ir => union.members.includes(member) ? { kind: 'union', op: 'is', value: ir, type: member } : FALSE;
       let ir;
       if (unionOf(value.type)) ir = holds(value.ir);

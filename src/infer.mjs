@@ -26,7 +26,7 @@ const F = ts.TypeFlags;
 const PRIMITIVES = ['number', 'string', 'boolean', 'false'];
 // Built-in objects that are values of their declared library type (`lib:Uint8Array`): typed
 // arrays and text codecs. Their members' results come from the library declarations.
-const LIBRARY_OBJECTS = new Set([...TYPED_ARRAY_NAMES, 'TextEncoder', 'TextDecoder']);
+const LIBRARY_OBJECTS = new Set([...TYPED_ARRAY_NAMES, 'TextEncoder', 'TextDecoder', 'Date']);
 
 class SlotError extends Error {}
 
@@ -720,7 +720,7 @@ export function inferTypes(model, { seeds, imported, recordClasses = new Map(), 
         // that writes it is the evidence.
         const facts = fromType(checker.getTypeOfSymbol(property), thisClass);
         const kinds = new Set(facts.filter(fact => fact !== 'undefined' && fact !== 'null').map(fact => fact.replace(/:.*/u, '')));
-        const seeded = kinds.size <= 1;
+        const seeded = kinds.size <= 1 || facts.every(fact => PRIMITIVES.includes(fact) || fact === 'null' || fact === 'undefined' || fact === 'lib:Date');
         const field = slot(`${key}:${property.name}`, property.name);
         recordInfo(root).fields.set(property.name, field);
         if (property.flags & ts.SymbolFlags.Optional) {
@@ -2559,8 +2559,16 @@ export function inferTypes(model, { seeds, imported, recordClasses = new Map(), 
       if (operator === K.PlusEqualsToken && (left.includes('string') || right.includes('string'))) value = ['string'];
       // An element read outside a typed array is `undefined`, which the operator makes NaN.
       if (operator !== K.EqualsToken && !value.includes('string') && isUnchecked(node.right, context)
+          && !right.every(fact => fact === 'boolean' || fact === 'false' || fact === 'lib:Date')
           && ![K.BarBarEqualsToken, K.QuestionQuestionEqualsToken, K.AmpersandAmpersandEqualsToken].includes(operator)) {
         nanOperands.add(nodeId(node.right) + sfx(node, context));
+      }
+      // `zs -= !d[i]`: a boolean (or Date) operand of a compound arithmetic assignment is its
+      // number, `Number(x)`.
+      if (operator !== K.EqualsToken && !value.includes('string') && right.length
+          && ![K.BarBarEqualsToken, K.QuestionQuestionEqualsToken, K.AmpersandAmpersandEqualsToken].includes(operator)
+          && right.every(fact => fact === 'boolean' || fact === 'false' || fact === 'lib:Date')) {
+        numberOperands.add(nodeId(node.right) + sfx(node, context));
       }
       if (operator === K.BarBarEqualsToken || operator === K.QuestionQuestionEqualsToken || operator === K.AmpersandAmpersandEqualsToken) {
         value = [...left, ...right];
@@ -2579,6 +2587,13 @@ export function inferTypes(model, { seeds, imported, recordClasses = new Map(), 
       for (const [side, facts] of [[node.left, left], [node.right, right]]) {
         if (facts.includes('boolean') || facts.includes('false')) numberOperands.add(nodeId(side) + sfx(node, context));
         else if (facts.includes('undefined') || isUnchecked(side, context)) nanOperands.add(nodeId(side) + sfx(node, context));
+      }
+    }
+    // A Date operand of arithmetic (`new Date(t) / 1000`) is its time value (valueOf): the
+    // lowering reads `Number(d)`.
+    if (NUMERIC_OPERATORS.has(operator)) {
+      for (const [side, facts] of [[node.left, left], [node.right, right]]) {
+        if (facts.length && facts.every(fact => fact === 'lib:Date')) numberOperands.add(nodeId(side) + sfx(node, context));
       }
     }
     if (operator === K.InKeyword) collectionUse(node.right, right, context);
@@ -4371,8 +4386,9 @@ export function inferTypes(model, { seeds, imported, recordClasses = new Map(), 
     if (kinds.has('method')) return { error: 'method value' };
     if (kinds.has('ctor')) return { error: 'constructor function value' };
     // Numbers, strings and booleans together are a primitive union (`number | string`).
-    if (rest.length > 1 && rest.every(fact => PRIMITIVES.includes(fact))) {
-      const union = PRIMITIVES.filter(has).join(' | ');
+    // Also with a Date (`Date | string | number`, a declared option).
+    if (rest.length > 1 && rest.every(fact => PRIMITIVES.includes(fact) || fact === 'lib:Date')) {
+      const union = [...(has('lib:Date') ? ['Date'] : []), ...PRIMITIVES.filter(has)].join(' | ');
       if (both) return { text: union + ' | null | undefined', nullable: 'both' };
       return { text: empty.length ? `${union} | ${empty[0]}` : union, nullable: empty[0] };
     }

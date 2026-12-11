@@ -58,6 +58,13 @@ A union may also have one array member (`string | readonly string[]`, `number | 
 A union may instead have one class member (`LiteElement | string`, also optional, also as array elements): a generic Rust enum (`StringOrObject<T>`) holding the object's handle. `typeof` (`"object"`), `instanceof` (of a pure operand) and narrowing tell the members apart; `===` compares a held object by identity and a primitive by value, as JavaScript does. The collector traces the objects such unions hold. `String()`, template literals and `+` of such a union fail at conversion (JavaScript would call the object's `toString`).
 - An array literal (also `[]`) where such a union is expected is its array member.
 
+A union may instead have a `Date` member with primitives (`Date | string | number`, also optional), an enum whose `Date` variant is the shared Date handle:
+
+- `typeof` is `"object"` for the Date; truthiness is true for it.
+- `new Date(u)` builds a Date from the member held (a time value, a parsed string or a copy of the Date).
+- `u == n` and `u != n` against a number convert a string member to a number and a boolean to 0 or 1, as JavaScript does; a Date is never loosely equal to a number (its primitive is a time string), and an optional union that is `undefined` is not either.
+- `String()`, templates and `+` of such a union fail at conversion: a Date would give its local time string.
+
 ## `null` and `undefined`
 
 - `T | null` and `T | undefined` are a Rust `Option<T>` (the checked type says which empty value `None` is).

@@ -447,21 +447,24 @@ impl Scalar {
         }
     }
 
-    /// A union of two or more of `f64`, `bool`, `text` and one array type or one class handle
-    /// type (last).
+    /// A union of two or more of `f64`, `bool`, `text`, and either `date` or one array type or
+    /// one class handle type (last).
     pub(crate) fn union(members: &[Self]) -> Option<Self> {
         let arrays: Vec<Self> = members
             .iter()
             .copied()
             .filter(|member| member.element().is_some() || member.is_class())
             .collect();
-        let mut ordered: Vec<Self> = [Self::F64, Self::Bool, Self::Text]
+        let date = Self::date();
+        let mut ordered: Vec<Self> = [Self::F64, Self::Bool, Self::Text, date]
             .into_iter()
             .filter(|member| members.contains(member))
             .collect();
         ordered.extend(arrays.first().copied());
+        // A Date member (`Date | string | number`) goes with primitives only.
         (ordered.len() >= 2
             && arrays.len() <= 1
+            && !(members.contains(&date) && !arrays.is_empty())
             && arrays.iter().all(|array| {
                 array.is_class()
                     || array.element().is_some_and(|element| {
@@ -469,7 +472,9 @@ impl Scalar {
                     })
             })
             && members.iter().all(|member| {
-                matches!(*member, Self::F64 | Self::Bool | Self::Text) || arrays.contains(member)
+                matches!(*member, Self::F64 | Self::Bool | Self::Text)
+                    || *member == date
+                    || arrays.contains(member)
             }))
         .then(|| Self::intern(Def::Union(ordered)))
     }
@@ -508,6 +513,7 @@ impl Scalar {
             Self::F64 => Some("Number"),
             Self::Bool => Some("Boolean"),
             Self::Text => Some("String"),
+            _ if member == Self::date() => Some("Date"),
             _ if member.element().is_some() => Some("Array"),
             _ if member.is_class() => Some("Object"),
             _ => None,

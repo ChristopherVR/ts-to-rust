@@ -5112,7 +5112,7 @@ impl<'m> Emitter<'m> {
         let union = union_path(union);
         let take = |text: &str, member: Scalar| match (borrowed, member) {
             (true, Scalar::Text) => format!("{text}.clone()"),
-            (true, _) if member.element().is_some() || member.is_class() => {
+            (true, _) if member.element().is_some() || member.is_class() || member == Scalar::date() => {
                 format!("{text}.clone()")
             }
             (true, _) => format!("*{text}"),
@@ -5157,6 +5157,7 @@ impl<'m> Emitter<'m> {
                             Scalar::Bool => "a boolean",
                             Scalar::Text => "a string",
                             _ if ty.is_class() => "an object",
+                            _ if ty == Scalar::date() => "a Date",
                             _ => "an array",
                         }
                     ),
@@ -5165,7 +5166,9 @@ impl<'m> Emitter<'m> {
             UnionOp::Text => {
                 if union_type.union_array().is_some()
                     || members.last().is_some_and(|member| member.is_class())
+                    || members.contains(&Scalar::date())
                 {
+                    // (A Date converts to its local time string.)
                     return invalid(format!("{union_type} has no string conversion"));
                 }
                 if members.contains(&Scalar::F64) {
@@ -5490,8 +5493,11 @@ impl<'m> Emitter<'m> {
             if let Some(rust) = range_test(&left, op, &right) {
                 return wrap(rust);
             }
-            // A leading block in an ungrouped tail can be parsed as a statement.
-            if !parenthesize && left.starts_with('{') {
+            // A leading block (or `match`, `if`) in an ungrouped tail can be parsed as a
+            // statement.
+            if !parenthesize
+                && (left.starts_with('{') || left.starts_with("match ") || left.starts_with("if "))
+            {
                 format!("({left}) {op} {right}")
             } else {
                 wrap(format!("{left} {op} {right}"))
@@ -9030,9 +9036,42 @@ fn union_path(union: Scalar) -> String {
 }
 
 /// `output` is the program's code: an enum with an object member is emitted only when it
-/// names one.
+/// names one, and the enums with a Date member only when it has one.
 fn union_module(output: &str) -> String {
+    let dates = output.contains("OrDate");
     let mut module = UNION_MODULE.trim_end().trim_end_matches('}').to_owned();
+    if dates {
+        // Unions of primitives and a Date (`Date | string | number`), when the program has one;
+        // the Date is the shared handle of self::__tsr_date::Date. (The comment written below
+        // names that module, so the Date module is emitted with it.)
+        module.push_str("\n    // Date members are self::__tsr_date::Date handles.\n");
+        let primitives = [
+            ("Number", "f64"),
+            ("Boolean", "bool"),
+            ("String", "::std::vec::Vec<u16>"),
+        ];
+        for mask in 1..8_usize {
+            let members: Vec<_> = primitives
+                .iter()
+                .enumerate()
+                .filter(|(index, _)| mask & (1 << index) != 0)
+                .map(|(_, member)| *member)
+                .chain([("Date", "super::__tsr_date::Date")])
+                .collect();
+            let name = members
+                .iter()
+                .map(|(variant, _)| *variant)
+                .collect::<Vec<_>>()
+                .join("Or");
+            let variants: String = members
+                .iter()
+                .map(|(variant, ty)| format!("        {variant}({ty}),\n"))
+                .collect();
+            module.push_str(&format!(
+                "\n    #[derive(Clone, Debug, PartialEq)]\n    pub enum {name} {{\n{variants}    }}\n"
+            ));
+        }
+    }
     let primitives = [
         ("Number", "f64"),
         ("Boolean", "bool"),

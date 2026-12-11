@@ -1405,6 +1405,44 @@ export function main(): string {
 `, ['--compile-package', 'opts']);
 });
 
+// gzip's header: an `mtime` option of `Date | string | number` read through `new Date(...)`,
+// compared loosely with 0 and divided as a Date, and a boolean subtracted from a counter.
+test('date options and boolean counters in the style of fflate gzip match JavaScript', async t => {
+  await matchesNode(t, [{ stamp: {
+    'package.json': JSON.stringify({ name: 'stamp', version: '1.0.0', main: 'index.js', types: 'index.d.ts' }),
+    'index.d.ts': [
+      'export interface StampOptions { mtime?: Date | string | number; level?: number; }',
+      'export declare function stamp(opts: StampOptions): string;',
+      'export declare function skip(d: Uint8Array): number;',
+    ].join('\n') + '\n',
+    'index.js': [
+      "'use strict';",
+      "function stamp(o) {",
+      "\tvar c = new Uint8Array(4);",
+      "\tif (o.mtime != 0) {",
+      "\t\tvar s = Math.floor(new Date(o.mtime || 1234567890123) / 1000);",
+      "\t\tc[0] = s, c[1] = s >> 8, c[2] = s >> 16, c[3] = s >> 24;",
+      "\t}",
+      "\treturn c.join('.') + '/' + (o.level || 0);",
+      "}",
+      "function skip(d) {",
+      "\tvar st = 0;",
+      "\tfor (var zs = 2; zs > 0; zs -= !d[st++])",
+      "\t\t;",
+      "\treturn st;",
+      "}",
+      "exports.stamp = stamp;",
+      "exports.skip = skip;",
+    ].join('\n'),
+  } }], `
+import { stamp, skip } from 'stamp';
+export function main(): string {
+  return [stamp({ mtime: 0 }), stamp({ mtime: 1700000000000, level: 9 }), stamp({ mtime: new Date(1600000000000) }),
+    stamp({ mtime: '2021-03-04T05:06:07Z' }), stamp({ mtime: '0' }), stamp({}), String(skip(new Uint8Array([4, 0, 5, 6, 0, 1])))].join(' ');
+}
+`, ['--compile-package', 'stamp']);
+});
+
 test('typed array code in the style of fflate matches JavaScript', async t => {
   await matchesNode(t, [{ bits: {
     'package.json': JSON.stringify({ name: 'bits', version: '1.0.0', main: 'index.js', types: 'index.d.ts' }),

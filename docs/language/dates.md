@@ -26,6 +26,10 @@ title: Dates
 
 Date-only strings such as `2024-03-10` refer to midnight UTC. A date-time without an offset, such as `2024-03-10T02:30`, uses the host time zone and the same daylight saving rules as the local constructor. A year like `0001` stays year 1. Parsing a string includes the time zone dependencies listed below in the generated Cargo dependencies. Inputs that would require V8's legacy parser still panic at run time.
 
+## Arithmetic
+
+`+date`, and a Date operand of `-`, `*`, `/` and the other numeric operators in compiled JavaScript packages (`new Date(t) / 1000`), is its time value (`valueOf`).
+
 ## Local time
 
 The local-time operations read the host's time zone when the program runs, as Node.js does, and compute exactly what V8 computes from it:

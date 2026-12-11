@@ -75,3 +75,23 @@ test('arrays used after they are wrapped match JavaScript', async t => {
 export function kept(): string { const xs = ['a']; return String(g(xs) + xs.length); }
 export function changed(): string { const xs = ['a']; const n = g(xs); xs.push('b'); return String(n * 10 + g(xs) * 100 + xs.length); }`, ['kept', 'changed']);
 });
+
+// A union of primitives and a Date (`Date | string | number`, an option such as gzip's
+// `mtime`): `new Date(u)` by the member held, `u != 0` converting a string to a number (a Date
+// is never equal to a number), truthiness, `typeof` and `+date` as its time value.
+test('unions of primitives and a Date match JavaScript', async t => {
+  await compareStrings(t, `
+function stamp(m: Date | string | number | undefined): number {
+  if (m != 0) return Math.floor(+new Date(m || 1700000000000) / 1000);
+  return -1;
+}
+function kind(m: Date | string | number): string {
+  return typeof m + (m == 5 ? '=5' : '') + (m ? '!' : '?');
+}
+export function main(): string {
+  const d = new Date(1600000000000);
+  return [String(stamp(0)), String(stamp(1700000123456)), String(stamp(d)), String(stamp('2020-01-02T03:04:05Z')),
+    String(stamp('0')), String(stamp('')), String(stamp(undefined)), kind(d), kind('5'), kind(5), kind(''), kind(0)].join(',');
+}
+`, ['main']);
+});
