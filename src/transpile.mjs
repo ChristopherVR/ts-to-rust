@@ -1863,6 +1863,13 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
       bindTypes(elementOfType(declared), elementOfType(actual), subst);
       return;
     }
+    if (declared.symbol && declared.symbol === actual.symbol && declared.symbol.flags & ts.SymbolFlags.Class
+        && declared.objectFlags & ts.ObjectFlags.Reference && actual.objectFlags & ts.ObjectFlags.Reference) {
+      // `Box<U>` given a `Box<string>`: the generic class's type arguments.
+      const [d, a] = [checker.getTypeArguments(declared), checker.getTypeArguments(actual)];
+      d.forEach((part, index) => bindTypes(part, a[index], subst));
+      return;
+    }
     if (COLLECTIONS.has(declared.symbol?.name) && COLLECTIONS.has(actual.symbol?.name)) {
       const [d, a] = [checker.getTypeArguments(declared), checker.getTypeArguments(actual)];
       d.forEach((part, index) => bindTypes(part, a[index], subst));
@@ -1877,7 +1884,7 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
   function instantiate(fn, node) {
     const implementation = fn.declaration;
     const resolved = checker.getResolvedSignature(node);
-    const subst = new Map(typeSubst);
+    const subst = new Map([...typeSubst, ...(fn.subst ?? [])]);
     const unknownTypes = [];
     implementation.parameters.forEach((parameter, index) => {
       const declared = checker.getTypeAtLocation(parameter);
@@ -5071,6 +5078,7 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
       if (!owned || member?.kind !== 'method' || member.static) {
         fail(node, `${info.tsName} does not provide ${field.name} as a method of the expected interface`);
       }
+      if (member.binding.generic) fail(node, `generic method ${field.name} of ${info.tsName} cannot implement an interface's function`);
       const fn = dispatch(member, 'method');
       if (fn.params.length !== owned.params.length || fn.params.some((param, index) => param !== owned.params[index])
           || fn.result !== owned.result || fn.defaults.some(Boolean) || fn.rest) {
@@ -9522,7 +9530,7 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
       }
       if (ts.isMethodDeclaration(member)) {
         if (member.questionToken) fail(member, 'optional methods are unsupported');
-        if (member.typeParameters?.length) fail(member, 'generic methods are unsupported');
+        if (member.typeParameters?.length && isAbstract) fail(member, 'abstract generic methods are unsupported');
         if (!member.body && !isAbstract) fail(member, 'overloaded methods are unsupported');
         const method = { kind: 'method', key, class: info, decl: member, static: isStatic, abstract: isAbstract };
         if (!isStatic && !ts.isPrivateIdentifier(name)) {
@@ -9629,6 +9637,13 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
     }
     const thisType = classType(info);
     for (const member of info.methods) {
+      if (member.kind === 'method' && member.decl.typeParameters?.length) {
+        if (member.base) fail(member.decl, 'a generic method cannot override a method');
+        member.binding = { name: memberFnName(joinName(`${prefix}${member.static ? '_static' : ''}`, snake(member.key))),
+          module: info.node.getSourceFile(), declaration: member.decl, subst: info.subst, generic: true, instances: new Map(),
+          thisType: member.static ? undefined : thisType };
+        continue;
+      }
       if (member.kind === 'method') {
         const signature = signatureOf(member.decl);
         const key = member.key === ITERATOR_KEY ? 'symbol_iterator' : member.key === ASYNC_ITERATOR_KEY ? 'symbol_async_iterator'
@@ -9636,6 +9651,7 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
         member.binding = { name: memberFnName(joinName(`${prefix}${member.static ? '_static' : ''}`, key)),
           module: info.node.getSourceFile(), declaration: member.decl, ...signature, subst: info.subst,
           thisType: member.static ? undefined : thisType };
+        if (member.base?.binding?.generic) fail(member.decl, 'overriding a generic method is unsupported');
         if (member.base?.binding && JSON.stringify([member.base.binding.params, member.base.binding.defaults, member.base.binding.result])
             !== JSON.stringify([signature.params, signature.defaults, signature.result])) {
           fail(member.decl, 'an overriding method must keep the parameter and result types of the method it overrides');
@@ -9823,21 +9839,23 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
     if (!member) return undefined;
     if ((member.kind === 'field' || member.kind === 'static') && funcOf(definedOf(member.type) ?? member.type)) return undefined;
     if (member.kind !== 'method') fail(node, 'calling a field or accessor value is unsupported; declare a method');
-    if (node.typeArguments) fail(node, 'explicit type arguments are unsupported');
-    const args = argumentValues(member.binding, node, locals);
+    // A generic method: the instance for this call's types (it is never overridden).
+    const binding = member.binding.generic ? instantiate(member.binding, node) : member.binding;
+    if (node.typeArguments && !member.binding.generic) fail(node, 'explicit type arguments are unsupported');
+    const args = argumentValues(binding, node, locals);
     if (member.static) {
       staticReceiver(callee.expression, member);
-      return { type: member.binding.result, ir: { kind: 'call', name: member.binding.name,
-        args: callArguments(member.binding, node, args, locals) } };
+      return { type: binding.result, ir: { kind: 'call', name: binding.name,
+        args: callArguments(binding, node, args, locals) } };
     }
     let fn;
     let receiver;
     if (isSuper) {
       if (!member.decl.body) fail(node, 'super.method() of an abstract method');
-      fn = member.binding;
+      fn = binding;
       receiver = thisValue(callee.expression).ir;
     } else {
-      fn = dispatch(member, 'method');
+      fn = member.binding.generic ? binding : dispatch(member, 'method');
       receiver = expression(callee.expression, locals).ir;
     }
     return { type: fn.result, ir: { kind: 'call', name: fn.name, args: [receiver, ...callArguments(fn, node, args, locals)] } };

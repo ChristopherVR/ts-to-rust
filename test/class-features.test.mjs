@@ -107,6 +107,25 @@ export function generics(): string {
     + \`\${flag.value},\${root instanceof TreeNode},\${deep instanceof TreeNode},\${caught}\`;
 }
 
+// Generic methods: one method per set of argument types.
+class Parser {
+  depth = 0;
+  constructor(readonly text: string) {}
+  nest<T>(parse: () => T): T { this.depth++; const result = parse(); this.depth--; return result; }
+  static pick<T>(items: T[], index: number): T | undefined { return items[index]; }
+}
+class Holder<T> {
+  constructor(readonly value: T) {}
+  combine<U>(other: Holder<U>, join: (a: T, b: U) => string): string { return join(this.value, other.value); }
+}
+export function genericMethods(): string {
+  const p = new Parser('x');
+  const n = p.nest(() => p.depth * 10);
+  const s = p.nest(() => p.text + p.depth);
+  const joined = new Holder(2).combine(new Holder('z'), (a, b) => b + a);
+  return \`\${n} \${s} \${Parser.pick(['a', 'b'], 1)} \${Parser.pick([1, 2], 0)} \${joined} \${p.depth}\`;
+}
+
 // #private methods, accessors and static members.
 class Counter {
   #n = 1;
@@ -221,6 +240,7 @@ test('class features fail closed where they would differ from JavaScript', t => 
   for (const [source, message] of [
     ['function dec(target: unknown, context: ClassDecoratorContext): void {}\n@dec class A { x = 1; }\nexport function f(): number { return new A().x; }', /decorators are unsupported/u],
     ['class A { m(): number { return 1; } }\nclass B extends A { @((t: unknown, c: ClassMethodDecoratorContext) => {}) override m(): number { return 2; } }\nexport function f(): number { return new B().m(); }', /decorators are unsupported/u],
+    ['class A { m<T>(x: T): T { return x; } }\nclass B extends A { override m<T>(x: T): T { return x; } }\nexport function f(): number { return new B().m(1); }', /a generic method cannot override a method/u],
     ['class G<T> { static n = 0; constructor(readonly v: T) {} }\nexport function f(): number { return new G(1).v; }', /static members of generic classes are unsupported/u],
     ['class Base { k = 1; }\nclass G<T> extends Base { constructor(readonly v: T) { super(); } }\nfunction make<T>(v: T): G<T> { return new G(v); }\nexport function f(): number { return make(1).k; }', /must be instantiated with concrete types outside generic code/u],
     ['class A { n = 0; set v(x: number) { this.n = x; } }\nclass B extends A { y(): number { return super.v; } }\nexport function f(): number { return new B().y(); }', /the base class defines no getter v/u],
