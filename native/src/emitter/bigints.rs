@@ -187,6 +187,16 @@ impl Emitter<'_> {
                     self.bigint_operand(right, scope)?
                 ),
             ),
+            // `a >>> b` of two bigints (typed a number) always throws a TypeError.
+            (BigIntOp::UnsignedShr, [left, right]) => (
+                Scalar::F64,
+                "unsigned_shr",
+                format!(
+                    "{}, {}",
+                    self.bigint_operand(left, scope)?,
+                    self.bigint_operand(right, scope)?
+                ),
+            ),
             (BigIntOp::FromNumber, [value]) => (
                 Scalar::bigint(),
                 "from_number",

@@ -15,7 +15,7 @@ Required parameters typed as the built-in `Uint8Array` (also `Uint8Array | Uint8
 
 ## Owned typed arrays
 
-`Uint8Array` locals, results and record fields, and `Int8Array`/`Uint16Array`/`Int16Array`/`Uint32Array`/`Int32Array` parameters, locals, results and record fields are Rust `Vec<u8>`/`Vec<i8>`/`Vec<u16>`/`Vec<i16>`/`Vec<u32>`/`Vec<i32>`. Supported:
+`Uint8Array` locals, results and record fields, and `Int8Array`/`Uint16Array`/`Int16Array`/`Uint32Array`/`Int32Array`/`Float32Array`/`Float64Array` parameters, locals, results and record fields are Rust `Vec<u8>`/`Vec<i8>`/`Vec<u16>`/`Vec<i16>`/`Vec<u32>`/`Vec<i32>`/`Vec<f32>`/`Vec<f64>`. A `Float64Array` keeps every number as it is (NaN, `-0`, infinities, subnormals); a `Float32Array` stores the nearest single-precision number (ties to even, as `Math.fround`), keeping NaN and `-0`. Supported:
 
 - `new Uint8Array(length | numberArray | typedArray)`. A length is ToIndex: negative lengths panic with JavaScript's RangeError message.
 - `Uint8Array.of(a, b, ...)` (also `Uint32Array.of`, `Int32Array.of`; each number converted as the array stores it).
@@ -24,8 +24,8 @@ Required parameters typed as the built-in `Uint8Array` (also `Uint8Array | Uint8
 - Element writes, `x[i] = f(x[i])` and `x[i]++`/`x[i]--` statements (also on number arrays, where they are `x[i] += 1`) with ToUint8/ToInt8/ToUint16/ToInt16/ToUint32/ToInt32 wrapping (writes outside the array are ignored, as in JavaScript).
 - `.set(source, offset?)` (a RangeError panic when the source does not fit), `.fill(value, start?, end?)`, `.slice` (a copy), `.subarray` (a borrowed window), `for...of` and returning.
 - `.join(separator?)`, `.indexOf(x)`, `.lastIndexOf(x)` and `.includes(x)`, as on a number array of the elements (also on borrowed `Uint8Array`s).
-- `.reverse()` and `.sort()` (numeric order) as statements on a local or a parameter the function changes; their result (the receiver itself) cannot be used, and `sort` with a comparator fails at conversion.
-- `new Int32Array(n).fill(value)` (any integer typed array) as a value: a new array of the value converted to the element type.
+- `.reverse()` and `.sort()` (numeric order; for float arrays `-0` before `+0` and every NaN last) as statements on a local or a parameter the function changes; their result (the receiver itself) cannot be used, and `sort` with a comparator fails at conversion.
+- `new Int32Array(n).fill(value)` (any typed array) as a value: a new array of the value converted to the element type.
 - `some`, `every`, `find`, `findIndex`, `reduce` and `forEach` over a typed array (or its `subarray`) held by a name, as over a number array; the callback may not use that array.
 - `[...bytes]` and `Array.from(bytes)` of a `Uint8Array`, `Uint32Array` or `Int32Array` give a number array.
 

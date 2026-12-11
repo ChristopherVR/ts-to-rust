@@ -184,9 +184,11 @@ fn element_read(expr: &Expr) -> Option<(&Expr, &Expr, bool)> {
         return None;
     };
     match &**value {
-        Expr::TypedAt { input, index } if matches!(&**input, Expr::Variable { .. }) => {
-            Some((input, index, false))
-        }
+        Expr::TypedAt {
+            input,
+            index,
+            float: false,
+        } if matches!(&**input, Expr::Variable { .. }) => Some((input, index, false)),
         Expr::ByteAt { input, index } if matches!(&**input, Expr::Variable { .. }) => {
             Some((input, index, true))
         }
@@ -920,7 +922,8 @@ impl Env for ScopeEnv<'_, '_> {
                 hi: 32767,
             },
             Some(Typed::I32) => INT32,
-            Some(Typed::U32) | None => UINT32,
+            // Float elements are never integer element reads (`element_read` skips them).
+            Some(Typed::U32 | Typed::F32 | Typed::F64) | None => UINT32,
         }
     }
 }
@@ -1250,7 +1253,9 @@ impl Emitter<'_> {
             crate::types::Typed::I16 => "i16",
             crate::types::Typed::U32 => "u32",
             crate::types::Typed::I32 => "i32",
-            crate::types::Typed::View => return Ok(None),
+            crate::types::Typed::View | crate::types::Typed::F32 | crate::types::Typed::F64 => {
+                return Ok(None);
+            }
         };
         let (Some(position), Some(stored)) = (
             self.int_expression(index, scope)?,

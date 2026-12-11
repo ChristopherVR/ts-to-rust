@@ -187,11 +187,17 @@ impl Emitter<'_> {
             }
             JsonShape::Typed => {
                 self.require_helpers(&["number_text", "json_quote"]);
+                // A Float64Array's elements are numbers already; the others widen exactly.
+                let item = if ty.typed() == Some(crate::types::Typed::F64) {
+                    "*item"
+                } else {
+                    "f64::from(*item)"
+                };
                 let int = self.int_module();
                 code.push_str(&format!(
                     "out.push(123); for (index, item) in {var}.iter().enumerate() {{ if index > 0 {{ out.push(44); }} \
                      self::{text}::json_quote(out, &self::{int}::number_text(index as f64)); out.push(58); \
-                     let item = f64::from(*item); if item.is_finite() {{ out.extend(self::{int}::number_text(item)); }} else {{ {NULL} }} }} out.push(125); "
+                     let item = {item}; if item.is_finite() {{ out.extend(self::{int}::number_text(item)); }} else {{ {NULL} }} }} out.push(125); "
                 ));
             }
             JsonShape::Opt { v, .. } => {

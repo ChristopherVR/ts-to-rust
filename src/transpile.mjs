@@ -96,12 +96,14 @@ const ITERATOR_KEY = '@@iterator';
 const ASYNC_ITERATOR_KEY = '@@asyncIterator';
 // `typed<u8>`, `typed<i8>`, `typed<u16>`, `typed<i16>`, `typed<u32>`, `typed<i32>`: owned typed arrays (a Rust `Vec`); `typed<view>`: the
 // owned bytes of a DataView over its own whole buffer. A borrowed Uint8Array is `bytes`.
-const typedOf = type => /^typed<(u8|i8|u16|i16|u32|i32|view)>$/u.exec(type ?? '')?.[1];
+const typedOf = type => /^typed<(u8|i8|u16|i16|u32|i32|f32|f64|view)>$/u.exec(type ?? '')?.[1];
 const TYPED_ARRAYS = new Map([['Uint8Array', 'u8'], ['Int8Array', 'i8'], ['Uint16Array', 'u16'], ['Int16Array', 'i16'],
-  ['Uint32Array', 'u32'], ['Int32Array', 'i32']]);
+  ['Uint32Array', 'u32'], ['Int32Array', 'i32'], ['Float32Array', 'f32'], ['Float64Array', 'f64']]);
 const isCollection = type => Boolean(elementOf(type) || dictOf(type) || keyOf(type) || typedOf(type));
 // An owned typed array with numeric elements (not a DataView's bytes).
-const numericTyped = type => ['u8', 'i8', 'u16', 'i16', 'u32', 'i32'].includes(typedOf(type));
+const numericTyped = type => ['u8', 'i8', 'u16', 'i16', 'u32', 'i32', 'f32', 'f64'].includes(typedOf(type));
+// A Float32Array or Float64Array: its elements are numbers, not integers of a range.
+const floatTyped = type => ['f32', 'f64'].includes(typedOf(type));
 // A dictionary read: a missing key and a stored `undefined` are both `undefined`.
 const dictRead = type => definedOf(dictOf(type)) || nullishOf(dictOf(type)) ? dictOf(type) : optionalOf(dictOf(type));
 // An array index read: a missing element and a stored `undefined` are both `undefined`.
@@ -2648,7 +2650,7 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
         return { type: 'optionaltext', ir: { kind: 'textop', op: 'index', input: input.ir, args: [index.ir] } };
       }
       if (index.type === 'f64' && numericTyped(input.type)) {
-        return { type: 'optionalnumber', ir: { kind: 'typedat', input: input.ir, index: index.ir } };
+        return { type: 'optionalnumber', ir: { kind: 'typedat', input: input.ir, index: index.ir, float: floatTyped(input.type) } };
       }
       const keyed = recordOf(input.type) && index.type === 'text' && recordKeyRead(node, input, index);
       if (keyed) return keyed;
@@ -2973,7 +2975,7 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
       }
       if (typedOf(input.type)) {
         const length = { kind: 'arraylength', input: input.ir };
-        const size = { u8: 1, view: 1, i8: 1, u16: 2, i16: 2, u32: 4, i32: 4 }[typedOf(input.type)];
+        const size = { u8: 1, view: 1, i8: 1, u16: 2, i16: 2, u32: 4, i32: 4, f32: 4, f64: 8 }[typedOf(input.type)];
         return { type: 'f64', ir: size === 1 ? length
           : { kind: 'binary', op: '*', left: length, right: { kind: 'literal', type: 'f64', value: String(size) } } };
       }
@@ -3348,6 +3350,11 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
         if ((operator === K.EqualsEqualsToken || operator === K.ExclamationEqualsToken) && mixed) {
           // Loose equality compares a bigint with a number by mathematical value.
           return { type: 'bool', ir: { kind: 'binary', op: operator === K.EqualsEqualsToken ? '===' : '!==', left: left.ir, right: right.ir } };
+        }
+        if (operator === K.GreaterThanGreaterThanGreaterThanToken && left.type === 'bigint' && right.type === 'bigint') {
+          // TypeScript types `a >>> b` of bigints (a generic `T extends bigint`) as a number;
+          // JavaScript evaluates both and throws a TypeError.
+          return { type: 'f64', ir: { kind: 'bigintcall', op: 'ushr', args: [left.ir, right.ir] } };
         }
         fail(node, 'unsupported bigint operator ' + ts.tokenToString(operator));
       }
@@ -5671,7 +5678,12 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
     if (fnNode.typeParameters?.length) fail(fnNode, 'generic closures are unsupported');
     if (ts.isFunctionExpression(fnNode) && fnNode.name) fail(fnNode, 'named function expressions are unsupported');
     if (!fnNode.body) fail(fnNode, 'a function value needs a body');
-    if (fnNode.parameters.length > signature.params.length) {
+    // `(a, ...rest) =>` where the function type has no rest parameter: `rest` gathers the
+    // parameters from its position on (none, when the type has fewer).
+    const restIndex = fnNode.parameters.findIndex(param => param.dotDotDotToken);
+    const gathers = restIndex >= 0 && !restSignature(checker.getContextualType(fnNode) ?? checker.getTypeAtLocation(fnNode));
+    const named = gathers ? restIndex : fnNode.parameters.length;
+    if (named > signature.params.length) {
       fail(fnNode.parameters[signature.params.length], 'closure takes more parameters than its function type');
     }
     // A nested function declaration that is only called may change its collection parameters
@@ -5685,9 +5697,10 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
     // Destructured and defaulted closure parameters bind a hidden parameter, unpacked (or
     // defaulted when undefined) at the start of the body.
     const unpacked = [];
+    const prologueValues = [];
     const params = signature.params.map((paramType, index) => {
       if (paramType.startsWith('mut<')) {
-        const param = fnNode.parameters[index];
+        const param = gathers && index >= restIndex ? undefined : fnNode.parameters[index];
         if (!param || !ts.isIdentifier(param.name) || param.initializer || param.dotDotDotToken || param.questionToken) {
           fail(param ?? fnNode, 'a parameter a nested function changes must be a plain name');
         }
@@ -5724,6 +5737,44 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
       }
       return { name: binding.name };
     });
+    if (gathers) {
+      // A call passes every parameter of the function type, so the rest array has one element
+      // per parameter from its position on. An optional parameter would leave JavaScript's
+      // array shorter when a caller omits it, which the function value cannot tell.
+      const param = fnNode.parameters[restIndex];
+      if (restIndex !== fnNode.parameters.length - 1) fail(param, 'a rest parameter must be the last parameter');
+      const gathered = signature.params.slice(restIndex);
+      gathered.forEach(paramType => {
+        if (definedOf(paramType) || nullishOf(paramType)) {
+          fail(param, 'a closure rest parameter cannot gather an optional parameter of its function type (JavaScript gathers only the arguments a caller passes)');
+        }
+        // An array or object argument would be shared with the rest array in JavaScript.
+        if (!['f64', 'text', 'bool', 'bigint'].includes(paramType)) {
+          fail(param, 'a closure rest parameter gathering parameters of a fixed function type gathers only numbers, strings, booleans and bigints');
+        }
+      });
+      const declared = valueType(checker.getTypeAtLocation(param.name));
+      const items = gathered.map((paramType, offset) => ({ type: paramType, ir: { kind: 'variable', name: '__tsr_arg' + (restIndex + offset) } }));
+      let value;
+      if (tupleOf(declared) && tupleOf(declared).length === items.length) {
+        value = { type: declared, ir: { kind: 'recordliteral', type: declared,
+          fields: items.map((item, index) => coerce(item, tupleOf(declared)[index].type, param)) } };
+      } else if (elementOf(declared)) {
+        value = { type: declared, ir: { kind: 'arrayliteral', type: declared, items: items.map(item => coerce(item, elementOf(declared), param)) } };
+      } else {
+        fail(param, 'unsupported closure rest parameter type: ' + (declared ?? typeName(checker.getTypeAtLocation(param.name))));
+      }
+      if (ts.isIdentifier(param.name)) {
+        const mutable = assignedIn(checker.getSymbolAtLocation(param.name), fnNode);
+        const binding = bindLocal(param.name, { type: declared, mutable }, scope);
+        prologueValues.push({ kind: 'let', name: binding.name, type: declared, mutable, value: value.ir });
+      } else {
+        const name = '__tsr_param' + forOfEntries++;
+        scope.set(Symbol(name), { name, type: declared, mutable: false });
+        prologueValues.push({ kind: 'let', name, type: declared, mutable: false, value: value.ir });
+        unpacked.push({ param, entry: { type: declared, ir: { kind: 'variable', name } } });
+      }
+    }
     const captures = closureCaptures(fnNode, locals);
     closureInfo.set(fnNode, captures);
     const savedTruthy = truthyReturn;
@@ -5739,7 +5790,8 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
       });
       if (fnNode.asteriskToken) {
         // A generator function: each call makes a generator owning copies of what it captures.
-        if (prologue.length) fail(fnNode, 'destructured or defaulted parameters of generator closures are unsupported');
+        // Its parameters are unpacked (and defaulted) by the call, before the generator exists,
+        // so the generator captures the names they bind.
         generators.checkCaptures(fnNode, locals);
         body = [{ kind: 'return', value: { ...generators.body(fnNode, scope, result), owns: false } }];
       } else if (async) {
@@ -5754,7 +5806,7 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
       } else {
         body = [{ kind: 'return', value: coerce(returned(expression(fnNode.body, scope), fnNode.body), result, fnNode.body) }];
       }
-      body.unshift(...prologue);
+      body.unshift(...prologueValues, ...prologue);
     } finally {
       closureStack.pop();
       truthyReturn = savedTruthy;
@@ -7262,8 +7314,11 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
       }
       return destructure(target, value, mutable, locals);
     }
-    const declared = valueType(checker.getTypeAtLocation(target));
+    let declared = valueType(checker.getTypeAtLocation(target));
     if (!declared) fail(target, 'unsupported destructured binding type: ' + typeName(checker.getTypeAtLocation(target)));
+    // A defaulted parameter of a function type whose parameter is optional is declared
+    // `T | undefined`, yet the default leaves it a `T`, as the body reads it.
+    if (ts.isParameter(target.parent) && target.parent.initializer && definedOf(declared) === value.type) declared = value.type;
     // A destructured parameter is a local that the body may assign.
     const changes = mutable ?? assignedIn(checker.getSymbolAtLocation(target), currentFunction);
     const local = bindLocal(target, { type: declared, mutable: changes }, locals);
@@ -7342,8 +7397,12 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
         const restType = ownedType(checker.getTypeAtLocation(item.name));
         const restFields = restType && recordFields(restType);
         if (!restFields || tupleOf(restType)) fail(item, 'object rest needs a record type: ' + typeName(checker.getTypeAtLocation(item.name)));
-        if (sharedRecordOf(expr.type) || sharedRecordOf(restType)) {
-          fail(item, 'object rest of an object whose fields change is unsupported (JavaScript shares the fields\' values)');
+        // Of an object whose fields change, the rest is a new object holding the fields' values
+        // now; exact while those values are numbers, strings, booleans or bigints (JavaScript
+        // would share an array, object or function field with it).
+        const plain = type => ['f64', 'text', 'bool', 'bigint'].includes(definedOf(type) ?? nullishOf(type) ?? type);
+        if ((sharedRecordOf(expr.type) || sharedRecordOf(restType)) && !restFields.every(field => plain(field.type))) {
+          fail(item, 'object rest of an object whose fields change is unsupported where a rest field holds an array, object or function (JavaScript shares it)');
         }
         const values = restFields.map(target => {
           const field = fields.find(candidate => candidate.name === target.name) ?? fail(item, 'unknown record field ' + target.name);
@@ -12254,7 +12313,8 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
     const kind = numericTyped(type) && typedOf(type);
     if (kind) {
       const expected = { u8: '[object Uint8Array]', i8: '[object Int8Array]', u16: '[object Uint16Array]',
-        i16: '[object Int16Array]', u32: '[object Uint32Array]', i32: '[object Int32Array]' }[kind];
+        i16: '[object Int16Array]', u32: '[object Uint32Array]', i32: '[object Int32Array]',
+        f32: '[object Float32Array]', f64: '[object Float64Array]' }[kind];
       if (tag !== expected || value.byteOffset !== 0 || value.byteLength !== value.buffer.byteLength) return undefined;
       const numbers = materialize(Array.from(value), arrayOf('f64'), node, depth + 1);
       return numbers && { kind: 'typednew', type, source: numbers };

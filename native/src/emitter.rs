@@ -1872,8 +1872,9 @@ impl<'m> Emitter<'m> {
                         (
                             Scalar::F64,
                             format!(
-                                "{}.iter().copied().map(::core::primitive::f64::from)",
-                                self.array_view(input, scope)?
+                                "{}.iter().copied(){}",
+                                self.array_view(input, scope)?,
+                                number_map(ty)
                             ),
                         )
                     }
@@ -2021,8 +2022,9 @@ impl<'m> Emitter<'m> {
                     self.require_helpers(&["array_at"]);
                     let read = if typed {
                         format!(
-                            "self::{}::at({emitted}.as_slice(), {index_name}).map(::core::primitive::f64::from)",
-                            self.array_module()
+                            "self::{}::at({emitted}.as_slice(), {index_name}){}",
+                            self.array_module(),
+                            number_map(ty)
                         )
                     } else {
                         format!(
@@ -2082,7 +2084,8 @@ impl<'m> Emitter<'m> {
                     self.array_view(source, scope)?
                 };
                 let same = source_ty == ty
-                    || (source_ty == Scalar::Bytes && kind == crate::types::Typed::U8);
+                    || (source_ty == Scalar::Bytes && kind == crate::types::Typed::U8)
+                    || (source_ty == Scalar::NumberArray && kind == crate::types::Typed::F64);
                 let source = if same {
                     source_view
                 } else if source_ty == Scalar::NumberArray {
@@ -2092,8 +2095,7 @@ impl<'m> Emitter<'m> {
                         kind.rust()
                     )
                 } else if source_ty.typed().is_some() || source_ty == Scalar::Bytes {
-                    let convert =
-                        self.typed_conversion(kind, "::core::primitive::f64::from(value)");
+                    let convert = self.typed_conversion(kind, &number_of(source_ty, "value"));
                     format!(
                         "{source_view}.iter().map(|&value| {convert}).collect::<::std::vec::Vec<{}>>().as_slice()",
                         kind.rust()
@@ -2130,9 +2132,26 @@ impl<'m> Emitter<'m> {
                 {
                     return invalid("reverse and sort require a typed array");
                 }
-                // Integer elements: an unstable sort cannot be told apart from a stable one.
-                let method = if *sort { "sort_unstable" } else { "reverse" };
-                self.line(depth, &format!("{emitted}.as_mut_slice().{method}();"));
+                if *sort
+                    && matches!(
+                        ty.typed(),
+                        Some(crate::types::Typed::F32 | crate::types::Typed::F64)
+                    )
+                {
+                    // TypedArray sort of floats: ascending, -0 before +0, every NaN last. The
+                    // total order agrees except that it puts a NaN with its sign bit set first,
+                    // so NaNs compare by NaN-ness before it.
+                    self.line(
+                        depth,
+                        &format!(
+                            "{emitted}.as_mut_slice().sort_by(|left, right| left.is_nan().cmp(&right.is_nan()).then_with(|| left.total_cmp(right)));"
+                        ),
+                    );
+                } else {
+                    // Integer elements: an unstable sort cannot be told apart from a stable one.
+                    let method = if *sort { "sort_unstable" } else { "reverse" };
+                    self.line(depth, &format!("{emitted}.as_mut_slice().{method}();"));
+                }
             }
             Stmt::TypedFill {
                 name,
@@ -4438,6 +4457,10 @@ impl<'m> Emitter<'m> {
             crate::types::Typed::I16 => ("typed_i16", "to_i16"),
             crate::types::Typed::U32 => ("typed_u32", "to_u32"),
             crate::types::Typed::I32 => ("typed_i32", "to_i32"),
+            // A number stored in a Float32Array rounds to the nearest single (ties to even,
+            // NaN and -0 kept), which `as f32` does; a Float64Array stores it as it is.
+            crate::types::Typed::F32 => return format!("({value}) as f32"),
+            crate::types::Typed::F64 => return value.to_owned(),
         };
         self.require_helpers(&[fragment]);
         format!("self::{}::{method}({value})", self.typed_module())
@@ -5655,7 +5678,17 @@ impl<'m> Emitter<'m> {
                 let Some(element) = ty.element() else {
                     return invalid(format!("{op} requires an array, got {ty}"));
                 };
-                let items = self.array_view(input, scope)?;
+                // An array in a static cell or field is searched in place under its lock, after
+                // the value is evaluated (as JavaScript reads the array after the argument).
+                let loaded = match &**input {
+                    Expr::Load { target } => Some(target),
+                    _ => None,
+                };
+                let items = if loaded.is_some() {
+                    String::new()
+                } else {
+                    self.array_view(input, scope)?
+                };
                 let (value, same_nan) = match element {
                     Scalar::F64 => (
                         self.expression(needle, scope)?
@@ -5678,7 +5711,36 @@ impl<'m> Emitter<'m> {
                     }
                 };
                 self.require_helpers(&["array_search"]);
-                let module = self.array_module();
+                let module = self.array_module().to_owned();
+                if let Some(target) = loaded {
+                    let needle_name = self.fresh_local_name("__tsr_needle", scope);
+                    let (result, call) = match op.as_str() {
+                        "includes" => (Scalar::Bool, "includes"),
+                        "indexof" | "lastindexof" => (Scalar::F64, "index_of"),
+                        _ => return invalid(format!("unknown array search {op}")),
+                    };
+                    let last = if op == "includes" {
+                        String::new()
+                    } else {
+                        format!(", {}", op == "lastindexof")
+                    };
+                    let extra = if op == "includes" {
+                        format!(", {same_nan}")
+                    } else {
+                        last
+                    };
+                    let (_, rust) = self.load_view(
+                        target,
+                        vec![(needle_name.clone(), value)],
+                        |items| {
+                            format!(
+                                "self::{module}::{call}({items}.as_slice(), {needle_name}{extra})"
+                            )
+                        },
+                        scope,
+                    )?;
+                    return Ok(Rendered { ty: result, rust });
+                }
                 match op.as_str() {
                     "includes" => (
                         Scalar::Bool,
@@ -5730,12 +5792,14 @@ impl<'m> Emitter<'m> {
                 let Some(array) = Scalar::array(Scalar::F64) else {
                     return invalid("an array of numbers is unsupported");
                 };
-                (
-                    array,
+                let rust = if ty.typed() == Some(crate::types::Typed::F64) {
+                    format!("({slice}).to_vec()")
+                } else {
                     format!(
                         "({slice}).iter().map(|&value| ::core::primitive::f64::from(value)).collect::<::std::vec::Vec<f64>>()"
-                    ),
-                )
+                    )
+                };
+                (array, rust)
             }
             Expr::MapChange { op, name, args } => {
                 let Some(local) = scope.get(name) else {
@@ -6209,7 +6273,9 @@ impl<'m> Emitter<'m> {
                             self.array_view(source, scope)?
                         };
                         let same = source_ty == *ty
-                            || (source_ty == Scalar::Bytes && kind == crate::types::Typed::U8);
+                            || (source_ty == Scalar::Bytes && kind == crate::types::Typed::U8)
+                            || (source_ty == Scalar::NumberArray
+                                && kind == crate::types::Typed::F64);
                         let rust = if same {
                             format!("{view}.to_vec()")
                         } else if source_ty == Scalar::NumberArray {
@@ -6219,7 +6285,7 @@ impl<'m> Emitter<'m> {
                             )
                         } else if source_ty.typed().is_some() || source_ty == Scalar::Bytes {
                             let convert =
-                                self.typed_conversion(kind, "::core::primitive::f64::from(value)");
+                                self.typed_conversion(kind, &number_of(source_ty, "value"));
                             format!(
                                 "{view}.iter().map(|&value| {convert}).collect::<::std::vec::Vec<{element}>>()"
                             )
@@ -6233,7 +6299,7 @@ impl<'m> Emitter<'m> {
                     _ => return invalid("typed array construction takes a length or a source"),
                 }
             }
-            Expr::TypedAt { input, index } if matches!(&**input, Expr::Load { .. }) => {
+            Expr::TypedAt { input, index, .. } if matches!(&**input, Expr::Load { .. }) => {
                 // One element of a typed array in a static cell, read under the lock.
                 let ty = self.expression_type(input, scope)?;
                 if !ty
@@ -6247,19 +6313,13 @@ impl<'m> Emitter<'m> {
                 };
                 self.require_helpers(&["array_at"]);
                 let module = self.array_module().to_owned();
+                let widen = number_map(ty);
                 (
                     Scalar::OptionalNumber,
-                    self.load_at(
-                        target,
-                        index,
-                        &module,
-                        "at",
-                        ".map(::core::primitive::f64::from)",
-                        scope,
-                    )?,
+                    self.load_at(target, index, &module, "at", widen, scope)?,
                 )
             }
-            Expr::TypedAt { input, index } => {
+            Expr::TypedAt { input, index, .. } => {
                 let ty = self.expression_type(input, scope)?;
                 if !ty
                     .typed()
@@ -6273,11 +6333,10 @@ impl<'m> Emitter<'m> {
                     .expect(Scalar::F64, "typed array index")?;
                 self.require_helpers(&["array_at"]);
                 let module = self.array_module();
+                let widen = number_map(ty);
                 (
                     Scalar::OptionalNumber,
-                    format!(
-                        "self::{module}::at({input}, {index}).map(::core::primitive::f64::from)"
-                    ),
+                    format!("self::{module}::at({input}, {index}){widen}"),
                 )
             }
             Expr::ByteView { input } => {
@@ -8118,6 +8177,25 @@ pub mod __tsr_error {
 "#;
 
 /// An expression that builds a new array or dictionary, which a local may own outright.
+/// The conversion that widens an element of the typed array type `ty` to a number in an
+/// iterator or `Option` map: none for a Float64Array, whose elements are numbers already.
+fn number_map(ty: Scalar) -> &'static str {
+    if ty.typed() == Some(crate::types::Typed::F64) {
+        ""
+    } else {
+        ".map(::core::primitive::f64::from)"
+    }
+}
+
+/// `value`, an element of the typed array (or bytes) type `ty`, as a number.
+fn number_of(ty: Scalar, value: &str) -> String {
+    if ty.typed() == Some(crate::types::Typed::F64) {
+        value.to_owned()
+    } else {
+        format!("::core::primitive::f64::from({value})")
+    }
+}
+
 fn is_fresh(value: &Expr) -> bool {
     // `a ?? b` of two fresh values is one of them.
     if let Expr::ByteFallback { left, right } = value {

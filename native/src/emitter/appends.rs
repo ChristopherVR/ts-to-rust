@@ -41,7 +41,7 @@ fn plain_number(expr: &Expr) -> bool {
                 && plain_number(right)
         }
         Expr::Unwrap { value } => match &**value {
-            Expr::TypedAt { input, index } | Expr::ByteAt { input, index } => {
+            Expr::TypedAt { input, index, .. } | Expr::ByteAt { input, index } => {
                 matches!(&**input, Expr::Variable { .. }) && plain_number(index)
             }
             _ => false,

@@ -158,6 +158,10 @@ pub(crate) enum Typed {
     I16,
     U32,
     I32,
+    /// `Float32Array`: numbers rounded to single precision.
+    F32,
+    /// `Float64Array`: numbers as they are.
+    F64,
     /// The bytes a `DataView` covers (all of its own buffer).
     View,
 }
@@ -172,6 +176,8 @@ impl Typed {
             Self::I16 => "i16",
             Self::U32 => "u32",
             Self::I32 => "i32",
+            Self::F32 => "f32",
+            Self::F64 => "f64",
         }
     }
 }
@@ -859,6 +865,8 @@ impl Scalar {
             "typed<i16>" => Self::typed_of(Typed::I16),
             "typed<u32>" => Self::typed_of(Typed::U32),
             "typed<i32>" => Self::typed_of(Typed::I32),
+            "typed<f32>" => Self::typed_of(Typed::F32),
+            "typed<f64>" => Self::typed_of(Typed::F64),
             "typed<view>" => Self::typed_of(Typed::View),
             "void" => Self::Void,
             "never" => Self::intern(Def::Never),

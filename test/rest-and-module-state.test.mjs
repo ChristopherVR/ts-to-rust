@@ -123,10 +123,94 @@ test('module state holding collections, functions and records matches JavaScript
   await compareStrings(t, FUNCTIONS, ['run', 'collect']);
 });
 
+// Generator closures with destructured and defaulted parameters: the call unpacks and defaults
+// them before the generator exists (a default's effects happen at the call, not at next()).
+const GENERATORS = `type Range = { from: number; to: number };
+let calls = 0;
+function next(): number { calls++; return calls * 10; }
+export function closureGen(): string {
+  const make: (range: Range, step?: number) => Generator<number> = function* ({ from, to }, step = 1) {
+    for (let i = from; i < to; i += step) yield i;
+  };
+  const out: number[] = [];
+  for (const v of make({ from: 1, to: 6 }, 2)) out.push(v);
+  for (const v of make({ from: 0, to: 3 })) out.push(v);
+  return out.join(',');
+}
+export function closureDefaultEffect(): string {
+  const make = function* (start: number = next()): Generator<number> { yield start; yield calls; };
+  const g = make();
+  const before = calls;
+  const first = g.next();
+  return String(before) + ' ' + String(first.value) + ' ' + String(calls);
+}
+export function closureArray(): string {
+  const pairs: (pair: [number, string]) => Generator<string> = function* ([n, s]) { for (let i = 0; i < n; i++) yield s; };
+  return [...pairs([3, 'ab'])].join('');
+}
+function* moduleGen({ from, to }: Range, step: number = next()): Generator<number> {
+  for (let i = from; i < to; i += step) yield i;
+}
+export function moduleDefaultEffect(): string {
+  calls = 0;
+  const g = moduleGen({ from: 0, to: 100 });
+  const before = calls;
+  const first = g.next();
+  return String(before) + ' ' + String(first.value) + ' ' + calls;
+}
+`;
+
+test('generator functions with destructured and default parameters match JavaScript', async t => {
+  await compareStrings(t, GENERATORS, ['closureGen', 'closureDefaultEffect', 'closureArray', 'moduleDefaultEffect']);
+});
+
+// A closure with a rest parameter where the function type has fixed parameters: the rest array
+// gathers the parameters from its position on, every one of which each call passes.
+const GATHER = `function run(f: (x: number, y: number) => number): number { return f(3, 4); }
+function one(f: (s: string) => string): string { return f('hi'); }
+function none(f: () => number): number { return f(); }
+export function gather(): string {
+  const a = run((...xs) => xs.length * 100 + xs[0]! + xs[1]!);
+  const b = run((first, ...rest) => first * 10 + rest.length + (rest[0] ?? 0));
+  const c = run((...xs: number[]) => xs.reduce((s, v) => s + v, 0));
+  const d = one((...parts) => parts.join('-') + parts.length);
+  const e = none((...xs: number[]) => xs.length);
+  const f = run((x, y, ...more: number[]) => x + y + more.length);
+  const g = run((...[p, q]) => p * q);
+  return [a, b, c, e, f, g].join(',') + d;
+}
+`;
+
+test('rest closures for fixed function types match JavaScript', async t => {
+  await compareStrings(t, GATHER, ['gather']);
+});
+
+// Object rest of an object whose fields change: a new object of the fields' values now.
+const SHARED_REST = `interface Point { x: number; y: number; label: string; note?: string }
+function move(p: Point): void { p.x += 1; p.label = p.label + '!'; }
+export function rest(): string {
+  const p: Point = { x: 1, y: 2, label: 'a' };
+  move(p);
+  const { x, ...others } = p;
+  move(p);
+  const { y, ...more } = p;
+  others.y = 9;
+  return \`\${x},\${others.y},\${others.label},\${String(others.note)},\${p.y},\${p.label},\${y},\${more.x},\${more.label}\`;
+}
+`;
+
+test('object rest of a changing object matches JavaScript', async t => {
+  await compareStrings(t, SHARED_REST, ['rest']);
+});
+
 test('rest parameters and module state that would behave differently fail closed', async t => {
   await rejects(t, [
-    ['a rest closure for a fixed function type', 'function run(f: (x: number) => number): number { return f(1); }\nexport function entry(): number { return run((...xs) => xs.length); }',
-      /closure rest parameter needs a function type/u],
+    ['a rest closure gathering an optional parameter', 'function run(f: (x: number, y?: number) => number): number { return f(1); }\nexport function entry(): number { return run((...xs) => xs.length); }',
+      /cannot gather an optional parameter/u],
+    ['a rest closure gathering arrays', 'function run(f: (x: number[]) => number): number { return f([1]); }\nexport function entry(): number { return run((...xs) => xs.length); }',
+      /gathers only numbers, strings, booleans and bigints/u],
+    ['object rest sharing an array field of a changing object', 'interface Box { n: number; items: number[] }\nfunction grow(b: Box): void { b.n++; }\nexport function f(): number { const b: Box = { n: 1, items: [1] }; grow(b); const { n, ...rest } = b; return n + rest.items.length; }',
+      /object rest of an object whose fields change/u],
     ['a rest function as a fixed function value', 'function f(...xs: number[]): number { return xs.length; }\nfunction call(h: (a: number, b: number) => number): number { return h(1, 2); }\nexport function g(): number { return call(f); }',
       /function type with a rest parameter/u],
     ['returning a changed state collection', 'let xs: number[] | undefined;\nfunction add(): void { xs ??= []; xs.push(1); }\nexport function f(): readonly number[] { add(); xs ??= []; return xs; }',

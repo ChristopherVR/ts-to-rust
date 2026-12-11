@@ -73,6 +73,7 @@ test('bigint arithmetic, bitwise operators, conversions and comparisons match Ja
 // JavaScript's names and messages.
 const ERRORS = `
 function divide(a: bigint, b: bigint): bigint { return a / b; }
+function unsigned<T extends bigint>(a: T, b: T): number { return a >>> b; }
 function attempt(f: () => string): string {
   try { return f(); } catch (e) { return (e as Error).name + ':' + (e as Error).message; }
 }
@@ -90,6 +91,8 @@ export function errors(): string {
   try { n /= zero; } catch (e) { out.push(String(e)); }
   try { n **= -1n; } catch (e) { out.push(e instanceof RangeError ? 'range' : 'other'); }
   out.push(String(n));
+  out.push(attempt(() => String(unsigned(8n, 1n))));
+  try { unsigned(1n, 1n); } catch (e) { out.push(e instanceof TypeError ? 'type' : 'other'); }
   out.push(attempt(() => String(BigInt(' 0b101 ') + BigInt(2 ** 53))));
   return out.join('|');
 }
@@ -99,7 +102,7 @@ test('bigint RangeErrors and SyntaxErrors are catchable errors', async t => {
   await compareStrings(t, ERRORS, ['errors']);
 });
 
-test('the unsigned right shift of a bigint fails closed', async t => {
+test('the unsigned right shift of a bigint TypeScript rejects fails closed', async t => {
   await rejects(t, [
     ['unsigned shift', 'export function f(a: bigint): bigint { return a >>> 1n; }', /TS2365|unsupported bigint operator/u],
   ]);

@@ -11561,17 +11561,20 @@ var keyOf = (type) => mapOf(type)?.[0] ?? setOf(type);
 var COLLECTIONS = /* @__PURE__ */ new Set(["Map", "ReadonlyMap", "Set", "ReadonlySet"]);
 var ITERATOR_KEY = "@@iterator";
 var ASYNC_ITERATOR_KEY = "@@asyncIterator";
-var typedOf = (type) => /^typed<(u8|i8|u16|i16|u32|i32|view)>$/u.exec(type ?? "")?.[1];
+var typedOf = (type) => /^typed<(u8|i8|u16|i16|u32|i32|f32|f64|view)>$/u.exec(type ?? "")?.[1];
 var TYPED_ARRAYS = /* @__PURE__ */ new Map([
   ["Uint8Array", "u8"],
   ["Int8Array", "i8"],
   ["Uint16Array", "u16"],
   ["Int16Array", "i16"],
   ["Uint32Array", "u32"],
-  ["Int32Array", "i32"]
+  ["Int32Array", "i32"],
+  ["Float32Array", "f32"],
+  ["Float64Array", "f64"]
 ]);
 var isCollection = (type) => Boolean(elementOf(type) || dictOf(type) || keyOf(type) || typedOf(type));
-var numericTyped = (type) => ["u8", "i8", "u16", "i16", "u32", "i32"].includes(typedOf(type));
+var numericTyped = (type) => ["u8", "i8", "u16", "i16", "u32", "i32", "f32", "f64"].includes(typedOf(type));
+var floatTyped = (type) => ["f32", "f64"].includes(typedOf(type));
 var dictRead = (type) => definedOf(dictOf(type)) || nullishOf(dictOf(type)) ? dictOf(type) : optionalOf(dictOf(type));
 var elementRead = (type) => definedOf(elementOf(type)) || nullishOf(elementOf(type)) ? elementOf(type) : optionalOf(elementOf(type));
 var fnOf = (type) => {
@@ -13555,7 +13558,7 @@ function analyzeSource(source, program, project, { allowPackages = [], compilePa
         return { type: "optionaltext", ir: { kind: "textop", op: "index", input: input.ir, args: [index.ir] } };
       }
       if (index.type === "f64" && numericTyped(input.type)) {
-        return { type: "optionalnumber", ir: { kind: "typedat", input: input.ir, index: index.ir } };
+        return { type: "optionalnumber", ir: { kind: "typedat", input: input.ir, index: index.ir, float: floatTyped(input.type) } };
       }
       const keyed2 = recordOf(input.type) && index.type === "text" && recordKeyRead(node, input, index);
       if (keyed2) return keyed2;
@@ -13844,7 +13847,7 @@ function analyzeSource(source, program, project, { allowPackages = [], compilePa
       }
       if (typedOf(input.type)) {
         const length = { kind: "arraylength", input: input.ir };
-        const size = { u8: 1, view: 1, i8: 1, u16: 2, i16: 2, u32: 4, i32: 4 }[typedOf(input.type)];
+        const size = { u8: 1, view: 1, i8: 1, u16: 2, i16: 2, u32: 4, i32: 4, f32: 4, f64: 8 }[typedOf(input.type)];
         return { type: "f64", ir: size === 1 ? length : { kind: "binary", op: "*", left: length, right: { kind: "literal", type: "f64", value: String(size) } } };
       }
     }
@@ -14117,6 +14120,9 @@ function analyzeSource(source, program, project, { allowPackages = [], compilePa
         }
         if ((operator === K11.EqualsEqualsToken || operator === K11.ExclamationEqualsToken) && mixed) {
           return { type: "bool", ir: { kind: "binary", op: operator === K11.EqualsEqualsToken ? "===" : "!==", left: left.ir, right: right.ir } };
+        }
+        if (operator === K11.GreaterThanGreaterThanGreaterThanToken && left.type === "bigint" && right.type === "bigint") {
+          return { type: "f64", ir: { kind: "bigintcall", op: "ushr", args: [left.ir, right.ir] } };
         }
         fail2(node, "unsupported bigint operator " + typescript_default.tokenToString(operator));
       }
@@ -15926,7 +15932,10 @@ function analyzeSource(source, program, project, { allowPackages = [], compilePa
     if (fnNode.typeParameters?.length) fail2(fnNode, "generic closures are unsupported");
     if (typescript_default.isFunctionExpression(fnNode) && fnNode.name) fail2(fnNode, "named function expressions are unsupported");
     if (!fnNode.body) fail2(fnNode, "a function value needs a body");
-    if (fnNode.parameters.length > signature2.params.length) {
+    const restIndex = fnNode.parameters.findIndex((param) => param.dotDotDotToken);
+    const gathers = restIndex >= 0 && !restSignature(checker.getContextualType(fnNode) ?? checker.getTypeAtLocation(fnNode));
+    const named2 = gathers ? restIndex : fnNode.parameters.length;
+    if (named2 > signature2.params.length) {
       fail2(fnNode.parameters[signature2.params.length], "closure takes more parameters than its function type");
     }
     if (signature2.params.some((param) => param.startsWith("mut<"))) {
@@ -15934,8 +15943,9 @@ function analyzeSource(source, program, project, { allowPackages = [], compilePa
     }
     const scope = new Map(locals);
     const unpacked = [];
+    const prologueValues = [];
     const params = signature2.params.map((paramType, index) => {
-      const param = fnNode.parameters[index];
+      const param = gathers && index >= restIndex ? void 0 : fnNode.parameters[index];
       if (!param) return { name: "__tsr_arg" + index };
       if (param.dotDotDotToken) {
         if (index !== fnNode.parameters.length - 1 || index !== signature2.params.length - 1 || !restSignature(checker.getContextualType(fnNode) ?? checker.getTypeAtLocation(fnNode))) {
@@ -15954,6 +15964,43 @@ function analyzeSource(source, program, project, { allowPackages = [], compilePa
       const binding = bindLocal(param.name, { type: paramType, mutable: false, parameter: true }, scope);
       return { name: binding.name };
     });
+    if (gathers) {
+      const param = fnNode.parameters[restIndex];
+      if (restIndex !== fnNode.parameters.length - 1) fail2(param, "a rest parameter must be the last parameter");
+      const gathered = signature2.params.slice(restIndex);
+      gathered.forEach((paramType) => {
+        if (definedOf(paramType) || nullishOf(paramType)) {
+          fail2(param, "a closure rest parameter cannot gather an optional parameter of its function type (JavaScript gathers only the arguments a caller passes)");
+        }
+        if (!["f64", "text", "bool", "bigint"].includes(paramType)) {
+          fail2(param, "a closure rest parameter gathering parameters of a fixed function type gathers only numbers, strings, booleans and bigints");
+        }
+      });
+      const declared = valueType(checker.getTypeAtLocation(param.name));
+      const items = gathered.map((paramType, offset) => ({ type: paramType, ir: { kind: "variable", name: "__tsr_arg" + (restIndex + offset) } }));
+      let value;
+      if (tupleOf(declared) && tupleOf(declared).length === items.length) {
+        value = { type: declared, ir: {
+          kind: "recordliteral",
+          type: declared,
+          fields: items.map((item, index) => coerce(item, tupleOf(declared)[index].type, param))
+        } };
+      } else if (elementOf(declared)) {
+        value = { type: declared, ir: { kind: "arrayliteral", type: declared, items: items.map((item) => coerce(item, elementOf(declared), param)) } };
+      } else {
+        fail2(param, "unsupported closure rest parameter type: " + (declared ?? typeName(checker.getTypeAtLocation(param.name))));
+      }
+      if (typescript_default.isIdentifier(param.name)) {
+        const mutable = assignedIn(checker.getSymbolAtLocation(param.name), fnNode);
+        const binding = bindLocal(param.name, { type: declared, mutable }, scope);
+        prologueValues.push({ kind: "let", name: binding.name, type: declared, mutable, value: value.ir });
+      } else {
+        const name = "__tsr_param" + forOfEntries++;
+        scope.set(Symbol(name), { name, type: declared, mutable: false });
+        prologueValues.push({ kind: "let", name, type: declared, mutable: false, value: value.ir });
+        unpacked.push({ param, entry: { type: declared, ir: { kind: "variable", name } } });
+      }
+    }
     const captures = closureCaptures(fnNode, locals);
     closureInfo.set(fnNode, captures);
     const savedTruthy = truthyReturn;
@@ -15967,7 +16014,6 @@ function analyzeSource(source, program, project, { allowPackages = [], compilePa
         return typescript_default.isIdentifier(param.name) || value !== entry ? bindTarget(param.name, value, void 0, scope) : destructure(param.name, entry, void 0, scope);
       });
       if (fnNode.asteriskToken) {
-        if (prologue.length) fail2(fnNode, "destructured or defaulted parameters of generator closures are unsupported");
         generators.checkCaptures(fnNode, locals);
         body = [{ kind: "return", value: { ...generators.body(fnNode, scope, result), owns: false } }];
       } else if (typescript_default.isBlock(fnNode.body)) {
@@ -15978,7 +16024,7 @@ function analyzeSource(source, program, project, { allowPackages = [], compilePa
       } else {
         body = [{ kind: "return", value: coerce(returned(expression(fnNode.body, scope), fnNode.body), result, fnNode.body) }];
       }
-      body.unshift(...prologue);
+      body.unshift(...prologueValues, ...prologue);
     } finally {
       closureStack.pop();
       truthyReturn = savedTruthy;
@@ -16937,8 +16983,9 @@ function analyzeSource(source, program, project, { allowPackages = [], compilePa
       }
       return destructure(target, value, mutable, locals);
     }
-    const declared = valueType(checker.getTypeAtLocation(target));
+    let declared = valueType(checker.getTypeAtLocation(target));
     if (!declared) fail2(target, "unsupported destructured binding type: " + typeName(checker.getTypeAtLocation(target)));
+    if (typescript_default.isParameter(target.parent) && target.parent.initializer && definedOf(declared) === value.type) declared = value.type;
     const changes = mutable ?? assignedIn(checker.getSymbolAtLocation(target), currentFunction);
     const local = bindLocal(target, { type: declared, mutable: changes }, locals);
     return [{ kind: "let", name: local.name, type: declared, mutable: changes, value: coerce(value, declared, target) }];
@@ -17000,8 +17047,9 @@ function analyzeSource(source, program, project, { allowPackages = [], compilePa
         const restType = ownedType(checker.getTypeAtLocation(item.name));
         const restFields = restType && recordFields(restType);
         if (!restFields || tupleOf(restType)) fail2(item, "object rest needs a record type: " + typeName(checker.getTypeAtLocation(item.name)));
-        if (sharedRecordOf(expr.type) || sharedRecordOf(restType)) {
-          fail2(item, "object rest of an object whose fields change is unsupported (JavaScript shares the fields' values)");
+        const plain = (type) => ["f64", "text", "bool", "bigint"].includes(definedOf(type) ?? nullishOf(type) ?? type);
+        if ((sharedRecordOf(expr.type) || sharedRecordOf(restType)) && !restFields.every((field2) => plain(field2.type))) {
+          fail2(item, "object rest of an object whose fields change is unsupported where a rest field holds an array, object or function (JavaScript shares it)");
         }
         const values = restFields.map((target) => {
           const field2 = fields.find((candidate) => candidate.name === target.name) ?? fail2(item, "unknown record field " + target.name);
@@ -20707,7 +20755,9 @@ function analyzeSource(source, program, project, { allowPackages = [], compilePa
         u16: "[object Uint16Array]",
         i16: "[object Int16Array]",
         u32: "[object Uint32Array]",
-        i32: "[object Int32Array]"
+        i32: "[object Int32Array]",
+        f32: "[object Float32Array]",
+        f64: "[object Float64Array]"
       }[kind];
       if (tag !== expected || value.byteOffset !== 0 || value.byteLength !== value.buffer.byteLength) return void 0;
       const numbers = materialize2(Array.from(value), arrayOf("f64"), node, depth + 1);

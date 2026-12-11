@@ -171,7 +171,7 @@ pub(crate) fn bigint_op_throws(op: BigIntOp, args: &[Expr]) -> bool {
         BigIntOp::FromNumber => {
             !first.is_some_and(|value| value.is_finite() && value.trunc() == value)
         }
-        BigIntOp::FromText => true,
+        BigIntOp::FromText | BigIntOp::UnsignedShr => true,
         BigIntOp::Text => !second.is_some_and(|radix| (2.0..37.0).contains(&radix)),
         BigIntOp::AsUintN | BigIntOp::AsIntN => {
             !first.is_some_and(|bits| (0.0..=f64::from(1 << 30)).contains(&bits))
@@ -882,7 +882,7 @@ impl<'a> Effects<'a> {
             | Expr::BigIntFrom { value }
             | Expr::BigIntNumber { value }
             | Expr::TextLength { input: value } => self.expression(value),
-            Expr::TypedAt { input, index }
+            Expr::TypedAt { input, index, .. }
             | Expr::NumberRadixValue {
                 value: input,
                 radix: index,

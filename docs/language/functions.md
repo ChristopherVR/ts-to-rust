@@ -21,7 +21,7 @@ A function typed `never` (it always throws, or loops forever) returns `Result<In
 
 Rest parameters (`function add(...values: number[])`) of module functions, methods and constructors take a borrowed slice: each call gathers its remaining arguments, including spread arrays (`add(1, ...xs)`), into a fresh array. A rest parameter may be destructured (`(...[first, second = 0]: number[])`).
 
-Function types may end with a rest parameter (`type Join = (separator: string, ...parts: string[]) => string`): the value takes the gathered array as its last parameter, so a call through it gathers its arguments (and spreads, `join('-', ...xs)`) the same way, a closure for it may declare `...parts`, and a module function with a rest parameter can be used as such a value. A closure with a rest parameter for a function type without one, a module function with a rest parameter used as a value of a function type without one, and a function that changes its rest parameter fail at conversion.
+Function types may end with a rest parameter (`type Join = (separator: string, ...parts: string[]) => string`): the value takes the gathered array as its last parameter, so a call through it gathers its arguments (and spreads, `join('-', ...xs)`) the same way, a closure for it may declare `...parts`, and a module function with a rest parameter can be used as such a value. A closure with a rest parameter for a function type without one (`run((first, ...rest) => ...)` for `(x: number, y: number) => number`) gathers the parameters from its position on: every call through the value passes each of them, so the array has one element per parameter (none when the type has no more). It fails at conversion when a gathered parameter is optional (JavaScript would gather only the arguments a caller passes) or is not a number, string, boolean or bigint (JavaScript would share an array or object argument with the rest array). A module function with a rest parameter used as a value of a function type without one, and a function that changes its rest parameter, fail at conversion.
 
 ## Destructured parameters
 
@@ -32,7 +32,7 @@ A parameter may be an object or array pattern (`function area({ w, h = 1 }: Size
 - a name the body assigns is a mutable local, as parameters are;
 - a parameter as a whole may also have a default (`[a, b]: readonly number[] = [1, 2]`).
 
-Object rest (`{ a, ...rest }`) is a new record of the other fields (a shallow copy, as in JavaScript); it fails at conversion for objects whose fields change. Changing a destructured collection in place fails at conversion. Closure parameters may also have defaults (`(x = 1) => ...` for a function type whose parameter is optional).
+Object rest (`{ a, ...rest }`) is a new record of the other fields (a shallow copy, as in JavaScript). Of an object whose fields change it holds the fields' values at that moment, and fails at conversion when one of the rest fields holds an array, object or function (JavaScript would share it with the rest). Changing a destructured collection in place fails at conversion. Closure parameters may also have defaults (`(x = 1) => ...` for a function type whose parameter is optional).
 
 ## Generics and branded types
 

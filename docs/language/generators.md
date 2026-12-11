@@ -57,6 +57,10 @@ An object literal with a `next()` method (and optionally `return()` and `[Symbol
 - `array.values()`, `array.keys()`, `map.keys()`, `map.values()` and `set.values()` as iterator objects (`const it = map.keys()`), and `entries()` of arrays, Maps and Sets (`[index, element]`, `[key, value]` and `[value, value]` tuples), iterate a copy of the values taken when they are made, exact only while nothing can change the collection (JavaScript's iterators see changes made while they are alive): the collection must be a local the function never changes, or module data.
 - `for (const [index, item] of array.entries())`, `for (const index of array.keys())` and `for (const item of array.values())` iterate arrays with their indices.
 
+## Parameters
+
+A generator function, module-level or written inside a function, may destructure its parameters and give them defaults. The call unpacks and defaults them before the generator exists, as JavaScript does: a default's effects happen at the call, not at the first `next()`, and the generator owns what the parameters bind.
+
 ## Copies and sharing
 
 A generator's body runs later, from `next()`, so it owns copies of what it captures, as an async function does. JavaScript shares an array, record or byte array argument with the caller, and the compiler accepts the copy only where nothing can change the original while the generator is alive:

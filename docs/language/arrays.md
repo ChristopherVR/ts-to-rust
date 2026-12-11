@@ -59,4 +59,4 @@ Arrays of `T | undefined` and `T | null | undefined` elements (such as `NodeList
 
 ## Typed arrays
 
-`Uint8Array`, `Uint32Array` and `Int32Array` are covered under [Bytes and binary data](bytes.md).
+`Uint8Array`, the other integer typed arrays, `Float32Array` and `Float64Array` are covered under [Bytes and binary data](bytes.md).

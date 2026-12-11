@@ -512,6 +512,18 @@ pub mod __tsr_bigint {
         must(try_shr(a, b))
     }
 
+    /// `a >>> b`: bigints have no unsigned right shift, a TypeError once both are evaluated.
+    pub fn try_unsigned_shr(_: &BigInt, _: &BigInt) -> Result<f64, Failure> {
+        Err(Failure {
+            name: "TypeError",
+            message: "BigInts have no unsigned right shift, use >> instead".to_owned(),
+        })
+    }
+
+    pub fn unsigned_shr(a: &BigInt, b: &BigInt) -> f64 {
+        must(try_unsigned_shr(a, b))
+    }
+
     /// Compares a bigint with a number (`None` when the number is NaN).
     pub fn cmp_number(a: &BigInt, b: f64) -> Option<Ordering> {
         if b.is_nan() {

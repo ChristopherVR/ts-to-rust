@@ -1288,6 +1288,9 @@ pub(crate) enum Expr {
     TypedAt {
         input: Box<Expr>,
         index: Box<Expr>,
+        /// A Float32Array or Float64Array: its elements are not integers of a range.
+        #[serde(default)]
+        float: bool,
     },
     /// The bytes of an owned `Uint8Array` (or a `DataView`'s buffer) as a borrowed view.
     ByteView {
@@ -1860,7 +1863,7 @@ printable!(Math {
 printable!(MathCall { Atan2 => "atan2", Hypot => "hypot", Random => "random", Imul => "imul" });
 printable!(BigIntOp {
     Text => "text", AsUintN => "asuintn", AsIntN => "asintn", Div => "div", Rem => "rem", Pow => "pow",
-    Shl => "shl", Shr => "shr", FromNumber => "fromnumber", FromText => "fromtext",
+    Shl => "shl", Shr => "shr", UnsignedShr => "ushr", FromNumber => "fromnumber", FromText => "fromtext",
 });
 
 impl Math {
