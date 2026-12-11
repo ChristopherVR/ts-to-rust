@@ -35,6 +35,10 @@ export const NODE_VERSION = 'v24.14.1';
 // engine (`new ArrayBuffer(0)`, `new Blob([buffer]).size` in feature tests).
 const HOST_CONSTRUCTORS = new Set(['ArrayBuffer', 'Int8Array', 'Uint8Array', 'Uint8ClampedArray', 'Int16Array', 'Uint16Array',
   'Int32Array', 'Uint32Array', 'Float32Array', 'Float64Array', 'DataView', 'Blob'].map(name => globalThis[name]));
+// Host functions with deterministic results, called at load time by the host engine
+// (`Buffer.alloc(1)` in a feature test).
+const HOST_FUNCTIONS = new Set([Buffer.alloc, Buffer.from, Buffer.isBuffer, ArrayBuffer.isView]);
+const HOST_RESULTS = [ArrayBuffer, DataView, Blob, Object.getPrototypeOf(Uint8Array)];
 
 const K = ts.SyntaxKind;
 const STEP_BUDGET = 20_000_000;
@@ -517,8 +521,14 @@ export function evaluatePackage(pkg, sourceOf) {
       const hostArgs = args.map(arg => hostArgument(arg, at));
       return new JsHost(ObjectPrototype, hostCall(() => new host(...hostArgs), at));
     } : (args, at) => unavailable(undefined, args, at);
+    const hostFunction = HOST_FUNCTIONS.has(host) ? (self, args, at) => {
+      const result = hostCall(() => host.apply(self?.opaque, args.map(arg => hostArgument(arg, at))), at);
+      if (isPrimitive(result) && typeof result !== 'symbol') return result;
+      if (HOST_RESULTS.some(type => result instanceof type)) return new JsHost(ObjectPrototype, result);
+      throw new Unsupported(at, `the result of ${name} is unsupported at load time`);
+    } : unavailable;
     let fn;
-    if (typeof host === 'function') fn = builtin(name, unavailable, hostConstruct);
+    if (typeof host === 'function') fn = builtin(name, hostFunction, hostConstruct);
     else {
       fn = new JsObject(ObjectPrototype);
       fn.builtin = true;

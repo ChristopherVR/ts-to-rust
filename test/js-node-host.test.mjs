@@ -66,6 +66,7 @@ test('load time sees a Node.js host: process, host functions and host constructo
       'for (var i = 0; i < 4; i++) table[i] = i * 70;',
       'exports.table = [table[0], table[3], table.length, Uint8Array.BYTES_PER_ELEMENT];',
       'exports.holes = Array(3).length + new Array(2).length + Array(1, 2).length;',
+      'exports.alloc = String.fromCharCode.apply(null, Buffer.alloc(2)).length + "," + Buffer.isBuffer(Buffer.from([1])) + "," + ArrayBuffer.isView(table);',
       'exports.registered = Symbol.for("a.b") === Symbol.for("a.b");',
       'var toString = {}.toString;',
       'exports.opaque = typeof toString;',
@@ -84,7 +85,7 @@ test('load time sees a Node.js host: process, host functions and host constructo
   const read = key => value.props.get(key).value;
   const node = require(join(root, 'node_modules', 'host'));
   // What Node.js gives, the Node.js version aside (the compiled program's is NODE_VERSION).
-  for (const key of ['kinds', 'old', 'browser', 'tick', 'hasPromise', 'sameBuffer', 'immediate', 'blob', 'holes', 'registered', 'opaque', 'real', 'custom']) {
+  for (const key of ['kinds', 'old', 'browser', 'tick', 'hasPromise', 'sameBuffer', 'immediate', 'blob', 'holes', 'alloc', 'registered', 'opaque', 'real', 'custom']) {
     assert.deepEqual(read(key), node[key], key);
   }
   assert.deepEqual(read('table'), node.table);
@@ -206,7 +207,8 @@ test('Node.js built-in modules compile from the npm packages of the built-in map
 test('exports assembled at load time and constructors callable without new match JavaScript', async t => {
   const root = project(t, { kit: {
     'package.json': JSON.stringify({ name: 'kit', version: '1.0.0', main: 'index.js', types: 'index.d.ts' }),
-    'index.d.ts': 'export declare function twice(v: number): number;\nexport declare const LIMIT: number;\n',
+    'index.d.ts': 'export declare function twice(v: number): number;\nexport declare const LIMIT: number;\n'
+      + 'export declare class Weird { constructor(v: number); get(): number; }\n',
     'common.js': [
       "'use strict';",
       'exports.assign = function (target) {',
@@ -226,6 +228,13 @@ test('exports assembled at load time and constructors callable without new match
       'Box.prototype.twice = function () { return this.value * 2; };',
       'function twice(value) { return new Box(value).twice(); }',
       'exports.twice = twice;',
+      // A constructor returning a value: it fails only where the program reaches it.
+      'function Weird(v) {',
+      '\tif (v > 1) return { v: v };',
+      '\tthis.v = v;',
+      '}',
+      'Weird.prototype.get = function () { return this.v; };',
+      'exports.Weird = Weird;',
     ].join('\n'),
     'index.js': [
       "'use strict';",
@@ -238,6 +247,11 @@ test('exports assembled at load time and constructors callable without new match
   } });
   assert.equal(await matchesNode(root, "import { twice, LIMIT } from 'kit';\nexport function main(): string { return twice(21) + ' ' + LIMIT; }\n",
     'kit'), '42 7');
+  writeFileSync(join(root, 'entry.ts'), "import { Weird } from 'kit';\nexport function main(): number { return new Weird(1).get(); }\n");
+  const reached = spawnSync(process.execPath, [cli, '--project', 'tsconfig.json', '--input', 'entry.ts', '--output', 'generated.rs',
+    '--compile-package', 'kit'], { cwd: root, encoding: 'utf8', timeout: 120_000, windowsHide: true });
+  assert.notEqual(reached.status, 0);
+  assert.match(reached.stderr, /box\.js:\d+:\d+: a constructor function that returns a value is unsupported/u);
 });
 
 test('a module that is one constructor function (module.exports = F) is its default export and matches JavaScript', async t => {

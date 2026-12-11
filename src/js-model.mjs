@@ -745,9 +745,11 @@ export function buildModel(program, pkg, { errors } = {}) {
           && expression.expression.name.text === 'call' && expression.arguments[0]?.kind === K.ThisKeyword) {
         const called = classOfIdentifier(strip(expression.expression.expression));
         if (called) {
-          if (called !== info.base) jsFail(expression, 'a constructor can only call its own base constructor');
-          if (info.superCall) jsFail(expression, 'the base constructor is called twice');
-          info.superCall = { statement, call: expression };
+          // A constructor calling another class's constructor (a mixin such as readable-stream's
+          // Duplex, which runs both Readable and Writable) fails where the program reaches it.
+          if (called !== info.base) info.failures.push({ node: expression, message: 'a constructor can only call its own base constructor' });
+          else if (info.superCall) info.failures.push({ node: expression, message: 'the base constructor is called twice' });
+          else info.superCall = { statement, call: expression };
         }
       }
     }
@@ -758,7 +760,10 @@ export function buildModel(program, pkg, { errors } = {}) {
     (function visit(node) {
       if (node === info.factoryGuard) return;
       if (node !== info.decl && isFunctionLike(node) && !ts.isArrowFunction(node)) return;
-      if (ts.isReturnStatement(node) && node.expression) jsFail(node, 'a constructor function that returns a value is unsupported');
+      if (ts.isReturnStatement(node) && node.expression) {
+        info.failures.push({ node, message: 'a constructor function that returns a value is unsupported' });
+        return;
+      }
       ts.forEachChild(node, visit);
     })(body);
   }
