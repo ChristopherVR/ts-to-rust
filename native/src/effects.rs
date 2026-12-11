@@ -62,6 +62,8 @@ struct Effects<'a> {
     callbacks: Vec<&'a crate::ir::Callback>,
     /// How many callback bodies enclose the walk.
     callback_depth: usize,
+    /// Module functions used as values (`FnRef`).
+    references: Vec<&'a str>,
 }
 
 /// How many times a body reads each local as a value, and how many of those reads only take
@@ -291,6 +293,7 @@ impl<'a> Effects<'a> {
         self.tries.extend(inner.tries);
         self.caught_invoked.extend(inner.caught_invoked);
         self.nested.extend(inner.nested);
+        self.references.extend(inner.references);
         for (name, count) in inner.reads {
             *self.reads.entry(name).or_default() += count;
         }
@@ -633,7 +636,7 @@ impl<'a> Effects<'a> {
                     self.expression(value);
                 }
             }
-            Expr::FnRef { .. } => {}
+            Expr::FnRef { name } => self.references.push(name),
             Expr::ObjNew { fields, .. } => self.expressions(fields),
             Expr::Load { target } => self.target(target),
             Expr::Mutate { target, args, .. } => {
@@ -1228,6 +1231,41 @@ struct Node<'a> {
     calls: Vec<&'a str>,
     invoked: Vec<&'a str>,
     passed: Vec<(&'a str, usize, &'a Expr)>,
+}
+
+/// Module functions used as values anywhere in the module (passed, stored or bound), rather
+/// than only called by name.
+pub(crate) fn function_values(module: &Module) -> HashSet<&str> {
+    fn take<'a>(
+        effects: &Effects<'a>,
+        found: &mut HashSet<&'a str>,
+        pending: &mut Vec<&'a [Stmt]>,
+    ) {
+        found.extend(effects.references.iter().copied());
+        for (_, expr) in &effects.closures {
+            if let Some(body) = nested_body(expr) {
+                pending.push(body);
+            }
+        }
+    }
+    let mut found = HashSet::new();
+    let mut pending: Vec<&[Stmt]> = Vec::new();
+    for item in &module.items {
+        match item {
+            Item::Function { body, .. } => pending.push(body),
+            Item::Constant { value, .. } | Item::Static { value, .. } => {
+                let mut effects = Effects::default();
+                effects.expression(value);
+                take(&effects, &mut found, &mut pending);
+            }
+        }
+    }
+    while let Some(body) = pending.pop() {
+        let mut effects = Effects::default();
+        effects.statements(body);
+        take(&effects, &mut found, &mut pending);
+    }
+    found
 }
 
 /// Functions that can fail (directly, through calls, or by calling a function value that can

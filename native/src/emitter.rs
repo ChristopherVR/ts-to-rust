@@ -175,6 +175,8 @@ pub(crate) struct Emitter<'m> {
     callbacks: RefCell<Vec<CallbackFrame>>,
     /// Function-typed parameters that callers pass failing function values to.
     fallible_params: HashSet<(&'m str, usize)>,
+    /// String parameters passed by reference (see `lent_text_params`).
+    lent_text: HashSet<(&'m str, usize)>,
     /// Closures (by address) whose bodies can fail.
     fallible_closures: HashSet<usize>,
     /// Locals an assignment used as a value assigns (by IR name).
@@ -432,6 +434,7 @@ impl<'m> Emitter<'m> {
             loop_labels: std::cell::Cell::new(0),
             callbacks: RefCell::new(Vec::new()),
             fallible_params: failing.params,
+            lent_text: lent_text_params(module),
             fallible_closures: failing.closures,
             function_locals: RefCell::default(),
             captured: RefCell::default(),
@@ -1077,8 +1080,10 @@ impl<'m> Emitter<'m> {
                 let function_uses = crate::effects::function_value_uses(body);
                 self.declares.set(false);
                 for (index, parameter) in params.iter().enumerate() {
+                    let lent = self.lent_text.contains(&(name.as_str(), index));
                     let borrowed = (parameter.ty.is_composite() || parameter.ty.is_class())
-                        && parameter.default.is_none();
+                        && parameter.default.is_none()
+                        || lent;
                     if parameter.mutable && (!parameter.ty.is_collection() || !borrowed) {
                         return invalid("only array and dictionary parameters can be changed");
                     }
@@ -1207,6 +1212,7 @@ impl<'m> Emitter<'m> {
                             format!("::core::option::Option<{}>", parameter.ty)
                         }
                         None if parameter.mutable => format!("&mut {}", parameter.ty),
+                        None if lent => format!("&{}", parameter.ty),
                         None => parameter.ty.parameter(),
                     };
                     // JavaScript ignores unused parameters; Rust wants them marked.
@@ -1300,6 +1306,14 @@ impl<'m> Emitter<'m> {
                     self.output
                         .borrow_mut()
                         .insert_str(header + 1, "#[allow(clippy::type_complexity)]\n");
+                }
+                // A string lent to the function is a `&Vec<u16>`, read like an owned local.
+                if params.iter().enumerate().any(|(index, param)| {
+                    param.ty == Scalar::Text && self.lent_text.contains(&(name.as_str(), index))
+                }) {
+                    self.output
+                        .borrow_mut()
+                        .insert_str(header + 1, "#[allow(clippy::ptr_arg)]\n");
                 }
                 // Fields under construction are declared first and assigned as the constructor
                 // body runs, as JavaScript does.
@@ -4902,6 +4916,30 @@ impl<'m> Emitter<'m> {
     }
 
     /// Borrow a record for a `&Record` parameter.
+    /// A string argument lent to a parameter taken by reference: a local or field of the
+    /// parameter's type in place, else a reference to the converted value.
+    fn text_lent(&self, expression: &Expr, ty: Scalar, scope: &Scopes) -> Result<String> {
+        if self.expression_type(expression, scope)? == ty {
+            if let Expr::Variable { name } = expression
+                && scope.get(name).is_some_and(|local| local.borrowed)
+            {
+                return Ok(self.emitted_name(name, scope).to_owned());
+            }
+            if let Some((place, found)) = self.place(expression, scope)?
+                && found == ty
+            {
+                if matches!(expression, Expr::Unwrap { .. }) {
+                    return Ok(place);
+                }
+                return Ok(format!("&{place}"));
+            }
+        }
+        let value = self
+            .expression(expression, scope)?
+            .expect(ty, "call argument")?;
+        Ok(format!("&({value})"))
+    }
+
     fn record_borrow(&self, expression: &Expr, scope: &Scopes) -> Result<String> {
         if let Expr::Variable { name } = expression
             && scope.get(name).is_some_and(|local| local.borrowed)
@@ -7933,9 +7971,14 @@ impl<'m> Emitter<'m> {
                                     && param.default.is_none()
                                     && !matches!(param.ty, Scalar::Bytes | Scalar::DataView) =>
                                 {
+                                    let pass = if self.lent_text.contains(&(name.as_str(), index)) {
+                                        format!("&{temp}")
+                                    } else {
+                                        temp.clone()
+                                    };
                                     (
                                         self.expression(arg, scope)?.expect(param.ty, "call argument")?,
-                                        temp.clone(),
+                                        pass,
                                     )
                                 }
                                 _ => {
@@ -7994,6 +8037,9 @@ impl<'m> Emitter<'m> {
                                 return invalid(format!("call argument requires {}", param.ty));
                             }
                             return self.array_view(arg, scope);
+                        }
+                        if self.lent_text.contains(&(name.as_str(), index)) {
+                            return self.text_lent(arg, param.ty, scope);
                         }
                         self.expression(arg, scope)?
                             .expect(param.ty, "call argument")
@@ -9616,4 +9662,47 @@ fn range_test(left: &str, op: Binary, right: &str) -> Option<String> {
         }
     }
     None
+}
+
+/// String parameters (`string`, `string | undefined`, `string | null | undefined`) passed by
+/// reference: those of module functions that are not exported, not used as values, not async
+/// or generators, where the parameter has no default, is not reassigned (a reassigned
+/// parameter is rebound as `__tsr_in_name`) and is not read inside closures or callbacks.
+/// The function reads the caller's string in place, so a call copies nothing.
+fn lent_text_params(module: &Module) -> HashSet<(&str, usize)> {
+    let values = crate::effects::function_values(module);
+    let mut lent = HashSet::new();
+    for item in &module.items {
+        let Item::Function {
+            name,
+            exported: false,
+            params,
+            result,
+            body,
+        } = item
+        else {
+            continue;
+        };
+        if values.contains(name.as_str())
+            || result.promised().is_some()
+            || result.yielded().is_some()
+        {
+            continue;
+        }
+        let nested = crate::effects::nested_names(body);
+        for (index, param) in params.iter().enumerate() {
+            let text = param.ty == Scalar::Text
+                || param.ty.defined() == Some(Scalar::Text)
+                || param.ty.defined().and_then(Scalar::defined) == Some(Scalar::Text);
+            if text
+                && param.default.is_none()
+                && !param.mutable
+                && !param.name.starts_with("__tsr_in_")
+                && !nested.contains(param.name.as_str())
+            {
+                lent.insert((name.as_str(), index));
+            }
+        }
+    }
+    lent
 }

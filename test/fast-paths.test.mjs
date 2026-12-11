@@ -684,3 +684,54 @@ export function run(): string {
 }
 `, ['run']);
 });
+
+// String parameters of private functions are lent to the callee instead of copied; values
+// the callee keeps, returns or passes on are still copies.
+test('strings lent to private functions match JavaScript', async t => {
+  await compareStrings(t, `
+class Holder {
+  name: string | null = null;
+  tag: string | undefined = undefined;
+  kept: string[] = [];
+}
+
+function measure(text: string, label: string | undefined, prefix: string | null | undefined): string {
+  const parts: string[] = [];
+  parts.push(String(text.length), label ?? 'U', prefix === null ? 'N' : prefix === undefined ? 'U' : prefix);
+  if (text === label) parts.push('same');
+  if (prefix) parts.push(prefix + ':' + text);
+  return parts.join(',');
+}
+
+function echo(text: string): string {
+  return text;
+}
+
+function nest(text: string, depth: number): string {
+  if (depth <= 0) return measure(text, text, text);
+  return nest(text, depth - 1) + '/' + echo(text);
+}
+
+function keep(holder: Holder, text: string, tag: string | undefined): void {
+  holder.kept.push(text);
+  holder.tag = tag;
+  holder.name = text + '!';
+}
+
+export function run(): string {
+  const out: string[] = [];
+  const holder = new Holder();
+  const local = 'w\\ud83d\\ude00';
+  out.push(measure('abc', undefined, null), measure(local, local, undefined), measure('', '', ''));
+  out.push(measure(local + 'x', holder.tag, holder.name), nest(local, 2), echo(local.slice(1)));
+  keep(holder, local, 'T');
+  out.push(measure(holder.kept[0]!, holder.tag, holder.name), String(holder.name), holder.kept.join('|'));
+  let moving = 'm';
+  for (let i = 0; i < 3; i++) {
+    moving = echo(moving + String(i));
+    out.push(measure(moving, moving, moving));
+  }
+  return out.join(' ; ');
+}
+`, ['run']);
+});
