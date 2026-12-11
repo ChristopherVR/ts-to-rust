@@ -73,7 +73,17 @@ if (changed !== undefined) {
 }
 files = files.filter(name => existsSync(join(testDir, name))).map(name => join('test', name));
 
+// Build the native emitter once, so each conversion runs it directly instead of `cargo run`
+// (which costs a Cargo start and, with files in parallel, waits on the target directory's lock).
+// TS_TO_RUST_TEST_EMITTER names an emitter to use instead.
+const env = { ...process.env };
+if (!env.TS_TO_RUST_TEST_EMITTER) {
+  const build = spawnSync('cargo', ['build', '--quiet', '--locked', '--bin', 'ts-to-rust-emit'], { cwd: repository, stdio: 'inherit' });
+  if (build.status !== 0) process.exit(build.status ?? 1);
+  env.TS_TO_RUST_TEST_EMITTER = join(repository, 'target', 'debug', process.platform === 'win32' ? 'ts-to-rust-emit.exe' : 'ts-to-rust-emit');
+}
+
 console.log(`${files.length} test file(s), ${jobs} at a time`);
 const result = spawnSync(process.execPath, ['--test', `--test-concurrency=${jobs}`, ...files],
-  { cwd: repository, stdio: 'inherit' });
+  { cwd: repository, stdio: 'inherit', env });
 process.exit(result.status ?? 1);
