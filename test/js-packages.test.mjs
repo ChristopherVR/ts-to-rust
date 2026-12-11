@@ -1136,19 +1136,72 @@ test('defaulted built-in parameters and empty array-like fallbacks match JavaScr
   } }], "import { run } from 'tree';\nexport function main(): string { return run(); }\n", ['--compile-package', 'tree']);
 });
 
+// A stack seeded with a plain record and then given class instances: the record is an instance
+// of the class with only its own fields (reads through the stack touch only its fields and
+// properties a fresh instance lacks). `test && value` is `false` or the value, and
+// `x !== false` narrows it to the value; a nested function is a `replace` callback; a class
+// constructed through an alias (`var Failure = errors.Failure`) is a class.
+test('records that are class instances, known-false values and replace callbacks match JavaScript', async t => {
+  await matchesNode(t, [{ stack: {
+    'package.json': JSON.stringify({ name: 'stack', version: '1.0.0', main: 'index.js', types: 'index.d.ts' }),
+    'index.d.ts': 'export declare function run(text: string): string;\n',
+    'errors.js': [
+      "'use strict';",
+      'function Failure(message) { this.message = message; }',
+      "Failure.prototype.describe = function () { return 'failure ' + this.message; };",
+      'exports.Failure = Failure;',
+    ].join('\n'),
+    'index.js': [
+      "'use strict';",
+      "var errors = require('./errors');",
+      'var Failure = errors.Failure;',
+      'function Frame() { this.names = Object.create(null); }',
+      'Frame.prototype = {',
+      '\tadd: function (name) { this.names[name] = true; },',
+      '\tdepth: 0,',
+      '};',
+      'function run(text) {',
+      "\tvar stack = [{ scope: 'root' }];",
+      '\tvar out = [];',
+      '\tfunction upper(word) { return word.toUpperCase(); }',
+      "\tvar words = text.replace(/[a-z]+/g, upper).split(' ');",
+      '\tfor (var i = 0; i < words.length; i++) {',
+      '\t\tvar word = words[i];',
+      "\t\tvar colon = word.indexOf(':');",
+      '\t\tvar prefix = colon > 0 && word.slice(0, colon);',
+      '\t\tif (prefix !== false) {',
+      '\t\t\tvar frame = new Frame();',
+      '\t\t\tframe.add(prefix);',
+      '\t\t\tframe.scope = prefix;',
+      '\t\t\tframe.local = word.slice(colon + 1);',
+      '\t\t\tstack.push(frame);',
+      "\t\t} else if (word === 'POP') {",
+      '\t\t\tvar top = stack.pop();',
+      "\t\t\tout.push('pop ' + top.scope + ' ' + top.local);",
+      '\t\t}',
+      "\t\tout.push(stack[stack.length - 1].scope + '/' + String(stack.length));",
+      '\t}',
+      "\tout.push(new Failure('x').describe());",
+      "\treturn out.join(' ');",
+      '}',
+      'exports.run = run;',
+    ].join('\n'),
+  } }], "import { run } from 'stack';\nexport function main(): string { return run('a:b c:d pop pop e'); }\n", ['--compile-package', 'stack']);
+});
+
 // The goal: a program building a DOM with @xmldom/xmldom, compiled together with the
 // unmodified package source as installed, prints what Node prints with the real package.
 // The goal: DOMParser, compiled from xmldom's own source, parses OOXML parts exactly like Node.
-// Until every construct it needs compiles, it fails closed at the first one (the SAX parser's
-// `parseStack` holds both a plain record and ElementAttributes instances); once it compiles, the
-// Rust must print what Node prints.
+// Until every construct it needs compiles, it fails closed at the first one (the grammar's
+// `reg`, which builds regular expressions at run time); once it compiles, the Rust must print
+// what Node prints.
 test('xmldom DOMParser parses and serializes OOXML parts like Node', async t => {
   const source = readFileSync(join(fixtures, '..', 'xmldom-parts', 'entry.ts'), 'utf8');
   const { write, compile } = workspace(t, [{ installed: '@xmldom/xmldom' }]);
   write('entry.ts', source);
   const result = compile('--compile-package', '@xmldom/xmldom');
   if (result.status !== 0) {
-    assert.match(result.stderr, /xmldom[\\/]lib[\\/]sax\.js:\d+:\d+: cannot infer the type of variable parseStack: array element: conflicting types: class \| record/u);
+    assert.match(result.stderr, /xmldom[\\/]lib[\\/]grammar\.js:\d+:\d+: `this` in a function that no prototype holds/u);
     return;
   }
   await matchesNode(t, [{ installed: '@xmldom/xmldom' }], source, ['--compile-package', '@xmldom/xmldom']);

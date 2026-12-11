@@ -197,7 +197,16 @@ export function buildModel(program, pkg, { errors } = {}) {
     (function visit(node) {
       const proto = prototypeOf(node);
       if (proto) used.set(checker.getSymbolAtLocation(proto), true);
-      if (ts.isNewExpression(node) && ts.isIdentifier(node.expression)) used.set(checker.getSymbolAtLocation(node.expression), true);
+      if (ts.isNewExpression(node) && ts.isIdentifier(node.expression)) {
+        const symbol = checker.getSymbolAtLocation(node.expression);
+        used.set(symbol, true);
+        // `var ParseError = errors.ParseError; ... new ParseError(...)` constructs the export.
+        const decl = symbol?.valueDeclaration;
+        if (decl && ts.isVariableDeclaration(decl) && decl.initializer && ts.isPropertyAccessExpression(strip(decl.initializer))) {
+          const target = resolve(checker.getSymbolAtLocation(strip(decl.initializer).name));
+          if (target) used.set(target, true);
+        }
+      }
       ts.forEachChild(node, visit);
     })(source);
   }

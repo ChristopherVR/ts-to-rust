@@ -16,7 +16,9 @@ import { ownersOf, strip, SymbolMap } from './js-model.mjs';
 
 const K = ts.SyntaxKind;
 const F = ts.TypeFlags;
-const PRIMITIVES = ['number', 'string', 'boolean'];
+// `false` is the boolean known to be false (the falsy side of `test && value`); a slot holding
+// both is `boolean`.
+const PRIMITIVES = ['number', 'string', 'boolean', 'false'];
 
 class SlotError extends Error {}
 
@@ -65,7 +67,7 @@ export function arrayPrototypeCall(node, alias) {
 const isFunctionNode = node => ts.isFunctionExpression(node) || ts.isFunctionDeclaration(node) || ts.isArrowFunction(node)
   || ts.isMethodDeclaration(node) || ts.isGetAccessorDeclaration(node) || ts.isSetAccessorDeclaration(node);
 
-export function inferTypes(model, { seeds, imported } = {}) {
+export function inferTypes(model, { seeds, imported, recordClasses = new Map() } = {}) {
   const { checker, classes } = model;
   const owners = ownersOf(model);
   const classByOrder = new Map([...classes.values()].map(info => [info.order, info]));
@@ -115,7 +117,8 @@ export function inferTypes(model, { seeds, imported } = {}) {
     const set = facts[target];
     for (let fact of list) {
       fact = canonicalFact(fact);
-      if (set.has(fact)) continue;
+      if (set.has(fact) || fact === 'false' && set.has('boolean')) continue;
+      if (fact === 'boolean') set.delete('false');
       // A slot holds one array type and one record type: two flowing arrays share their
       // elements, two flowing records share their fields.
       // A slot holds one function type: two flowing functions share parameters and result. The
@@ -241,6 +244,12 @@ export function inferTypes(model, { seeds, imported } = {}) {
     return info.fields.get(key);
   }
   const recordsOf = list => list.filter(fact => fact.startsWith('record:')).map(fact => Number(fact.slice(7)));
+  // Records whose identity as plain objects is observable: tested with `instanceof` or `in`,
+  // enumerated by `for...in`, or given to a built-in function (`Object.keys`, `JSON.stringify`).
+  const observedRecords = new Set();
+  const observe = list => { for (const root of recordsOf(list)) observedRecords.add(root); };
+  // The object literals of the package: [node, record root slot].
+  const recordLiterals = new Map();
   function read(id) {
     return [...new Set([...facts[find(id)]].map(canonicalFact))];
   }
@@ -305,6 +314,7 @@ export function inferTypes(model, { seeds, imported } = {}) {
     // (`{ enter: function ... }`), so options objects with different optional fields share a
     // copy; a load-time constant table is its own kind, so two tables never merge their values.
     if (fact.startsWith('fn:')) return fact;
+    if (fact === 'false') return 'boolean';
     if (fact.startsWith('record:')) {
       const root = find(Number(fact.slice(7)));
       if ([...constantRecords].some(id => find(id) === root)) return 'record:' + root;
@@ -1001,7 +1011,7 @@ export function inferTypes(model, { seeds, imported } = {}) {
     return found;
   }
   const TYPEOF = {
-    number: fact => fact === 'number', string: fact => fact === 'string', boolean: fact => fact === 'boolean',
+    number: fact => fact === 'number', string: fact => fact === 'string', boolean: fact => fact === 'boolean' || fact === 'false',
     undefined: fact => fact === 'undefined', bigint: () => false, symbol: fact => fact === 'symbol',
     function: fact => /^(fn|ctor|method):/u.test(fact),
     object: fact => fact === 'null' || fact === 'regexp' || /^(class|array|record):/u.test(fact),
@@ -1522,7 +1532,7 @@ export function inferTypes(model, { seeds, imported } = {}) {
       return narrowBy(condition.operand, !truth, ref, list);
     }
     if (sameRef(refOf(condition), ref)) {
-      return truth ? list.filter(fact => !isEmpty(fact)) : list.filter(fact => !truthyOnly(fact));
+      return truth ? list.filter(fact => !isEmpty(fact) && fact !== 'false') : list.filter(fact => !truthyOnly(fact));
     }
     if (ts.isCallExpression(condition)) return narrowByCall(condition, truth, ref, list);
     if (!ts.isBinaryExpression(condition)) return list;
@@ -1566,6 +1576,8 @@ export function inferTypes(model, { seeds, imported } = {}) {
         return list.filter(fact => test(fact) === positive);
       }
       if (!sameRef(refOf(side), ref)) continue;
+      // `ref !== false` leaves out the known-false boolean (and `=== false` keeps only booleans).
+      if (strict && other.kind === K.FalseKeyword) return list.filter(fact => positive ? fact === 'boolean' || fact === 'false' : fact !== 'false');
       const empty = other.kind === K.NullKeyword ? 'null' : ts.isIdentifier(other) && other.text === 'undefined' ? 'undefined' : undefined;
       if (!empty) return list;
       // `== null` and `== undefined` test both empty values.
@@ -1811,7 +1823,25 @@ export function inferTypes(model, { seeds, imported } = {}) {
       }
       case K.ObjectLiteralExpression: {
         const s = sfx(node, context);
+        // A literal that is an instance of a class (see recordAsClass): its fields are the
+        // instance's properties.
+        const asClass = recordClasses.get(node);
+        if (asClass) {
+          for (const property of node.properties) {
+            const key = property.name.text;
+            const value = ts.isShorthandPropertyAssignment(property)
+              ? bindingFacts(checker.getShorthandAssignmentValueSymbol(property), property.name, context) : typeOf(property.initializer, context);
+            if (ts.isShorthandPropertyAssignment(property)) capturedRead(property.name, model.resolve(checker.getShorthandAssignmentValueSymbol(property)), value);
+            flowsFrom(ts.isShorthandPropertyAssignment(property) ? property.name : property.initializer, value);
+            const owner = declaringClass(asClass, key);
+            if (owner) add(propertySlot(owner, key), value);
+            else if (hoist(asClass, key, true)) add(propertySlot(declaringClass(asClass, key), key), value);
+            else note(property, `property ${key} is not declared by class ${asClass.name}`);
+          }
+          return ['class:' + asClass.order];
+        }
         const root = slot('rec:' + nodeId(node) + s, 'record');
+        recordLiterals.set(nodeId(node) + s, [node, root]);
         recordInfo(root);
         for (const property of node.properties) {
           const name = property.name;
@@ -1965,6 +1995,8 @@ export function inferTypes(model, { seeds, imported } = {}) {
     const left = typeOf(node.left, context);
     const right = typeOf(node.right, context);
     if (operator === K.InKeyword) collectionUse(node.right, right, context);
+    if (operator === K.InKeyword) observe(right);
+    if (operator === K.InstanceOfKeyword) observe(left);
     switch (operator) {
       case K.PlusToken:
         if (left.includes('string') || right.includes('string')) return ['string'];
@@ -1976,7 +2008,7 @@ export function inferTypes(model, { seeds, imported } = {}) {
         return ['number'];
       // `a && b` is `b` or a falsy `a`: an empty value, `false`, `0`/`NaN` or `''`.
       case K.AmpersandAmpersandToken:
-        return right.length ? [...right, ...left.filter(f => isEmpty(f) || PRIMITIVES.includes(f))] : [];
+        return right.length ? [...right, ...left.filter(f => isEmpty(f) || PRIMITIVES.includes(f)).map(f => f === 'boolean' ? 'false' : f)] : [];
       // `a || b` is a truthy `a` or `b`.
       // `a || b` is a truthy `a` or `b`; `b` is never evaluated when `a` is always truthy.
       case K.BarBarToken: {
@@ -1992,7 +2024,7 @@ export function inferTypes(model, { seeds, imported } = {}) {
       case K.CommaToken: return right;
       case K.EqualsEqualsEqualsToken: case K.ExclamationEqualsEqualsToken: {
         // Strict equality of pure operands whose values never share a type is constant.
-        const kind = fact => fact === 'null' || fact === 'undefined' || PRIMITIVES.includes(fact) || fact === 'symbol' ? fact
+        const kind = fact => fact === 'false' ? 'boolean' : fact === 'null' || fact === 'undefined' || PRIMITIVES.includes(fact) || fact === 'symbol' ? fact
           : /^(fn|ctor|method):/u.test(fact) ? 'function' : 'object';
         const a = new Set(left.map(kind));
         if (left.length && right.length && pureCondition(node.left) && pureCondition(node.right)
@@ -2319,7 +2351,15 @@ export function inferTypes(model, { seeds, imported } = {}) {
         return checkerFacts(node);
       }
       if (receiver.includes('string')) {
-        for (const argument of node.arguments) typeOf(argument, context);
+        const argumentFacts = node.arguments.map(argument => typeOf(argument, context));
+        // `s.replace(pattern, fn)`: `fn` is called with the matched text (a callback declaring
+        // more parameters would see the groups, offset and input).
+        if ((key === 'replace' || key === 'replaceAll') && argumentFacts[1]) {
+          for (const { node: fn, s } of functionsOf(argumentFacts[1])) {
+            if (fn.parameters.length > 1) note(node.arguments[1], 'replace callback with more than one parameter');
+            if (fn.parameters[0]) add(paramSlot(fn.parameters[0], s), ['string']);
+          }
+        }
         return builtinResult(stringType(), key);
       }
       // A function held by a record field, and `f.call(thisArg, ...args)` of a function value.
@@ -2334,6 +2374,7 @@ export function inferTypes(model, { seeds, imported } = {}) {
     // A built-in function sees the collection itself.
     const argumentFacts = node.arguments.map(argument => typeOf(argument, context));
     node.arguments.forEach((argument, index) => collectionUse(argument, argumentFacts[index], context));
+    for (const list of argumentFacts) observe(list);
     // `hasOwnProperty.call(object, key)` converts a `null` or `undefined` key to a string.
     if (ts.isPropertyAccessExpression(callee) && callee.name.text === 'call' && ts.isPropertyAccessExpression(strip(callee.expression))
         && strip(callee.expression).name.text === 'hasOwnProperty' && argumentFacts[1]?.some(isEmpty)) {
@@ -2524,6 +2565,7 @@ export function inferTypes(model, { seeds, imported } = {}) {
       case K.ForInStatement: case K.ForOfStatement: {
         const collection = typeOf(statement.expression, context);
         collectionUse(statement.expression, collection, context);
+        if (statement.kind === K.ForInStatement) observe(collection);
         const facts = statement.kind === K.ForInStatement ? ['string'] : (() => {
           const element = arrayElement(collection);
           return element === undefined ? [] : read(element);
@@ -2628,6 +2670,68 @@ export function inferTypes(model, { seeds, imported } = {}) {
         if (member.set?.parameters[0]) unify(propertySlot(owner, key), paramSlot(member.set.parameters[0]));
       }
     }
+  }
+
+  // ---- Records that are class instances ----
+  // A slot holding instances of a class and plain records (a parse stack seeded with
+  // `{ currentNSMap }` and then given `ElementAttributes` instances) has no single type. The
+  // records become instances of the class with only their own fields set, when nothing can tell
+  // the difference: the class's constructor chain only stores constants in fresh properties, the
+  // record's fields are plain data properties of the class, every property read or written
+  // through a value that may be one of the records is one of the record's fields or a property a
+  // fresh instance lacks (it reads `undefined` either way), and nothing tests, enumerates or gives
+  // the records to built-in functions (`instanceof`, `in`, `for...in`, `Object.keys`). Inference
+  // then runs again with those literals as constructions.
+  const converted = new Map(recordClasses);
+  for (let id = 0; id < nextSlot; id++) {
+    if (find(id) !== id) continue;
+    const list = read(id);
+    const instances = classesOf(list);
+    const roots = recordsOf(list);
+    if (!instances.length || !roots.length || list.some(fact => !/^(class|record):/u.test(fact) && !isEmpty(fact))) continue;
+    const target = lowestCommonClass(instances);
+    if (!target || !pureConstruction(target)) continue;
+    for (const root of roots) {
+      const literals = [...recordLiterals.values()].filter(([, slotId]) => find(slotId) === root).map(([node]) => node);
+      if (literals.length && recordAsClass(root, target, literals)) for (const node of literals) converted.set(node, target);
+    }
+  }
+  if (converted.size > recordClasses.size) return inferTypes(model, { seeds, imported, recordClasses: converted });
+  // Whether constructing an instance of `info` (and its bases) only stores constants or fresh
+  // objects in properties of `this`, so that no code can observe whether it ran.
+  function pureConstruction(info) {
+    const pureValue = node => {
+      node = strip(node);
+      return ts.isLiteralExpression(node) || node.kind === K.NullKeyword || node.kind === K.TrueKeyword || node.kind === K.FalseKeyword
+        || isObjectCreateNull(node) || ts.isArrayLiteralExpression(node) && !node.elements.length
+        || ts.isObjectLiteralExpression(node) && !node.properties.length || ts.isIdentifier(node) && node.text === 'undefined';
+    };
+    return chain(info).every(current => !current.superCall && !current.decl.parameters.length && current.decl.body.statements.every(statement => {
+      const expression = ts.isExpressionStatement(statement) && strip(statement.expression);
+      if (!expression || !ts.isBinaryExpression(expression) || expression.operatorToken.kind !== K.EqualsToken) return false;
+      const left = strip(expression.left);
+      return ts.isPropertyAccessExpression(left) && left.expression.kind === K.ThisKeyword
+        && !model.findMember(current, left.name.text) && pureValue(expression.right);
+    }));
+  }
+  function recordAsClass(root, info, literals) {
+    const record = recordInfo(root);
+    if (record.dict !== undefined || record.origins.size || observedRecords.has(root) || [...observedRecords].some(other => find(other) === root)) return false;
+    if ([...constantRecords].some(other => find(other) === root)) return false;
+    // Plain `key: value` fields that are data properties of the class.
+    const dataProperty = key => !model.findMember(info, key) || model.findMember(info, key).kind === 'data';
+    if (!literals.every(node => node.properties.every(property => (ts.isPropertyAssignment(property) && ts.isIdentifier(property.name)
+        || ts.isShorthandPropertyAssignment(property)) && dataProperty(property.name.text)))) return false;
+    const fields = new Set(literals.flatMap(node => node.properties.map(property => property.name.text)));
+    // A property a fresh instance lacks: no member, and no constructor assigns it.
+    const absent = key => !model.findMember(info, key) && !definitelyAssigned(info).has(key);
+    for (const [node, list] of receivers) {
+      if (!recordsOf(list).some(other => find(other) === root)) continue;
+      if (!ts.isPropertyAccessExpression(node) || arrayPrototypeCall(node.parent, builtinAlias)) return false;
+      const key = node.name.text;
+      if (!(fields.has(key) || absent(key))) return false;
+    }
+    return true;
   }
 
   // ---- Results ----
@@ -2768,6 +2872,8 @@ export function inferTypes(model, { seeds, imported } = {}) {
   return {
     rounds,
     failures: [...failures.values()],
+    // The class an object literal is an instance of (see recordAsClass), or undefined.
+    recordClass: node => recordClasses.get(node),
     // `s`: the variant suffix of the copy being lowered ('' for the shared copy).
     parameter: (parameter, classRef, s = '') => resultFor(paramSlot(parameter, s), classRef),
     variable: (declaration, classRef, s = '') => resultFor(symbolSlot(checker.getSymbolAtLocation(declaration.name), declaration, s), classRef),

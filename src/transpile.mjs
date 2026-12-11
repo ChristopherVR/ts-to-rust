@@ -2659,6 +2659,15 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
           return { type, ir: { kind: 'conditional', test: test.ir, yes: coerce(right, type, node.right), no: empty } };
         }
       }
+      // `test && value` of a boolean test and a value of another type: the value, or `false`
+      // (TypeScript types it `false | T`, a primitive union).
+      if (operator === K.AmpersandAmpersandToken && left.type === 'bool' && right.type !== 'bool') {
+        const type = valueType(checker.getTypeAtLocation(node));
+        if (type && unionAt(type)) {
+          const no = { type: 'bool', ir: { kind: 'literal', type: 'bool', value: 'false' } };
+          return { type, ir: { kind: 'conditional', test: left.ir, yes: coerce(right, type, node.right), no: coerce(no, type, node.left) } };
+        }
+      }
       if (logical.has(operator)) return pair(left, right, 'bool', logical.get(operator));
       // `index in list` of an array-like class: whether the index storage has the index.
       const indexed = operator === K.InKeyword && left.type === 'f64' && objectOf(right.type)

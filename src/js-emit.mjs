@@ -644,6 +644,29 @@ export function emitPackage(model, types, rootNames, { errors, memberNames, extr
   }
 
   // ---- Classes ----
+  // The field lists of the object literals that are instances of a class, in source order; the
+  // class has one factory per list.
+  function recordFactories(info) {
+    const factories = recordFactories.cache ??= new Map();
+    if (!factories.has(info)) {
+      const lists = [];
+      for (const module of model.modules.values()) {
+        (function visit(node) {
+          if (ts.isObjectLiteralExpression(node) && types.recordClass(node) === info) {
+            const keys = node.properties.map(property => property.name.text).join(',');
+            if (!lists.includes(keys)) lists.push(keys);
+          }
+          ts.forEachChild(node, visit);
+        })(module.source);
+      }
+      factories.set(info, lists.map(keys => keys ? keys.split(',') : []));
+    }
+    return factories.get(info);
+  }
+  function recordFactory(info, node) {
+    return `__tsr_record${recordFactories(info).findIndex(keys => keys.join(',') === node.properties.map(property => property.name.text).join(','))}`;
+  }
+
   // A derived constructor function that never calls its non-trivial base constructor.
   function skipsBase(info) {
     if (!info.base || info.superCall) return false;
@@ -810,6 +833,15 @@ export function emitPackage(model, types, rootNames, { errors, memberNames, extr
     for (const [key, member] of info.statics) {
       if (member.kind === 'method' && liveMember(key)) emitMethod(key, member.fn, out, classRef, typed, 'static ');
     }
+    // Object literals that are instances of this class: a fresh instance with their fields.
+    for (const [index, keys] of recordFactories(info).entries()) {
+      const params = keys.map(key => {
+        const owner = types.declaringClass(info, key);
+        return `${key}: ${typed(types.property(owner, key, classRef), info.decl, `property ${owner.name}.${key}`)}`;
+      });
+      out.add(`  static __tsr_record${index}(${params.join(', ')}): ${info.name} { const self = new ${info.name}();`
+        + keys.map(key => ` self.${key} = ${key};`).join('') + ' return self; }\n', info.decl.getStart(source));
+    }
     out.add('}\n');
   }
 
@@ -967,6 +999,37 @@ export function emitPackage(model, types, rootNames, { errors, memberNames, extr
         const names = types.forwardedArguments(node).parameters.map(parameter => parameter.name.text);
         edits.push({ pos: callee.expression.end, end: node.end, text: `(${names.join(', ')})` });
         visit(callee.expression);
+        return;
+      }
+      // `text.replace(pattern, fn)` with a nested function declaration: an arrow forwarding the
+      // arguments it declares (it ignores the others JavaScript passes).
+      if (ts.isCallExpression(node) && node.arguments.length === 2 && ts.isPropertyAccessExpression(node.expression)
+          && ['replace', 'replaceAll'].includes(node.expression.name.text) && types.isStringReceiver(node.expression)
+          && ts.isIdentifier(strip(node.arguments[1]))) {
+        const target = model.valueAt(strip(node.arguments[1]))?.valueDeclaration;
+        if (target && ts.isFunctionDeclaration(target) && !ts.isSourceFile(target.parent) && target.parameters.every(p => ts.isIdentifier(p.name))) {
+          const params = target.parameters.map(parameter => parameter.name.text);
+          const typedParams = target.parameters.map(parameter => `${parameter.name.text}: `
+            + typed(types.parameter(parameter, classRef, env.s), parameter, 'parameter ' + parameter.name.text));
+          const name = strip(node.arguments[1]);
+          edits.push({ pos: name.getStart(source), end: name.end, text: `(${typedParams.join(', ')}) => ${name.text}(${params.join(', ')})` });
+        }
+      }
+      // An object literal that is an instance of a class: the class's factory for its fields.
+      if (ts.isObjectLiteralExpression(node) && types.recordClass(node)) {
+        const info = types.recordClass(node);
+        const values = node.properties.map(property => ts.isShorthandPropertyAssignment(property) ? property.name : property.initializer);
+        const name = `${classRef(info)}.${recordFactory(info, node)}(`;
+        if (!values.length) {
+          edits.push({ pos: node.getStart(source), end: node.end, text: name + ')' });
+          return;
+        }
+        edits.push({ pos: node.getStart(source), end: values[0].getStart(source), text: name });
+        for (let index = 1; index < values.length; index++) {
+          edits.push({ pos: values[index - 1].end, end: values[index].getStart(source), text: ', ' });
+        }
+        edits.push({ pos: values.at(-1).end, end: node.end, text: ')' });
+        for (const value of values) visit(value);
         return;
       }
       // A branch inference proves unreachable is an empty block.
