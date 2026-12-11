@@ -106,6 +106,16 @@ export class JsBuiltin extends JsObject {
 }
 
 const dataProp = (value, writable = true, enumerable = true, configurable = true) => ({ value, writable, enumerable, configurable });
+// Typed arrays and ArrayBuffers are host objects (`JsHost`) with modelled prototypes: element
+// conversion, windows over a shared buffer and every method are exactly specified, and the
+// evaluator passes them only primitives, other host binaries and callbacks with checked results.
+export const TYPED_ARRAY_NAMES = ['Uint8Array', 'Int8Array', 'Uint8ClampedArray', 'Uint16Array', 'Int16Array', 'Uint32Array',
+  'Int32Array', 'Float32Array', 'Float64Array'];
+const TYPED_ARRAY_CTORS = new Set(TYPED_ARRAY_NAMES.map(name => globalThis[name]));
+// A host typed array of one of the standard constructors (a Buffer is a host object of its own).
+const isTypedArrayHost = host => ArrayBuffer.isView(host) && TYPED_ARRAY_CTORS.has(host.constructor);
+export const isTypedArray = value => value instanceof JsHost && isTypedArrayHost(value.host);
+const isBinary = value => isTypedArray(value) || value instanceof JsHost && value.host instanceof ArrayBuffer;
 const isObject = value => value instanceof JsObject || Array.isArray(value) || value instanceof RegExp;
 const isCallable = value => value instanceof JsFunction || value instanceof JsBuiltin;
 const isPrimitive = value => value === null || (typeof value !== 'object' && typeof value !== 'function');
@@ -116,6 +126,9 @@ function arrayIndex(key) {
   const n = Number(key);
   return String(n >>> 0) === key && n !== 4294967295 ? n : undefined;
 }
+
+// CanonicalNumericIndexString: a key a typed array treats as an element (other than "-0").
+const canonicalNumeric = key => String(Number(key)) === key;
 
 // OrdinaryOwnPropertyKeys: integer indices ascending, then strings, then symbols, in creation order.
 export function ownKeys(object) {
@@ -130,6 +143,9 @@ export function evaluatePackage(pkg, sourceOf) {
   let steps = 0;
   const mutatedArrays = new WeakSet();
   const arrayOrigins = new WeakMap();
+  // ArrayBuffers that more than one value can reach: a second view, a subarray window, or the
+  // `buffer` read from a view. Their views are not independent values.
+  const sharedBuffers = new WeakSet();
 
   // ---- Built-ins ----
   const ObjectPrototype = new JsObject(null);
@@ -483,6 +499,193 @@ export function evaluatePackage(pkg, sourceOf) {
   FunctionCtor.props.set('prototype', dataProp(FunctionPrototype, false, false, false));
   FunctionPrototype.props.set('constructor', dataProp(FunctionCtor, true, false, true));
 
+  // Typed arrays and ArrayBuffer: host objects (see isBinary), one `JsHost` per host object so
+  // identity holds (`a.buffer === a.buffer`). A typed array's prototype is its modelled
+  // constructor's, an ArrayBuffer's ArrayBuffer.prototype; other host objects (a DataView, a Blob,
+  // a Buffer) read only their primitive properties. `mutated` records a change after creation;
+  // `frozen` (set where compiled code holds the array) forbids one.
+  const hostWrappers = new WeakMap();
+  function wrapHost(host) {
+    if (hostWrappers.has(host)) return hostWrappers.get(host);
+    const proto = isTypedArrayHost(host) ? typedCtors.get(host.constructor.name).prototype
+      : host instanceof ArrayBuffer ? ArrayBufferPrototype : ObjectPrototype;
+    const wrapper = new JsHost(proto, host);
+    hostWrappers.set(host, wrapper);
+    return wrapper;
+  }
+  // A host result as a load-time value.
+  const fromHost = value => ArrayBuffer.isView(value) || value instanceof ArrayBuffer ? wrapHost(value) : value;
+  // An argument handed to the host: a primitive, a host binary, or an array of primitives; a
+  // callback's result is checked.
+  const binaryArg = (value, node, what) => {
+    if (isPrimitive(value)) return value;
+    if (isBinary(value)) return value.host;
+    if (Array.isArray(value)) {
+      if (!value.every(isPrimitive)) throw new Unsupported(node, `${what} of an array holding objects is unsupported at load time`);
+      return value;
+    }
+    throw new Unsupported(node, `${what} of an object is unsupported at load time`);
+  };
+  const TypedArrayPrototype = new JsObject(ObjectPrototype);
+  TypedArrayPrototype.builtin = true;
+  const hostTypedArrayPrototype = Object.getPrototypeOf(Uint8Array.prototype);
+  hostPrototypes.set(TypedArrayPrototype, hostTypedArrayPrototype);
+  // Callback results: a predicate's truth value, a mapped element or comparison (converted to a
+  // number by the host: primitives only), or any value (forEach, reduce).
+  const CALLBACKS = { every: 'test', some: 'test', filter: 'test', find: 'test', findIndex: 'test', findLast: 'test',
+    findLastIndex: 'test', map: 'number', sort: 'number', toSorted: 'number', forEach: 'any', reduce: 'any', reduceRight: 'any' };
+  const hostCallback = (fn, kind, node) => {
+    if (!isCallable(fn)) {
+      if (kind === 'number' && fn === undefined) return undefined; // (sort with the default order)
+      throwError(errors.get('TypeError'), 'callback is not a function', node);
+    }
+    return function (...args) {
+      const result = call(fn, this, args.map(fromHost), node);
+      if (kind === 'test') return truthy(result);
+      if (kind === 'number' && !isPrimitive(result)) throw new Unsupported(node, 'a typed array callback returning an object is unsupported at load time');
+      return result;
+    };
+  };
+  const TYPED_ARRAY_GETTERS = ['length', 'byteLength', 'byteOffset', 'buffer'];
+  // Methods that change the receiver's elements.
+  const TYPED_ARRAY_WRITERS = ['set', 'fill', 'sort', 'reverse', 'copyWithin'];
+  // Host constructors the evaluator models: the value `hostValue` gives for each.
+  const modeledHosts = new Map();
+  for (const name of Object.getOwnPropertyNames(hostTypedArrayPrototype)) {
+    const hostMethod = Object.getOwnPropertyDescriptor(hostTypedArrayPrototype, name).value;
+    if (name === 'constructor' || typeof hostMethod !== 'function') continue;
+    if (['entries', 'keys', 'values', 'toLocaleString'].includes(name)) continue; // iterators, host locale
+    method(TypedArrayPrototype, name, (self, args, node) => {
+      if (!isTypedArray(self)) throwError(errors.get('TypeError'), 'this is not a typed array', node);
+      if (TYPED_ARRAY_WRITERS.includes(name)) {
+        if (self.frozen) throw new Unsupported(node, 'changing a typed array compiled code holds');
+        self.mutated = true;
+      }
+      const hostArgs = args.map((arg, index) => index === 0 && CALLBACKS[name] ? hostCallback(arg, CALLBACKS[name], node)
+        : name === 'set' && index === 0 ? binaryArg(arg, node, 'TypedArray.prototype.set')
+          : isPrimitive(arg) ? arg : CALLBACKS[name] && index === 1 ? arg : binaryArg(arg, node, `TypedArray.prototype.${name}`));
+      const result = hostCall(() => hostMethod.apply(self.host, hostArgs), node);
+      if (Array.isArray(result)) mutatedArrays.add(result);
+      if (name === 'subarray') sharedBuffers.add(result.buffer); // a window over the receiver's buffer
+      return fromHost(result);
+    }, hostMethod.length);
+  }
+  const typedCtors = new Map();
+  for (const name of TYPED_ARRAY_NAMES) {
+    const host = globalThis[name];
+    const prototype = new JsObject(TypedArrayPrototype);
+    prototype.builtin = true;
+    hostPrototypes.set(prototype, host.prototype);
+    const make = (args, node) => {
+      const [source, ...rest] = args;
+      let hostSource;
+      if (source instanceof JsHost && source.host instanceof ArrayBuffer) {
+        sharedBuffers.add(source.host);
+        if (!rest.every(isPrimitive)) throw new Unsupported(node, `${name} offsets must be primitives at load time`);
+        hostSource = source.host;
+      } else if (source instanceof JsObject && !isBinary(source)) {
+        throw new Unsupported(node, `${name} of an object (an array-like or iterable) is unsupported at load time`);
+      } else hostSource = binaryArg(source, node, name);
+      return wrapHost(hostCall(() => new host(hostSource, ...rest), node));
+    };
+    const ctor = builtin(name, (self, args, node) => throwError(errors.get('TypeError'), `Constructor ${name} requires 'new'`, node), make, 3);
+    ctor.props.set('prototype', dataProp(prototype, false, false, false));
+    ctor.props.set('BYTES_PER_ELEMENT', dataProp(host.BYTES_PER_ELEMENT, false, false, false));
+    prototype.props.set('constructor', dataProp(ctor, true, false, true));
+    prototype.props.set('BYTES_PER_ELEMENT', dataProp(host.BYTES_PER_ELEMENT, false, false, false));
+    method(ctor, 'of', (self, args, node) => wrapHost(hostCall(() => host.of(...args.map(arg => binaryArg(arg, node, `${name}.of`))), node)));
+    method(ctor, 'from', (self, [source, mapFn, thisArg], node) => {
+      const hostSource = binaryArg(source, node, `${name}.from`);
+      const mapper = mapFn === undefined ? undefined : hostCallback(mapFn, 'number', node);
+      return wrapHost(hostCall(() => host.from(hostSource, mapper, thisArg), node));
+    }, 1);
+    ctor.builtin = true;
+    // Members it does not model are opaque host values (see lookup); instances are host objects.
+    ctor.opaque = host;
+    ctor.modeled = true;
+    modeledHosts.set(host, ctor);
+    typedCtors.set(name, { ctor, host, prototype });
+  }
+  const ArrayBufferPrototype = new JsObject(ObjectPrototype);
+  ArrayBufferPrototype.builtin = true;
+  hostPrototypes.set(ArrayBufferPrototype, ArrayBuffer.prototype);
+  const makeBuffer = ([length, options], node) => {
+    if (options !== undefined) throw new Unsupported(node, 'resizable ArrayBuffers are unsupported at load time');
+    if (!isPrimitive(length)) throw new Unsupported(node, 'ArrayBuffer of an object is unsupported at load time');
+    return wrapHost(hostCall(() => new ArrayBuffer(length), node));
+  };
+  const ArrayBufferCtor = builtin('ArrayBuffer', (self, args, node) => throwError(errors.get('TypeError'), "Constructor ArrayBuffer requires 'new'", node), makeBuffer, 1);
+  ArrayBufferCtor.props.set('prototype', dataProp(ArrayBufferPrototype, false, false, false));
+  ArrayBufferPrototype.props.set('constructor', dataProp(ArrayBufferCtor, true, false, true));
+  method(ArrayBufferCtor, 'isView', (self, [value]) => value instanceof JsHost && ArrayBuffer.isView(value.host), 1);
+  method(ArrayBufferPrototype, 'slice', (self, args, node) => {
+    if (!isBinary(self) || isTypedArray(self)) throwError(errors.get('TypeError'), 'this is not an ArrayBuffer', node);
+    if (!args.every(isPrimitive)) throw new Unsupported(node, 'ArrayBuffer.prototype.slice of an object');
+    return wrapHost(hostCall(() => ArrayBuffer.prototype.slice.apply(self.host, args), node));
+  }, 2);
+  ArrayBufferCtor.builtin = true;
+  ArrayBufferCtor.opaque = ArrayBuffer;
+  ArrayBufferCtor.modeled = true;
+  modeledHosts.set(ArrayBuffer, ArrayBufferCtor);
+
+  // TextEncoder and TextDecoder: objects holding a host codec (`codec`) and the arguments that
+  // made it (`codecArgs`), so a module constant can be made again. Streaming decodes would leave
+  // state in the decoder; only an empty streaming chunk (which leaves none) is evaluated.
+  const codecClass = (name, host, construct, methods) => {
+    const prototype = new JsObject(ObjectPrototype);
+    prototype.builtin = true;
+    hostPrototypes.set(prototype, host.prototype);
+    const ctor = builtin(name, (self, args, node) => throwError(errors.get('TypeError'), `Class constructor ${name} cannot be invoked without 'new'`, node),
+      (args, node) => {
+        const object = new JsObject(prototype);
+        object.builtin = true;
+        object.extensible = false;
+        object.codec = construct(args, node);
+        object.codecArgs = args;
+        return object;
+      }, 0);
+    ctor.props.set('prototype', dataProp(prototype, false, false, false));
+    prototype.props.set('constructor', dataProp(ctor, true, false, true));
+    const codecOf = (self, node) => {
+      if (!(self instanceof JsObject) || !(self.codec instanceof host)) throwError(errors.get('TypeError'), `Illegal invocation of ${name}`, node);
+      return self.codec;
+    };
+    for (const field of Object.getOwnPropertyNames(host.prototype)) {
+      const descriptor = Object.getOwnPropertyDescriptor(host.prototype, field);
+      if (descriptor.get) {
+        prototype.props.set(field, { get: builtin(`get ${field}`, (self, args, node) => codecOf(self, node)[field]), set: undefined, enumerable: true, configurable: true });
+      }
+    }
+    for (const [field, impl] of Object.entries(methods)) method(prototype, field, (self, args, node) => impl(codecOf(self, node), args, node), 1);
+    ctor.builtin = true;
+    hostPrototypes.set(ctor, host);
+    modeledHosts.set(host, ctor);
+    return ctor;
+  };
+  const TextEncoderCtor = codecClass('TextEncoder', TextEncoder, () => new TextEncoder(), {
+    encode: (codec, [input], node) => {
+      if (!isPrimitive(input) && input !== undefined) throw new Unsupported(node, 'TextEncoder.encode of an object');
+      return wrapHost(codec.encode(input === undefined ? undefined : toStr(input, node)));
+    },
+  });
+  const optionsOf = (options, names, node) => {
+    if (options === undefined || options === null) return {};
+    if (!(options instanceof JsObject)) throw new Unsupported(node, 'codec options must be an object');
+    return Object.fromEntries(names.map(name => [name, get(options, name, node)]).filter(([, value]) => value !== undefined)
+      .map(([name, value]) => [name, truthy(value)]));
+  };
+  const TextDecoderCtor = codecClass('TextDecoder', TextDecoder, ([label, options], node) => {
+    if (!isPrimitive(label)) throw new Unsupported(node, 'a TextDecoder label must be a primitive');
+    return hostCall(() => new TextDecoder(label === undefined ? undefined : toStr(label, node), optionsOf(options, ['fatal', 'ignoreBOM'], node)), node);
+  }, {
+    decode: (codec, [input, options], node) => {
+      if (input !== undefined && !isBinary(input)) throw new Unsupported(node, 'TextDecoder.decode of a value that is not a buffer or typed array');
+      const settings = optionsOf(options, ['stream'], node);
+      if (settings.stream && input !== undefined && input.byteLength) throw new Unsupported(node, 'streaming TextDecoder.decode is unsupported at load time');
+      return hostCall(() => codec.decode(input?.host, settings), node);
+    },
+  });
+
   for (const [ctor, host] of [[ObjectCtor, Object], [ArrayCtor, Array], [StringCtor, String], [NumberCtor, Number], [RegExpCtor, RegExp],
     [BooleanCtor, Boolean], [FunctionCtor, Function],
     [SymbolCtor, Symbol], [JSONObject, JSON], [MathObject, Math], ...[...errors].map(([name, ctor]) => [ctor, globalThis[name]])]) {
@@ -492,6 +695,8 @@ export function evaluatePackage(pkg, sourceOf) {
   const globals = new Map([
     ['Object', ObjectCtor], ['Array', ArrayCtor], ['String', StringCtor], ['Number', NumberCtor], ['RegExp', RegExpCtor],
     ['Boolean', BooleanCtor], ['Function', FunctionCtor], ['Symbol', SymbolCtor], ['JSON', JSONObject], ['Math', MathObject], ['undefined', undefined], ['NaN', NaN], ['Infinity', Infinity],
+    ['ArrayBuffer', ArrayBufferCtor], ['TextEncoder', TextEncoderCtor], ['TextDecoder', TextDecoderCtor],
+    ...[...typedCtors].map(([name, { ctor }]) => [name, ctor]),
     ...errors,
   ]);
 
@@ -513,18 +718,19 @@ export function evaluatePackage(pkg, sourceOf) {
   const hostValues = new Map();
   function hostValue(name, host) {
     // One value per host object, whatever name reaches it (`require('buffer').Buffer === Buffer`).
+    if (modeledHosts.has(host)) return modeledHosts.get(host);
     if (hostValues.has(host)) return hostValues.get(host);
     const unavailable = (_self, _args, at) => {
       throw new Unsupported(at, `the host function ${name} cannot run at load time`);
     };
     const hostConstruct = HOST_CONSTRUCTORS.has(host) ? (args, at) => {
       const hostArgs = args.map(arg => hostArgument(arg, at));
-      return new JsHost(ObjectPrototype, hostCall(() => new host(...hostArgs), at));
+      return wrapHost(hostCall(() => new host(...hostArgs), at));
     } : (args, at) => unavailable(undefined, args, at);
     const hostFunction = HOST_FUNCTIONS.has(host) ? (self, args, at) => {
       const result = hostCall(() => host.apply(self?.opaque, args.map(arg => hostArgument(arg, at))), at);
       if (isPrimitive(result) && typeof result !== 'symbol') return result;
-      if (HOST_RESULTS.some(type => result instanceof type)) return new JsHost(ObjectPrototype, result);
+      if (HOST_RESULTS.some(type => result instanceof type)) return wrapHost(result);
       throw new Unsupported(at, `the result of ${name} is unsupported at load time`);
     } : unavailable;
     let fn;
@@ -626,11 +832,13 @@ export function evaluatePackage(pkg, sourceOf) {
     if (typeof value === 'symbol') throwError(errors.get('TypeError'), 'Cannot convert a Symbol value to a string', node);
     if (isPrimitive(value) || value instanceof RegExp) return String(value);
     if (Array.isArray(value)) return arrayMethods.join(value, [], node);
+    if (isBinary(value)) return String(value.host); // (built-in join or tag: no package code runs)
     throw new Unsupported(node, 'converting an object to a string at load time');
   }
   function toNum(value, node) {
     if (typeof value === 'symbol') throwError(errors.get('TypeError'), 'Cannot convert a Symbol value to a number', node);
     if (isPrimitive(value)) return Number(value);
+    if (isBinary(value)) return Number(String(value.host));
     throw new Unsupported(node, 'converting an object to a number at load time');
   }
   const truthy = value => isObject(value) || isCallable(value) ? true : Boolean(value);
@@ -647,6 +855,7 @@ export function evaluatePackage(pkg, sourceOf) {
   // An array-like as a list (arrays, `arguments`).
   function listOf(value, node) {
     if (Array.isArray(value)) return value;
+    if (isTypedArray(value)) return Array.from(value.host);
     if (value instanceof JsObject) {
       const length = toNum(get(value, 'length', node), node);
       return Array.from({ length }, (_, index) => get(value, String(index), node));
@@ -718,6 +927,21 @@ export function evaluatePackage(pkg, sourceOf) {
       return getFrom(RegExpPrototype, key, base, node);
     }
     if (base instanceof JsHost) {
+      if (isTypedArray(base)) {
+        // A numeric key is an element (or undefined), never a prototype member.
+        if (typeof key === 'string' && (canonicalNumeric(key) || key === '-0')) return base.host[key];
+        if (key === 'buffer') {
+          sharedBuffers.add(base.host.buffer);
+          return wrapHost(base.host.buffer);
+        }
+        if (TYPED_ARRAY_GETTERS.includes(key)) return base.host[key];
+        return getFrom(base.proto, key, base, node);
+      }
+      if (base.host instanceof ArrayBuffer) {
+        if (key === 'byteLength') return base.host.byteLength;
+        return getFrom(base.proto, key, base, node);
+      }
+      // Another host object (a DataView, a Blob, a Buffer): its primitive properties.
       const value = typeof key === 'symbol' ? undefined : base.host[key];
       if (isPrimitive(value) && typeof value !== 'symbol') return value;
       throw new Unsupported(node, `the member ${String(key)} of a host ${Object.prototype.toString.call(base.host).slice(8, -1)} is unsupported at load time`);
@@ -752,6 +976,8 @@ export function evaluatePackage(pkg, sourceOf) {
     }
     if (Array.isArray(object)) return key === 'length' || (arrayIndex(key) !== undefined && arrayIndex(key) < object.length);
     if (typeof object === 'string') return key === 'length' || (arrayIndex(key) !== undefined && arrayIndex(key) < object.length);
+    if (isTypedArray(object)) return typeof key === 'string' && (canonicalNumeric(key) || key === '-0') && key in object.host;
+    if (object instanceof JsHost) return false;
     if (object instanceof JsObject) return object.props.has(key);
     if (object == null) throwError(errors.get('TypeError'), 'Cannot convert undefined or null to object', node);
     throw new Unsupported(node, 'hasOwnProperty of this value is unsupported at load time');
@@ -762,6 +988,12 @@ export function evaluatePackage(pkg, sourceOf) {
       if (key === 'length' || (arrayIndex(key) !== undefined && arrayIndex(key) < object.length)) return true;
       return has(ArrayPrototype, key, node);
     }
+    if (isTypedArray(object)) {
+      if (typeof key === 'string' && (canonicalNumeric(key) || key === '-0')) return key in object.host;
+      if (TYPED_ARRAY_GETTERS.includes(key)) return true;
+      return has(object.proto, key, node);
+    }
+    if (isBinary(object)) return key === 'byteLength' || has(object.proto, key, node);
     if (!(object instanceof JsObject)) {
       if (isPrimitive(object)) throwError(errors.get('TypeError'), "Cannot use 'in' operator on a primitive", node);
       throw new Unsupported(node, "'in' on this value is unsupported at load time");
@@ -799,14 +1031,20 @@ export function evaluatePackage(pkg, sourceOf) {
       base.lastIndex = value;
       return;
     }
-    if (base instanceof JsHost && ArrayBuffer.isView(base.host) && !(base.host instanceof DataView) && arrayIndex(key) !== undefined
-        && typeof value === 'number') {
-      // An element write of a typed array (a table filled at load time).
+    if (base instanceof JsHost && ArrayBuffer.isView(base.host) && !(base.host instanceof DataView)) {
+      // An element write of a typed array (a table filled at load time) converts the value as
+      // the array stores it; one outside the array is ignored. Other properties would be
+      // expandos (or failed writes of getters).
+      if (typeof key !== 'string' || !(canonicalNumeric(key) || key === '-0')) {
+        throw new Unsupported(node, 'only element writes of a typed array are supported at load time');
+      }
+      if (!isPrimitive(value)) throw new Unsupported(node, 'writing an object into a typed array is unsupported at load time');
       if (base.frozen) throw new Unsupported(node, 'changing a typed array compiled code holds');
-      base.host[arrayIndex(key)] = value;
+      hostCall(() => { base.host[key] = value; }, node);
       base.mutated = true;
       return;
     }
+    if (base instanceof JsHost && base.host instanceof ArrayBuffer) throw new Unsupported(node, 'properties of an ArrayBuffer are unsupported at load time');
     if (base.builtin) throw new Unsupported(node, `changing the built-in object member ${String(key)} at load time is unsupported`);
     let found = lookup(base, key);
     // Built-in prototype members are writable data properties (`__proto__` aside): assignment
@@ -1147,8 +1385,8 @@ export function evaluatePackage(pkg, sourceOf) {
         const collection = evaluate(statement.expression, scope);
         let items;
         if (statement.kind === K.ForOfStatement) {
-          if (!Array.isArray(collection)) throw new Unsupported(statement.expression, 'for...of over a value that is not an array at load time');
-          items = { array: collection };
+          if (!Array.isArray(collection) && !isTypedArray(collection)) throw new Unsupported(statement.expression, 'for...of over a value that is not an array at load time');
+          items = { array: isTypedArray(collection) ? collection.host : collection };
         } else items = { keys: forInKeys(collection, statement.expression) };
         const initializer = statement.initializer;
         if (ts.isVariableDeclarationList(initializer) && initializer.flags & ts.NodeFlags.BlockScoped && containsFunction(statement.statement)) {
@@ -1236,6 +1474,8 @@ export function evaluatePackage(pkg, sourceOf) {
   function forInKeys(value, node) {
     if (value === undefined || value === null) return [];
     if (Array.isArray(value)) return value.flatMap((_, index) => [String(index)]); // (holes are not keys)
+    if (isTypedArray(value)) return Object.keys(value.host);
+    if (value instanceof JsHost) return [];
     if (typeof value === 'string') return [...Array(value.length).keys()].map(String);
     if (!(value instanceof JsObject)) throw new Unsupported(node, 'for...in over this value is unsupported at load time');
     const keys = [];
@@ -1368,6 +1608,8 @@ export function evaluatePackage(pkg, sourceOf) {
     if (ctor.opaque) {
       if (value instanceof JsHost) return value.host instanceof ctor.opaque;
       if (isPrimitive(value)) return false;
+      // Only the host makes typed arrays and ArrayBuffers (see wrapHost).
+      if (ctor.modeled) return false;
       throw new Unsupported(node, `instanceof ${ctor.name} of a load-time object is unsupported`);
     }
     if (Array.isArray(value) || value instanceof RegExp) {
@@ -1408,8 +1650,8 @@ export function evaluatePackage(pkg, sourceOf) {
     for (const argument of list ?? []) {
       if (ts.isSpreadElement(argument)) {
         const spread = evaluate(argument.expression, scope);
-        if (!Array.isArray(spread)) throw new Unsupported(argument, 'spread of a value that is not an array at load time');
-        args.push(...spread);
+        if (!Array.isArray(spread) && !isTypedArray(spread)) throw new Unsupported(argument, 'spread of a value that is not an array at load time');
+        args.push(...(isTypedArray(spread) ? spread.host : spread));
       } else args.push(evaluate(argument, scope));
     }
     return args;
@@ -1446,11 +1688,14 @@ export function evaluatePackage(pkg, sourceOf) {
       case K.ArrayLiteralExpression: {
         const list = [];
         for (const item of node.elements) {
-          if (ts.isOmittedExpression(item)) throw new Unsupported(item, 'array holes are unsupported at load time');
+          if (ts.isOmittedExpression(item)) {
+            list.length++; // a hole
+            continue;
+          }
           if (ts.isSpreadElement(item)) {
             const spread = evaluate(item.expression, scope);
-            if (!Array.isArray(spread)) throw new Unsupported(item, 'spread of a value that is not an array at load time');
-            list.push(...spread);
+            if (!Array.isArray(spread) && !isTypedArray(spread)) throw new Unsupported(item, 'spread of a value that is not an array at load time');
+            list.push(...(isTypedArray(spread) ? spread.host : spread));
           } else list.push(evaluate(item, scope));
         }
         arrayOrigins.set(list, node);
@@ -1718,6 +1963,7 @@ export function evaluatePackage(pkg, sourceOf) {
     environment,
     ObjectPrototype, FunctionPrototype, ErrorPrototype, ErrorCtor,
     isMutatedArray: array => mutatedArrays.has(array),
+    isSharedBuffer: buffer => sharedBuffers.has(buffer),
     arrayOrigin: array => arrayOrigins.get(array),
     builtinName: value => value instanceof JsBuiltin ? value.name : undefined,
     // Call the top-level function `name` of a module with primitive arguments, as at load time:
@@ -1818,6 +2064,28 @@ export function materialize(value, heap, seen = new Set()) {
   if (value instanceof RegExp) {
     if (value.lastIndex !== 0) return { error: 'a regular expression with a non-zero lastIndex' };
     return { text: `/${value.source}/${value.flags}` };
+  }
+  if (isTypedArray(value)) {
+    // A fresh array of its own elements: one sharing its buffer with another value is not.
+    const host = value.host;
+    if (host.byteOffset !== 0 || host.byteLength !== host.buffer.byteLength || heap.isSharedBuffer?.(host.buffer)) {
+      return { error: 'a typed array sharing its buffer' };
+    }
+    // Compiled code holds this table from now on: load-time code may no longer change it.
+    value.frozen = true;
+    const name = host.constructor.name;
+    if (host.every(item => Object.is(item, 0))) return { text: `new ${name}(${host.length})` };
+    const parts = Array.from(host, item => materialize(item, heap).text);
+    return { text: `new ${name}([${parts.join(', ')}])` };
+  }
+  if (value instanceof JsHost) return { error: value.host instanceof ArrayBuffer ? 'an ArrayBuffer' : 'a host object' };
+  if (value instanceof JsObject && value.codec) {
+    // A TextEncoder, or a TextDecoder with its canonical encoding and options.
+    if (value.codec instanceof TextEncoder) return { text: 'new TextEncoder()' };
+    const { encoding, fatal, ignoreBOM } = value.codec;
+    const options = [fatal && 'fatal: true', ignoreBOM && 'ignoreBOM: true'].filter(Boolean);
+    if (encoding === 'utf-8' && !options.length) return { text: 'new TextDecoder()' };
+    return { text: `new TextDecoder(${JSON.stringify(encoding)}${options.length ? `, { ${options.join(', ')} }` : ''})` };
   }
   if (seen.has(value)) return { error: 'a cyclic object' };
   seen.add(value);

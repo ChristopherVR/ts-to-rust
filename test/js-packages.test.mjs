@@ -690,6 +690,71 @@ test('load-time code outside the evaluated subset fails closed', t => {
   }
 });
 
+// Typed array tables, codecs and feature tests built at load time (the patterns of fflate's
+// initialization) evaluate to what Node builds; a typed array sharing its buffer, and a host
+// function read as a value, are not constants.
+test('typed arrays, ArrayBuffers and text codecs evaluate at load time as in Node', async t => {
+  const { loadPackage } = await import('../src/js-packages.mjs');
+  const { evaluatePackage, materialize } = await import('../src/js-eval.mjs');
+  const ts = (await import('typescript')).default;
+  const { root } = workspace(t, [{ tables: { 'package.json': JSON.stringify({ name: 'tables', main: 'index.js' }), 'index.js': [
+    "'use strict';",
+    'var u8 = Uint8Array, u16 = Uint16Array, i32 = Int32Array;',
+    'var lens = new u8([0, 0, 1, 1, 2, 2, 3, 3]);',
+    'var build = function (eb, start) {',
+    '  var b = new u16(9);',
+    '  for (var i = 0; i < 9; ++i) b[i] = start += 1 << eb[i - 1];',
+    '  var r = new i32(b[8]);',
+    '  for (var i = 1; i < 8; ++i) for (var j = b[i]; j < b[i + 1]; ++j) r[j] = ((j - b[i]) << 5) | i;',
+    '  return { b: b, r: r };',
+    '};',
+    'var _a = build(lens, 2), base = _a.b, reverse = _a.r;',
+    'base[7] = 258;',
+    'var crc = (function () {',
+    '  var t = new Int32Array(16);',
+    '  for (var i = 0; i < 16; ++i) { var c = i, k = 9; while (--k) c = ((c & 1) && -306674912) ^ (c >>> 1); t[i] = c; }',
+    '  return t;',
+    '})();',
+    'var wrap = new u8(4); wrap[0] = 300; wrap[1] = -1; wrap[2] = 1.9; wrap[9] = 5;',
+    'var floats = Float64Array.of(0.1, -0, NaN);',
+    'var window = lens.subarray(2, 4);',
+    'var copy = lens.slice(2, 4);',
+    'var sorted = new u16([3, 1, 2]).sort(function (a, b) { return b - a; });',
+    'var mapped = Uint8Array.from([1, 2, 3], function (x) { return x * 100; });',
+    'var sum = lens.reduce(function (a, b) { return a + b; }, 0);',
+    'var text = String(lens) + typeof u8 + (lens instanceof Uint8Array) + (lens instanceof u16) + lens.BYTES_PER_ELEMENT;',
+    "var te = typeof TextEncoder != 'undefined' && new TextEncoder();",
+    "var td = typeof TextDecoder != 'undefined' && new TextDecoder();",
+    "var strict = new TextDecoder('utf-16le', { fatal: true });",
+    'var tds = 0;',
+    'try { td.decode(new u8(0), { stream: true }); tds = 1; } catch (e) {}',
+    "var encoded = te.encode('h\\u00e9');",
+    'var decoded = td.decode(new u8([104, 195, 169]));',
+    "var mt = typeof queueMicrotask == 'function' ? queueMicrotask : function (fn) { fn(); };",
+    "var holes = ['a', , 'c'];",
+    'module.exports = { base: base, reverse: reverse, crc: crc, wrap: wrap, floats: floats, window: window, copy: copy, sorted: sorted,',
+    '  mapped: mapped, sum: sum, text: text, te: te, td: td, strict: strict, tds: tds, encoded: encoded, decoded: decoded, mt: mt, holes: holes };',
+  ].join('\n') } }]);
+  const pkg = loadPackage('tables', root);
+  const heap = evaluatePackage(pkg, file => ts.createSourceFile(file, readFileSync(file, 'utf8'), ts.ScriptTarget.ES2022, true, ts.ScriptKind.JS));
+  const [state] = heap.modules.values();
+  assert.equal(state.status, 'done', state.failure?.message);
+  const exported = state.module.props.get('exports').value;
+  const real = require(join(root, 'node_modules', 'tables', 'index.js'));
+  const value = key => exported.props.get(key).value;
+  for (const key of ['base', 'reverse', 'crc', 'wrap', 'floats', 'copy', 'sorted', 'mapped', 'sum', 'text', 'tds', 'encoded', 'decoded']) {
+    assert.equal(materialize(value(key), heap).text, materialize(real[key], heap).text, key);
+  }
+  assert.match(materialize(value('base'), heap).text, /^new Uint16Array\(\[3, 4, 5, 7, 9, 13, 17, 258, 33\]\)$/u);
+  assert.equal(materialize(value('te'), heap).text, 'new TextEncoder()');
+  assert.equal(materialize(value('td'), heap).text, 'new TextDecoder()');
+  assert.equal(materialize(value('strict'), heap).text, 'new TextDecoder("utf-16le", { fatal: true })');
+  assert.equal(materialize(value('window'), heap).error, 'a typed array sharing its buffer');
+  assert.equal(value('mt').nodeBuiltin, 'queueMicrotask');
+  assert.deepEqual(value('holes'), real.holes);
+  assert.equal(materialize(value('holes'), heap).error, 'an array with holes');
+});
+
 // The load-time heap of xmldom (exports, prototypes, statics, property attributes and
 // constants) matches what Node builds.
 test('evaluated xmldom initialization matches Node', async () => {
