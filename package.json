@@ -12,7 +12,8 @@
   },
   "scripts": {
     "bundle": "node scripts/bundle-frontend.mjs",
-    "test": "node --test --test-concurrency=1 \"test/*.test.mjs\""
+    "test": "node scripts/test.mjs",
+    "test:changed": "node scripts/test.mjs --changed"
   },
   "dependencies": {
     "typescript": "5.9.3"

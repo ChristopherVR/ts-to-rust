@@ -26,10 +26,20 @@ cargo test --locked
 npm test
 ```
 
-`npm test` runs `node --test --test-concurrency=1 "test/*.test.mjs"`. The tests invoke `rustc` and `clippy-driver`, so a Rust toolchain must be on the `PATH`. Node.js 22.12 or later is needed for the bundled Vite fixture. Set `TS_TO_RUST_TEST_EMITTER` to a prebuilt `ts-to-rust-emit` to skip `cargo run` in each test.
+`npm test` runs every test file, several at once (`scripts/test.mjs`; a third of the CPUs by default, at least two; set `--jobs N` or `TS_TO_RUST_TEST_JOBS`). While working on a change, run only what it can affect:
+
+```sh
+npm run test:changed               # changed since origin/main
+npm run test:changed -- HEAD~3     # changed since another base
+node scripts/test.mjs classes maps # named files
+```
+
+`test:changed` runs the test files changed since the base (committed, uncommitted and new), the test files named after a changed source file (`src/regexp.mjs` selects `test/regexp*.test.mjs`), and a core set that covers the whole pipeline (translator, examples, interop, async, classes, dynamic values, host APIs). CI still runs every file.
+
+Tests that build with Cargo (`test/support/host.mjs`, `test/support/interop.mjs`) use one crate per test process in a shared target directory, so their dependencies build once and the files can run in parallel. The tests invoke `rustc` and `clippy-driver`, so a Rust toolchain must be on the `PATH`. Node.js 22.12 or later is needed for the bundled Vite fixture. Set `TS_TO_RUST_TEST_EMITTER` to a prebuilt `ts-to-rust-emit` to skip `cargo run` in each test.
 
 ::: info Windows
-Load the MSVC environment before running `cargo` or `npm test` (for example, call `vcvars64.bat` from the Visual Studio Build Tools in the same `cmd` session). Without it, linking fails with `LNK1104: cannot open file 'msvcrt.lib'`. If esbuild fails because of the system temporary directory, point `TMP` and `TEMP` at a short local folder.
+Load the MSVC environment before running `cargo` or `npm test` (for example, call `vcvars64.bat` from the Visual Studio Build Tools in the same `cmd` session). Without it, linking fails with `LNK1104: cannot open file 'msvcrt.lib'`. If esbuild fails because of the system temporary directory, point `TMP` and `TEMP` at a short local folder. Every test writes and runs new executables, so excluding that folder and `target` from real-time antivirus scanning (for Microsoft Defender, `Add-MpPreference -ExclusionPath`) makes a run much faster.
 :::
 
 ## What the tests check
