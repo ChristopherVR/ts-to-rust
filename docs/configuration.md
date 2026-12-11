@@ -14,14 +14,14 @@ node bin/ts-to-rust.mjs [--project tsconfig.json] [--emitter path] [--allow-pack
   --input file.ts|file.mts|file.cts --output file.rs
 ```
 
-(`package.json` declares this script as the package's `ts-to-rust` bin; the examples run it with `node`.)
+The synopses on this page run the front end from a checkout (`node bin/ts-to-rust.mjs`); the [installed binary](#the-installed-binary) takes the same arguments as `ts-to-rust ...`.
 
 | Flag | Value | Repeatable | Meaning |
 |---|---|---|---|
 | `--input` | `.ts`, `.mts` or `.cts` file (not `.d.ts`) | no | Required. The entry module. |
 | `--output` | `.rs` file | no | Required. The Rust module to write. Its parent directory must exist. |
 | `--project` | path to `tsconfig.json` | no | Compiler options and module resolution context. Without it, the defaults below apply and bare package imports cannot be resolved through package metadata. |
-| `--emitter` | path to a `ts-to-rust-emit` executable | no | Use a prebuilt native emitter instead of `cargo run`. |
+| `--emitter` | path to a `ts-to-rust-emit` executable | no | Use this native emitter instead of the one built into the installed binary (or, from a checkout, `cargo run`). |
 | `--allow-package` | exact package name | yes | Include an installed package's TypeScript source, resolved under the program's own options. See [Module resolution](modules/resolution.md). |
 | `--package-source` | `NAME=DIR` | yes | Compile a TypeScript package from `DIR` under its own `DIR/tsconfig.json`. `DIR/package.json`'s `name` must be `NAME`; a name may be given once. See [TypeScript packages](modules/typescript-packages.md). |
 | `--compile-package` | exact package name | yes | Compile an untyped CommonJS package from its JavaScript with inferred types. See [JavaScript packages](modules/javascript-packages.md). |
@@ -69,6 +69,28 @@ node bin/ts-to-rust.mjs infer --package name [--from dir] [--report report.json]
 | `--help` | | Print usage. |
 
 The report lists slots the checker leaves `any` and how many inference resolves, slots it types, failure kinds with counts, unsupported top-level statements, unresolved expression kinds, and how many declarations lower and type-check. See [JavaScript packages](modules/javascript-packages.md#checking-and-diagnostics).
+
+## The installed binary
+
+`cargo install ts-to-rust` installs a `ts-to-rust` executable with the emitter linked in and the JavaScript front end (`bin/` and `src/`, bundled into one file) built in. Converting runs that front end with Node.js; generated code needs neither Node.js nor TypeScript.
+
+```text
+ts-to-rust [--project ...] --input file.ts --output file.rs [flags]   convert, as above
+ts-to-rust project ...                                                  audit, as above
+ts-to-rust infer ...                                                    inference coverage, as above
+ts-to-rust emit < module.ir.json > module.rs                            the native emitter alone
+ts-to-rust --version
+```
+
+Each run writes the front end to `front-end-<version>-<hash>.mjs` in a cache directory (once per build; the file is reused while it is unchanged), starts Node.js on it with the given arguments, and serves its emitter requests itself (`ts-to-rust emit`). The front end loads TypeScript from the converted project: from the directory of the first `--project` (or of `--input`, or `--from` for `infer`, or the working directory) upward through `node_modules`, as Node.js resolves any import. The TypeScript version must be 5.9.x, the minor version the compiler is tested with (5.9.3); another version, or none, stops with a message saying what to install.
+
+| Environment variable | Meaning |
+|---|---|
+| `TS_TO_RUST_NODE` | The Node.js executable (default: `node` on the `PATH`). It must be version 22 or newer. |
+| `TS_TO_RUST_TYPESCRIPT` | A `typescript` package directory to use instead of searching from the project, for example a global install (`npm root -g` + `/typescript`). The version check still applies. |
+| `TS_TO_RUST_CACHE_DIR` | Where the front end file is written (default: `%LOCALAPPDATA%\ts-to-rust` on Windows, `~/Library/Caches/ts-to-rust` on macOS, `$XDG_CACHE_HOME/ts-to-rust` or `~/.cache/ts-to-rust` elsewhere). Files of older versions can be deleted at any time. |
+
+Errors of the binary itself (no Node.js, an old Node.js, no TypeScript, an unwritable cache directory) are prefixed with `ts-to-rust:` and exit with status 1; otherwise the exit status is the front end's.
 
 ## `ts-to-rust-emit` (native emitter)
 

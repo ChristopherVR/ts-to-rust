@@ -26,7 +26,7 @@ flowchart LR
 2. **Lower to IR.** `src/transpile.mjs` walks the checked program and lowers every supported construct to a versioned, typed intermediate representation (a JSON document, `version: 1`). Unsupported constructs fail here, at their source position, without generating stubs. Module discovery (`src/modules.mjs`), package resolution (`src/package-resolution.mjs`), regular expressions (`src/regex.mjs`), promises (`src/promises.mjs`) and compile-time evaluation of module data (`src/const-eval.mjs`) are separate modules of the front end.
 3. **Emit Rust.** The IR is piped to the native emitter (`ts-to-rust-emit`, `native/src/`) on standard input. The emitter validates it (version, shape, types; `native/src/ir.rs`, `native/src/types.rs`), computes which functions can fail (`native/src/effects.rs`), and writes Rust source to standard output. The front end writes that to the output file atomically.
 
-The IR is limited to 16 MiB and the emitter to 120 seconds per call. Without `--emitter`, the front end runs the emitter with `cargo run --quiet --locked --bin ts-to-rust-emit` from the repository (target directory `target/`).
+The IR is limited to 16 MiB and the emitter to 120 seconds per call. The [installed binary](configuration.md#the-installed-binary) serves as its own emitter (`ts-to-rust emit`); run from a checkout without `--emitter`, the front end runs the emitter with `cargo run --quiet --locked --bin ts-to-rust-emit` from the repository (target directory `target/`).
 
 ## Embedded runtimes
 

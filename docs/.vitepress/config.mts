@@ -77,6 +77,7 @@ export default defineConfig({
         items: [
           { text: 'Configuration', link: '/configuration' },
           { text: 'Generated code and embedding', link: '/generated-code' },
+          { text: 'Rust library API', link: '/rust-api' },
           { text: 'Native frontend and discovery', link: '/native-frontend' },
           { text: 'Project audit', link: '/project-audit' },
           { text: 'Semantics and limitations', link: '/limitations' },

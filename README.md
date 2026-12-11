@@ -76,16 +76,14 @@ ts-to-rust is in early development. It supports a growing, explicitly documented
 
 ## Quick start
 
-Requires Node.js 22 or newer and Rust (the toolchain in [`rust-toolchain.toml`](rust-toolchain.toml); on Windows, the MSVC build tools). See [Getting started](https://christophervr.github.io/ts-to-rust/getting-started) for details.
+Install the compiler, then convert a file of a project that has TypeScript 5.9 installed (`npm install --save-dev typescript@5.9.3`). Node.js 22 or newer is needed while converting; the generated Rust needs neither Node.js nor TypeScript.
 
 ```sh
-git clone https://github.com/ChristopherVR/ts-to-rust.git
-cd ts-to-rust
-npm ci
-node bin/ts-to-rust.mjs --input example.ts --output example.rs
+cargo install ts-to-rust
+ts-to-rust --input example.ts --output example.rs
 ```
 
-The first run builds the native emitter with Cargo.
+See [Getting started](https://christophervr.github.io/ts-to-rust/getting-started) for details, including running from a clone of this repository.
 
 ## Documentation
 
@@ -94,6 +92,7 @@ The first run builds the native emitter with Cargo.
 - [Language support](https://christophervr.github.io/ts-to-rust/language/) and [Modules and packages](https://christophervr.github.io/ts-to-rust/modules/)
 - [Configuration reference](https://christophervr.github.io/ts-to-rust/configuration): every command and flag
 - [Generated code and embedding](https://christophervr.github.io/ts-to-rust/generated-code): using the output from Rust
+- [Rust library API](https://christophervr.github.io/ts-to-rust/rust-api): the emitter as a library ([docs.rs](https://docs.rs/ts-to-rust))
 - [Semantics and limitations](https://christophervr.github.io/ts-to-rust/limitations): status, differences from Node, what is missing
 - [Contributing and testing](https://christophervr.github.io/ts-to-rust/contributing): tests and CI
 
