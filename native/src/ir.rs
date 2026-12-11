@@ -297,6 +297,8 @@ pub(crate) enum UnionOp {
     Text,
     /// ECMAScript ToBoolean of the held value.
     Truthy,
+    /// ECMAScript ToNumber of the held value (of a union of `f64`, `bool` and `text`).
+    Number,
 }
 
 /// Array methods that take a callback, lowered inline as loops.

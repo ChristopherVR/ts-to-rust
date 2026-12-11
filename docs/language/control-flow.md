@@ -83,9 +83,15 @@ Optional chains (`a?.b.c`, `a?.[i]`, `a?.m()`) test their base once. `String(x)`
 - `symbol.description` (`undefined` without one), `symbol.toString()` and `String(symbol)` (`Symbol(description)`), `symbol.valueOf()`.
 - `Symbol.for(key)` returns one symbol per key for the whole program (its description is the key); `Symbol.keyFor(symbol)` returns the key of a registered symbol and `undefined` for any other.
 - Descriptions and registered keys are kept in tables shared by all threads for the life of the program.
-- `[Symbol.iterator]()` methods of classes make them iterable (see [Generators and iteration](generators.md)).
+- `[Symbol.iterator]()` and `[Symbol.asyncIterator]()` methods of classes make them iterable (see [Generators and iteration](generators.md)).
+- Class members that decide how an instance converts, as in JavaScript (ToPrimitive):
+  - `[Symbol.toPrimitive](hint: string)`, called with `"string"` by `String(x)` and template literals, `"number"` by `Number(x)`, and `"default"` when the instance is an operand of `+` with a string;
+  - otherwise `toString()` and `valueOf()`: `toString()` first for a string, `valueOf()` first for a number or `+`, and Object.prototype's own (`valueOf` returns the object, so it is skipped; `toString` gives `[object Tag]`);
+  - `[Symbol.toStringTag]`, a getter or readonly string field, names the `Tag` (else `Object`).
+  The class (or a base class) must define the member a conversion uses: one only a subclass defines fails at conversion. These must return a string, number or boolean. An instance added to a string needs a pure other operand, because JavaScript evaluates both operands before converting either.
+- `static [Symbol.hasInstance](value)` of a class or a base class decides `x instanceof Class`.
 
-Fail at conversion: well-known symbols other than as a `[Symbol.iterator]` class member name (`Symbol.asyncIterator`, `Symbol.toPrimitive`, `Symbol.toStringTag`, `Symbol.hasInstance` as values or member names; a class member with another computed name fails as "computed member names are unsupported"), symbol-keyed properties of records and classes, symbols as `Map` keys, and symbol-keyed properties of `globalThis` (`globalThis[Symbol.for(key)]`). The checker rejects implicit conversions of a symbol to a string (template literals, `+`), which throw in JavaScript.
+Fail at conversion: well-known symbols as values (`Symbol.iterator` passed around) and other well-known symbols as member names (`Symbol.species`, `Symbol.isConcatSpreadable`, ...); a class member with another computed name fails as "computed member names are unsupported"; symbol-keyed properties of records and classes (`{ [EDGE]: id }`, `type Tagged = Run & { [EDGE]?: string }`), symbols as `Map` keys, and symbol-keyed properties of `globalThis` (`globalThis[Symbol.for(key)]`); conversions of `Error` subclasses through these members. The checker rejects implicit conversions of a symbol to a string (template literals, `+`), which throw in JavaScript.
 
 ## Host feature detection
 

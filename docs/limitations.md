@@ -58,7 +58,7 @@ Unsupported TypeScript fails at conversion; an unsupported type names the part t
 - Class decorators returning a class not written in the decorator, decorators on classes in functions, mixins applied other than in an `extends` clause or a module-level `const` (inside functions, or as values), classes in functions used as values, capturing variables that change, or with static state, subclassing built-ins other than `Error` and `Array` (see [Classes](language/classes.md#decorators)).
 - `Date` local time and string conversions.
 - `Math.cbrt`, `Math.imul`, `Math.fround`, `Math.clz32`.
-- Well-known symbols other than `[Symbol.iterator]()` methods (`Symbol.toPrimitive`, `Symbol.toStringTag`, `Symbol.hasInstance`, `Symbol.asyncIterator`) and symbol-keyed properties.
+- Symbol-keyed properties of records and classes, and well-known symbols other than `iterator`, `asyncIterator`, `toPrimitive`, `toStringTag` and `hasInstance` class members.
 - JavaScript packages beyond the patterns the [JavaScript lane](modules/javascript-packages.md) handles (`@xmldom/xmldom`'s `DOMParser` does not compile yet; it runs through interop mode).
 - DOM and Node APIs and I/O (`fetch`, `fs`, workers, `DecompressionStream`/`CompressionStream`, `crypto.subtle`, streams): these need a host platform layer, which is a later milestone.
 

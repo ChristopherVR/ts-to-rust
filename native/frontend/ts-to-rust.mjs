@@ -16938,6 +16938,13 @@ var WEAK_TYPES = /* @__PURE__ */ new Map([
 var weakOf = (type) => /^(weakmap|weakset|weakref|finreg)<(.*)>$/u.exec(type ?? "")?.slice(1);
 var ITERATOR_KEY = "@@iterator";
 var ASYNC_ITERATOR_KEY = "@@asyncIterator";
+var WELL_KNOWN_KEYS = /* @__PURE__ */ new Map([
+  ["iterator", ITERATOR_KEY],
+  ["asyncIterator", ASYNC_ITERATOR_KEY],
+  ["toPrimitive", "@@toPrimitive"],
+  ["toStringTag", "@@toStringTag"],
+  ["hasInstance", "@@hasInstance"]
+]);
 var typedOf = (type) => /^typed<(u8|i8|u16|i16|u32|i32|f32|f64|view)>$/u.exec(type ?? "")?.[1];
 var TYPED_ARRAYS = /* @__PURE__ */ new Map([
   ["Uint8Array", "u8"],
@@ -20210,6 +20217,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
         operator = operator === K16.EqualsEqualsToken ? K16.EqualsEqualsEqualsToken : K16.ExclamationEqualsEqualsToken;
       }
       if (operator === K16.PlusToken && (left.type === "text" || right.type === "text")) {
+        if (classOf(left.type) && !isPure(node.right)) fail2(node.right, "an object added to a string needs a pure right operand");
         return { type: "text", ir: { kind: "textconcat", left: toText(left, node.left), right: toText(right, node.right) } };
       }
       if (left.type === "bigint" || right.type === "bigint") {
@@ -20458,6 +20466,8 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
           if (value.type === "bool") {
             return { type: "f64", ir: { kind: "conditional", test: value.ir, yes: numberIr("f64", "1"), no: numberIr("f64", "0") } };
           }
+          const primitive = objectPrimitive(value, node.arguments[0], "number");
+          if (primitive) return primitiveNumber(primitive, node);
         }
       }
       if (typescript_default.isPropertyAccessExpression(target) && !q(target) && target.name.text === "decode") {
@@ -23563,7 +23573,72 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       const word = value.type === "nullunit" || value.null ? "null" : "undefined";
       return { kind: "textliteral", units: Array.from(word, (char) => char.charCodeAt(0)) };
     }
+    const hint = typescript_default.isBinaryExpression(node.parent) && [K16.PlusToken, K16.PlusEqualsToken].includes(node.parent.operatorToken.kind) ? "default" : "string";
+    const primitive = objectPrimitive(value, node, hint);
+    if (primitive) return toText(primitive, node);
     fail2(node, "only strings, numbers and booleans convert to strings here");
+  }
+  function objectPrimitive(value, node, hint) {
+    if (!classOf(value.type)) return void 0;
+    const info = classInstance(checker.getNonNullableType(typeAt(node)));
+    if (!info || errorRoot && extendsClass(info, errorRoot)) return void 0;
+    const label = (key) => key.startsWith("@@") ? `[Symbol.${key.slice(2)}]` : key + "()";
+    const member = (key) => {
+      for (let current = info; current; current = current.base) {
+        if (current.members.has(key)) return current.members.get(key);
+      }
+      if (classList.some((other) => other !== info && extendsClass(other, info) && other.members.get(key)?.class === other)) {
+        fail2(node, `converting this ${info.name} to a primitive needs ${label(key)} on ${info.name} or a base class (a subclass defines it)`);
+      }
+      return void 0;
+    };
+    const call = (found, args) => {
+      if (found.kind !== "method") fail2(node, `${label(found.key)} must be a method to convert an object`);
+      const fn = dispatch(found, "method");
+      if (fn.params.length !== args.length) fail2(found.decl, `${label(found.key)} must take ${args.length} parameter${args.length === 1 ? "" : "s"}`);
+      if (!["text", "f64", "bool"].includes(fn.result) && !unionOf(fn.result)) {
+        fail2(found.decl, `${label(found.key)} must return a string, number or boolean to convert an object`);
+      }
+      return { type: fn.result, ir: { kind: "call", name: fn.name, args: [value.ir, ...args] } };
+    };
+    const text = (words) => ({ kind: "textliteral", units: Array.from(words, (char) => char.charCodeAt(0)) });
+    const toPrimitive = member("@@toPrimitive");
+    if (toPrimitive) {
+      const fn = toPrimitive.kind === "method" && dispatch(toPrimitive, "method");
+      if (fn && fn.params[0] !== "text") fail2(toPrimitive.decl, "[Symbol.toPrimitive] must take the hint as a string");
+      return call(toPrimitive, [text(hint)]);
+    }
+    const order = hint === "string" ? ["toString", "valueOf"] : ["valueOf", "toString"];
+    for (const key of order) {
+      const found = member(key);
+      if (found) return call(found, []);
+      if (key === "toString") break;
+    }
+    const tag = member("@@toStringTag");
+    let tagText = text("Object");
+    if (tag?.kind === "accessor") {
+      if (!tag.get) fail2(node, "[Symbol.toStringTag] needs a getter");
+      const fn = dispatch(tag, "get");
+      if (fn.result !== "text") fail2(tag.get, "[Symbol.toStringTag] must be a string");
+      tagText = { kind: "call", name: fn.name, args: [value.ir] };
+    } else if (tag?.kind === "field") {
+      if (tag.type !== "text") fail2(tag.decl, "[Symbol.toStringTag] must be a string");
+      tagText = { kind: "load", target: { kind: "field", object: value.ir, field: tag.ir } };
+    }
+    return { type: "text", ir: {
+      kind: "textconcat",
+      left: { kind: "textconcat", left: text("[object "), right: tagText },
+      right: text("]")
+    } };
+  }
+  function primitiveNumber(primitive, node) {
+    if (primitive.type === "f64") return primitive;
+    if (primitive.type === "text") return { type: "f64", ir: { kind: "textop", op: "tonumber", input: primitive.ir, args: [] } };
+    if (primitive.type === "bool") {
+      return { type: "f64", ir: { kind: "conditional", test: primitive.ir, yes: numberIr("f64", "1"), no: numberIr("f64", "0") } };
+    }
+    if (unionOf(primitive.type)) return { type: "f64", ir: { kind: "union", op: "number", value: primitive.ir, type: "f64" } };
+    fail2(node, "converting this object to a number needs its conversion to return a number, string or boolean");
   }
   const TRUE = { kind: "literal", type: "bool", value: "true" };
   const FALSE = { kind: "literal", type: "bool", value: "false" };
@@ -26717,7 +26792,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     const kinds = /* @__PURE__ */ new Map();
     for (const member of info.node.members) {
       if (typescript_default.isSemicolonClassElement(member) || typescript_default.isConstructorDeclaration(member)) continue;
-      if (info.template && isStaticMember(member) || info.staticsOf && !isStaticMember(member)) continue;
+      if (info.template && isStaticMember2(member) || info.staticsOf && !isStaticMember2(member)) continue;
       if (typescript_default.isIndexSignatureDeclaration(member)) {
         indexStorage(info, member);
         continue;
@@ -26736,13 +26811,26 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
         if (modifier.kind === K16.DeclareKeyword) fail2(modifier, "`declare` fields are unsupported");
       }
       const name = member.name;
-      const iteratorKey = name && typescript_default.isComputedPropertyName(name) && typescript_default.isPropertyAccessExpression(name.expression) && typescript_default.isIdentifier(name.expression.expression) && name.expression.expression.text === "Symbol" && ["iterator", "asyncIterator"].includes(name.expression.name.text) && builtin(name.expression.expression) && name.expression.name.text;
-      if (iteratorKey && !(typescript_default.isMethodDeclaration(member) && !member.modifiers?.some((modifier) => modifier.kind === K16.StaticKeyword))) {
+      const wellKnown = name && typescript_default.isComputedPropertyName(name) && typescript_default.isPropertyAccessExpression(name.expression) && typescript_default.isIdentifier(name.expression.expression) && name.expression.expression.text === "Symbol" && builtin(name.expression.expression) && name.expression.name.text;
+      const iteratorKey = ["iterator", "asyncIterator"].includes(wellKnown) && wellKnown;
+      const isStaticMember2 = Boolean(member.modifiers?.some((modifier) => modifier.kind === K16.StaticKeyword));
+      if (iteratorKey && !(typescript_default.isMethodDeclaration(member) && !isStaticMember2)) {
         fail2(member, "[Symbol.iterator] must be an instance method");
       }
-      if (!name || typescript_default.isComputedPropertyName(name) && !iteratorKey) fail2(member, "computed member names are unsupported");
-      if (!iteratorKey && !typescript_default.isIdentifier(name) && !typescript_default.isPrivateIdentifier(name)) fail2(name, "member names must be identifiers or #private names");
-      const key = iteratorKey === "iterator" ? ITERATOR_KEY : iteratorKey ? ASYNC_ITERATOR_KEY : name.text;
+      if (wellKnown === "toPrimitive" && !(typescript_default.isMethodDeclaration(member) && !isStaticMember2)) {
+        fail2(member, "[Symbol.toPrimitive] must be an instance method");
+      }
+      if (wellKnown === "hasInstance" && !(typescript_default.isMethodDeclaration(member) && isStaticMember2)) {
+        fail2(member, "[Symbol.hasInstance] must be a static method");
+      }
+      if (wellKnown === "toStringTag" && (isStaticMember2 || !(typescript_default.isGetAccessorDeclaration(member) || typescript_default.isPropertyDeclaration(member) && member.modifiers?.some((modifier) => modifier.kind === K16.ReadonlyKeyword)))) {
+        fail2(member, "[Symbol.toStringTag] must be an instance getter or readonly field");
+      }
+      const symbolKey = WELL_KNOWN_KEYS.get(wellKnown);
+      if (wellKnown && !symbolKey) fail2(member, `the well-known symbol Symbol.${wellKnown} is unsupported as a member name`);
+      if (!name || typescript_default.isComputedPropertyName(name) && !symbolKey) fail2(member, "computed member names are unsupported");
+      if (!symbolKey && !typescript_default.isIdentifier(name) && !typescript_default.isPrivateIdentifier(name)) fail2(name, "member names must be identifiers or #private names");
+      const key = symbolKey ?? name.text;
       const isStatic = Boolean(member.modifiers?.some((modifier) => modifier.kind === K16.StaticKeyword));
       const isAbstract = Boolean(member.modifiers?.some((modifier) => modifier.kind === K16.AbstractKeyword));
       const slot = (isStatic ? "static " : "") + key;
@@ -26768,7 +26856,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       }
       if (typescript_default.isPropertyDeclaration(member)) {
         if (member.questionToken && member.exclamationToken) fail2(member, "unsupported field declaration");
-        const symbol = checker.getSymbolAtLocation(name);
+        const symbol = typescript_default.isComputedPropertyName(name) ? member.symbol : checker.getSymbolAtLocation(name);
         const declared = checker.getTypeOfSymbol(symbol);
         let type = ownedType(declared);
         if (type && member.questionToken && !definedOf(type)) type = optionalOf(type);
@@ -27271,6 +27359,14 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     let info = (typescript_default.isIdentifier(right) || typescript_default.isPropertyAccessExpression(right)) && classBySymbol.get(targetSymbol(right));
     if (!info && typescript_default.isIdentifier(right) && right.text === "Error" && builtin(right) && errorRoot) info = errorRoot;
     if (!info) fail2(node.right, "instanceof requires a class declared in the compiled modules");
+    let hasInstance;
+    for (let current = info; current && !hasInstance; current = current.base) hasInstance = current.statics.get("@@hasInstance");
+    if (hasInstance) {
+      const fn = hasInstance.binding;
+      if (fn.params.length !== 1 || fn.result !== "bool") fail2(hasInstance.decl, "[Symbol.hasInstance] must take one value and return a boolean");
+      const value2 = expression(node.left, locals);
+      return { type: "bool", ir: { kind: "call", name: fn.name, args: [coerce(value2, fn.params[0], node.left)] } };
+    }
     const value = expression(node.left, locals);
     const unionHandle = unionObject(definedOf(value.type) ?? value.type);
     if (unionHandle && !nullishOf(value.type)) {

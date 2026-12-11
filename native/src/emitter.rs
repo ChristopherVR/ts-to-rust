@@ -4604,6 +4604,23 @@ impl<'m> Emitter<'m> {
                 });
                 (Scalar::Text, format!("match {subject} {{ {arms} }}"))
             }
+            UnionOp::Number => {
+                if union_type.union_array().is_some() {
+                    return invalid(format!("{union_type} has no number conversion"));
+                }
+                if members.contains(&Scalar::Text) {
+                    self.require_helpers(&["to_number", "text_space"]);
+                }
+                let module = self.text_module().to_owned();
+                let arms = arms(&|member, name| match member {
+                    Scalar::F64 => take(name, member),
+                    Scalar::Bool => {
+                        format!("if {} {{ 1.0_f64 }} else {{ 0.0_f64 }}", take(name, member))
+                    }
+                    _ => format!("self::{module}::to_number({name}.as_slice())"),
+                });
+                (Scalar::F64, format!("match {subject} {{ {arms} }}"))
+            }
             UnionOp::Truthy => {
                 if members.contains(&Scalar::F64) {
                     self.require_helpers(&["truthy"]);

@@ -98,6 +98,9 @@ const weakOf = type => /^(weakmap|weakset|weakref|finreg)<(.*)>$/u.exec(type ?? 
 // The key of a class's `[Symbol.iterator]()` method among its members.
 const ITERATOR_KEY = '@@iterator';
 const ASYNC_ITERATOR_KEY = '@@asyncIterator';
+// Class member keys of the well-known symbols a class may define.
+const WELL_KNOWN_KEYS = new Map([['iterator', ITERATOR_KEY], ['asyncIterator', ASYNC_ITERATOR_KEY],
+  ['toPrimitive', '@@toPrimitive'], ['toStringTag', '@@toStringTag'], ['hasInstance', '@@hasInstance']]);
 // `typed<u8>`, `typed<i8>`, `typed<u16>`, `typed<i16>`, `typed<u32>`, `typed<i32>`: owned typed arrays (a Rust `Vec`); `typed<view>`: the
 // owned bytes of a DataView over its own whole buffer. A borrowed Uint8Array is `bytes`.
 const typedOf = type => /^typed<(u8|i8|u16|i16|u32|i32|f32|f64|view)>$/u.exec(type ?? '')?.[1];
@@ -3920,6 +3923,8 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
         operator = operator === K.EqualsEqualsToken ? K.EqualsEqualsEqualsToken : K.ExclamationEqualsEqualsToken;
       }
       if (operator === K.PlusToken && (left.type === 'text' || right.type === 'text')) {
+        // JavaScript evaluates both operands before converting either; the left one converts first.
+        if (classOf(left.type) && !isPure(node.right)) fail(node.right, 'an object added to a string needs a pure right operand');
         return { type: 'text', ir: { kind: 'textconcat', left: toText(left, node.left), right: toText(right, node.right) } };
       }
       if (left.type === 'bigint' || right.type === 'bigint') {
@@ -4190,6 +4195,8 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
           if (value.type === 'bool') {
             return { type: 'f64', ir: { kind: 'conditional', test: value.ir, yes: numberIr('f64', '1'), no: numberIr('f64', '0') } };
           }
+          const primitive = objectPrimitive(value, node.arguments[0], 'number');
+          if (primitive) return primitiveNumber(primitive, node);
         }
       }
       if (ts.isPropertyAccessExpression(target) && !q(target) && target.name.text === 'decode') {
@@ -7677,7 +7684,81 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       const word = value.type === 'nullunit' || value.null ? 'null' : 'undefined';
       return { kind: 'textliteral', units: Array.from(word, char => char.charCodeAt(0)) };
     }
+    // A class instance: ToPrimitive with hint "string", or "default" as an operand of `+`.
+    const hint = ts.isBinaryExpression(node.parent) && [K.PlusToken, K.PlusEqualsToken].includes(node.parent.operatorToken.kind)
+      ? 'default' : 'string';
+    const primitive = objectPrimitive(value, node, hint);
+    if (primitive) return toText(primitive, node);
     fail(node, 'only strings, numbers and booleans convert to strings here');
+  }
+
+  // ToPrimitive(object, hint) of a class instance (not an Error): its `[Symbol.toPrimitive](hint)`,
+  // else OrdinaryToPrimitive: `toString()` then `valueOf()` for "string", the other way round
+  // otherwise, where Object.prototype's `valueOf` returns the object (so it is skipped) and its
+  // `toString` gives `[object Tag]` (`Tag` from `[Symbol.toStringTag]`, else `Object`). Each path
+  // makes one call the class decides statically; a member only a subclass defines fails.
+  // Undefined for other values.
+  function objectPrimitive(value, node, hint) {
+    if (!classOf(value.type)) return undefined;
+    const info = classInstance(checker.getNonNullableType(typeAt(node)));
+    if (!info || errorRoot && extendsClass(info, errorRoot)) return undefined;
+    const label = key => key.startsWith('@@') ? `[Symbol.${key.slice(2)}]` : key + '()';
+    const member = key => {
+      for (let current = info; current; current = current.base) {
+        if (current.members.has(key)) return current.members.get(key);
+      }
+      if (classList.some(other => other !== info && extendsClass(other, info) && other.members.get(key)?.class === other)) {
+        fail(node, `converting this ${info.name} to a primitive needs ${label(key)} on ${info.name} or a base class (a subclass defines it)`);
+      }
+      return undefined;
+    };
+    const call = (found, args) => {
+      if (found.kind !== 'method') fail(node, `${label(found.key)} must be a method to convert an object`);
+      const fn = dispatch(found, 'method');
+      if (fn.params.length !== args.length) fail(found.decl, `${label(found.key)} must take ${args.length} parameter${args.length === 1 ? '' : 's'}`);
+      if (!['text', 'f64', 'bool'].includes(fn.result) && !unionOf(fn.result)) {
+        fail(found.decl, `${label(found.key)} must return a string, number or boolean to convert an object`);
+      }
+      return { type: fn.result, ir: { kind: 'call', name: fn.name, args: [value.ir, ...args] } };
+    };
+    const text = words => ({ kind: 'textliteral', units: Array.from(words, char => char.charCodeAt(0)) });
+    const toPrimitive = member('@@toPrimitive');
+    if (toPrimitive) {
+      const fn = toPrimitive.kind === 'method' && dispatch(toPrimitive, 'method');
+      if (fn && fn.params[0] !== 'text') fail(toPrimitive.decl, '[Symbol.toPrimitive] must take the hint as a string');
+      return call(toPrimitive, [text(hint)]);
+    }
+    const order = hint === 'string' ? ['toString', 'valueOf'] : ['valueOf', 'toString'];
+    for (const key of order) {
+      const found = member(key);
+      if (found) return call(found, []);
+      // Object.prototype.toString: a string, so `valueOf` is never reached after it.
+      if (key === 'toString') break;
+    }
+    const tag = member('@@toStringTag');
+    let tagText = text('Object');
+    if (tag?.kind === 'accessor') {
+      if (!tag.get) fail(node, '[Symbol.toStringTag] needs a getter');
+      const fn = dispatch(tag, 'get');
+      if (fn.result !== 'text') fail(tag.get, '[Symbol.toStringTag] must be a string');
+      tagText = { kind: 'call', name: fn.name, args: [value.ir] };
+    } else if (tag?.kind === 'field') {
+      if (tag.type !== 'text') fail(tag.decl, '[Symbol.toStringTag] must be a string');
+      tagText = { kind: 'load', target: { kind: 'field', object: value.ir, field: tag.ir } };
+    }
+    return { type: 'text', ir: { kind: 'textconcat', left: { kind: 'textconcat', left: text('[object '), right: tagText },
+      right: text(']') } };
+  }
+
+  // ToNumber of a value converted to a primitive (a number, string or boolean).
+  function primitiveNumber(primitive, node) {
+    if (primitive.type === 'f64') return primitive;
+    if (primitive.type === 'text') return { type: 'f64', ir: { kind: 'textop', op: 'tonumber', input: primitive.ir, args: [] } };
+    if (primitive.type === 'bool') {
+      return { type: 'f64', ir: { kind: 'conditional', test: primitive.ir, yes: numberIr('f64', '1'), no: numberIr('f64', '0') } };
+    }
+    if (unionOf(primitive.type)) return { type: 'f64', ir: { kind: 'union', op: 'number', value: primitive.ir, type: 'f64' } };
+    fail(node, 'converting this object to a number needs its conversion to return a number, string or boolean');
   }
 
   // A value tested only for truthiness: ECMAScript ToBoolean of numbers, strings and optional
@@ -11217,16 +11298,31 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       const name = member.name;
       // `[Symbol.iterator]()`: the method for...of, spread and iterable parameters call.
       // `[Symbol.asyncIterator]()`: the method for await calls.
-      const iteratorKey = name && ts.isComputedPropertyName(name) && ts.isPropertyAccessExpression(name.expression)
+      // `[Symbol.toPrimitive](hint)` and `[Symbol.toStringTag]` (a getter or readonly field): how
+      // an instance converts to a primitive. `static [Symbol.hasInstance](value)`: instanceof.
+      const wellKnown = name && ts.isComputedPropertyName(name) && ts.isPropertyAccessExpression(name.expression)
         && ts.isIdentifier(name.expression.expression) && name.expression.expression.text === 'Symbol'
-        && ['iterator', 'asyncIterator'].includes(name.expression.name.text) && builtin(name.expression.expression)
-        && name.expression.name.text;
-      if (iteratorKey && !(ts.isMethodDeclaration(member) && !member.modifiers?.some(modifier => modifier.kind === K.StaticKeyword))) {
+        && builtin(name.expression.expression) && name.expression.name.text;
+      const iteratorKey = ['iterator', 'asyncIterator'].includes(wellKnown) && wellKnown;
+      const isStaticMember = Boolean(member.modifiers?.some(modifier => modifier.kind === K.StaticKeyword));
+      if (iteratorKey && !(ts.isMethodDeclaration(member) && !isStaticMember)) {
         fail(member, '[Symbol.iterator] must be an instance method');
       }
-      if (!name || ts.isComputedPropertyName(name) && !iteratorKey) fail(member, 'computed member names are unsupported');
-      if (!iteratorKey && !ts.isIdentifier(name) && !ts.isPrivateIdentifier(name)) fail(name, 'member names must be identifiers or #private names');
-      const key = iteratorKey === 'iterator' ? ITERATOR_KEY : iteratorKey ? ASYNC_ITERATOR_KEY : name.text;
+      if (wellKnown === 'toPrimitive' && !(ts.isMethodDeclaration(member) && !isStaticMember)) {
+        fail(member, '[Symbol.toPrimitive] must be an instance method');
+      }
+      if (wellKnown === 'hasInstance' && !(ts.isMethodDeclaration(member) && isStaticMember)) {
+        fail(member, '[Symbol.hasInstance] must be a static method');
+      }
+      if (wellKnown === 'toStringTag' && (isStaticMember || !(ts.isGetAccessorDeclaration(member) || ts.isPropertyDeclaration(member)
+          && member.modifiers?.some(modifier => modifier.kind === K.ReadonlyKeyword)))) {
+        fail(member, '[Symbol.toStringTag] must be an instance getter or readonly field');
+      }
+      const symbolKey = WELL_KNOWN_KEYS.get(wellKnown);
+      if (wellKnown && !symbolKey) fail(member, `the well-known symbol Symbol.${wellKnown} is unsupported as a member name`);
+      if (!name || ts.isComputedPropertyName(name) && !symbolKey) fail(member, 'computed member names are unsupported');
+      if (!symbolKey && !ts.isIdentifier(name) && !ts.isPrivateIdentifier(name)) fail(name, 'member names must be identifiers or #private names');
+      const key = symbolKey ?? name.text;
       const isStatic = Boolean(member.modifiers?.some(modifier => modifier.kind === K.StaticKeyword));
       const isAbstract = Boolean(member.modifiers?.some(modifier => modifier.kind === K.AbstractKeyword));
       const slot = (isStatic ? 'static ' : '') + key;
@@ -11255,7 +11351,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       }
       if (ts.isPropertyDeclaration(member)) {
         if (member.questionToken && member.exclamationToken) fail(member, 'unsupported field declaration');
-        const symbol = checker.getSymbolAtLocation(name);
+        const symbol = ts.isComputedPropertyName(name) ? member.symbol : checker.getSymbolAtLocation(name);
         const declared = checker.getTypeOfSymbol(symbol);
         let type = ownedType(declared);
         if (type && member.questionToken && !definedOf(type)) type = optionalOf(type);
@@ -11757,6 +11853,15 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     let info = (ts.isIdentifier(right) || ts.isPropertyAccessExpression(right)) && classBySymbol.get(targetSymbol(right));
     if (!info && ts.isIdentifier(right) && right.text === 'Error' && builtin(right) && errorRoot) info = errorRoot;
     if (!info) fail(node.right, 'instanceof requires a class declared in the compiled modules');
+    // `static [Symbol.hasInstance](value)` of the class or a base class decides instanceof.
+    let hasInstance;
+    for (let current = info; current && !hasInstance; current = current.base) hasInstance = current.statics.get('@@hasInstance');
+    if (hasInstance) {
+      const fn = hasInstance.binding;
+      if (fn.params.length !== 1 || fn.result !== 'bool') fail(hasInstance.decl, '[Symbol.hasInstance] must take one value and return a boolean');
+      const value = expression(node.left, locals);
+      return { type: 'bool', ir: { kind: 'call', name: fn.name, args: [coerce(value, fn.params[0], node.left)] } };
+    }
     const value = expression(node.left, locals);
     const unionHandle = unionObject(definedOf(value.type) ?? value.type);
     if (unionHandle && !nullishOf(value.type)) {
