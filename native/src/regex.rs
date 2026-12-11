@@ -81,6 +81,9 @@ pub mod __tsr_regex {
     type Continuation<'k, 'a> = dyn FnMut(&mut Matcher<'a>, usize, &mut Captures) -> bool + 'k;
 
     fn contains(set: &[(u32, u32)], value: u32) -> bool {
+        if set.len() <= 4 {
+            return set.iter().any(|&(low, high)| low <= value && value <= high);
+        }
         set.binary_search_by(|&(low, high)| {
             if high < value {
                 ::core::cmp::Ordering::Less
@@ -137,6 +140,23 @@ pub mod __tsr_regex {
     impl<'a> Matcher<'a> {
         fn read(&self, pos: usize, forward: bool) -> Option<(u32, usize)> {
             read(self.re.unicode, self.input, pos, forward)
+        }
+
+        /// False when `node` certainly fails at `pos`: it must consume a first character
+        /// that is not there.
+        fn can_start(&self, node: &Node, pos: usize, forward: bool) -> bool {
+            match node {
+                Node::Set(set) => {
+                    matches!(self.read(pos, forward), Some((value, _)) if contains(set, value))
+                }
+                Node::Seq(items) => match if forward { items.first() } else { items.last() } {
+                    Some(item) => self.can_start(item, pos, forward),
+                    None => true,
+                },
+                Node::Group(_, body) => self.can_start(body, pos, forward),
+                Node::Repeat { min, body, .. } if *min > 0 => self.can_start(body, pos, forward),
+                _ => true,
+            }
         }
 
         /// Match `node` at `pos`, then the continuation; on failure the captures are restored.
@@ -300,6 +320,26 @@ pub mod __tsr_regex {
             caps: &mut Captures,
             k: &mut Continuation<'_, 'a>,
         ) -> bool {
+            // Single characters at the front consume without a continuation of their own.
+            let mut items = items;
+            let mut pos = pos;
+            loop {
+                let next = if forward { items.first() } else { items.last() };
+                let Some(Node::Set(set)) = next else {
+                    break;
+                };
+                match self.read(pos, forward) {
+                    Some((value, width)) if contains(set, value) => {
+                        pos = if forward { pos + width } else { pos - width };
+                    }
+                    _ => return false,
+                }
+                items = if forward {
+                    &items[1..]
+                } else {
+                    &items[..items.len() - 1]
+                };
+            }
             // Lookbehind evaluates a sequence right to left.
             let next = if forward { items.first() } else { items.last() };
             let Some(next) = next else {
@@ -310,6 +350,9 @@ pub mod __tsr_regex {
             } else {
                 &items[..items.len() - 1]
             };
+            if rest.is_empty() {
+                return self.node(next, pos, forward, caps, k);
+            }
             self.node(next, pos, forward, caps, &mut |m, p, caps| m.seq(rest, p, forward, caps, k))
         }
 
@@ -333,6 +376,33 @@ pub mod __tsr_regex {
                 }
                 _ => None,
             };
+            if greedy && !self.re.unicode {
+                // Every character is one code unit wide: the run's ends are `pos ± count`.
+                let input = self.input;
+                let inside = |unit: &u16| contains(set, u32::from(*unit));
+                let run = if forward {
+                    let window = &input[pos..];
+                    let limit = max.min(window.len());
+                    window[..limit]
+                        .iter()
+                        .position(|unit| !inside(unit))
+                        .unwrap_or(limit)
+                } else {
+                    let window = &input[..pos];
+                    let limit = max.min(window.len());
+                    window[window.len() - limit..]
+                        .iter()
+                        .rev()
+                        .position(|unit| !inside(unit))
+                        .unwrap_or(limit)
+                };
+                if run < min {
+                    return false;
+                }
+                return (min..=run)
+                    .rev()
+                    .any(|count| k(self, if forward { pos + count } else { pos - count }, caps));
+            }
             if greedy {
                 let mut ends = vec![pos];
                 while ends.len() - 1 < max {
@@ -384,6 +454,10 @@ pub mod __tsr_regex {
             k: &mut Continuation<'_, 'a>,
         ) -> bool {
             if max == 0 {
+                return k(self, pos, caps);
+            }
+            // An optional iteration that cannot start here is skipped without trying it.
+            if min == 0 && !self.can_start(repeat.body, pos, forward) {
                 return k(self, pos, caps);
             }
             if min > 0 {
@@ -445,17 +519,149 @@ pub mod __tsr_regex {
 
     /// Match exactly at `start`.
     pub fn match_at(re: &Regex, input: &[u16], start: usize) -> Option<Captures> {
-        let mut matcher = Matcher { re, input };
         let mut caps: Captures = vec![None; re.groups + 1];
+        match_into(re, input, start, &mut caps).then_some(caps)
+    }
+
+    /// Match exactly at `start` into `caps`, a buffer reused between attempts.
+    fn match_into(re: &Regex, input: &[u16], start: usize, caps: &mut Captures) -> bool {
+        caps.fill(None);
+        let mut matcher = Matcher { re, input };
         let mut end = None;
-        if matcher.node(&re.node, start, true, &mut caps, &mut |_, pos, _| {
+        if matcher.node(&re.node, start, true, caps, &mut |_, pos, _| {
             end = Some(pos);
             true
         }) {
             caps[0] = Some((start, end.expect("a successful match records its end")));
-            Some(caps)
+            true
         } else {
-            None
+            false
+        }
+    }
+
+    /// The characters that can start a match, when no match can be empty: a position whose
+    /// character cannot start one is skipped without running the matcher. ASCII characters
+    /// are looked up in a bitmap; others in the regex's first character sets.
+    pub struct First {
+        ascii: u128,
+        /// Some first set holds a character beyond ASCII.
+        wide: bool,
+    }
+
+    impl First {
+        /// None when a match can be empty or its first character cannot be known.
+        pub fn of(re: &Regex) -> Option<First> {
+            let mut first = First {
+                ascii: 0,
+                wide: false,
+            };
+            let empty = first_sets(&re.node, &mut |set| {
+                for &(low, high) in set {
+                    for unit in low..=high.min(127) {
+                        first.ascii |= 1 << unit;
+                    }
+                    first.wide |= high > 127;
+                }
+            });
+            match empty {
+                Some(false) => Some(first),
+                _ => None,
+            }
+        }
+
+        /// Whether a match can start at `index`.
+        fn admits(&self, re: &Regex, input: &[u16], index: usize) -> bool {
+            let Some(&unit) = input.get(index) else {
+                return false;
+            };
+            if unit < 128 {
+                return self.ascii & (1 << unit) != 0;
+            }
+            if !self.wide {
+                return false;
+            }
+            let Some((value, _)) = read(re.unicode, input, index, true) else {
+                return false;
+            };
+            let mut found = false;
+            first_sets(&re.node, &mut |set| found |= contains(set, value));
+            found
+        }
+
+        /// The first position at or after `index` that a search stepping from `index`
+        /// visits and where a match can start (`input.len() + 1` when there is none). A
+        /// unicode search steps over surrogate pairs, so it never visits the second half of
+        /// one it passed.
+        fn skip(&self, re: &Regex, input: &[u16], mut index: usize) -> usize {
+            loop {
+                let next = self.next(re, input, index);
+                if re.unicode
+                    && next > index
+                    && next < input.len()
+                    && is_trail(input[next])
+                    && is_lead(input[next - 1])
+                {
+                    index = next + 1;
+                    continue;
+                }
+                return next;
+            }
+        }
+
+        /// The first position at or after `index` where a match can start (`input.len() + 1`
+        /// when there is none).
+        fn next(&self, re: &Regex, input: &[u16], mut index: usize) -> usize {
+            while index < input.len() {
+                let unit = input[index];
+                if unit < 128 {
+                    if self.ascii & (1 << unit) != 0 {
+                        return index;
+                    }
+                } else if self.wide && self.admits(re, input, index) {
+                    return index;
+                }
+                index += 1;
+            }
+            input.len() + 1
+        }
+    }
+
+    /// Calls `found` with the sets holding the first character `node` consumes. Returns
+    /// whether `node` can also consume nothing (then what follows it supplies the first
+    /// character), or None when the first character cannot be known (a back reference).
+    fn first_sets<'n>(node: &'n Node, found: &mut dyn FnMut(&'n [(u32, u32)])) -> Option<bool> {
+        match node {
+            Node::Set(set) => {
+                found(set);
+                Some(false)
+            }
+            Node::Seq(items) => {
+                for item in items {
+                    if !first_sets(item, found)? {
+                        return Some(false);
+                    }
+                }
+                Some(true)
+            }
+            Node::Alt(items) => {
+                let mut empty = false;
+                for item in items {
+                    empty |= first_sets(item, found)?;
+                }
+                Some(empty)
+            }
+            Node::Group(_, body) => first_sets(body, found),
+            Node::Repeat { min, max, body, .. } => {
+                if *max == 0 {
+                    return Some(true);
+                }
+                Some(first_sets(body, found)? || *min == 0)
+            }
+            // Assertions consume nothing.
+            Node::LineStart(_) | Node::LineEnd(_) | Node::WordBoundary { .. } | Node::Look { .. } => {
+                Some(true)
+            }
+            Node::BackReference { .. } => None,
         }
     }
 
@@ -470,17 +676,39 @@ pub mod __tsr_regex {
 
     /// The first match at or after `last_index` (only at it when sticky).
     pub fn exec_from(re: &Regex, input: &[u16], last_index: usize) -> Option<Captures> {
+        let mut caps: Captures = vec![None; re.groups + 1];
+        exec_into(re, First::of(re).as_ref(), input, last_index, &mut caps).then_some(caps)
+    }
+
+    /// `exec_from` into `caps`, a buffer reused between searches, with the regex's `First`.
+    fn exec_into(
+        re: &Regex,
+        first: Option<&First>,
+        input: &[u16],
+        last_index: usize,
+        caps: &mut Captures,
+    ) -> bool {
         let mut index = last_index;
         while index <= input.len() {
-            if let Some(caps) = match_at(re, input, index) {
-                return Some(caps);
+            if let Some(first) = first
+                && !re.sticky
+            {
+                index = first.skip(re, input, index);
+                if index > input.len() {
+                    return false;
+                }
+            }
+            if first.is_none_or(|first| first.admits(re, input, index))
+                && match_into(re, input, index, caps)
+            {
+                return true;
             }
             if re.sticky {
-                return None;
+                return false;
             }
             index = advance(re.unicode, input, index);
         }
-        None
+        false
     }
 
     /// ECMAScript ToUint32, for `split`'s limit.
@@ -526,39 +754,83 @@ pub mod __tsr_regex {
     }
 
     /// A match as JavaScript exposes it: captured strings (None when a group did not take
-    /// part), the start index, and the group names. The array of every match that
-    /// `String.prototype.match` returns for a global regex is a `list` of matched strings,
-    /// without an index or groups.
-    #[derive(Clone, Debug, PartialEq)]
+    /// part), the start index, and the group names. The strings are ranges of the searched
+    /// string, shared by every match of one search and copied out when read. The array of
+    /// every match that `String.prototype.match` returns for a global regex is a `list` of
+    /// matched strings, without an index or groups.
+    #[derive(Clone)]
     pub struct Match {
         pub index: f64,
-        pub captures: Vec<Option<Vec<u16>>>,
+        input: Arc<[u16]>,
+        /// The whole match and each group's range (each matched string of a list).
+        caps: Captures,
         pub names: Arc<[(String, usize)]>,
         pub list: bool,
-        /// Each capture's range, kept for `match.indices` under the `d` flag (None without it).
-        pub ranges: Option<Vec<Option<(usize, usize)>>>,
+        /// The regex has the `d` flag: `match.indices` exists.
+        indices: bool,
+    }
+
+    impl PartialEq for Match {
+        fn eq(&self, other: &Self) -> bool {
+            (self.index == other.index || (self.index.is_nan() && other.index.is_nan()))
+                && self.list == other.list
+                && self.names == other.names
+                && self.captures() == other.captures()
+        }
+    }
+
+    impl ::core::fmt::Debug for Match {
+        fn fmt(&self, f: &mut ::core::fmt::Formatter<'_>) -> ::core::fmt::Result {
+            f.debug_struct("Match")
+                .field("index", &self.index)
+                .field("captures", &self.captures())
+                .field("names", &self.names)
+                .finish()
+        }
     }
 
     impl Match {
+        /// Capture `index` in place.
+        pub fn slice(&self, index: usize) -> Option<&[u16]> {
+            let (start, end) = (*self.caps.get(index)?)?;
+            Some(&self.input[start..end])
+        }
+
         pub fn get(&self, index: usize) -> Option<Vec<u16>> {
-            self.captures.get(index).cloned().flatten()
+            self.slice(index).map(<[u16]>::to_vec)
+        }
+
+        /// Every capture, copied out.
+        pub fn captures(&self) -> Vec<Option<Vec<u16>>> {
+            (0..self.caps.len()).map(|index| self.get(index)).collect()
         }
 
         /// The list of matched strings a global `match` returns, as a match.
         pub fn list(items: Vec<Vec<u16>>) -> Self {
+            let mut input = Vec::new();
+            let mut caps = Vec::with_capacity(items.len());
+            for item in items {
+                caps.push(Some((input.len(), input.len() + item.len())));
+                input.extend(item);
+            }
+            Self::list_of(Arc::from(input), caps)
+        }
+
+        fn list_of(input: Arc<[u16]>, caps: Captures) -> Self {
             Match {
                 index: f64::NAN,
-                captures: items.into_iter().map(Some).collect(),
+                input,
+                caps,
                 names: Arc::from(Vec::new()),
                 list: true,
-                ranges: None,
+                indices: false,
             }
         }
 
         /// `match[index]` for a computed index: an element, or `undefined` for any other
         /// property name (a fraction, a negative index, past the end).
         pub fn at(&self, index: f64) -> Option<Vec<u16>> {
-            if index >= 0.0 && index.fract() == 0.0 && index < self.captures.len() as f64 {
+            if index >= 0.0 && index.fract() == 0.0 && index < self.caps.len() as f64 {
                 self.get(index as usize)
             } else {
                 None
@@ -588,10 +860,8 @@ pub mod __tsr_regex {
         }
 
         fn ranges(&self) -> &[Option<(usize, usize)>] {
-            match &self.ranges {
-                Some(ranges) => ranges,
-                None => panic!("unsupported: match.indices is undefined without the d flag"),
-            }
+            assert!(self.indices, "unsupported: match.indices is undefined without the d flag");
+            &self.caps
         }
 
         /// `match.indices[index]`: the capture's `[start, end]`, `undefined` when it did not
@@ -629,7 +899,7 @@ pub mod __tsr_regex {
 
         /// `match.length`: the groups and the whole match.
         pub fn length(&self) -> f64 {
-            self.captures.len() as f64
+            self.caps.len() as f64
         }
 
         /// `match.index`: undefined (unsupported here) for the list of a global match.
@@ -642,24 +912,31 @@ pub mod __tsr_regex {
         }
     }
 
-    fn to_match(re: &Regex, input: &[u16], caps: &Captures) -> Match {
+    fn to_match(re: &Regex, input: &Arc<[u16]>, caps: &Captures) -> Match {
         Match {
             index: caps[0].expect("a match has a range").0 as f64,
-            captures: (0..caps.len()).map(|index| capture(input, caps, index)).collect(),
+            input: input.clone(),
+            caps: caps.clone(),
             names: re.names.clone(),
             list: false,
-            ranges: re.flags.contains('d').then(|| caps.clone()),
+            indices: re.flags.contains('d'),
         }
     }
 
     /// `re.exec(input)`, or `input.match(re)` without the global flag.
     pub fn exec_match(re: &Regex, input: &[u16]) -> Option<Match> {
-        exec(re, input).map(|caps| to_match(re, input, &caps))
+        exec(re, input).map(|caps| to_match(re, &Arc::from(input), &caps))
     }
 
     /// `input.matchAll(re)`, collected.
     pub fn match_all(re: &Regex, input: &[u16]) -> Vec<Match> {
-        all(re, input).iter().map(|caps| to_match(re, input, caps)).collect()
+        let mut found = Vec::new();
+        let mut shared = None;
+        each_from(re, input, 0, |caps| {
+            let shared = shared.get_or_insert_with(|| Arc::<[u16]>::from(input));
+            found.push(to_match(re, shared, caps));
+        });
+        found
     }
 
     pub fn search(re: &Regex, input: &[u16]) -> f64 {
@@ -675,21 +952,107 @@ pub mod __tsr_regex {
         all_from(re, input, 0)
     }
 
-    fn all_from(re: &Regex, input: &[u16], mut last_index: usize) -> Vec<Captures> {
+    fn all_from(re: &Regex, input: &[u16], last_index: usize) -> Vec<Captures> {
         let mut found = Vec::new();
+        each_from(re, input, last_index, |caps| found.push(caps.clone()));
+        found
+    }
+
+    /// Calls `found` with every match of a global regex from `last_index`, in order, from
+    /// one reused buffer.
+    fn each_from(re: &Regex, input: &[u16], mut last_index: usize, mut found: impl FnMut(&Captures)) {
+        let first = First::of(re);
+        let mut caps: Captures = vec![None; re.groups + 1];
         while last_index <= input.len() {
-            let Some(caps) = exec_from(re, input, last_index) else {
+            if !exec_into(re, first.as_ref(), input, last_index, &mut caps) {
                 break;
-            };
+            }
             let (start, end) = caps[0].expect("a match has a range");
             last_index = if end == start {
                 advance(re.unicode, input, end)
             } else {
                 end
             };
-            found.push(caps);
+            found(&caps);
         }
-        found
+    }
+
+    /// `input.matchAll(re)` iterated where each match is only read (its captures, `index`
+    /// and `length`): the matches are found one at a time and borrow the searched string.
+    pub fn matches<'a>(re: &'a Regex, input: &'a [u16]) -> Matches<'a> {
+        Matches {
+            re,
+            input,
+            first: First::of(re),
+            caps: vec![None; re.groups + 1],
+            last_index: Some(0),
+        }
+    }
+
+    pub struct Matches<'a> {
+        re: &'a Regex,
+        input: &'a [u16],
+        first: Option<First>,
+        caps: Captures,
+        /// Where the next search starts; None once a search found nothing.
+        last_index: Option<usize>,
+    }
+
+    impl<'a> Iterator for Matches<'a> {
+        type Item = MatchRef<'a>;
+
+        fn next(&mut self) -> Option<MatchRef<'a>> {
+            let (re, input) = (self.re, self.input);
+            let last_index = self.last_index.filter(|&index| index <= input.len())?;
+            if !exec_into(re, self.first.as_ref(), input, last_index, &mut self.caps) {
+                self.last_index = None;
+                return None;
+            }
+            let whole = self.caps[0].expect("a match has a range");
+            self.last_index = Some(if whole.1 == whole.0 {
+                advance(re.unicode, input, whole.1)
+            } else {
+                whole.1
+            });
+            Some(MatchRef {
+                index: whole.0 as f64,
+                input,
+                caps: self.caps.clone(),
+                names: &re.names,
+            })
+        }
+    }
+
+    /// A match of `matches`: the same reads as `Match`, over the borrowed searched string.
+    pub struct MatchRef<'a> {
+        pub index: f64,
+        input: &'a [u16],
+        caps: Captures,
+        names: &'a [(String, usize)],
+    }
+
+    impl<'a> MatchRef<'a> {
+        /// Capture `index` in place.
+        pub fn slice(&self, index: usize) -> Option<&'a [u16]> {
+            let (start, end) = (*self.caps.get(index)?)?;
+            Some(&self.input[start..end])
+        }
+
+        pub fn get(&self, index: usize) -> Option<Vec<u16>> {
+            self.slice(index).map(<[u16]>::to_vec)
+        }
+
+        pub fn group(&self, name: &str) -> Option<Vec<u16>> {
+            self.names
+                .iter()
+                .filter(|(candidate, _)| candidate == name)
+                .find_map(|&(_, index)| self.get(index))
+        }
+
+        /// `match.length`: the groups and the whole match.
+        pub fn length(&self) -> f64 {
+            self.caps.len() as f64
+        }
     }
 
     /// The matches `replace` substitutes: every match of a global regex, else the first.
@@ -842,13 +1205,24 @@ pub mod __tsr_regex {
             }
             return output;
         }
+        // The specification's splitter is sticky: the prefilter applies at every position.
+        let first = First::of(re);
+        let mut caps: Captures = vec![None; re.groups + 1];
         let mut p = 0;
         let mut q = p;
         while q < size {
-            let Some(caps) = match_at(re, input, q) else {
+            if let Some(first) = &first {
+                q = first.skip(re, input, q);
+                if q >= size {
+                    break;
+                }
+            }
+            if !first.as_ref().is_none_or(|first| first.admits(re, input, q))
+                || !match_into(re, input, q, &mut caps)
+            {
                 q = advance(re.unicode, input, q);
                 continue;
-            };
+            }
             let e = caps[0].expect("a match has a range").1.min(size);
             if e == p {
                 q = advance(re.unicode, input, q);
@@ -909,6 +1283,8 @@ pub mod __tsr_regex {
     struct Object {
         program: Program,
         last_index: Mutex<f64>,
+        /// The program's start-position prefilter, computed on first use.
+        first: ::std::sync::OnceLock<Option<First>>,
     }
 
     /// A JavaScript `RegExp` object: a shared handle compared by identity, with a program
@@ -1014,6 +1390,7 @@ pub mod __tsr_regex {
             Self(Arc::new(Object {
                 program,
                 last_index: Mutex::new(0.0),
+                first: ::std::sync::OnceLock::new(),
             }))
         }
 
@@ -1065,12 +1442,23 @@ pub mod __tsr_regex {
             text
         }
 
+        fn first(&self) -> Option<&First> {
+            self.0.first.get_or_init(|| First::of(self.regex())).as_ref()
+        }
+
+        /// The first match at or after `last_index` (only at it when sticky).
+        fn exec_from(&self, input: &[u16], last_index: usize) -> Option<Captures> {
+            let re = self.regex();
+            let mut caps: Captures = vec![None; re.groups + 1];
+            exec_into(re, self.first(), input, last_index, &mut caps).then_some(caps)
+        }
+
         /// RegExpBuiltinExec: the match at or after `lastIndex` (only at it when sticky) for
         /// a global or sticky regex, which then moves `lastIndex` past it (or to 0).
         fn builtin_exec(&self, input: &[u16]) -> Option<Captures> {
             let re = self.regex();
             if !re.global && !re.sticky {
-                return exec_from(re, input, 0);
+                return self.exec_from(input, 0);
             }
             let mut last = to_length(self.last_index());
             if last > input.len() {
@@ -1081,7 +1469,7 @@ pub mod __tsr_regex {
             if re.unicode && last > 0 && last < input.len() && is_lead(input[last - 1]) && is_trail(input[last]) {
                 last -= 1;
             }
-            match exec_from(re, input, last) {
+            match self.exec_from(input, last) {
                 Some(caps) => {
                     self.set_last_index(caps[0].expect("a match has a range").1 as f64);
                     Some(caps)
@@ -1096,7 +1484,7 @@ pub mod __tsr_regex {
         /// `re.exec(input)`.
         pub fn exec(&self, input: &[u16]) -> Option<Match> {
             let caps = self.builtin_exec(input)?;
-            Some(to_match(self.regex(), input, &caps))
+            Some(to_match(self.regex(), &Arc::from(input), &caps))
         }
 
         /// `re.test(input)`.
@@ -1131,13 +1519,7 @@ pub mod __tsr_regex {
             if found.is_empty() {
                 return None;
             }
-            Some(Match {
-                index: f64::NAN,
-                captures: found.iter().map(|caps| capture(input, caps, 0)).collect(),
-                names: Arc::from(Vec::new()),
-                list: true,
-                ranges: None,
-            })
+            Some(Match::list_of(Arc::from(input), found.iter().map(|caps| caps[0]).collect()))
         }
 
         /// `input.matchAll(re)`, collected: the matches of a copy of the regex that starts
@@ -1152,6 +1534,7 @@ pub mod __tsr_regex {
             let matcher = self.copy();
             matcher.set_last_index(to_length(self.last_index()) as f64);
             let unicode = self.regex().unicode;
+            let shared: Arc<[u16]> = Arc::from(input);
             let mut found = Vec::new();
             while let Some(caps) = matcher.builtin_exec(input) {
                 let (start, end) = caps[0].expect("a match has a range");
@@ -1159,7 +1542,7 @@ pub mod __tsr_regex {
                     let this = to_length(matcher.last_index());
                     matcher.set_last_index(advance(unicode, input, this) as f64);
                 }
-                found.push(to_match(self.regex(), input, &caps));
+                found.push(to_match(self.regex(), &shared, &caps));
             }
             Ok(found)
         }
