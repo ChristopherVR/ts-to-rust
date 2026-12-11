@@ -119,7 +119,7 @@ pub fn text_stats_add_line(this: &TextStats, line: ::std::vec::Vec<::core::primi
     for match_ in self::__tsr_regex::match_all(&__TSR_REGEX_0, (self::__tsr_text_ops::change_case(line.as_slice(), false)).as_slice()).as_slice().iter() {
         let word: ::std::vec::Vec<::core::primitive::u16> = match_.get(0).expect("value is not undefined");
         { let __tsr_value = this.with(|o| *o.ref_words()) + 1_f64; this.with_mut(|o| *o.mut_words() = __tsr_value); }
-        { let __tsr_arg0 = word.clone(); let __tsr_arg1 = (this.with(|o| o.ref_counts().get(word.as_slice()))).unwrap_or(0_f64) + 1_f64; this.with_mut(|o| { o.mut_counts().set(__tsr_arg0, __tsr_arg1); }) };
+        { let __tsr_arg0 = (this.with(|o| o.ref_counts().get(word.as_slice()))).unwrap_or(0_f64) + 1_f64; this.with_mut(|o| { o.mut_counts().set_ref(word.as_slice(), __tsr_arg0); }) };
     }
 }
 
@@ -129,26 +129,70 @@ pub fn text_stats_top_words(this: &TextStats, limit: f64) -> ::std::vec::Vec<Wor
         entries.push(WordCount { word: word.clone(), count });
     }
     entries = {
-    let mut __tsr_sorted_0: ::std::vec::Vec<WordCount> = ::std::vec::Vec::new();
-    for __tsr_item_0 in ::core::mem::take(&mut entries) {
-        let mut __tsr_low_0 = 0_usize;
-        let mut __tsr_high_0 = __tsr_sorted_0.len();
-        while __tsr_low_0 < __tsr_high_0 {
-            let __tsr_middle_0 = __tsr_low_0 + (__tsr_high_0 - __tsr_low_0) / 2;
-            let a = &__tsr_item_0;
-            let b = &__tsr_sorted_0[__tsr_middle_0];
-            let __tsr_value_0: f64 = {
-                { let __tsr_choice = b.count - a.count; if __tsr_choice != 0.0 && !__tsr_choice.is_nan() { __tsr_choice } else { if a.word.as_slice() < b.word.as_slice() { -1_f64 } else { 1_f64 } } }
-            };
-            if __tsr_value_0 < 0.0 {
-                __tsr_high_0 = __tsr_middle_0;
-            } else {
-                __tsr_low_0 = __tsr_middle_0 + 1;
+    let __tsr_items_0: ::std::vec::Vec<WordCount> = ::core::mem::take(&mut entries);
+    let __tsr_count_0 = __tsr_items_0.len();
+    let __tsr_run_0 = if __tsr_count_0 < 64 { __tsr_count_0.max(1) } else { 32 };
+    let mut __tsr_order_0: ::std::vec::Vec<usize> = (0..__tsr_count_0).collect();
+    let mut __tsr_start_0 = 0_usize;
+    while __tsr_start_0 < __tsr_count_0 {
+        let __tsr_end_0 = ::core::cmp::min(__tsr_start_0 + __tsr_run_0, __tsr_count_0);
+        let mut __tsr_next_0 = __tsr_start_0 + 1;
+        while __tsr_next_0 < __tsr_end_0 {
+            let __tsr_item_0 = __tsr_order_0[__tsr_next_0];
+            let mut __tsr_low_0 = __tsr_start_0;
+            let mut __tsr_high_0 = __tsr_next_0;
+            while __tsr_low_0 < __tsr_high_0 {
+                let __tsr_middle_0 = __tsr_low_0 + (__tsr_high_0 - __tsr_low_0) / 2;
+                let a = &__tsr_items_0[__tsr_item_0];
+                let b = &__tsr_items_0[__tsr_order_0[__tsr_middle_0]];
+                let __tsr_value_0: f64 = {
+                                { let __tsr_choice = b.count - a.count; if __tsr_choice != 0.0 && !__tsr_choice.is_nan() { __tsr_choice } else { if a.word.as_slice() < b.word.as_slice() { -1_f64 } else { 1_f64 } } }
+                };
+                if __tsr_value_0 < 0.0 {
+                    __tsr_high_0 = __tsr_middle_0;
+                } else {
+                    __tsr_low_0 = __tsr_middle_0 + 1;
+                }
             }
+            __tsr_order_0.copy_within(__tsr_low_0..__tsr_next_0, __tsr_low_0 + 1);
+            __tsr_order_0[__tsr_low_0] = __tsr_item_0;
+            __tsr_next_0 += 1;
         }
-        __tsr_sorted_0.insert(__tsr_low_0, __tsr_item_0);
+        __tsr_start_0 = __tsr_end_0;
     }
-    __tsr_sorted_0
+    let mut __tsr_buffer_0 = __tsr_order_0.clone();
+    let mut __tsr_width_0 = __tsr_run_0;
+    while __tsr_width_0 < __tsr_count_0 {
+        let mut __tsr_start_0 = 0_usize;
+        while __tsr_start_0 < __tsr_count_0 {
+            let __tsr_middle_0 = ::core::cmp::min(__tsr_start_0 + __tsr_width_0, __tsr_count_0);
+            let __tsr_end_0 = ::core::cmp::min(__tsr_start_0 + 2 * __tsr_width_0, __tsr_count_0);
+            let (mut __tsr_left_0, mut __tsr_right_0, mut __tsr_at_0) = (__tsr_start_0, __tsr_middle_0, __tsr_start_0);
+            while __tsr_left_0 < __tsr_middle_0 && __tsr_right_0 < __tsr_end_0 {
+                let a = &__tsr_items_0[__tsr_order_0[__tsr_right_0]];
+                let b = &__tsr_items_0[__tsr_order_0[__tsr_left_0]];
+                let __tsr_value_0: f64 = {
+                                { let __tsr_choice = b.count - a.count; if __tsr_choice != 0.0 && !__tsr_choice.is_nan() { __tsr_choice } else { if a.word.as_slice() < b.word.as_slice() { -1_f64 } else { 1_f64 } } }
+                };
+                if __tsr_value_0 < 0.0 {
+                    __tsr_buffer_0[__tsr_at_0] = __tsr_order_0[__tsr_right_0];
+                    __tsr_right_0 += 1;
+                } else {
+                    __tsr_buffer_0[__tsr_at_0] = __tsr_order_0[__tsr_left_0];
+                    __tsr_left_0 += 1;
+                }
+                __tsr_at_0 += 1;
+            }
+            __tsr_buffer_0[__tsr_at_0..__tsr_at_0 + __tsr_middle_0 - __tsr_left_0].copy_from_slice(&__tsr_order_0[__tsr_left_0..__tsr_middle_0]);
+            __tsr_at_0 += __tsr_middle_0 - __tsr_left_0;
+            __tsr_buffer_0[__tsr_at_0..__tsr_at_0 + __tsr_end_0 - __tsr_right_0].copy_from_slice(&__tsr_order_0[__tsr_right_0..__tsr_end_0]);
+            __tsr_start_0 = __tsr_end_0;
+        }
+        ::core::mem::swap(&mut __tsr_order_0, &mut __tsr_buffer_0);
+        __tsr_width_0 *= 2;
+    }
+    let mut __tsr_sorted_0: ::std::vec::Vec<::core::option::Option<WordCount>> = __tsr_items_0.into_iter().map(::core::option::Option::Some).collect();
+    __tsr_order_0.iter().map(|&__tsr_item_0| __tsr_sorted_0[__tsr_item_0].take().expect("each position appears once")).collect::<::std::vec::Vec<WordCount>>()
 };
     self::__tsr_array_ops::slice(entries.as_slice(), 0_f64, limit)
 }
@@ -270,6 +314,9 @@ pub mod __tsr_regex {
     }
 
     fn contains(set: &[(u32, u32)], value: u32) -> bool {
+        if set.len() <= 4 {
+            return set.iter().any(|&(low, high)| low <= value && value <= high);
+        }
         set.binary_search_by(|&(low, high)| {
             if high < value {
                 ::core::cmp::Ordering::Less
@@ -317,6 +364,23 @@ pub mod __tsr_regex {
                     return Some((point, 2));
                 }
                 Some((u32::from(unit), 1))
+            }
+        }
+
+        /// False when `node` certainly fails at `pos`: it must consume a first character
+        /// that is not there.
+        fn can_start(&self, node: &'static Node, pos: usize, forward: bool) -> bool {
+            match node {
+                Node::Set(set) => {
+                    matches!(self.read(pos, forward), Some((value, _)) if contains(set, value))
+                }
+                Node::Seq(items) => match if forward { items.first() } else { items.last() } {
+                    Some(item) => self.can_start(item, pos, forward),
+                    None => true,
+                },
+                Node::Group(_, body) => self.can_start(body, pos, forward),
+                Node::Repeat { min, body, .. } if *min > 0 => self.can_start(body, pos, forward),
+                _ => true,
             }
         }
 
@@ -443,6 +507,26 @@ pub mod __tsr_regex {
             caps: &mut Captures,
             k: &mut dyn FnMut(&mut Self, usize, &mut Captures) -> bool,
         ) -> bool {
+            // Single characters at the front consume without a continuation of their own.
+            let mut items = items;
+            let mut pos = pos;
+            loop {
+                let next = if forward { items.first() } else { items.last() };
+                let Some(Node::Set(set)) = next else {
+                    break;
+                };
+                match self.read(pos, forward) {
+                    Some((value, width)) if contains(set, value) => {
+                        pos = if forward { pos + width } else { pos - width };
+                    }
+                    _ => return false,
+                }
+                items = if forward {
+                    &items[1..]
+                } else {
+                    &items[..items.len() - 1]
+                };
+            }
             // Lookbehind evaluates a sequence right to left.
             let next = if forward { items.first() } else { items.last() };
             let Some(next) = next else {
@@ -542,6 +626,10 @@ pub mod __tsr_regex {
             k: &mut dyn FnMut(&mut Self, usize, &mut Captures) -> bool,
         ) -> bool {
             if max == 0 {
+                return k(self, pos, caps);
+            }
+            // An optional iteration that cannot start here is skipped without trying it.
+            if min == 0 && !self.can_start(body, pos, forward) {
                 return k(self, pos, caps);
             }
             if min > 0 {
@@ -705,17 +793,22 @@ pub mod __tsr_regex {
 
     fn exec_with(re: &'static Regex, first: Option<&First>, input: &[u16], last_index: usize) -> Option<Captures> {
         let mut caps: Captures = vec![None; re.groups + 1];
+        exec_into(re, first, input, last_index, &mut caps).then_some(caps)
+    }
+
+    /// `exec_with` into `caps`, a buffer reused between searches.
+    fn exec_into(re: &'static Regex, first: Option<&First>, input: &[u16], last_index: usize, caps: &mut Captures) -> bool {
         let mut index = last_index;
         while index <= input.len() {
-            if first.is_none_or(|first| first.admits(re, input, index)) && match_into(re, input, index, &mut caps) {
-                return Some(caps);
+            if first.is_none_or(|first| first.admits(re, input, index)) && match_into(re, input, index, caps) {
+                return true;
             }
             if re.sticky {
-                return None;
+                return false;
             }
             index = advance(re, input, index);
         }
-        None
+        false
     }
 
     /// ECMAScript ToUint32, for `split`'s limit.
@@ -743,42 +836,83 @@ pub mod __tsr_regex {
             .map(|(start, end)| input[start..end].to_vec())
     }
 
-    /// A match as JavaScript exposes it: captured strings (None when a group did not take
-    /// part), the start index, and the group names.
-    #[derive(Clone, Debug, PartialEq)]
+    /// A match as JavaScript exposes it: the captured strings (None when a group did not take
+    /// part), the start index, and the group names. The strings are ranges of the searched
+    /// string, shared by every match of one search and copied out when read.
+    #[derive(Clone)]
     pub struct Match {
         pub index: f64,
-        pub captures: Vec<Option<Vec<u16>>>,
+        input: ::std::sync::Arc<[u16]>,
+        whole: (usize, usize),
+        groups: Vec<Option<(usize, usize)>>,
         pub names: &'static [(&'static str, usize)],
     }
 
     impl Match {
         pub fn get(&self, index: usize) -> Option<Vec<u16>> {
-            self.captures.get(index).cloned().flatten()
+            let (start, end) = match index {
+                0 => self.whole,
+                _ => (*self.groups.get(index - 1)?)?,
+            };
+            Some(self.input[start..end].to_vec())
         }
 
         pub fn group(&self, name: &str) -> Option<Vec<u16>> {
             let &(_, index) = self.names.iter().find(|(candidate, _)| *candidate == name)?;
             self.get(index)
         }
+
+        /// `match.length`: the groups and the whole match.
+        pub fn length(&self) -> f64 {
+            (self.groups.len() + 1) as f64
+        }
+
+        fn captures(&self) -> Vec<Option<Vec<u16>>> {
+            (0..=self.groups.len()).map(|index| self.get(index)).collect()
+        }
     }
 
-    fn to_match(re: &'static Regex, input: &[u16], caps: &Captures) -> Match {
+    impl PartialEq for Match {
+        fn eq(&self, other: &Self) -> bool {
+            self.index == other.index && self.names == other.names && self.captures() == other.captures()
+        }
+    }
+
+    impl ::core::fmt::Debug for Match {
+        fn fmt(&self, f: &mut ::core::fmt::Formatter<'_>) -> ::core::fmt::Result {
+            f.debug_struct("Match")
+                .field("index", &self.index)
+                .field("captures", &self.captures())
+                .field("names", &self.names)
+                .finish()
+        }
+    }
+
+    fn to_match(re: &'static Regex, input: &::std::sync::Arc<[u16]>, caps: &Captures) -> Match {
+        let whole = caps[0].expect("a match has a range");
         Match {
-            index: caps[0].expect("a match has a range").0 as f64,
-            captures: (0..caps.len()).map(|index| capture(input, caps, index)).collect(),
+            index: whole.0 as f64,
+            input: input.clone(),
+            whole,
+            groups: caps[1..].to_vec(),
             names: re.names,
         }
     }
 
     /// `re.exec(input)`, or `input.match(re)` without the global flag.
     pub fn exec_match(re: &'static Regex, input: &[u16]) -> Option<Match> {
-        exec(re, input).map(|caps| to_match(re, input, &caps))
+        exec(re, input).map(|caps| to_match(re, &::std::sync::Arc::from(input), &caps))
     }
 
     /// `input.matchAll(re)`, collected.
     pub fn match_all(re: &'static Regex, input: &[u16]) -> Vec<Match> {
-        all(re, input).iter().map(|caps| to_match(re, input, caps)).collect()
+        let mut found = Vec::new();
+        let mut shared = None;
+        each(re, input, |caps| {
+            let shared = shared.get_or_insert_with(|| ::std::sync::Arc::<[u16]>::from(input));
+            found.push(to_match(re, shared, caps));
+        });
+        found
     }
 
     pub fn search(re: &'static Regex, input: &[u16]) -> f64 {
@@ -791,22 +925,28 @@ pub mod __tsr_regex {
 
     /// Every match of a global regex, as String.prototype.match / matchAll walk them.
     pub fn all(re: &'static Regex, input: &[u16]) -> Vec<Captures> {
-        let first = First::of(re);
         let mut found = Vec::new();
+        each(re, input, |caps| found.push(caps.clone()));
+        found
+    }
+
+    /// Calls `found` with every match of a global regex, in order, from one reused buffer.
+    fn each(re: &'static Regex, input: &[u16], mut found: impl FnMut(&Captures)) {
+        let first = First::of(re);
+        let mut caps: Captures = vec![None; re.groups + 1];
         let mut last_index = 0;
         while last_index <= input.len() {
-            let Some(caps) = exec_with(re, first.as_ref(), input, last_index) else {
+            if !exec_into(re, first.as_ref(), input, last_index, &mut caps) {
                 break;
-            };
+            }
             let (start, end) = caps[0].expect("a match has a range");
             last_index = if end == start {
                 advance(re, input, end)
             } else {
                 end
             };
-            found.push(caps);
+            found(&caps);
         }
-        found
     }
 
     /// The matches `replace` substitutes: every match of a global regex, else the first.
@@ -1039,8 +1179,63 @@ pub mod __tsr_object {
 
 pub mod __tsr_map {
     use ::std::collections::HashMap;
-    use ::std::hash::Hash;
+    use ::std::hash::{BuildHasher, Hash, Hasher};
     use ::std::vec::Vec;
+
+    /// The key index: a hash map with a fast hasher seeded randomly once per process.
+    pub type Index<S> = HashMap<S, usize, Seeded>;
+
+    #[derive(Clone, Copy, Default)]
+    pub struct Seeded;
+
+    impl BuildHasher for Seeded {
+        type Hasher = Folded;
+        fn build_hasher(&self) -> Folded {
+            static SEED: ::std::sync::OnceLock<u64> = ::std::sync::OnceLock::new();
+            Folded(*SEED.get_or_init(|| ::std::collections::hash_map::RandomState::new().hash_one(0x5eed_u64)))
+        }
+    }
+
+    /// A folded-multiply hasher (as in foldhash): each word is mixed into the state with a
+    /// 64x64->128-bit multiplication whose halves are XORed together.
+    pub struct Folded(u64);
+
+    const MULTIPLIER: u64 = 0x5851_f42d_4c95_7f2d;
+
+    fn fold(state: u64, value: u64) -> u64 {
+        let product = u128::from(state ^ value) * u128::from(MULTIPLIER);
+        (product as u64) ^ ((product >> 64) as u64)
+    }
+
+    impl Hasher for Folded {
+        fn write(&mut self, bytes: &[u8]) {
+            let (chunks, rest) = bytes.as_chunks::<8>();
+            for chunk in chunks {
+                self.0 = fold(self.0, u64::from_le_bytes(*chunk));
+            }
+            if !rest.is_empty() {
+                let mut word = [0_u8; 8];
+                word[..rest.len()].copy_from_slice(rest);
+                self.0 = fold(self.0, u64::from_le_bytes(word) ^ ((rest.len() as u64) << 59));
+            }
+        }
+
+        fn write_u8(&mut self, value: u8) {
+            self.0 = fold(self.0, u64::from(value));
+        }
+
+        fn write_u64(&mut self, value: u64) {
+            self.0 = fold(self.0, value);
+        }
+
+        fn write_usize(&mut self, value: usize) {
+            self.0 = fold(self.0, value as u64);
+        }
+
+        fn finish(&self) -> u64 {
+            fold(self.0, 0x9e37_79b9_7f4a_7c15).rotate_left(23)
+        }
+    }
 
     /// A key JavaScript compares with SameValueZero: a number, string or boolean.
     pub trait Key: Clone {
@@ -1051,8 +1246,8 @@ pub mod __tsr_map {
         fn slot(&self) -> Self::Slot;
         /// The key as a lookup takes it, without copying it.
         fn query(&self) -> &Self::Query;
-        fn find(index: &HashMap<Self::Slot, usize>, key: &Self::Query) -> Option<usize>;
-        fn take(index: &mut HashMap<Self::Slot, usize>, key: &Self::Query) -> Option<usize>;
+        fn find(index: &Index<Self::Slot>, key: &Self::Query) -> Option<usize>;
+        fn take(index: &mut Index<Self::Slot>, key: &Self::Query) -> Option<usize>;
         /// The key as a Map stores it: negative zero becomes positive zero.
         fn normalized(self) -> Self;
     }
@@ -1077,10 +1272,10 @@ pub mod __tsr_map {
         fn query(&self) -> &f64 {
             self
         }
-        fn find(index: &HashMap<u64, usize>, key: &f64) -> Option<usize> {
+        fn find(index: &Index<u64>, key: &f64) -> Option<usize> {
             index.get(&number_slot(*key)).copied()
         }
-        fn take(index: &mut HashMap<u64, usize>, key: &f64) -> Option<usize> {
+        fn take(index: &mut Index<u64>, key: &f64) -> Option<usize> {
             index.remove(&number_slot(*key))
         }
         fn normalized(self) -> f64 {
@@ -1097,10 +1292,10 @@ pub mod __tsr_map {
         fn query(&self) -> &bool {
             self
         }
-        fn find(index: &HashMap<bool, usize>, key: &bool) -> Option<usize> {
+        fn find(index: &Index<bool>, key: &bool) -> Option<usize> {
             index.get(key).copied()
         }
-        fn take(index: &mut HashMap<bool, usize>, key: &bool) -> Option<usize> {
+        fn take(index: &mut Index<bool>, key: &bool) -> Option<usize> {
             index.remove(key)
         }
         fn normalized(self) -> bool {
@@ -1117,10 +1312,10 @@ pub mod __tsr_map {
         fn query(&self) -> &[u16] {
             self
         }
-        fn find(index: &HashMap<Vec<u16>, usize>, key: &[u16]) -> Option<usize> {
+        fn find(index: &Index<Vec<u16>>, key: &[u16]) -> Option<usize> {
             index.get(key).copied()
         }
-        fn take(index: &mut HashMap<Vec<u16>, usize>, key: &[u16]) -> Option<usize> {
+        fn take(index: &mut Index<Vec<u16>>, key: &[u16]) -> Option<usize> {
             index.remove(key)
         }
         fn normalized(self) -> Vec<u16> {
@@ -1136,14 +1331,14 @@ pub mod __tsr_map {
     #[derive(Clone)]
     pub struct Map<K: Key, V> {
         entries: Vec<Option<(K, V)>>,
-        index: HashMap<K::Slot, usize>,
+        index: Index<K::Slot>,
     }
 
     impl<K: Key, V> Default for Map<K, V> {
         fn default() -> Self {
             Self {
                 entries: Vec::new(),
-                index: HashMap::new(),
+                index: Index::default(),
             }
         }
     }
@@ -1190,6 +1385,22 @@ pub mod __tsr_map {
                 }
             }
             self
+        }
+
+        /// `set` with a borrowed key, copied only when it is new.
+        pub fn set_ref(&mut self, key: &K::Query, value: V) -> &mut Self
+        where
+            K::Query: ::std::borrow::ToOwned<Owned = K>,
+        {
+            match K::find(&self.index, key) {
+                Some(position) => {
+                    if let Some(entry) = self.entries[position].as_mut() {
+                        entry.1 = value;
+                    }
+                    self
+                }
+                None => self.set(key.to_owned(), value),
+            }
         }
 
         pub fn delete(&mut self, key: &K::Query) -> bool {
@@ -1294,6 +1505,15 @@ pub mod __tsr_map {
 
         pub fn add(&mut self, value: K) -> &mut Self {
             self.map.set(value, ());
+            self
+        }
+
+        /// `add` with a borrowed value, copied only when it is new.
+        pub fn add_ref(&mut self, value: &K::Query) -> &mut Self
+        where
+            K::Query: ::std::borrow::ToOwned<Owned = K>,
+        {
+            self.map.set_ref(value, ());
             self
         }
 

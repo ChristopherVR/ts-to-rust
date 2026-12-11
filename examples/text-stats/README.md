@@ -93,7 +93,6 @@ top 10 words:
 - `localeCompare` and `toFixed` are not supported yet, so the comparator uses `<` (code-unit
   order, which is what `sort()` without a comparator uses too) and the average is rounded with
   `Math.round(x * 100) / 100`.
-- Reading a `Map` held in a class field copies it in the generated code, so `this.counts.get(word)`
-  costs a copy of the whole map per word. Output is exact, but on large inputs this program is far
-  slower in Rust than in Node (about 14 s against 0.3 s on 4.4 MB of text). Keep hot collections
-  in locals until the compiler borrows field reads.
+- `this.counts.get(word)` and `this.counts.set(word, ...)` work on the field in place (the key is
+  evaluated first, then the lookup runs under the object's lock), and `set` copies `word` only
+  when it is a new key; see [Classes](../../docs/language/classes.md#collections-in-fields).

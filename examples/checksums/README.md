@@ -65,13 +65,12 @@ Windows 11; the machine was not otherwise idle, so treat these as rough):
 
 | | Node | Rust (generated) |
 |---|---|---|
-| `crc32`, 64 MiB | 110-125 ms (~550 MiB/s) | 680-770 ms (~90 MiB/s) |
-| `adler32`, 64 MiB | 40-45 ms (~1500 MiB/s) | 195-205 ms (~320 MiB/s) |
-| `base64`, 16 MiB | 730-830 ms (~20 MiB/s) | 1690-1930 ms (~9 MiB/s) |
+| `crc32`, 64 MiB | 107-130 ms (~550 MiB/s) | 109-135 ms (~550 MiB/s) |
+| `adler32`, 64 MiB | 36-44 ms (~1700 MiB/s) | 38-43 ms (~1600 MiB/s) |
+| `base64`, 16 MiB | 580-690 ms (~25 MiB/s) | 34-38 ms (~450 MiB/s) |
 
-**The generated code is slower than V8 here**, by 2 to 6 times. The output is exact, but every
-`number` is an `f64`: each integer operator converts to a 32-bit integer and back, and each element
-read checks that the `f64` index is an integral in-bounds number, where V8's JIT keeps such loops
-in 32-bit integer registers. `base64` also allocates for every string concatenation. Tight integer
-loops are the weakest case for the compiler today; see the [parallel](../parallel) example for
-floating-point code, where single-threaded Rust and Node are on par and threads add the rest.
+`crc32` and `adler32` run as fast as V8's JIT: the compiler proves `crc`, the bytes read and the
+loop counters integral and in range, so they are `i32`/`i64` locals in the generated code and only
+the result becomes an `f64` (see [Integer arithmetic](../../docs/language/numbers.md#integer-arithmetic)).
+`adler32`'s sums stay `f64`, as they grow every iteration. `base64` indexes `ALPHABET` in place and
+appends each character to `out`'s buffer, where V8 builds a rope of small strings.

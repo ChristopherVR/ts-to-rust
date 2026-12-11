@@ -76,15 +76,14 @@ work. Each example's README has the full table.
 
 | Workload | Node | Generated Rust |
 |---|---|---|
-| Mandelbrot 1920x1080, 2,000 iterations, 1 thread | 2.6-3.2 s | 2.4-3.6 s |
+| Mandelbrot 1920x1080, 2,000 iterations, 1 thread | 2.2-3.2 s | 2.3-3.6 s |
 | Same, Rust on 16 threads | - | 0.24-0.48 s (about 6-11x faster than Node) |
-| CRC-32 over 64 MiB | 110-125 ms | 680-770 ms (about 6x slower) |
-| Adler-32 over 64 MiB | 40-45 ms | 195-205 ms (about 5x slower) |
+| CRC-32 over 64 MiB | 107-130 ms | 109-135 ms |
+| Adler-32 over 64 MiB | 36-44 ms | 38-43 ms |
+| base64 of 16 MiB | 580-690 ms | 34-38 ms |
+| text-stats on 4.4 MB of text (whole run) | 0.25-0.39 s | 0.31-0.35 s |
 
 Floating-point code compiles to the same arithmetic V8 runs, and the `Send + Sync` output then
-scales across cores. Integer-heavy loops are slower than V8 today: a `number` is always an `f64`
-in the generated code, so each bitwise operator converts to a 32-bit integer and back and each
-element read checks its `f64` index, where V8's JIT keeps such loops in integer registers.
-Reading a `Map` or array held in a class field also copies it (see
-[Classes](language/classes.md#collections-in-fields)), which can dominate a program that does so
-in a hot loop, as the text-stats README notes.
+scales across cores. Integer code runs on Rust integers where the compiler proves the values
+integral and in range (see [Integer arithmetic](language/numbers.md#integer-arithmetic)), so
+checksum loops match V8's JIT; string building appends into one buffer.

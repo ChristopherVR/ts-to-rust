@@ -3,18 +3,18 @@
 fn make_crc_table() -> ::std::vec::Vec<u32> {
     let mut table: ::std::vec::Vec<u32> = self::__tsr_typed_ops::zeroed::<u32>(256_f64);
     {
-        let mut n: f64 = 0_f64;
-        while n < 256_f64 {
-            let mut c: f64 = n;
+        let mut n: i32 = 0_i32;
+        while i64::from(n) < 256_i64 {
+            let mut c: i32 = n;
             {
-                let mut k: f64 = 0_f64;
-                while k < 8_f64 {
-                    c = if self::__tsr_int_ops::truthy(self::__tsr_int_ops::and(c, 1_f64)) { self::__tsr_int_ops::xor(3988292384_f64, self::__tsr_int_ops::ushr(c, 1_f64)) } else { self::__tsr_int_ops::ushr(c, 1_f64) };
-                    k += 1_f64;
+                let mut k: i32 = 0_i32;
+                while i64::from(k) < 8_i64 {
+                    c = if (c & 1_i32) != 0_i32 { (-306674912_i32) ^ (((c as u32) >> 1) as i32) } else { ((c as u32) >> 1) as i32 };
+                    k += 1_i32;
                 }
             }
-            { let __tsr_index = n; let __tsr_value = self::__tsr_int_ops::ushr(c, 0_f64); self::__tsr_typed_ops::set(table.as_mut_slice(), __tsr_index, self::__tsr_typed_ops::to_u32(__tsr_value)); }
-            n += 1_f64;
+            { let __tsr_slot = n as usize; let __tsr_value = c as u32; if let Some(__tsr_slot) = table.get_mut(__tsr_slot) { *__tsr_slot = __tsr_value; } }
+            n += 1_i32;
         }
     }
     table
@@ -22,40 +22,40 @@ fn make_crc_table() -> ::std::vec::Vec<u32> {
 
 #[allow(clippy::unnecessary_unwrap)]
 pub fn crc32(data: &[::core::primitive::u8]) -> f64 {
-    let mut crc: f64 = 4294967295_f64;
+    let mut crc: i64 = 4294967295_i64;
     {
-        let mut i: f64 = 0_f64;
-        while i < ((data).len() as f64) {
-            crc = self::__tsr_int_ops::xor(self::__tsr_array_ops::at(CRC_TABLE.as_slice(), self::__tsr_int_ops::and(self::__tsr_int_ops::xor(crc, { let __tsr_byte_index = i; if __tsr_byte_index >= 0.0 && __tsr_byte_index.fract() == 0.0 && __tsr_byte_index < ::core::primitive::usize::MAX as f64 { (data).get(__tsr_byte_index as ::core::primitive::usize).copied().map(::core::primitive::f64::from) } else { ::core::option::Option::None } }.expect("value is not undefined")), 255_f64)).map(::core::primitive::f64::from).expect("value is not undefined"), self::__tsr_int_ops::ushr(crc, 8_f64));
-            i += 1_f64;
+        let mut i: i64 = 0_i64;
+        while i < ((data).len() as i64) {
+            crc = i64::from((CRC_TABLE.as_slice().get((((crc as i32) ^ i32::from((data).get(usize::try_from(i).unwrap_or(usize::MAX)).copied().expect("value is not undefined"))) & 255_i32) as usize).copied().expect("value is not undefined") as i32) ^ (((crc as u32) >> 8) as i32));
+            i += 1_i64;
         }
     }
-    self::__tsr_int_ops::ushr(self::__tsr_int_ops::xor(crc, 4294967295_f64), 0_f64)
+    f64::from(((crc as i32) ^ (-1_i32)) as u32)
 }
 
 #[allow(clippy::unnecessary_unwrap)]
 pub fn adler32(data: &[::core::primitive::u8]) -> f64 {
-    let mod_: f64 = 65521_f64;
+    let mod_: i32 = 65521_i32;
     let mut a: f64 = 1_f64;
     let mut b: f64 = 0_f64;
     {
-        let mut start: f64 = 0_f64;
-        while start < ((data).len() as f64) {
-            let end: f64 = IntoIterator::into_iter([start + 5552_f64, (data).len() as f64]).fold(f64::INFINITY, |__tsr_extremum_accumulator, __tsr_extremum_next| { if __tsr_extremum_accumulator.is_nan() || __tsr_extremum_next.is_nan() { f64::NAN } else if __tsr_extremum_next < __tsr_extremum_accumulator || (__tsr_extremum_next == 0.0 && __tsr_extremum_accumulator == 0.0 && __tsr_extremum_next.is_sign_negative()) { __tsr_extremum_next } else { __tsr_extremum_accumulator } });
+        let mut start: i64 = 0_i64;
+        while start < ((data).len() as i64) {
+            let end: i64 = i64::min(start + 5552_i64, (data).len() as i64);
             {
-                let mut i: f64 = start;
+                let mut i: i64 = start;
                 while i < end {
-                    a += { let __tsr_byte_index = i; if __tsr_byte_index >= 0.0 && __tsr_byte_index.fract() == 0.0 && __tsr_byte_index < ::core::primitive::usize::MAX as f64 { (data).get(__tsr_byte_index as ::core::primitive::usize).copied().map(::core::primitive::f64::from) } else { ::core::option::Option::None } }.expect("value is not undefined");
+                    a += f64::from(i32::from((data).get(usize::try_from(i).unwrap_or(usize::MAX)).copied().expect("value is not undefined")));
                     b += a;
-                    i += 1_f64;
+                    i += 1_i64;
                 }
             }
-            a %= mod_;
-            b %= mod_;
-            start += 5552_f64;
+            a %= f64::from(mod_);
+            b %= f64::from(mod_);
+            start += 5552_i64;
         }
     }
-    self::__tsr_int_ops::ushr(self::__tsr_int_ops::or(self::__tsr_int_ops::shl(b, 16_f64), a), 0_f64)
+    f64::from(((self::__tsr_int_ops::int32_value(b) << 16) | self::__tsr_int_ops::int32_value(a)) as u32)
 }
 
 const ALPHABET: &[u16] = &[65, 66, 67, 68, 69, 70, 71, 72, 73, 74, 75, 76, 77, 78, 79, 80, 81, 82, 83, 84, 85, 86, 87, 88, 89, 90, 97, 98, 99, 100, 101, 102, 103, 104, 105, 106, 107, 108, 109, 110, 111, 112, 113, 114, 115, 116, 117, 118, 119, 120, 121, 122, 48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 43, 47];
@@ -63,21 +63,29 @@ const ALPHABET: &[u16] = &[65, 66, 67, 68, 69, 70, 71, 72, 73, 74, 75, 76, 77, 7
 #[allow(clippy::unnecessary_unwrap)]
 pub fn base64(data: &[::core::primitive::u8]) -> ::std::vec::Vec<::core::primitive::u16> {
     let mut out: ::std::vec::Vec<::core::primitive::u16> = ::std::vec![];
-    let mut i: f64 = 0_f64;
+    let mut i: i64 = 0_i64;
     {
-        while (i + 2_f64) < ((data).len() as f64) {
-            let n: f64 = self::__tsr_int_ops::or(self::__tsr_int_ops::or(self::__tsr_int_ops::shl({ let __tsr_byte_index = i; if __tsr_byte_index >= 0.0 && __tsr_byte_index.fract() == 0.0 && __tsr_byte_index < ::core::primitive::usize::MAX as f64 { (data).get(__tsr_byte_index as ::core::primitive::usize).copied().map(::core::primitive::f64::from) } else { ::core::option::Option::None } }.expect("value is not undefined"), 16_f64), self::__tsr_int_ops::shl({ let __tsr_byte_index = i + 1_f64; if __tsr_byte_index >= 0.0 && __tsr_byte_index.fract() == 0.0 && __tsr_byte_index < ::core::primitive::usize::MAX as f64 { (data).get(__tsr_byte_index as ::core::primitive::usize).copied().map(::core::primitive::f64::from) } else { ::core::option::Option::None } }.expect("value is not undefined"), 8_f64)), { let __tsr_byte_index = i + 2_f64; if __tsr_byte_index >= 0.0 && __tsr_byte_index.fract() == 0.0 && __tsr_byte_index < ::core::primitive::usize::MAX as f64 { (data).get(__tsr_byte_index as ::core::primitive::usize).copied().map(::core::primitive::f64::from) } else { ::core::option::Option::None } }.expect("value is not undefined"));
-            out.extend(self::__tsr_text_ops::concat(self::__tsr_text_ops::concat(self::__tsr_text_ops::concat(self::__tsr_text_ops::index_at((ALPHABET.to_vec()).as_slice(), self::__tsr_int_ops::shr(n, 18_f64)).expect("value is not undefined"), (self::__tsr_text_ops::index_at((ALPHABET.to_vec()).as_slice(), self::__tsr_int_ops::and(self::__tsr_int_ops::shr(n, 12_f64), 63_f64)).expect("value is not undefined")).as_slice()), (self::__tsr_text_ops::index_at((ALPHABET.to_vec()).as_slice(), self::__tsr_int_ops::and(self::__tsr_int_ops::shr(n, 6_f64), 63_f64)).expect("value is not undefined")).as_slice()), (self::__tsr_text_ops::index_at((ALPHABET.to_vec()).as_slice(), self::__tsr_int_ops::and(n, 63_f64)).expect("value is not undefined")).as_slice()));
-            i += 3_f64;
+        while (i + 2_i64) < ((data).len() as i64) {
+            let n: i32 = ((i32::from((data).get(usize::try_from(i).unwrap_or(usize::MAX)).copied().expect("value is not undefined")) << 16) | (i32::from((data).get(usize::try_from(i + 1_i64).unwrap_or(usize::MAX)).copied().expect("value is not undefined")) << 8)) | i32::from((data).get(usize::try_from(i + 2_i64).unwrap_or(usize::MAX)).copied().expect("value is not undefined"));
+            out.push(ALPHABET.get((n >> 18) as usize).copied().expect("value is not undefined"));
+            out.push(ALPHABET.get(((n >> 12) & 63_i32) as usize).copied().expect("value is not undefined"));
+            out.push(ALPHABET.get(((n >> 6) & 63_i32) as usize).copied().expect("value is not undefined"));
+            out.push(ALPHABET.get((n & 63_i32) as usize).copied().expect("value is not undefined"));
+            i += 3_i64;
         }
     }
-    if (i + 1_f64) == ((data).len() as f64) {
-        let n: f64 = self::__tsr_int_ops::shl({ let __tsr_byte_index = i; if __tsr_byte_index >= 0.0 && __tsr_byte_index.fract() == 0.0 && __tsr_byte_index < ::core::primitive::usize::MAX as f64 { (data).get(__tsr_byte_index as ::core::primitive::usize).copied().map(::core::primitive::f64::from) } else { ::core::option::Option::None } }.expect("value is not undefined"), 16_f64);
-        out.extend(self::__tsr_text_ops::concat(self::__tsr_text_ops::concat(self::__tsr_text_ops::index_at((ALPHABET.to_vec()).as_slice(), self::__tsr_int_ops::shr(n, 18_f64)).expect("value is not undefined"), (self::__tsr_text_ops::index_at((ALPHABET.to_vec()).as_slice(), self::__tsr_int_ops::and(self::__tsr_int_ops::shr(n, 12_f64), 63_f64)).expect("value is not undefined")).as_slice()), [61, 61].as_slice()));
+    if (i + 1_i64) == ((data).len() as i64) {
+        let n: i32 = i32::from((data).get(usize::try_from(i).unwrap_or(usize::MAX)).copied().expect("value is not undefined")) << 16;
+        out.push(ALPHABET.get((n >> 18) as usize).copied().expect("value is not undefined"));
+        out.push(ALPHABET.get(((n >> 12) & 63_i32) as usize).copied().expect("value is not undefined"));
+        out.extend_from_slice(&[61, 61]);
     } else {
-        if (i + 2_f64) == ((data).len() as f64) {
-            let n: f64 = self::__tsr_int_ops::or(self::__tsr_int_ops::shl({ let __tsr_byte_index = i; if __tsr_byte_index >= 0.0 && __tsr_byte_index.fract() == 0.0 && __tsr_byte_index < ::core::primitive::usize::MAX as f64 { (data).get(__tsr_byte_index as ::core::primitive::usize).copied().map(::core::primitive::f64::from) } else { ::core::option::Option::None } }.expect("value is not undefined"), 16_f64), self::__tsr_int_ops::shl({ let __tsr_byte_index = i + 1_f64; if __tsr_byte_index >= 0.0 && __tsr_byte_index.fract() == 0.0 && __tsr_byte_index < ::core::primitive::usize::MAX as f64 { (data).get(__tsr_byte_index as ::core::primitive::usize).copied().map(::core::primitive::f64::from) } else { ::core::option::Option::None } }.expect("value is not undefined"), 8_f64));
-            out.extend(self::__tsr_text_ops::concat(self::__tsr_text_ops::concat(self::__tsr_text_ops::concat(self::__tsr_text_ops::index_at((ALPHABET.to_vec()).as_slice(), self::__tsr_int_ops::shr(n, 18_f64)).expect("value is not undefined"), (self::__tsr_text_ops::index_at((ALPHABET.to_vec()).as_slice(), self::__tsr_int_ops::and(self::__tsr_int_ops::shr(n, 12_f64), 63_f64)).expect("value is not undefined")).as_slice()), (self::__tsr_text_ops::index_at((ALPHABET.to_vec()).as_slice(), self::__tsr_int_ops::and(self::__tsr_int_ops::shr(n, 6_f64), 63_f64)).expect("value is not undefined")).as_slice()), [61].as_slice()));
+        if (i + 2_i64) == ((data).len() as i64) {
+            let n: i32 = (i32::from((data).get(usize::try_from(i).unwrap_or(usize::MAX)).copied().expect("value is not undefined")) << 16) | (i32::from((data).get(usize::try_from(i + 1_i64).unwrap_or(usize::MAX)).copied().expect("value is not undefined")) << 8);
+            out.push(ALPHABET.get((n >> 18) as usize).copied().expect("value is not undefined"));
+            out.push(ALPHABET.get(((n >> 12) & 63_i32) as usize).copied().expect("value is not undefined"));
+            out.push(ALPHABET.get(((n >> 6) & 63_i32) as usize).copied().expect("value is not undefined"));
+            out.push(61);
         }
     }
     out
@@ -95,20 +103,6 @@ mod __tsr_text_ops {
         if index.is_nan() { 0.0 } else { index.trunc() }
     }
 
-    /// `text[index]`: the code unit at an integral index inside the string, as a string
-    /// (`undefined` otherwise, as the index names no property).
-    pub(super) fn index_at(text: &[u16], index: f64) -> Option<Vec<u16>> {
-        if index >= 0.0 && index.fract() == 0.0 && index < text.len() as f64 {
-            Some(::std::vec![text[index as usize]])
-        } else {
-            None
-        }
-    }
-
-    pub(super) fn concat(mut left: Vec<u16>, right: &[u16]) -> Vec<u16> {
-        left.extend_from_slice(right);
-        left
-    }
     /// `padStart` / `padEnd`: the fill repeats and is cut to the missing length.
     pub(super) fn pad(text: &[u16], length: f64, fill: &[u16], start: bool) -> Vec<u16> {
         let length = integer(length);
@@ -225,61 +219,13 @@ mod __tsr_int_ops {
         to_uint32(value) as i32
     }
 
-    pub(super) fn and(left: f64, right: f64) -> f64 {
-        f64::from(to_int32(left) & to_int32(right))
-    }
-
-    pub(super) fn or(left: f64, right: f64) -> f64 {
-        f64::from(to_int32(left) | to_int32(right))
-    }
-
-    pub(super) fn xor(left: f64, right: f64) -> f64 {
-        f64::from(to_int32(left) ^ to_int32(right))
-    }
-
-    pub(super) fn shl(left: f64, right: f64) -> f64 {
-        f64::from(to_int32(left).wrapping_shl(to_uint32(right) & 31))
-    }
-
-    pub(super) fn shr(left: f64, right: f64) -> f64 {
-        f64::from(to_int32(left) >> (to_uint32(right) & 31))
-    }
-
-    pub(super) fn ushr(left: f64, right: f64) -> f64 {
-        f64::from(to_uint32(left) >> (to_uint32(right) & 31))
-    }
-
-    /// ECMAScript ToBoolean for numbers: false for both zeros and NaN.
-    pub(super) fn truthy(value: f64) -> bool {
-        value != 0.0 && !value.is_nan()
-    }
-
-}
-mod __tsr_array_ops {
-    /// A JavaScript array index read: only an integral, in-bounds number names an element.
-    /// Negative zero reads index 0, as `ToString(-0)` is `"0"`.
-    pub(super) fn at<T: ::core::clone::Clone>(items: &[T], index: f64) -> Option<T> {
-        if index >= 0.0 && index.fract() == 0.0 && index < items.len() as f64 {
-            items.get(index as usize).cloned()
-        } else {
-            None
-        }
+    /// ToInt32 of a number used as an integer operand.
+    pub(super) fn int32_value(value: f64) -> i32 {
+        to_int32(value)
     }
 
 }
 mod __tsr_typed_ops {
-    /// ECMAScript ToUint32: the integer part modulo 2^32 (NaN and infinities are 0).
-    pub(super) fn to_u32(value: f64) -> u32 {
-        if value.abs() < 9_223_372_036_854_775_808.0 {
-            // The exact integer part; its low 32 bits are that integer modulo 2^32.
-            value as i64 as u32
-        } else if value.is_finite() {
-            value.trunc().rem_euclid(4_294_967_296.0) as u32
-        } else {
-            0
-        }
-    }
-
     /// `new Uint8Array(length)`: ECMAScript ToIndex, zero-filled. A length that is negative or
     /// beyond 2^53 - 1, or that cannot be allocated, is a RangeError (a panic here).
     pub(super) fn zeroed<T: ::core::clone::Clone + ::core::default::Default>(
@@ -295,14 +241,6 @@ mod __tsr_typed_ops {
         }
         items.resize(length as usize, T::default());
         items
-    }
-
-    /// A typed array element write: only an integral index inside the array names an element;
-    /// any other index writes nothing. Negative zero is index 0.
-    pub(super) fn set<T>(items: &mut [T], index: f64, value: T) {
-        if index >= 0.0 && index.fract() == 0.0 && index < items.len() as f64 {
-            items[index as usize] = value;
-        }
     }
 
 }

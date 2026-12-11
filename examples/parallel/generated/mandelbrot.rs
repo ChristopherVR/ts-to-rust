@@ -52,7 +52,7 @@ pub fn ascii_art(view: &View) -> ::std::vec::Vec<::core::primitive::u16> {
         while row < view.height {
             let mut line: ::std::vec::Vec<::core::primitive::u16> = ::std::vec![];
             for value in render_row(&cells, (row * 2_f64) + 1_f64).as_slice().iter().copied().map(::core::primitive::f64::from) {
-                line.extend(self::__tsr_text_ops::index_at((SHADES.to_vec()).as_slice(), ((value * (((SHADES.to_vec()).as_slice().len() as f64) - 1_f64)) / 255_f64).floor()).expect("value is not undefined"));
+                line.extend(self::__tsr_text_ops::index_at(SHADES, ((value * ((SHADES.len() as f64) - 1_f64)) / 255_f64).floor()).expect("value is not undefined"));
             }
             lines.push(self::__tsr_text_ops::trim(line.as_slice(), false, true));
             row += 1_f64;
