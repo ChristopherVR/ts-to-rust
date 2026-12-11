@@ -1,7 +1,62 @@
 pub mod __tsr_map {
     use ::std::collections::HashMap;
-    use ::std::hash::Hash;
+    use ::std::hash::{BuildHasher, Hash, Hasher};
     use ::std::vec::Vec;
+
+    /// The key index: a hash map with a fast hasher seeded randomly once per process.
+    pub type Index<S> = HashMap<S, usize, Seeded>;
+
+    #[derive(Clone, Copy, Default)]
+    pub struct Seeded;
+
+    impl BuildHasher for Seeded {
+        type Hasher = Folded;
+        fn build_hasher(&self) -> Folded {
+            static SEED: ::std::sync::OnceLock<u64> = ::std::sync::OnceLock::new();
+            Folded(*SEED.get_or_init(|| ::std::collections::hash_map::RandomState::new().hash_one(0x5eed_u64)))
+        }
+    }
+
+    /// A folded-multiply hasher (as in foldhash): each word is mixed into the state with a
+    /// 64x64->128-bit multiplication whose halves are XORed together.
+    pub struct Folded(u64);
+
+    const MULTIPLIER: u64 = 0x5851_f42d_4c95_7f2d;
+
+    fn fold(state: u64, value: u64) -> u64 {
+        let product = u128::from(state ^ value) * u128::from(MULTIPLIER);
+        (product as u64) ^ ((product >> 64) as u64)
+    }
+
+    impl Hasher for Folded {
+        fn write(&mut self, bytes: &[u8]) {
+            let (chunks, rest) = bytes.as_chunks::<8>();
+            for chunk in chunks {
+                self.0 = fold(self.0, u64::from_le_bytes(*chunk));
+            }
+            if !rest.is_empty() {
+                let mut word = [0_u8; 8];
+                word[..rest.len()].copy_from_slice(rest);
+                self.0 = fold(self.0, u64::from_le_bytes(word) ^ ((rest.len() as u64) << 59));
+            }
+        }
+
+        fn write_u8(&mut self, value: u8) {
+            self.0 = fold(self.0, u64::from(value));
+        }
+
+        fn write_u64(&mut self, value: u64) {
+            self.0 = fold(self.0, value);
+        }
+
+        fn write_usize(&mut self, value: usize) {
+            self.0 = fold(self.0, value as u64);
+        }
+
+        fn finish(&self) -> u64 {
+            fold(self.0, 0x9e37_79b9_7f4a_7c15).rotate_left(23)
+        }
+    }
 
     /// A key JavaScript compares with SameValueZero: a number, string or boolean.
     pub trait Key: Clone {
@@ -12,8 +67,8 @@ pub mod __tsr_map {
         fn slot(&self) -> Self::Slot;
         /// The key as a lookup takes it, without copying it.
         fn query(&self) -> &Self::Query;
-        fn find(index: &HashMap<Self::Slot, usize>, key: &Self::Query) -> Option<usize>;
-        fn take(index: &mut HashMap<Self::Slot, usize>, key: &Self::Query) -> Option<usize>;
+        fn find(index: &Index<Self::Slot>, key: &Self::Query) -> Option<usize>;
+        fn take(index: &mut Index<Self::Slot>, key: &Self::Query) -> Option<usize>;
         /// The key as a Map stores it: negative zero becomes positive zero.
         fn normalized(self) -> Self;
     }
@@ -38,10 +93,10 @@ pub mod __tsr_map {
         fn query(&self) -> &f64 {
             self
         }
-        fn find(index: &HashMap<u64, usize>, key: &f64) -> Option<usize> {
+        fn find(index: &Index<u64>, key: &f64) -> Option<usize> {
             index.get(&number_slot(*key)).copied()
         }
-        fn take(index: &mut HashMap<u64, usize>, key: &f64) -> Option<usize> {
+        fn take(index: &mut Index<u64>, key: &f64) -> Option<usize> {
             index.remove(&number_slot(*key))
         }
         fn normalized(self) -> f64 {
@@ -58,10 +113,10 @@ pub mod __tsr_map {
         fn query(&self) -> &bool {
             self
         }
-        fn find(index: &HashMap<bool, usize>, key: &bool) -> Option<usize> {
+        fn find(index: &Index<bool>, key: &bool) -> Option<usize> {
             index.get(key).copied()
         }
-        fn take(index: &mut HashMap<bool, usize>, key: &bool) -> Option<usize> {
+        fn take(index: &mut Index<bool>, key: &bool) -> Option<usize> {
             index.remove(key)
         }
         fn normalized(self) -> bool {
@@ -78,10 +133,10 @@ pub mod __tsr_map {
         fn query(&self) -> &[u16] {
             self
         }
-        fn find(index: &HashMap<Vec<u16>, usize>, key: &[u16]) -> Option<usize> {
+        fn find(index: &Index<Vec<u16>>, key: &[u16]) -> Option<usize> {
             index.get(key).copied()
         }
-        fn take(index: &mut HashMap<Vec<u16>, usize>, key: &[u16]) -> Option<usize> {
+        fn take(index: &mut Index<Vec<u16>>, key: &[u16]) -> Option<usize> {
             index.remove(key)
         }
         fn normalized(self) -> Vec<u16> {
@@ -97,14 +152,14 @@ pub mod __tsr_map {
     #[derive(Clone)]
     pub struct Map<K: Key, V> {
         entries: Vec<Option<(K, V)>>,
-        index: HashMap<K::Slot, usize>,
+        index: Index<K::Slot>,
     }
 
     impl<K: Key, V> Default for Map<K, V> {
         fn default() -> Self {
             Self {
                 entries: Vec::new(),
-                index: HashMap::new(),
+                index: Index::default(),
             }
         }
     }
@@ -151,6 +206,22 @@ pub mod __tsr_map {
                 }
             }
             self
+        }
+
+        /// `set` with a borrowed key, copied only when it is new.
+        pub fn set_ref(&mut self, key: &K::Query, value: V) -> &mut Self
+        where
+            K::Query: ::std::borrow::ToOwned<Owned = K>,
+        {
+            match K::find(&self.index, key) {
+                Some(position) => {
+                    if let Some(entry) = self.entries[position].as_mut() {
+                        entry.1 = value;
+                    }
+                    self
+                }
+                None => self.set(key.to_owned(), value),
+            }
         }
 
         pub fn delete(&mut self, key: &K::Query) -> bool {
@@ -255,6 +326,15 @@ pub mod __tsr_map {
 
         pub fn add(&mut self, value: K) -> &mut Self {
             self.map.set(value, ());
+            self
+        }
+
+        /// `add` with a borrowed value, copied only when it is new.
+        pub fn add_ref(&mut self, value: &K::Query) -> &mut Self
+        where
+            K::Query: ::std::borrow::ToOwned<Owned = K>,
+        {
+            self.map.set_ref(value, ());
             self
         }
 
