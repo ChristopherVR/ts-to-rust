@@ -367,6 +367,18 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
   const classBySymbol = keyed();
   const classList = [];
   const memberByDecl = keyed();
+  const memberByDeclaration = memberByDecl;
+  const classByNode = keyed();
+  // Generic classes: each template is compiled once per instantiation (see `genericInstance`).
+  // Set while a static field's value is materialized (see emitStatic).
+  let staticCollections = false;
+  // Helpers making an interface's record of methods from a class instance, by class and record.
+  const methodRecordHelpers = new Map();
+  const genericTemplates = [];
+  const genericDecls = keyed();
+  const pendingClasses = [];
+  let membersReady = false;
+  let classesLowering = false;
   const takenFnNames = new Set();
   const pendingDispatch = [];
   const unitScans = new Map();
@@ -982,7 +994,7 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
   function classInstance(type) {
     if (!(type.flags & ts.TypeFlags.Object) || !type.symbol || !(type.symbol.flags & ts.SymbolFlags.Class)
         || type.getConstructSignatures().length) return undefined;
-    const info = classBySymbol.get(type.symbol);
+    const info = classOfType(type);
     return info?.root ? info : undefined;
   }
 
@@ -1258,7 +1270,7 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
   // Whether a top-level statement only computes with its own locals, module constants and
   // functions of the compiled modules and pure built-ins, and only changes its own locals and
   // module constants: then running it at compile time leaves nothing else to observe.
-  function fillsModuleData(statement) {
+  function fillsModuleData(statement, ownerClass = undefined) {
     const pure = new Set(['Math', 'Number', 'String', 'Boolean', 'BigInt', 'Array', 'NaN', 'Infinity', 'undefined',
       'isNaN', 'isFinite', 'parseInt', 'parseFloat', 'Map', 'Set', ...TYPED_ARRAYS.keys()]);
     const project = new Set(modules.keys());
@@ -1272,6 +1284,7 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
       const declaration = symbol?.valueDeclaration ?? symbol?.declarations?.[0];
       if (declaration && declaration.pos >= statement.pos && declaration.end <= statement.end
           && declaration.getSourceFile() === statement.getSourceFile()) return 'own';
+      if (ownerClass && declaration === ownerClass) return 'class';
       if (moduleLevel(declaration)) return ts.isFunctionDeclaration(declaration) ? 'function' : 'constant';
       return builtin(identifier) && pure.has(identifier.text) ? 'builtin' : 'other';
     };
@@ -1290,8 +1303,9 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
         let root = target;
         while (ts.isPropertyAccessExpression(root) || ts.isElementAccessExpression(root) || ts.isParenthesizedExpression(root)
             || ts.isNonNullExpression(root)) root = root.expression;
-        if (!ts.isIdentifier(root) || !['own', 'constant'].includes(kind(root))) ok = false;
-        if (ts.isIdentifier(root) && kind(root) === 'constant' && root === stripParens(target)) ok = false;
+        const ownClass = ownerClass && (root.kind === K.ThisKeyword || ts.isIdentifier(root) && kind(root) === 'class');
+        if (!ownClass && (!ts.isIdentifier(root) || !['own', 'constant'].includes(kind(root)))) ok = false;
+        if ((ownClass || ts.isIdentifier(root) && kind(root) === 'constant') && root === stripParens(target)) ok = false;
       }
       ts.forEachChild(node, scan);
     })(statement);
@@ -1921,6 +1935,14 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
     for (const statement of module.statements) {
       if (ts.isClassDeclaration(statement)) {
         declareClass(statement, index, module === source && Boolean(statement.modifiers?.some(modifier => modifier.kind === K.ExportKeyword)));
+      } else if (ts.isVariableStatement(statement)) {
+        for (const declaration of statement.declarationList.declarations) {
+          const expression = classExpressionOf(declaration);
+          if (expression) {
+            declareClass(expression, index, module === source && Boolean(statement.modifiers?.some(modifier => modifier.kind === K.ExportKeyword)),
+              declaration);
+          }
+        }
       }
     }
   }
@@ -1994,6 +2016,7 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
         const list = statement.declarationList;
         const state = (list.flags & ts.NodeFlags.BlockScoped) === ts.NodeFlags.Let;
         for (const declaration of state ? list.declarations : declarations(list)) {
+          if (classExpressionOf(declaration)) continue;
           const publicBinding = exported || root && exportedBinding === checker.getSymbolAtLocation(declaration.name);
           if (state || changedByFunctions.has(declaration) && declaration.initializer
               && (isTypedConstructor(stripAssertions(declaration.initializer)) || stateCollection(declaration))) {
@@ -5026,9 +5049,22 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
   function methodRecord(value, target, node) {
     if (sharedRecordOf(target)) fail(node, `expected ${target}, got ${value.type}: the interface's fields change, so a record made from the class instance would not see the changes`);
     const info = node && classAtValue(stripParens(node));
-    if (!info || value.ir?.kind !== 'variable') {
-      fail(node, `expected ${target}, got ${value.type}; pass a class instance held by a name`);
+    if (!info) fail(node, `expected ${target}, got ${value.type}; pass a class instance`);
+    if (value.ir?.kind === 'variable') return methodRecordOf(info, value, target, node);
+    // Any other object (`new C()`, a call's result): evaluated once and passed to a helper
+    // that makes the record from its parameter.
+    const key = info.name + ' ' + target;
+    let helper = methodRecordHelpers.get(key);
+    if (!helper) {
+      helper = memberFnName(`${snake(info.name)}_as_${snake(recordOf(target))}`);
+      methodRecordHelpers.set(key, helper);
+      const object = { type: value.type, ir: { kind: 'variable', name: '__tsr_object' } };
+      emitted.push({ kind: 'function', name: helper, params: [{ name: '__tsr_object', type: value.type }], result: target,
+        body: [{ kind: 'return', value: methodRecordOf(info, object, target, node) }], exported: false });
     }
+    return { kind: 'call', name: helper, args: [value.ir] };
+  }
+  function methodRecordOf(info, value, target, node) {
     const fields = recordFields(target).map(field => {
       const owned = funcOf(field.type);
       const member = info.members.get(field.name) ?? inheritedMember(info, field.name);
@@ -8482,8 +8518,10 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
       return declaration && ts.isParameter(declaration) && declaration.parent === implementation
         ? implementation.parameters.indexOf(declaration) : -1;
     };
-    const classImplementations = classList.flatMap(info => [info.ctor,
-      ...info.methods.flatMap(member => member.kind === 'method' ? [member.decl] : [member.get, member.set])])
+    const classImplementations = [...new Set([...classList.flatMap(info => [info.ctor,
+      ...info.methods.flatMap(member => member.kind === 'method' ? [member.decl] : [member.get, member.set])]),
+    ...genericTemplates.flatMap(template => template.node.members.filter(member => ts.isConstructorDeclaration(member)
+      || ts.isMethodDeclaration(member) || ts.isGetAccessorDeclaration(member) || ts.isSetAccessorDeclaration(member)))])]
       .filter(decl => decl?.body);
     implementations.push(...classImplementations.map(implementation => ({ implementation })));
     // Nested function declarations: the parameters one changes are lent to it (`mut<T>` in its
@@ -8668,7 +8706,30 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
     return name;
   }
 
-  function declareClass(node, moduleIndex, exported) {
+  // A module-level `const Name = class { ... }`: the class named by its constant.
+  function classExpressionOf(declaration) {
+    const initializer = declaration.initializer && stripParens(declaration.initializer);
+    return initializer && ts.isClassExpression(initializer) && ts.isIdentifier(declaration.name)
+      && ts.isVariableStatement(declaration.parent.parent) && ts.isSourceFile(declaration.parent.parent.parent)
+      && (declaration.parent.flags & ts.NodeFlags.BlockScoped) === ts.NodeFlags.Const ? initializer : undefined;
+  }
+
+  function declareClass(node, moduleIndex, exported, binding = undefined) {
+    if (binding) {
+      // The constant and the class expression (whose instances' type names it) are one class.
+      const symbol = checker.getTypeAtLocation(node).symbol;
+      const constant = checker.getSymbolAtLocation(binding.name);
+      if (!symbol || !constant || classBySymbol.has(symbol)) fail(node, 'unresolved class expression');
+      if (node.typeParameters?.length) fail(node, 'generic class expressions are unsupported');
+      for (const modifier of node.modifiers ?? []) if (ts.isDecorator(modifier)) fail(modifier, 'decorators are unsupported');
+      const info = { node, symbol, tsName: binding.name.text, name: className(binding.name.text), moduleIndex, exported,
+        abstract: false, fields: [], members: new Map(), statics: new Map(), redeclared: [], methods: [] };
+      classBySymbol.set(symbol, info);
+      classBySymbol.set(constant, info);
+      classByNode.set(node, info);
+      classList.push(info);
+      return;
+    }
     if (!node.name) fail(node, 'anonymous (default-exported) classes are unsupported');
     for (const modifier of node.modifiers ?? []) {
       if (ts.isDecorator(modifier)) fail(modifier, 'decorators are unsupported');
@@ -8676,14 +8737,138 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
         fail(modifier, 'unsupported class modifier: ' + modifier.getText());
       }
     }
-    if (node.typeParameters?.length) fail(node, 'generic classes are unsupported');
     const symbol = checker.getSymbolAtLocation(node.name);
     if (!symbol || classBySymbol.has(symbol)) fail(node.name, 'duplicate or unresolved class: ' + node.name.text);
+    if (node.typeParameters?.length) {
+      // A template: compiled once per distinct list of type arguments, like a generic function.
+      const template = { node, symbol, tsName: node.name.text, moduleIndex, exported, generic: true,
+        typeParams: node.typeParameters.map(parameter => checker.getTypeAtLocation(parameter)), instances: new Map(),
+        abstract: Boolean(node.modifiers?.some(modifier => modifier.kind === K.AbstractKeyword)) };
+      classBySymbol.set(symbol, template);
+      classByNode.set(node, template);
+      genericTemplates.push(template);
+      for (const member of node.members) {
+        if (ts.isClassStaticBlockDeclaration(member) || member.modifiers?.some(modifier => modifier.kind === K.StaticKeyword)) {
+          fail(member, 'static members of generic classes are unsupported');
+        }
+        genericDecls.set(member, template);
+        if (ts.isConstructorDeclaration(member)) {
+          for (const param of member.parameters) if (ts.getModifiers(param)?.length) genericDecls.set(param, template);
+        }
+      }
+      return;
+    }
     const info = { node, symbol, tsName: node.name.text, name: className(node.name.text), moduleIndex, exported,
       abstract: Boolean(node.modifiers?.some(modifier => modifier.kind === K.AbstractKeyword)),
       fields: [], members: new Map(), statics: new Map(), redeclared: [], methods: [] };
     classBySymbol.set(symbol, info);
+    classByNode.set(node, info);
     classList.push(info);
+  }
+
+  // The compiled class of a class instance type: the class, or the instance of a generic
+  // class for the type's arguments (undefined when an argument has no compiler type).
+  function classOfType(type, node) {
+    const info = type?.symbol && classBySymbol.get(type.symbol);
+    if (!info?.generic) return info;
+    const references = type.objectFlags & ts.ObjectFlags.Reference ? checker.getTypeArguments(type) : [];
+    if (references.length < info.typeParams.length) return undefined;
+    const args = references.slice(0, info.typeParams.length).map(argument => valueType(argument));
+    if (args.some(argument => !argument)) return undefined;
+    return genericInstance(info, args, node);
+  }
+
+  // The class compiled from a generic class for value types `args`: its fields, members and
+  // signatures are those of the template with each type parameter replaced by its argument.
+  function genericInstance(template, args, node) {
+    const key = JSON.stringify(args);
+    const known = template.instances.get(key);
+    if (known) return known;
+    if (template.instances.size >= 32) fail(node ?? template.node, 'too many instantiations of a generic class');
+    const extendsClause = template.node.heritageClauses?.find(clause => clause.token === K.ExtendsKeyword);
+    if (classesLowering && (extendsClause || template.extended)) {
+      // Overriding dispatch is decided as calls are lowered, so the classes of a hierarchy
+      // must all be known by then.
+      fail(node ?? template.node, `${template.tsName} belongs to a class hierarchy, so it must be instantiated with concrete types outside generic code`);
+    }
+    const suffix = args.map(type => type.split(/[^A-Za-z0-9]+/u).filter(Boolean)
+      .map(part => part[0].toUpperCase() + part.slice(1)).join('')).join('');
+    const own = new Map(template.typeParams.map((parameter, index) => [parameter, args[index]]));
+    const info = { node: template.node, symbol: template.symbol, tsName: template.tsName,
+      name: className(template.tsName + 'Of' + suffix), moduleIndex: template.moduleIndex, exported: false,
+      abstract: template.abstract, fields: [], members: new Map(), statics: new Map(), redeclared: [], methods: [],
+      template, typeArgs: args, memberByDecl: new Map(), subst: own };
+    template.instances.set(key, info);
+    const saved = typeSubst;
+    typeSubst = new Map([...saved, ...own]);
+    try {
+      resolveBase(info);
+    } finally {
+      typeSubst = saved;
+    }
+    info.subst = new Map([...(info.base?.subst ?? []), ...own]);
+    classList.push(info);
+    placeClass(info);
+    if (membersReady) finishClass(info);
+    pendingClasses.push(info);
+    return info;
+  }
+
+  // The compiled class an `extends` names (a generic base instantiated for its arguments).
+  function resolveBase(info) {
+    if (info.based || info.synthetic) return;
+    info.based = true;
+    const extend = info.node.heritageClauses?.find(clause => clause.token === K.ExtendsKeyword);
+    if (!extend) return;
+    const [heritage] = extend.types;
+    const target = heritage.expression;
+    if (ts.isIdentifier(target) && builtin(target)) {
+      if (target.text !== 'Error') {
+        fail(heritage, `subclassing the built-in ${target.text} is unsupported (only Error can be extended)`);
+      }
+      info.base = errorClass();
+      return;
+    }
+    const named = ts.isIdentifier(target) ? target : ts.isPropertyAccessExpression(target) ? target.name : undefined;
+    let base = named && classBySymbol.get(canonical(checker.getSymbolAtLocation(named)));
+    if (base?.generic) {
+      base = classOfType(checker.getTypeAtLocation(heritage), heritage);
+      if (!base) fail(heritage, 'unsupported type arguments of a generic base class');
+    } else if (heritage.typeArguments?.length) {
+      fail(heritage, 'extending a generic class is unsupported');
+    }
+    if (!base) {
+      fail(heritage, 'extends must name a class declared in the compiled modules (mixins, class expressions and other values are unsupported)');
+    }
+    info.base = base;
+  }
+
+  // The depth and root of a class, from its bases.
+  function placeClass(info) {
+    if (info.root) return;
+    resolveBase(info);
+    if (info.base) placeClass(info.base);
+    info.depth = info.base ? info.base.depth + 1 : 0;
+    info.root = info.base ? info.base.root : info.unionBase ?? info;
+  }
+
+  // Members (`collectMembers`) and signatures (`bindMembers`) of a class, under the type
+  // substitution of a generic class's instance.
+  function classPhase(info, flag, work) {
+    if (info[flag] || info.synthetic) return;
+    info[flag] = true;
+    const saved = typeSubst;
+    if (info.subst) typeSubst = info.subst;
+    try {
+      work(info);
+    } finally {
+      typeSubst = saved;
+    }
+  }
+  function finishClass(info) {
+    if (info.base) finishClass(info.base);
+    classPhase(info, 'collected', collectMembers);
+    classPhase(info, 'bound', bindMembers);
   }
 
   // Records whose fields code changes. A JavaScript object is shared by every reference to it,
@@ -8922,39 +9107,54 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
 
   // Resolve bases, members and signatures once every module's classes are declared.
   function resolveClasses() {
-    for (const info of classList) {
+    for (const info of [...classList, ...genericTemplates]) {
       const extend = info.node.heritageClauses?.find(clause => clause.token === K.ExtendsKeyword);
-      if (!extend) continue;
-      const [heritage] = extend.types;
-      const target = heritage.expression;
-      if (ts.isIdentifier(target) && builtin(target) && target.text !== 'Error') {
-        fail(heritage, `subclassing the built-in ${target.text} is unsupported (only Error can be extended)`);
-      }
-      if (heritage.typeArguments?.length) fail(heritage, 'extending a generic class is unsupported');
-      if (ts.isIdentifier(target) && builtin(target)) {
-        if (target.text !== 'Error') {
-          fail(heritage, `subclassing the built-in ${target.text} is unsupported (only Error can be extended)`);
-        }
-        info.base = errorClass();
-        continue;
-      }
-      const named = ts.isIdentifier(target) ? target : ts.isPropertyAccessExpression(target) ? target.name : undefined;
+      const target = extend?.types[0].expression;
+      const named = target && (ts.isIdentifier(target) ? target : ts.isPropertyAccessExpression(target) ? target.name : undefined);
       const base = named && classBySymbol.get(canonical(checker.getSymbolAtLocation(named)));
-      if (!base) {
-        fail(heritage, 'extends must name a class declared in the compiled modules (mixins, class expressions and other values are unsupported)');
+      if (base) {
+        base.extended = true;
+        if (info.generic) info.baseUnit = base;
       }
-      info.base = base;
     }
+    for (const info of [...classList]) resolveBase(info);
     mergeClassUnions();
-    const depth = info => info.base ? depth(info.base) + 1 : 0;
-    const ordered = [...classList].sort((a, b) => depth(a) - depth(b));
-    for (const info of ordered) {
-      info.depth = depth(info);
-      info.root = info.base ? info.base.root : info.unionBase ?? info;
+    for (const info of [...classList]) placeClass(info);
+    // Members of every class before any signature; classes instantiated meanwhile join in.
+    for (const [flag, work] of [['collected', collectMembers], ['bound', bindMembers]]) {
+      for (;;) {
+        const todo = classList.filter(info => !info[flag]).sort((a, b) => a.depth - b.depth);
+        if (!todo.length) break;
+        for (const info of todo) {
+          if (flag === 'bound') classPhase(info, 'collected', collectMembers);
+          classPhase(info, flag, work);
+        }
+      }
     }
-    for (const info of ordered) collectMembers(info);
-    for (const info of ordered) bindMembers(info);
+    membersReady = true;
+    // Instantiations with concrete type arguments anywhere in the program.
+    for (const module of modules.keys()) {
+      (function scan(node) {
+        if (ts.isNewExpression(node) || ts.isTypeReferenceNode(node) || ts.isExpressionWithTypeArguments(node)) {
+          const type = ts.isTypeReferenceNode(node) ? checker.getTypeFromTypeNode(node) : checker.getTypeAtLocation(node);
+          const template = type?.symbol && classBySymbol.get(type.symbol);
+          if (template?.generic && !containsTypeParameter(type)) classOfType(type, node);
+        }
+        ts.forEachChild(node, scan);
+      })(module);
+    }
     shareUnionRecords();
+  }
+
+  function containsTypeParameter(type, seen = new Set()) {
+    if (!type || seen.has(type)) return false;
+    seen.add(type);
+    if (type.flags & ts.TypeFlags.TypeParameter) return true;
+    if (type.isUnionOrIntersection()) return type.types.some(part => containsTypeParameter(part, seen));
+    if (type.objectFlags & ts.ObjectFlags.Reference) {
+      return checker.getTypeArguments(type).some(part => containsTypeParameter(part, seen));
+    }
+    return false;
   }
 
   // `A | B` of classes from different hierarchies: their top classes get one synthetic abstract
@@ -9217,6 +9417,7 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
   }
 
   function collectMembers(info) {
+    const memberByDecl = info.memberByDecl ?? memberByDeclaration;
     const ctors = info.node.members.filter(ts.isConstructorDeclaration);
     if (ctors.length > 1 || ctors.some(ctor => !ctor.body)) fail(ctors[0], 'constructor overloads are unsupported');
     info.ctor = ctors[0];
@@ -9230,7 +9431,17 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
         indexStorage(info, member);
         continue;
       }
-      if (ts.isClassStaticBlockDeclaration(member)) fail(member, 'static initialization blocks are unsupported');
+      if (ts.isClassStaticBlockDeclaration(member)) {
+        // It runs as the class is defined, while the modules load: at compile time, like
+        // top-level code filling module data, and the class's static fields take the values it
+        // leaves (see `emitStatic`).
+        if (!fillsModuleData(member.body, info.node)) {
+          fail(member, 'a static initialization block may only use its class, module constants and functions, and change its own locals, module data and its class\'s static fields');
+        }
+        (info.staticBlocks ??= []).push(member);
+        topLevelCode.push(member);
+        continue;
+      }
       for (const modifier of member.modifiers ?? []) {
         if (ts.isDecorator(modifier)) fail(modifier, 'decorators are unsupported');
         if (modifier.kind === K.AccessorKeyword) fail(modifier, 'auto-accessor fields are unsupported');
@@ -9412,7 +9623,7 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
     if (info.ctor) info.ctorSignature = signatureOf(info.ctor, [], true);
     if (!info.abstract) {
       const signature = owner?.ctorSignature ?? { params: [], defaults: [], optional: [] };
-      info.ctorBinding = { name: memberFnName(prefix + '_new'), module: info.node.getSourceFile(),
+      info.ctorBinding = { name: memberFnName(prefix + '_new'), module: info.node.getSourceFile(), subst: info.subst,
         declaration: owner?.ctor ?? info.node, params: signature.params, defaults: signature.defaults,
         optional: signature.optional, rest: signature.rest, result: classType(info) };
     }
@@ -9423,7 +9634,7 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
         const key = member.key === ITERATOR_KEY ? 'symbol_iterator' : member.key === ASYNC_ITERATOR_KEY ? 'symbol_async_iterator'
           : snake(member.key);
         member.binding = { name: memberFnName(joinName(`${prefix}${member.static ? '_static' : ''}`, key)),
-          module: info.node.getSourceFile(), declaration: member.decl, ...signature,
+          module: info.node.getSourceFile(), declaration: member.decl, ...signature, subst: info.subst,
           thisType: member.static ? undefined : thisType };
         if (member.base?.binding && JSON.stringify([member.base.binding.params, member.base.binding.defaults, member.base.binding.result])
             !== JSON.stringify([signature.params, signature.defaults, signature.result])) {
@@ -9442,7 +9653,7 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
           fail(decl, 'unsupported field type: ' + unsupportedType(checker.getTypeAtLocation(decl)));
         }
         member[which + 'Binding'] = { name: memberFnName(joinName(`${prefix}_${which}`, snake(member.key))),
-          module: info.node.getSourceFile(), declaration: decl, ...signature, thisType };
+          module: info.node.getSourceFile(), declaration: decl, ...signature, thisType, subst: info.subst };
         const inherited = member.base?.[which + 'Binding'];
         // A getter may narrow the optional result of the getter it overrides (the dispatcher
         // wraps it).
@@ -9470,6 +9681,17 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
     const symbol = checker.getSymbolAtLocation(node.name);
     const declarations = symbol?.declarations ?? [];
     const found = new Set(declarations.map(decl => memberByDecl.get(decl)).filter(Boolean));
+    const templateDecl = declarations.find(decl => genericDecls.has(decl));
+    if (templateDecl) {
+      // A member of a generic class: the one of the instance the receiver belongs to.
+      const template = genericDecls.get(templateDecl);
+      let owner = classAtValue(node.expression);
+      while (owner && owner.template !== template) owner = owner.base;
+      const member = owner?.memberByDecl.get(templateDecl);
+      if (member) found.add(member);
+      else if (quiet) return genericMember(templateDecl);
+      else fail(node, `unsupported member ${node.name.text} of generic class ${template.tsName}`);
+    }
     if (found.size > 1) {
       if (quiet) return [...found][0];
       fail(node, 'a member read through a union of classes is unsupported');
@@ -9493,12 +9715,24 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
     if (node.kind === K.SuperKeyword || node.kind === K.ThisKeyword) {
       const type = checker.getTypeAtLocation(node);
       const constraint = type.flags & ts.TypeFlags.TypeParameter ? checker.getBaseConstraintOfType(type) : type;
-      return constraint?.symbol && classBySymbol.get(constraint.symbol);
+      return constraint?.symbol && classOfType(constraint, node);
     }
     const type = checker.getNonNullableType(typeAt(node));
     const resolved = type.flags & ts.TypeFlags.TypeParameter ? checker.getBaseConstraintOfType(type) : type;
     if (!resolved?.symbol || !(resolved.symbol.flags & ts.SymbolFlags.Class)) return undefined;
-    return classBySymbol.get(resolved.symbol);
+    return classOfType(resolved, node);
+  }
+
+  // Effect analysis of a generic class's member where no instance is known: one stand-in per
+  // declaration, which every instance's member of that declaration also counts as.
+  const genericMembers = keyed();
+  function genericMember(decl) {
+    if (!genericMembers.has(decl)) {
+      const template = genericDecls.get(decl);
+      const kind = ts.isMethodDeclaration(decl) ? 'method' : ts.isGetAccessorDeclaration(decl) || ts.isSetAccessorDeclaration(decl) ? 'accessor' : 'field';
+      genericMembers.set(decl, { kind, key: decl.name?.text ?? '', class: template, decl, generic: true });
+    }
+    return genericMembers.get(decl);
   }
 
   function thisValue(node) {
@@ -9528,7 +9762,7 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
 
   // A field, static field or getter read.
   function memberRead(node, locals) {
-    if (node.expression.kind === K.SuperKeyword) fail(node, 'super.property is unsupported; only super.method() calls are');
+    if (node.expression.kind === K.SuperKeyword) return superAccessor(node, 'get');
     if (forcedMember?.node !== node) {
       const union = unionDispatch(node, node, locals, () => memberRead(node, locals));
       if (union) return union;
@@ -9554,6 +9788,23 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
     if (definedOf(object.type)) fail(node.expression, 'reading a field of an object that may be missing is unsupported here; test it first');
     if (isCollection(member.type)) staleCheck(node, member);
     return narrowRead({ type: member.type, ir: { kind: 'load', target: { kind: 'field', object: object.ir, field: member.ir } } }, node);
+  }
+
+  // `super.x` (`which` = 'get') or `super.x = v` ('set'): the accessor a base class defines,
+  // called on this object without dispatch, as JavaScript looks it up from the base prototype.
+  // A field is the object's own property, not the prototype's, so `super.field` would be
+  // `undefined`: that, methods as values and static members fail.
+  function superAccessor(node, which) {
+    const member = memberAt(node, true);
+    if (member?.kind !== 'accessor' || member.class?.static) {
+      fail(node, member?.kind === 'method' ? 'a method cannot be used as a value; call super.method() instead'
+        : 'super.property only reads and writes accessors of a base class (a field read through super is undefined in JavaScript)');
+    }
+    if (!member[which]?.body) fail(node, `the base class defines no ${which === 'get' ? 'getter' : 'setter'} ${member.key} with a body`);
+    const receiver = thisValue(node.expression).ir;
+    const fn = member[which + 'Binding'];
+    if (which === 'set') return { ...fn, receiver };
+    return { type: fn.result, ir: { kind: 'call', name: fn.name, args: [receiver] } };
   }
 
   // Calls of methods (with dynamic dispatch), static methods and `super.method()`.
@@ -9656,10 +9907,13 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
   function newObject(node, locals) {
     const target = node.expression;
     if (ts.isClassExpression(stripParens(target))) fail(node, 'class expressions are unsupported');
-    const info = (ts.isIdentifier(target) || ts.isPropertyAccessExpression(target)) && classBySymbol.get(targetSymbol(target));
+    let info = (ts.isIdentifier(target) || ts.isPropertyAccessExpression(target)) && classBySymbol.get(targetSymbol(target));
     if (!info) return undefined;
     if (info.abstract) fail(node, 'cannot create an instance of an abstract class');
-    if (node.typeArguments) fail(node, 'explicit type arguments are unsupported');
+    if (info.generic) {
+      info = classOfType(checker.getTypeAtLocation(node), node);
+      if (!info) fail(node, 'unsupported type arguments of a generic class: ' + typeName(checker.getTypeAtLocation(node)));
+    } else if (node.typeArguments) fail(node, 'explicit type arguments are unsupported');
     const args = argumentValues(info.ctorBinding, node, locals);
     return { type: classType(info), ir: { kind: 'call', name: info.ctorBinding.name,
       args: callArguments(info.ctorBinding, node, args, locals) } };
@@ -9677,6 +9931,11 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
       }
       const info = (ts.isIdentifier(right) || ts.isPropertyAccessExpression(right)) && classBySymbol.get(targetSymbol(right));
       if (!info) fail(node.right, 'instanceof on a caught error requires an error class');
+      if (info.generic) {
+        // Any instantiation of the generic error class.
+        const tests = [...info.instances.values()].map(instance => ({ kind: 'caughtis', name: caught.name, class: instance.name }));
+        return { type: 'bool', ir: tests.length ? tests.reduce((left, right) => ({ kind: 'binary', op: '||', left, right })) : FALSE };
+      }
       return { type: 'bool', ir: { kind: 'caughtis', name: caught.name, class: info.name } };
     }
     if (ts.isIdentifier(right) && ['Uint8Array', 'ArrayBuffer'].includes(right.text) && builtin(right)) {
@@ -9691,6 +9950,18 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
     if (!info) fail(node.right, 'instanceof requires a class declared in the compiled modules');
     const value = expression(node.left, locals);
     if (!objectOf(value.type)) fail(node.left, 'instanceof requires an object of a compiled class');
+    if (info.generic) {
+      // `x instanceof Box` holds for every instantiation of Box in x's hierarchy.
+      const root = objectOf(value.type);
+      const candidates = [...info.instances.values()].filter(instance => instance.root.name === root);
+      if (candidates.length > 1 && !isPure(node.left)) fail(node.left, 'instanceof of a generic class needs a pure operand');
+      if (!candidates.length) {
+        if (!isPure(node.left)) fail(node.left, 'instanceof of a generic class needs a pure operand');
+        return { type: 'bool', ir: FALSE };
+      }
+      return { type: 'bool', ir: candidates.map(instance => ({ kind: 'instanceof', value: value.ir, class: instance.name }))
+        .reduce((left, right) => ({ kind: 'binary', op: '||', left, right })) };
+    }
     return { type: 'bool', ir: { kind: 'instanceof', value: value.ir, class: info.name } };
   }
 
@@ -9722,6 +9993,8 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
       if (!ts.isPropertyAccessExpression(receiver) || q(receiver) || !FIELD_MUTATORS.has(update.expression.name.text)) return undefined;
       const member = memberAt(receiver, true);
       if (!member || (member.kind !== 'field' && member.kind !== 'static')) return undefined;
+      // `this.cache.set(k, v)` of an object field is a method call.
+      if (handleOf(member.type)) return undefined;
       return fieldMutation(update, receiver, member, locals);
     }
     if (!ts.isBinaryExpression(update) || !assignment.has(update.operatorToken.kind)) return undefined;
@@ -9746,7 +10019,12 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
       }
     }
     if (ts.isPropertyAccessExpression(left) && !q(left)) {
-      if (left.expression.kind === K.SuperKeyword) fail(left, 'assigning super.property is unsupported');
+      if (left.expression.kind === K.SuperKeyword) {
+        if (update.operatorToken.kind !== K.EqualsToken) fail(left, 'compound assignment of super.property is unsupported');
+        const set = superAccessor(left, 'set');
+        return [{ kind: 'expr', value: { kind: 'call', name: set.name, args: [set.receiver,
+          coerce(owned(expression(update.right, locals), update.right), set.params[0], update.right)] } }];
+      }
       const member = memberAt(left);
       if (!member) return undefined;
       const op = assignment.get(update.operatorToken.kind);
@@ -9959,7 +10237,7 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
       const used = { direct: new Set(), callees: new Set() };
       consumer.forEach(arg => scanEffects(arg, used));
       const effects = effectsOf(used);
-      if (!effects.has(member) && !effects.has(ALL_FIELDS)) return;
+      if (!effects.has(effectKey(member)) && !effects.has(ALL_FIELDS)) return;
     }
     const context = readContext(node);
     const into = { direct: new Set(), callees: new Set() };
@@ -9979,7 +10257,7 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
       scanEffects(context, into);
     }
     const effects = effectsOf(into);
-    if (effects.has(member) || effects.has(ALL_FIELDS)) {
+    if (effects.has(effectKey(member)) || effects.has(ALL_FIELDS)) {
       fail(node, `reading ${member.state ? 'module state' : 'field'} ${member.key} copies its ${elementOf(member.type) ? 'array' : 'collection'}, but the surrounding `
         + 'statement may change that field in place while the copy is in use (JavaScript would share it); '
         + 'read it in a separate statement, or copy it explicitly');
@@ -10030,15 +10308,15 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
         const callee = stripParens(node.expression);
         let known = false;
         if (callee.kind === K.SuperKeyword) {
-          const owner = ts.findAncestor(node, ts.isClassDeclaration);
-          const info = owner?.name && classBySymbol.get(checker.getSymbolAtLocation(owner.name));
-          if (info?.base) into.callees.add(info.base);
+          const owner = ts.findAncestor(node, ts.isClassLike);
+          const info = owner && classByNode.get(owner);
+          if (info?.base ?? info?.baseUnit) into.callees.add(info.base ?? info.baseUnit);
           known = true;
         } else if (ts.isPropertyAccessExpression(callee)) {
           const receiver = stripParens(callee.expression);
           if (FIELD_MUTATORS.has(callee.name.text) && ts.isPropertyAccessExpression(receiver)) {
             const member = memberAt(receiver, true);
-            if (member && (member.kind === 'field' || member.kind === 'static')) into.direct.add(member);
+            if (member && (member.kind === 'field' || member.kind === 'static')) into.direct.add(effectKey(member));
           }
           const state = FIELD_MUTATORS.has(callee.name.text) && stateCollectionAt(receiver);
           if (state) into.direct.add(state);
@@ -10069,7 +10347,7 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
           && (ts.isElementAccessExpression(node.left) || ts.isPropertyAccessExpression(node.left))) {
         const inner = stripParens(node.left.expression);
         const member = ts.isPropertyAccessExpression(inner) && memberAt(inner, true);
-        if (member && (member.kind === 'field' || member.kind === 'static')) into.direct.add(member);
+        if (member && (member.kind === 'field' || member.kind === 'static')) into.direct.add(effectKey(member));
         const state = stateCollectionAt(inner);
         if (state) into.direct.add(state);
       }
@@ -10088,7 +10366,21 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
     return into;
   }
 
+  // The effect of changing a field: the field, or for a generic class's field its declaration.
+  function effectKey(member) {
+    return member.class?.template ? genericMember(member.decl) : member;
+  }
+
   function familyUnits(member, which) {
+    if (member.generic) {
+      const kind = which === 'method' ? ts.isMethodDeclaration : which === 'get' ? ts.isGetAccessorDeclaration : ts.isSetAccessorDeclaration;
+      const units = member.class.node.members.filter(other => kind(other) && other.name?.text === member.key);
+      for (const instance of member.class.instances.values()) {
+        const own = instance.memberByDecl.get(member.decl);
+        if (own) units.push(...familyUnits(own, which));
+      }
+      return units;
+    }
     const units = [];
     const add = candidate => {
       const decl = which === 'method' ? candidate.decl : candidate[which];
@@ -10106,7 +10398,13 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
     if (unitScans.has(unit)) return unitScans.get(unit);
     const into = { direct: new Set(), callees: new Set() };
     unitScans.set(unit, into);
-    if (classList.includes(unit)) {
+    if (unit?.generic) {
+      if (unit.baseUnit) into.callees.add(unit.baseUnit);
+      for (const member of unit.node.members) {
+        if (ts.isConstructorDeclaration(member)) scanEffects(member, into);
+        else if (ts.isPropertyDeclaration(member) && member.initializer) scanEffects(member.initializer, into);
+      }
+    } else if (classList.includes(unit)) {
       if (unit.base) into.callees.add(unit.base);
       if (unit.ctor) scanEffects(unit.ctor, into);
       for (const field of unit.fields) if (field.initializer) scanEffects(field.initializer, into);
@@ -10170,6 +10468,15 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
   // object at the end, or before the first statement of C's own constructor that uses `this`
   // other than to read and assign fields.
   function emitConstructor(info) {
+    const saved = typeSubst;
+    typeSubst = info.subst ?? new Map();
+    try {
+      emitConstructorBody(info);
+    } finally {
+      typeSubst = saved;
+    }
+  }
+  function emitConstructorBody(info) {
     const binding = info.ctorBinding;
     const owner = ctorOwnerOf(info);
     const chain = [];
@@ -10531,7 +10838,26 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
   function emitStatic(field) {
     const initializer = field.decl.initializer;
     let value;
-    if (!initializer) {
+    const [block] = field.class.staticBlocks ?? [];
+    if (block) {
+      // The value the class's static blocks leave once the modules have loaded.
+      if (ts.isPrivateIdentifier(field.decl.name)) {
+        fail(field.decl, 'a #private static field of a class with a static block cannot be read at compile time');
+      }
+      evaluateModules ??= createModuleEvaluator(program, checker, source, new Set(modules.keys()));
+      const result = evaluateModules(field.class.node.getSourceFile(), `${field.class.tsName}.${field.key}`);
+      // A static field's `Map` or `Set` is rebuilt from its entries (module data keeps its own rules).
+      staticCollections = true;
+      try {
+        value = !result.error && materialize(result.value, field.type, field.decl);
+      } finally {
+        staticCollections = false;
+      }
+      if (!value) {
+        fail(block, `a static block runs when the modules load at compile time, and static field ${field.key} could not be computed from it`
+          + (result.error ? ': ' + result.error : ''));
+      }
+    } else if (!initializer) {
       if (!definedOf(field.type)) fail(field.decl, 'a static field needs an initializer');
       value = { kind: 'undefined', type: field.type };
     } else {
@@ -10584,7 +10910,7 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
     if (!method || !(ts.isMethodDeclaration(method) || ts.isGetAccessorDeclaration(method)) || !ts.isClassDeclaration(method.parent)
         || method.modifiers?.some(modifier => modifier.kind === K.StaticKeyword)) return false;
     const info = classBySymbol.get(checker.getSymbolAtLocation(method.parent.name));
-    if (!info || info.base || info.exported || classList.some(other => other.base === info) || !confinedClass(info)) return false;
+    if (!info || info.generic || info.base || info.exported || classList.some(other => other.base === info) || !confinedClass(info)) return false;
     const references = [];
     for (const module of modules.keys()) {
       (function scan(child) {
@@ -10805,12 +11131,19 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
       if (info) info.exported = true;
     }
   }
+  classesLowering = true;
   for (const module of modules.keys()) {
     for (const statement of module.statements) {
       if (ts.isClassDeclaration(statement)) {
-        emitClass(classBySymbol.get(checker.getSymbolAtLocation(statement.name)));
+        const info = classBySymbol.get(checker.getSymbolAtLocation(statement.name));
+        if (!info.generic) emitClass(info);
       } else if (ts.isVariableStatement(statement)) {
         for (const declaration of statement.declarationList.declarations) {
+          const expression = classExpressionOf(declaration);
+          if (expression) {
+            emitClass(classByNode.get(expression));
+            continue;
+          }
           const callable = callables.get(declaration);
           if (callable) {
             emitCallable(callable);
@@ -10828,7 +11161,8 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
     }
   }
   // Instances of generic functions, including those other instances call.
-  while (pendingInstances.length || pendingDispatch.length) {
+  while (pendingInstances.length || pendingDispatch.length || pendingClasses.length) {
+    while (pendingClasses.length) emitClass(pendingClasses.shift());
     while (pendingInstances.length) emitCallable(pendingInstances.shift());
     while (pendingDispatch.length) emitDispatcher(pendingDispatch.shift());
   }
@@ -10954,6 +11288,23 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
         items.push(item);
       }
       return { kind: 'arrayliteral', type, items };
+    }
+    const pair = staticCollections && mapOf(type);
+    if (pair) {
+      if (tag !== '[object Map]') return undefined;
+      const entries = [];
+      for (const [key, item] of value) {
+        const k = materialize(key, pair[0], node, depth + 1);
+        const v = materialize(item, pair[1], node, depth + 1);
+        if (!k || !v) return undefined;
+        entries.push({ key: k, value: v });
+      }
+      return { kind: 'mapliteral', type, entries };
+    }
+    if (staticCollections && setOf(type)) {
+      if (tag !== '[object Set]') return undefined;
+      const items = materialize([...value], arrayOf(setOf(type)), node, depth + 1);
+      return items && { kind: 'setfrom', type, input: items };
     }
     const entry = dictOf(type);
     if (entry) {

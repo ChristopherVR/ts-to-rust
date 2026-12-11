@@ -433,7 +433,7 @@ test('classes fail closed where Rust would differ from JavaScript', t => {
   for (const [source, message] of [
     ['export function f(): number { const C = class { x = 1; }; return new C().x; }', /class expressions are unsupported/u],
     ['function dec(target: unknown, context: ClassDecoratorContext): void {}\n@dec class A { x = 1; }\nexport function f(): number { return new A().x; }', /decorators are unsupported/u],
-    ['const Base = class { x = 1; };\nclass A extends Base {}\nexport function f(): number { return new A().x; }', /extends must name a class declared in the compiled modules/u],
+    ['function make() { return class { x = 1; }; }\nclass A extends make() {}\nexport function f(): number { return new A().x; }', /extends must name a class declared in the compiled modules/u],
     ['class Bag extends Map<string, number> {}\nexport function f(): number { return new Bag().size; }', /subclassing the built-in Map is unsupported/u],
     ['class D { [key: string]: number; }\nexport function f(): number { return 1; }', /only numeric index signatures are supported on classes/u],
     ['class D { [i: number]: number; }\nexport function f(): number { return 1; }', /an index signature type must include undefined/u],
@@ -446,8 +446,8 @@ test('classes fail closed where Rust would differ from JavaScript', t => {
     [counter + 'function grab(c: Counter): number[] { return c.items; }\nexport function f(): number { return grab(new Counter()).length; }', /returning an array, dictionary, Map or Set read from a field/u],
     [counter + 'export function f(): number { const c = new Counter(); const all = [c.items]; return all.length; }', /would share it in JavaScript/u],
     ['class A { k = 1; f = (n: number): number => n + this.k; }\nexport function f(): number { return new A().f(1); }', /function value cannot use `this`/u],
-    ['class G<T> { constructor(readonly v: T) {} }\nexport function f(): number { return new G(1).v; }', /generic classes are unsupported/u],
-    ['class A { static n = 0; static { A.n = 1; } }\nexport function f(): number { return A.n; }', /static initialization blocks are unsupported/u],
+    ['class G<T> { static n = 0; constructor(readonly v: T) {} }\nexport function f(): number { return new G(1).v; }', /static members of generic classes are unsupported/u],
+    ['let seen = 0;\nclass A { static n = 0; static { seen++; A.n = 1; } }\nexport function f(): number { return A.n + seen; }', /a static initialization block may only use its class/u],
     ['class Oops { x = 1; }\nexport function f(): number { if (Math.abs(1) > 0) throw new Oops(); return 1; }', /only objects of classes extending Error can be thrown/u],
     ['class A { m(): number { return 1; } }\nexport function f(): number { const a = new A(); const g = a.m; return g(); }', /a method cannot be used as a value/u],
   ]) {

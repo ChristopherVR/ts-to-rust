@@ -1,0 +1,238 @@
+import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { createRequire } from 'node:module';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { test } from 'node:test';
+import { build } from 'esbuild';
+
+const cli = fileURLToPath(new URL('../bin/ts-to-rust.mjs', import.meta.url));
+const require = createRequire(import.meta.url);
+const TSCONFIG = JSON.stringify({ compilerOptions: { strict: true, noUncheckedIndexedAccess: true,
+  exactOptionalPropertyTypes: true, target: 'ES2022', module: 'ESNext', moduleResolution: 'Bundler' }, include: ['*.ts'] });
+
+function workspace(t) {
+  const root = mkdtempSync(join(tmpdir(), 'ts-rust-class-features-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const run = (command, args) => {
+    const result = spawnSync(command, args, { cwd: root, encoding: 'utf8', timeout: 120_000, windowsHide: true });
+    assert.ifError(result.error);
+    return result;
+  };
+  const write = (path, text) => writeFileSync(join(root, path), text);
+  write('tsconfig.json', TSCONFIG);
+  const compile = () => {
+    const emitter = process.env.TS_TO_RUST_TEST_EMITTER;
+    return run(process.execPath, [cli, '--project', 'tsconfig.json', '--input', 'entry.ts', '--output', 'generated.rs',
+      ...(emitter ? ['--emitter', emitter] : [])]);
+  };
+  return { root, run, write, compile };
+}
+
+function success({ status, stdout, stderr }) {
+  assert.equal(status, 0, stderr || stdout);
+  return stdout.trim();
+}
+
+// Every exported function takes no arguments and returns a string; each runs in Node and in Rust.
+const SOURCE = `
+// Generic classes: one class per instantiation, inside and outside generic code.
+class BoundedMap<K, V> {
+  private readonly entries = new Map<K, V>();
+  constructor(private readonly limit: number) {}
+  get size(): number { return this.entries.size; }
+  get(key: K): V | undefined { return this.entries.get(key); }
+  set(key: K, value: V): void {
+    this.entries.delete(key);
+    this.entries.set(key, value);
+    if (this.entries.size > this.limit) {
+      const oldest = this.entries.keys().next();
+      if (!oldest.done) this.entries.delete(oldest.value);
+    }
+  }
+}
+interface Seen<V> { fingerprint: string; value: V }
+class Cache<V> {
+  private readonly seen: BoundedMap<string, Seen<V>>;
+  constructor(limit = 3) { this.seen = new BoundedMap(limit); }
+  remember(id: string, value: V): void { this.seen.set(id, { fingerprint: id + '!', value }); }
+  check(id: string): string { const prior = this.seen.get(id); return prior ? prior.fingerprint : 'fresh'; }
+}
+abstract class Converter<S> {
+  abstract parse(text: string): S;
+  abstract show(value: S): string;
+  run(text: string): string { return '[' + this.show(this.parse(text)) + ']'; }
+}
+class NumberConverter extends Converter<number> {
+  parse(text: string): number { return Number(text) * 2; }
+  show(value: number): string { return String(value); }
+}
+class WordConverter extends Converter<string[]> {
+  parse(text: string): string[] { return text.split(' '); }
+  show(value: string[]): string { return value.join('|'); }
+}
+class TreeNode<T> {
+  children: TreeNode<T>[] = [];
+  parent: TreeNode<T> | undefined;
+  constructor(readonly value: T) {}
+  add(value: T): TreeNode<T> { const child = new TreeNode(value); child.parent = this; this.children.push(child); return child; }
+  depth(): number { return this.parent ? this.parent.depth() + 1 : 0; }
+}
+class Pair<A, B> {
+  constructor(readonly a: A, readonly b: B) {}
+  swap(): Pair<B, A> { return new Pair(this.b, this.a); }
+}
+class Failure<D> extends Error {
+  constructor(readonly detail: D) { super('failed'); this.name = 'Failure'; }
+}
+function wrap<T>(value: T): TreeNode<T> { return new TreeNode(value); }
+function fails(n: number): number { if (n > 1) throw new Failure<number>(n); return n; }
+export function generics(): string {
+  const map = new BoundedMap<string, number>(2);
+  map.set('a', 1); map.set('b', 2); map.set('c', 3);
+  const cache = new Cache<boolean>();
+  cache.remember('x', true);
+  const converters: Converter<number>[] = [new NumberConverter()];
+  const root = new TreeNode('r');
+  root.add('a').add('b');
+  const deep = new TreeNode(1).add(2).add(3);
+  const pair = new Pair(1, 'one').swap();
+  const flag = wrap(true);
+  let caught = '';
+  try { fails(5); } catch (e) { if (e instanceof Failure) caught = e.name + ' ' + e.message; }
+  return \`\${map.size},\${map.get('a') ?? -1},\${map.get('c')},\${cache.check('x')},\${cache.check('y')},\${converters[0]!.run('21')},\`
+    + \`\${new WordConverter().run('a b')},\${root.children[0]!.children[0]!.depth()},\${deep.depth()},\${pair.a},\${pair.b},\`
+    + \`\${flag.value},\${root instanceof TreeNode},\${deep instanceof TreeNode},\${caught}\`;
+}
+
+// #private methods, accessors and static members.
+class Counter {
+  #n = 1;
+  static #count = 0;
+  #inc(): number { return ++this.#n; }
+  get #twice(): number { return this.#n * 2; }
+  set #twice(v: number) { this.#n = v / 2; }
+  static #make(): Counter { Counter.#count++; return new Counter(); }
+  static create(): Counter { return Counter.#make(); }
+  run(): number { this.#twice = 10; return this.#inc() + this.#twice + Counter.#count; }
+}
+export function privates(): string { return String(Counter.create().run()); }
+
+// super.property reads and writes the base class's accessors on this object.
+class Named {
+  protected stored = 'a';
+  get name(): string { return this.stored; }
+  set name(value: string) { this.stored = value.toUpperCase(); }
+  greet(): string { return 'hi'; }
+}
+class Renamed extends Named {
+  override get name(): string { return 'b' + super.name; }
+  override set name(value: string) { super.name = value + '!'; }
+  both(): string { return super.greet() + super.name; }
+}
+export function supers(): string {
+  const r = new Renamed();
+  const before = r.name + ' ' + r.both();
+  r.name = 'x';
+  return before + ' ' + r.name;
+}
+
+// Static blocks run as the modules load (at compile time); the statics keep what they leave.
+const BASE = 10;
+class Table {
+  static squares: number[] = [];
+  static names = new Map<string, number>();
+  static total = 0;
+  static {
+    for (let i = 0; i < 4; i++) Table.squares.push(i * i + BASE);
+    this.names.set('first', Table.squares[0] ?? 0);
+    Table.total = Table.squares.reduce((sum, n) => sum + n, 0);
+  }
+  static describe(): string { return Table.squares.join(' ') + ' ' + Table.names.get('first') + ' ' + Table.total; }
+}
+export function statics(): string { Table.total++; return Table.describe(); }
+
+// A class held by a module constant.
+const Point = class {
+  constructor(public x: number, public y: number) {}
+  sum(): number { return this.x + this.y; }
+};
+class Point3 extends Point {
+  constructor(x: number, y: number, public z: number) { super(x, y); }
+  override sum(): number { return super.sum() + this.z; }
+}
+export function expressions(): string {
+  const p = new Point3(1, 2, 3);
+  return p.sum() + ' ' + new Point(4, 5).sum() + ' ' + (p instanceof Point);
+}
+
+// Class instances passed where an interface of methods is expected, named or not.
+interface Shape { area(): number; name(): string }
+class Square implements Shape {
+  constructor(private side: number) {}
+  area(): number { return this.side * this.side; }
+  name(): string { return 'square' + this.side; }
+}
+class Circle implements Shape {
+  constructor(private r: number) {}
+  area(): number { return 3 * this.r * this.r; }
+  name(): string { return 'circle'; }
+}
+function total(shapes: Shape[]): number { let t = 0; for (const s of shapes) t += s.area(); return t; }
+function square(n: number): Square { return new Square(n); }
+function nameOf(s: Shape): string { return s.name(); }
+export function interfaces(): string {
+  const s: Shape = new Square(2);
+  const shapes: Shape[] = [s, new Square(3), new Circle(1), square(4)];
+  return total(shapes) + ' ' + nameOf(new Circle(2)) + ' ' + nameOf(square(5)) + ' ' + s.name();
+}
+`;
+
+test('generic classes, private members, super accessors, static blocks and class expressions match JavaScript', async t => {
+  const { root, run, write, compile } = workspace(t);
+  write('entry.ts', SOURCE);
+  await build({ absWorkingDir: root, entryPoints: ['entry.ts'], outfile: 'bundle.cjs',
+    bundle: true, platform: 'node', format: 'cjs', logLevel: 'silent' });
+  const js = require(join(root, 'bundle.cjs'));
+  const names = Object.keys(js);
+  const lines = names.map(name => String(js[name]()));
+  success(compile());
+  write('main.rs', [
+    '#[allow(dead_code, unused_imports)]',
+    'mod generated;',
+    'trait Show { fn show(self) -> String; }',
+    'impl Show for Vec<u16> { fn show(self) -> String { String::from_utf16(&self).unwrap() } }',
+    'impl<T: Show> Show for Result<T, generated::__tsr_error::Error> {',
+    '    fn show(self) -> String { match self { Ok(v) => v.show(), Err(e) => format!("err {e}") } }',
+    '}',
+    'fn main() {',
+    ...names.map(name => `    println!("{}", generated::${name}().show());`),
+    '}',
+  ].join('\n'));
+  const executable = join(root, process.platform === 'win32' ? 'main.exe' : 'main');
+  success(run('clippy-driver', ['--edition=2024', '-Dwarnings', 'main.rs', '-o', executable]));
+  assert.deepEqual(success(run(executable, [])).split(/\r?\n/u), lines);
+});
+
+test('class features fail closed where they would differ from JavaScript', t => {
+  const { write, compile } = workspace(t);
+  for (const [source, message] of [
+    ['function dec(target: unknown, context: ClassDecoratorContext): void {}\n@dec class A { x = 1; }\nexport function f(): number { return new A().x; }', /decorators are unsupported/u],
+    ['class A { m(): number { return 1; } }\nclass B extends A { @((t: unknown, c: ClassMethodDecoratorContext) => {}) override m(): number { return 2; } }\nexport function f(): number { return new B().m(); }', /decorators are unsupported/u],
+    ['class G<T> { static n = 0; constructor(readonly v: T) {} }\nexport function f(): number { return new G(1).v; }', /static members of generic classes are unsupported/u],
+    ['class Base { k = 1; }\nclass G<T> extends Base { constructor(readonly v: T) { super(); } }\nfunction make<T>(v: T): G<T> { return new G(v); }\nexport function f(): number { return make(1).k; }', /must be instantiated with concrete types outside generic code/u],
+    ['class A { n = 0; set v(x: number) { this.n = x; } }\nclass B extends A { y(): number { return super.v; } }\nexport function f(): number { return new B().y(); }', /the base class defines no getter v/u],
+    ['class A { m(): number { return 1; } }\nclass B extends A { y(): number { const g = super.m; return g(); } }\nexport function f(): number { return new B().y(); }', /a method cannot be used as a value/u],
+    ['let counter = 0;\nclass A { static n = 0; static { counter++; A.n = counter; } }\nexport function f(): number { return A.n; }', /a static initialization block may only use its class/u],
+    ['class A { static #n = 0; static { A.#n = 2; } static get(): number { return A.#n; } }\nexport function f(): number { return A.get(); }', /#private static field of a class with a static block/u],
+    ['export function f(): number { const C = class { x = 1; }; return new C().x; }', /class expressions are unsupported/u],
+    ['let C = class { x = 1; };\nexport function f(): number { return new C().x; }', /unsupported module state type/u],
+  ]) {
+    write('entry.ts', source);
+    const result = compile();
+    assert.notEqual(result.status, 0, source);
+    assert.match(result.stderr, message, source);
+  }
+});

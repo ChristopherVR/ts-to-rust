@@ -3403,7 +3403,9 @@ impl<'m> Emitter<'m> {
                             "let {emitted} = ::std::borrow::ToOwned::to_owned({emitted}); "
                         )
                         .expect("writing to a String cannot fail");
-                        write!(inside, "let {emitted} = &*{emitted}; ")
+                        // A borrowed object handle is owned as a handle (no `Deref`).
+                        let deref = if local.ty.is_class() { "" } else { "*" };
+                        write!(inside, "let {emitted} = &{deref}{emitted}; ")
                             .expect("writing to a String cannot fail");
                     } else if local.ty.is_owned() {
                         write!(outside, "let {emitted} = {emitted}.clone(); ")
