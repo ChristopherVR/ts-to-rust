@@ -8045,6 +8045,28 @@ function createHost(ctx) {
     const crypto = lower(node.expression.expression, locals, "host<crypto>", "the crypto object");
     return [{ kind: "hostupdate", op: "getRandomValues", name: target.local.name, args: [crypto] }];
   }
+  const CONSOLE = { log: "log", info: "log", debug: "log", error: "error", warn: "error" };
+  function statement(node, locals) {
+    node = strip3(node);
+    if (!typescript_default.isCallExpression(node) || node.questionDotToken || !typescript_default.isPropertyAccessExpression(node.expression)) return void 0;
+    const target = node.expression;
+    const owner = strip3(target.expression);
+    if (target.questionDotToken || !typescript_default.isIdentifier(owner) || owner.text !== "console" || !libraryDeclared(checker.getSymbolAtLocation(owner))) return void 0;
+    const function_ = Object.hasOwn(CONSOLE, target.name.text) && CONSOLE[target.name.text];
+    if (!function_) fail3(target, `console.${target.name.text} is unsupported; use console.log or console.error`);
+    if (!node.arguments.length || node.arguments.some(typescript_default.isSpreadElement)) fail3(node, "console output takes a first string and no spread arguments");
+    const args = node.arguments.map((arg, index) => {
+      const value = ctx.expression(strip3(arg), locals);
+      if (index === 0) {
+        if (value.type !== "text") fail3(arg, "console output needs a string first argument");
+        return value.ir;
+      }
+      if (value.type === "text" || value.type === "optionaltext") return value.ir;
+      if (value.type === "undefined") return ctx.coerce(value, "optionaltext", arg);
+      fail3(arg, "console output supports strings and undefined; convert other values with String()");
+    });
+    return [{ kind: "expr", value: { kind: "host", op: "console." + function_, args } }];
+  }
   function domException(node, locals) {
     node = strip3(node);
     if (!typescript_default.isNewExpression(node) || !typescript_default.isIdentifier(node.expression) || node.expression.text !== "DOMException" || !libraryDeclared(checker.getSymbolAtLocation(node.expression))) return void 0;
@@ -8055,7 +8077,7 @@ function createHost(ctx) {
     const message = args[0] ? lower(args[0], locals, "text", "the DOMException message") : { kind: "textliteral", units: [] };
     return { name: "DOMException:" + (name ? name.text : "Error"), message };
   }
-  return { domException, optionalCall, typeofPath, memberTypeof, truthy, valueType, expression, update, randomFillTarget, literalEncoding, decodeSingleByte };
+  return { domException, optionalCall, typeofPath, memberTypeof, truthy, valueType, expression, update, statement, randomFillTarget, literalEncoding, decodeSingleByte };
 }
 
 // src/interop.mjs
