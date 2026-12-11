@@ -11,6 +11,7 @@
 import ts from 'typescript';
 import { blank, emitNode as emit } from './source-edits.mjs';
 import { lowerLocalClasses } from './local-classes.mjs';
+import { written } from './decorators.mjs';
 
 const K = ts.SyntaxKind;
 
@@ -110,14 +111,22 @@ export function lowerMixins({ checker, files, fail, edits, fresh, erased, import
       if (inner) {
         const classNode = mixinClass(inner);
         const heritage = classNode?.heritageClauses?.find(clause => clause.token === K.ExtendsKeyword)?.types[0];
-        if (heritage && ts.isIdentifier(heritage.expression) && inner.parameters[0] && ts.isIdentifier(inner.parameters[0].name)
-            && inner.parameters[0].name.text === heritage.expression.text) {
-          factories.set(checker.getSymbolAtLocation(nameNode), { fn: inner, outer: fn, statement, name: nameNode.text, classNode, baseIndex: 0, file });
+        const extending = heritage && ts.isIdentifier(heritage.expression) && inner.parameters[0] && ts.isIdentifier(inner.parameters[0].name)
+          && inner.parameters[0].name.text === heritage.expression.text;
+        // A class not extending the decorated one (`return class { ... }`) replaces it too.
+        if (classNode && inner.parameters[0] && (extending || !classNode.heritageClauses)) {
+          factories.set(checker.getSymbolAtLocation(nameNode), { fn: inner, outer: fn, statement, name: nameNode.text, classNode, baseIndex: 0, file,
+            plain: !extending });
         }
         continue;
       }
       const classNode = mixinClass(fn);
       const heritage = classNode?.heritageClauses?.find(clause => clause.token === K.ExtendsKeyword)?.types[0];
+      if (classNode && !classNode.heritageClauses && fn.parameters[0]) {
+        // `return class { ... }`: only a class decorator replacing the class with it is lowered.
+        mixins.set(checker.getSymbolAtLocation(nameNode), { fn, statement, name: nameNode.text, classNode, baseIndex: 0, file, plain: true });
+        continue;
+      }
       if (!heritage || !ts.isIdentifier(heritage.expression)) continue;
       const baseIndex = fn.parameters.findIndex(parameter => ts.isIdentifier(parameter.name)
         && parameter.name.text === heritage.expression.text);
@@ -149,7 +158,7 @@ export function lowerMixins({ checker, files, fail, edits, fresh, erased, import
         if (node !== declaration && !(ts.isTypeQueryNode(node.parent))) {
           const call = node.parent;
           if (ts.isDecorator(call) && mixin.baseIndex === 0) decoratorUses.add(node);
-          else if (!ts.isCallExpression(call) || call.expression !== node) notMixins.add(mixin);
+          else if (!ts.isCallExpression(call) || call.expression !== node || mixin.plain) notMixins.add(mixin);
           else if (!applied.has(call)) applied.set(call, { call, mixin, file });
         }
       }
@@ -345,15 +354,25 @@ export function lowerMixins({ checker, files, fail, edits, fresh, erased, import
         }
         const last = index === order.length - 1;
         const className = last ? name : fresh(`${name}_${item.mixin.name}`);
-        texts.push((last && exported ? 'export ' : '') + classText(item.mixin, item.decorator, base, substitutions, className, baseType));
+        let text = classText(item.mixin, item.decorator, base, substitutions, className, baseType);
+        if (last) text = text.slice(0, -1) + shadowedStatics(node, baseName, replacing.map(entry => entry.mixin.classNode)) + '}';
+        texts.push((last && exported ? 'export ' : '') + text);
         names.push(className);
         base = className;
       });
       edits_.push({ start: statement.end, end: statement.end, text: '\n' + texts.join('\n'), order: 0 });
       // At compile time the modules as written define only the final class: each class it
       // extends is read from it.
+      // A class replaced by one not extending it is not reachable there: it may have no static
+      // fields, whose values would come from there.
       let anchor = name;
-      for (const generated of [...names.slice(0, -1)].reverse().concat(baseName)) {
+      const links = [...names.slice(0, -1)].reverse().concat(baseName);
+      for (const [index, generated] of links.entries()) {
+        if (order[order.length - 1 - index].mixin.plain) {
+          const statics = node.members.find(member => ts.isPropertyDeclaration(member) && member.modifiers?.some(modifier => modifier.kind === K.StaticKeyword));
+          if (statics) fail(statics, 'a class a decorator replaces with a class not extending it cannot have static fields');
+          break;
+        }
         extra(file, `var ${generated} = Object.getPrototypeOf(${anchor});`);
         anchor = generated;
       }
@@ -368,6 +387,34 @@ export function lowerMixins({ checker, files, fail, edits, fresh, erased, import
         text: `${exportedFactory}declare function ${factory.name}(...__tsr_args: any[]): any;` });
       erased.add(statement);
     }
+  }
+
+  // Static fields of a replaced class that code writes through its name (`C.count += 1`): in
+  // JavaScript the write defines the field on the replacement, which reads it from then on.
+  // Nothing can write the field of the class as written once it is defined (its name is the
+  // replacement's, and `this` in static methods is unsupported), so the replacement's own copy,
+  // made as it is defined, reads as JavaScript reads.
+  function shadowedStatics(node, baseName, replacementClasses) {
+    const classSymbol = checker.getSymbolAtLocation(ts.isClassDeclaration(node) ? node.name : node.parent.name);
+    const writtenNames = new Set();
+    for (const file of files) {
+      (function visit(child) {
+        if (ts.isPropertyAccessExpression(child) && ts.isIdentifier(child.expression)
+            && checker.getSymbolAtLocation(child.expression) === classSymbol && written(child)) writtenNames.add(child.name.text);
+        ts.forEachChild(child, visit);
+      })(file);
+    }
+    const own = new Set(replacementClasses.flatMap(classNode => classNode.members
+      .filter(member => member.name && ts.isIdentifier(member.name)).map(member => member.name.text)));
+    return node.members.filter(member => ts.isPropertyDeclaration(member) && ts.isIdentifier(member.name)
+      && member.modifiers?.some(modifier => modifier.kind === K.StaticKeyword)
+      && !member.modifiers.some(modifier => modifier.kind === K.AccessorKeyword || modifier.kind === K.ReadonlyKeyword)
+      && writtenNames.has(member.name.text) && !own.has(member.name.text))
+      .map(member => {
+        const type = member.type ? member.type.getText(member.getSourceFile())
+          : checker.typeToString(checker.getBaseTypeOfLiteralType(checker.getTypeAtLocation(member)), member, ts.TypeFormatFlags.NoTruncation);
+        return `  static ${member.name.text}: ${type} = ${baseName}.${member.name.text};\n`;
+      }).join('');
   }
 
   function extra(file, text) {
@@ -390,7 +437,7 @@ export function lowerMixins({ checker, files, fail, edits, fresh, erased, import
     const innerSymbol = innerName && checker.getSymbolAtLocation(innerName);
     // The constructor's `...args: any[]` forwarded with `super(...args)`: the base class's
     // parameters, each typed by position.
-    const ctor = classNode.members.find(ts.isConstructorDeclaration);
+    const ctor = mixin.plain ? undefined : classNode.members.find(ts.isConstructorDeclaration);
     let restSymbol;
     let ctorParameters;
     if (ctor) {
@@ -459,7 +506,7 @@ export function lowerMixins({ checker, files, fail, edits, fresh, erased, import
       }
       return undefined;
     };
-    const heritage = classNode.heritageClauses.map(clause => emit(clause, override)).join(' ');
+    const heritage = (classNode.heritageClauses ?? []).map(clause => emit(clause, override)).join(' ');
     const members = classNode.members.map(member => emit(member, override)).join('\n  ');
     return `class ${className} ${heritage} {\n  ${members}\n}`;
   }

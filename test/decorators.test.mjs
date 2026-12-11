@@ -45,7 +45,15 @@ function workspace(t, options = {}) {
     }
     const js = createRequire(join(root, 'ref', 'index.js'))('./entry.js');
     const names = Object.keys(js);
-    return { names, lines: names.map(name => String(js[name]())) };
+    // A thrown error shows as the compiled program's Err value does.
+    const show = name => {
+      try {
+        return String(js[name]());
+      } catch (error) {
+        return `err ${error}`;
+      }
+    };
+    return { names, lines: names.map(show) };
   };
   return { root, run, write, compile, reference };
 }
@@ -661,14 +669,66 @@ export function run(): string {
 ` });
 });
 
+test('replaced classes keep static writes; unrelated replacement classes; addInitializer once defined throws', t => {
+  matchesNode(t, { 'entry.ts': `const log: string[] = [];
+
+function counted<T extends new (...args: any[]) => object>(target: T, _context: ClassDecoratorContext) {
+  return class extends target {
+    label(): string { return 'counted'; }
+  };
+}
+
+@counted
+class Widget {
+  static made: number = 0;
+  static total: number = 10;
+  constructor(public size: number) { Widget.made += 1; Widget.total += size; }
+  static summary(): string { return \`\${Widget.made}/\${Widget.total}\`; }
+}
+
+function stub(_target: typeof Gadget, _context: ClassDecoratorContext) {
+  return class {
+    name(): string { return 'stub'; }
+  };
+}
+
+@stub
+class Gadget {
+  name(): string { return 'real'; }
+}
+
+function late(_target: (this: Tool) => string, context: ClassMethodDecoratorContext<Tool>) {
+  return function (this: Tool): string {
+    context.addInitializer(function (this: Tool) {});
+    return 'unreachable';
+  };
+}
+
+class Tool {
+  @late use(): string { return 'use'; }
+}
+
+export function run(): string {
+  const v = new Widget(2);
+  const w = new Widget(5);
+  log.push(Widget.summary(), String(w.size + v.size), String(Widget.made), new Gadget().name());
+  return log.join(',');
+}
+
+export function crash(): string {
+  return new Tool().use();
+}
+` });
+});
+
 test('decorators, mixins and classes in functions fail closed where they would differ from JavaScript', t => {
   const { write, compile } = workspace(t);
   const method = 'class A { y = 1; @dec m(): number { return 1; } }\nexport function f(): number { return new A().m(); }';
   for (const [source, message] of [
     ['function dec<T extends new (...args: any[]) => object>(t: T, c: ClassDecoratorContext) { return class extends t { n = String(c.name); }; }\n@dec class A { x = 1; }\nexport function f(): number { return new A().x; }',
       /a mixin class can only use its base, literal parameters and module-level names \(c\)/u],
-    ['function dec<T extends new (...args: any[]) => object>(t: T, c: ClassDecoratorContext) { return class extends t {}; }\n@dec class A { static n = 1; constructor() { A.n += 1; } }\nexport function f(): A { return new A(); }',
-      /assigning a static field through a subclass is unsupported/u],
+    ['function dec(t: typeof A, c: ClassDecoratorContext) { return class { static n = 2; x = 2; }; }\n@dec class A { static n = 1; x = 1; }\nexport function f(): number { return new A().x; }',
+      /a class a decorator replaces with a class not extending it cannot have static fields/u],
     ['function dec(t: () => number, c: ClassMethodDecoratorContext) { return t.bind(null); }\n' + method,
       /a decorator must return a function written in the compiled modules/u],
     ['function dec(t: undefined, c: ClassFieldDecoratorContext<A, number>) { return function (this: A, v: number): number { return v + this.y; }; }\nclass A { y = 1; @dec x = 2; }\nexport function f(): number { return new A().x; }',

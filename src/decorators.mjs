@@ -568,6 +568,18 @@ export function lowerDecorators({ program, checker, entry, files, fail, edits, r
           if (role.kind === 'helper') return undefined;
           return spreadRest();
         }
+        // `context.addInitializer(f)` once the class is defined throws, as tsc's helper does.
+        if (ts.isExpressionStatement(child) && ts.isCallExpression(child.expression)
+            && ts.isPropertyAccessExpression(child.expression.expression) && child.expression.expression.name.text === 'addInitializer'
+            && ts.isIdentifier(child.expression.expression.expression)) {
+          const capture = captures.get(symbolOf(checker, child.expression.expression.expression));
+          if (capture && !capture.uninitialized && contexts.has(capture.value)) {
+            const argument = child.expression.arguments[0];
+            const inert = !argument || ts.isFunctionExpression(argument) || ts.isArrowFunction(argument) || ts.isIdentifier(argument);
+            if (!inert) fail(argument, 'pass context.addInitializer a function or a variable');
+            return 'throw new TypeError("Cannot add initializers after decoration has completed");';
+          }
+        }
         // `context.access.get(o)`, `.set(o, v)` and `.has(o)`: the member itself.
         if (ts.isCallExpression(child) && ts.isPropertyAccessExpression(child.expression)
             && ts.isPropertyAccessExpression(child.expression.expression) && child.expression.expression.name.text === 'access'
