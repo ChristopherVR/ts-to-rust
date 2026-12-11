@@ -14,11 +14,13 @@ A lock is held only while a field is read, written or changed in place: argument
 
 - Fields with initializers, optional, `readonly`, `#private`, `private` and `protected` fields, parameter properties.
 - Constructors, methods, getters and setters, also `#private` ones.
-- Static fields (lazily initialized shared cells) and static methods, also `#private` ones.
+- Static fields (lazily initialized shared cells) and static methods, also `#private` ones. A static field whose initializer creates objects (`static main = new Registry()`) holds what it has once the modules have loaded (see [Objects made while the modules load](#objects-made-while-the-modules-load)).
 - Static initialization blocks (see [Static blocks](#static-blocks)).
 - Abstract classes and methods; abstract `readonly` properties (an abstract getter: each concrete subclass implements it with `get`; a subclass field of that name fails).
 - `extends` with `super(...)`, `super.method()`, and `super.x` / `super.x = v` of a base class's accessor (called on this object without dispatch, as JavaScript looks it up from the base prototype).
 - Generic classes and generic methods (see [Generic classes](#generic-classes)).
+- Classes extending `Array<T>` (see [Classes extending Array](#classes-extending-array)).
+- Module constants holding objects (`const registry = new Registry()`).
 - Class expressions held by a module-level `const` (`const Point = class { ... }`): the class is named by the constant, and can be extended and tested with `instanceof`.
 - Overriding with dynamic dispatch through base-typed handles (closed-world: a dispatcher function tests the object's class, deepest override first).
 - `instanceof` across the hierarchy.
@@ -57,6 +59,20 @@ A method returning an array field (`guides(): string[] { return this.lines; }`) 
 
 (In packages compiled from source, collections whose sharing can be observed become shared handles instead; see [shared collections](../modules/javascript-packages.md#shared-collections). Reads of a collection field such as `length`, element and key reads, `has`, `Object.keys`/`values`, `join` and `slice` then run under the object's lock on the stored collection instead of copying it out.)
 
+## Classes extending Array
+
+`class AttrList extends Array<Attr>` declares methods (and getters) for arrays of `Attr`. Its instances are objects like other class instances, shared and compared by identity, holding their elements in an array field:
+
+- `list.length`, `list[i]`, `for (const a of list)`, `[...list]`, `Array.from(list)` and Array's other reading methods (`map`, `some`, `join`, ...) read the elements, as a read of an array field: a copy, exact while the surrounding statement does not change the list (else conversion fails, as for [collections in fields](#collections-in-fields)). In methods, `this.length` and `this[i]` read the object's own elements.
+- `list.push(...)` as a statement appends in place, also `this.push(...)` in methods.
+- `new AttrList()` is an empty list; `list instanceof AttrList` and `list instanceof Array` are true.
+
+Results of `map`, `filter` and `slice` are plain arrays here, while JavaScript makes them `AttrList`s; the difference can only be seen through `instanceof AttrList`, which requires an operand of a compiled class, so it fails at conversion on those. Fail at conversion: constructors, fields and index signatures in such a class, arguments to `new AttrList(...)`, a class extending it, generic classes extending Array, the other in-place changes (`sort`, `reverse`, `pop`, `shift`, `unshift`, `splice`, `fill`, `copyWithin`, element assignment, setting `length`), and passing a list where an array is expected (copy it with `[...list]`).
+
+## Objects made while the modules load
+
+A module constant made with `new` (`const registry = new Registry()`), and a static field whose initializer creates objects (`static all = [new Counter('a')]`), hold the objects as they are once the modules have loaded: the modules are evaluated at compile time ([as for module data](module-data.md)), and each object is rebuilt from its fields' values, with the class it was made with. Functions then change these objects in place like any other. Fail at conversion: an object reached twice (from two constants or fields, or from itself), objects with `#private` fields, `Error` objects, fields holding function values, and an exported constant holding an object.
+
 ## Error classes
 
 Classes extending `Error` share a root holding `name` (`"Error"` unless the class sets it) and `message`. `throw new MyError(...)` returns an `Err` whose `Display` matches `toString`, and the error carries the thrown object (`error.value`, an `Arc<dyn Any + Send + Sync>`). See [Errors and exceptions](errors.md).
@@ -92,4 +108,4 @@ Cost: a hierarchy that cannot be part of a cycle has none. For a cyclic one, the
 
 ## Not supported
 
-Class expressions other than a module-level `const`'s, decorators, mixins and `extends` of other values, subclassing built-ins other than `Error`, index signatures other than the one numeric signature above, computed member names and other computed member access, static accessors, `accessor` and `declare` fields, overloads, methods used as values, `this` in static methods, `super.field` (a field is the object's own property: `undefined` in JavaScript) and `super.method` as a value, fields redeclared in subclasses (other than `Error`'s `name` and `message`), `return` in constructors, a base constructor using `this` other than for its fields, and methods changing collection parameters in place fail at conversion.
+Class expressions other than a module-level `const`'s, decorators, mixins and `extends` of other values, subclassing built-ins other than `Error` and `Array`, index signatures other than the one numeric signature above, computed member names and other computed member access, static accessors, `accessor` and `declare` fields, overloads, methods used as values, `this` in static methods, `super.field` (a field is the object's own property: `undefined` in JavaScript) and `super.method` as a value, fields redeclared in subclasses (other than `Error`'s `name` and `message`), `return` in constructors, a base constructor using `this` other than for its fields, and methods changing collection parameters in place fail at conversion.

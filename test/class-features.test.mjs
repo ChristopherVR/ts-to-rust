@@ -187,6 +187,75 @@ export function expressions(): string {
   return p.sum() + ' ' + new Point(4, 5).sum() + ' ' + (p instanceof Point);
 }
 
+// A class extending Array: an object with identity whose elements Array's members read.
+interface Attr { readonly name: string; readonly value: string }
+class AttrList extends Array<Attr> {
+  item(index: number): Attr | null {
+    return index >= 0 && index < this.length ? (this[index] ?? null) : null;
+  }
+  getNamedItem(name: string): Attr | null {
+    for (let i = 0; i < this.length; i++) {
+      const attr = this[i];
+      if (attr && attr.name === name) return attr;
+    }
+    return null;
+  }
+  add(name: string, value: string): void { this.push({ name, value }); }
+  get names(): string { return this.map(a => a.name).join('+'); }
+}
+const EMPTY_ATTRS: AttrList = new AttrList();
+class Elem {
+  private cache?: AttrList;
+  constructor(readonly attrs: string[]) {}
+  get attributes(): AttrList {
+    if (this.cache) return this.cache;
+    if (this.attrs.length === 0) return EMPTY_ATTRS;
+    const list = new AttrList();
+    for (let i = 0; i < this.attrs.length; i += 2) list.push({ name: this.attrs[i]!, value: this.attrs[i + 1]! });
+    this.cache = list;
+    return list;
+  }
+}
+export function arrayClasses(): string {
+  const e = new Elem(['a', '1', 'b', '2']);
+  const list = e.attributes;
+  const out: string[] = [];
+  for (const a of list) out.push(a.name + '=' + a.value);
+  e.attributes.add('c', '3');
+  const missing = list.item(9) === null;
+  const some = list.some(a => a.value === '2');
+  const copy = Array.from(list);
+  copy.pop();
+  const values = [...list].map(a => a.value).join('');
+  out.push(String(list.length), list.item(1)?.value ?? 'none', String(missing), list.getNamedItem('c')?.value ?? '-',
+    String(copy.length), values, list.names, String(list instanceof AttrList),
+    String(list instanceof Array), String(e instanceof Array), String(new Elem([]).attributes.length), String(some),
+    list[0]?.name ?? '', String(list === e.attributes));
+  return out.join(',');
+}
+
+// Objects made while the modules load: module constants and static fields holding them.
+class Counter2 {
+  count = 0;
+  constructor(readonly label: string, readonly step: number) {}
+  bump(): number { this.count += this.step; return this.count; }
+}
+const shared = new Counter2('shared', 2);
+class Registry {
+  static main = new Counter2('main', 1);
+  static all: Counter2[] = [new Counter2('a', 10), new Counter2('b', 20)];
+  static total(): number { let t = 0; for (const c of Registry.all) t += c.count; return t; }
+}
+export function moduleObjects(): string {
+  shared.bump();
+  const main = Registry.main;
+  main.bump();
+  Registry.main.bump();
+  for (const c of Registry.all) c.bump();
+  Registry.all.push(new Counter2('c', 5));
+  return \`\${shared.bump()} \${shared.label} \${Registry.main.count} \${Registry.total()} \${Registry.all.length}\`;
+}
+
 // Class instances passed where an interface of methods is expected, named or not.
 interface Shape { area(): number; name(): string }
 class Square implements Shape {
@@ -240,6 +309,13 @@ test('class features fail closed where they would differ from JavaScript', t => 
   for (const [source, message] of [
     ['function dec(target: unknown, context: ClassDecoratorContext): void {}\n@dec class A { x = 1; }\nexport function f(): number { return new A().x; }', /decorators are unsupported/u],
     ['class A { m(): number { return 1; } }\nclass B extends A { @((t: unknown, c: ClassMethodDecoratorContext) => {}) override m(): number { return 2; } }\nexport function f(): number { return new B().m(); }', /decorators are unsupported/u],
+    ['class L extends Array<number> { sum(): number { return this.reduce((a, b) => a + b, 0); } }\nexport function f(): number { const l = new L(); l.push(2, 1); l.sort(); return l.sum(); }', /sort changes the array in place|sort of a L is unsupported/u],
+    ['class L extends Array<number> {}\nexport function f(): number { const l = new L(); l.push(1); l[0] = 2; return l.length; }', /changing an element of a L in place is unsupported|assignment requires/u],
+    ['class L extends Array<number> {}\nexport function f(): number { return new L(3).length; }', /with arguments is unsupported/u],
+    ['class L extends Array<number> { tag = 1; }\nexport function f(): number { return new L().tag; }', /fields of a class extending Array are unsupported/u],
+    ['class L extends Array<number> {}\nclass M extends L {}\nexport function f(): number { return new M().length; }', /extending a class that extends Array is unsupported/u],
+    ['class L extends Array<number> {}\nfunction total(xs: number[]): number { return xs.length; }\nexport function f(): number { return total(new L()); }', /expected array<f64>, got class<L>/u],
+    ['class P { n = 0; }\nclass R { static a = new P(); static b: P[] = [R.a, new P()]; }\nexport function f(): number { return R.a.n + (R.b[0]?.n ?? 0); }', /shared by two values/u],
     ['class A { m<T>(x: T): T { return x; } }\nclass B extends A { override m<T>(x: T): T { return x; } }\nexport function f(): number { return new B().m(1); }', /a generic method cannot override a method/u],
     ['class G<T> { static n = 0; constructor(readonly v: T) {} }\nexport function f(): number { return new G(1).v; }', /static members of generic classes are unsupported/u],
     ['class Base { k = 1; }\nclass G<T> extends Base { constructor(readonly v: T) { super(); } }\nfunction make<T>(v: T): G<T> { return new G(v); }\nexport function f(): number { return make(1).k; }', /must be instantiated with concrete types outside generic code/u],
