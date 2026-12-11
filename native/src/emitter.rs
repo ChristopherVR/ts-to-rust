@@ -3194,6 +3194,8 @@ impl<'m> Emitter<'m> {
                     return invalid("a replacement function must be a function value");
                 };
                 let rust = match function.kind {
+                    // A closure bound without `mut` changes nothing it captures: lent shared.
+                    FunctionKind::Closure if !local.mutable => format!("&mut &{emitted}"),
                     FunctionKind::Closure => format!("&mut {emitted}"),
                     FunctionKind::Parameter => format!("&mut *{emitted}"),
                     FunctionKind::Pointer => emitted,

@@ -1747,9 +1747,9 @@ test('regular expression constants passed through closures match JavaScript', as
 });
 
 // A regular expression parameter that also receives a value not known at compile time stays a
-// `RegExp`, which the Rust lane does not compile yet: it fails closed.
-test('regular expression parameters given run-time values fail closed', t => {
-  const { write, compile } = workspace(t, [{ dynamic: { 'package.json': JSON.stringify({ name: 'dynamic', main: 'index.js', types: 'index.d.ts' }),
+// `RegExp` value, built at run time.
+test('regular expression parameters given run-time values match JavaScript', async t => {
+  await matchesNode(t, [{ dynamic: { 'package.json': JSON.stringify({ name: 'dynamic', main: 'index.js', types: 'index.d.ts' }),
     'index.d.ts': 'export declare function run(text: string): string;\n',
     'index.js': [
       "'use strict';",
@@ -1765,11 +1765,8 @@ test('regular expression parameters given run-time values fail closed', t => {
       '\treturn first(WORD) + first(new RegExp(text));',
       '}',
       'exports.run = run;',
-    ].join('\n') } }]);
-  write('entry.ts', "import { run } from 'dynamic';\nexport function g(): string { return run('ab'); }\n");
-  const result = compile('--compile-package', 'dynamic');
-  assert.notEqual(result.status, 0);
-  assert.match(result.stderr, /index\.js:\d+:\d+: unsupported parameter type: RegExp/u);
+    ].join('\n') } }], "import { run } from 'dynamic';\nexport function main(): string { return run('ab') + '|' + run('xy z'); }\n",
+  ['--compile-package', 'dynamic']);
 });
 
 // A dictionary read right after an own-key test of the same names (`hasOwn(d, k) && d[k]`,
@@ -2058,16 +2055,16 @@ test('properties telling classes apart and calls of function values match JavaSc
 // The goal: a program building a DOM with @xmldom/xmldom, compiled together with the
 // unmodified package source as installed, prints what Node prints with the real package.
 // The goal: DOMParser, compiled from xmldom's own source, parses OOXML parts exactly like Node.
-// Until every construct it needs compiles, it fails closed (now at the line pattern of the SAX
-// parser's locator, a global regular expression whose exec depends on lastIndex); once it
-// compiles, the Rust must print what Node prints.
+// Until every construct it needs compiles, it fails closed (now where the SAX parser passes
+// its entity replacer to a function whose nested function captures it); once it compiles, the
+// Rust must print what Node prints.
 test('xmldom DOMParser parses and serializes OOXML parts like Node', async t => {
   const source = readFileSync(join(fixtures, '..', 'xmldom-parts', 'entry.ts'), 'utf8');
   const { write, compile } = workspace(t, [{ installed: '@xmldom/xmldom' }]);
   write('entry.ts', source);
   const result = compile('--compile-package', '@xmldom/xmldom');
   if (result.status !== 0) {
-    assert.match(result.stderr, /xmldom[\\/]lib[\\/]sax\.js:107:\d+: exec on a shared global or sticky regex depends on its lastIndex state/u);
+    assert.match(result.stderr, /xmldom[\\/]lib[\\/]sax\.js:221:\d+: only an arrow function, a function expression or a module function can be stored as a function value/u);
     return;
   }
   await matchesNode(t, [{ installed: '@xmldom/xmldom' }], source, ['--compile-package', '@xmldom/xmldom']);

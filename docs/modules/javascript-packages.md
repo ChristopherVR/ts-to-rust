@@ -306,11 +306,12 @@ Class discriminants and calls (the DOM's `nodeType`):
   the clause to see; an assertion the package lowering adds is a fact inference proved.
 - `switch` on an expression with effects (`source.charAt(tagStart + 1)`) evaluates it once.
 
-The first remaining blocker is in the SAX parser (`sax.js:107`): `position` runs
-`linePattern.exec(source)` on a global regular expression, whose results depend on its
-`lastIndex` state across calls. After it come the `parseHtmlSpecialContent` raw-text `closeTag`
-regular expression built at run time from a tag name, and the grammar's `reg` reading
-`arguments` for calls that do not fold. These need regular expressions as run-time values.
+The SAX parser's locator (`linePattern.exec(source)` on a global regular expression) compiles
+through run-time `RegExp` values. The first remaining blocker is `sax.js:221`:
+`parseElementStartPart` receives the entity replacer and a nested function it only calls
+captures it, which is taken as storing the function value. After it come a `substring` end that
+may be `undefined`, `switch` clauses that fall through, chained keyed assignments, `for (x in d)`
+assigning a declared variable, and optional `T | null` fields.
 
 ## Constructs added for xmldom
 
