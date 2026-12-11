@@ -3693,6 +3693,10 @@ impl<'m> Emitter<'m> {
                 let Some((place, ty)) = self.place(input, scope)? else {
                     return Ok(None);
                 };
+                // A field of an object is read under its lock, never borrowed in place.
+                if ty.is_class() {
+                    return Ok(None);
+                }
                 let (field, emitted) = self.field(ty, name)?;
                 Ok(Some((format!("{place}.{emitted}"), field)))
             }
@@ -5382,6 +5386,13 @@ impl<'m> Emitter<'m> {
                 }
             }
             Expr::Union { op, value, ty } => self.union_operation(*op, value, *ty, scope)?,
+            // An object literal of a record whose fields change: a new shared object.
+            Expr::RecordLiteral { ty, fields } if ty.is_class() => {
+                let Some(class) = ty.class_name() else {
+                    return invalid("object literal requires a class type");
+                };
+                self.object_new(&class, fields, scope)?
+            }
             Expr::RecordLiteral { ty, fields } => {
                 let Some(name) = ty.record_name() else {
                     return invalid("record literal requires a record type");
@@ -5423,8 +5434,26 @@ impl<'m> Emitter<'m> {
                     (ty, value)
                 } else {
                     let record = self.render_expression(input, scope, true)?;
-                    let (ty, emitted) = self.field(record.ty, name)?;
-                    (ty, format!("{}.{emitted}", record.rust))
+                    if let Some(root) = record.ty.class_name() {
+                        // A field of an object, read under its lock (the frontend reads
+                        // collection fields through `load`, which checks that sharing them
+                        // cannot be observed).
+                        let (ty, emitted, _) = self.class_field(&root, name)?;
+                        if ty.is_collection() {
+                            return invalid(format!(
+                                "collection field {name} of an object must be read through a load"
+                            ));
+                        }
+                        let read = if ty.is_owned() {
+                            format!("o.ref_{emitted}().clone()")
+                        } else {
+                            format!("*o.ref_{emitted}()")
+                        };
+                        (ty, format!("{}.with(|o| {read})", record.rust))
+                    } else {
+                        let (ty, emitted) = self.field(record.ty, name)?;
+                        (ty, format!("{}.{emitted}", record.rust))
+                    }
                 }
             }
             Expr::ArrayLength { input } => {

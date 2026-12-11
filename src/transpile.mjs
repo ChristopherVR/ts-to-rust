@@ -424,6 +424,15 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
   const recordsByShape = new Map();
   const recordNames = new Set();
   const recordList = [];
+  // Records that code changes (see `findSharedRecords`): name -> the synthetic class that
+  // holds them as shared objects.
+  const sharedRecords = new Map();
+  const unionRecordNames = new Set();
+  // The name of a record whose objects are shared (a `record<N>` or optional one), if any.
+  const sharedRecordOf = type => {
+    const name = recordOf(definedOf(type) ?? type);
+    return name && sharedRecords.has(name) ? name : undefined;
+  };
   function recordType(type) {
     if (recordsByType.has(type)) return recordsByType.get(type);
     const F = ts.TypeFlags;
@@ -525,6 +534,7 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
     for (let n = 2; recordNames.has(name); n++) name = base + n;
     recordNames.add(name);
     recordList.push({ name, fields: list });
+    unionRecordNames.add(name);
     const result = 'record<' + name + '>';
     recordsByType.set(key, result);
     return result;
@@ -1624,6 +1634,7 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
       ts.forEachChild(node, child => scan(child, inFunction || ts.isFunctionLike(node) || ts.isClassStaticBlockDeclaration(node)));
     })(module, false);
   }
+  findSharedRecords();
 
   for (const [module, index] of modules) {
     if (module.fileName.endsWith('.cts')) {
@@ -2254,6 +2265,12 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
           const input = expression(spread, locals);
           const sourceFields = recordFields(input.type);
           if (!sourceFields) fail(spread, 'only records can be spread into a record');
+          if (sharedRecordOf(input.type) && sourceFields.some(field => definedOf(field.type) || nullishOf(field.type)
+              || isCollection(field.type))) {
+            // JavaScript copies the fields the object has now, sharing its collections and
+            // skipping a missing optional field.
+            fail(spread, 'spreading an object whose fields change is supported only when every field is required and none is an array, dictionary, Map or Set');
+          }
           const sourceType = checker.getNonNullableType(checker.getTypeAtLocation(spread));
           for (const sourceField of sourceFields) {
             const field = fieldOf(sourceField.name);
@@ -3957,6 +3974,7 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
   // values call the instance's methods (sharing the instance, as JavaScript does). Only a name
   // is captured, and only methods with exactly the interface's parameter and result types.
   function methodRecord(value, target, node) {
+    if (sharedRecordOf(target)) fail(node, `expected ${target}, got ${value.type}: the interface's fields change, so a record made from the class instance would not see the changes`);
     const info = node && classAtValue(stripParens(node));
     if (!info || value.ir?.kind !== 'variable') {
       fail(node, `expected ${target}, got ${value.type}; pass a class instance held by a name`);
@@ -3983,7 +4001,8 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
   // Types a shared cell can hold: read by copying, written whole.
   function cellable(type) {
     const inner = definedOf(type) ?? nullishOf(type) ?? type;
-    return ['f64', 'text', 'bool', 'bigint'].includes(inner) || Boolean(classOf(inner)) || Boolean(funcOf(inner));
+    return ['f64', 'text', 'bool', 'bigint'].includes(inner) || Boolean(classOf(inner)) || Boolean(funcOf(inner))
+      || Boolean(sharedRecordOf(inner));
   }
 
   // `x = v`, `x += v`, ... of a cell local.
@@ -5177,7 +5196,10 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
       const field = fields.find(candidate => candidate.name === key.text);
       if (!field) fail(item, 'unknown record field ' + key.text);
       const read = { kind: 'field', input: source, name: field.name };
-      const copy = !mutable && (elementOf(field.type) ? { kind: 'arrayconcat', type: field.type, parts: [read] }
+      if (sharedRecordOf(expr.type) && (isCollection(definedOf(field.type) ?? field.type) || hasFn(field.type))) {
+        fail(item, 'destructuring a collection field of an object whose fields change is unsupported (JavaScript shares it); read the field');
+      }
+      const copy = !mutable && !sharedRecordOf(expr.type) && (elementOf(field.type) ? { kind: 'arrayconcat', type: field.type, parts: [read] }
         : numericTyped(field.type) ? { kind: 'typednew', type: field.type, source: read } : undefined);
       if (copy) {
         // An array or typed array of the record: neither the record nor this const local can
@@ -5434,10 +5456,10 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
           if (ts.isBinaryExpression(node) && [K.QuestionQuestionToken, K.BarBarToken].includes(node.operatorToken.kind)) {
             return fresh(node.left) && fresh(node.right);
           }
-          return ts.isArrayLiteralExpression(node) || ts.isObjectLiteralExpression(node) || ts.isCallExpression(node)
-            || ts.isNewExpression(node);
+          return ts.isArrayLiteralExpression(node) || ts.isObjectLiteralExpression(node) || ts.isNewExpression(node)
+            || ts.isCallExpression(node) && (top || ts.isIdentifier(stripParens(node.expression)));
         };
-        if (!fresh(init) && !(ts.isAwaitExpression(init) && expr.ir.kind === 'await')
+        if (!fresh(init, true) && !(ts.isAwaitExpression(init) && expr.ir.kind === 'await')
             && !writtenBack(decl, init, locals)) {
           fail(decl, 'an array, dictionary, Map or Set local must own a fresh literal, new collection or call result; aliasing is unsupported');
         }
@@ -6322,7 +6344,9 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
   function classOf(type) { return /^class<(.*)>$/u.exec(type ?? '')?.[1]; }
   function objectOf(type) { return classOf(definedOf(type) ?? type); }
   // An object handle compared and tested as a whole: a class instance or a Date.
-  function handleOf(type) { return objectOf(type) || ((definedOf(type) ?? type) === 'date' ? 'date' : undefined); }
+  function handleOf(type) {
+    return objectOf(type) || sharedRecordOf(type) || ((definedOf(type) ?? type) === 'date' ? 'date' : undefined);
+  }
   function classType(info) { return `class<${info.root.name}>`; }
   function snake(text) {
     return text.replace(/^#/u, '').replace(/([a-z0-9])([A-Z])/gu, '$1_$2')
@@ -6364,6 +6388,94 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
       fields: [], members: new Map(), statics: new Map(), redeclared: [], methods: [] };
     classBySymbol.set(symbol, info);
     classList.push(info);
+  }
+
+  // Records whose fields code changes. A JavaScript object is shared by every reference to it,
+  // so once a field can change, copying the object (as immutable records are copied) would be
+  // observable. Such a record is an object with identity instead: a synthetic class with the
+  // record's fields, whose values are `Arc<RwLock<..>>` handles like class instances. Its
+  // object literals create objects, and its fields are read, written and changed in place
+  // under the object's lock, through the class member machinery.
+  function findSharedRecords() {
+    const fieldRead = node => {
+      node = stripParens(node);
+      while (ts.isNonNullExpression(node)) node = stripParens(node.expression);
+      return ts.isPropertyAccessExpression(node) && !node.questionDotToken ? node : undefined;
+    };
+    // The object whose field a node changes: `o.f = v`, `o.f += v`, `o.f++`, `delete o.f`,
+    // `o.f[i] = v`, `o.f.push(x)`, `o.f.set(k, v)`, ...
+    const changedObject = node => {
+      let target;
+      if (ts.isBinaryExpression(node) && ts.isAssignmentOperator(node.operatorToken.kind)) target = node.left;
+      else if ((ts.isPrefixUnaryExpression(node) || ts.isPostfixUnaryExpression(node))
+          && (node.operator === K.PlusPlusToken || node.operator === K.MinusMinusToken)) target = node.operand;
+      else if (ts.isDeleteExpression(node)) target = node.expression;
+      if (target) {
+        const direct = fieldRead(target);
+        if (direct) return direct.expression;
+        let element = stripParens(target);
+        while (ts.isNonNullExpression(element)) element = stripParens(element.expression);
+        const holder = ts.isElementAccessExpression(element) && fieldRead(element.expression);
+        return holder ? holder.expression : undefined;
+      }
+      if (ts.isCallExpression(node) && ts.isPropertyAccessExpression(node.expression)
+          && (FIELD_MUTATORS.has(node.expression.name.text) || node.expression.name.text === 'set')) {
+        const holder = fieldRead(node.expression.expression);
+        const type = holder && safeValueType(checker.getNonNullableType(checker.getTypeAtLocation(holder)));
+        return type && isCollection(type) ? holder.expression : undefined;
+      }
+      return undefined;
+    };
+    for (const module of modules.keys()) {
+      (function scan(node) {
+        const object = changedObject(node);
+        if (object) {
+          const type = checker.getNonNullableType(checker.getTypeAtLocation(object));
+          const name = !(type.flags & ts.TypeFlags.TypeParameter) && recordOf(safeValueType(type));
+          if (name && !tupleRecords.has(name) && !unionRecordNames.has(name)) shareRecord(name);
+        }
+        ts.forEachChild(node, scan);
+      })(module);
+    }
+  }
+
+  function safeValueType(type) {
+    try {
+      return valueType(type);
+    } catch {
+      return undefined;
+    }
+  }
+
+  function shareRecord(name) {
+    if (sharedRecords.has(name)) return;
+    const record = recordList.find(candidate => candidate.name === name);
+    const info = { synthetic: true, sharedRecord: true, tsName: name, name, abstract: false, fields: [], members: new Map(),
+      statics: new Map(), redeclared: [], methods: [], depth: 0, irNames: new Set() };
+    info.root = info;
+    for (const { name: key, type } of record.fields) {
+      const field = { kind: 'field', key, ir: fieldIrName(info, key), type, class: info };
+      info.fields.push(field);
+      info.members.set(key, field);
+    }
+    sharedRecords.set(name, info);
+  }
+
+  // An optional object the checker proves present at `node` (`if (previous) previous.n++`).
+  function definedReceiver(object, node) {
+    if (!definedOf(object.type) || mayBeEmpty(checker.getTypeAtLocation(node))) return object;
+    return { type: definedOf(object.type), ir: { kind: 'unwrap', value: object.ir } };
+  }
+
+  function sharedClassIr() {
+    return [...sharedRecords.values()].map(info => ({ name: info.name, abstract: false, error: false,
+      fields: info.fields.map(field => ({ name: field.ir, type: field.type })) }));
+  }
+
+  // The field of a shared record that a property access reads, if it is one.
+  function sharedMember(node) {
+    const name = sharedRecordOf(safeValueType(checker.getNonNullableType(typeAt(node.expression))));
+    return name && sharedRecords.get(name).members.get(node.name.text);
   }
 
   // The synthetic root of every class extending Error: `name` ("Error" unless a class changes
@@ -6691,6 +6803,8 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
       fail(node, 'a member read through a union of classes is unsupported');
     }
     if (found.size) return [...found][0];
+    const shared = sharedMember(node);
+    if (shared) return shared;
     const owner = classAtValue(node.expression);
     if (!owner) return undefined;
     if (owner.root === errorRoot && declarations.length
@@ -6757,8 +6871,9 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
     }
     const local = ctorFieldLocal(node.expression, member);
     if (local) return narrowRead({ type: member.type, ir: { kind: 'variable', name: local } }, node);
-    const object = expression(node.expression, locals);
-    if (!classOf(object.type)) fail(node.expression, 'expected an object of a compiled class');
+    const object = definedReceiver(expression(node.expression, locals), node.expression);
+    if (!classOf(object.type) && !sharedRecordOf(object.type)) fail(node.expression, 'expected an object of a compiled class');
+    if (definedOf(object.type)) fail(node.expression, 'reading a field of an object that may be missing is unsupported here; test it first');
     if (isCollection(member.type)) staleCheck(node, member);
     return narrowRead({ type: member.type, ir: { kind: 'load', target: { kind: 'field', object: object.ir, field: member.ir } } }, node);
   }
@@ -7028,8 +7143,9 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
       staticReceiver(access.expression, member, assigning);
       return { kind: 'static', name: member.irName };
     }
-    const object = expression(access.expression, locals);
-    if (!classOf(object.type)) fail(access.expression, 'expected an object of a compiled class');
+    const object = definedReceiver(expression(access.expression, locals), access.expression);
+    if (!classOf(object.type) && !sharedRecordOf(object.type)) fail(access.expression, 'expected an object of a compiled class');
+    if (definedOf(object.type)) fail(access.expression, 'changing a field of an object that may be missing is unsupported here; test it first');
     return { kind: 'field', object: object.ir, field: member.ir };
   }
 
@@ -7304,7 +7420,8 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
   function recordFieldCopy(init, expr) {
     let node = stripAssertions(init);
     while (ts.isNonNullExpression(node) || ts.isParenthesizedExpression(node)) node = node.expression;
-    if (!ts.isPropertyAccessExpression(node) || q(node) || !recordOf(valueType(typeAt(node.expression)))) return undefined;
+    if (!ts.isPropertyAccessExpression(node) || q(node) || !recordOf(valueType(typeAt(node.expression)))
+        || sharedRecordOf(valueType(typeAt(node.expression)))) return undefined;
     if (elementOf(expr.type)) return { kind: 'arrayconcat', type: expr.type, parts: [expr.ir] };
     if (numericTyped(expr.type)) return { kind: 'typednew', type: expr.type, source: expr.ir };
     return undefined;
@@ -8200,7 +8317,22 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
       for (const inner of named(field.type)) reachable.add(inner);
     }
   }
-  const records = recordList.filter(record => reachable.has(record.name)).map(({ name, fields }) => ({ name, fields }));
-  return { version: 1, records, regexes: regexPrograms, classes: classIr, items: emitted, ...(interopIr ? { interop: interopIr } : {}),
-    ...(!exposed.size ? { typeonly: true } : {}) };
+  const records = recordList.filter(record => reachable.has(record.name) && !sharedRecords.has(record.name))
+    .map(({ name, fields }) => ({ name, fields }));
+  const ir = { version: 1, records, regexes: regexPrograms, classes: [...classIr, ...sharedClassIr()], items: emitted,
+    ...(interopIr ? { interop: interopIr } : {}), ...(!exposed.size ? { typeonly: true } : {}) };
+  if (!sharedRecords.size) return ir;
+  // Values of shared records are objects of their synthetic classes.
+  if (interopIr && sharedRecords.size && [...JSON.stringify(interopIr).matchAll(/record<([A-Za-z0-9]+)>|"name":"([A-Za-z0-9]+)"/gu)]
+    .some(match => sharedRecords.has(match[1] ?? match[2]))) {
+    throw new Error(`${source.fileName}: an object type whose fields change cannot cross into a package kept as JavaScript`);
+  }
+  for (const item of emitted) {
+    if (item.kind === 'constant' && [...JSON.stringify(item.type ?? '').matchAll(/record<([A-Za-z0-9]+)>/gu)]
+      .some(match => sharedRecords.has(match[1]))) {
+      throw new Error(`${source.fileName}: module data ${item.name} holds an object whose fields change, which module data cannot be`);
+    }
+  }
+  return JSON.parse(JSON.stringify(ir).replace(/record<([A-Za-z0-9]+)>/gu,
+    (match, name) => sharedRecords.has(name) ? `class<${name}>` : match));
 }
