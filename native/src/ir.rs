@@ -908,6 +908,12 @@ pub(crate) enum Expr {
         delta: f64,
         prefix: bool,
     },
+    /// `name = value` used as a value, on a mutable local that is not a collection: the
+    /// assigned value.
+    AssignValue {
+        name: String,
+        value: Box<Expr>,
+    },
     /// `items.slice(start, end)`: a fresh array.
     ArraySlice {
         input: Box<Expr>,
@@ -923,6 +929,30 @@ pub(crate) enum Expr {
     MatchGet {
         input: Box<Expr>,
         index: usize,
+    },
+    /// The strings of a global `match` (an array, or an optional one) as a match.
+    MatchList {
+        input: Box<Expr>,
+        #[serde(default)]
+        optional: bool,
+    },
+    /// `match[index]` for a computed index.
+    MatchAt {
+        input: Box<Expr>,
+        index: Box<Expr>,
+    },
+    /// `match.groups` as a dictionary (`undefined` without named groups).
+    MatchGroups {
+        input: Box<Expr>,
+    },
+    /// `match.indices[index]` (with `index`), `match.indices.groups.name` (with `name`) or
+    /// `match.indices.length` (neither), under the `d` flag.
+    MatchRange {
+        input: Box<Expr>,
+        #[serde(default)]
+        index: Option<Box<Expr>>,
+        #[serde(default)]
+        name: Option<String>,
     },
     /// `match.index`.
     MatchIndex {

@@ -148,6 +148,10 @@ pub(crate) fn text_op_throws(op: TextOp, input: &Expr, args: &[Expr]) -> bool {
         Some(_) => None,
     };
     match op {
+        // A normalization form expands a character into at most 18.
+        TextOp::Nfc | TextOp::Nfd | TextOp::Nfkc | TextOp::Nfkd => {
+            !matches!(input, Expr::TextLiteral { units } if units.len() as f64 * 18.0 <= LIMIT)
+        }
         TextOp::PadStart | TextOp::PadEnd => {
             !literal(args.first()).is_some_and(|length| length.is_nan() || length <= LIMIT)
         }
@@ -680,6 +684,16 @@ impl<'a> Effects<'a> {
                 self.names.insert(name);
             }
             Expr::RegExpLiteral { .. } => {}
+            Expr::MatchAt { input, index } => {
+                self.expression(input);
+                self.expression(index);
+            }
+            Expr::MatchRange { input, index, .. } => {
+                self.expression(input);
+                if let Some(index) = index {
+                    self.expression(index);
+                }
+            }
             Expr::RegExpNew {
                 pattern,
                 flags,
@@ -754,6 +768,8 @@ impl<'a> Effects<'a> {
             | Expr::NumberRadix { value, .. }
             | Expr::NumberTest { value, .. }
             | Expr::MatchGet { input: value, .. }
+            | Expr::MatchGroups { input: value }
+            | Expr::MatchList { input: value, .. }
             | Expr::MatchIndex { input: value }
             | Expr::MatchLength { input: value }
             | Expr::MatchGroup { input: value, .. }
@@ -870,6 +886,11 @@ impl<'a> Effects<'a> {
                 }
             }
             Expr::Increment { name, .. } => {
+                self.names.insert(name);
+                self.assigned.insert(name);
+            }
+            Expr::AssignValue { name, value } => {
+                self.expression(value);
                 self.names.insert(name);
                 self.assigned.insert(name);
             }

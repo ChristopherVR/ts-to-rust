@@ -236,16 +236,7 @@ impl Emitter<'_> {
     /// the captures, the offset and the string by position, checked at run time against the
     /// regex's group count (see `Found`).
     fn regexp_replace_with(&self, all: bool, args: &[Expr], scope: &Scopes) -> Result<String> {
-        let closure = &args[2];
-        let Expr::Closure { ty, .. } = closure else {
-            return invalid("a replacement function must be a closure");
-        };
-        if self
-            .fallible_closures
-            .contains(&(std::ptr::from_ref(closure) as usize))
-        {
-            return invalid("a replacement function that can throw is unsupported");
-        }
+        let (function, ty) = self.replacement(&args[2], scope)?;
         let Some((types, Scalar::Text)) = ty.signature() else {
             return invalid("a replacement function returns a string");
         };
@@ -258,10 +249,12 @@ impl Emitter<'_> {
                 Scalar::Text => Ok(format!("{found}.text({index})")),
                 Scalar::OptionalText => Ok(format!("{found}.optional({index})")),
                 Scalar::F64 => Ok(format!("{found}.number({index})")),
+                groups if Scalar::dict(Scalar::Text) == Some(groups) => Ok(format!(
+                    "&self::__tsr_dict::Dict::from_entries({found}.groups({index}))"
+                )),
                 _ => invalid("unsupported replacement function parameter"),
             })
             .collect::<Result<Vec<_>>>()?;
-        let function = self.closure(closure, *ty, false, scope)?;
         let input = self.text_view(&args[0], scope)?;
         let re = self.regexp_operand(&args[1], scope)?;
         Ok(format!(

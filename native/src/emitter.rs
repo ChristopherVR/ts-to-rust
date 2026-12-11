@@ -3073,15 +3073,7 @@ impl<'m> Emitter<'m> {
         closure: &Expr,
         scope: &Scopes,
     ) -> Result<String> {
-        let Expr::Closure { ty, params, .. } = closure else {
-            return invalid("a replacement function must be a closure");
-        };
-        if self
-            .fallible_closures
-            .contains(&(std::ptr::from_ref(closure) as usize))
-        {
-            return invalid("a replacement function that can throw is unsupported");
-        }
+        let (function, ty) = self.replacement(closure, scope)?;
         let Some((types, Scalar::Text)) = ty.signature() else {
             return invalid("a replacement function returns a string");
         };
@@ -3094,7 +3086,7 @@ impl<'m> Emitter<'m> {
         let piece = self.fresh_local_name("__tsr_piece", scope);
         // The match, then its captures, then the offset (the only number), then the string.
         let mut offset_seen = false;
-        let mut args = Vec::with_capacity(params.len());
+        let mut args = Vec::with_capacity(types.len());
         for (index, ty) in types.iter().enumerate() {
             args.push(match (index, *ty, offset_seen) {
                 (0, Scalar::Text, _) => format!("{text}[{range}.0..{range}.1].to_vec()"),
@@ -3109,14 +3101,51 @@ impl<'m> Emitter<'m> {
                 (_, Scalar::Text, false) => format!(
                     "self::__tsr_regex::capture(&{text}, &{caps}, {index}).expect(\"the capture takes part\")"
                 ),
+                (_, groups, true) if Scalar::dict(Scalar::Text) == Some(groups) => format!(
+                    "&self::__tsr_dict::Dict::from_entries((self::__tsr_regex::Found {{ input: &{text}, caps: &{caps}, names: &{}.names }}).groups({index}))",
+                    re.trim_start_matches('&')
+                ),
                 _ => return invalid("unsupported replacement function parameter"),
             });
         }
-        let function = self.closure(closure, *ty, false, scope)?;
         Ok(format!(
             "{{ let {text}: ::std::vec::Vec<u16> = {input}.to_vec(); let mut {replace} = {function}; let mut {output}: ::std::vec::Vec<u16> = ::std::vec::Vec::with_capacity({text}.len()); let mut {copied} = 0usize; for {caps} in self::__tsr_regex::found({re}, &{text}) {{ let {range} = {caps}[0].expect(\"a match has a range\"); let {piece} = {replace}({}); if {range}.0 >= {copied} {{ {output}.extend_from_slice(&{text}[{copied}..{range}.0]); {output}.extend({piece}); {copied} = {range}.1; }} }} {output}.extend_from_slice(&{text}[{copied}.min({text}.len())..]); {output} }}",
             args.join(", ")
         ))
+    }
+
+    /// A replacement function of `replace`: a closure, or a local closure by name (borrowed
+    /// mutably), with its type. One that can throw is unsupported.
+    fn replacement(&self, closure: &Expr, scope: &Scopes) -> Result<(String, Scalar)> {
+        match closure {
+            Expr::Closure { ty, .. } => {
+                if self
+                    .fallible_closures
+                    .contains(&(std::ptr::from_ref(closure) as usize))
+                {
+                    return invalid("a replacement function that can throw is unsupported");
+                }
+                Ok((self.closure(closure, *ty, false, scope)?, *ty))
+            }
+            Expr::Variable { name } => {
+                let Some(local) = scope.get(name) else {
+                    return invalid("a replacement function must be a closure");
+                };
+                let emitted = self.emitted_name(name, scope).to_owned();
+                let usable = self
+                    .function_locals
+                    .borrow()
+                    .get(&emitted)
+                    .is_some_and(|function| {
+                        function.kind == FunctionKind::Closure && !function.fallible
+                    });
+                if !usable {
+                    return invalid("a replacement function must be a closure that cannot throw");
+                }
+                Ok((format!("&mut {emitted}"), local.ty))
+            }
+            _ => invalid("a replacement function must be a closure"),
+        }
     }
 
     /// `|a: A| Ok(callee(a))`: a function value that cannot fail, where one that can is expected.
@@ -4667,11 +4696,27 @@ impl<'m> Emitter<'m> {
                     T::Nfkd => Some((false, true)),
                     _ => None,
                 } {
+                    let rust = if self.catches
+                        && (self.current_fallible.get() || self.catching())
+                        && crate::effects::text_op_throws(*op, input, args)
+                    {
+                        // In a module that catches errors, the RangeError fails like a throw.
+                        let call = format!(
+                            "self::__tsr_normalize::checked({view}, {compose}, {compatibility}).map_err(|()| self::__tsr_error::Error::range(::core::option::Option::None))"
+                        );
+                        if propagate {
+                            self.must_propagate(&call)?
+                        } else {
+                            call
+                        }
+                    } else {
+                        format!(
+                            "self::__tsr_normalize::normalize({view}, {compose}, {compatibility})"
+                        )
+                    };
                     return Ok(Rendered {
                         ty: Scalar::Text,
-                        rust: format!(
-                            "self::__tsr_normalize::normalize({view}, {compose}, {compatibility})"
-                        ),
+                        rust,
                     });
                 }
                 let helpers: &[&'static str] = match op {
@@ -4986,10 +5031,67 @@ impl<'m> Emitter<'m> {
                 }
                 (Scalar::OptionalText, format!("{value}.get({index})"))
             }
+            Expr::MatchList { input, optional } => {
+                let value = self.owned_value(input, scope)?;
+                let matched = Scalar::parse("match").expect("match type");
+                if *optional {
+                    let list = Scalar::optional(Scalar::TextArray).expect("arrays can be optional");
+                    let value = value.expect(list, "matched strings")?;
+                    (
+                        Scalar::optional(matched).expect("matches can be optional"),
+                        format!("({value}).map(self::__tsr_regex::Match::list)"),
+                    )
+                } else {
+                    let value = value.expect(Scalar::TextArray, "matched strings")?;
+                    (matched, format!("self::__tsr_regex::Match::list({value})"))
+                }
+            }
+            Expr::MatchAt { input, index } => {
+                let (value, ty) = self.receiver(input, scope)?;
+                if !ty.is_match() {
+                    return invalid("capture read requires a regex match");
+                }
+                let index = self
+                    .expression(index, scope)?
+                    .expect(Scalar::F64, "match index")?;
+                (Scalar::OptionalText, format!("{value}.at({index})"))
+            }
+            Expr::MatchGroups { input } => {
+                let (value, ty) = self.receiver(input, scope)?;
+                if !ty.is_match() {
+                    return invalid("groups read requires a regex match");
+                }
+                let dict = Scalar::dict(Scalar::Text).expect("string dictionaries");
+                (
+                    Scalar::optional(dict).expect("dictionaries can be optional"),
+                    format!("{value}.groups().map(self::__tsr_dict::Dict::from_entries)"),
+                )
+            }
+            Expr::MatchRange { input, index, name } => {
+                let (value, ty) = self.receiver(input, scope)?;
+                if !ty.is_match() {
+                    return invalid("indices read requires a regex match");
+                }
+                let pair = Scalar::optional(Scalar::array(Scalar::F64).expect("number arrays"))
+                    .expect("arrays can be optional");
+                match (index, name) {
+                    (Some(index), None) => {
+                        let index = self
+                            .expression(index, scope)?
+                            .expect(Scalar::F64, "indices index")?;
+                        (pair, format!("{value}.range({index})"))
+                    }
+                    (None, Some(name)) => (pair, format!("{value}.group_range({name:?})")),
+                    (None, None) => (Scalar::F64, format!("{value}.range_count()")),
+                    _ => return invalid("an indices read takes an index or a name"),
+                }
+            }
             Expr::MatchIndex { input } | Expr::MatchLength { input } => {
                 let (value, ty) = self.receiver(input, scope)?;
                 if !ty.is_match() {
-                    return invalid("match property read requires a regex match");
+                    return invalid(format!(
+                        "match property read requires a regex match, got {ty}"
+                    ));
                 }
                 if matches!(expr, Expr::MatchIndex { .. }) {
                     (Scalar::F64, format!("{value}.index()"))
@@ -6255,6 +6357,31 @@ impl<'m> Emitter<'m> {
                         self.int_module()
                     ),
                 )
+            }
+            Expr::AssignValue { name, value } => {
+                let Some(local) = scope.get(name) else {
+                    return invalid(format!("unknown local {name:?}"));
+                };
+                let ty = local.ty;
+                if !local.mutable
+                    || local.borrowed
+                    || ty.is_collection()
+                    || ty.signature().is_some()
+                {
+                    return invalid(
+                        "an assignment value requires a mutable local holding no collection",
+                    );
+                }
+                let value = self
+                    .owned_value(value, scope)?
+                    .expect(ty, "assigned value")?;
+                let name = self.emitted_name(name, scope);
+                let read = if ty.is_owned() {
+                    format!("{name}.clone()")
+                } else {
+                    name.to_owned()
+                };
+                (ty, format!("{{ {name} = {value}; {read} }}"))
             }
             Expr::ArraySlice { input, start, end } if matches!(&**input, Expr::Load { .. }) => {
                 // A copy of part of an array in a field, made under its lock (the bounds are
@@ -7719,6 +7846,14 @@ fn is_fresh(value: &Expr) -> bool {
     if let Expr::Group { value } = value {
         return is_fresh(value);
     }
+    // A fresh optional value, defined.
+    if let Expr::Unwrap { value } = value {
+        return is_fresh(value);
+    }
+    // An optional chain ending in a fresh value.
+    if let Expr::OptionalChain { then, .. } = value {
+        return is_fresh(then);
+    }
     matches!(
         value,
         Expr::Copy { .. }
@@ -7751,6 +7886,8 @@ fn is_fresh(value: &Expr) -> bool {
             | Expr::RegExpLiteral { .. }
             | Expr::RegExpNew { .. }
             | Expr::RegExpCall { .. }
+            | Expr::MatchGroups { .. }
+            | Expr::MatchList { .. }
             | Expr::TextOp { .. }
             | Expr::TypedNew { .. }
             | Expr::TextEncode { .. }

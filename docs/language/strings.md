@@ -54,8 +54,9 @@ A record's keys come out in the order its objects were created with, which the c
 - The pattern is a regular expression literal or constant, a `RegExp` value, or a string literal (matched literally; `replaceAll('', fn)` visits every code unit boundary).
 - With a `RegExp` value the number of captures is only known at run time: each parameter takes its argument by position, typed `string` (the match, a capture that must take part, or the whole string), `string | undefined` (a capture) or `number` (the offset). An argument that does not have the declared type panics.
 - A capture whose group may not take part must be typed `string | undefined`.
-- A module function can be the replacement callback (called with the arguments it declares).
-- Non-literal string patterns, other function references as replacements and replacement functions that can throw fail at conversion.
+- A module function or a local closure, by name, can be the replacement callback (called with the arguments it declares).
+- With named groups, a last argument typed `Record<string, string>` receives them (a group that did not take part panics, since JavaScript passes it as `undefined`).
+- Non-literal string patterns, function parameters as replacements and replacement functions that can throw fail at conversion.
 
 ## Regular expressions
 
@@ -65,7 +66,10 @@ Regular expressions follow ECMAScript semantics: a backtracking matcher over UTF
 - Matching has no backtracking budget, so a catastrophic pattern runs as long as it does in JavaScript.
 - A `split` that would put an undefined capture into the result panics.
 - A match destructures into plain names (`const [all, a, b] = match`, `for (const [, hex] of text.matchAll(re))`): the whole match is a string and each capture is `undefined` when its group did not take part, so a capture's binding must admit `undefined`.
-- A capture group read (`m[1]`, `m.groups.name`) stays optional, whatever `noUncheckedIndexedAccess` says: check it with `??` or `!`.
+- A capture group read (`m[1]`, `m[i]` with a computed index, `m.groups.name`) stays optional, whatever `noUncheckedIndexedAccess` says: check it with `??` or `!`. Reads also work through optional chains (`s.match(re)?.index`, `m?.[1]`, `m?.groups?.name`).
+- `m.groups` is a dictionary of strings (`undefined` without named groups); one with a group that did not take part panics, as JavaScript stores `undefined` for it.
+- With the `d` flag, `m.indices[i]` and `m.indices.groups.name` are `[start, end]` pairs (`undefined` for a group that did not take part) and `m.indices.length` counts them; without the flag they panic (JavaScript's `m.indices` is `undefined`).
+- An assignment can be used as a value, as in `while ((m = re.exec(s)) !== null)`, for a mutable local that holds no array, dictionary, Map, Set or function.
 
 ### RegExp objects
 
@@ -73,13 +77,13 @@ A `RegExp` is an object with identity and a mutable `lastIndex`, so it compiles 
 
 - Each evaluation of a literal, or of `new RegExp('source', 'flags')` with literal arguments Node accepts, is a new object over the literal's static program.
 - `new RegExp(pattern, flags?)` and `RegExp(pattern, flags?)` with computed strings compile at run time (`native/src/regex_compile.rs`, a port of V8's parser with Annex B), with the Unicode data of `native/src/regex_unicode.rs` generated from Node by `scripts/regex-unicode.mjs`. An invalid pattern or flags throw V8's `SyntaxError` (`Invalid regular expression: /(/: Unterminated group`, `Invalid flags supplied to RegExp constructor 'gg'`); like the built-in RangeErrors, it panics unless the module has a `try` statement, where it can be caught. `new RegExp(re)` copies a RegExp and `new RegExp(re, flags)` compiles its source with new flags; `RegExp(re)` is `re` itself.
-- `source` (escaped as V8 does: `(?:)`, `\/`, `\n`), `flags`, `global`, `ignoreCase`, `multiline`, `dotAll`, `unicode`, `unicodeSets`, `sticky`, `hasIndices`, `toString()` and conversion to a string; `lastIndex` reads and `re.lastIndex = n` statements.
+- `source` (escaped as V8 does: `(?:)`, `\/`, `\n`), `flags`, `global`, `ignoreCase`, `multiline`, `dotAll`, `unicode`, `unicodeSets`, `sticky`, `hasIndices`, `toString()` and conversion to a string; `lastIndex` reads and writes (`re.lastIndex = n` also as a value).
 - `re.test(s)` and `re.exec(s)` follow RegExpBuiltinExec: a global or sticky regex starts at `lastIndex` (ToLength), advances it past the match and resets it to 0 on failure, so `exec` loops and stateful `test` behave as in JavaScript. With `u`, an empty match advances by a code point, and a `lastIndex` inside a surrogate pair steps back to its start, as V8 does.
 - `s.match(re)` (all matches for a global regex), `s.matchAll(re)` (a copy of the regex from its `lastIndex`), `s.search(re)` (`lastIndex` restored), `s.replace(re, replacement)` and `replaceAll` with `$` patterns or a function, and `s.split(re, limit?)` (a sticky copy) follow their `Symbol.match`/`matchAll`/`search`/`replace`/`split` algorithms. `matchAll` and `replaceAll` of a regex that is not global throw V8's `TypeError`.
 - `s.match(text)`, `s.matchAll(text)` and `s.search(text)` compile the string as a pattern at run time, as JavaScript does.
 - A `const` regex used only in calls that cannot observe its `lastIndex` (a non-sticky `match`, `replace`, `matchAll`, `search` or `split`, or `test`/`exec` of a regex that is neither global nor sticky) has no Rust value: those calls use the static program directly.
-- The match of a global `s.match(re)` with a `RegExp` value is the list of matches: `m[i]` and `m.length` read it, and `m.index` panics (JavaScript gives `undefined`).
-- The `v` flag (unicodeSets) is unsupported: it fails at conversion in a literal and panics in a pattern compiled at run time. `m.indices` (the `d` flag's result) is unsupported.
+- The match of a global `s.match(re)` with a `RegExp` value is the list of matches: `m[i]` and `m.length` read it, and `m.index` panics (JavaScript gives `undefined`). The array a global `match` of a literal returns becomes such a match where one is expected (passed to a `RegExpMatchArray` parameter, for example).
+- The `v` flag (unicodeSets) is unsupported: it fails at conversion in a literal and panics in a pattern compiled at run time.
 
 ## Not supported
 

@@ -103,9 +103,20 @@ pub mod __tsr_normalize {
         tables.compositions.get(&(first, last)).copied()
     }
 
+    /// V8's maximum string length.
+    const LIMIT: usize = 536_870_888;
+
     /// `text.normalize(form)`: NFC (`compose`), NFD, NFKC (`compose` and `compatibility`) or
-    /// NFKD.
+    /// NFKD. A result longer than JavaScript strings can be is a RangeError, which panics.
     pub fn normalize(text: &[u16], compose_parts: bool, compatibility: bool) -> Vec<u16> {
+        match checked(text, compose_parts, compatibility) {
+            Ok(out) => out,
+            Err(()) => panic!("RangeError: Invalid string length"),
+        }
+    }
+
+    /// `normalize` with its RangeError as an error.
+    pub fn checked(text: &[u16], compose_parts: bool, compatibility: bool) -> Result<Vec<u16>, ()> {
         let tables = &*TABLES;
         let mut points = Vec::with_capacity(text.len());
         for point in ::core::char::decode_utf16(text.iter().copied()) {
@@ -158,6 +169,9 @@ pub mod __tsr_normalize {
                 None => out.push(u16::try_from(point).expect("a lone surrogate")),
             }
         }
-        out
+        if out.len() > LIMIT {
+            return Err(());
+        }
+        Ok(out)
     }
 }

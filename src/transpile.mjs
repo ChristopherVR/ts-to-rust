@@ -1007,6 +1007,11 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
     }
     // A call that never returns has every type (Rust's `!`).
     if (value.type === 'never') return { kind: 'diverge', value: value.ir, type: target };
+    // The strings of a global `match` of a static program, where a match is expected.
+    if (value.type === arrayOf('text') && target === 'match') return { kind: 'matchlist', input: value.ir };
+    if (value.type === optionalOf(arrayOf('text')) && target === optionalOf('match')) {
+      return { kind: 'matchlist', input: value.ir, optional: true };
+    }
     if (classOf(value.type) && recordOf(target)) return methodRecord(value, target, node);
     const adopted = promises.coerce(value, target, node);
     if (adopted) return adopted;
@@ -2226,15 +2231,24 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
     // `signal?.throwIfAborted()` and other host calls for their effect (src/host.mjs).
     const hosted = host.optionalCall(node, locals);
     if (hosted) return hosted;
-    let link;
+    const links = [];
     for (let current = node; ts.isPropertyAccessExpression(current) || ts.isElementAccessExpression(current)
         || ts.isCallExpression(current) || ts.isNonNullExpression(current); current = current.expression) {
-      if (q(current)) link = current;
+      if (q(current)) links.push(current);
     }
+    // `match.groups?.name` is a named capture read, lowered by itself, and so are the reads of
+    // `match.indices?.[i]` and `match.indices?.groups?.name`: the chain starts after them.
+    const indicesBase = inner => ts.isPropertyAccessExpression(inner) && inner.name.text === 'indices'
+      && valueType(typeAt(inner.expression)) === 'match';
+    const itself = candidate => {
+      const inner = candidate.expression;
+      if (indicesBase(inner)) return true;
+      if (!ts.isPropertyAccessExpression(inner) || inner.name.text !== 'groups') return false;
+      const owner = ts.isNonNullExpression(inner.expression) ? inner.expression.expression : inner.expression;
+      return valueType(typeAt(inner.expression)) === 'match' || indicesBase(owner);
+    };
+    const link = links.reverse().find(candidate => !itself(candidate));
     if (!link) return undefined;
-    // `match.groups?.name` is a named capture read, lowered by itself.
-    if (ts.isPropertyAccessExpression(link.expression) && link.expression.name.text === 'groups'
-        && valueType(checker.getTypeAtLocation(link.expression.expression)) === 'match') return undefined;
     const base = expression(link.expression, locals);
     plainLinks.add(link);
     try {
@@ -2889,6 +2903,24 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
       return { type: 'dataview', ir: { kind: 'dataview', input: input.ir } };
     }
     if (ts.isParenthesizedExpression(node)) return expression(node.expression, locals);
+    if (ts.isBinaryExpression(node) && node.operatorToken.kind === K.EqualsToken) {
+      // An assignment used as a value: `re.lastIndex = n`, or `x = value` of a local.
+      const target = stripParens(node.left);
+      if (ts.isPropertyAccessExpression(target) && !q(target) && target.name.text === 'lastIndex'
+          && valueType(typeAt(target.expression)) === 'regexp') {
+        const re = expression(target.expression, locals);
+        const value = expression(node.right, locals);
+        if (value.type !== 'f64') fail(node.right, 'lastIndex must be a number');
+        return { type: 'f64', ir: { kind: 'regexpcall', op: 'setlastindex', args: [re.ir, value.ir] } };
+      }
+      const local = ts.isIdentifier(target) && locals.get(checker.getSymbolAtLocation(target));
+      if (local && local.mutable && !local.cell && !local.closure && !isCollection(definedOf(local.type) ?? local.type)
+          && !hasFn(local.type)) {
+        const value = coerce(owned(expression(node.right, locals), node.right), local.type, node.right);
+        return { type: local.type, ir: { kind: 'assignvalue', name: local.name, value } };
+      }
+      fail(node, 'an assignment used as a value needs a mutable local that holds no array, dictionary, Map, Set or function');
+    }
     if ((ts.isPostfixUnaryExpression(node) || ts.isPrefixUnaryExpression(node))
         && (node.operator === K.PlusPlusToken || node.operator === K.MinusMinusToken)) {
       const local = ts.isIdentifier(node.operand) && locals.get(checker.getSymbolAtLocation(node.operand));
@@ -4369,6 +4401,34 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
     return { id, program: regexPrograms[id], fresh: true };
   }
 
+  // A replacement function named by an identifier: a module function, or a local or parameter
+  // holding a function value. It becomes a closure calling it with the arguments it declares,
+  // whose types `check` approves. Undefined for other identifiers.
+  function namedReplacement(fnNode, locals, check) {
+    fnNode = stripParens(fnNode);
+    if (!ts.isIdentifier(fnNode)) return undefined;
+    const fn = funcs.get(targetSymbol(fnNode));
+    let params;
+    let call;
+    if (fn) {
+      if (fn.generic || fn.rest || fn.result !== 'text') check(undefined);
+      params = fn.params;
+      call = args => ({ kind: 'call', name: fn.name, args });
+    } else {
+      // A local closure, passed by name (the replacement borrows it).
+      const local = locals.get(checker.getSymbolAtLocation(fnNode));
+      if (!local) return undefined;
+      const signature = local.closure && fnOf(local.type);
+      if (!signature || signature.result !== 'text') check(undefined);
+      signature.params.forEach((type, index) => check(type, index));
+      return { kind: 'variable', name: local.name };
+    }
+    params.forEach((type, index) => check(type, index));
+    const names = params.map((_, index) => '__tsr_replace_arg' + index);
+    return { kind: 'closure', type: `fn<text${params.map(param => ';' + param).join('')}>`, params: names.map(name => ({ name })),
+      body: [{ kind: 'return', value: call(names.map(name => ({ kind: 'variable', name }))) }] };
+  }
+
   // The replacement function of `replace`: JavaScript calls it with the match, each capture
   // (`undefined` when its group did not take part), the match's offset and the whole string. It
   // declares the leading ones it uses; a capture typed `string` must always take part.
@@ -4378,27 +4438,30 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
     const roles = ['text'];
     for (let group = 1; group <= program.groups; group++) roles.push(group);
     roles.push('f64', 'text');
+    // With named groups, an object of them follows (a dictionary of strings here).
+    if (program.names.length) roles.push('dict<text>');
     if (ts.isIdentifier(fnNode)) {
-      // A module function: called with as many of the arguments as it declares (JavaScript
-      // passes them all; the others are unobservable to it).
-      const fn = funcs.get(targetSymbol(fnNode));
-      if (!fn || fn.generic || fn.rest || fn.result !== 'text' || fn.params.length > roles.length) {
-        fail(fnNode, 'a replacement function must be a module function taking the match, captures, offset and string and returning a string');
-      }
-      const params = fn.params.map((type, index) => {
+      // Called with as many of the arguments as it declares (JavaScript passes them all; the
+      // others are unobservable to it).
+      const named = namedReplacement(fnNode, locals, (type, index) => {
         const role = roles[index];
-        if (type === role || typeof role !== 'string' && (type === 'optionaltext' || type === 'text' && always.has(role))) return type;
-        fail(fnNode, 'the replacement function does not take what the match passes it');
+        if (type !== undefined && index < roles.length && (type === role
+            || typeof role !== 'string' && (type === 'optionaltext' || type === 'text' && always.has(role)))) return;
+        fail(fnNode, 'the replacement function does not take what the match passes it (the match, captures, offset, string and named groups) or does not return a string');
       });
-      const names = params.map((_, index) => '__tsr_replace_arg' + index);
-      return { kind: 'closure', type: `fn<text${params.map(param => ';' + param).join('')}>`, params: names.map(name => ({ name })),
-        body: [{ kind: 'return', value: { kind: 'call', name: fn.name, args: names.map(name => ({ kind: 'variable', name })) } }] };
+      if (!named) fail(fnNode, 'a replacement function must be a function taking the match, captures, offset and string and returning a string');
+      return named;
     }
     if (fnNode.parameters.length > roles.length) {
-      fail(fnNode.parameters[roles.length], 'a replacement function receives the match, the captures, the offset and the string (named groups are unsupported)');
+      fail(fnNode.parameters[roles.length], 'a replacement function receives the match, the captures, the offset, the string and the named groups');
     }
     const params = fnNode.parameters.map((param, index) => {
-      if (typeof roles[index] === 'string') return roles[index];
+      if (typeof roles[index] === 'string') {
+        if (roles[index] === 'dict<text>' && valueType(checker.getTypeAtLocation(param.name)) !== 'dict<text>') {
+          fail(param, 'the named groups argument is an object of strings: type it Record<string, string>');
+        }
+        return roles[index];
+      }
       const declared = valueType(checker.getTypeAtLocation(param.name));
       if (declared === 'optionaltext') return declared;
       if (declared === 'text' && always.has(roles[index])) return declared;
@@ -5884,27 +5947,20 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
           const params = fnNode.parameters.map(param => {
             if (!ts.isIdentifier(param.name) || param.dotDotDotToken) fail(param, 'a replacement function takes plain parameters');
             const declared = valueType(checker.getTypeAtLocation(param.name));
-            if (!['text', 'optionaltext', 'f64'].includes(declared)) {
-              fail(param, 'a replacement function receives strings (the match, captures and string) and the offset');
+            if (!['text', 'optionaltext', 'f64', 'dict<text>'].includes(declared)) {
+              fail(param, 'a replacement function receives strings (the match, captures and string), the offset and the named groups (Record<string, string>)');
             }
             return declared;
           });
           const replacer = closureExpression(fnNode, locals, `fn<text${params.map(param => ';' + param).join('')}>`).ir;
           return { type: 'text', ir: call(all ? 'replaceallwith' : 'replacewith', [input, re, replacer]) };
         }
-        const named = ts.isIdentifier(stripParens(args[1])) && funcs.get(targetSymbol(stripParens(args[1])));
-        if (named) {
-          // A module function: called with the arguments it declares, by position.
-          if (named.generic || named.rest || named.result !== 'text'
-              || named.params.some(param => !['text', 'optionaltext', 'f64'].includes(param))) {
-            fail(args[1], 'a replacement function receives strings (the match, captures and string) and the offset');
+        const named = namedReplacement(args[1], locals, type => {
+          if (!['text', 'optionaltext', 'f64', 'dict<text>'].includes(type)) {
+            fail(args[1], 'a replacement function receives strings (the match, captures and string), the offset and the named groups, and returns a string');
           }
-          const names = named.params.map((_, index) => '__tsr_replace_arg' + index);
-          const replacer = { kind: 'closure', type: `fn<text${named.params.map(param => ';' + param).join('')}>`,
-            params: names.map(name => ({ name })),
-            body: [{ kind: 'return', value: { kind: 'call', name: named.name, args: names.map(name => ({ kind: 'variable', name })) } }] };
-          return { type: 'text', ir: call(all ? 'replaceallwith' : 'replacewith', [input, re, replacer]) };
-        }
+        });
+        if (named) return { type: 'text', ir: call(all ? 'replaceallwith' : 'replacewith', [input, re, named]) };
         const replacement = expression(args[1], locals);
         if (replacement.type !== 'text') fail(args[1], 'a replacement must be a string or a function');
         return { type: 'text', ir: call(all ? 'replaceall' : 'replace', [input, re, replacement.ir]) };
@@ -5981,7 +6037,9 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
         if (node.arguments.length !== 2) break;
         if (name === 'replaceAll' && !program.global) fail(node, 'replaceAll requires a global regex (a TypeError in JavaScript)');
         if (program.sticky && !program.global) stateful(regex, 'sticky replace');
-        if (isFunctionNode(node.arguments[1]) || ts.isIdentifier(stripParens(node.arguments[1])) && funcs.get(targetSymbol(stripParens(node.arguments[1])))) {
+        const replacer = stripParens(node.arguments[1]);
+        if (isFunctionNode(replacer) || ts.isIdentifier(replacer) && (funcs.get(targetSymbol(replacer))
+            || fnOf(valueType(typeAt(replacer)) ?? '') || funcOf(valueType(typeAt(replacer)) ?? ''))) {
           return { type: 'text', ir: call('replacewith', regex, input, [replacementFunction(node.arguments[1], program, locals)]) };
         }
         const replacement = expression(node.arguments[1], locals);
@@ -6025,17 +6083,39 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
       if (wanted && wanted !== type) return { type: wanted, ir: coerce({ type, ir }, wanted, node) };
       return { type, ir };
     };
-    const isMatch = inner => valueType(checker.getTypeAtLocation(inner)) === 'match';
+    const isMatch = inner => valueType(typeAt(inner)) === 'match';
     if (ts.isElementAccessExpression(node) && !q(node) && isMatch(node.expression)
         && ts.isNumericLiteral(node.argumentExpression)) {
       const input = expression(node.expression, locals);
+      // The strings of a global match of a static program are an array.
+      if (elementOf(input.type) === 'text') return undefined;
       const index = Number(node.argumentExpression.text);
       return typed('optionaltext', { kind: 'matchget', input: input.ir, index }, index !== 0);
+    }
+    if (ts.isElementAccessExpression(node) && !q(node) && isMatch(node.expression)) {
+      // A computed index: any number names an element or no property (`undefined`).
+      const input = expression(node.expression, locals);
+      // The strings of a global match of a static program are an array.
+      if (elementOf(input.type) === 'text') return undefined;
+      const index = expression(node.argumentExpression, locals);
+      if (index.type !== 'f64') fail(node.argumentExpression, 'a match index must be a number');
+      return typed('optionaltext', { kind: 'matchat', input: input.ir, index: index.ir }, true);
     }
     if (ts.isPropertyAccessExpression(node) && !q(node) && isMatch(node.expression)
         && (node.name.text === 'index' || node.name.text === 'length')) {
       const input = expression(node.expression, locals);
-      return typed('f64', { kind: node.name.text === 'index' ? 'matchindex' : 'matchlength', input: input.ir });
+      // The strings of a global match of a static program are an array.
+      if (elementOf(input.type) === 'text') return undefined;
+      const ir = { kind: node.name.text === 'index' ? 'matchindex' : 'matchlength', input: input.ir };
+      // Inside an optional chain the read is defined; the chain adds `undefined`.
+      if (inChain(node)) return { type: 'f64', ir };
+      return typed('f64', ir);
+    }
+    if (ts.isPropertyAccessExpression(node) && !q(node) && isMatch(node.expression) && node.name.text === 'groups') {
+      const input = expression(node.expression, locals);
+      // The strings of a global match of a static program are an array.
+      if (elementOf(input.type) === 'text') return undefined;
+      return typed(optionalOf('dict<text>'), { kind: 'matchgroups', input: input.ir });
     }
     if (ts.isPropertyAccessExpression(node)) {
       let groups = node.expression;
@@ -6044,6 +6124,32 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
           && isMatch(groups.expression)) {
         const input = expression(groups.expression, locals);
         return typed('optionaltext', { kind: 'matchgroup', input: input.ir, name: node.name.text }, true);
+      }
+    }
+    // `match.indices[i]`, `match.indices.groups.name` and `match.indices.length` (the d flag),
+    // with `!` or `?.` after `indices` and `groups`.
+    const indicesOf = inner => {
+      if (ts.isNonNullExpression(inner)) inner = inner.expression;
+      return ts.isPropertyAccessExpression(inner) && inner.name.text === 'indices' && isMatch(inner.expression)
+        ? inner.expression : undefined;
+    };
+    const pair = optionalOf(arrayOf('f64'));
+    if (ts.isElementAccessExpression(node) && indicesOf(node.expression)) {
+      const input = expression(indicesOf(node.expression), locals);
+      const index = expression(node.argumentExpression, locals);
+      if (index.type !== 'f64') fail(node.argumentExpression, 'an indices index must be a number');
+      return typed(pair, { kind: 'matchrange', input: input.ir, index: index.ir }, true);
+    }
+    if (ts.isPropertyAccessExpression(node) && node.name.text === 'length' && indicesOf(node.expression)) {
+      const input = expression(indicesOf(node.expression), locals);
+      return { type: 'f64', ir: { kind: 'matchrange', input: input.ir } };
+    }
+    if (ts.isPropertyAccessExpression(node)) {
+      let groups = node.expression;
+      if (ts.isNonNullExpression(groups)) groups = groups.expression;
+      if (ts.isPropertyAccessExpression(groups) && groups.name.text === 'groups' && indicesOf(groups.expression)) {
+        const input = expression(indicesOf(groups.expression), locals);
+        return typed(pair, { kind: 'matchrange', input: input.ir, name: node.name.text }, true);
       }
     }
     return undefined;
@@ -6856,6 +6962,8 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
         // conditional or `??`/`||` whose every operand is fresh (`c ? group(a) : new Uint8Array()`).
         // Inside a choice, a call is fresh only when it calls a function by name (a method
         // such as `map.get(k)` may return a value another reference holds).
+        const freshGroups = node => ts.isPropertyAccessExpression(node) && node.name.text === 'groups'
+          && valueType(checker.getNonNullableType(typeAt(node.expression))) === 'match';
         const fresh = (node, top) => {
           node = stripAssertions(node);
           if (ts.isConditionalExpression(node)) return fresh(node.whenTrue) && fresh(node.whenFalse);
@@ -6863,7 +6971,9 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
             return fresh(node.left) && fresh(node.right);
           }
           return ts.isArrayLiteralExpression(node) || ts.isObjectLiteralExpression(node) || ts.isNewExpression(node)
-            || ts.isCallExpression(node) && (top || ts.isIdentifier(stripParens(node.expression)));
+            || ts.isCallExpression(node) && (top || ts.isIdentifier(stripParens(node.expression)))
+            // A match's named groups are a new object at each read.
+            || freshGroups(ts.isNonNullExpression(node) ? node.expression : node);
         };
         if (!fresh(init, true) && !(ts.isAwaitExpression(init) && expr.ir.kind === 'await')
             && !writtenBack(decl, init, locals)) {
