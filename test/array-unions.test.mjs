@@ -67,3 +67,13 @@ test('array unions fail closed where the enum cannot reproduce JavaScript', asyn
     ['identity of two unions', "export function f(x: string | string[], y: string | string[]): boolean { return x === y; }", /unsupported operand types for ===/u],
   ]);
 });
+
+// An array wrapped in a union and used again is a copy where nothing changes it (src/aliases.mjs).
+// Where the program changes it, its kind would be shared, which unions do not support yet.
+test('arrays used after they are wrapped match JavaScript', async t => {
+  await compareStrings(t, `function g(x: string | string[]): number { return typeof x === 'string' ? 1 : x.length; }
+export function kept(): string { const xs = ['a']; return String(g(xs) + xs.length); }`, ['kept']);
+  await rejects(t, [
+    ['an array changed after it is wrapped', "function g(x: string | string[]): number { return typeof x === 'string' ? 1 : 2; }\nexport function f(): number { const xs = ['a']; const n = g(xs); xs.push('b'); return n + xs.length; }", /unsupported parameter type: string \| string\[\]/u],
+  ]);
+});
