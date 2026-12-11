@@ -7731,7 +7731,11 @@ impl<'m> Emitter<'m> {
 
 /// Module constants that are built once into a shared static rather than a Rust `const`.
 fn is_data(ty: Scalar) -> bool {
-    ty.is_composite() || ty.defined().is_some() || ty == Scalar::symbol() || ty == Scalar::regexp() || ty == Scalar::bigint()
+    ty.is_composite()
+        || ty.defined().is_some()
+        || ty == Scalar::symbol()
+        || ty == Scalar::regexp()
+        || ty == Scalar::bigint()
 }
 
 /// Owned function values: a shared closure, compared by identity (JavaScript's `===`).

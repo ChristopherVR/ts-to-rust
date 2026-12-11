@@ -194,6 +194,7 @@ impl NodeListTsrObject {
 impl self::__tsr_object::Object for NodeListTsrObject {
     const CYCLIC: bool = true;
 
+    #[allow(clippy::single_match)]
     fn trace(&self, __tsr_tracer: &mut self::__tsr_object::Tracer) {
         match self {
             Self::NodeList { tsr_index: __tsr_f0, .. } => {
@@ -280,6 +281,7 @@ impl NamedNodeMapTsrObject {
 impl self::__tsr_object::Object for NamedNodeMapTsrObject {
     const CYCLIC: bool = true;
 
+    #[allow(clippy::single_match)]
     fn trace(&self, __tsr_tracer: &mut self::__tsr_object::Tracer) {
         match self {
             Self::NamedNodeMap { tsr_index: __tsr_f0, ns_index: __tsr_f1, no_ns_index: __tsr_f2, owner_element: __tsr_f3, .. } => {
@@ -1240,6 +1242,7 @@ impl NodeTsrObject {
 impl self::__tsr_object::Object for NodeTsrObject {
     const CYCLIC: bool = true;
 
+    #[allow(clippy::single_match)]
     fn trace(&self, __tsr_tracer: &mut self::__tsr_object::Tracer) {
         match self {
             Self::Node { attributes: __tsr_f3, document_element: __tsr_f11, first_child: __tsr_f17, last_child: __tsr_f18, previous_sibling: __tsr_f19, next_sibling: __tsr_f20, parent_node: __tsr_f21, child_nodes: __tsr_f22, owner_document: __tsr_f23, .. } => {
@@ -1696,6 +1699,7 @@ impl SharedDict2TsrObject {
 impl self::__tsr_object::Object for SharedDict2TsrObject {
     const CYCLIC: bool = true;
 
+    #[allow(clippy::single_match)]
     fn trace(&self, __tsr_tracer: &mut self::__tsr_object::Tracer) {
         match self {
             Self::SharedDict2 { items: __tsr_f0, .. } => {
