@@ -1,5 +1,6 @@
 // Classes the lowering needs written another way first: decorated classes (src/decorators.mjs),
-// `accessor` fields, and classes made by mixin functions (src/mixins.mjs). The compiler edits
+// `accessor` fields, classes made by mixin functions or replaced by class decorators
+// (src/mixins.mjs), and classes declared in functions (src/local-classes.mjs). The compiler edits
 // the sources, builds the program again from the edited text (TypeScript checks it), and
 // compiles that program; diagnostics point at the source as written. Modules still load at
 // compile time from the source as written (src/const-eval.mjs), so decorators run there.
@@ -65,9 +66,13 @@ export function rewriteClasses(program, entry, host, fail) {
     return name;
   };
   const importer = createImporter({ checker, files, entry, edits, fresh, fail });
-  if (found.mixins) lowerMixins({ program, checker, entry, files, fail, edits, fresh, erased, importer, evaluationExtras });
+  // Class decorators the mixin lowering replaces by subclasses, and the new names of the classes
+  // they decorate.
+  const replacements = { decorators: new Set(), names: new Map() };
+  lowerMixins({ program, checker, entry, files, fail, edits, fresh, erased, importer, evaluationExtras, replacements });
   if (found.decorators) {
-    lowerDecorators({ program, checker, entry, files, fail, edits, runtimeNodes, decoratorNodes, generatedNames, evaluationExtras, importer, fresh });
+    lowerDecorators({ program, checker, entry, files, fail, edits, runtimeNodes, decoratorNodes, generatedNames, evaluationExtras, importer, fresh,
+      replacements });
   }
   for (const file of importer.files()) {
     const at = afterImports(file);
@@ -163,6 +168,7 @@ function eraseCompileTimeOnly({ checker, entry, files, edits, runtimeNodes, deco
   for (const symbol of closure(decorated)) {
     if (live.has(symbol) || !candidates.has(symbol)) continue;
     const statement = candidates.get(symbol);
+    if (erased.has(statement)) continue;
     const file = statement.getSourceFile();
     const exported = statement.modifiers?.some(modifier => modifier.kind === K.ExportKeyword) ? 'export ' : '';
     const text = ts.isFunctionDeclaration(statement)

@@ -1,0 +1,411 @@
+// Classes declared in functions (`function f(k: number) { class C { get k() { return k; } } ... }`).
+//
+// JavaScript makes a new class each time the declaration runs, closing over the function's
+// variables. A class compiles as one class at module level; what differs between the classes
+// one declaration makes is held in an environment object, made each time the declaration runs:
+// the values of the variables the class uses, and the environments of the other local classes
+// it constructs or tests. Each object of the class keeps its environment in a private field, so
+//   - a method reading `k` reads `this.#env.k`;
+//   - `new C(a)` becomes `new C(env, a)`;
+//   - `x instanceof C` becomes `x instanceof C && C.envOf(x) === env`: true only for objects
+//     made by the same run of the declaration (or a subclass of that class), as in JavaScript.
+// The variables a class uses must keep their value once it is declared (they are not assigned
+// again or changed in place), and hold primitives or objects of classes, which the environment
+// shares. A class using nothing and tested by no `instanceof` needs no environment: it only moves.
+import ts from 'typescript';
+import { blank, emitNode } from './source-edits.mjs';
+import { written } from './decorators.mjs';
+
+const K = ts.SyntaxKind;
+
+export function lowerLocalClasses({ checker, files, fail, edits, fresh, mixinClasses }) {
+  for (const file of files) {
+    const found = [];
+    (function visit(node, inFunction) {
+      if (inFunction && (ts.isClassDeclaration(node) || ts.isClassExpression(node)) && !mixinClasses.has(node)) found.push(node);
+      ts.forEachChild(node, child => visit(child, inFunction || ts.isFunctionLike(node) || ts.isClassStaticBlockDeclaration(node)));
+    })(file, false);
+    const hoisted = new Map();
+    for (const node of found) {
+      let binding;
+      let statement;
+      if (ts.isClassDeclaration(node)) {
+        if (!node.name) continue;
+        binding = node.name;
+        statement = node;
+      } else {
+        const declaration = node.parent;
+        if (!ts.isVariableDeclaration(declaration) || declaration.initializer !== node || !ts.isIdentifier(declaration.name)
+            || !ts.isVariableStatement(declaration.parent.parent) || declaration.parent.declarations.length !== 1
+            || !(declaration.parent.flags & ts.NodeFlags.Const)) continue;
+        binding = declaration.name;
+        statement = declaration.parent.parent;
+      }
+      // Only classes directly in a function's body or a block (not, say, in a loop's head).
+      if (!ts.isBlock(statement.parent) && !ts.isCaseClause(statement.parent) && !ts.isDefaultClause(statement.parent)) continue;
+      const symbol = checker.getSymbolAtLocation(binding);
+      const classSymbol = ts.isClassExpression(node) && node.name ? checker.getSymbolAtLocation(node.name) : undefined;
+      hoisted.set(node, { node, binding, statement, symbol, classSymbol, captures: [], uses: new Set(), instanceofs: [] });
+    }
+    if (!hoisted.size) continue;
+    const itemOf = symbol => symbol && [...hoisted.values()].find(item => item.symbol === symbol || item.classSymbol === symbol);
+    const reasons = new Map();
+    for (const item of hoisted.values()) reasons.set(item, whyNot(item));
+    const baseOf = item => {
+      const heritage = item.node.heritageClauses?.find(clause => clause.token === K.ExtendsKeyword)?.types[0];
+      return heritage && ts.isIdentifier(heritage.expression) ? itemOf(checker.getSymbolAtLocation(heritage.expression)) : undefined;
+    };
+    // A class extending, constructing or testing another local class moves only with it; it then
+    // needs an environment when the other does.
+    let changed = true;
+    while (changed) {
+      changed = false;
+      for (const item of hoisted.values()) {
+        if (reasons.get(item)) continue;
+        const base = baseOf(item);
+        const stuck = [...item.uses].find(other => other !== item && reasons.get(other));
+        if (base && reasons.get(base) || stuck) {
+          reasons.set(item, base && reasons.get(base) ? 'it extends a class that stays in the function' : 'it uses a class that stays in the function');
+          changed = true;
+          continue;
+        }
+        const needs = item.captures.length > 0 || item.instanceofs.length > 0
+          || [...item.uses].some(other => other.needsEnv) || Boolean(base?.needsEnv);
+        if (needs && !item.needsEnv) {
+          item.needsEnv = true;
+          changed = true;
+        }
+      }
+    }
+    // Code of the function using a class that stays fails to compile there (as a class
+    // expression in a function); code that runs only at compile time, such as a decorator, may
+    // hold any class.
+    for (const item of hoisted.values()) {
+      if (reasons.get(item)) continue;
+      item.name = fresh(item.binding.text);
+      if (!item.needsEnv) continue;
+      item.envClass = fresh(`${item.binding.text}_env`);
+      item.envVar = fresh(`__tsr_${item.binding.text}_env`);
+      item.envOf = fresh('__tsr_env_of');
+      // The environment's fields: captured variables, then the environments of local classes used.
+      const names = new Set();
+      item.fields = item.captures.map(capture => {
+        let field = capture.name;
+        while (names.has(field)) field = `${capture.name}_${names.size}`;
+        names.add(field);
+        return { ...capture, field };
+      });
+      for (const other of [...item.uses, baseOf(item)]) {
+        if (!other || other === item || item.fields.some(field => field.item === other)) continue;
+        item.fields.push({ item: other, field: `__tsr_${other.binding.text}_env_${item.fields.length}` });
+      }
+    }
+    const lowered = [...hoisted.values()].filter(item => !reasons.get(item));
+    if (!lowered.length) continue;
+    const moved = new Set(lowered.map(item => item.statement));
+    for (const item of lowered) lower(item);
+    // Uses of the classes in the functions, outside the classes that move.
+    const outside = node => {
+      if (ts.isIdentifier(node)) {
+        const parent = node.parent;
+        if (ts.isPropertyAccessExpression(parent) && parent.name === node) return undefined;
+        const other = itemOf(checker.getSymbolAtLocation(node));
+        return other?.name;
+      }
+      if (ts.isNewExpression(node) && ts.isIdentifier(node.expression)) {
+        const other = itemOf(checker.getSymbolAtLocation(node.expression));
+        if (other?.name) {
+          const args = (node.arguments ?? []).map(argument => emitNode(argument, outside));
+          if (other.needsEnv) args.unshift(other.envVar);
+          const typeArguments = node.typeArguments ? `<${node.typeArguments.map(type => type.getText(file)).join(', ')}>` : '';
+          return `new ${other.name}${typeArguments}(${args.join(', ')})`;
+        }
+      }
+      if (ts.isBinaryExpression(node) && node.operatorToken.kind === K.InstanceOfKeyword && ts.isIdentifier(node.right)) {
+        const other = itemOf(checker.getSymbolAtLocation(node.right));
+        if (other?.needsEnv) {
+          if (!stable(node.left)) fail(node.left, 'test a variable, `this` or a property of them with instanceof of a class in a function');
+          const left = emitNode(node.left, outside);
+          return `(${left} instanceof ${other.name} && ${other.name}.${other.envOf}(${left}) === ${other.envVar})`;
+        }
+      }
+      return undefined;
+    };
+    (function visit(node) {
+      if (moved.has(node)) return;
+      const replaced = outside(node);
+      if (replaced !== undefined) {
+        if (replaced !== node.getText(file)) edits.get(file).push({ start: node.getStart(file), end: node.end, text: replaced });
+        return;
+      }
+      ts.forEachChild(node, visit);
+    })(file);
+
+    function lower(item) {
+      const envText = (other, place) => {
+        // The environment of local class `other`, from code at `place` (`function`: the
+        // function's own code; else a member of `item`, `ctor` its constructor).
+        if (place === 'function') return other.envVar;
+        const own = place === 'ctor' ? '__tsr_env' : `this.#__tsr_env_${item.name}`;
+        if (other === item) return own;
+        const field = item.fields.find(entry => entry.item === other);
+        return `${own}.${field.field}`;
+      };
+      const heritageType = item.node.heritageClauses?.find(clause => clause.token === K.ExtendsKeyword)?.types[0];
+      const base = baseOf(item);
+      const ctor = item.node.members.find(member => ts.isConstructorDeclaration(member) && member.body);
+      const memberPlace = new Map();
+      for (const member of item.node.members) {
+        const statik = member.modifiers?.some(modifier => modifier.kind === K.StaticKeyword);
+        memberPlace.set(member, ts.isConstructorDeclaration(member) ? 'ctor'
+          : statik ? 'static' : ts.isPropertyDeclaration(member) ? 'field' : 'member');
+      }
+      const placeOf = node => {
+        let current = node;
+        let crossed = false;
+        while (current && !memberPlace.has(current)) {
+          if (current !== node && ts.isFunctionLike(current) && !ts.isArrowFunction(current)) crossed = true;
+          current = current.parent;
+        }
+        const place = current ? memberPlace.get(current) : 'function';
+        if (crossed && place === 'member') return 'nested';
+        return place;
+      };
+      const rewrite = (node, inClass) => {
+        if (ts.isIdentifier(node)) {
+          const parent = node.parent;
+          if (ts.isPropertyAccessExpression(parent) && parent.name === node) return undefined;
+          if ((ts.isPropertyAssignment(parent) || ts.isClassElement(parent) || ts.isPropertySignature(parent)
+            || ts.isMethodSignature(parent)) && parent.name === node) return undefined;
+          const symbol = ts.isShorthandPropertyAssignment(parent) && parent.name === node
+            ? checker.getShorthandAssignmentValueSymbol(parent) : checker.getSymbolAtLocation(node);
+          const capture = inClass && item.fields?.find(field => field.symbol && field.symbol === symbol);
+          if (capture) {
+            const place = placeOf(node);
+            if (place !== 'member' && place !== 'ctor') {
+              fail(node, `a class in a function can use ${node.text} from the function only in its constructor and instance methods and accessors`
+                + (place === 'nested' ? ' (not in a function expression inside them, whose `this` differs: use an arrow function)' : ''));
+            }
+            const text = `${envText(item, place)}.${capture.field}`;
+            return ts.isShorthandPropertyAssignment(parent) ? `${node.text}: ${text}` : text;
+          }
+          const other = itemOf(symbol);
+          if (other?.name && !(ts.isNewExpression(parent) && parent.expression === node)) return other.name;
+          return undefined;
+        }
+        if (ts.isNewExpression(node) && ts.isIdentifier(node.expression)) {
+          const other = itemOf(checker.getSymbolAtLocation(node.expression));
+          if (other?.name) {
+            const args = (node.arguments ?? []).map(argument => emitNode(argument, child => rewrite(child, inClass)));
+            if (other.needsEnv) args.unshift(envAt(other, node, inClass));
+            const typeArguments = node.typeArguments ? `<${node.typeArguments.map(type => type.getText(file)).join(', ')}>` : '';
+            return `new ${other.name}${typeArguments}(${args.join(', ')})`;
+          }
+        }
+        if (ts.isBinaryExpression(node) && node.operatorToken.kind === K.InstanceOfKeyword && ts.isIdentifier(node.right)) {
+          const other = itemOf(checker.getSymbolAtLocation(node.right));
+          if (other?.needsEnv) {
+            const left = node.left;
+            if (!stable(left)) fail(left, 'test a variable, `this` or a property of them with instanceof of a class in a function');
+            const leftText = emitNode(left, child => rewrite(child, inClass));
+            return `(${leftText} instanceof ${other.name} && ${other.name}.${other.envOf}(${leftText}) === ${envAt(other, node, inClass)})`;
+          }
+        }
+        if (inClass && item.needsEnv && ts.isCallExpression(node) && node.expression.kind === K.SuperKeyword && base?.needsEnv) {
+          const args = node.arguments.map(argument => emitNode(argument, child => rewrite(child, inClass)));
+          args.unshift(envText(base, 'ctor'));
+          return `super(${args.join(', ')})`;
+        }
+        if (inClass && item.needsEnv && node === ctor) return constructorText();
+        return undefined;
+      };
+      const envAt = (other, node, inClass) => {
+        if (!inClass) return other.envVar;
+        const place = placeOf(node);
+        if (place !== 'member' && place !== 'ctor') {
+          fail(node, 'a class in a function can construct or test classes of the function only in its constructor and instance methods and accessors');
+        }
+        return envText(other, place);
+      };
+
+      // The constructor takes the environment first and keeps it once the object exists.
+      const keep = `this.#__tsr_env_${item.name} = __tsr_env;`;
+      function constructorText() {
+        const parameters = ctor.parameters.map(parameter => emitNode(parameter, child => rewrite(child, true)));
+        parameters.unshift(`__tsr_env: ${item.envClass}`);
+        const statements = ctor.body.statements;
+        const superCall = heritageType && statements.find(statement => ts.isExpressionStatement(statement)
+          && ts.isCallExpression(statement.expression) && statement.expression.expression.kind === K.SuperKeyword);
+        if (heritageType && !superCall) fail(ctor, 'a constructor of a class in a function must call super(...) as a statement');
+        const body = statements.map(statement => {
+          const text = emitNode(statement, child => rewrite(child, true));
+          return statement === superCall ? `${text} ${keep}` : text;
+        });
+        if (!heritageType) body.unshift(keep);
+        const modifiers = (ctor.modifiers ?? []).map(modifier => modifier.getText(file) + ' ').join('');
+        return `${modifiers}constructor(${parameters.join(', ')}) {\n    ${body.join('\n    ')}\n  }`;
+      }
+
+      const heritage = (item.node.heritageClauses ?? []).map(clause => emitNode(clause, child => rewrite(child, true))).join(' ');
+      const members = item.node.members.map(member => emitNode(member, child => rewrite(child, true)));
+      if (item.needsEnv) {
+        if (!ctor) members.unshift(implicitConstructor());
+        members.unshift(`#__tsr_env_${item.name}!: ${item.envClass};`);
+        members.push(`static ${item.envOf}(value: ${item.name}): ${item.envClass} { return value.#__tsr_env_${item.name}; }`);
+      }
+      let topLevel = item.node;
+      while (!ts.isSourceFile(topLevel.parent)) topLevel = topLevel.parent;
+      const at = topLevel.getStart(file);
+      let text = `class ${item.name} ${heritage} {\n  ${members.join('\n  ')}\n}\n`;
+      if (item.needsEnv) {
+        const fields = item.fields.map(field => `${field.field}: ${field.item ? field.item.envClass : field.type};`).join(' ');
+        const parameters = item.fields.map(field => `${field.field}: ${field.item ? field.item.envClass : field.type}`).join(', ');
+        const assigned = item.fields.map(field => `this.${field.field} = ${field.field};`).join(' ');
+        text = `class ${item.envClass} { ${fields} constructor(${parameters}) { ${assigned} } }\n` + text;
+      }
+      edits.get(file).push({ start: at, end: at, text, order: 0 });
+      // The declaration makes the environment where it runs.
+      const values = item.needsEnv ? item.fields.map(field => field.item ? field.item.envVar : field.name) : [];
+      edits.get(file).push(item.needsEnv
+        ? { start: item.statement.getStart(file), end: item.statement.end, text: `const ${item.envVar} = new ${item.envClass}(${values.join(', ')});` }
+        : blank(file.text, item.statement.getStart(file), item.statement.end));
+
+      // Without a constructor: one taking the environment and the base class's arguments.
+      function implicitConstructor() {
+        if (!heritageType) return `constructor(__tsr_env: ${item.envClass}) { ${keep} }`;
+        const baseType = checker.getTypeAtLocation(heritageType.expression);
+        const signatures = baseType.getConstructSignatures();
+        if (signatures.length !== 1) fail(heritageType, 'the base of a class in a function using the function\'s variables must have exactly one constructor signature');
+        const signature = signatures[0];
+        const declared = signature.getDeclaration();
+        if (signature.hasRestParameter?.() || declared && declared.parameters.some(parameter => parameter.dotDotDotToken)) {
+          fail(heritageType, 'the base of a class in a function using the function\'s variables cannot take rest parameters');
+        }
+        const baseName = base ? base.name : heritageType.expression.getText(file);
+        const offset = base?.needsEnv ? 1 : 0;
+        const count = signature.getParameters().length;
+        const parameters = Array.from({ length: count }, (_, index) =>
+          `__tsr_c${index}${index >= signature.minArgumentCount ? '?' : ''}: ConstructorParameters<typeof ${baseName}>[${index + offset}]`);
+        const args = parameters.map((_, index) => `__tsr_c${index}`);
+        if (base?.needsEnv) args.unshift(envText(base, 'ctor'));
+        return `constructor(__tsr_env: ${item.envClass}${parameters.map(parameter => ', ' + parameter).join('')}) { super(${args.join(', ')}); ${keep} }`;
+      }
+    }
+
+    function whyNot(item) {
+      const { node } = item;
+      if (node.typeParameters?.length) return 'it is generic';
+      if (found.some(other => other !== node && other.pos >= node.pos && other.end <= node.end)) return 'it declares a class in itself';
+      if (ts.canHaveDecorators(node) && ts.getDecorators(node)?.length) return 'it is decorated';
+      for (const member of node.members) {
+        const isStatic = ts.isClassStaticBlockDeclaration(member) || member.modifiers?.some(modifier => modifier.kind === K.StaticKeyword);
+        if (isStatic && !ts.isMethodDeclaration(member)) return 'it has static state';
+        if (ts.canHaveDecorators(member) && ts.getDecorators(member)?.length) return 'it is decorated';
+        if (member.name && ts.isComputedPropertyName(member.name)) return 'it has computed member names';
+      }
+      // Captures: names declared in the enclosing functions; and the local classes it uses.
+      let problem;
+      (function visit(node) {
+        if (problem) return;
+        if (ts.isIdentifier(node) && !(ts.isPropertyAccessExpression(node.parent) && node.parent.name === node)
+            && !(ts.isQualifiedName(node.parent) && node.parent.right === node)
+            && !((ts.isPropertyAssignment(node.parent) || ts.isClassElement(node.parent) || ts.isMethodSignature(node.parent)
+              || ts.isPropertySignature(node.parent)) && node.parent.name === node)) {
+          const symbol = ts.isShorthandPropertyAssignment(node.parent) && node.parent.name === node
+            ? checker.getShorthandAssignmentValueSymbol(node.parent) : checker.getSymbolAtLocation(node);
+          const declaration = symbol?.valueDeclaration ?? symbol?.declarations?.[0];
+          const other = itemOf(symbol);
+          if (other) {
+            if (other !== item && !isTypePosition(node)) item.uses.add(other);
+          } else if (declaration && declaration.getSourceFile() === file && !(declaration.pos >= item.node.pos && declaration.end <= item.node.end)
+              && !ts.isSourceFile(scopeOf(declaration)) && !isTypePosition(node)) {
+            if (!item.captures.some(capture => capture.symbol === symbol)) {
+              const reason = captureProblem(symbol, declaration, item);
+              if (reason) problem = reason;
+              else {
+                const type = checker.getTypeOfSymbolAtLocation(symbol, declaration);
+                item.captures.push({ symbol, name: node.text, type: checker.typeToString(type, item.statement, ts.TypeFormatFlags.NoTruncation) });
+              }
+            }
+          } else if (declaration && !ts.isSourceFile(scopeOf(declaration)) && declaration.getSourceFile() === file
+              && ts.isTypeAliasDeclaration(declaration) || ts.isInterfaceDeclaration(declaration ?? node) && !ts.isSourceFile(declaration.parent)) {
+            problem = `it uses the type ${node.text} declared in the function`;
+          }
+        }
+        ts.forEachChild(node, visit);
+      })(node);
+      if (problem) return problem;
+      // Uses of the class: constructed, extended by another local class, tested by instanceof,
+      // static methods called, or named as a type.
+      let misuse;
+      (function visit(node) {
+        if (misuse || node === item.statement) return;
+        if (ts.isIdentifier(node) && itemOf(checker.getSymbolAtLocation(node)) === item) {
+          const parent = node.parent;
+          const constructed = ts.isNewExpression(parent) && parent.expression === node;
+          const extended = ts.isExpressionWithTypeArguments(parent) && ts.isHeritageClause(parent.parent);
+          const staticCall = ts.isPropertyAccessExpression(parent) && parent.expression === node && ts.isCallExpression(parent.parent)
+            && parent.parent.expression === parent;
+          const tested = ts.isBinaryExpression(parent) && parent.right === node && parent.operatorToken.kind === K.InstanceOfKeyword;
+          if (tested) item.instanceofs.push(parent);
+          if (!isTypePosition(node) && !constructed && !extended && !staticCall && !tested) misuse = node;
+        }
+        ts.forEachChild(node, visit);
+      })(scopeOf(item.statement));
+      // Inside the class itself too.
+      (function visit(node) {
+        if (ts.isBinaryExpression(node) && node.operatorToken.kind === K.InstanceOfKeyword && ts.isIdentifier(node.right)
+            && itemOf(checker.getSymbolAtLocation(node.right)) === item) item.instanceofs.push(node);
+        ts.forEachChild(node, visit);
+      })(item.node);
+      if (misuse) return 'it is used as a value (each run of its declaration makes a new class)';
+      return undefined;
+    }
+
+    // Why the class cannot hold `symbol` (declared in an enclosing function) in its environment.
+    function captureProblem(symbol, declaration, item) {
+      const name = symbol.name;
+      if (!(ts.isVariableDeclaration(declaration) && ts.isIdentifier(declaration.name)) && !(ts.isParameter(declaration) && ts.isIdentifier(declaration.name))) {
+        return `it uses ${name} from the function, which is not a variable or parameter`;
+      }
+      if (declaration.getStart(file) > item.statement.getStart(file) && ts.isVariableDeclaration(declaration)) {
+        return `it uses ${name}, declared after the class`;
+      }
+      const scope = scopeOf(declaration);
+      let changed = false;
+      (function visit(node) {
+        if (changed) return;
+        if (ts.isIdentifier(node) && checker.getSymbolAtLocation(node) === symbol && written(node)) changed = true;
+        ts.forEachChild(node, visit);
+      })(scope);
+      if (changed) return `it uses ${name} from the function, which changes`;
+      const type = checker.getTypeOfSymbolAtLocation(symbol, declaration);
+      const plain = t => t.flags & (ts.TypeFlags.StringLike | ts.TypeFlags.NumberLike | ts.TypeFlags.BooleanLike | ts.TypeFlags.BigIntLike
+        | ts.TypeFlags.Undefined | ts.TypeFlags.Null)
+        || Boolean(t.getSymbol()?.declarations?.some(other => ts.isClassDeclaration(other) && ts.isSourceFile(other.parent)));
+      const parts = type.isUnion() ? type.types : [type];
+      if (!parts.every(plain)) return `it uses ${name} from the function, which holds neither a primitive nor an object of a class`;
+      return undefined;
+    }
+  }
+}
+
+function isTypePosition(node) {
+  const parent = node.parent;
+  return ts.isTypeReferenceNode(parent) || ts.isTypeQueryNode(parent) || ts.isQualifiedName(parent)
+    || ts.isExpressionWithTypeArguments(parent) && ts.isHeritageClause(parent.parent) && parent.parent.token === K.ImplementsKeyword;
+}
+
+function stable(node) {
+  while (ts.isParenthesizedExpression(node)) node = node.expression;
+  if (ts.isIdentifier(node) || node.kind === K.ThisKeyword) return true;
+  return ts.isPropertyAccessExpression(node) && stable(node.expression);
+}
+
+function scopeOf(node) {
+  let current = node.parent;
+  while (current && !ts.isFunctionLike(current) && !ts.isSourceFile(current) && !ts.isClassStaticBlockDeclaration(current)) {
+    current = current.parent;
+  }
+  return current;
+}

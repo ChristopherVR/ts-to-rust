@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -65,6 +65,8 @@ function matchesNode(t, sources, options) {
     'mod generated;',
     'trait Show { fn show(self) -> String; }',
     'impl Show for Vec<u16> { fn show(self) -> String { String::from_utf16(&self).unwrap() } }',
+    ...(readFileSync(join(root, 'generated.rs'), 'utf8').includes('mod __tsr_error')
+      ? ['impl<T: Show> Show for Result<T, generated::__tsr_error::Error> { fn show(self) -> String { match self { Ok(v) => v.show(), Err(e) => format!("err {e}") } } }'] : []),
     'fn main() {',
     ...names.map(name => `    println!("{}", generated::${name}().show());`),
     '}',
@@ -378,30 +380,316 @@ export function run(): string {
 ` });
 });
 
+test('initializers for each instance run in construction order, between the fields', t => {
+  matchesNode(t, { 'entry.ts': `const log: string[] = [];
+function mark<T>(s: string, v: T): T { log.push(s); return v; }
+
+function track(_value: unknown, context: ClassMethodDecoratorContext) {
+  context.addInitializer(function (this: unknown) {
+    log.push(\`init \${String(context.name)}\`);
+  });
+}
+
+function seen(_value: undefined, context: ClassFieldDecoratorContext) {
+  context.addInitializer(function (this: unknown) {
+    log.push(\`field \${String(context.name)}\`);
+  });
+  return function (this: unknown, v: number): number {
+    log.push(\`set \${String(context.name)} \${v}\`);
+    return v;
+  };
+}
+
+class Base {
+  a: number = mark('a', 1);
+  @seen b: number = 2;
+  c: number;
+  constructor() {
+    log.push('ctor Base');
+    this.c = 3;
+  }
+  @track hello(): number { return this.a + this.b + this.c; }
+}
+
+class Derived extends Base {
+  @seen d: number = 4;
+  e: string = mark('e', 'e');
+  constructor() {
+    log.push('before super');
+    super();
+    log.push('ctor Derived');
+  }
+  @track bye(): string { return \`\${this.d}\${this.e}\`; }
+}
+
+export function run(): string {
+  const x = new Derived();
+  log.push(\`\${x.hello()} \${x.bye()}\`);
+  log.push(String(new Base().a));
+  return log.join(',');
+}
+` });
+});
+
+test('context.access and context.metadata, generic classes, static accessors', t => {
+  matchesNode(t, { 'entry.ts': `const log: string[] = [];
+
+function logged<This, Args extends unknown[], R>(target: (this: This, ...args: Args) => R, context: ClassMethodDecoratorContext<This, (this: This, ...args: Args) => R>) {
+  return function (this: This, ...args: Args): R {
+    log.push(\`call \${String(context.name)} meta=\${String(context.metadata)} has=\${context.access.has(this)}\`);
+    return target.call(this, ...args);
+  };
+}
+
+function reads(_value: undefined, context: ClassFieldDecoratorContext<Box<string>, number>) {
+  return function (this: Box<string>, v: number): number {
+    return v * 10;
+  };
+}
+
+function watch(_value: undefined, context: ClassFieldDecoratorContext<Counter, number>) {
+  context.addInitializer(function (this: Counter) {
+    log.push(\`n=\${context.access.get(this)}\`);
+    context.access.set(this, 5);
+  });
+}
+
+function bump(value: ClassAccessorDecoratorTarget<typeof Settings, number>, context: ClassAccessorDecoratorContext<typeof Settings, number>): ClassAccessorDecoratorResult<typeof Settings, number> {
+  return {
+    set(this: typeof Settings, v: number): void {
+      log.push(\`set \${String(context.name)} \${v}\`);
+      value.set.call(this, v + 1);
+    },
+    init(v: number): number { return v * 2; },
+  };
+}
+
+class Box<T extends string> {
+  @reads size: number = 4;
+  constructor(public item: T) {}
+  @logged describe(prefix: string): string { return \`\${prefix}\${this.item}:\${this.size}\`; }
+}
+
+class Counter {
+  @watch n: number = 1;
+  total(): number { return this.n + 41; }
+}
+
+class Settings {
+  @bump static accessor level: number = 3;
+}
+
+export function run(): string {
+  const b = new Box<string>('x');
+  log.push(b.describe('> '));
+  const c = new Counter();
+  log.push(String(c.total()));
+  log.push(String(Settings.level));
+  Settings.level = 7;
+  log.push(String(Settings.level));
+  return log.join(',');
+}
+` });
+});
+
+test('class decorators replacing the class with a subclass, standard and experimental', t => {
+  matchesNode(t, { 'entry.ts': `const log: string[] = [];
+type Constructor = new (...args: any[]) => object;
+
+function stamped<T extends new (...args: any[]) => { describe(): string }>(target: T, _context: ClassDecoratorContext) {
+  return class extends target {
+    stamp: number = 7;
+    describe(): string { return \`stamped(\${super.describe()})\`; }
+  };
+}
+
+function tagged(tag: string) {
+  return function <T extends new (...args: any[]) => { describe(): string }>(target: T, _context: ClassDecoratorContext) {
+    return class extends target {
+      describe(): string { return \`\${tag}:\${super.describe()}\`; }
+    };
+  };
+}
+
+function note(target: Function, context: ClassDecoratorContext) {
+  log.push(\`note \${String(context.name)} \${typeof target}\`);
+}
+
+@note
+@tagged('t')
+@stamped
+class Point {
+  static count: number = 0;
+  constructor(public x: number, public y: number) { log.push(\`made \${Point.count}\`); }
+  describe(): string { return \`(\${this.x}, \${this.y})\`; }
+  static origin(): Point { return new Point(0, 0); }
+}
+
+export function run(): string {
+  const p = new Point(1, 2);
+  const o = Point.origin();
+  log.push(p.describe(), o.describe(), String(p instanceof Point), String(Point.count));
+  return log.join(',');
+}
+` });
+  matchesNode(t, { 'entry.ts': `const log: string[] = [];
+type Constructor = new (...args: any[]) => object;
+
+function stamped<T extends new (...args: any[]) => { describe(): string }>(target: T) {
+  return class extends target {
+    stamp: number = 7;
+    describe(): string { return \`stamped(\${super.describe()})\`; }
+  };
+}
+
+function tagged(tag: string) {
+  return function <T extends new (...args: any[]) => { describe(): string }>(target: T) {
+    return class extends target {
+      describe(): string { return \`\${tag}:\${super.describe()}\`; }
+    };
+  };
+}
+
+function note(target: Function) {
+  log.push(\`note \${target.name} \${typeof target}\`);
+}
+
+@note
+@tagged('t')
+@stamped
+class Point {
+  static count: number = 0;
+  constructor(public x: number, public y: number) { log.push(\`made \${Point.count}\`); }
+  describe(): string { return \`(\${this.x}, \${this.y})\`; }
+  static origin(): Point { return new Point(0, 0); }
+}
+
+export function run(): string {
+  const p = new Point(1, 2);
+  const o = Point.origin();
+  log.push(p.describe(), o.describe(), String(p instanceof Point), String(Point.count));
+  return log.join(',');
+}
+` }, { experimentalDecorators: true });
+});
+
+test('mixins taking consts and object literals; decorated class expressions', t => {
+  matchesNode(t, { 'entry.ts': `const log: string[] = [];
+type Constructor<T = object> = new (...args: any[]) => T;
+interface Options { prefix: string; times: number }
+
+function next(): number { log.push('next'); return 3; }
+
+function Repeating<T extends Constructor<{ name(): string }>>(Base: T, options: Options, extra: number) {
+  return class extends Base {
+    repeat(): string { return \`\${options.prefix}\${this.name().repeat(options.times + extra)}\`; }
+  };
+}
+
+class Word { name(): string { return 'ab'; } }
+
+const defaults: Options = { prefix: '>', times: 1 };
+const twice = 2;
+class Twice extends Repeating(Word, { prefix: '#', times: 2 }, twice) {}
+const Once = Repeating(Word, defaults, 0);
+
+function count(_target: unknown, context: ClassMethodDecoratorContext) {
+  log.push(\`decorate \${String(context.name)}\`);
+}
+
+const Shape = @count2 class {
+  @count area(): number { return 4; }
+};
+function count2(_target: unknown, context: ClassDecoratorContext) {
+  log.push(\`class \${String(context.name)}\`);
+}
+
+export function run(): string {
+  log.push(new Twice().repeat(), new Once().repeat(), String(new Shape().area()), String(new Twice() instanceof Word));
+  return log.join(',');
+}
+` });
+});
+
+test('classes in functions using the function\'s variables: one class per run of the declaration', t => {
+  matchesNode(t, { 'entry.ts': `class Animal {
+  constructor(public name: string) {}
+  speak(): string { return \`\${this.name} makes a sound\`; }
+}
+
+function kennel(suffix: string, loud: boolean) {
+  const bark = loud ? 'WOOF' : 'woof';
+  class Dog extends Animal {
+    speak(): string { return \`\${this.name}\${suffix} says \${bark}\`; }
+  }
+  class Puppy extends Dog {
+    tag: string = 'p';
+    constructor(name: string, public age: number) {
+      super(name + suffix);
+    }
+    speak(): string { return \`\${super.speak()} (\${this.age}, \${suffix.length})\`; }
+    sibling(): Dog { return new Dog(this.name + '2'); }
+    isDog(other: Animal): boolean { return other instanceof Dog; }
+  }
+  return {
+    dog: (name: string): Animal => new Dog(name),
+    puppy: (name: string, age: number): Puppy => new Puppy(name, age),
+    isDog: (a: Animal): boolean => a instanceof Dog,
+    isPuppy: (a: Animal): boolean => a instanceof Puppy,
+  };
+}
+
+function counter(start: number): string {
+  class Counter {
+    n: number = 0;
+    next(): number { this.n += 1; return start + this.n; }
+  }
+  const c = new Counter();
+  c.next();
+  return \`\${c.next()} \${c instanceof Counter}\`;
+}
+
+export function run(): string {
+  const a = kennel('!', true);
+  const b = kennel('?', false);
+  const d = a.dog('rex');
+  const p = a.puppy('bit', 2);
+  const out = [d.speak(), p.speak(), p.sibling().speak(), String(a.isDog(d)), String(b.isDog(d)), String(a.isDog(p)),
+    String(a.isPuppy(d)), String(p.isDog(d)), String(p.isDog(b.dog('x'))), b.dog('max').speak(), counter(10), counter(20)];
+  return out.join(' | ');
+}
+` });
+});
+
 test('decorators, mixins and classes in functions fail closed where they would differ from JavaScript', t => {
   const { write, compile } = workspace(t);
   const method = 'class A { y = 1; @dec m(): number { return 1; } }\nexport function f(): number { return new A().m(); }';
   for (const [source, message] of [
-    ['function dec<T extends new (...args: any[]) => object>(t: T, c: ClassDecoratorContext) { return class extends t {}; }\n@dec class A { x = 1; }\nexport function f(): number { return new A().x; }',
-      /a class decorator replacing the class is unsupported/u],
+    ['function dec<T extends new (...args: any[]) => object>(t: T, c: ClassDecoratorContext) { return class extends t { n = String(c.name); }; }\n@dec class A { x = 1; }\nexport function f(): number { return new A().x; }',
+      /a mixin class can only use its base, literal parameters and module-level names \(c\)/u],
+    ['function dec<T extends new (...args: any[]) => object>(t: T, c: ClassDecoratorContext) { return class extends t {}; }\n@dec class A { static n = 1; constructor() { A.n += 1; } }\nexport function f(): A { return new A(); }',
+      /assigning a static field through a subclass is unsupported/u],
     ['function dec(t: () => number, c: ClassMethodDecoratorContext) { return t.bind(null); }\n' + method,
       /a decorator must return a function written in the compiled modules/u],
     ['function dec(t: undefined, c: ClassFieldDecoratorContext<A, number>) { return function (this: A, v: number): number { return v + this.y; }; }\nclass A { y = 1; @dec x = 2; }\nexport function f(): number { return new A().x; }',
       /cannot use `this` here: it runs before the object has its fields/u],
     ['function dec(t: (this: A) => number, c: ClassMethodDecoratorContext<A>) { c.addInitializer(function (this: A) { this.y++; }); }\n' + method,
-      /run before the fields are initialized/u],
+      /runs before this field is initialized, where it cannot use `this`/u],
     ['function dec(t: (this: A) => number, c: ClassMethodDecoratorContext) { console.log(String(c.name)); }\n' + method,
       /cannot load there: .*console is not defined/u],
-    ['function dec(t: (this: A) => number, c: ClassMethodDecoratorContext<A>) { return function (this: A): number { return c.access.has(this) ? 1 : 0; }; }\n' + method,
-      /context.access is unsupported at run time/u],
+    ['function dec(t: undefined, c: ClassFieldDecoratorContext<A, number>) { c.addInitializer(function (this: A) { if (c.access.has(this)) this.y = 3; }); }\nclass A { y = 1; @dec x = 2; }\nexport function f(): number { return new A().y; }',
+      /context.access.has of a field is unsupported/u],
+    ['function dec(t: (this: A) => number, c: ClassMethodDecoratorContext<A>) { return function (this: A): number { return typeof c.addInitializer === 'function' ? 1 : 0; }; }\n' + method,
+      /context.addInitializer is unsupported at run time/u],
     ['function dec(t: (this: A, n?: number) => number, c: ClassMethodDecoratorContext) { return function (this: A, ...args: [number?]): number { return args.length; }; }\nclass A { @dec m(n?: number): number { return n ?? 0; } }\nexport function f(): number { return new A().m(); }',
       /calls may pass fewer/u],
     ['type C = new (...args: any[]) => object;\nfunction M<T extends C>(Base: T) { return class extends Base { k = 1; }; }\nclass B {}\nexport function f(): number { return new (M(B))().k; }',
       /apply mixin M in a class's extends clause or a module-level const/u],
-    ['type C = new (...args: any[]) => object;\nfunction M<T extends C>(Base: T, n: number) { return class extends Base { k = n; }; }\nclass B {}\nconst size = 2 + 1;\nclass D extends M(B, size) {}\nexport function f(): number { return new D().k; }',
-      /arguments of a mixin other than its base must be literals/u],
-    ['class Q { n = 2; }\nexport function f(x: Q): boolean { class P extends Q { n = 1; } return x instanceof P; }', /class declarations in functions are unsupported here/u],
-    ['export function f(k: number): number { const P = class { n = k; }; return new P().n; }', /class expressions are unsupported here/u],
+    ['type C = new (...args: any[]) => object;\nfunction M<T extends C>(Base: T, n: number) { return class extends Base { k = n; }; }\nclass B {}\nfunction size(): number { return 3; }\nclass D extends M(B, size()) {}\nexport function f(): number { return new D().k; }',
+      /arguments of a mixin other than its base must be literals, consts, or object and array literals/u],
+    ['export function f(k: number): number { let j = k; class P { n(): number { return j; } } j += 1; return new P().n(); }', /class declarations in functions are unsupported here/u],
+    ['export function f(k: number): number { const P = class { n = k; }; return new P().n; }', /can use k from the function only in its constructor and instance methods/u],
+    ['export function f(k: number): unknown { class P { n(): number { return k; } } return P; }', /class declarations in functions are unsupported here/u],
   ]) {
     write('entry.ts', source);
     const result = compile();

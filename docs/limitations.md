@@ -54,7 +54,7 @@ Unsupported TypeScript fails at conversion; an unsupported type names the part t
 - Async generators and `for await`; `Promise.allSettled`; `setInterval`, `clearTimeout`, `setImmediate`, `process.nextTick`.
 - Labelled loop control.
 - Default imports or exports, namespace re-export objects, dynamic module loading (`import()`), and cycles of modules that read each other while loading.
-- Class decorators replacing the class, decorator metadata at run time, mixins applied other than in an `extends` clause or a module-level `const`, classes in functions that capture the function's variables or have static state, subclassing built-ins other than `Error` and `Array` (see [Classes](language/classes.md#decorators)).
+- Class decorators returning a class other than a mixin's, `addInitializer` at run time, decorators on classes in functions, mixins applied other than in an `extends` clause or a module-level `const` (inside functions, or as values), classes in functions used as values, capturing variables that change, or with static state, subclassing built-ins other than `Error` and `Array` (see [Classes](language/classes.md#decorators)).
 - `Date` local time and string conversions.
 - `Math.cbrt`, `Math.imul`, `Math.fround`, `Math.clz32`.
 - Symbol descriptions, `Symbol.for` and well-known symbols.

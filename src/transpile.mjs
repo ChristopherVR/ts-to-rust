@@ -16,7 +16,7 @@ import { alwaysCaptured, compileRegex, RegexError } from './regex.mjs';
 import { createByteAliases } from './byte-aliases.mjs';
 
 const K = ts.SyntaxKind;
-const LOCAL_CLASS = 'class expressions are unsupported here (a class in a function compiles when it captures nothing from the function, has no static fields, and is only constructed, extended or called for static methods; see Classes in functions in docs/language/classes.md)';
+const LOCAL_CLASS = 'class expressions are unsupported here (a class in a function compiles when the variables it uses from the function keep their values and hold primitives or class objects, it has no static fields and is not generic, and it is only constructed, extended, tested with instanceof or called for static methods; see Classes in functions in docs/language/classes.md)';
 const NAME = /^[A-Za-z_][A-Za-z0-9_]*$/u;
 const RESERVED = new Set(('_ as break const continue crate else enum extern false fn for if impl in let loop match mod move mut pub ref return self Self static struct super trait true type unsafe use where while async await dyn abstract become box do final gen macro override priv try typeof unsized virtual yield').split(' '));
 const arithmetic = new Map([[K.PlusToken, '+'], [K.MinusToken, '-'], [K.AsteriskToken, '*'], [K.SlashToken, '/'], [K.PercentToken, '%']]);
@@ -281,7 +281,7 @@ export function analyzeFile(input, project, { allowPackages = [], compilePackage
   if (diagnostics.length) throw new Error(diagnostics.map(formatDiagnostic).join('\n'));
   // Decorated classes, `accessor` fields and mixins are written another way first (see
   // src/class-rewrite.mjs); the rewritten program must check too.
-  const rewritten = !units && rewriteClasses(program, source, host, fail);
+  const rewritten = rewriteClasses(program, source, host, fail);
   if (rewritten) {
     program = rewritten;
     source = program.getSourceFile(input);

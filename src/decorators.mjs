@@ -202,7 +202,7 @@ function plainLiteral(value) {
 const MUTATORS = new Set(['push', 'pop', 'shift', 'unshift', 'splice', 'sort', 'reverse', 'fill', 'copyWithin']);
 
 // Whether `node` (an identifier) is written: assigned, incremented, or changed in place.
-function written(node) {
+export function written(node) {
   let target = node;
   while (ts.isParenthesizedExpression(target.parent)) target = target.parent;
   const parent = target.parent;
@@ -218,7 +218,7 @@ function written(node) {
 }
 
 export function lowerDecorators({ program, checker, entry, files, fail, edits, runtimeNodes, decoratorNodes, generatedNames,
-  evaluationExtras, importer, fresh: freshName }) {
+  evaluationExtras, importer, fresh: freshName, replacements }) {
   const options = program.getCompilerOptions();
   const legacy = Boolean(options.experimentalDecorators);
   const decorated = [];
@@ -231,6 +231,25 @@ export function lowerDecorators({ program, checker, entry, files, fail, edits, r
   // Captured variables the specialized functions change, by symbol (one cell each).
   const sharedCells = new Map();
   const accessorsDone = new Set();
+  // Calls of initializers decorators add for each instance, written before the initializer of
+  // an accessor field (whose declaration is rewritten whole).
+  const accessorPrefix = new Map();
+  const withPrefix = (member, initializer) => accessorPrefix.has(member) ? `${accessorPrefix.get(member)}${initializer})` : initializer;
+
+  // A class's name: its own, or the module-level const a class expression initializes.
+  function nameOfClass(node) {
+    if (node.name) return ts.isClassDeclaration(node) || isConstClass(node) ? node.name.text : undefined;
+    return isConstClass(node) ? node.parent.name.text : undefined;
+  }
+  function isConstClass(node) {
+    const declaration = node.parent;
+    return ts.isClassExpression(node) && ts.isVariableDeclaration(declaration) && declaration.initializer === node
+      && ts.isIdentifier(declaration.name) && (!node.name || node.name.text === declaration.name.text)
+      && declaration.parent.declarations.length === 1 && Boolean(declaration.parent.flags & ts.NodeFlags.Const);
+  }
+  function statementOfClass(node) {
+    return ts.isClassExpression(node) ? node.parent.parent.parent : node;
+  }
 
   // ---- Static collection: decorators, classes, and every function a decorator may return.
   for (const file of files) {
@@ -249,10 +268,9 @@ export function lowerDecorators({ program, checker, entry, files, fail, edits, r
           if (member.modifiers?.some(modifier => modifier.kind === K.AccessorKeyword)) accessorClasses.add(node);
         }
         if (own.length) {
-          if (!ts.isClassDeclaration(node) || !node.name) fail(own[0].decorator, 'decorators on class expressions are unsupported');
-          if (!ts.isSourceFile(node.parent)) fail(own[0].decorator, 'decorated classes must be declared at module level');
+          if (!nameOfClass(node)) fail(own[0].decorator, 'decorated class expressions must be the value of a module-level const (`const C = @dec class { ... }`)');
+          if (!ts.isSourceFile(statementOfClass(node).parent)) fail(own[0].decorator, 'decorated classes must be declared at module level');
           if (options.emitDecoratorMetadata) fail(own[0].decorator, 'emitDecoratorMetadata is unsupported (it needs the reflect-metadata polyfill)');
-          if (node.typeParameters?.length) fail(own[0].decorator, 'decorators on generic classes are unsupported');
           const info = { node, decorators: own };
           decorated.push(info);
           for (const item of own) {
@@ -383,13 +401,17 @@ export function lowerDecorators({ program, checker, entry, files, fail, edits, r
   function lowerClass(info) {
     const node = info.node;
     const file = node.getSourceFile();
-    const className = node.name.text;
+    const className = replacements?.names.get(node) ?? nameOfClass(node);
     const fileEdits = edits.get(file);
     const appended = [];
     const moduleCells = [];
     const originals = new Map();
     const specialized = new Map();
     const instanceInits = [];
+    // Initializers decorators of an instance field or accessor add, by member: they run once the
+    // field has its value, before the next field's initializer.
+    const fieldInits = new Map();
+    const deferred = [];
     const fresh = freshName;
     for (const { decorator } of info.decorators) fileEdits.push(blank(file.text, decorator.getStart(file), decorator.end));
     const memberName = member => member.name.text;
@@ -546,6 +568,32 @@ export function lowerDecorators({ program, checker, entry, files, fail, edits, r
           if (role.kind === 'helper') return undefined;
           return spreadRest();
         }
+        // `context.access.get(o)`, `.set(o, v)` and `.has(o)`: the member itself.
+        if (ts.isCallExpression(child) && ts.isPropertyAccessExpression(child.expression)
+            && ts.isPropertyAccessExpression(child.expression.expression) && child.expression.expression.name.text === 'access'
+            && ts.isIdentifier(child.expression.expression.expression)) {
+          const capture = captures.get(symbolOf(checker, child.expression.expression.expression));
+          if (capture && !capture.uninitialized && contexts.has(capture.value)) {
+            const context = capture.value;
+            const how = child.expression.name.text;
+            if (typeof context.name !== 'string') fail(child, 'context.access of a member named by a symbol is unsupported');
+            const [object, value] = child.arguments.map(argument => `(${emit(argument)})`);
+            if (!object || how === 'set' && !value) fail(child, `pass context.access.${how} its arguments`);
+            const name = context.private ? context.name : /^[A-Za-z_$][\w$]*$/u.test(context.name) ? context.name : undefined;
+            if (name === undefined) fail(child, 'context.access of a member with a quoted name is unsupported');
+            if (how === 'get') return `${object}.${name}`;
+            if (how === 'set') return ts.isExpressionStatement(child.parent) ? `${object}.${name} = ${value}` : `(${object}.${name} = ${value}, undefined)`;
+            // Every object of the class has its methods and accessors (TypeScript types the
+            // argument as the class): `has` is true. A field exists only once initialized.
+            if (how === 'has') {
+              if (context.kind === 'field') fail(child, 'context.access.has of a field is unsupported');
+              const argument = child.arguments[0];
+              if (argument.kind !== K.ThisKeyword && !ts.isIdentifier(argument)) fail(child, 'pass context.access.has `this` or a variable');
+              return 'true';
+            }
+            fail(child, `context.access.${how} is unsupported`);
+          }
+        }
         if (ts.isCallExpression(child)) {
           let callee = child.expression;
           if (ts.isPropertyAccessExpression(callee) && ['call', 'apply'].includes(callee.name.text)) callee = callee.expression;
@@ -571,8 +619,11 @@ export function lowerDecorators({ program, checker, entry, files, fail, edits, r
           const capture = captures.get(symbolOf(checker, child.expression));
           if (capture && !capture.uninitialized && contexts.has(capture.value)) {
             const property = child.name.text;
-            if (!['name', 'kind', 'static', 'private'].includes(property)) {
-              fail(child, `context.${property} is unsupported at run time (only name, kind, static and private)`);
+            // `metadata` is `context.metadata` as tsc emits it: an object only where the
+            // runtime has Symbol.metadata (Node does not), and `undefined` otherwise.
+            if (!['name', 'kind', 'static', 'private'].includes(property)
+                && !(property === 'metadata' && capture.value.metadata === undefined)) {
+              fail(child, `context.${property} is unsupported at run time (only name, kind, static, private, metadata and access)`);
             }
             return literalOf(capture.value[property]);
           }
@@ -640,7 +691,7 @@ export function lowerDecorators({ program, checker, entry, files, fail, edits, r
         case 'fieldInit':
           return `static ${role.name}(${role.parameters.map(slot => slot.text).join(', ')}): ${role.valueType} {${bodyText}}`;
         case 'init':
-          return `${role.name}(): void {${bodyText}}`;
+          return `${role.static ? 'static ' : ''}${role.name}(): void {${bodyText}}`;
         case 'helper': {
           if (usesThis(fnNode)) fail(fnNode, 'a function a decorator calls without a receiver cannot use `this`');
           const parameters = own.map(parameter => emit(parameter)).join(', ');
@@ -677,9 +728,6 @@ export function lowerDecorators({ program, checker, entry, files, fail, edits, r
       return name;
     }
 
-    const instanceFields = node.members.some(member => !isStatic(member) && (ts.isPropertyDeclaration(member)
-      || ts.isConstructorDeclaration(member) && member.parameters.some(parameter => ts.getModifiers(parameter)?.some(modifier =>
-        [K.PublicKeyword, K.PrivateKeyword, K.ProtectedKeyword, K.ReadonlyKeyword].includes(modifier.kind)))));
 
     for (const entry of info.members.values()) {
       const member = entry.item.member;
@@ -687,7 +735,7 @@ export function lowerDecorators({ program, checker, entry, files, fail, edits, r
       if (!member) {
         // A class decorator: it may only observe or record the class (definition time).
         for (const app of apps) {
-          if (app.result !== undefined && app.result !== app.args[0]) {
+          if (app.result !== undefined && app.result !== app.args[0] && !replacements?.decorators.has(entry.item.decorator)) {
             fail(entry.item.decorator, 'a class decorator replacing the class is unsupported');
           }
         }
@@ -697,11 +745,40 @@ export function lowerDecorators({ program, checker, entry, files, fail, edits, r
       if (legacy) lowerLegacyMember(member, apps);
       else lowerStandardMember(member, apps);
     }
-    if (instanceInits.length) {
-      if (instanceFields) {
-        fail(info.decorators[0].decorator, 'initializers decorators add for each instance run before the fields are initialized, which is unsupported in a class with instance fields');
+    // Construction runs the initializers methods' decorators add first, then each instance field
+    // in order, each followed by the initializers its decorators add: calls waiting for the next
+    // field go into its initializer, written as `C.seq(C.hook(), initializer)` (arguments are
+    // evaluated in order).
+    let pending = [...instanceInits];
+    let seq;
+    for (const member of node.members) {
+      if (!ts.isPropertyDeclaration(member) || isStatic(member)
+          || member.modifiers?.some(modifier => modifier.kind === K.DeclareKeyword || modifier.kind === K.AbstractKeyword)) continue;
+      if (pending.length && member.initializer) {
+        const needsThis = pending.find(init => !init.static);
+        if (needsThis) {
+          fail(member, 'an initializer a decorator adds for each instance runs before this field is initialized, '
+            + 'where it cannot use `this` (the object does not exist yet)');
+        }
+        if (!seq) {
+          seq = fresh(`__tsr_d_${className}_seq`);
+          appended.push(`static ${seq}<V>(__tsr_ready: boolean, value: V): V { return value; }`);
+        }
+        const hook = fresh(`__tsr_d_${className}_before_${memberName(member).replace(/^#/u, '')}`);
+        appended.push(`static ${hook}(): boolean { ${pending.map(init => `${className}.${init.name}();`).join(' ')} return true; }`);
+        const prefix = `${className}.${seq}(${className}.${hook}(), `;
+        if (member.modifiers?.some(modifier => modifier.kind === K.AccessorKeyword)) accessorPrefix.set(member, prefix);
+        else {
+          fileEdits.push({ start: member.initializer.getStart(file), end: member.initializer.getStart(file), text: prefix, order: -1 });
+          fileEdits.push({ start: member.initializer.end, end: member.initializer.end, text: ')', order: 2 });
+        }
+        pending = [];
       }
-      const calls = instanceInits.map(name => `this.${name}();`).join(' ');
+      pending.push(...fieldInits.get(member) ?? []);
+    }
+    for (const finish of deferred) finish();
+    if (pending.length) {
+      const calls = pending.map(init => `${init.static ? className : 'this'}.${init.name}();`).join(' ');
       const ctor = node.members.find(ts.isConstructorDeclaration);
       const extended = node.heritageClauses?.some(clause => clause.token === K.ExtendsKeyword);
       if (ctor) {
@@ -729,7 +806,8 @@ export function lowerDecorators({ program, checker, entry, files, fail, edits, r
     fileEdits.push({ start: close, end: close, text: '\n' + appended.join('\n') + '\n', order: 1 });
     // Module data the decorators filled takes its value from the modules loaded at compile time,
     // as after top-level code filling it.
-    fileEdits.push({ start: node.end, end: node.end, text: '\n{}', order: 1 });
+    const after = statementOfClass(node).end;
+    fileEdits.push({ start: after, end: after, text: '\n{}', order: 1 });
     if (moduleCells.length) {
       const at = afterImports(file);
       fileEdits.push({ start: at, end: at, text: moduleCells.join('\n') + '\n', order: -1 });
@@ -774,7 +852,7 @@ export function lowerDecorators({ program, checker, entry, files, fail, edits, r
         if (transforms.some(result => typeof result !== 'function')) fail(member, 'a field decorator must return a function or undefined');
         const inits = apps.flatMap(app => initializersOf(app, member));
         if (isStaticMember) return;
-        if (inits.length) fail(member, 'initializers a field decorator adds for each instance are unsupported');
+        if (inits.length) fieldInits.set(member, inits);
         if (!transforms.length) return;
         if (!member.initializer) fail(member, 'a field a decorator transforms needs an initializer');
         const valueType = typeText(member, member);
@@ -798,8 +876,11 @@ export function lowerDecorators({ program, checker, entry, files, fail, edits, r
     function initializersOf(app, member) {
       return app.inits.map((fn, index) => {
         if (typeof fn !== 'function') fail(member, 'addInitializer needs a function');
-        return memberFor(fn, { kind: 'init', static: false, member, memberNode: member,
-          name: fresh(`__tsr_d_${className}_init${index}`) }).name;
+        // One not using `this` is a static member: it can run before the object has its fields.
+        const tag = tags.get(fn);
+        const statik = Boolean(tag) && !usesThis(fnNodes[tag.id]);
+        return memberFor(fn, { kind: 'init', static: statik, member, memberNode: member,
+          name: fresh(`__tsr_d_${className}_init${index}`) });
       });
     }
 
@@ -845,7 +926,6 @@ export function lowerDecorators({ program, checker, entry, files, fail, edits, r
 
     function lowerAccessor(member, apps) {
       const statik = isStatic(member);
-      if (statik) fail(member, 'decorators on static accessor fields are unsupported');
       const valueType = typeText(member, member);
       const name = memberName(member);
       const storage = statik ? fresh(`__tsr_d_${className}_${name.replace(/^#/u, '')}_storage`) : '#' + fresh(`__tsr_d_${name.replace(/^#/u, '')}`);
@@ -863,7 +943,15 @@ export function lowerDecorators({ program, checker, entry, files, fail, edits, r
         if (app.result.init) inits.push(app.result.init);
       }
       const extra = apps.flatMap(app => app.inits);
-      if (extra.length && !statik) fail(member, 'initializers an accessor decorator adds for each instance are unsupported');
+      if (statik) {
+        // The class's statics take their values from the modules as loaded at compile time; the
+        // storage is read there through the accessor, which must still be the original getter.
+        if (get !== originalGet) fail(member, 'a decorator replacing the getter of a static accessor is unsupported');
+        inits.length = 0;
+        if (!evaluationExtras.has(file)) evaluationExtras.set(file, []);
+        evaluationExtras.get(file).push(`Object.defineProperty(${className}, ${JSON.stringify(storage)}, { get() { return ${className}.${name}; } });`);
+      }
+      if (extra.length && !statik) fieldInits.set(member, apps.flatMap(app => initializersOf(app, member)));
       const modifiers = modifiersOf(member, true);
       let initializer = member.initializer ? emitNode(member.initializer, () => undefined) : undefined;
       if (inits.length && !statik) {
@@ -874,7 +962,7 @@ export function lowerDecorators({ program, checker, entry, files, fail, edits, r
           initializer = `${className}.${target.name}(${initializer})`;
         }
       }
-      const parts = [`${statik ? 'static ' : ''}${storage}${initializer === undefined ? '!' : ''}: ${valueType}${initializer === undefined ? '' : ' = ' + initializer};`];
+      const parts = [''];
       const getName = get === originalGet ? undefined : fresh(`__tsr_d_${className}_get_${name.replace(/^#/u, '')}`);
       const setName = set === originalSet ? undefined : fresh(`__tsr_d_${className}_set_${name.replace(/^#/u, '')}`);
       if (getName) {
@@ -894,7 +982,11 @@ export function lowerDecorators({ program, checker, entry, files, fail, edits, r
       }
       accessorsDone.add(member);
       const start = member.modifiers?.find(modifier => !ts.isDecorator(modifier))?.getStart(file) ?? member.name.getStart(file);
-      fileEdits.push({ start, end: member.end, text: parts.join(' ') });
+      deferred.push(() => {
+        const value = initializer === undefined ? undefined : withPrefix(member, initializer);
+        parts[0] = `${statik ? 'static ' : ''}${storage}${value === undefined ? '!' : ''}: ${valueType}${value === undefined ? '' : ' = ' + value};`;
+        fileEdits.push({ start, end: member.end, text: parts.join(' ') });
+      });
     }
   }
 
@@ -906,7 +998,7 @@ export function lowerDecorators({ program, checker, entry, files, fail, edits, r
         if (accessorsDone.has(member) || !member.modifiers?.some(modifier => modifier.kind === K.AccessorKeyword)) continue;
         if (!ts.isIdentifier(member.name) && !ts.isPrivateIdentifier(member.name)) fail(member.name, 'computed member names are unsupported');
         const statik = member.modifiers.some(modifier => modifier.kind === K.StaticKeyword);
-        if (statik && !classNode.name) fail(member, 'static accessors of anonymous classes are unsupported');
+        if (statik && !nameOfClass(classNode)) fail(member, 'static accessors of anonymous classes are unsupported');
         const name = member.name.text;
         let valueType;
         if (member.type) valueType = member.type.getText(file);
@@ -920,12 +1012,12 @@ export function lowerDecorators({ program, checker, entry, files, fail, edits, r
           // The class's statics take their values from the modules as written, where the
           // storage is the accessor's own: read it through the accessor.
           if (!evaluationExtras.has(file)) evaluationExtras.set(file, []);
-          evaluationExtras.get(file).push(`Object.defineProperty(${classNode.name.text}, ${JSON.stringify(storageName)}, { get() { return ${classNode.name.text}.${name}; } });`);
+          evaluationExtras.get(file).push(`Object.defineProperty(${nameOfClass(classNode)}, ${JSON.stringify(storageName)}, { get() { return ${nameOfClass(classNode)}.${name}; } });`);
         }
-        const access = `${statik ? classNode.name.text : 'this'}.${storage}`;
+        const access = `${statik ? nameOfClass(classNode) : 'this'}.${storage}`;
         const modifiers = (member.modifiers ?? []).filter(modifier => !ts.isDecorator(modifier) && modifier.kind !== K.AccessorKeyword)
           .map(modifier => modifier.getText(file) + ' ').join('');
-        const initializer = member.initializer ? ' = ' + member.initializer.getText(file) : '';
+        const initializer = member.initializer ? ' = ' + withPrefix(member, member.initializer.getText(file)) : '';
         const text = `${statik ? 'static ' : ''}${storage}${initializer ? '' : '!'}: ${valueType}${initializer}; `
           + `${modifiers}get ${name}(): ${valueType} { return ${access}; } `
           + `${modifiers}set ${name}(__tsr_v: ${valueType}) { ${access} = __tsr_v; }`;

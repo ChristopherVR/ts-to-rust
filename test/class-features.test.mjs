@@ -477,7 +477,7 @@ test('class features fail closed where they would differ from JavaScript', t => 
     ['class A { n = 0; set v(x: number) { this.n = x; } }\nclass B extends A { y(): number { return super.v; } }\nexport function f(): number { return new B().y(); }', /the base class defines no getter v/u],
     ['class A { m(): number { return 1; } }\nclass B extends A { y(): number { const g = super.m; return g(); } }\nexport function f(): number { return new B().y(); }', /a method cannot be used as a value/u],
     ['let counter = 0;\nclass A { static n = 0; static { counter++; A.n = counter; } }\nexport function f(): number { return A.n; }', /a static initialization block may only use its class/u],
-    ['export function f(k: number): number { const C = class { x = k; }; return new C().x; }', /class expressions are unsupported/u],
+    ['export function f(k: number): number { let j = k; const C = class { x(): number { return j; } }; j += 1; return new C().x(); }', /class expressions are unsupported/u],
     ['let C = class { x = 1; };\nexport function f(): number { C = class { x = 2; }; return new C().x; }', /unsupported module state type/u],
     ['class C { static #v = 1; static get n(): number { return C.#v; } static set n(x: number) { C.#v = x; } }\nexport function f(): number { C.n += 2; return C.n; }', /compound assignment through an accessor is unsupported/u],
     ['type Bump = (xs: number[]) => void;\nclass B { bump: Bump | undefined; }\nexport function f(): number { const b = new B(); b.bump = xs => { xs.push(1); }; const a: number[] = []; b.bump?.(a); return a.length; }', /array parameters are borrowed read-only/u],

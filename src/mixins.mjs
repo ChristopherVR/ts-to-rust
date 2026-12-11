@@ -9,7 +9,8 @@
 // type. The mixin function itself has no run-time use left and is erased. `instanceof`,
 // overriding and `super` calls then work as for any class hierarchy.
 import ts from 'typescript';
-import { blank, emitNode, emitNode as emit } from './source-edits.mjs';
+import { blank, emitNode as emit } from './source-edits.mjs';
+import { lowerLocalClasses } from './local-classes.mjs';
 
 const K = ts.SyntaxKind;
 
@@ -50,9 +51,45 @@ function literalArgument(node) {
   return undefined;
 }
 
-export function lowerMixins({ checker, files, fail, edits, fresh, erased, importer, evaluationExtras }) {
+// The function a decorator factory returns, when it is a mixin (`function tagged(tag: string) {
+// return <T extends Constructor>(target: T, context: ClassDecoratorContext) => class extends target { ... }; }`).
+function factoryMixin(fn) {
+  const body = fn.body;
+  if (!body || !ts.isBlock(body) || body.statements.length !== 1 || !ts.isReturnStatement(body.statements[0])) return undefined;
+  const inner = body.statements[0].expression && stripParens(body.statements[0].expression);
+  if (!inner || !(ts.isArrowFunction(inner) || ts.isFunctionExpression(inner))) return undefined;
+  return inner;
+}
+
+// An expression evaluating to the same value whenever it runs, with no effects: literals, consts
+// and object, array and template literals and arithmetic of them.
+function pureArgument(node, checker) {
+  node = stripParens(node);
+  if (literalArgument(node) !== undefined || ts.isNoSubstitutionTemplateLiteral(node)) return true;
+  if (ts.isIdentifier(node)) {
+    const symbol = checker.getSymbolAtLocation(node);
+    const declaration = symbol?.valueDeclaration;
+    return Boolean(declaration && ts.isVariableDeclaration(declaration) && declaration.parent.flags & ts.NodeFlags.Const
+      && ts.isVariableStatement(declaration.parent.parent) && ts.isSourceFile(declaration.parent.parent.parent));
+  }
+  if (ts.isObjectLiteralExpression(node)) {
+    return node.properties.every(property => ts.isPropertyAssignment(property) && !ts.isComputedPropertyName(property.name)
+      && pureArgument(property.initializer, checker) || ts.isShorthandPropertyAssignment(property) && pureArgument(property.name, checker));
+  }
+  if (ts.isArrayLiteralExpression(node)) return node.elements.every(element => pureArgument(element, checker));
+  if (ts.isTemplateExpression(node)) return node.templateSpans.every(span => pureArgument(span.expression, checker));
+  if (ts.isBinaryExpression(node)) {
+    return [K.PlusToken, K.MinusToken, K.AsteriskToken, K.SlashToken, K.PercentToken].includes(node.operatorToken.kind)
+      && pureArgument(node.left, checker) && pureArgument(node.right, checker);
+  }
+  if (ts.isPrefixUnaryExpression(node)) return [K.MinusToken, K.PlusToken, K.ExclamationToken].includes(node.operator) && pureArgument(node.operand, checker);
+  return false;
+}
+
+export function lowerMixins({ checker, files, fail, edits, fresh, erased, importer, evaluationExtras, replacements }) {
   // ---- Mixin functions: module-level functions returning a class expression extending a parameter.
   const mixins = new Map();
+  const factories = new Map();
   for (const file of files) {
     for (const statement of file.statements) {
       let fn;
@@ -69,6 +106,16 @@ export function lowerMixins({ checker, files, fail, edits, fresh, erased, import
         }
       }
       if (!fn || !nameNode) continue;
+      const inner = factoryMixin(fn);
+      if (inner) {
+        const classNode = mixinClass(inner);
+        const heritage = classNode?.heritageClauses?.find(clause => clause.token === K.ExtendsKeyword)?.types[0];
+        if (heritage && ts.isIdentifier(heritage.expression) && inner.parameters[0] && ts.isIdentifier(inner.parameters[0].name)
+            && inner.parameters[0].name.text === heritage.expression.text) {
+          factories.set(checker.getSymbolAtLocation(nameNode), { fn: inner, outer: fn, statement, name: nameNode.text, classNode, baseIndex: 0, file });
+        }
+        continue;
+      }
       const classNode = mixinClass(fn);
       const heritage = classNode?.heritageClauses?.find(clause => clause.token === K.ExtendsKeyword)?.types[0];
       if (!heritage || !ts.isIdentifier(heritage.expression)) continue;
@@ -79,8 +126,9 @@ export function lowerMixins({ checker, files, fail, edits, fresh, erased, import
       mixins.set(symbol, { fn, statement, name: nameNode.text, classNode, baseIndex, file });
     }
   }
-  lowerLocalClasses({ checker, files, fail, edits, fresh, mixinClasses: new Set([...mixins.values()].map(mixin => mixin.classNode)) });
-  if (!mixins.size) return;
+  lowerLocalClasses({ checker, files, fail, edits, fresh,
+    mixinClasses: new Set([...mixins.values(), ...factories.values()].map(mixin => mixin.classNode)) });
+  if (!mixins.size && !factories.size) return;
   const mixinOf = callee => {
     if (!ts.isIdentifier(callee)) return undefined;
     let symbol = checker.getSymbolAtLocation(callee);
@@ -92,6 +140,7 @@ export function lowerMixins({ checker, files, fail, edits, fresh, erased, import
   // treated as a mixin: it stays, and compiles or fails as any function.
   const applied = new Map();
   const notMixins = new Set();
+  const decoratorUses = new Set();
   for (const file of files) {
     (function visit(node) {
       if (ts.isIdentifier(node) && mixinOf(node) && !ts.isImportSpecifier(node.parent) && !ts.isExportSpecifier(node.parent)) {
@@ -99,7 +148,8 @@ export function lowerMixins({ checker, files, fail, edits, fresh, erased, import
         const declaration = ts.isFunctionDeclaration(mixin.statement) ? mixin.statement.name : mixin.statement.declarationList.declarations[0].name;
         if (node !== declaration && !(ts.isTypeQueryNode(node.parent))) {
           const call = node.parent;
-          if (!ts.isCallExpression(call) || call.expression !== node) notMixins.add(mixin);
+          if (ts.isDecorator(call) && mixin.baseIndex === 0) decoratorUses.add(node);
+          else if (!ts.isCallExpression(call) || call.expression !== node) notMixins.add(mixin);
           else if (!applied.has(call)) applied.set(call, { call, mixin, file });
         }
       }
@@ -108,6 +158,7 @@ export function lowerMixins({ checker, files, fail, edits, fresh, erased, import
   }
   for (const [symbol, mixin] of mixins) if (notMixins.has(mixin)) mixins.delete(symbol);
   for (const [call, application] of applied) if (notMixins.has(application.mixin)) applied.delete(call);
+  lowerReplacingDecorators();
   if (!mixins.size) return;
   // Each application must be in a class's extends clause, a module-level const, or the base
   // argument of another application.
@@ -176,8 +227,27 @@ export function lowerMixins({ checker, files, fail, edits, fresh, erased, import
         if (index === mixin.baseIndex) return;
         if (!ts.isIdentifier(parameter.name)) fail(parameter, 'parameters of a mixin must be plain names');
         const argument = application.arguments[index];
-        const text = argument ? literalArgument(argument) : parameter.initializer ? literalArgument(parameter.initializer) : 'undefined';
-        if (text === undefined) fail(argument ?? parameter, 'arguments of a mixin other than its base must be literals');
+        let text = argument ? literalArgument(argument) : parameter.initializer ? literalArgument(parameter.initializer) : 'undefined';
+        if (text === undefined && argument) {
+          if (!pureArgument(argument, checker)) {
+            fail(argument, 'arguments of a mixin other than its base must be literals, consts, or object and array literals and arithmetic of them');
+          }
+          // Evaluated once, where the call is, into a module-level const the class reads.
+          text = fresh(`__tsr_${mixin.name}_${parameter.name.text}`);
+          // Typed as the parameter is, where that type means the same in the calling module.
+          const typeNames = [];
+          (function names(node) { if (ts.isTypeReferenceNode(node)) typeNames.push(node.typeName); ts.forEachChild(node, names); })(parameter.type ?? argument);
+          const sameMeaning = parameter.type && typeNames.every(typeName => {
+            const symbol = checker.getSymbolAtLocation(ts.isQualifiedName(typeName) ? typeName.left : typeName);
+            const declaration = symbol?.declarations?.[0];
+            return declaration && !ts.isTypeParameterDeclaration(declaration)
+              && (declaration.getSourceFile() === file || declaration.getSourceFile().isDeclarationFile || mixin.file === file);
+          });
+          classes.push(`const ${text}${sameMeaning ? ': ' + parameter.type.getText(mixin.file) : ''} = ${argument.getText(file)};`);
+          // The modules as loaded at compile time compute it again (it has no effects).
+          extra(file, `var ${text} = ${argument.getText(file)};`);
+        }
+        if (text === undefined) fail(parameter, 'the default value of a mixin parameter must be a literal');
         substitutions.set(checker.getSymbolAtLocation(parameter.name), text);
       });
       const className = given ?? fresh(`${mixin.name}${baseText.replace(/[^A-Za-z0-9]/gu, '')}`);
@@ -195,15 +265,121 @@ export function lowerMixins({ checker, files, fail, edits, fresh, erased, import
     erased.add(statement);
   }
 
+  // ---- Class decorators returning `class extends target { ... }`: the class is replaced by a
+  // subclass of itself. The class as written takes a fresh name; each replacing decorator, in the
+  // order they apply (the last written first), makes a class extending the one before, written as
+  // a mixin application; the last takes the class's name, which the class's own body and every
+  // other reference see, as in JavaScript.
+  function lowerReplacingDecorators() {
+    const factoryOf = callee => {
+      if (!ts.isIdentifier(callee)) return undefined;
+      let symbol = checker.getSymbolAtLocation(callee);
+      if (symbol && symbol.flags & ts.SymbolFlags.Alias) symbol = checker.getAliasedSymbol(symbol);
+      return symbol && factories.get(symbol);
+    };
+    const usedFactories = new Set();
+    const badFactories = new Set();
+    const classes = [];
+    for (const file of files) {
+      (function visit(node) {
+        if (ts.isIdentifier(node) && factoryOf(node) && !ts.isImportSpecifier(node.parent) && !ts.isExportSpecifier(node.parent)) {
+          const factory = factoryOf(node);
+          const declaration = ts.isFunctionDeclaration(factory.statement) ? factory.statement.name : factory.statement.declarationList.declarations[0].name;
+          if (node !== declaration && !ts.isTypeQueryNode(node.parent)) {
+            if (ts.isCallExpression(node.parent) && node.parent.expression === node && ts.isDecorator(node.parent.parent)) usedFactories.add(factory);
+            else badFactories.add(factory);
+          }
+        }
+        if ((ts.isClassDeclaration(node) || ts.isClassExpression(node)) && ts.getDecorators(node)?.length) classes.push(node);
+        ts.forEachChild(node, visit);
+      })(file);
+    }
+    for (const node of classes) {
+      const replacing = [];
+      for (const decorator of ts.getDecorators(node)) {
+        const expression = decorator.expression;
+        if (ts.isIdentifier(expression) && decoratorUses.has(expression) && mixinOf(expression)) {
+          replacing.push({ decorator, mixin: mixinOf(expression), args: [] });
+        } else if (ts.isCallExpression(expression) && factoryOf(expression.expression) && !badFactories.has(factoryOf(expression.expression))) {
+          replacing.push({ decorator, mixin: factoryOf(expression.expression), args: expression.arguments });
+        }
+      }
+      if (!replacing.length) continue;
+      const file = node.getSourceFile();
+      const statement = ts.isClassDeclaration(node) ? node : node.parent?.parent?.parent;
+      const name = ts.isClassDeclaration(node) ? node.name?.text
+        : ts.isVariableDeclaration(node.parent) && ts.isIdentifier(node.parent.name) && !node.name ? node.parent.name.text : undefined;
+      if (!name || !ts.isSourceFile(statement.parent) || ts.isVariableStatement(statement) && !(statement.declarationList.flags & ts.NodeFlags.Const)) {
+        fail(replacing[0].decorator, 'a class decorator replacing the class needs a class declared at module level (or the value of a module-level const)');
+      }
+      if (node.typeParameters?.length) fail(replacing[0].decorator, 'a class decorator replacing a generic class is unsupported');
+      const modifiers = statement.modifiers ?? [];
+      if (modifiers.some(modifier => modifier.kind === K.DefaultKeyword)) fail(replacing[0].decorator, 'a class decorator replacing a default-exported class is unsupported');
+      const exported = modifiers.find(modifier => modifier.kind === K.ExportKeyword);
+      const baseName = fresh(`${name}_decorated`);
+      const edits_ = edits.get(file);
+      if (exported) edits_.push(blank(file.text, exported.getStart(file), exported.end));
+      if (ts.isClassDeclaration(node)) edits_.push({ start: node.name.getStart(file), end: node.name.end, text: baseName });
+      else {
+        // `const C = class { ... };` becomes `const C_decorated = class { ... };`.
+        const declarationName = node.parent.name;
+        edits_.push({ start: declarationName.getStart(file), end: declarationName.end, text: baseName });
+      }
+      const baseType = checker.getTypeAtLocation(ts.isClassDeclaration(node) ? node.name : node.parent.name);
+      const texts = [];
+      const names = [];
+      let base = baseName;
+      // Decorators apply from the last written to the first.
+      const order = [...replacing].reverse();
+      order.forEach((item, index) => {
+        const substitutions = new Map();
+        if (item.mixin.outer) {
+          item.mixin.outer.parameters.forEach((parameter, position) => {
+            if (!ts.isIdentifier(parameter.name)) fail(parameter, 'parameters of a decorator factory must be plain names');
+            const argument = item.args[position];
+            const text = argument ? literalArgument(argument) : parameter.initializer ? literalArgument(parameter.initializer) : 'undefined';
+            if (text === undefined) fail(argument ?? parameter, 'arguments of a decorator factory replacing the class must be literals');
+            substitutions.set(checker.getSymbolAtLocation(parameter.name), text);
+          });
+          usedFactories.add(item.mixin);
+        }
+        const last = index === order.length - 1;
+        const className = last ? name : fresh(`${name}_${item.mixin.name}`);
+        texts.push((last && exported ? 'export ' : '') + classText(item.mixin, item.decorator, base, substitutions, className, baseType));
+        names.push(className);
+        base = className;
+      });
+      edits_.push({ start: statement.end, end: statement.end, text: '\n' + texts.join('\n'), order: 0 });
+      // At compile time the modules as written define only the final class: each class it
+      // extends is read from it.
+      let anchor = name;
+      for (const generated of [...names.slice(0, -1)].reverse().concat(baseName)) {
+        extra(file, `var ${generated} = Object.getPrototypeOf(${anchor});`);
+        anchor = generated;
+      }
+      for (const item of replacing) replacements.decorators.add(item.decorator);
+      replacements.names.set(node, baseName);
+    }
+    for (const factory of usedFactories) {
+      if (badFactories.has(factory)) continue;
+      const statement = factory.statement;
+      const exportedFactory = statement.modifiers?.some(modifier => modifier.kind === K.ExportKeyword) ? 'export ' : '';
+      edits.get(factory.file).push({ start: statement.getStart(factory.file), end: statement.end,
+        text: `${exportedFactory}declare function ${factory.name}(...__tsr_args: any[]): any;` });
+      erased.add(statement);
+    }
+  }
+
   function extra(file, text) {
     if (!evaluationExtras.has(file)) evaluationExtras.set(file, []);
     evaluationExtras.get(file).push(text);
   }
 
   // The declaration of the class `application` of `mixin` makes.
-  function classText(mixin, application, baseText, substitutions, className) {
+  function classText(mixin, application, baseText, substitutions, className, baseType) {
     const classNode = mixin.classNode;
     const file = application.getSourceFile();
+    const scope = mixin.outer ?? mixin.fn;
     const mixinFile = classNode.getSourceFile();
     if (classNode.typeParameters?.length) fail(classNode, 'generic mixin classes are unsupported');
     if (ts.canHaveDecorators(classNode) && ts.getDecorators(classNode)?.length) fail(classNode, 'decorators on mixin classes are unsupported');
@@ -223,7 +399,7 @@ export function lowerMixins({ checker, files, fail, edits, fresh, erased, import
         fail(ctor, 'a mixin class constructor must take `...args: any[]` and pass them to super(...args)');
       }
       restSymbol = checker.getSymbolAtLocation(rest.name);
-      const baseType = checker.getTypeAtLocation(stripParens(application.arguments[mixin.baseIndex]));
+      baseType ??= checker.getTypeAtLocation(stripParens(application.arguments[mixin.baseIndex]));
       const signatures = baseType.getConstructSignatures();
       if (signatures.length !== 1) fail(application, 'the base of a mixin with a constructor must have exactly one constructor signature');
       const signature = signatures[0];
@@ -266,7 +442,7 @@ export function lowerMixins({ checker, files, fail, edits, fresh, erased, import
         if (!declaration) return undefined;
         const inside = declaration.getSourceFile() === mixinFile && declaration.pos >= classNode.pos && declaration.end <= classNode.end;
         if (inside) return undefined;
-        if (declaration.getSourceFile() === mixinFile && declaration.pos >= mixin.fn.pos && declaration.end <= mixin.fn.end) {
+        if (declaration.getSourceFile() === mixinFile && declaration.pos >= scope.pos && declaration.end <= scope.end) {
           fail(node, `a mixin class can only use its base, literal parameters and module-level names (${node.text})`);
         }
         if (mixinFile !== file && (files.has(declaration.getSourceFile()) || symbol.flags & ts.SymbolFlags.Alias)) {
@@ -295,143 +471,3 @@ export function lowerMixins({ checker, files, fail, edits, fresh, erased, import
 // unobservable when the class captures nothing from the function, has no static state, and is
 // only constructed (never tested with `instanceof` or used as a value), so such a class is
 // declared once at module level instead. Others fail at conversion as before.
-function lowerLocalClasses({ checker, files, fail, edits, fresh, mixinClasses }) {
-  for (const file of files) {
-    const found = [];
-    (function visit(node, inFunction) {
-      if (inFunction && (ts.isClassDeclaration(node) || ts.isClassExpression(node)) && !mixinClasses.has(node)) found.push(node);
-      ts.forEachChild(node, child => visit(child, inFunction || ts.isFunctionLike(node) || ts.isClassStaticBlockDeclaration(node)));
-    })(file, false);
-    const hoisted = new Map();
-    for (const node of found) {
-      let binding;
-      let statement;
-      if (ts.isClassDeclaration(node)) {
-        if (!node.name) continue;
-        binding = node.name;
-        statement = node;
-      } else {
-        const declaration = node.parent;
-        if (!ts.isVariableDeclaration(declaration) || declaration.initializer !== node || !ts.isIdentifier(declaration.name)
-            || !ts.isVariableStatement(declaration.parent.parent) || declaration.parent.declarations.length !== 1
-            || !(declaration.parent.flags & ts.NodeFlags.Const)) continue;
-        binding = declaration.name;
-        statement = declaration.parent.parent;
-      }
-      const symbol = checker.getSymbolAtLocation(binding);
-      const classSymbol = ts.isClassExpression(node) && node.name ? checker.getSymbolAtLocation(node.name) : undefined;
-      hoisted.set(node, { node, binding, statement, symbol, classSymbol });
-    }
-    const reasons = new Map();
-    for (const item of hoisted.values()) reasons.set(item, whyNot(item));
-    // A class extending another local class moves only with it.
-    let changed = true;
-    while (changed) {
-      changed = false;
-      for (const item of hoisted.values()) {
-        if (reasons.get(item)) continue;
-        const base = baseOf(item);
-        if (base && reasons.get(base)) {
-          reasons.set(item, 'it extends a class that stays in the function');
-          changed = true;
-        }
-      }
-    }
-    for (const item of hoisted.values()) {
-      // Others stay (code that runs only at compile time, such as a decorator, may hold any class);
-      // compiling them fails.
-      if (reasons.get(item)) continue;
-      item.name = fresh(item.binding.text);
-    }
-    for (const item of hoisted.values()) {
-      if (reasons.get(item)) continue;
-      const own = new Set([item.symbol, item.classSymbol].filter(Boolean));
-      const renamed = node => {
-        if (!ts.isIdentifier(node)) return undefined;
-        const symbol = checker.getSymbolAtLocation(node);
-        for (const other of hoisted.values()) {
-          if (other.name && (symbol === other.symbol || other.classSymbol && symbol === other.classSymbol)) return other.name;
-        }
-        return undefined;
-      };
-      const heritage = (item.node.heritageClauses ?? []).map(clause => emitNode(clause, renamed)).join(' ');
-      const members = item.node.members.map(member => emitNode(member, renamed)).join('\n  ');
-      let topLevel = item.node;
-      while (!ts.isSourceFile(topLevel.parent)) topLevel = topLevel.parent;
-      const at = topLevel.getStart(file);
-      edits.get(file).push({ start: at, end: at, text: `class ${item.name} ${heritage} {\n  ${members}\n}\n`, order: 0 });
-      edits.get(file).push(blank(file.text, item.statement.getStart(file), item.statement.end));
-      // Uses of the class in the function, outside itself.
-      const moved = new Set([...hoisted.values()].filter(other => other.name).map(other => other.statement));
-      (function visit(node) {
-        if (moved.has(node)) return;
-        if (ts.isIdentifier(node) && own.has(checker.getSymbolAtLocation(node))) {
-          edits.get(file).push({ start: node.getStart(file), end: node.end, text: item.name });
-        }
-        ts.forEachChild(node, visit);
-      })(scopeOf(item.statement));
-    }
-
-    function baseOf(item) {
-      const heritage = item.node.heritageClauses?.find(clause => clause.token === K.ExtendsKeyword)?.types[0];
-      if (!heritage || !ts.isIdentifier(heritage.expression)) return undefined;
-      const symbol = checker.getSymbolAtLocation(heritage.expression);
-      return [...hoisted.values()].find(other => other.symbol === symbol);
-    }
-
-    function whyNot(item) {
-      const { node } = item;
-      if (node.typeParameters?.length) return 'it is generic';
-      if (ts.canHaveDecorators(node) && ts.getDecorators(node)?.length) return 'it is decorated';
-      for (const member of node.members) {
-        const isStatic = ts.isClassStaticBlockDeclaration(member) || member.modifiers?.some(modifier => modifier.kind === K.StaticKeyword);
-        if (isStatic && !ts.isMethodDeclaration(member)) return 'it has static state';
-        if (ts.canHaveDecorators(member) && ts.getDecorators(member)?.length) return 'it is decorated';
-        if (member.name && ts.isComputedPropertyName(member.name)) return 'it has computed member names';
-      }
-      // Captures: names declared in the enclosing functions.
-      let capture;
-      (function visit(node) {
-        if (capture) return;
-        if (ts.isIdentifier(node) && !(ts.isPropertyAccessExpression(node.parent) && node.parent.name === node)
-            && !(ts.isQualifiedName(node.parent) && node.parent.right === node)) {
-          const symbol = checker.getSymbolAtLocation(node);
-          const declaration = symbol?.valueDeclaration ?? symbol?.declarations?.[0];
-          const inHoisted = declaration && [...hoisted.keys()].some(other => declaration.pos >= other.pos && declaration.end <= other.end
-            && declaration.getSourceFile() === other.getSourceFile());
-          if (declaration && !inHoisted && declaration.getSourceFile() === file && !(declaration.pos >= item.node.pos && declaration.end <= item.node.end)
-              && symbol !== item.symbol && !ts.isSourceFile(scopeOf(declaration)) && !hoisted.has(declaration)
-              && ![...hoisted.values()].some(other => other.symbol === symbol)) capture = node.text;
-        }
-        ts.forEachChild(node, visit);
-      })(node);
-      if (capture) return `it uses ${capture} from the function`;
-      // Uses of the class: constructed, extended by another local class, or named as a type.
-      let misuse;
-      (function visit(node) {
-        if (misuse || node === item.statement) return;
-        if (ts.isIdentifier(node) && checker.getSymbolAtLocation(node) === item.symbol) {
-          const parent = node.parent;
-          const typePosition = ts.isTypeReferenceNode(parent) || ts.isTypeQueryNode(parent) || ts.isQualifiedName(parent);
-          const constructed = ts.isNewExpression(parent) && parent.expression === node;
-          const extended = ts.isExpressionWithTypeArguments(parent) && ts.isHeritageClause(parent.parent);
-          const staticCall = ts.isPropertyAccessExpression(parent) && parent.expression === node && ts.isCallExpression(parent.parent)
-            && parent.parent.expression === parent;
-          if (!typePosition && !constructed && !extended && !staticCall) misuse = node;
-        }
-        ts.forEachChild(node, visit);
-      })(scopeOf(item.statement));
-      if (misuse) return ts.isBinaryExpression(misuse.parent) && misuse.parent.operatorToken.kind === K.InstanceOfKeyword
-        ? 'instanceof tests it (each call makes a new class)' : 'it is used as a value';
-      return undefined;
-    }
-  }
-}
-
-function scopeOf(node) {
-  let current = node.parent;
-  while (current && !ts.isFunctionLike(current) && !ts.isSourceFile(current) && !ts.isClassStaticBlockDeclaration(current)) {
-    current = current.parent;
-  }
-  return current;
-}
