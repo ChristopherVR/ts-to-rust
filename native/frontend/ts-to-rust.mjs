@@ -11256,6 +11256,15 @@ function closure(set, unicode) {
   }
   return union(set, extra);
 }
+var folds = /* @__PURE__ */ new Map();
+function simpleFold(code) {
+  if (folds.has(code)) return folds.get(code);
+  const members = classesFor(true).find((list) => list.includes(code)) ?? [code];
+  const probe = new RegExp(`^[\\q{\\u{${code.toString(16)}}}]$`, "vi");
+  const fold = members.find((other) => probe.test(String.fromCodePoint(other))) ?? code;
+  folds.set(code, fold);
+  return fold;
+}
 var properties = /* @__PURE__ */ new Map();
 function property(name) {
   if (properties.has(name)) return properties.get(name);
@@ -11279,16 +11288,27 @@ function property(name) {
   return ranges;
 }
 var SYNTAX = new Set("^$\\.*+?()[]{}|/");
+var STRING_PROPERTIES = /* @__PURE__ */ new Set([
+  "Basic_Emoji",
+  "Emoji_Keycap_Sequence",
+  "RGI_Emoji_Modifier_Sequence",
+  "RGI_Emoji_Flag_Sequence",
+  "RGI_Emoji_Tag_Sequence",
+  "RGI_Emoji_ZWJ_Sequence",
+  "RGI_Emoji"
+]);
 function compileRegex(pattern, flags) {
   for (const flag of flags) {
-    if (!"gimsuy".includes(flag)) unsupported(`regular expression flag ${flag} is unsupported`);
+    if (!"dgimsuvy".includes(flag)) unsupported(`regular expression flag ${flag} is unsupported`);
   }
+  let compiled;
   try {
-    new RegExp(pattern, flags);
+    compiled = new RegExp(pattern, flags);
   } catch (error) {
     unsupported("invalid regular expression: " + error.message);
   }
-  const unicode = flags.includes("u");
+  const sets = flags.includes("v");
+  const unicode = flags.includes("u") || sets;
   const ignoreCase = flags.includes("i");
   const dotAll = flags.includes("s");
   const max = unicode ? MAX : BMP;
@@ -11383,11 +11403,11 @@ function compileRegex(pattern, flags) {
   function classEscape() {
     const char = String.fromCodePoint(peek());
     const word = () => unicode && ignoreCase ? closure(WORD, true) : WORD;
-    const sets = { d: () => DIGITS, s: () => SPACE, w: word };
+    const escapes = { d: () => DIGITS, s: () => SPACE, w: word };
     const lower = char.toLowerCase();
-    if (sets[lower] && "dswDSW".includes(char)) {
+    if (escapes[lower] && "dswDSW".includes(char)) {
       pos++;
-      const set = sets[lower]();
+      const set = foldedForSets(escapes[lower]());
       return char === lower ? set : complement(set, max);
     }
     if ((char === "p" || char === "P") && unicode) {
@@ -11399,10 +11419,108 @@ function compileRegex(pattern, flags) {
         name += String.fromCodePoint(chars[pos++]);
       }
       pos++;
-      const set = property(name);
+      if (sets && STRING_PROPERTIES.has(name)) {
+        const error = new RegexError(`the property of strings \\p{${name}} is compiled at run time`);
+        error.runtime = true;
+        throw error;
+      }
+      const set = foldedForSets(property(name));
       return char === "p" ? set : complement(set, max);
     }
     return void 0;
+  }
+  function foldedForSets(set) {
+    return sets && ignoreCase ? closure(set, true) : set;
+  }
+  function classSet() {
+    const negate = eat("^");
+    const leaf = (ranges) => ({ ranges: ignoreCase ? closure(normalize(ranges), true) : normalize(ranges), strings: [] });
+    const key = (string) => string.map((code) => ignoreCase ? simpleFold(code) : code).join();
+    const merge = (into, other) => {
+      into.ranges = union(into.ranges, other.ranges);
+      for (const string of other.strings) if (!into.strings.some((known) => key(known) === key(string))) into.strings.push(string);
+    };
+    const character = () => {
+      if (eat("\\")) {
+        if (eat("b")) return 8;
+        if ("&-!#%,:;<=>@`~".includes(String.fromCodePoint(peek()))) return chars[pos++];
+        return characterEscape(true);
+      }
+      return chars[pos++];
+    };
+    const operand = () => {
+      if (is("\\") && is("q", 1)) {
+        pos += 3;
+        const out2 = { ranges: [], strings: [] };
+        let string = [];
+        for (; ; ) {
+          if (is("|") || is("}")) {
+            if (string.length === 1) {
+              const code = ignoreCase ? simpleFold(string[0]) : string[0];
+              out2.ranges = union(out2.ranges, [[code, code]]);
+            } else if (!out2.strings.some((known) => key(known) === key(string))) out2.strings.push(string);
+            string = [];
+            if (eat("}")) return { set: out2 };
+            pos++;
+          } else string.push(character());
+        }
+      }
+      if (is("\\")) {
+        const saved = pos++;
+        const escape = classEscape();
+        if (escape) return { set: leaf(escape) };
+        pos = saved;
+      }
+      if (eat("[")) return { set: classSet() };
+      return { code: character() };
+    };
+    let out = { ranges: [], strings: [] };
+    if (!is("]")) {
+      const first = operand();
+      const op = is("-") && is("-", 1) ? "-" : is("&") && is("&", 1) ? "&" : void 0;
+      if (op) {
+        out = first.set ?? leaf([[first.code, first.code]]);
+        while (!is("]")) {
+          pos += 2;
+          const next = operand();
+          const other = next.set ?? leaf([[next.code, next.code]]);
+          const keys = new Set(other.strings.map(key));
+          const ranges = op === "&" ? other.ranges : complement(other.ranges, max);
+          out = {
+            ranges: normalize(out.ranges.flatMap(([low, high]) => ranges.map(([from, to]) => [Math.max(low, from), Math.min(high, to)]))),
+            strings: out.strings.filter((string) => keys.has(key(string)) === (op === "&"))
+          };
+        }
+      } else {
+        let pending = first.code;
+        if (first.set) merge(out, first.set);
+        while (!is("]")) {
+          if (eat("-")) {
+            const high = operand().code;
+            merge(out, leaf([[pending, high]]));
+            pending = void 0;
+            continue;
+          }
+          if (pending !== void 0) merge(out, leaf([[pending, pending]]));
+          const next = operand();
+          pending = next.code;
+          if (next.set) merge(out, next.set);
+        }
+        if (pending !== void 0) merge(out, leaf([[pending, pending]]));
+      }
+    }
+    pos++;
+    return negate ? { ranges: complement(out.ranges, max), strings: [] } : out;
+  }
+  function classSetNode(set) {
+    if (!set.strings.length) return { t: "set", ranges: set.ranges };
+    const strings = [...set.strings].sort((a, b) => b.length - a.length);
+    const empty = strings.at(-1).length === 0;
+    if (empty) strings.pop();
+    const items = strings.map((string) => ({ t: "seq", items: string.map((code) => atomSet([[code, code]])) }));
+    if (set.ranges.length) items.push({ t: "set", ranges: set.ranges });
+    if (empty) items.push({ t: "seq", items: [] });
+    return { t: "alt", items };
   }
   function classAtom() {
     if (eat("\\")) {
@@ -11484,7 +11602,6 @@ function compileRegex(pattern, flags) {
           }
           pos++;
           if (!/^[A-Za-z_$][A-Za-z0-9_$]*$/u.test(name)) unsupported("unsupported group name " + name);
-          if (names.some(([existing]) => existing === name)) unsupported("duplicate group name " + name);
           const index2 = ++groups;
           names.push([name, index2]);
           const body2 = disjunction();
@@ -11498,7 +11615,7 @@ function compileRegex(pattern, flags) {
       expect(")");
       return { t: "group", index, body };
     }
-    if (eat("[")) return characterClass();
+    if (eat("[")) return sets ? classSetNode(classSet()) : characterClass();
     if (eat("\\")) {
       if (isDigit(peek()) && peek() !== 48) {
         let text = "";
@@ -11575,13 +11692,18 @@ function compileRegex(pattern, flags) {
     if (reference.name !== void 0) {
       const found = names.find(([name]) => name === reference.name);
       if (!found) unsupported("unknown group name " + reference.name);
-      reference.index = found[1];
+      const all = names.filter(([name]) => name === reference.name).map(([, index]) => index);
+      reference.index = all[0];
+      if (all.length > 1) reference.others = all.slice(1);
       delete reference.name;
     }
     if (reference.index > groups) unsupported("back reference to a missing group (an octal escape in Annex B)");
     if (ignoreCase) unsupported("case-insensitive back references are unsupported");
   }
   return {
+    // `source` as V8 escapes it, in UTF-16 code units, and the flags in canonical order.
+    source: Array.from({ length: compiled.source.length }, (_, i) => compiled.source.charCodeAt(i)),
+    flags: compiled.flags,
     global: flags.includes("g"),
     sticky: flags.includes("y"),
     unicode,
@@ -12452,6 +12574,8 @@ function typeOnlyModule(source, checker) {
 function analyzeSource(source, program, project, { allowPackages = [], compilePackages = [], units, interopPackages = [] } = {}) {
   const checker = units ? units.checker : program.getTypeChecker();
   const isDefaultLibrary = units ? units.isDefaultLibrary : (file) => program.isSourceFileDefaultLibrary(file);
+  const regexUses = /* @__PURE__ */ new Map();
+  let identifiersByName;
   const keyed = () => units ? new UnitMap(units.key) : /* @__PURE__ */ new Map();
   const identity = units ? units.key : (item) => item;
   const interop = createInterop(interopPackages, {
@@ -13011,6 +13135,10 @@ function analyzeSource(source, program, project, { allowPackages = [], compilePa
     const indexes = checker.getIndexInfosOfType(type);
     if (type.flags & F2.Object && indexes.length === 1 && indexes[0].keyType.flags & (F2.String | F2.Number) && !checker.getPropertiesOfType(type).length && !type.getCallSignatures().length) {
       const value = ownedType(indexes[0].type);
+      const declaration = type.symbol?.declarations?.[0];
+      if (value === "text" && declaration && typescript_default.isTypeLiteralNode(declaration) && typescript_default.isPropertySignature(declaration.parent) && declaration.parent.name.getText() === "groups" && isDefaultLibrary(declaration.getSourceFile())) {
+        return "dict<optionaltext>";
+      }
       return value && value !== "bytes" && value !== "dataview" ? `dict<${value}>` : void 0;
     }
     if (["RegExpExecArray", "RegExpMatchArray"].includes(type.symbol?.name ?? type.aliasSymbol?.name) && (type.symbol ?? type.aliasSymbol).declarations?.every((decl) => isDefaultLibrary(decl.getSourceFile()))) {
@@ -13030,6 +13158,7 @@ function analyzeSource(source, program, project, { allowPackages = [], compilePa
     if (type.flags & F2.BigIntLike) return "bigint";
     if (type.flags & F2.ESSymbolLike) return "symbol";
     if (bytes === "Date" && type.symbol.declarations?.every((decl) => isDefaultLibrary(decl.getSourceFile()))) return "date";
+    if (bytes === "RegExp" && type.symbol.declarations?.every((decl) => isDefaultLibrary(decl.getSourceFile()))) return "regexp";
     if (type.flags === F2.Undefined) return "unit";
     if (type.flags === F2.Null) return "nullunit";
     if (type.flags & F2.Object && type.getCallSignatures().length && !type.getConstructSignatures().length && !checker.getPropertiesOfType(type).length && !indexes.length) {
@@ -13087,6 +13216,10 @@ function analyzeSource(source, program, project, { allowPackages = [], compilePa
       return { kind: "some", value: { kind: "lend", value: value.ir } };
     }
     if (value.type === "never") return { kind: "diverge", value: value.ir, type: target };
+    if (value.type === arrayOf("text") && target === "match") return { kind: "matchlist", input: value.ir };
+    if (value.type === optionalOf(arrayOf("text")) && target === optionalOf("match")) {
+      return { kind: "matchlist", input: value.ir, optional: true };
+    }
     if (classOf(value.type) && recordOf(target)) return methodRecord(value, target, node);
     const adopted = promises.coerce(value, target, node);
     if (adopted) return adopted;
@@ -13369,7 +13502,7 @@ function analyzeSource(source, program, project, { allowPackages = [], compilePa
         right: { kind: "literal", type: "f64", value: "1" }
       } }];
     }
-    if (typescript_default.isCallExpression(update) && typescript_default.isPropertyAccessExpression(update.expression) && stateOf(update.expression.expression)) {
+    if (typescript_default.isCallExpression(update) && typescript_default.isPropertyAccessExpression(update.expression) && stateOf(update.expression.expression) && stateOf(update.expression.expression).type !== "regexp") {
       const binding2 = stateOf(update.expression.expression);
       if (!q(update.expression) && isCollection(binding2.type) && !numericTyped(binding2.type)) return stateMutation(update, binding2, locals);
       fail2(update, `changing module state in place with ${update.expression.name.text} is unsupported`);
@@ -13437,8 +13570,8 @@ function analyzeSource(source, program, project, { allowPackages = [], compilePa
     if (!typescript_default.isIdentifier(declaration.name)) fail2(declaration, "module-level let requires a simple name");
     if (publicBinding) fail2(declaration, "exporting mutable module state (a live binding) is unsupported");
     const initializer = declaration.initializer && stripAssertions(declaration.initializer);
-    if (initializer && (isFunctionValue(initializer) || isRegexLiteral(initializer) || isEncoder(initializer) || isDecoder(initializer))) {
-      fail2(declaration, "module state holding a function, regular expression, TextEncoder or TextDecoder is unsupported");
+    if (initializer && (isFunctionValue(initializer) || isEncoder(initializer) || isDecoder(initializer))) {
+      fail2(declaration, "module state holding a function, TextEncoder or TextDecoder is unsupported");
     }
     const type = ownedType(checker.getTypeAtLocation(declaration.name));
     const constant = (declaration.parent.flags & typescript_default.NodeFlags.BlockScoped) === typescript_default.NodeFlags.Const;
@@ -13944,8 +14077,10 @@ function analyzeSource(source, program, project, { allowPackages = [], compilePa
           }
           const name = moduleBindingName(declaration.name);
           const binding = { declaration, name, module, exported: publicBinding };
-          if (declaration.initializer && isRegexLiteral(stripAssertions(declaration.initializer))) {
+          if (declaration.initializer && isRegexLiteral(stripAssertions(declaration.initializer)) && !regexNeedsValue(declaration)) {
             binding.regex = true;
+          } else if (declaration.initializer && isRegexLiteral(stripAssertions(declaration.initializer))) {
+            Object.assign(binding, { data: true, type: "regexp", irName: root2 ? name : joinName("__tsr_m" + index, name) });
           } else if (isDataInitializer(declaration.initializer) || isComposite(declaration) || isDataReference(declaration)) {
             const type = ownedType(checker.getTypeAtLocation(declaration.name));
             if (!type || ["f64", "bool", "text", "bytes", "dataview"].includes(type)) {
@@ -14144,12 +14279,20 @@ function analyzeSource(source, program, project, { allowPackages = [], compilePa
   function optionalChain(node, locals) {
     const hosted = host.optionalCall(node, locals);
     if (hosted) return hosted;
-    let link;
+    const links = [];
     for (let current = node; typescript_default.isPropertyAccessExpression(current) || typescript_default.isElementAccessExpression(current) || typescript_default.isCallExpression(current) || typescript_default.isNonNullExpression(current); current = current.expression) {
-      if (q(current)) link = current;
+      if (q(current)) links.push(current);
     }
+    const indicesBase = (inner) => typescript_default.isPropertyAccessExpression(inner) && inner.name.text === "indices" && valueType(typeAt(inner.expression)) === "match";
+    const itself = (candidate) => {
+      const inner = candidate.expression;
+      if (indicesBase(inner)) return true;
+      if (!typescript_default.isPropertyAccessExpression(inner) || inner.name.text !== "groups") return false;
+      const owner = typescript_default.isNonNullExpression(inner.expression) ? inner.expression.expression : inner.expression;
+      return valueType(typeAt(inner.expression)) === "match" || indicesBase(owner);
+    };
+    const link = links.reverse().find((candidate) => !itself(candidate));
     if (!link) return void 0;
-    if (typescript_default.isPropertyAccessExpression(link.expression) && link.expression.name.text === "groups" && valueType(checker.getTypeAtLocation(link.expression.expression)) === "match") return void 0;
     const base = expression(link.expression, locals);
     plainLinks.add(link);
     try {
@@ -14271,6 +14414,8 @@ function analyzeSource(source, program, project, { allowPackages = [], compilePa
     if (js) return js;
     const date = dateExpression(node, locals);
     if (date) return date;
+    const regexp = regexpExpression(node, locals);
+    if (regexp) return regexp;
     if (typescript_default.isCallExpression(node)) {
       const lowered = classCall(node, locals);
       if (lowered) return lowered;
@@ -14727,6 +14872,29 @@ function analyzeSource(source, program, project, { allowPackages = [], compilePa
       return { type: "dataview", ir: { kind: "dataview", input: input.ir } };
     }
     if (typescript_default.isParenthesizedExpression(node)) return expression(node.expression, locals);
+    if (typescript_default.isBinaryExpression(node) && node.operatorToken.kind === K12.EqualsToken) {
+      const target = stripParens2(node.left);
+      if (typescript_default.isPropertyAccessExpression(target) && !q(target) && target.name.text === "lastIndex" && valueType(typeAt(target.expression)) === "regexp") {
+        const re = expression(target.expression, locals);
+        const value = expression(node.right, locals);
+        if (value.type !== "f64") fail2(node.right, "lastIndex must be a number");
+        return { type: "f64", ir: { kind: "regexpcall", op: "setlastindex", args: [re.ir, value.ir] } };
+      }
+      const local = typescript_default.isIdentifier(target) && locals.get(checker.getSymbolAtLocation(target));
+      const collection = local && isCollection(definedOf(local.type) ?? local.type);
+      if (local && local.cell && !hasFn(local.type)) {
+        const value = coerce(owned(expression(node.right, locals), node.right), local.type, node.right);
+        return { type: local.type, ir: { kind: "assignvalue", name: local.name, value, cell: true } };
+      }
+      if (local && local.mutable && !local.closure && !hasFn(local.type) && (!collection || readOnlyUse(node))) {
+        const value = coerce(owned(expression(node.right, locals), node.right), local.type, node.right);
+        return { type: local.type, ir: { kind: "assignvalue", name: local.name, value } };
+      }
+      if (collection) {
+        fail2(node, "an array, dictionary, Map or Set assigned as a value is only read in place (its length, an element, a test against undefined): JavaScript keeps one object");
+      }
+      fail2(node, "an assignment used as a value needs a mutable local that holds no function");
+    }
     if ((typescript_default.isPostfixUnaryExpression(node) || typescript_default.isPrefixUnaryExpression(node)) && (node.operator === K12.PlusPlusToken || node.operator === K12.MinusMinusToken)) {
       const local = typescript_default.isIdentifier(node.operand) && locals.get(checker.getSymbolAtLocation(node.operand));
       const operand = stripParens2(node.operand);
@@ -14766,6 +14934,20 @@ function analyzeSource(source, program, project, { allowPackages = [], compilePa
       for (const span of node.templateSpans) {
         ir2 = { kind: "textconcat", left: ir2, right: toText(expression(span.expression, locals), span.expression) };
         if (span.literal.text) ir2 = { kind: "textconcat", left: ir2, right: units2(span.literal.text) };
+      }
+      return { type: "text", ir: ir2 };
+    }
+    if (typescript_default.isTaggedTemplateExpression(node) && typescript_default.isPropertyAccessExpression(node.tag) && !q(node.tag) && typescript_default.isIdentifier(node.tag.expression) && node.tag.expression.text === "String" && builtin(node.tag.expression) && node.tag.name.text === "raw") {
+      const raw = (literal) => {
+        const text = literal.rawText.replace(/\r\n?/gu, "\n");
+        return { kind: "textliteral", units: Array.from({ length: text.length }, (_, i) => text.charCodeAt(i)) };
+      };
+      const template = node.template;
+      if (typescript_default.isNoSubstitutionTemplateLiteral(template)) return { type: "text", ir: raw(template) };
+      let ir2 = raw(template.head);
+      for (const span of template.templateSpans) {
+        ir2 = { kind: "textconcat", left: ir2, right: toText(expression(span.expression, locals), span.expression) };
+        if (span.literal.rawText) ir2 = { kind: "textconcat", left: ir2, right: raw(span.literal) };
       }
       return { type: "text", ir: ir2 };
     }
@@ -16034,34 +16216,62 @@ function analyzeSource(source, program, project, { allowPackages = [], compilePa
     const id = textPatterns.get(key);
     return { id, program: regexPrograms[id], fresh: true };
   }
+  function namedReplacement(fnNode, locals, check) {
+    fnNode = stripParens2(fnNode);
+    if (!typescript_default.isIdentifier(fnNode)) return void 0;
+    const fn = funcs.get(targetSymbol(fnNode));
+    let params;
+    let call;
+    if (fn) {
+      if (fn.generic || fn.rest || fn.result !== "text") check(void 0);
+      params = fn.params;
+      call = (args) => ({ kind: "call", name: fn.name, args });
+    } else {
+      const local = locals.get(checker.getSymbolAtLocation(fnNode));
+      if (!local) return void 0;
+      const signature2 = fnOf(local.type);
+      if (!signature2 || signature2.result !== "text") check(void 0);
+      signature2.params.forEach((type, index) => check(type, index));
+      return { kind: "variable", name: local.name };
+    }
+    params.forEach((type, index) => check(type, index));
+    const names = params.map((_, index) => "__tsr_replace_arg" + index);
+    return {
+      kind: "closure",
+      type: `fn<text${params.map((param) => ";" + param).join("")}>`,
+      params: names.map((name) => ({ name })),
+      body: [{ kind: "return", value: call(names.map((name) => ({ kind: "variable", name }))) }]
+    };
+  }
   function replacementFunction(fnNode, program2, locals) {
     fnNode = stripParens2(fnNode);
     const always = alwaysCaptured(program2);
     const roles = ["text"];
     for (let group = 1; group <= program2.groups; group++) roles.push(group);
     roles.push("f64", "text");
+    const groupsAlways = program2.names.every(([, index]) => always.has(index));
+    if (program2.names.length) roles.push("groups");
+    const groupsType = (type) => type === "dict<optionaltext>" || type === "dict<text>" && groupsAlways;
     if (typescript_default.isIdentifier(fnNode)) {
-      const fn = funcs.get(targetSymbol(fnNode));
-      if (!fn || fn.generic || fn.rest || fn.result !== "text" || fn.params.length > roles.length) {
-        fail2(fnNode, "a replacement function must be a module function taking the match, captures, offset and string and returning a string");
-      }
-      const params2 = fn.params.map((type, index) => {
+      const named2 = namedReplacement(fnNode, locals, (type, index) => {
         const role = roles[index];
-        if (type === role || typeof role !== "string" && (type === "optionaltext" || type === "text" && always.has(role))) return type;
-        fail2(fnNode, "the replacement function does not take what the match passes it");
+        if (type !== void 0 && index < roles.length && (type === role || role === "groups" && groupsType(type) || typeof role !== "string" && (type === "optionaltext" || type === "text" && always.has(role)))) return;
+        fail2(fnNode, "the replacement function does not take what the match passes it (the match, captures, offset, string and named groups) or does not return a string");
       });
-      const names = params2.map((_, index) => "__tsr_replace_arg" + index);
-      return {
-        kind: "closure",
-        type: `fn<text${params2.map((param) => ";" + param).join("")}>`,
-        params: names.map((name) => ({ name })),
-        body: [{ kind: "return", value: { kind: "call", name: fn.name, args: names.map((name) => ({ kind: "variable", name })) } }]
-      };
+      if (!named2) fail2(fnNode, "a replacement function must be a function taking the match, captures, offset and string and returning a string");
+      return named2;
     }
     if (fnNode.parameters.length > roles.length) {
-      fail2(fnNode.parameters[roles.length], "a replacement function receives the match, the captures, the offset and the string (named groups are unsupported)");
+      fail2(fnNode.parameters[roles.length], "a replacement function receives the match, the captures, the offset, the string and the named groups");
     }
     const params = fnNode.parameters.map((param, index) => {
+      if (roles[index] === "groups") {
+        const declared2 = valueType(checker.getTypeAtLocation(param.name));
+        if (!groupsType(declared2)) {
+          fail2(param, "the named groups argument holds undefined for a group that did not take part: type it Record<string, string | undefined>");
+        }
+        return declared2;
+      }
       if (typeof roles[index] === "string") return roles[index];
       const declared = valueType(checker.getTypeAtLocation(param.name));
       if (declared === "optionaltext") return declared;
@@ -16073,28 +16283,46 @@ function analyzeSource(source, program, project, { allowPackages = [], compilePa
   function isRegexLiteral(node) {
     if (typescript_default.isRegularExpressionLiteral(node)) return true;
     const literal = (arg) => typescript_default.isStringLiteral(arg) || typescript_default.isNoSubstitutionTemplateLiteral(arg);
-    return typescript_default.isNewExpression(node) && typescript_default.isIdentifier(node.expression) && node.expression.text === "RegExp" && builtin(node.expression) && node.arguments?.length >= 1 && node.arguments.length <= 2 && node.arguments.every(literal);
+    return typescript_default.isNewExpression(node) && typescript_default.isIdentifier(node.expression) && node.expression.text === "RegExp" && builtin(node.expression) && node.arguments?.length >= 1 && node.arguments.length <= 2 && node.arguments.every(literal) && validPattern(node.arguments[0].text, node.arguments[1]?.text ?? "");
   }
+  function validPattern(pattern, flags) {
+    try {
+      new RegExp(pattern, flags);
+      return true;
+    } catch {
+      return false;
+    }
+  }
+  function regexParts(literal) {
+    const text = literal.text;
+    const end = typescript_default.isRegularExpressionLiteral(literal) && text.lastIndexOf("/");
+    return typescript_default.isRegularExpressionLiteral(literal) ? [text.slice(1, end), text.slice(end + 1)] : [literal.arguments[0].text, literal.arguments[1]?.text ?? ""];
+  }
+  const runtimeRegexes = /* @__PURE__ */ new Set();
   function regexOf(node) {
     node = stripAssertions(node);
     let literal = node;
     let fresh = true;
+    let declaration;
     const name = typescript_default.isIdentifier(node) ? node : typescript_default.isPropertyAccessExpression(node) && typescript_default.isIdentifier(node.expression) && checker.getSymbolAtLocation(node.expression)?.flags & typescript_default.SymbolFlags.Alias ? node.name : void 0;
     if (name) {
-      const declaration = canonical(checker.getSymbolAtLocation(name))?.valueDeclaration;
+      declaration = canonical(checker.getSymbolAtLocation(name))?.valueDeclaration;
       if (!declaration || !typescript_default.isVariableDeclaration(declaration) || !declaration.initializer || !(typescript_default.getCombinedNodeFlags(declaration) & typescript_default.NodeFlags.Const)) return void 0;
       literal = stripAssertions(declaration.initializer);
       fresh = false;
     }
-    if (!isRegexLiteral(literal)) return void 0;
+    if (!isRegexLiteral(literal) || runtimeRegexes.has(literal)) return void 0;
+    if (!fresh && /[gy]/u.test(regexFlags(literal)) && regexNeedsValue(declaration)) return void 0;
     if (!regexIds.has(literal)) {
-      const text = literal.text;
-      const end = typescript_default.isRegularExpressionLiteral(literal) && text.lastIndexOf("/");
-      const [source2, flags] = typescript_default.isRegularExpressionLiteral(literal) ? [text.slice(1, end), text.slice(end + 1)] : [literal.arguments[0].text, literal.arguments[1]?.text ?? ""];
+      const [source2, flags] = regexParts(literal);
       let program2;
       try {
         program2 = compileRegex(source2, flags);
       } catch (error) {
+        if (error instanceof RegexError && error.runtime) {
+          runtimeRegexes.add(literal);
+          return void 0;
+        }
         if (error instanceof RegexError) fail2(literal, error.message);
         throw error;
       }
@@ -17080,11 +17308,7 @@ function analyzeSource(source, program, project, { allowPackages = [], compilePa
       if (node.arguments.length > 1) fail2(node, name + " takes at most a locale");
       const locale = node.arguments[0] && stripParens2(node.arguments[0]);
       if (locale) {
-        if (!typescript_default.isStringLiteralLike(locale)) fail2(locale, name + " needs a string literal locale");
-        const language = locale.text.split(/[-_]/u)[0].toLowerCase();
-        if (!/^[a-z]{2,8}$/u.test(language) || ["tr", "az", "lt"].includes(language)) {
-          fail2(locale, name + " with the " + JSON.stringify(locale.text) + " locale is unsupported");
-        }
+        caseLocale(node, upper);
         return { type: "text", ir: { kind: "textop", op: upper ? "upper" : "lower", input: input.ir, args: [] } };
       }
       if (insideCaughtBlock(node)) fail2(node, name + " without a locale (which panics on locale-dependent text) inside a try block with a catch clause is unsupported");
@@ -17103,7 +17327,8 @@ function analyzeSource(source, program, project, { allowPackages = [], compilePa
       repeat: ["repeat", ["f64"]],
       lastIndexOf: ["lastindexof", ["text", "f64"]],
       split: ["split", ["text", "f64"]],
-      localeCompare: ["localecompare", ["text"]]
+      localeCompare: ["localecompare", ["text"]],
+      at: ["at", ["f64"]]
     };
     if (search[name]) {
       const input = expression(target.expression, locals);
@@ -17112,6 +17337,15 @@ function analyzeSource(source, program, project, { allowPackages = [], compilePa
       const ir2 = { kind: "textsearch", op: search[name], input: input.ir, needle };
       if (position) ir2.position = position;
       return { type: name === "indexOf" ? "f64" : "bool", ir: ir2 };
+    }
+    if (name === "normalize" && node.arguments.length <= 1) {
+      const arg = node.arguments[0] && stripParens2(node.arguments[0]);
+      const form = !arg || arg.kind === K12.UndefinedKeyword || typescript_default.isIdentifier(arg) && arg.text === "undefined" ? "NFC" : typescript_default.isStringLiteral(arg) || typescript_default.isNoSubstitutionTemplateLiteral(arg) ? arg.text : void 0;
+      if (!["NFC", "NFD", "NFKC", "NFKD"].includes(form)) {
+        fail2(arg, form === void 0 ? "normalize needs a literal form" : "normalize of an invalid form throws a RangeError; unsupported");
+      }
+      const input = expression(target.expression, locals);
+      return { type: "text", ir: { kind: "textop", op: form.toLowerCase(), input: input.ir, args: [] } };
     }
     if (ops[name]) {
       if (name === "split" && (!node.arguments.length || regexOf(node.arguments[0]))) return void 0;
@@ -17122,10 +17356,39 @@ function analyzeSource(source, program, project, { allowPackages = [], compilePa
       const input = expression(target.expression, locals);
       const values = expectTypes(args(), types);
       if ((name === "lastIndexOf" || name === "repeat") && !values.length) fail2(node, name + " requires an argument");
-      const type = name === "lastIndexOf" || name === "localeCompare" ? "f64" : name === "split" ? arrayOf("text") : "text";
+      const type = name === "lastIndexOf" || name === "localeCompare" ? "f64" : name === "split" ? arrayOf("text") : name === "at" ? "optionaltext" : "text";
       return { type, ir: { kind: "textop", op, input: input.ir, args: values } };
     }
     return void 0;
+  }
+  const localeCases = /* @__PURE__ */ new Map();
+  let caseSample;
+  function caseLocale(node, upper) {
+    const name = upper ? "toLocaleUpperCase" : "toLocaleLowerCase";
+    const plain = upper ? "toUpperCase" : "toLowerCase";
+    const arg = node.arguments[0] && stripParens2(node.arguments[0]);
+    const literal = (item) => item && (typescript_default.isStringLiteral(item) || typescript_default.isNoSubstitutionTemplateLiteral(item));
+    let requested;
+    if (literal(arg)) requested = [arg.text];
+    else if (arg && typescript_default.isArrayLiteralExpression(arg) && arg.elements.every(literal)) requested = arg.elements.map((item) => item.text);
+    else if (arg) fail2(arg, `${name} needs a string literal locale (or an array of them)`);
+    let locales;
+    try {
+      locales = Intl.getCanonicalLocales(requested);
+    } catch {
+      fail2(arg, `${name} of an invalid locale throws a RangeError; unsupported`);
+    }
+    if (!locales.length) fail2(node, `${name} of an empty locale list uses the host's default locale; use ${plain}`);
+    const key = (upper ? "U:" : "L:") + locales[0];
+    if (!localeCases.has(key)) {
+      if (!caseSample) {
+        const parts = [];
+        for (let point = 0; point < 1114112; point++) if (point < 55296 || point > 57343) parts.push(String.fromCodePoint(point));
+        caseSample = parts.join(" ") + " I\u0307 i\u0307 J\u0301 j\u0307\u0301 \u012E\u0301 I\u0300 \u03AC\u0301 \u03A3 a\u03A3 a\u03A3b";
+      }
+      localeCases.set(key, upper ? caseSample.toLocaleUpperCase(locales[0]) === caseSample.toUpperCase() : caseSample.toLocaleLowerCase(locales[0]) === caseSample.toLowerCase());
+    }
+    if (!localeCases.get(key)) fail2(node, `${name} with the ${JSON.stringify(locales[0])} locale is unsupported: its case mapping is language-sensitive`);
   }
   const DATE_GETTERS = {
     getTime: "gettime",
@@ -17216,6 +17479,181 @@ function analyzeSource(source, program, project, { allowPackages = [], compilePa
     }
     return void 0;
   }
+  function regexFlags(literal) {
+    return typescript_default.isRegularExpressionLiteral(literal) ? literal.text.slice(literal.text.lastIndexOf("/") + 1) : literal.arguments[1]?.text ?? "";
+  }
+  function regexNeedsValue(declaration) {
+    if (regexUses.has(declaration)) return regexUses.get(declaration);
+    if (!identifiersByName) {
+      identifiersByName = /* @__PURE__ */ new Map();
+      const visit = (node) => {
+        if (typescript_default.isIdentifier(node)) {
+          if (!identifiersByName.has(node.text)) identifiersByName.set(node.text, []);
+          identifiersByName.get(node.text).push(node);
+        }
+        typescript_default.forEachChild(node, visit);
+      };
+      for (const file of program.getSourceFiles()) if (!isDefaultLibrary(file)) visit(file);
+    }
+    const symbol = canonical(checker.getSymbolAtLocation(declaration.name));
+    const flags = regexFlags(stripAssertions(declaration.initializer));
+    const stateful = /[gy]/u.test(flags);
+    const sticky = flags.includes("y") && !flags.includes("g");
+    const staticUse = (identifier) => {
+      const parent = identifier.parent;
+      if (identifier === declaration.name) return true;
+      if (typescript_default.isImportSpecifier(parent) || typescript_default.isExportSpecifier(parent)) return !parent.propertyName;
+      if (typescript_default.isTypeQueryNode(parent)) return true;
+      let use = identifier;
+      if (typescript_default.isPropertyAccessExpression(parent) && parent.name === identifier) use = parent;
+      while (typescript_default.isParenthesizedExpression(use.parent) || typescript_default.isAsExpression(use.parent) || typescript_default.isNonNullExpression(use.parent) || typescript_default.isSatisfiesExpression?.(use.parent) || typescript_default.isTypeAssertionExpression(use.parent)) use = use.parent;
+      const holder = use.parent;
+      if (typescript_default.isPropertyAccessExpression(holder) && holder.expression === use && ["test", "exec"].includes(holder.name.text) && typescript_default.isCallExpression(holder.parent) && holder.parent.expression === holder) return !stateful;
+      if (typescript_default.isCallExpression(holder) && holder.arguments[0] === use && typescript_default.isPropertyAccessExpression(holder.expression)) {
+        const name = holder.expression.name.text;
+        if (["matchAll", "search", "replaceAll", "split"].includes(name)) return true;
+        if (["match", "replace"].includes(name)) return !sticky;
+      }
+      return false;
+    };
+    const needs = (identifiersByName.get(declaration.name.text) ?? []).some((identifier) => identifier !== declaration.name && canonical(checker.getSymbolAtLocation(identifier)) === symbol && !staticUse(identifier)) || renamedRegex(symbol);
+    regexUses.set(declaration, needs);
+    return needs;
+  }
+  function renamedRegex(symbol) {
+    for (const node of identifiersByName.get(symbol.name) ?? []) {
+      const parent = node.parent;
+      if ((typescript_default.isImportSpecifier(parent) || typescript_default.isExportSpecifier(parent)) && parent.propertyName === node && canonical(checker.getSymbolAtLocation(node)) === symbol) return true;
+    }
+    return false;
+  }
+  const REGEXP_PROPERTIES = {
+    lastIndex: "lastindex",
+    source: "source",
+    flags: "flags",
+    global: "global",
+    ignoreCase: "ignorecase",
+    multiline: "multiline",
+    dotAll: "dotall",
+    unicode: "unicode",
+    unicodeSets: "unicodesets",
+    sticky: "sticky",
+    hasIndices: "hasindices"
+  };
+  function regexpExpression(node, locals) {
+    const call = (op, args2) => ({ kind: "regexpcall", op, args: args2 });
+    const isRegExpGlobal = (target) => typescript_default.isIdentifier(target) && target.text === "RegExp" && builtin(target);
+    const isRegExp = (target) => valueType(typeAt(target)) === "regexp";
+    if (typescript_default.isRegularExpressionLiteral(node) || isRegexLiteral(node)) {
+      const fixed2 = regexOf(node);
+      if (fixed2) return { type: "regexp", ir: { kind: "regexpliteral", regex: fixed2.id } };
+      const units2 = (text2) => ({ kind: "textliteral", units: Array.from({ length: text2.length }, (_, index) => text2.charCodeAt(index)) });
+      const [source2, flags] = regexParts(node);
+      return { type: "regexp", ir: { kind: "regexpnew", pattern: units2(source2), flags: units2(flags), checked: true } };
+    }
+    if ((typescript_default.isNewExpression(node) || typescript_default.isCallExpression(node)) && isRegExpGlobal(node.expression)) {
+      const args2 = node.arguments ?? [];
+      if (!args2.length || args2.length > 2 || args2.some(typescript_default.isSpreadElement)) fail2(node, "RegExp takes a pattern and optional flags");
+      const pattern = expression(args2[0], locals);
+      if (pattern.type !== "text" && pattern.type !== "regexp") fail2(args2[0], "a RegExp pattern must be a string or a RegExp");
+      let flags;
+      if (args2.length === 2 && !(args2[1].kind === K12.UndefinedKeyword || typescript_default.isIdentifier(args2[1]) && args2[1].text === "undefined")) {
+        flags = expression(args2[1], locals);
+        if (flags.type !== "text" && !(flags.type === optionalOf("text") && pattern.type === "text")) {
+          fail2(args2[1], "RegExp flags must be a string");
+        }
+      }
+      if (typescript_default.isCallExpression(node) && pattern.type === "regexp" && !flags) return pattern;
+      return { type: "regexp", ir: { kind: "regexpnew", pattern: pattern.ir, flags: flags?.ir } };
+    }
+    if (typescript_default.isPropertyAccessExpression(node) && !q(node) && Object.hasOwn(REGEXP_PROPERTIES, node.name.text) && isRegExp(node.expression)) {
+      const re2 = expression(node.expression, locals);
+      const op = REGEXP_PROPERTIES[node.name.text];
+      return { type: { lastindex: "f64", source: "text", flags: "text" }[op] ?? "bool", ir: call(op, [re2.ir]) };
+    }
+    if (!typescript_default.isCallExpression(node) || !typescript_default.isPropertyAccessExpression(node.expression) || q(node.expression) || q(node)) {
+      return void 0;
+    }
+    const name = node.expression.name.text;
+    const receiver = node.expression.expression;
+    const args = node.arguments;
+    const text = (argument) => {
+      const value = expression(argument, locals);
+      if (value.type !== "text") fail2(argument, "expected a string");
+      return value.ir;
+    };
+    if (isRegExp(receiver)) {
+      const fixed2 = regexOf(receiver);
+      if (name === "toString" && !args.length) {
+        return { type: "text", ir: call("tostring", [expression(receiver, locals).ir]) };
+      }
+      if (!["test", "exec"].includes(name) || args.length !== 1) return void 0;
+      if (fixed2 && !(fixed2.fresh && name === "exec" && (fixed2.program.global || fixed2.program.sticky))) return void 0;
+      const re2 = expression(receiver, locals);
+      const input2 = text(args[0]);
+      return name === "test" ? { type: "bool", ir: call("test", [re2.ir, input2]) } : { type: optionalOf("match"), ir: call("exec", [re2.ir, input2]) };
+    }
+    const methods = ["match", "matchAll", "search", "replace", "replaceAll", "split"];
+    if (!methods.includes(name) || !args.length || valueType(typeAt(receiver)) !== "text") return void 0;
+    const fixed = regexOf(args[0]);
+    if (fixed && !(["replaceAll", "matchAll"].includes(name) && !fixed.program.global)) return void 0;
+    const patternType = valueType(typeAt(args[0]));
+    if (patternType !== "regexp" && !(patternType === "text" && ["match", "matchAll", "search"].includes(name))) return void 0;
+    const input = text(receiver);
+    let re;
+    if (fixed) re = { kind: "regexpliteral", regex: fixed.id };
+    else if (patternType === "regexp") re = expression(args[0], locals).ir;
+    else {
+      const flags = name === "matchAll" ? { kind: "textliteral", units: [103] } : void 0;
+      re = { kind: "regexpnew", pattern: text(args[0]), flags };
+    }
+    switch (name) {
+      case "match":
+        if (args.length !== 1) break;
+        return { type: optionalOf("match"), ir: call("match", [input, re]) };
+      case "matchAll":
+        if (args.length !== 1) break;
+        return { type: arrayOf("match"), ir: call("matchall", [input, re]) };
+      case "search":
+        if (args.length !== 1) break;
+        return { type: "f64", ir: call("search", [input, re]) };
+      case "replace":
+      case "replaceAll": {
+        if (args.length !== 2) break;
+        const all = name === "replaceAll";
+        if (isFunctionNode3(args[1])) {
+          const fnNode = stripParens2(args[1]);
+          const params = fnNode.parameters.map((param) => {
+            if (!typescript_default.isIdentifier(param.name) || param.dotDotDotToken) fail2(param, "a replacement function takes plain parameters");
+            const declared = valueType(checker.getTypeAtLocation(param.name));
+            if (!["text", "optionaltext", "f64", "dict<optionaltext>", "dict<text>"].includes(declared)) {
+              fail2(param, "a replacement function receives strings (the match, captures and string), the offset and the named groups (Record<string, string | undefined>)");
+            }
+            return declared;
+          });
+          const replacer = closureExpression(fnNode, locals, `fn<text${params.map((param) => ";" + param).join("")}>`).ir;
+          return { type: "text", ir: call(all ? "replaceallwith" : "replacewith", [input, re, replacer]) };
+        }
+        const named2 = namedReplacement(args[1], locals, (type) => {
+          if (!["text", "optionaltext", "f64", "dict<optionaltext>", "dict<text>"].includes(type)) {
+            fail2(args[1], "a replacement function receives strings (the match, captures and string), the offset and the named groups, and returns a string");
+          }
+        });
+        if (named2) return { type: "text", ir: call(all ? "replaceallwith" : "replacewith", [input, re, named2]) };
+        const replacement = expression(args[1], locals);
+        if (replacement.type !== "text") fail2(args[1], "a replacement must be a string or a function");
+        return { type: "text", ir: call(all ? "replaceall" : "replace", [input, re, replacement.ir]) };
+      }
+      case "split": {
+        if (args.length > 2) break;
+        const limit = args.length === 2 ? expression(args[1], locals) : void 0;
+        if (limit && limit.type !== "f64") fail2(args[1], "split limit must be a number");
+        return { type: arrayOf("text"), ir: call("split", [input, re, ...limit ? [limit.ir] : []]) };
+      }
+      default:
+    }
+    fail2(node, "unsupported regular expression call: " + name);
+  }
   function regexCall(node, locals) {
     const target = node.expression;
     if (!typescript_default.isPropertyAccessExpression(target) || q(target)) return void 0;
@@ -17269,7 +17707,8 @@ function analyzeSource(source, program, project, { allowPackages = [], compilePa
         if (node.arguments.length !== 2) break;
         if (name === "replaceAll" && !program2.global) fail2(node, "replaceAll requires a global regex (a TypeError in JavaScript)");
         if (program2.sticky && !program2.global) stateful(regex, "sticky replace");
-        if (isFunctionNode3(node.arguments[1]) || typescript_default.isIdentifier(stripParens2(node.arguments[1])) && funcs.get(targetSymbol(stripParens2(node.arguments[1])))) {
+        const replacer2 = stripParens2(node.arguments[1]);
+        if (isFunctionNode3(replacer2) || typescript_default.isIdentifier(replacer2) && (funcs.get(targetSymbol(replacer2)) || fnOf(valueType(typeAt(replacer2)) ?? "") || funcOf(valueType(typeAt(replacer2)) ?? ""))) {
           return { type: "text", ir: call("replacewith", regex, input, [replacementFunction(node.arguments[1], program2, locals)]) };
         }
         const replacement = expression(node.arguments[1], locals);
@@ -17299,7 +17738,41 @@ function analyzeSource(source, program, project, { allowPackages = [], compilePa
     }
     fail2(node, "unsupported regular expression call: " + name);
   }
+  function readOnlyUse(node) {
+    let current = node;
+    while (typescript_default.isParenthesizedExpression(current.parent)) current = current.parent;
+    const parent = current.parent;
+    if ((typescript_default.isPropertyAccessExpression(parent) || typescript_default.isElementAccessExpression(parent)) && parent.expression === current) {
+      const call = typescript_default.isCallExpression(parent.parent) && parent.parent.expression === parent;
+      const name = typescript_default.isPropertyAccessExpression(parent) ? parent.name.text : void 0;
+      if (call) return ["includes", "indexOf", "lastIndexOf", "join", "at", "has", "get"].includes(name);
+      return !isWriteTarget2(parent);
+    }
+    if (typescript_default.isBinaryExpression(parent) && [
+      K12.EqualsEqualsEqualsToken,
+      K12.ExclamationEqualsEqualsToken,
+      K12.EqualsEqualsToken,
+      K12.ExclamationEqualsToken
+    ].includes(parent.operatorToken.kind)) {
+      const other = parent.left === current ? parent.right : parent.left;
+      return other.kind === K12.NullKeyword || typescript_default.isIdentifier(other) && other.text === "undefined";
+    }
+    return false;
+  }
+  function isWriteTarget2(node) {
+    let current = node;
+    while (typescript_default.isParenthesizedExpression(current.parent)) current = current.parent;
+    const parent = current.parent;
+    if (typescript_default.isBinaryExpression(parent) && parent.left === current && parent.operatorToken.kind >= K12.FirstAssignment && parent.operatorToken.kind <= K12.LastAssignment) return true;
+    if ((typescript_default.isPrefixUnaryExpression(parent) || typescript_default.isPostfixUnaryExpression(parent)) && [K12.PlusPlusToken, K12.MinusMinusToken].includes(parent.operator)) return true;
+    return typescript_default.isDeleteExpression(parent);
+  }
   function matchRead(node, locals) {
+    const undefinedRead = (type) => {
+      const wanted = valueType(checker.getTypeAtLocation(node));
+      const target = inChain(node) || !definedOf(wanted ?? "") ? type : wanted;
+      return { type: target, ir: { kind: "undefined", type: target, annotated: true } };
+    };
     const typed = (type, ir2, unchecked = false) => {
       const wanted = valueType(checker.getTypeAtLocation(node));
       if (wanted === definedOf(type) && (!unchecked || optionsAt(node).noUncheckedIndexedAccess)) {
@@ -17309,22 +17782,71 @@ function analyzeSource(source, program, project, { allowPackages = [], compilePa
       if (wanted && wanted !== type) return { type: wanted, ir: coerce({ type, ir: ir2 }, wanted, node) };
       return { type, ir: ir2 };
     };
-    const isMatch = (inner) => valueType(checker.getTypeAtLocation(inner)) === "match";
+    const isMatch = (inner) => valueType(typeAt(inner)) === "match";
     if (typescript_default.isElementAccessExpression(node) && !q(node) && isMatch(node.expression) && typescript_default.isNumericLiteral(node.argumentExpression)) {
       const input = expression(node.expression, locals);
+      if (elementOf(input.type) === "text") return void 0;
       const index = Number(node.argumentExpression.text);
       return typed("optionaltext", { kind: "matchget", input: input.ir, index }, index !== 0);
     }
+    if (typescript_default.isElementAccessExpression(node) && !q(node) && isMatch(node.expression)) {
+      const input = expression(node.expression, locals);
+      if (elementOf(input.type) === "text") return void 0;
+      const index = expression(node.argumentExpression, locals);
+      if (index.type !== "f64") fail2(node.argumentExpression, "a match index must be a number");
+      return typed("optionaltext", { kind: "matchat", input: input.ir, index: index.ir }, true);
+    }
     if (typescript_default.isPropertyAccessExpression(node) && !q(node) && isMatch(node.expression) && (node.name.text === "index" || node.name.text === "length")) {
       const input = expression(node.expression, locals);
-      return typed("f64", { kind: node.name.text === "index" ? "matchindex" : "matchlength", input: input.ir });
+      const index = node.name.text === "index";
+      const optional = index && Boolean(checker.getSymbolAtLocation(node.name)?.flags & typescript_default.SymbolFlags.Optional);
+      if (elementOf(input.type) === "text") {
+        return optional && input.ir.kind === "variable" ? undefinedRead("optionalnumber") : void 0;
+      }
+      const ir2 = index ? { kind: "matchindex", input: input.ir, optional } : { kind: "matchlength", input: input.ir };
+      const type = optional ? "optionalnumber" : "f64";
+      if (inChain(node)) return { type, ir: ir2 };
+      return typed(type, ir2);
     }
-    if (typescript_default.isPropertyAccessExpression(node)) {
+    if (typescript_default.isPropertyAccessExpression(node) && !q(node) && isMatch(node.expression) && node.name.text === "groups") {
+      const input = expression(node.expression, locals);
+      if (elementOf(input.type) === "text") {
+        return input.ir.kind === "variable" ? undefinedRead(optionalOf("dict<optionaltext>")) : void 0;
+      }
+      return typed(optionalOf("dict<optionaltext>"), { kind: "matchgroups", input: input.ir });
+    }
+    const groupName = typescript_default.isPropertyAccessExpression(node) ? node.name.text : typescript_default.isElementAccessExpression(node) && typescript_default.isStringLiteralLike(node.argumentExpression) ? node.argumentExpression.text : void 0;
+    if (groupName !== void 0) {
       let groups = node.expression;
       if (typescript_default.isNonNullExpression(groups)) groups = groups.expression;
       if (typescript_default.isPropertyAccessExpression(groups) && groups.name.text === "groups" && !q(groups) && isMatch(groups.expression)) {
         const input = expression(groups.expression, locals);
-        return typed("optionaltext", { kind: "matchgroup", input: input.ir, name: node.name.text }, true);
+        return typed("optionaltext", { kind: "matchgroup", input: input.ir, name: groupName }, true);
+      }
+    }
+    const indicesOf = (inner) => {
+      if (typescript_default.isNonNullExpression(inner)) inner = inner.expression;
+      return typescript_default.isPropertyAccessExpression(inner) && inner.name.text === "indices" && isMatch(inner.expression) ? inner.expression : void 0;
+    };
+    const indicesOptional = (read) => Boolean(read.questionDotToken);
+    const pair = optionalOf(arrayOf("f64"));
+    if (typescript_default.isElementAccessExpression(node) && indicesOf(node.expression)) {
+      const input = expression(indicesOf(node.expression), locals);
+      const index = expression(node.argumentExpression, locals);
+      if (index.type !== "f64") fail2(node.argumentExpression, "an indices index must be a number");
+      return typed(pair, { kind: "matchrange", input: input.ir, index: index.ir, optional: indicesOptional(node) }, true);
+    }
+    if (typescript_default.isPropertyAccessExpression(node) && node.name.text === "length" && indicesOf(node.expression)) {
+      const input = expression(indicesOf(node.expression), locals);
+      const optional = indicesOptional(node);
+      return typed(optional ? "optionalnumber" : "f64", { kind: "matchrange", input: input.ir, optional });
+    }
+    if (typescript_default.isPropertyAccessExpression(node)) {
+      let groups = node.expression;
+      if (typescript_default.isNonNullExpression(groups)) groups = groups.expression;
+      if (typescript_default.isPropertyAccessExpression(groups) && groups.name.text === "groups" && indicesOf(groups.expression)) {
+        const input = expression(indicesOf(groups.expression), locals);
+        return typed(pair, { kind: "matchrange", input: input.ir, name: node.name.text, optional: indicesOptional(groups) }, true);
       }
     }
     return void 0;
@@ -17360,6 +17882,7 @@ function analyzeSource(source, program, project, { allowPackages = [], compilePa
       return { kind: "caught", name: value.ir.name, part: "text" };
     }
     if (value.type === "f64") return { kind: "numbertext", value: value.ir };
+    if (value.type === "regexp") return { kind: "regexpcall", op: "tostring", args: [value.ir] };
     if (value.type === "bool") {
       const text = (word) => ({ kind: "textliteral", units: Array.from(word, (char) => char.charCodeAt(0)) });
       return { kind: "conditional", test: value.ir, yes: text("true"), no: text("false") };
@@ -17898,7 +18421,7 @@ function analyzeSource(source, program, project, { allowPackages = [], compilePa
           { kind: "let", name: local2.name, type: declared2, mutable, value: coerce(owned(read, stored.right), declared2, decl) }
         ];
       }
-      if (!mutable && typescript_default.isIdentifier(decl.name) && isRegexLiteral(stripAssertions(decl.initializer))) {
+      if (!mutable && typescript_default.isIdentifier(decl.name) && isRegexLiteral(stripAssertions(decl.initializer)) && !regexNeedsValue(decl)) {
         return [];
       }
       const initializer = stripParens2(decl.initializer);
@@ -18017,13 +18540,14 @@ function analyzeSource(source, program, project, { allowPackages = [], compilePa
         if (typescript_default.isAwaitExpression(init) && expr.ir.kind === "await" && pushedArrays.has(checker.getSymbolAtLocation(decl.name))) {
           fail2(decl, "an awaited array, dictionary, Map or Set cannot change (every await of the promise shares it in JavaScript); copy it");
         }
+        const freshGroups = (node) => typescript_default.isPropertyAccessExpression(node) && node.name.text === "groups" && valueType(checker.getNonNullableType(typeAt(node.expression))) === "match";
         const fresh = (node, top) => {
           node = stripAssertions(node);
           if (typescript_default.isConditionalExpression(node)) return fresh(node.whenTrue) && fresh(node.whenFalse);
           if (typescript_default.isBinaryExpression(node) && [K12.QuestionQuestionToken, K12.BarBarToken].includes(node.operatorToken.kind)) {
             return fresh(node.left) && fresh(node.right);
           }
-          return typescript_default.isArrayLiteralExpression(node) || typescript_default.isObjectLiteralExpression(node) || typescript_default.isNewExpression(node) || typescript_default.isCallExpression(node) && (top || typescript_default.isIdentifier(stripParens2(node.expression)));
+          return typescript_default.isArrayLiteralExpression(node) || typescript_default.isObjectLiteralExpression(node) || typescript_default.isNewExpression(node) || typescript_default.isCallExpression(node) && (top || typescript_default.isIdentifier(stripParens2(node.expression))) || freshGroups(typescript_default.isNonNullExpression(node) ? node.expression : node);
         };
         if (!fresh(init, true) && !(typescript_default.isAwaitExpression(init) && expr.ir.kind === "await") && !writtenBack(decl, init, locals)) {
           fail2(decl, "an array, dictionary, Map or Set local must own a fresh literal, new collection or call result; aliasing is unsupported");
@@ -18249,7 +18773,7 @@ function analyzeSource(source, program, project, { allowPackages = [], compilePa
     }
     if (typescript_default.isCallExpression(update)) {
       const call = expression(update, locals);
-      if (call.ir.kind !== "call" && call.ir.kind !== "invoke" && call.ir.kind !== "callfunc" && call.ir.kind !== "mutate" && call.ir.kind !== "arraypop" && call.ir.kind !== "arraysplice" && call.ir.kind !== "host" && !(call.ir.kind === "datecall" && call.ir.op.startsWith("set")) && !(call.ir.kind === "dyn" && ["push", "parse"].includes(call.ir.op))) {
+      if (call.ir.kind !== "call" && call.ir.kind !== "invoke" && call.ir.kind !== "callfunc" && call.ir.kind !== "mutate" && call.ir.kind !== "arraypop" && call.ir.kind !== "arraysplice" && call.ir.kind !== "host" && !(call.ir.kind === "datecall" && call.ir.op.startsWith("set")) && !(call.ir.kind === "dyn" && ["push", "parse"].includes(call.ir.op)) && call.ir.kind !== "regexpcall") {
         fail2(update, "only calls to module functions can be statements");
       }
       if (call.type === "never") return [{ kind: "expr", value: { kind: "diverge", value: call.ir, type: "void" } }];
@@ -18257,6 +18781,12 @@ function analyzeSource(source, program, project, { allowPackages = [], compilePa
     }
     if (!typescript_default.isBinaryExpression(update)) fail2(statement, "unsupported statement: " + K12[statement.kind]);
     const { left, right, operatorToken } = update;
+    if (operatorToken.kind === K12.EqualsToken && typescript_default.isPropertyAccessExpression(left) && !q(left) && left.name.text === "lastIndex" && valueType(typeAt(left.expression)) === "regexp") {
+      const re = expression(left.expression, locals);
+      const value = expression(right, locals);
+      if (value.type !== "f64") fail2(right, "lastIndex must be a number");
+      return [{ kind: "expr", value: { kind: "regexpcall", op: "setlastindex", args: [re.ir, value.ir] } }];
+    }
     if (operatorToken.kind === K12.EqualsToken && (typescript_default.isElementAccessExpression(left) || typescript_default.isPropertyAccessExpression(left)) && !q(left) && typescript_default.isIdentifier(left.expression)) {
       const symbol = checker.getSymbolAtLocation(left.expression);
       const local2 = symbol && locals.get(symbol);
@@ -19147,7 +19677,8 @@ function analyzeSource(source, program, project, { allowPackages = [], compilePa
     return classOf(definedOf(type) ?? type);
   }
   function handleOf(type) {
-    return objectOf(type) || sharedRecordOf(type) || ((definedOf(type) ?? type) === "date" ? "date" : void 0);
+    const plain = definedOf(type) ?? type;
+    return objectOf(type) || sharedRecordOf(type) || (plain === "date" || plain === "regexp" ? plain : void 0);
   }
   function classType(info) {
     return `class<${info.root.name}>`;
