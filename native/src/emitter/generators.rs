@@ -163,6 +163,38 @@ impl Emitter<'_> {
                     format!("{GEN}::Gen::<{element}>::from_vec({items})"),
                 )
             }
+            Expr::GenMethods { ty, next, ret } => {
+                let (yields, returns, sent) = parts(*ty)?;
+                let method = |value: &Expr| -> Result<String> {
+                    let func = self.expression(value, scope)?;
+                    let result = match func.ty.func_signature() {
+                        Some((params, result)) if params.is_empty() => result,
+                        _ => return invalid(format!("an iterator method of type {}", func.ty)),
+                    };
+                    let map = if Scalar::step(yields, returns) == Some(result) {
+                        ""
+                    } else if returns == Scalar::Void && Scalar::optional(yields) == Some(result) {
+                        ".map(self::__tsr_gen::Step::from_option)"
+                    } else {
+                        return invalid(format!("an iterator method returning {result}"));
+                    };
+                    Ok(format!(
+                        "{{ let __tsr_method = {}; ::std::sync::Arc::new(move |_| (__tsr_method.0)(){map}) }}",
+                        func.rust
+                    ))
+                };
+                let next = method(next)?;
+                let ret = match ret {
+                    Some(ret) => format!("::core::option::Option::Some({})", method(ret)?),
+                    None => "::core::option::Option::None".to_owned(),
+                };
+                (
+                    *ty,
+                    format!(
+                        "{GEN}::Gen::<{yields}, {returns}, {sent}>::from_methods({next}, {ret})"
+                    ),
+                )
+            }
             Expr::GenEntries { input, entry } => {
                 let ty = self.expression_type(input, scope)?;
                 // A tuple record, or an array of two values of one type.

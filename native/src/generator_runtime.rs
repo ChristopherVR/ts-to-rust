@@ -27,6 +27,13 @@ pub mod __tsr_gen {
 
     type Body<R> = Pin<Box<dyn Future<Output = Result<R, Error>> + Send>>;
 
+    /// A `next()` or `return()` method of an iterator written by hand, as a function of what
+    /// it is called with (which it ignores).
+    pub type Method<A, T, R> = Arc<dyn Fn(A) -> Result<Step<T, R>, Error> + Send + Sync>;
+
+    /// The `next()` and (optional) `return()` methods of an iterator written by hand.
+    type Methods<T, R, N> = (Method<N, T, R>, Option<Method<R, T, R>>);
+
     fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
         mutex.lock().unwrap_or_else(PoisonError::into_inner)
     }
@@ -73,6 +80,13 @@ pub mod __tsr_gen {
                 Self::Yield(value) => Some(value),
                 Self::Done(_) => None,
             }
+        }
+    }
+
+    impl<T> Step<T, ()> {
+        /// An iterator result read as `T | undefined` (done when undefined).
+        pub fn from_option(value: Option<T>) -> Self {
+            value.map_or(Step::Done(()), Step::Yield)
         }
     }
 
@@ -155,6 +169,9 @@ pub mod __tsr_gen {
     struct Inner<T, R, N> {
         state: State<R>,
         channel: Arc<Mutex<Channel<T, R, N>>>,
+        /// An iterator written by hand: its `next()` and `return()` methods, called for each
+        /// request (it has no state of its own: it is never done, and never running).
+        methods: Option<Methods<T, R, N>>,
     }
 
     /// A generator object: a shared handle, so copies alias one generator.
@@ -194,6 +211,21 @@ pub mod __tsr_gen {
             Self(Arc::new(Mutex::new(Inner {
                 state: State::Start(body),
                 channel,
+                methods: None,
+            })))
+        }
+
+        /// An iterator written by hand (an object literal with its own `next()` and, if it
+        /// has one, `return()` method). It has no `throw()` method: `yield*` closes it and
+        /// throws a TypeError, as IteratorClose and `yield*` do.
+        pub fn from_methods(next: Method<N, T, R>, ret: Option<Method<R, T, R>>) -> Self {
+            Self(Arc::new(Mutex::new(Inner {
+                state: State::Done,
+                channel: Arc::new(Mutex::new(Channel {
+                    yielded: None,
+                    resume: None,
+                })),
+                methods: Some((next, ret)),
             })))
         }
 
@@ -256,6 +288,31 @@ pub mod __tsr_gen {
         }
 
         fn resume(&self, how: Resume<N, R>) -> Result<Step<T, R>, Error> {
+            // (A generator that is running holds its lock: it has no methods.)
+            let methods = match self.0.try_lock() {
+                Ok(inner) => inner.methods.clone(),
+                Err(TryLockError::Poisoned(poisoned)) => poisoned.into_inner().methods.clone(),
+                Err(TryLockError::WouldBlock) => None,
+            };
+            if let Some((next, ret)) = methods {
+                return match (how, ret) {
+                    (Resume::Next(sent), _) => next(sent),
+                    (Resume::Return(value), Some(ret)) => ret(value),
+                    // No `return()` method: done with the value given.
+                    (Resume::Return(value), None) => Ok(Step::Done(value)),
+                    (Resume::Throw(_), ret) => {
+                        if let Some(ret) = ret {
+                            ret(R::default())?;
+                        }
+                        Err(Error::new(
+                            "TypeError",
+                            "The iterator does not provide a 'throw' method."
+                                .encode_utf16()
+                                .collect(),
+                        ))
+                    }
+                };
+            }
             let mut inner = match self.0.try_lock() {
                 Ok(inner) => inner,
                 Err(TryLockError::Poisoned(poisoned)) => poisoned.into_inner(),

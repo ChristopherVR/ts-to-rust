@@ -455,6 +455,12 @@ impl<'a> Effects<'a> {
                     self.expression(value);
                 }
             }
+            Expr::GenMethods { next, ret, .. } => {
+                self.expression(next);
+                if let Some(ret) = ret {
+                    self.expression(ret);
+                }
+            }
             Expr::GenFromArray { input }
             | Expr::GenEntries { input, .. }
             | Expr::StepDone { input }
@@ -1093,6 +1099,7 @@ pub(crate) fn is_generator_expression(expr: &Expr) -> bool {
             | Expr::GenDrain { .. }
             | Expr::GenFromArray { .. }
             | Expr::GenEntries { .. }
+            | Expr::GenMethods { .. }
             | Expr::Yield { .. }
             | Expr::YieldFrom { .. }
             | Expr::GenResume { .. }

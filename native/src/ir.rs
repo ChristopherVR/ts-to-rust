@@ -1210,6 +1210,15 @@ pub(crate) enum Expr {
     GenFromArray {
         input: Box<Expr>,
     },
+    /// An iterator written by hand as an object literal: its `next()` and `return()` methods
+    /// (owned function values taking nothing, returning an iterator result).
+    GenMethods {
+        #[serde(rename = "type")]
+        ty: Scalar,
+        next: Box<Expr>,
+        #[serde(rename = "return")]
+        ret: Option<Box<Expr>>,
+    },
     /// `entries()` of an array, Map or Set as an iterator over (copied) `[key, value]` tuple
     /// records of type `entry` (`[index, element]`, `[key, value]`, `[value, value]`).
     GenEntries {

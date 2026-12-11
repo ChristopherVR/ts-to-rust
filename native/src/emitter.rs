@@ -968,7 +968,14 @@ impl<'m> Emitter<'m> {
                             let value = self
                                 .expression(default, &scope)?
                                 .expect(parameter.ty, "default parameter value")?;
-                            defaults.push(if matches!(default, Expr::Literal { .. }) {
+                            // A constant (also a negative number) needs no laziness.
+                            let number = value
+                                .trim_start_matches('-')
+                                .starts_with(|c: char| c.is_ascii_digit())
+                                && value
+                                    .chars()
+                                    .all(|c| c.is_ascii_alphanumeric() || "-_.".contains(c));
+                            defaults.push(if matches!(default, Expr::Literal { .. }) || number {
                                 format!(
                                     "let {emitted}: {} = {emitted}.unwrap_or({value});",
                                     parameter.ty
@@ -4383,6 +4390,7 @@ impl<'m> Emitter<'m> {
             | Expr::GenDrain { .. }
             | Expr::GenFromArray { .. }
             | Expr::GenEntries { .. }
+            | Expr::GenMethods { .. }
             | Expr::Yield { .. }
             | Expr::YieldFrom { .. }
             | Expr::GenResume { .. }

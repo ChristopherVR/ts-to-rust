@@ -389,7 +389,9 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
     isWriteSite: (node, local) => isWriteSite(node, local), dataRoot: node => dataRoot(node),
     currentFunction: () => currentFunction, pushedArrays: () => pushedArrays,
     collectionType: node => collectionType(node), iterableArray: (node, locals) => iterableArray(node, locals),
-    recordFields: type => recordFields(type), tupleOf: type => tupleOf(type), errorValue: (node, locals) => promises.errorValue(node, locals),
+    recordFields: type => recordFields(type), tupleOf: type => tupleOf(type),
+    ownedClosure: (fnNode, locals, type) => ownedFunction(closureExpression(fnNode, locals, type), toFunc(type), fnNode),
+    errorValue: (node, locals) => promises.errorValue(node, locals),
     withFunction: (fnNode, lower) => {
       const savedTruthy = truthyReturn;
       truthyReturn = false;
@@ -2379,6 +2381,8 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
       let type = contextual && valueType(contextual);
       if (definedOf(type)) type = definedOf(type);
       if (nullishOf(type)) type = nullishOf(type);
+      // An iterator written by hand, where an iterator is expected.
+      if (generatorParts(type ?? '')) return generators.objectIterator(node, locals, type);
       if (dictOf(type)) {
         const entries = node.properties.map(property => {
           if (ts.isShorthandPropertyAssignment(property)) {
@@ -7757,8 +7761,12 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
       if (!ts.isMethodDeclaration(member.decl) || member.decl.modifiers?.some(modifier => modifier.kind === K.StaticKeyword)) {
         fail(member.decl, `an iterator's ${key} must be an instance method`);
       }
-      if (member.decl.parameters.length) fail(member.decl, `an iterator's ${key}() is called without arguments: it cannot take parameters`);
-      return dispatch(member, 'method');
+      // The loop calls it without arguments: its parameters must be optional.
+      const optional = member.decl.parameters.every(param => param.questionToken || param.initializer);
+      if (!optional) fail(member.decl, `an iterator's ${key}() is called without arguments: its parameters must be optional`);
+      const fn = dispatch(member, 'method');
+      const args = fn.params.map((type, index) => coerce({ type: 'undefined', ir: null }, type, member.decl.parameters[index]));
+      return { ...fn, args };
     };
     const next = method('next');
     if (!next.result || !(definedOf(next.result) || /^step</u.test(next.result))) {

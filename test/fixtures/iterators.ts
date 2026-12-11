@@ -148,3 +148,103 @@ export function homogeneousEntries(): string {
   if (!e.done) out.push(e.value.join('/'));
   return out.join(' ');
 }
+
+// Iterators written by hand as object literals (where an iterator is expected): each request
+// calls their methods; with no throw() method, yield* closes them and throws a TypeError.
+const events: string[] = [];
+
+function range(start: number, end: number): IterableIterator<number> {
+  let at = start;
+  return {
+    next(): IteratorResult<number> {
+      if (at < end) return { value: at++, done: false };
+      return { value: undefined, done: true };
+    },
+    [Symbol.iterator]() {
+      return this;
+    },
+  };
+}
+
+function closing(): IterableIterator<string> {
+  let n = 0;
+  return {
+    next: (): IteratorResult<string> => {
+      n++;
+      return n > 3 ? { value: undefined, done: true } : { value: 'v' + n, done: false };
+    },
+    return(): IteratorResult<string> {
+      events.push('return at ' + n);
+      return { value: undefined, done: true };
+    },
+    [Symbol.iterator]() {
+      return this;
+    },
+  };
+}
+
+export function objectIterators(): string {
+  const out: string[] = [];
+  for (const x of range(1, 4)) out.push(String(x));
+  out.push([...range(5, 7)].join(','));
+  const it = range(0, 2);
+  out.push(String(it.next().value), String(it.next().value), String(it.next().done), String(it.next().done));
+  for (const s of closing()) {
+    out.push(s);
+    if (s === 'v2') break;
+  }
+  for (const s of closing()) out.push(s);
+  out.push(events.join(';'));
+  out.push(Array.from(range(8, 10)).join('+'));
+  return out.join(' ');
+}
+
+function* delegate(): Generator<string> {
+  yield 'start';
+  yield* closing();
+}
+
+export function delegatedObject(): string {
+  const out: string[] = [];
+  const g = delegate();
+  out.push(String(g.next().value), String(g.next().value));
+  try {
+    g.throw(new Error('boom'));
+  } catch (e) {
+    out.push((e as Error).name + ': ' + (e as Error).message);
+  }
+  out.push(events.join(';'));
+  return out.join(' ');
+}
+
+// next() and return() methods with optional parameters, which loops call without arguments.
+class Counter {
+  private at = 0;
+  constructor(private readonly end: number) {}
+  next(step?: number): IteratorResult<number> {
+    const by = step ?? 1;
+    if (this.at >= this.end) return { value: undefined, done: true };
+    const value = this.at;
+    this.at += by;
+    return { value, done: false };
+  }
+  return(value: number = -1): IteratorResult<number> {
+    this.at = this.end + value;
+    return { value: undefined, done: true };
+  }
+  [Symbol.iterator](): Counter {
+    return this;
+  }
+}
+
+export function parameterised(): string {
+  const out: string[] = [];
+  const c = new Counter(5);
+  for (const x of c) {
+    out.push(String(x));
+    if (x === 2) break;
+  }
+  const d = new Counter(10);
+  out.push(String(d.next(3).value), String(d.next().value), [...d].join(','));
+  return out.join(' ');
+}

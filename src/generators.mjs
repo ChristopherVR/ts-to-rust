@@ -551,7 +551,7 @@ export function createGeneratorLowering(ctx) {
     if (!yields) fail(node, 'unsupported iterator result type');
     const type = generatorType({ yields });
     const result = { kind: 'variable', name: stepName };
-    const call = fn => ({ kind: 'call', name: fn.name, args: [{ kind: 'variable', name: object }] });
+    const call = fn => ({ kind: 'call', name: fn.name, args: [{ kind: 'variable', name: object }, ...fn.args ?? []] });
     const flag = value => ({ kind: 'assign', name: open, op: '=', value: { kind: 'literal', type: 'bool', value: String(value) } });
     const loop = { kind: 'for', init: [], update: [], body: [
       ...close ? [flag(false)] : [],
@@ -626,6 +626,47 @@ export function createGeneratorLowering(ctx) {
   // objects (outside for...of and spread, which read them directly): an iterator over a copy
   // of the values, exact only while nothing can change the collection (JavaScript's iterators
   // see changes made while they are alive). Undefined for other calls.
+  // An object literal with its own `next()` (and `return()`) method, and a
+  // `[Symbol.iterator]() { return this; }`, where an iterator of `type` is expected: each
+  // request calls its method (owned function values, which share the locals they change).
+  function objectIterator(node, locals, type) {
+    const parts = generatorParts(type);
+    if (parts.async) fail(node, 'async iterators written by hand are unsupported');
+    const methods = new Map();
+    for (const property of node.properties) {
+      const name = property.name && (ts.isIdentifier(property.name) ? property.name.text
+        : ts.isComputedPropertyName(property.name) && ts.isPropertyAccessExpression(property.name.expression)
+          && ts.isIdentifier(property.name.expression.expression) && property.name.expression.expression.text === 'Symbol'
+          && property.name.expression.name.text === 'iterator' ? '@@iterator' : undefined);
+      const fnNode = ts.isMethodDeclaration(property) ? property
+        : ts.isPropertyAssignment(property) && (ts.isArrowFunction(property.initializer) || ts.isFunctionExpression(property.initializer))
+          ? property.initializer : undefined;
+      if (!['next', 'return', '@@iterator'].includes(name) || !fnNode || methods.has(name)) {
+        fail(property, 'an iterator object literal has only next(), return() and [Symbol.iterator]() methods (state lives in locals)');
+      }
+      if (fnNode.asteriskToken || fnNode.modifiers?.some(modifier => modifier.kind === K.AsyncKeyword)) {
+        fail(property, `an iterator's ${name === '@@iterator' ? '[Symbol.iterator]' : name}() must be a plain method`);
+      }
+      methods.set(name, fnNode);
+    }
+    if (!methods.has('next')) fail(node, 'an iterator object literal needs a next() method');
+    const self = methods.get('@@iterator');
+    if (self && !(ts.isMethodDeclaration(self) && self.body?.statements.length === 1 && ts.isReturnStatement(self.body.statements[0])
+        && self.body.statements[0].expression?.kind === K.ThisKeyword)) {
+      fail(self, 'an iterator object literal\'s [Symbol.iterator]() must return this');
+    }
+    const fnType = `fn<${resultType(parts.yields, parts.returns)}>`;
+    const method = name => {
+      const fnNode = methods.get(name);
+      if (!fnNode) return undefined;
+      if (fnNode.parameters.length) fail(fnNode.parameters[0], `an object literal iterator's ${name}() cannot take parameters`);
+      return ctx.ownedClosure(fnNode, locals, fnType);
+    };
+    const next = method('next');
+    const close = method('return');
+    return { type, ir: { kind: 'genmethods', type, next, return: close ?? null } };
+  }
+
   // `entries()` of an array, Map or Set: an iterator over copies of its `[key, value]` tuples
   // (`[index, element]`, `[value, value]` of a Set), taken when it is made (exact only while
   // nothing can change the collection).
@@ -706,7 +747,7 @@ export function createGeneratorLowering(ctx) {
     ];
   }
 
-  return { valueType, body, statement, expression, fromArray, forOf, adapter, asyncReturn, asyncIterable, entries, checkArguments, checkCaptures,
+  return { valueType, body, statement, expression, fromArray, forOf, adapter, asyncReturn, asyncIterable, entries, objectIterator, checkArguments, checkCaptures,
     isGenerator, resultOf, containsIterator,
     checkSuspendedLoop };
 }

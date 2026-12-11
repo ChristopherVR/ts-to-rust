@@ -27,7 +27,7 @@ test('the generator protocol matches Node', async t => {
 test('hand-written iterators match Node', async t => {
   const source = readFileSync(new URL('./fixtures/iterators.ts', import.meta.url), 'utf8');
   await compareStrings(t, source, ['forOfHandWritten', 'spreadHandWritten', 'iterableObjects', 'manualNext', 'collectionIterators', 'arrayEntries',
-    'mapEntries', 'homogeneousEntries']);
+    'mapEntries', 'homogeneousEntries', 'objectIterators', 'delegatedObject', 'parameterised']);
 });
 
 // A generator object is a Send + Sync handle: it can move to another thread and resume there.
@@ -87,9 +87,16 @@ export async function f(): Promise<number> { let n = 0; for await (const x of h(
     /a generator cannot capture xs, which changes/u],
     ['a local generator capturing a parameter it outlives', 'export function f(xs: number[]): Generator<number> {\n'
       + 'function* g(): Generator<number> { yield* xs; }\nreturn g(); }', /a generator cannot capture the parameter xs/u],
-    ['an iterator next() taking parameters', 'class It { next(step?: number): IteratorResult<number> { return { value: step ?? 1, done: false }; }\n'
-      + '[Symbol.iterator](): It { return this; } }\nexport function f(): number { return [...new It()].length; }',
-    /an iterator's next\(\) is called without arguments/u],
+    ['an iterator return() taking a required parameter', 'class It { next(): IteratorResult<number> { return { value: 1, done: false }; }\n'
+      + 'return(v: number): IteratorResult<number> { return { value: v, done: true }; }\n'
+      + '[Symbol.iterator](): It { return this; } }\nexport function f(): number { for (const x of new It()) return x; return 0; }',
+    /an iterator's return\(\) is called without arguments: its parameters must be optional/u],
+    ['an object literal iterator with a throw() method', 'export function f(): IterableIterator<number> {\n'
+      + 'return { next(): IteratorResult<number> { return { value: 1, done: true }; },\n'
+      + 'throw(): IteratorResult<number> { return { value: undefined, done: true }; }, [Symbol.iterator]() { return this; } }; }',
+    /an iterator object literal has only next\(\), return\(\) and \[Symbol.iterator\]\(\) methods/u],
+    ['an object literal iterator using this', 'export function f(): Iterator<number> {\n'
+      + 'return { next(): IteratorResult<number> { return this.next(); } }; }', /`this`/u],
     ['an iterator result whose value has effects', 'let n = 0;\nclass It { next(): IteratorResult<number> { return { value: n++, done: n > 3 }; }\n'
       + '[Symbol.iterator](): It { return this; } }\nexport function f(): number { return [...new It()].length; }',
     /an iterator result value must be a name or a literal/u],
