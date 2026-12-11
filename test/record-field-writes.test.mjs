@@ -30,6 +30,18 @@ function spend(budget: Budget, info: Info): boolean {
   toggle(info, 'bold', 0x81);
   return true;
 }
+interface Limits { budget: Budget; depth: number }
+function walk(n: number, limits: Limits): number {
+  let total = 0;
+  for (let i = 0; i < n; i++) if (spend(limits.budget, { row: 0, hidden: false, name: 'w', bold: false })) total++;
+  return total;
+}
+export function lent(): string {
+  const limits: Limits = { budget: { remaining: 3, used: 0 }, depth: 1 };
+  const first = walk(2, limits);
+  const second = walk(2, limits);
+  return first + ':' + second + ':' + limits.budget.remaining + ':' + limits.budget.used;
+}
 export function params(): string {
   const budget: Budget = { remaining: 2, used: 0 };
   const info: Info = { row: 0, hidden: false, name: 'p', bold: false };
@@ -53,7 +65,7 @@ export function main(): string {
 `;
 
 test('record field writes on fresh record locals match JavaScript', async t => {
-  await compareStrings(t, SOURCE, ['main', 'params']);
+  await compareStrings(t, SOURCE, ['main', 'params', 'lent']);
 });
 
 const PREFIX = 'interface P { x: number }\n';
@@ -61,7 +73,7 @@ test('record field writes JavaScript would share fail closed', async t => {
   await rejects(t, [
     ['a changed parameter stored', 'export function f(p: P): P[] { p.x = 1; return [p]; }', /can only have its fields read and written/u],
     ['a changed parameter of a method', 'export class C { m(p: P): number { p.x = 1; return p.x; } }', /a record parameter cannot change/u],
-    ['a record field passed to be changed', 'interface Q { p: P }\nfunction g(p: P): void { p.x = 1; }\nexport function f(q: Q): number { g(q.p); return q.p.x; }', /needs a record local/u],
+    ['a record element passed to be changed', 'function g(p: P): void { p.x = 1; }\nexport function f(ps: P[]): number { g(ps[0]!); return ps[0]!.x; }', /needs a record local/u],
     ['a used copy before a write', 'export function f(): number { const p: P = { x: 1 }; const all = [p]; p.x = 2; return all.length; }', /before its last change/u],
     ['a closure', 'export function f(): number { const p: P = { x: 1 }; const g = () => p.x; p.x = 2; return g(); }', /closure/u],
     ['a non-literal record', 'function g(): P { return { x: 1 }; }\nexport function f(): number { const p = g(); p.x = 2; return p.x; }', /fresh object literal/u],

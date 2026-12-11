@@ -3591,6 +3591,25 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
       }
       if (index >= args.length) return type === 'unit' ? UNIT : { kind: 'undefined', type };
       const argument = argNodes[index];
+      if (mutatedParams.get(fn.declaration)?.has(index) && changingRecord(type)
+          && ts.isObjectLiteralExpression(stripAssertions(argument))) {
+        // A fresh object no one else can see: the callee's changes are lost with it, as in JavaScript.
+        return coerce(args[index], type, argument);
+      }
+      const lentRoot = mutatedParams.get(fn.declaration)?.has(index) && changingRecord(type) && lentRecordRoot(argument);
+      if (lentRoot) {
+        // `r.a.b`: a record field of a record local (or parameter) that changes in place.
+        const symbol = checker.getSymbolAtLocation(lentRoot);
+        const local = locals.get(symbol);
+        if (!local || !recordOf(local.type) || (local.parameter && !local.changes) || (!local.parameter && !local.mutable)) {
+          fail(argument, 'a function that changes this record needs a record local (or a parameter it may change)');
+        }
+        const problem = recordWriteProblem(symbol);
+        if (problem) fail(argument, problem);
+        const value = expression(argument, locals);
+        if (value.type !== type) fail(argument, `expected ${type}, got ${value.type}`);
+        return value.ir;
+      }
       if (mutatedParams.get(fn.declaration)?.has(index) && (isCollection(type) || changingRecord(type))) {
         // The callee changes this array, dictionary or record in place: pass a mutable local.
         const symbol = ts.isIdentifier(argument) && checker.getSymbolAtLocation(argument);
@@ -6237,7 +6256,8 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
       if (ts.isCallExpression(node)) {
         const changed = changedArguments(node);
         node.arguments.forEach((arg, index) => {
-          if (changed.has(index) && ts.isIdentifier(stripParens(arg)) && checker.getSymbolAtLocation(stripParens(arg)) === symbol) found = true;
+          const root = ts.isIdentifier(stripParens(arg)) ? stripParens(arg) : lentRecordRoot(arg);
+          if (changed.has(index) && root && checker.getSymbolAtLocation(root) === symbol) found = true;
         });
       }
       ts.forEachChild(node, scan);
@@ -6572,6 +6592,29 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
     return [...statements, ...chain];
   }
 
+  // `r.a.b` passed to a function that changes it: the record local or parameter `r` whose
+  // nested record field is lent (every step a record field), or undefined.
+  function lentRecordRoot(node) {
+    node = stripParens(node);
+    if (!ts.isPropertyAccessExpression(node)) return undefined;
+    let root = node;
+    while (ts.isPropertyAccessExpression(root) && !root.questionDotToken && !ts.isPrivateIdentifier(root.name)) {
+      if (!changingRecord(valueType(checker.getTypeAtLocation(root)) ?? '')) return undefined;
+      root = stripParens(root.expression);
+    }
+    return ts.isIdentifier(root) && changingRecord(valueType(checker.getTypeAtLocation(root)) ?? '') ? root : undefined;
+  }
+
+  // The outermost `r.a.b` of a property chain read from `use`, when a call lends it to be changed.
+  function lentChainCall(use) {
+    let access = use;
+    while (ts.isPropertyAccessExpression(access.parent) && access.parent.expression === access) access = access.parent;
+    while (ts.isParenthesizedExpression(access.parent)) access = access.parent;
+    const call = access.parent;
+    return access !== use && ts.isCallExpression(call) && call.arguments.includes(access)
+      && changedArguments(call).has(call.arguments.indexOf(access)) && lentRecordRoot(access) ? call : undefined;
+  }
+
   // A record type (not a tuple) whose values a function may change in place through a parameter.
   function changingRecord(type) {
     return Boolean(recordOf(type)) && !tupleOf(type);
@@ -6603,7 +6646,9 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
           let use = node;
           while (ts.isParenthesizedExpression(use.parent) || ts.isNonNullExpression(use.parent)) use = use.parent;
           const parent = use.parent;
-          if ((ts.isPropertyAccessExpression(parent) || ts.isElementAccessExpression(parent)) && parent.expression === use) {
+          if (lentChainCall(use)) {
+            writes.push(lentChainCall(use));
+          } else if ((ts.isPropertyAccessExpression(parent) || ts.isElementAccessExpression(parent)) && parent.expression === use) {
             let access = parent;
             while (ts.isParenthesizedExpression(access.parent)) access = access.parent;
             const grand = access.parent;
@@ -7256,7 +7301,7 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
           if (ts.isCallExpression(node)) {
             const calleeMutated = changedArguments(node);
             node.arguments.forEach((arg, index) => {
-              if (calleeMutated.has(index)) mark(paramIndex(implementation, arg));
+              if (calleeMutated.has(index)) mark(paramIndex(implementation, lentRecordRoot(arg) ?? arg));
             });
           }
           if (ts.isIdentifier(node) && !(ts.isCallExpression(node.parent) && node.parent.expression === node)) {

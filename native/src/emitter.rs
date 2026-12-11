@@ -3421,6 +3421,45 @@ impl<'m> Emitter<'m> {
         ))
     }
 
+    /// A record lent to a function that changes it, other than a local: a fresh record literal
+    /// (the changes are lost with it, as in JavaScript), or a record field `r.a.b` of a mutable
+    /// record local, changed in place.
+    fn lent_record(&self, arg: &Expr, ty: Scalar, scope: &Scopes) -> Result<Option<String>> {
+        match arg {
+            Expr::RecordLiteral { ty: literal, .. } if *literal == ty => {
+                Ok(Some(format!("&mut {}", self.expression(arg, scope)?.rust)))
+            }
+            Expr::Field { .. } => {
+                let mut path = Vec::new();
+                let mut at = arg;
+                while let Expr::Field { input, name } = at {
+                    path.push(name);
+                    at = input;
+                }
+                let Expr::Variable { name } = at else {
+                    return invalid("a changed record field must be read from a local");
+                };
+                let Some(local) = scope.get(name).filter(|local| local.mutable) else {
+                    return invalid(
+                        "a changed record field must be read from a mutable record local",
+                    );
+                };
+                let mut place = self.emitted_name(name, scope).to_owned();
+                let mut current = local.ty;
+                for field in path.iter().rev() {
+                    let (field_ty, emitted) = self.field(current, field)?;
+                    place = format!("{place}.{emitted}");
+                    current = field_ty;
+                }
+                if current != ty {
+                    return invalid(format!("a changed record field must have type {ty}"));
+                }
+                Ok(Some(format!("&mut {place}")))
+            }
+            _ => Ok(None),
+        }
+    }
+
     /// An argument for a parameter of a function value, passed as a function parameter is.
     fn value_argument(&self, arg: &Expr, ty: Scalar, scope: &Scopes) -> Result<String> {
         if let Some(inner) = ty.lent() {
@@ -6419,6 +6458,12 @@ impl<'m> Emitter<'m> {
                                 None => param.ty,
                             };
                             return self.function_argument(arg, ty, fallible, scope);
+                        }
+                        if param.mutable
+                            && param.ty.record_name().is_some()
+                            && let Some(lent) = self.lent_record(arg, param.ty, scope)?
+                        {
+                            return Ok(lent);
                         }
                         if param.mutable {
                             // Shared with the callee, which changes it in place.
