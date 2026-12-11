@@ -631,6 +631,8 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
 
   // Whether `valueType` gives owned bytes (`typed<u8>`, `typed<view>`) for a Uint8Array or
   // DataView: results, record fields and other values that keep them.
+  const plainLinks = new Set();
+  const q = node => Boolean(node.questionDotToken) && !plainLinks.has(node);
   let ownedBytes = false;
   function ownedType(type) {
     const saved = ownedBytes;
@@ -1911,11 +1913,10 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
   }
 
   // Optional chains (`a?.b.c`): the base is tested once, and the rest of the chain is lowered
-  // with the base replaced by its defined value. Links already handled read as plain accesses.
-  const plainLinks = new Set();
+  // with the base replaced by its defined value. Links already handled read as plain accesses
+  // (`plainLinks` and `q` are declared before the class pass, which reads call targets).
   const chainValues = new Map();
   let chainCount = 0;
-  const q = node => Boolean(node.questionDotToken) && !plainLinks.has(node);
   // The checker's type of an expression; inside an optional chain the tested base is defined.
   // A part of an active chain is typed `T | undefined` only because of the chain itself.
   const inChain = node => {
