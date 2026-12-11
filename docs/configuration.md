@@ -11,7 +11,7 @@ The compiler is configured entirely by command-line flags and by the project's `
 ```text
 node bin/ts-to-rust.mjs [--project tsconfig.json] [--emitter path] [--allow-package name]...
   [--compile-package name]... [--package-source name=dir]... [--interop-package name]...
-  --input file.ts|file.mts|file.cts --output file.rs
+  [--virtual-clock] --input file.ts|file.mts|file.cts --output file.rs
 ```
 
 The synopses on this page run the front end from a checkout (`node bin/ts-to-rust.mjs`); the [installed binary](#the-installed-binary) takes the same arguments as `ts-to-rust ...`.
@@ -26,6 +26,7 @@ The synopses on this page run the front end from a checkout (`node bin/ts-to-rus
 | `--package-source` | `NAME=DIR` | yes | Compile a TypeScript package from `DIR` under its own `DIR/tsconfig.json`. `DIR/package.json`'s `name` must be `NAME`; a name may be given once. See [TypeScript packages](modules/typescript-packages.md). |
 | `--compile-package` | exact package name | yes | Compile an untyped CommonJS package from its JavaScript with inferred types. See [JavaScript packages](modules/javascript-packages.md). |
 | `--interop-package` | exact package name | yes | Keep the package as JavaScript, run by embedded QuickJS. Cannot be combined with `--compile-package` for the same package. See [Interop mode](modules/interop.md). |
+| `--virtual-clock` | | no | Run timers on a virtual clock instead of the wall clock, for deterministic tests: a program never waits for a timer. See [Timers](language/async.md#timers). |
 | `--help` | | | Print usage and exit. |
 
 Package names must be exact names (`name` or `@scope/name`), not import subpaths.

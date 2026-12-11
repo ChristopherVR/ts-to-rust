@@ -34,19 +34,33 @@ Promise jobs only run inside such a run: an async call from code that no wrapper
 
 ## Timers
 
-Delays use a virtual clock: when only timers are left, the clock jumps to the earliest one. Timers run in (due time, creation order) order, with Node's delay coercion (anything outside 1..2^31-1 ms becomes 1), so programs are deterministic and never sleep.
+Timers wait real (wall-clock) time and run in the order Node.js runs them. The loop keeps them as Node.js does (`lib/internal/timers.js`):
+
+- **Delays.** A delay that is not a number from 1 to 2^31 - 1 ms becomes 1, with Node.js's warning on stderr: `TimeoutOverflowWarning` for a delay above 2^31 - 1 (each time), `TimeoutNegativeWarning` for a negative delay and `TimeoutNaNWarning` for NaN (once per process each). The warning is written on the next tick, as `process.emitWarning` writes it, with the program's name in place of `node` (`(main:1234) TimeoutOverflowWarning: 4294967296 does not fit into a 32-bit signed integer.` and `Timeout duration was set to 1.`), and without Node.js's hint about `--trace-warnings`.
+- **Lists.** Timers are grouped in lists by their delay in whole milliseconds (a fractional delay is truncated, so `1.9` shares the list of `1`, and runs in the order it was set). A timer is due at the loop time it was set at plus that delay, the loop time being whole milliseconds since the loop started (libuv's `uv_now`).
+- **Order.** When the loop's timers phase finds lists due, it runs them in (expiry, list creation) order; each list runs every one of its timers that is due before the next list, with the microtasks between timers. So after a long synchronous stretch, `setTimeout(x, 10)`, then 3 ms later `setTimeout(w, 9)` and `setTimeout(z, 10)`, run `x z w`, as in Node.js. A list with timers not yet due waits again.
+- **Intervals.** `setInterval` runs again its delay after the loop time at which its callback started, unless the callback cleared it.
+
+Then come the [host tasks](#host-tasks) that have finished, and the loop sleeps until the next timer is due or a host operation finishes. The program ends when no timer that keeps it running (an unref'd timer such as `AbortSignal.timeout`'s does not) and no host operation is left.
+
+`performance.now()` and `Date.now()` read the real clocks, so they agree with the timers as in Node.js: a timer of 100 ms set when `performance.now()` is `p` runs when it is about `p + 100` (from `p + 99`, since loop times are whole milliseconds, as in Node.js).
+
+**Virtual clock.** Converting with `--virtual-clock` (see [Configuration](../configuration.md)) runs timers on a virtual clock instead, for deterministic tests: when nothing but timers is left, the clock jumps to the next one rather than waiting, so a program never sleeps. The order is the one above with no time passing between timers, which is Node.js's order on an idle machine. `performance.now()` and `Date.now()` add the time the clock skipped. A host can also switch the clock for the runs on one thread with `__tsr_async::use_virtual_clock(true)`.
 
 ## Host tasks
 
-Host operations ([Host APIs](host-apis.md), such as `crypto.subtle.digest`) complete as host tasks, macrotasks of this loop: when no microtask is left, timers already due run first, then host tasks in the order their operations started (waiting for one that runs on another thread to finish), and only then does the virtual clock move to the next timer.
+Host operations ([Host APIs](host-apis.md), such as `crypto.subtle.digest`) complete as host tasks, macrotasks of this loop: when no microtask is left, timers already due run first, then the host tasks whose operations have finished, in the order the operations started (one that runs on another thread is waited for, until the next timer is due). On the virtual clock, a host operation takes no time: the clock moves to the next timer only once every host operation has finished.
 
 ## Unhandled rejections and uncaught errors
 
-These end the program as Node.js's default does:
+These end the process as Node.js's default (`--unhandled-rejections=throw`) does, with exit code 1:
 
-- a promise rejected without a handler after the microtasks drain panics with `Uncaught (in promise) <error>`;
-- a `setTimeout`, `setInterval` or `queueMicrotask` callback that throws panics with `Uncaught <error>`;
-- a panic in async code (a failed non-null assertion and the like) also ends the program rather than rejecting.
+- a promise rejected without a handler when the microtask queue has drained (after the synchronous code, after each timer and host task), before any further timer runs;
+- a `setTimeout`, `setInterval` or `queueMicrotask` callback that throws, at once (later microtasks and timers do not run).
+
+Node.js prints the throw site (file, line and a caret), a blank line, the error's `stack`, a blank line and its version (`Node.js v24.14.1`). Compiled code has no stack and no source positions, so it prints only the stack's first line, the error's `name: message` (`Error: negative -1`), to stderr. Pending timer warnings are written first, and stdout is flushed. In a test build of the generated code (`cfg(test)`, as under `cargo test`) it panics with that line instead, so a test harness reports it rather than exiting.
+
+A panic in async code (a failed non-null assertion and the like) also ends the program rather than rejecting.
 
 ## Built-ins
 

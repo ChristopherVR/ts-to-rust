@@ -22,6 +22,9 @@ pub(crate) struct Module {
     /// The record shapes `JSON.stringify` writes, named by `JsonShape::Ref`.
     #[serde(default)]
     pub json: Vec<JsonShape>,
+    /// Timers run on a virtual clock instead of the wall clock (`--virtual-clock`).
+    #[serde(default)]
+    pub virtualclock: bool,
 }
 
 /// How `JSON.stringify` writes a value, from its checked type.

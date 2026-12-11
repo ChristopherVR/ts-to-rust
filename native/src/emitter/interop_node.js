@@ -1028,7 +1028,7 @@
   });
 
   // ---- timers, process.nextTick -------------------------------------------------------------
-  // Timers and immediates run on the event loop of the Rust program (its virtual clock); the
+  // Timers and immediates run on the event loop of the Rust program, in its timer lists; the
   // next-tick queue runs before the promise jobs at every microtask checkpoint, as in Node.js.
   const tasks = new Map();
   let nextTask = 1;

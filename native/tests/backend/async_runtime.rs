@@ -179,7 +179,7 @@ fn rejections_propagate_and_all_settles_on_the_first() {
 }
 
 #[test]
-#[should_panic(expected = "Uncaught (in promise) Error: lost")]
+#[should_panic(expected = "Error: lost")]
 fn an_unhandled_rejection_ends_the_program() {
     let _ = run(|| {
         let _ = spawn::<()>(async { Err(error("lost")) });
@@ -187,12 +187,21 @@ fn an_unhandled_rejection_ends_the_program() {
     });
 }
 
-#[test]
-fn timers_run_in_due_order_on_a_virtual_clock() {
+/// Node.js keeps timers in lists by whole-millisecond duration: a list runs every timer of it
+/// that is due before the next list, and a fractional delay shares the list of its integer.
+fn timer_lists(on_virtual_clock: bool) -> String {
+    __tsr_async::use_virtual_clock(on_virtual_clock);
     let trace = Log::default();
     let t = trace.clone();
+    let started = std::time::Instant::now();
     run(move || {
-        for (delay, name) in [(20.0, "c"), (0.0, "a"), (10.0, "b"), (1.0, "a2")] {
+        for (delay, name) in [
+            (20.0, "c"),
+            (0.0, "a"),
+            (10.0, "b"),
+            (1.9, "a2"),
+            (1.0, "a3"),
+        ] {
             let t = t.clone();
             set_timeout(delay, move || {
                 log(&t, name);
@@ -202,5 +211,53 @@ fn timers_run_in_due_order_on_a_virtual_clock() {
         Promise::resolved(())
     })
     .unwrap();
-    assert_eq!(trace.lock().unwrap().join(" "), "a a2 b c");
+    let waited = started.elapsed().as_millis();
+    __tsr_async::use_virtual_clock(false);
+    if on_virtual_clock {
+        assert!(waited < 15, "the virtual clock does not wait ({waited} ms)");
+    } else {
+        assert!(
+            waited >= 19,
+            "the wall clock waits for the last timer ({waited} ms)"
+        );
+    }
+    trace.lock().unwrap().join(" ")
+}
+
+#[test]
+fn timers_run_in_nodes_order_on_the_wall_clock() {
+    assert_eq!(timer_lists(false), "a a2 a3 b c");
+}
+
+#[test]
+fn timers_run_in_nodes_order_on_a_virtual_clock() {
+    assert_eq!(timer_lists(true), "a a2 a3 b c");
+}
+
+/// A list whose first timer is due runs its later timers that are due too, before a list
+/// that came due between them (Node.js prints "X10 Z10 W9" for this program after a 30 ms
+/// busy wait).
+#[test]
+fn a_late_loop_runs_each_list_through() {
+    let trace = Log::default();
+    let t = trace.clone();
+    run(move || {
+        let put = |t: &Log, name: &'static str, delay: f64| {
+            let t = t.clone();
+            set_timeout(delay, move || {
+                log(&t, name);
+                Ok(())
+            });
+        };
+        put(&t, "X10", 10.0);
+        let spin = std::time::Instant::now();
+        while spin.elapsed().as_millis() < 3 {}
+        put(&t, "W9", 9.0);
+        put(&t, "Z10", 10.0);
+        let spin = std::time::Instant::now();
+        while spin.elapsed().as_millis() < 30 {}
+        Promise::resolved(())
+    })
+    .unwrap();
+    assert_eq!(trace.lock().unwrap().join(" "), "X10 Z10 W9");
 }

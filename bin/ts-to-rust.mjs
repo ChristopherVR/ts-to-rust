@@ -11,7 +11,7 @@ import { analyzeFile } from '../src/transpile.mjs';
 
 const root = fileURLToPath(new URL('..', import.meta.url));
 const projectUsage = 'Usage: ts-to-rust project --project tsconfig.json [--project ...] --report report.json [--root dir --inventory sources.json] [--emitter path] [--allow-package name]...';
-const usage = 'Usage: ts-to-rust [--project tsconfig.json] [--emitter path] [--allow-package name]... [--compile-package name]... [--package-source name=dir]... [--interop-package name]... --input file.ts|file.mts|file.cts --output file.rs';
+const usage = 'Usage: ts-to-rust [--project tsconfig.json] [--emitter path] [--allow-package name]... [--compile-package name]... [--package-source name=dir]... [--interop-package name]... [--virtual-clock] --input file.ts|file.mts|file.cts --output file.rs';
 const inferUsage = 'Usage: ts-to-rust infer --package name [--from dir] [--report report.json]';
 const maximumBytes = 16 * 1024 * 1024;
 
@@ -80,7 +80,7 @@ try {
       options: { input: { type: 'string' }, output: { type: 'string' }, project: { type: 'string' },
         emitter: { type: 'string' }, 'allow-package': { type: 'string', multiple: true },
         'compile-package': { type: 'string', multiple: true }, 'package-source': { type: 'string', multiple: true },
-        'interop-package': { type: 'string', multiple: true }, help: { type: 'boolean' } },
+        'interop-package': { type: 'string', multiple: true }, 'virtual-clock': { type: 'boolean' }, help: { type: 'boolean' } },
     });
     if (values.help) console.log(usage);
     else {
@@ -90,6 +90,8 @@ try {
       const ir = analyzeFile(resolve(values.input), values.project && resolve(values.project), { allowPackages: values['allow-package'],
         compilePackages: values['compile-package'], packageSources: values['package-source'],
         interopPackages: values['interop-package'] });
+      // Timers on a virtual clock, for deterministic tests (docs/language/async.md#timers).
+      if (values['virtual-clock']) ir.virtualclock = true;
       const rust = emitNative(ir, values.emitter);
       const output = resolve(values.output);
       // The Cargo dependencies the generated module needs (interop mode, host APIs), beside it:

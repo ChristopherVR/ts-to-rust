@@ -60,7 +60,7 @@ fn main() {
     let next = generated::counter();
     (next.0)().unwrap();
     println!("{}", (next.0)().unwrap());                 // 2
-    println!("{}", generated::delayed(21.0).unwrap());   // 42, after a virtual 10 ms
+    println!("{}", generated::delayed(21.0).unwrap());   // 42, after 10 ms
 }
 ```
 

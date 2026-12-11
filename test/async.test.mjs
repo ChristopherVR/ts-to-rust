@@ -374,12 +374,97 @@ export async function unhandled(): Promise<string> {
   await bundle(root);
   write(root, 'node-main.cjs', "require('./bundle.cjs').unhandled().then(v => console.log(v));");
   const node = run(process.execPath, ['node-main.cjs']);
-  assert.notEqual(node.status, 0);
-  assert.match(node.stderr, /Error: negative -1/u);
+  assert.equal(node.status, 1);
+  // Node.js prints the throw site, the stack and its version around the error's first line.
+  assert.match(node.stderr, /\r?\n\r?\nError: negative -1\r?\n {4}at /u);
   success(compile());
   const rust = runRust(root, run, ['    println!("{}", show(generated::unhandled()));']);
-  assert.notEqual(rust.status, 0);
-  assert.match(rust.stderr, /Uncaught \(in promise\) Error: negative -1/u);
+  assert.equal(rust.status, 1);
+  // Node.js ends the lines of a fatal error with CRLF on Windows.
+  assert.equal(rust.stderr, 'Error: negative -1' + (process.platform === 'win32' ? '\r\n' : '\n'));
+});
+
+// Timers wait real time in Node's lists: by whole-millisecond delay (1.9 shares the list of 1,
+// as do the delays coerced to 1, with Node's warnings), each list running all its due timers
+// before the next list. The busy waits make every timer due at once, so Node's order is fixed.
+test('timers keep Node lists, delay coercion and warnings', async t => {
+  const { root, run, compile } = workspace(t);
+  write(root, 'entry.ts', `
+class Log {
+  text = '';
+  put(entry: string): void { this.text += entry + ' '; }
+}
+function spin(ms: number): number {
+  const end = performance.now() + ms;
+  let turns = 0;
+  while (performance.now() < end) turns++;
+  return turns;
+}
+export async function lists(): Promise<string> {
+  const log = new Log();
+  const started = performance.now();
+  setTimeout(() => log.put('X100'), 100);
+  spin(3);
+  setTimeout(() => log.put('W99'), 99);
+  setTimeout(() => log.put('Z100'), 100);
+  setTimeout(() => log.put('Y1.9'), 1.9);
+  setTimeout(() => log.put('V1'), 1);
+  setTimeout(() => log.put('U0'), 0);
+  setTimeout(() => log.put('big'), 2 ** 31);
+  setTimeout(() => log.put('neg'), -5);
+  setTimeout(() => log.put('nan'), NaN);
+  setTimeout(() => log.put('neg2'), -1.5);
+  setTimeout(() => log.put('huge'), 1e21);
+  queueMicrotask(() => log.put('micro'));
+  spin(150);
+  await new Promise<void>(resolve => setTimeout(() => resolve(), 60));
+  log.put(String(performance.now() - started >= 210));
+  return log.text;
+}
+`);
+  await bundle(root);
+  write(root, 'node-main.cjs', "require('./bundle.cjs').lists().then(v => console.log('ok ' + v));");
+  const node = run(process.execPath, ['node-main.cjs']);
+  assert.equal(node.status, 0, node.stderr);
+  assert.equal(node.stdout.trim(), 'ok micro Y1.9 V1 U0 big neg nan neg2 huge X100 Z100 W99 true');
+  success(compile());
+  const rust = runRust(root, run, ['    println!("{}", show(generated::lists()));']);
+  assert.equal(rust.status, 0, rust.stderr);
+  assert.equal(rust.stdout.trim(), node.stdout.trim());
+  const warnings = text => text.split(/\r?\n/u).filter(line => line && !line.startsWith('(Use `node --trace-warnings'))
+    .map(line => line.replace(/^\((?:node|main):\d+\) /u, '(pid) '));
+  assert.deepEqual(warnings(rust.stderr), warnings(node.stderr));
+  assert.equal(warnings(node.stderr).length, 8);
+});
+
+// --virtual-clock: timers do not wait, in the same order; performance.now and Date.now see the
+// skipped time.
+test('--virtual-clock runs timers without waiting', async t => {
+  const { root, run } = workspace(t);
+  write(root, 'entry.ts', `
+class Log {
+  text = '';
+  put(entry: string): void { this.text += entry + ' '; }
+}
+export async function skip(): Promise<string> {
+  const log = new Log();
+  const start = performance.now();
+  const date = Date.now();
+  setTimeout(() => log.put('b'), 200000);
+  setTimeout(() => log.put('a'), 100000.5);
+  const ticker = setInterval(() => log.put('tick'), 60000);
+  await new Promise<void>(resolve => setTimeout(() => resolve(), 250000));
+  clearInterval(ticker);
+  log.put(String(performance.now() - start >= 250000) + ' ' + String(Date.now() - date >= 250000));
+  return log.text;
+}
+`);
+  success(run(process.execPath, [cli, '--project', 'tsconfig.json', '--input', 'entry.ts', '--output', 'generated.rs',
+    '--virtual-clock', ...(process.env.TS_TO_RUST_TEST_EMITTER ? ['--emitter', process.env.TS_TO_RUST_TEST_EMITTER] : [])]));
+  const started = Date.now();
+  const rust = runRust(root, run, ['    println!("{}", show(generated::skip()));']);
+  assert.equal(success(rust), 'ok tick a tick tick b tick true true');
+  assert.ok(Date.now() - started < 60000);
 });
 
 // Async generators and for await, with the exact order of their jobs among other microtasks.

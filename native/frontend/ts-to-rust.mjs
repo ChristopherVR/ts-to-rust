@@ -29120,7 +29120,7 @@ function auditProjects(configPaths, emit, { allowPackages = [], root: root2, inv
 // bin/ts-to-rust.mjs
 var root = fileURLToPath2(new URL("..", import.meta.url));
 var projectUsage = "Usage: ts-to-rust project --project tsconfig.json [--project ...] --report report.json [--root dir --inventory sources.json] [--emitter path] [--allow-package name]...";
-var usage = "Usage: ts-to-rust [--project tsconfig.json] [--emitter path] [--allow-package name]... [--compile-package name]... [--package-source name=dir]... [--interop-package name]... --input file.ts|file.mts|file.cts --output file.rs";
+var usage = "Usage: ts-to-rust [--project tsconfig.json] [--emitter path] [--allow-package name]... [--compile-package name]... [--package-source name=dir]... [--interop-package name]... [--virtual-clock] --input file.ts|file.mts|file.cts --output file.rs";
 var inferUsage = "Usage: ts-to-rust infer --package name [--from dir] [--report report.json]";
 var maximumBytes = 16 * 1024 * 1024;
 function emitNative(ir, explicit) {
@@ -29210,6 +29210,7 @@ try {
         "compile-package": { type: "string", multiple: true },
         "package-source": { type: "string", multiple: true },
         "interop-package": { type: "string", multiple: true },
+        "virtual-clock": { type: "boolean" },
         help: { type: "boolean" }
       }
     });
@@ -29224,6 +29225,7 @@ try {
         packageSources: values["package-source"],
         interopPackages: values["interop-package"]
       });
+      if (values["virtual-clock"]) ir.virtualclock = true;
       const rust = emitNative(ir, values.emitter);
       const output = resolve11(values.output);
       const dependencies2 = output.replace(/\.rs$/u, ".deps.toml");

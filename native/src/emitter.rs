@@ -561,10 +561,16 @@ impl<'m> Emitter<'m> {
                 return invalid("module binding conflicts with the promise runtime");
             }
             emitter.output.borrow_mut().push('\n');
-            emitter
-                .output
-                .borrow_mut()
-                .push_str(include_str!("async_runtime.rs"));
+            let runtime = include_str!("async_runtime.rs");
+            if module.virtualclock {
+                emitter.output.borrow_mut().push_str(&runtime.replacen(
+                    "const VIRTUAL_CLOCK: bool = false;",
+                    "const VIRTUAL_CLOCK: bool = true;",
+                    1,
+                ));
+            } else {
+                emitter.output.borrow_mut().push_str(runtime);
+            }
         }
         if emitter.output.borrow().contains("self::__tsr_gen::") || uses_agen {
             if emitter.uses_global_name("__tsr_gen") {
@@ -592,10 +598,17 @@ impl<'m> Emitter<'m> {
             if emitter.uses_global_name("__tsr_date") {
                 return invalid("module binding conflicts with the Date helper");
             }
-            emitter
-                .output
-                .borrow_mut()
-                .push_str(include_str!("date.rs"));
+            let date = include_str!("date.rs");
+            if module.virtualclock && emitter.output.borrow().contains("pub mod __tsr_async {") {
+                // `Date.now()` adds the time the virtual clock skipped, as `performance.now()`.
+                emitter.output.borrow_mut().push_str(&date.replacen(
+                    "let skipped = 0.0;",
+                    "let skipped = super::__tsr_async::skipped_time();",
+                    1,
+                ));
+            } else {
+                emitter.output.borrow_mut().push_str(date);
+            }
         }
         if emitter.output.borrow().contains("self::__tsr_bigint::") {
             if emitter.uses_global_name("__tsr_bigint") {

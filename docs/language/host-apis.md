@@ -43,7 +43,7 @@ Async host operations return the compiler's `Promise` and settle on the embedded
 - the errors Node.js reports one job later (a key without the needed usage or of another algorithm) reject one job later;
 - a finished operation (a digest, a ciphertext, a failed decryption) settles in a **host task**, a macrotask as a completion from Node.js's thread pool is.
 
-Host tasks run in the order their operations started, before the virtual clock moves to the next timer: a host operation takes no virtual time. (In Node.js a completion races a timer that is already due; compiled code always runs timers already due first, then host tasks.) Work that runs on another thread (file and network I/O, see [What fails closed](#what-fails-closed)) queues its completion the same way, so it never runs in the middle of a job. CPU-bound work (digests, ciphers) runs when the operation starts and only its completion is queued, which nothing can observe.
+Host tasks run in the order their operations started (see [Host tasks](async.md#host-tasks)). (In Node.js a completion races a timer that is already due; compiled code always runs timers already due first, then host tasks.) Work that runs on another thread (file and network I/O, see [What fails closed](#what-fails-closed)) queues its completion the same way, so it never runs in the middle of a job. CPU-bound work (digests, ciphers) runs when the operation starts and only its completion is queued, which nothing can observe.
 
 ## Base64: `atob` and `btoa`
 
@@ -70,9 +70,9 @@ Node.js decodes the multi-byte legacy encodings (Shift_JIS, EUC-JP, ISO-2022-JP,
 
 ## Timers and `performance.now()`
 
-`setTimeout(callback, delay)` and `setInterval(callback, delay)` return the timer's id (a number; Node.js returns a `Timeout` object, which is truthy and converts to a number the same way) and can be used as values: stored in locals, fields and optional fields. `clearTimeout(id)` and `clearInterval(id)` remove either kind (as in Node.js); an id of `undefined` or of no pending timer does nothing. An interval runs a copy of its callback each time (its captures cannot change, see [Captures](async.md#captures)) and is scheduled again after the callback returns unless the callback cleared it, as Node.js does. Timers run on the event loop's virtual clock (see [Timers](async.md#timers)).
+`setTimeout(callback, delay)` and `setInterval(callback, delay)` return the timer's id (a number; Node.js returns a `Timeout` object, which is truthy and converts to a number the same way) and can be used as values: stored in locals, fields and optional fields. `clearTimeout(id)` and `clearInterval(id)` remove either kind (as in Node.js); an id of `undefined` or of no pending timer does nothing. An interval runs a copy of its callback each time (its captures cannot change, see [Captures](async.md#captures)) and is scheduled again after the callback returns unless the callback cleared it, as Node.js does. Timers wait real time, in Node.js's order (see [Timers](async.md#timers), also for the `--virtual-clock` option).
 
-`performance.now()` is the milliseconds since the program first read it, from the monotonic clock, plus the virtual time the event loop's timers skipped: waiting 100 ms on a timer advances it by at least 100 ms, as in Node.js. Its value is never folded at compile time.
+`performance.now()` is the milliseconds since the program first read it, from the monotonic clock (Node.js counts from the process start), plus, on the virtual clock, the time the event loop's timers skipped: waiting 100 ms on a timer advances it by about 100 ms, as in Node.js. Its value is never folded at compile time.
 
 `setImmediate(callback)` runs the callback in the event loop's check phase: after the current job's microtasks and the timers and host tasks already due, and before the clock moves on, so an immediate set from a timer callback runs before a `setTimeout(..., 0)` set there, as in Node.js. Immediates set while immediates run wait for the next turn. It returns an id that `clearImmediate` takes (`undefined` does nothing). Node.js races an immediate against a timer set from the main script (which runs first depends on how long the process took to start); compiled code always runs the immediate first, one of Node.js's two orders.
 
@@ -82,7 +82,7 @@ Not supported (failing at conversion): extra timer arguments, and `timer.unref()
 
 ## `AbortController` and `AbortSignal`
 
-`new AbortController()`, `controller.signal`, `controller.abort()`, `signal.aborted`, `signal.throwIfAborted()`, `AbortSignal.abort()` and `AbortSignal.timeout(ms)`. Controllers and signals are shared handles (`controller.signal` is the same signal each time), also as optional parameters (`signal?.aborted`, `signal?.throwIfAborted()`). `abort()` keeps the first reason; `throwIfAborted()` throws Node.js's `AbortError: This operation was aborted`, or for a timeout signal `TimeoutError: The operation was aborted due to timeout`. The timeout runs on the event loop's virtual clock and, like Node.js's unref'd timer, does not keep the program running.
+`new AbortController()`, `controller.signal`, `controller.abort()`, `signal.aborted`, `signal.throwIfAborted()`, `AbortSignal.abort()` and `AbortSignal.timeout(ms)`. Controllers and signals are shared handles (`controller.signal` is the same signal each time), also as optional parameters (`signal?.aborted`, `signal?.throwIfAborted()`). `abort()` keeps the first reason; `throwIfAborted()` throws Node.js's `AbortError: This operation was aborted`, or for a timeout signal `TimeoutError: The operation was aborted due to timeout`. The timeout is a timer of the event loop and, like Node.js's unref'd timer, does not keep the program running.
 
 `new DOMException(message, name)` with a literal name is an error value: it can be thrown and rejected with, and a `catch` sees its `name` and `message` (`instanceof DOMException` is not supported).
 
