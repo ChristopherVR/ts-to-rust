@@ -7969,6 +7969,11 @@ function createHost(ctx) {
       }
       fail3(node, `AbortSignal.${method2} is not supported by the host layer`);
     }
+    if (typescript_default.isPropertyAccessExpression(node) && interfaceAt(node.expression) === "TextDecoder" && ["encoding", "fatal", "ignoreBOM"].includes(node.name.text) && ctx.staticDecoderFacts(node.expression)) {
+      const value = ctx.staticDecoderFacts(node.expression)[node.name.text];
+      if (node.name.text === "encoding") return { type: "text", ir: { kind: "textliteral", units: Array.from(value, (char) => char.charCodeAt(0)) } };
+      return { type: "bool", ir: { kind: "literal", type: "bool", value: String(value) } };
+    }
     if (typescript_default.isPropertyAccessExpression(node) && interfaceAt(node.expression) === "TextDecoder" && ["encoding", "fatal", "ignoreBOM"].includes(node.name.text) && !ctx.staticDecoder(node.expression)) {
       const op = { encoding: "textDecoderEncoding", fatal: "textDecoderFatal", ignoreBOM: "textDecoderIgnoreBom" }[node.name.text];
       return host(op, [lower(node.expression, locals, "host<textdecoder>", "the decoder")], node.name.text === "encoding" ? "text" : "bool");
@@ -8315,7 +8320,7 @@ function createInterop(names, env) {
     if (!symbol?.declarations?.length || !symbol.declarations.every(isInteropDeclaration)) return false;
     if (type.getCallSignatures().length && !checker.getPropertiesOfType(type).length) return false;
     if (symbol.flags & typescript_default.SymbolFlags.Class) return true;
-    return checker.getPropertiesOfType(type).some((property2) => property2.flags & (typescript_default.SymbolFlags.Method | typescript_default.SymbolFlags.Accessor)) || type.getCallSignatures().length > 0 || type.getConstructSignatures().length > 0 || checker.getIndexInfosOfType(type).length > 0;
+    return checker.getPropertiesOfType(type).some((property2) => property2.flags & (typescript_default.SymbolFlags.Method | typescript_default.SymbolFlags.Accessor)) || type.getCallSignatures().length > 0 || type.getConstructSignatures().length > 0 || checker.getIndexInfosOfType(type).length > 0 && checker.getPropertiesOfType(type).length > 0;
   }
   function valueType(type) {
     if (!selected.size) return void 0;
@@ -8346,10 +8351,97 @@ function createInterop(names, env) {
     }
     return void 0;
   }
+  const TYPED3 = /* @__PURE__ */ new Map([
+    ["Uint8Array", "u8"],
+    ["Int8Array", "i8"],
+    ["Uint16Array", "u16"],
+    ["Int16Array", "i16"],
+    ["Uint32Array", "u32"],
+    ["Int32Array", "i32"]
+  ]);
+  function splitTop2(text) {
+    const parts = [];
+    let depth = 0;
+    let start = 0;
+    for (let index = 0; index < text.length; index++) {
+      if (text[index] === "<") depth++;
+      else if (text[index] === ">") depth--;
+      else if (text[index] === ";" && !depth) {
+        parts.push(text.slice(start, index));
+        start = index + 1;
+      }
+    }
+    parts.push(text.slice(start));
+    return parts;
+  }
+  function describeScalar(scalar, node, where) {
+    const shorthand = {
+      optionalnumber: "optional<f64>",
+      optionaltext: "optional<text>",
+      "array:f64": "array<f64>",
+      "array:bool": "array<bool>",
+      "array:text": "array<text>"
+    };
+    const type = shorthand[scalar] ?? scalar;
+    const inner = (prefix) => type.startsWith(prefix + "<") && type.endsWith(">") ? type.slice(prefix.length + 1, -1) : void 0;
+    if (type === "f64") return addType({ t: "number" }, "f64");
+    if (type === "text") return addType({ t: "string" }, "text");
+    if (type === "bool") return addType({ t: "boolean" }, "bool");
+    if (type === "bigint") return addType({ t: "bigint" }, "bigint");
+    if (type === "jsobject") return addType({ t: "any" }, "jsobject");
+    const typed = /^typed<(u8|i8|u16|i16|u32|i32)>$/u.exec(type);
+    if (typed) return addType({ t: "typed", kind: typed[1] }, type);
+    if (inner("array") !== void 0) {
+      const element = describeScalar(inner("array"), node, `an element of ${where}`);
+      return addType({ t: "array", of: element.index }, `array<${element.scalar}>`);
+    }
+    if (inner("optional") !== void 0) {
+      const value = describeScalar(inner("optional"), node, where);
+      return addType({ t: "optional", of: value.index, null: false }, opt(value.scalar));
+    }
+    if (inner("nullish") !== void 0) {
+      const value = describeScalar(inner("nullish"), node, where);
+      return addType({ t: "nullish", of: value.index }, `nullish<${value.scalar}>`);
+    }
+    if (inner("dict") !== void 0) {
+      const value = describeScalar(inner("dict"), node, `a value of ${where}`);
+      return addType({ t: "dict", of: value.index }, `dict<${value.scalar}>`);
+    }
+    if (inner("promise") !== void 0) {
+      const value = inner("promise") === "void" ? addType({ t: "void" }, "void") : describeScalar(inner("promise"), node, where);
+      return addType({ t: "promise", of: value.index }, `promise<${value.scalar}>`);
+    }
+    if (inner("union") !== void 0) {
+      const members = splitTop2(inner("union")).map((member) => describeScalar(member, node, where));
+      return addType({ t: "union", members: members.map((member) => member.index) }, type);
+    }
+    const name = inner("record");
+    if (name !== void 0) {
+      const fields = env.recordFields(name);
+      if (/^Tuple\d/u.test(name) && fields.every((field, index) => field.name === "_" + index)) {
+        const elements = fields.map((field, index) => describeScalar(field.type, node, `element ${index} of ${where}`));
+        return addType({ t: "tuple", name, elements: elements.map((element) => element.index) }, type);
+      }
+      const described = fields.map((field) => {
+        const value = describeScalar(field.type, node, `field ${field.name} of ${where}`);
+        return { name: field.name, optional: /^optional|^nullish/u.test(shorthand[field.type] ?? field.type), of: value.index };
+      });
+      return addType({ t: "record", name, fields: described }, type);
+    }
+    return fail3(node, `${where} is a value of type ${scalar} in the program, which cannot cross the interop boundary`);
+  }
+  function attempt(describeIt) {
+    try {
+      return describeIt();
+    } catch (error) {
+      if (error instanceof Error && !(error instanceof TypeError) && !(error instanceof RangeError)) return void 0;
+      throw error;
+    }
+  }
   function describe(type, node, where, callback = false) {
     const text = () => checker.typeToString(type);
     if (type.flags & (F2.Any | F2.Unknown)) {
-      fail3(node, `${where} is typed ${text()}, which cannot cross the interop boundary; declare a concrete type`);
+      return addType({ t: "any" }, "jsobject");
     }
     if (type.flags & F2.Void) return addType({ t: "void" }, "void");
     if (type.flags & F2.Never) fail3(node, `${where} is typed never; it cannot cross the interop boundary`);
@@ -8365,7 +8457,7 @@ function createInterop(names, env) {
       else if (rest.every((part) => part.flags & F2.BooleanLike)) inner = addType({ t: "boolean" }, "bool");
       else if (rest.every(isHandleType)) inner = handle(rest, node);
       else if (rest.length === 1) inner = describe(rest[0], node, where, callback);
-      else fail3(node, `${where} is typed ${text()}: a union the interop boundary cannot tell apart at run time`);
+      else inner = union2(rest, node, where, text);
       if (inner.scalar === "void" || inner.scalar.startsWith("optional") || inner.scalar.startsWith("nullish")) {
         fail3(node, `${where} is typed ${text()}, which cannot cross the interop boundary`);
       }
@@ -8373,23 +8465,55 @@ function createInterop(names, env) {
       if (nulls || undef) return addType({ t: "optional", of: inner.index, null: nulls }, opt(inner.scalar));
       return inner;
     }
-    if (type.flags & F2.EnumLike) fail3(node, `${where} is an enum (${text()}); enums cannot cross the interop boundary`);
+    if (type.flags & F2.EnumLike) {
+      if (env.valueType(type) === "text") return addType({ t: "string" }, "text");
+      fail3(node, `${where} is a numeric enum (${text()}), which the program cannot hold`);
+    }
     if (type.flags & F2.StringLike) return addType({ t: "string" }, "text");
     if (type.flags & F2.NumberLike) return addType({ t: "number" }, "f64");
     if (type.flags & F2.BooleanLike) return addType({ t: "boolean" }, "bool");
     if (type.flags & (F2.Null | F2.Undefined)) fail3(node, `${where} is typed ${text()} alone; it cannot cross the interop boundary`);
-    if (type.flags & (F2.BigIntLike | F2.ESSymbolLike)) fail3(node, `${where} is typed ${text()}; bigint and symbol values cannot cross the interop boundary`);
+    if (type.flags & F2.BigIntLike) return addType({ t: "bigint" }, "bigint");
+    if (type.flags & F2.ESSymbolLike) fail3(node, `${where} is typed ${text()}; symbols cannot cross the interop boundary`);
     if (type.flags & F2.TypeParameter) fail3(node, `${where} is generic (${text()}); give it a concrete type at the call`);
     const symbolName = type.symbol?.name ?? type.aliasSymbol?.name;
-    if (symbolName === "Promise" || symbolName === "PromiseLike" || checker.getPropertyOfType(type, "then") && !isHandleType(type)) {
-      fail3(node, `${where} is a Promise (${text()}): async results across the interop boundary are not supported yet`);
+    const library = type.symbol?.declarations?.length && type.symbol.declarations.every((declaration) => env.isDefaultLibrary(declaration.getSourceFile()));
+    if (symbolName === "Promise" && library) {
+      const awaited = checker.getAwaitedType(type) ?? checker.getTypeArguments(type)[0];
+      const value = awaited.flags & (F2.Void | F2.Undefined) ? addType({ t: "void" }, "void") : describe(awaited, node, `the value of ${where}`, false);
+      return addType({ t: "promise", of: value.index }, `promise<${value.scalar}>`);
+    }
+    if (symbolName === "PromiseLike" || checker.getPropertyOfType(type, "then") && !isHandleType(type)) {
+      fail3(node, `${where} is a thenable (${text()}); only native promises cross the interop boundary`);
+    }
+    const nodeBuffer = symbolName === "Buffer" && type.symbol.declarations?.every((declaration) => /[\\/]@types[\\/]node[\\/]/u.test(declaration.getSourceFile().fileName));
+    if (TYPED3.has(symbolName) && library || nodeBuffer) {
+      const kind = TYPED3.get(symbolName) ?? "u8";
+      return addType({ t: "typed", kind }, `typed<${kind}>`);
     }
     if (checker.isArrayType(type)) {
       const element = describe(checker.getTypeArguments(type)[0], node, `an element of ${where}`, false);
       if (element.scalar === "void") fail3(node, `${where} is typed ${text()}, which cannot cross the interop boundary`);
       return addType({ t: "array", of: element.index }, `array<${element.scalar}>`);
     }
-    if (checker.isTupleType(type)) fail3(node, `${where} is a tuple (${text()}); tuples cannot cross the interop boundary`);
+    if (checker.isTupleType(type)) {
+      const compiled = env.valueType(type);
+      const elements = checker.getTypeArguments(type);
+      if (compiled?.startsWith("array<") || compiled?.startsWith("array:")) {
+        const element = describe(checker.getUnionType(elements), node, `an element of ${where}`, false);
+        return addType({ t: "array", of: element.index }, `array<${element.scalar}>`);
+      }
+      const name2 = /^record<(.*)>$/u.exec(compiled ?? "")?.[1];
+      if (!name2 || type.target?.hasRestElement) fail3(node, `${where} is a tuple (${text()}) the program cannot hold`);
+      const described = elements.map((element, index) => describe(element, node, `element ${index} of ${where}`, false));
+      const fields2 = env.recordFields(name2);
+      described.forEach((element, index) => {
+        if (fields2[index]?.type !== element.scalar) {
+          fail3(node, `${where}: element ${index} is ${element.scalar} at the boundary but ${fields2[index]?.type} in the program`);
+        }
+      });
+      return addType({ t: "tuple", name: name2, elements: described.map((element) => element.index) }, compiled);
+    }
     if (type.flags & F2.Object && type.getCallSignatures().length && !type.getConstructSignatures().length && !checker.getPropertiesOfType(type).length) {
       if (!callback) fail3(node, `${where} is a function (${text()}); only Rust functions passed as arguments can cross the interop boundary`);
       const signatures = type.getCallSignatures();
@@ -8399,8 +8523,8 @@ function createInterop(names, env) {
       const [signature2] = signatures;
       const params = signature2.parameters.map((param, position) => {
         const declaration = param.valueDeclaration;
-        if (declaration && typescript_default.isParameter(declaration) && (declaration.dotDotDotToken || declaration.questionToken)) {
-          fail3(node, `${where} has an optional or rest parameter; callbacks need plain parameters`);
+        if (declaration && typescript_default.isParameter(declaration) && declaration.dotDotDotToken) {
+          fail3(node, `${where} has a rest parameter; callbacks need plain or optional parameters`);
         }
         const described = describe(checker.getTypeOfSymbol(param), node, `parameter ${position + 1} of ${where}`, false);
         if (described.scalar === "void") fail3(node, `${where} has a void parameter`);
@@ -8414,10 +8538,17 @@ function createInterop(names, env) {
       );
     }
     if (isHandleType(type)) return handle([type], node);
+    const record = env.valueType(type);
+    const dict = /^dict<(.*)>$/u.exec(record ?? "");
+    if (dict) {
+      const [info] = checker.getIndexInfosOfType(type);
+      const value = info ? describe(info.type, node, `a value of ${where}`, false) : describeScalar(dict[1], node, where);
+      if (value.scalar !== dict[1]) fail3(node, `${where}: its values are ${value.scalar} at the boundary but ${dict[1]} in the program`);
+      return addType({ t: "dict", of: value.index }, record);
+    }
     if (type.flags & F2.Object && type.symbol?.declarations?.some((declaration) => env.isDefaultLibrary(declaration.getSourceFile()))) {
       fail3(node, `${where} is typed ${text()}, a built-in object that cannot cross the interop boundary`);
     }
-    const record = env.valueType(type);
     const name = /^record<(.*)>$/u.exec(record ?? "")?.[1];
     if (!name) fail3(node, `${where} is typed ${text()}, which cannot cross the interop boundary (only numbers, strings, booleans, null, undefined, arrays, plain records and objects of the package can)`);
     const fields = env.recordFields(name).map((field) => {
@@ -8431,6 +8562,21 @@ function createInterop(names, env) {
     });
     return addType({ t: "record", name, fields }, record);
   }
+  function union2(parts, node, where, text) {
+    const compiled = env.valueType(checker.getUnionType(parts));
+    const members = /^union<(.*)>$/u.exec(compiled ?? "")?.[1];
+    if (!members) fail3(node, `${where} is typed ${text()}: a union the interop boundary cannot tell apart at run time`);
+    const order = splitTop2(members);
+    const described = /* @__PURE__ */ new Map();
+    for (const part of parts) {
+      const value = describe(part, node, where, false);
+      described.set(value.scalar, value);
+    }
+    if (order.some((member) => !described.has(member)) || described.size !== order.length) {
+      fail3(node, `${where} is typed ${text()}: a union the interop boundary cannot tell apart at run time`);
+    }
+    return addType({ t: "union", members: order.map((member) => described.get(member).index) }, compiled);
+  }
   function handle(parts, node) {
     const names2 = [...new Set(parts.map((part) => checker.typeToString(part)))];
     const symbols = new Set(parts.map((part) => part.symbol));
@@ -8441,43 +8587,89 @@ function createInterop(names, env) {
   function snake(text) {
     return text.replace(/([a-z0-9])([A-Z])/gu, "$1_$2").replace(/[^A-Za-z0-9]+/gu, "_").toLowerCase().replace(/^_+|_+$/gu, "");
   }
-  function operation({ entry, kind, path, member = "", receiver, params, result, label }) {
-    const key = JSON.stringify([entry, kind, path, member, receiver, params, result]);
+  function operation({ entry, kind, path, member = "", receiver, params, result, label, spread }) {
+    const key = JSON.stringify([entry, kind, path, member, receiver, params, result, spread]);
     if (functionIndex.has(key)) return functionIndex.get(key);
     const base = snake([kind, ...path, member].filter(Boolean).join("_")).slice(0, 40);
     const name = `op${functions.length}_${base}`.replace(/_+$/u, "");
-    functions.push({ name, entry, kind, path, member, receiver, params, result, label });
+    functions.push({ name, entry, kind, path, member, receiver, params, result, label, ...spread === void 0 ? {} : { spread } });
     functionIndex.set(key, name);
     return name;
   }
   function callArguments(node, signature2, locals, label) {
     const args = node.arguments ?? [];
-    if (args.some(typescript_default.isSpreadElement)) fail3(node, "spread arguments to an interop function are unsupported");
     const declarations2 = signature2.declaration?.parameters ?? [];
-    if (declarations2.some((param) => param.dotDotDotToken) && args.length >= declarations2.length) {
-      fail3(node, "rest parameters across the interop boundary are unsupported");
+    const restAt = declarations2.findIndex((param) => param.dotDotDotToken);
+    const spreads = args.filter(typescript_default.isSpreadElement);
+    if (spreads.length > 1 || spreads.length && (!typescript_default.isSpreadElement(args.at(-1)) || restAt < 0 || args.length - 1 < restAt)) {
+      fail3(spreads[0] ?? node, "only one spread argument, last and for the rest parameter, can be passed to an interop function");
     }
     const params = [];
     const values = [];
+    let spread;
     for (const [position, arg] of args.entries()) {
-      const param = signature2.parameters[position];
+      const where = `parameter ${position + 1} of ${label}`;
+      if (typescript_default.isSpreadElement(arg)) {
+        const declared2 = checker.getTypeOfSymbol(signature2.parameters[restAt]);
+        const value2 = env.expression(arg.expression, locals);
+        const described2 = boundaryOf(declared2, checker.getTypeAtLocation(arg.expression), value2, arg, where);
+        if (!described2.scalar.startsWith("array<")) fail3(arg, `the spread argument of ${label} must be an array`);
+        spread = position;
+        params.push(described2.index);
+        values.push(env.coerce(value2, described2.scalar, arg));
+        continue;
+      }
+      const rest = restAt >= 0 && position >= restAt;
+      const param = signature2.parameters[rest ? restAt : position];
       if (!param) fail3(arg, "too many arguments for the interop function");
       let declared = checker.getTypeOfSymbol(param);
+      if (rest) {
+        declared = checker.isArrayType(declared) ? checker.getTypeArguments(declared)[0] : checker.getIndexTypeOfType(declared, typescript_default.IndexKind.Number) ?? fail3(arg, `the rest parameter of ${label} is not an array`);
+      }
       const actual = checker.getTypeAtLocation(arg);
-      if (!(actual.flags & (F2.Null | F2.Undefined | F2.Void | F2.Any | F2.Unknown)) && !(actual.isUnion() && actual.types.some((part) => part.flags & (F2.Null | F2.Undefined)))) {
+      if (!(actual.flags & (F2.Null | F2.Undefined | F2.Void | F2.Any | F2.Unknown)) && !isDynamic(declared) && !(actual.isUnion() && actual.types.some((part) => part.flags & (F2.Null | F2.Undefined)))) {
         declared = checker.getNonNullableType(declared);
       }
-      const described = describe(declared, arg, `parameter ${position + 1} of ${label}`, true);
+      const bare = env.stripParens(arg);
+      const asyncArrow = (typescript_default.isArrowFunction(bare) || typescript_default.isFunctionExpression(bare)) && bare.modifiers?.some((modifier) => modifier.kind === K7.AsyncKeyword);
+      const declaredCallback = asyncArrow && describe(declared, arg, where, true);
+      const value = asyncArrow ? env.asyncClosure(bare, locals, declaredCallback.scalar) : env.expression(arg, locals);
+      const described = declaredCallback || boundaryOf(declared, actual, value, arg, where);
       if (described.scalar === "void") fail3(arg, `parameter ${position + 1} of ${label} is void`);
-      const value = env.expression(arg, locals);
-      if (described.scalar.startsWith("fn<") && value.type !== described.scalar) {
-        fail3(arg, `this function does not match the callback type of ${label} (${value.type} given, ${described.scalar} declared)`);
+      if (described.scalar.startsWith("fn<")) {
+        if (value.type !== described.scalar) {
+          fail3(arg, `this function does not match the callback type of ${label} (${value.type} given, ${described.scalar} declared)`);
+        }
+        const type = "func<" + described.scalar.slice(3);
+        const owned = attempt(() => env.ownedFunction(value, type, arg));
+        if (owned) {
+          const { params: inner, result } = types[described.index];
+          params.push(addType({ t: "func", params: inner, result }, type).index);
+          values.push(owned);
+          continue;
+        }
       }
       params.push(described.index);
       values.push(env.coerce(value, described.scalar, arg));
     }
     env.checkClosureArguments(node, values.map((ir2) => ({ ir: ir2 })), locals);
-    return { params, values };
+    return { params, values, spread };
+  }
+  function isDynamic(type) {
+    if (type.flags & (F2.Any | F2.Unknown | F2.NonPrimitive)) return true;
+    const parts = type.isUnion() ? type.types.filter((part) => !(part.flags & (F2.Null | F2.Undefined))) : [type];
+    return parts.length === 1 && parts[0] !== type ? isDynamic(parts[0]) : Boolean(type.flags & F2.Object) && !checker.getPropertiesOfType(type).length && !type.getCallSignatures().length && !type.getConstructSignatures().length && !checker.getIndexInfosOfType(type).length;
+  }
+  function boundaryOf(declared, actual, value, node, where) {
+    if (!isDynamic(declared)) {
+      const described = declared.isUnion() ? attempt(() => describe(declared, node, where, true)) : describe(declared, node, where, true);
+      const record = described?.scalar === "jsobject" && value.type.startsWith("record<") && !(declared.symbol?.flags & typescript_default.SymbolFlags.Class);
+      if (described && !record) return described;
+    }
+    if (value.type.startsWith("fn<") || value.type.startsWith("func<")) {
+      fail3(node, `${where} is typed ${checker.typeToString(declared)}; a function passed for it needs a declared function type`);
+    }
+    return attempt(() => describe(actual, node, where, false)) ?? describeScalar(value.type, node, where);
   }
   function resolvedSignature(node, label) {
     const signature2 = checker.getResolvedSignature(node);
@@ -8520,9 +8712,9 @@ function createInterop(names, env) {
       if (!target) return void 0;
       const label = `new ${target.label}.${target.path.join(".")}`;
       const signature2 = resolvedSignature(node, label);
-      const { params, values } = callArguments(node, signature2, locals, label);
+      const { params, values, spread } = callArguments(node, signature2, locals, label);
       const result = describe(checker.getTypeAtLocation(node), node, `the result of ${label}`);
-      const name = operation({ entry: target.entry, kind: "new", path: target.path, receiver: false, params, result: result.index, label });
+      const name = operation({ entry: target.entry, kind: "new", path: target.path, receiver: false, params, result: result.index, label, spread });
       return { type: result.scalar, ir: js(name, null, values) };
     }
     if (typescript_default.isCallExpression(node) && !env.q(node)) {
@@ -8532,9 +8724,9 @@ function createInterop(names, env) {
         if (target.namespace) fail3(node, "a namespace import is not callable");
         const label = `${target.label}.${target.path.join(".")}`;
         const signature2 = resolvedSignature(node, label);
-        const { params, values } = callArguments(node, signature2, locals, label);
+        const { params, values, spread } = callArguments(node, signature2, locals, label);
         const result = describe(checker.getReturnTypeOfSignature(signature2), node, `the result of ${label}`);
-        const name = operation({ entry: target.entry, kind: "call", path: target.path, receiver: false, params, result: result.index, label });
+        const name = operation({ entry: target.entry, kind: "call", path: target.path, receiver: false, params, result: result.index, label, spread });
         return { type: result.scalar, ir: js(name, null, values) };
       }
       if (typescript_default.isPropertyAccessExpression(callee) && !env.q(callee)) {
@@ -8545,7 +8737,7 @@ function createInterop(names, env) {
         const label = receiver.entity ? `${receiver.entity.label}.${[...receiver.entity.path, member].join(".")}` : memberLabel(type, member);
         const signature2 = resolvedSignature(node, label);
         const lowered = lowerReceiver(receiver, callee.expression, locals);
-        const { params, values } = callArguments(node, signature2, locals, label);
+        const { params, values, spread } = callArguments(node, signature2, locals, label);
         const result = describe(checker.getReturnTypeOfSignature(signature2), node, `the result of ${label}`);
         const name = operation({
           entry: receiver.entity?.entry ?? entryOfType(type),
@@ -8555,7 +8747,8 @@ function createInterop(names, env) {
           receiver: lowered.receiver,
           params,
           result: result.index,
-          label
+          label,
+          spread
         });
         return { type: result.scalar, ir: js(name, lowered.value, values) };
       }
@@ -12212,7 +12405,9 @@ function analyzeSource(source, program, project, { allowPackages = [], compilePa
     stripParens: (node) => stripParens2(node),
     q: (node) => q(node),
     checkClosureArguments: (node, args, locals) => checkClosureArguments(node, args, locals),
-    recordFields: (name) => recordList.find((record) => record.name === name).fields
+    recordFields: (name) => recordList.find((record) => record.name === name).fields,
+    ownedFunction: (value, type, node) => ownedFunction(value, type, node),
+    asyncClosure: (node, locals, type) => closureExpression(node, locals, type, true)
   });
   const host = createHost({
     checker,
@@ -12224,6 +12419,7 @@ function analyzeSource(source, program, project, { allowPackages = [], compilePa
     isPure: (node) => isPure(node),
     insideCaughtBlock: (node) => insideCaughtBlock(node),
     staticDecoder: (node) => staticDecoder(node),
+    staticDecoderFacts: (node) => decoderFacts.get(staticDecoder(node)),
     shorthandValue: (property2, locals) => {
       const local = locals.get(checker.getShorthandAssignmentValueSymbol(property2));
       if (!local) fail2(property2, "a shorthand property of a host API argument must name a local");
@@ -12277,6 +12473,7 @@ function analyzeSource(source, program, project, { allowPackages = [], compilePa
   const NO_CHANGES = /* @__PURE__ */ new Set();
   const changingParams = /* @__PURE__ */ new Set();
   const decoders = keyed();
+  const decoderFacts = /* @__PURE__ */ new WeakMap();
   const topLevelCode = [];
   const encoders = /* @__PURE__ */ new Set();
   const classBySymbol = keyed();
@@ -12994,9 +13191,15 @@ function analyzeSource(source, program, project, { allowPackages = [], compilePa
       if (typescript_default.isIdentifier(child) && child.pos > node.pos && referenced2 === symbol) later = true;
       else typescript_default.forEachChild(child, scan);
     })(currentFunction);
-    if (later) fail2(node, "an array stored in a value cannot be used afterwards (JavaScript would share it)");
+    const copies = () => value.type === "typed<u8>" && byteAliases().copyExact(node);
+    const copy = () => ({ type: "typed<u8>", ir: { kind: "typednew", type: "typed<u8>", source: coerce(value, "bytes", node) } });
+    if (later) {
+      if (copies()) return copy();
+      fail2(node, "an array stored in a value cannot be used afterwards (JavaScript would share it)");
+    }
     for (let parent = node.parent; parent && parent !== currentFunction; parent = parent.parent) {
       if (typescript_default.isIterationStatement(parent, false) && !(declaration.pos >= parent.pos && declaration.end <= parent.end)) {
+        if (copies()) return copy();
         fail2(node, "an array declared outside a loop cannot be stored in a value inside it");
       }
     }
@@ -15539,7 +15742,33 @@ function analyzeSource(source, program, project, { allowPackages = [], compilePa
         const callback = lowerCallback(node.arguments[1], locals, { element: "f64", result: elementOf(type2), skipElement: true });
         return { type: type2, ir: { kind: "arraycallback", op: "map", input: { kind: "arrayrange", length: length.ir }, callback } };
       }
-      if (node.arguments.length !== 1) fail2(node, "Array.from with a mapping function is unsupported");
+      if (node.arguments.length === 2 && !node.arguments.some(typescript_default.isSpreadElement)) {
+        const sourceNode = stripParens2(node.arguments[0]);
+        const collectionCall = typescript_default.isCallExpression(sourceNode) && typescript_default.isPropertyAccessExpression(sourceNode.expression) && ["keys", "values"].includes(sourceNode.expression.name.text) && collectionType(sourceNode.expression.expression);
+        const sourceType = collectionCall ? collectionCall : valueType(typeAt(node.arguments[0]));
+        if (classOf(sourceType) || yieldedOf(sourceType)) fail2(node.arguments[0], "Array.from of an iterator with a mapping function is unsupported");
+        const part2 = iterableArray(node.arguments[0], locals);
+        if (!elementOf(sourceType) && sourceType !== "text") {
+          let root2 = stripParens2(node.arguments[0]);
+          while (typescript_default.isCallExpression(root2) && typescript_default.isPropertyAccessExpression(root2.expression)) root2 = stripParens2(root2.expression.expression);
+          while (typescript_default.isPropertyAccessExpression(root2) || typescript_default.isElementAccessExpression(root2)) root2 = stripParens2(root2.expression);
+          const symbol = typescript_default.isIdentifier(root2) && checker.getSymbolAtLocation(root2);
+          if (!symbol) fail2(node.arguments[0], "Array.from with a mapping function needs its source held by a name");
+          (function scan(child) {
+            if (typescript_default.isIdentifier(child) && checker.getSymbolAtLocation(child) === symbol) {
+              fail2(child, "an Array.from mapping function cannot use the collection it reads");
+            }
+            typescript_default.forEachChild(child, scan);
+          })(node.arguments[1]);
+        }
+        const type2 = valueType(checker.getTypeAtLocation(node));
+        if (!elementOf(type2)) fail2(node, "unsupported result type: " + typeName(checker.getTypeAtLocation(node)));
+        const element = elementOf(part2.type);
+        if (!element) fail2(node.arguments[0], "Array.from needs an iterable of supported values");
+        const callback = lowerCallback(node.arguments[1], locals, { element, result: elementOf(type2) });
+        return { type: type2, ir: { kind: "arraycallback", op: "map", input: part2.ir, callback } };
+      }
+      if (node.arguments.length !== 1) fail2(node, "Array.from takes an iterable and an optional mapping function (no thisArg)");
       const part = iterableArray(node.arguments[0], locals);
       return { type: part.type, ir: { kind: "arrayconcat", type: part.type, parts: [part.ir] } };
     }
@@ -16053,7 +16282,7 @@ function analyzeSource(source, program, project, { allowPackages = [], compilePa
       const value = valueType(checker.getTypeOfSymbol(param));
       if (!value || value === "void" || hasFn(value)) return void 0;
       if (declaration && typescript_default.isParameter(declaration) && declaration.questionToken && !definedOf(value)) return void 0;
-      params.push(slots?.has(index) && isCollection(value) ? `mut<${value === "bytes" ? "typed<u8>" : value}>` : value);
+      params.push(slots?.has(index) && (isCollection(value) || value === "bytes") ? `mut<${value === "bytes" ? "typed<u8>" : value}>` : value);
     }
     const returned2 = checker.getReturnTypeOfSignature(signature2);
     const result = returned2.flags & typescript_default.TypeFlags.Void ? "void" : ownedType(returned2);
@@ -16388,7 +16617,7 @@ function analyzeSource(source, program, project, { allowPackages = [], compilePa
     const thisParameter = fnNode.parameters.find((param) => typescript_default.isIdentifier(param.name) && param.name.text === "this");
     if (thisParameter) fail2(thisParameter, "`this` is unsupported");
   }
-  function closureExpression(fnNode, locals, expected) {
+  function closureExpression(fnNode, locals, expected, allowAsync = false) {
     rejectThis(fnNode);
     let type = expected;
     if (!type) {
@@ -16399,7 +16628,8 @@ function analyzeSource(source, program, project, { allowPackages = [], compilePa
     }
     const signature2 = fnOf(type);
     if (!signature2) fail2(fnNode, "unsupported function type: " + typeName(checker.getTypeAtLocation(fnNode)));
-    if (fnNode.modifiers?.some((modifier) => modifier.kind === K12.AsyncKeyword) && !fnNode.asteriskToken) {
+    const async = promises.isAsync(fnNode);
+    if (async && !fnNode.asteriskToken && !(allowAsync && promisedOf(signature2.result))) {
       fail2(fnNode, "async function values are unsupported (async arrows are supported as callbacks)");
     }
     if (fnNode.typeParameters?.length) fail2(fnNode, "generic closures are unsupported");
@@ -16408,11 +16638,21 @@ function analyzeSource(source, program, project, { allowPackages = [], compilePa
     if (fnNode.parameters.length > signature2.params.length) {
       fail2(fnNode.parameters[signature2.params.length], "closure takes more parameters than its function type");
     }
-    if (signature2.params.some((param) => param.startsWith("mut<"))) {
+    const lends = typescript_default.isFunctionDeclaration(fnNode) && closureKind(fnNode) !== "owned";
+    if (!lends && signature2.params.some((param) => param.startsWith("mut<"))) {
       fail2(fnNode, "a closure for a function type whose functions change a parameter is unsupported; use a module function");
     }
     const scope = new Map(locals);
     const params = signature2.params.map((paramType, index) => {
+      if (paramType.startsWith("mut<")) {
+        const param2 = fnNode.parameters[index];
+        if (!param2 || !typescript_default.isIdentifier(param2.name) || param2.initializer || param2.dotDotDotToken || param2.questionToken) {
+          fail2(param2 ?? fnNode, "a parameter a nested function changes must be a plain name");
+        }
+        const binding2 = bindLocal(param2.name, { type: paramType.slice(4, -1), mutable: false, parameter: true, changes: true }, scope);
+        changingParams.add(checker.getSymbolAtLocation(param2.name));
+        return { name: binding2.name };
+      }
       const param = fnNode.parameters[index];
       if (!param) return { name: "__tsr_arg" + index };
       if (!typescript_default.isIdentifier(param.name) || param.initializer || param.dotDotDotToken || param.questionToken && !definedOf(paramType)) {
@@ -16434,6 +16674,8 @@ function analyzeSource(source, program, project, { allowPackages = [], compilePa
       if (fnNode.asteriskToken) {
         generators.checkCaptures(fnNode, locals);
         body = [{ kind: "return", value: { ...generators.body(fnNode, scope, result), owns: false } }];
+      } else if (async) {
+        body = promises.asyncCallback(fnNode, scope, locals, result);
       } else if (typescript_default.isBlock(fnNode.body)) {
         body = lowerList(fnNode.body.statements, scope, result);
         if (result === "void" && body.at(-1)?.kind === "return") body.pop();
@@ -16477,7 +16719,9 @@ function analyzeSource(source, program, project, { allowPackages = [], compilePa
     const captures = closureInfo.get(fnNode);
     let end = fnNode.end;
     for (const reference of references) {
-      end = Math.max(end, reference.end);
+      let use = reference;
+      while (typescript_default.isParenthesizedExpression(use.parent) || typescript_default.isNonNullExpression(use.parent)) use = use.parent;
+      end = Math.max(end, typescript_default.isCallExpression(use.parent) && use.parent.expression === use ? use.parent.end : reference.end);
       for (let parent = reference.parent; parent && parent !== currentFunction; parent = parent.parent) {
         if (typescript_default.isIterationStatement(parent, false) && !(fnNode.pos >= parent.pos && fnNode.end <= parent.end)) {
           end = Math.max(end, parent.end);
@@ -17327,6 +17571,21 @@ function analyzeSource(source, program, project, { allowPackages = [], compilePa
     const buffer = checker.getSymbolAtLocation(init.arguments[0])?.valueDeclaration;
     return buffer && (typescript_default.isParameter(buffer) || typescript_default.isVariableDeclaration(buffer) && typescript_default.getCombinedNodeFlags(buffer) & typescript_default.NodeFlags.Const) ? init.arguments[0] : void 0;
   }
+  function assignedAfter(symbol, node) {
+    const loops = [];
+    for (let parent = node.parent; parent && parent !== currentFunction; parent = parent.parent) {
+      if (typescript_default.isIterationStatement(parent, false)) loops.push(parent);
+    }
+    let found = false;
+    (function scan(child) {
+      if (found) return;
+      if (typescript_default.isBinaryExpression(child) && typescript_default.isAssignmentOperator(child.operatorToken.kind) && typescript_default.isIdentifier(stripParens2(child.left)) && checker.getSymbolAtLocation(stripParens2(child.left)) === symbol && (child.pos >= node.end || loops.some((loop) => child.pos >= loop.pos && child.end <= loop.end))) {
+        found = true;
+      }
+      typescript_default.forEachChild(child, scan);
+    })(currentFunction);
+    return found;
+  }
   function changedAfter(symbol, position) {
     let found = false;
     (function scan(node) {
@@ -17381,8 +17640,9 @@ function analyzeSource(source, program, project, { allowPackages = [], compilePa
         if (key === "ignoreBOM") keepBom = enabled;
       }
     }
-    if (encoding === "single") return { single: resolved.single, fatal };
-    return { encoding, keep_bom: keepBom, fatal };
+    const config = encoding === "single" ? { single: resolved.single, fatal } : { encoding, keep_bom: keepBom, fatal };
+    decoderFacts.set(config, { encoding: resolved.utf ?? resolved.name, fatal, ignoreBOM: keepBom });
+    return config;
   }
   function tuplePattern(pattern, expr, mutable, locals) {
     const fields = tupleOf(expr.type);
@@ -17648,7 +17908,7 @@ function analyzeSource(source, program, project, { allowPackages = [], compilePa
           Object.values(ir2).forEach(scan);
         })(expr.ir);
         for (const [symbol, local2] of locals) {
-          if (typeof symbol !== "symbol" && viewed.has(local2.name) && (changedAfter(symbol, decl.end) || local2.reassignable)) {
+          if (typeof symbol !== "symbol" && viewed.has(local2.name) && (changedAfter(symbol, decl.end) || local2.reassignable && assignedAfter(symbol, decl))) {
             fail2(decl, "a view of a typed array that changes later would show the change in JavaScript; copy it with slice()");
           }
         }
@@ -18697,7 +18957,18 @@ function analyzeSource(source, program, project, { allowPackages = [], compilePa
       ...info.methods.flatMap((member) => member.kind === "method" ? [member.decl] : [member.get, member.set])
     ]).filter((decl) => decl?.body);
     implementations.push(...classImplementations.map((implementation) => ({ implementation })));
+    const nested = [];
+    for (const { implementation } of [...implementations]) {
+      (function find(node) {
+        if (node !== implementation && typescript_default.isFunctionDeclaration(node) && node.name && node.body && !node.asteriskToken && !node.modifiers?.some((modifier) => modifier.kind === K12.AsyncKeyword)) {
+          nested.push({ implementation: node });
+        }
+        typescript_default.forEachChild(node, find);
+      })(implementation);
+    }
+    implementations.push(...nested);
     for (const { implementation } of implementations) mutatedParams.set(implementation, /* @__PURE__ */ new Set());
+    for (const { implementation } of nested) mutSlots.set(implementation, mutatedParams.get(implementation));
     let changed = true;
     while (changed) {
       changed = false;
@@ -20782,7 +21053,8 @@ function analyzeSource(source, program, project, { allowPackages = [], compilePa
         });
         return;
       }
-      if (!local || isCollection(local.type) || hasFn(local.type)) return;
+      const ownedBytes2 = local?.type === "typed<u8>" && !local.changes;
+      if (!local || isCollection(local.type) && !ownedBytes2 || hasFn(local.type)) return;
       let assigned = false;
       (function scan(node) {
         if (typescript_default.isBinaryExpression(node) && typescript_default.isAssignmentOperator(node.operatorToken.kind) && typescript_default.isIdentifier(stripParens2(node.left)) && checker.getSymbolAtLocation(stripParens2(node.left)) === symbol) assigned = true;
@@ -20791,10 +21063,17 @@ function analyzeSource(source, program, project, { allowPackages = [], compilePa
       })(implementation.body);
       if (!assigned) return;
       local.mutable = true;
+      if (ownedBytes2) local.reassignable = true;
       delete local.parameter;
       const entry = params[index + (fn.thisType ? 1 : 0)];
       entry.name = `__tsr_in_${local.name}`;
-      rebound.push({ kind: "let", name: local.name, type: local.type, mutable: true, value: { kind: "variable", name: entry.name } });
+      rebound.push({
+        kind: "let",
+        name: local.name,
+        type: local.type,
+        mutable: true,
+        value: ownedBytes2 ? { kind: "typednew", type: "typed<u8>", source: { kind: "variable", name: entry.name } } : { kind: "variable", name: entry.name }
+      });
     });
     const body = implementation.body;
     if (implementation.asteriskToken) {
@@ -21055,7 +21334,7 @@ function analyzeSource(source, program, project, { allowPackages = [], compilePa
     fields: info.fields.map((field) => ({ name: field.ir, type: field.type }))
   }));
   const interopIr = interop.ir();
-  const reachable = new Set(named(JSON.stringify(emitted) + JSON.stringify(classIr) + (interopIr ? interopIr.types.filter((type) => type.t === "record").map((type) => `record<${type.name}>`).join() : "")));
+  const reachable = new Set(named(JSON.stringify(emitted) + JSON.stringify(classIr) + (interopIr ? interopIr.types.filter((type) => type.t === "record" || type.t === "tuple").map((type) => `record<${type.name}>`).join() : "")));
   for (const name of reachable) {
     for (const field of recordList.find((record) => record.name === name).fields) {
       for (const inner of named(field.type)) reachable.add(inner);
