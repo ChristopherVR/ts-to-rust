@@ -63,12 +63,12 @@ Each example is a small TypeScript program with its generated Rust and a crate t
 
 | Example | Shows |
 |---|---|
-| [text-stats](examples/text-stats/) | String processing over UTF-16 text |
-| [checksums](examples/checksums/) | Integer operators and typed arrays |
-| [inventory](examples/inventory/) | Classes, records and collections |
-| [async-pipeline](examples/async-pipeline/) | `async`/`await`, promises and Node's job order |
-| [xml-build](examples/xml-build/) | `@xmldom/xmldom` compiled from source |
-| [parallel](examples/parallel/) | Using generated code from several Rust threads |
+| [text-stats](examples/text-stats/) | Word statistics: a class holding a `Map`, `matchAll`, regex `split`, sorting with a comparator |
+| [checksums](examples/checksums/) | CRC-32, Adler-32 and base64 over `Uint8Array`, with a Node comparison benchmark |
+| [inventory](examples/inventory/) | Abstract classes, `Error` subclasses as `Result`, UTC dates, records and a `Map` of instances |
+| [async-pipeline](examples/async-pipeline/) | `Promise.all`/`race`, timers, microtasks and `try`/`finally` across `await`, in Node's exact order |
+| [xml-build](examples/xml-build/) | OOXML parts built with `@xmldom/xmldom` compiled from its own source, byte-identical to Node |
+| [parallel](examples/parallel/) | A Mandelbrot renderer on every core: about 6-11x faster than single-threaded Node on 16 threads |
 
 ## Status
 

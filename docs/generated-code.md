@@ -95,4 +95,4 @@ The output is byte-identical for the same input on any machine: UTF-8, LF line e
 
 ## Performance
 
-Native performance depends on the workload and has not been benchmarked yet.
+Native performance depends on the workload. The [examples](examples.md#performance) include two benchmarks against Node: floating-point code runs at V8's speed on one thread and scales across cores, while tight integer loops are currently slower than V8.

@@ -48,6 +48,7 @@ ts-to-rust is in early development. It supports a growing, explicitly documented
 | I want to... | Read |
 |---|---|
 | Install the compiler and convert a first file | [Getting started](getting-started.md) |
+| See complete programs converted and running next to Node | [Examples](examples.md) |
 | Understand the pipeline and how values map to Rust | [How it works](how-it-works.md) |
 | Check whether a construct is supported | [Language support](language/index.md) |
 | Compile code that imports packages | [Modules and packages](modules/index.md) |

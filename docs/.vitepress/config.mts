@@ -39,7 +39,7 @@ export default defineConfig({
         items: [
           { text: 'Getting started', link: '/getting-started' },
           { text: 'How it works', link: '/how-it-works' },
-          // { text: 'Examples', link: '/examples' },
+          { text: 'Examples', link: '/examples' },
         ],
       },
       {

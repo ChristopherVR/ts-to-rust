@@ -56,15 +56,21 @@ pub fn render_row(view: &View, row: f64) -> Vec<u8>;
 The host hands rows out to worker threads:
 
 ```rust
-thread::scope(|scope| {
-    for _ in 0..threads {
-        scope.spawn(|| loop {
-            let row = next.fetch_add(1, Ordering::Relaxed);
-            if row >= height { break; }
-            done.push((row, mandelbrot::render_row(view, row as f64)));
-        });
-    }
-});
+let workers: Vec<_> = (0..threads)
+    .map(|_| {
+        scope.spawn(|| {
+            // Each worker takes the next unrendered row until none are left.
+            let mut done = Vec::new();
+            loop {
+                let row = next.fetch_add(1, Ordering::Relaxed);
+                if row >= height {
+                    return done;
+                }
+                done.push((row, mandelbrot::render_row(view, row as f64)));
+            }
+        })
+    })
+    .collect();
 ```
 
 ## Output
