@@ -294,14 +294,15 @@ pub mod __tsr_gen {
         }
     }
 
-    impl<T: Send + 'static> Gen<T> {
-        /// An iterator over a copy of an array's elements.
-        pub fn from_vec(items: Vec<T>) -> Self {
+    impl<T: Send + 'static, R: Default + Send + 'static, N: Default + Send + 'static> Gen<T, R, N> {
+        /// An array iterator's values as an iterator typed to return `R` and be sent `N`
+        /// (which it ignores; an async-from-sync iterator over an array in `yield*`).
+        pub fn from_items(items: Vec<T>) -> Self {
             Self::new(|co| async move {
                 for item in items {
                     match co.suspend(item).await {
-                        Resume::Next(()) => {}
-                        Resume::Return(()) => break,
+                        Resume::Next(_) => {}
+                        Resume::Return(value) => return Ok(value),
                         // An array iterator has no `throw()` (`yield*` over one fails so).
                         Resume::Throw(_) => {
                             return Err(Error::new(
@@ -313,8 +314,15 @@ pub mod __tsr_gen {
                         }
                     }
                 }
-                Ok(())
+                Ok(R::default())
             })
+        }
+    }
+
+    impl<T: Send + 'static> Gen<T> {
+        /// An iterator over a copy of an array's elements.
+        pub fn from_vec(items: Vec<T>) -> Self {
+            Self::from_items(items)
         }
     }
 }

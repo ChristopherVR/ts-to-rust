@@ -386,7 +386,8 @@ export async function unhandled(): Promise<string> {
 test('async generators and for await match Node', async t => {
   const source = readFileSync(new URL('./fixtures/async-generators.ts', import.meta.url), 'utf8');
   await compare(t, source, ['forAwaitGenerator', 'forAwaitBreak', 'forAwaitArrays', 'manualAsyncNext', 'awaitInside',
-    'errorsPropagate', 'rejectedElement', 'syncIteratorOfPromises', 'sendAndReturn', 'returnBeforeStart', 'localAsyncGenerators', 'delegation', 'delegatedReturn', 'delegatedForAwait', 'throwInLoopBody']);
+    'errorsPropagate', 'rejectedElement', 'syncIteratorOfPromises', 'sendAndReturn', 'returnBeforeStart', 'localAsyncGenerators', 'delegation', 'delegatedReturn', 'delegatedForAwait', 'throwInLoopBody', 'syncDelegation', 'syncDelegationThrow',
+    'forAwaitReturningGenerator']);
 });
 
 test('unsupported async forms fail closed', t => {
@@ -396,8 +397,6 @@ test('unsupported async forms fail closed', t => {
   for await (const x of xs) { total += x; xs.push(x); }
   return total;
 }`, /for await over an array keeps a copy of xs, which changes later/u);
-  rejects(t, `async function* h(): AsyncGenerator<number> { yield* [1, 2]; }
-export async function f(): Promise<number> { let n = 0; for await (const x of h()) n += x; return n; }`, /yield\* of a sync iterable in an async generator is unsupported/u);
   rejects(t, `export async function f(): Promise<number> {
   const response = await fetch('https://example.com');
   return response.status;

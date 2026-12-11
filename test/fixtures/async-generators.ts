@@ -301,3 +301,69 @@ export async function throwInLoopBody(): Promise<string> {
   }
   return log.lines.join('|');
 }
+
+function* sync(log: Log): Generator<number, string> {
+  try {
+    yield 1;
+    yield 2;
+    return 'sync done';
+  } finally {
+    log.write('sync finally');
+  }
+}
+
+function* promising(): Generator<Promise<number>, string> {
+  yield Promise.resolve(7);
+  yield Promise.resolve(8);
+  return 'promising';
+}
+
+async function* overSync(log: Log, items: number[]): AsyncGenerator<number, string> {
+  try {
+    yield* items;
+    yield* [Promise.resolve(5), Promise.resolve(6)];
+    yield* promising();
+    const r = yield* sync(log);
+    log.write('returned ' + r);
+    return r;
+  } catch (e) {
+    log.write('caught ' + (e as Error).message);
+    return 'caught';
+  }
+}
+
+export async function syncDelegation(): Promise<string> {
+  const log = new Log();
+  tick(log, 'other', 30);
+  for await (const x of overSync(log, [3, 4])) log.write('got ' + x);
+  return log.lines.join('|');
+}
+
+export async function syncDelegationThrow(): Promise<string> {
+  const log = new Log();
+  tick(log, 'other', 45);
+  const a = overSync(log, [3, 4]);
+  await a.next();
+  const r = await a.throw(new Error('into array'));
+  log.write('a ' + (r.done ? 'done ' + r.value : 'value ' + r.value));
+  const b = overSync(log, []);
+  for (let i = 0; i < 4; i++) await b.next();
+  const s = await b.throw(new Error('into generator'));
+  log.write('b ' + (s.done ? 'done ' + s.value : 'value ' + s.value));
+  const c = overSync(log, []);
+  for (let i = 0; i < 5; i++) await c.next();
+  const t = await c.return('stop');
+  log.write('c ' + (t.done ? 'done ' + t.value : 'value ' + t.value));
+  const d = overSync(log, [1]);
+  await d.next();
+  const u = await d.return('array stop');
+  log.write('d ' + (u.done ? 'done ' + u.value : 'value ' + u.value));
+  return log.lines.join('|');
+}
+
+export async function forAwaitReturningGenerator(): Promise<string> {
+  const log = new Log();
+  tick(log, 'other', 10);
+  for await (const x of sync(log)) log.write('got ' + x);
+  return log.lines.join('|');
+}

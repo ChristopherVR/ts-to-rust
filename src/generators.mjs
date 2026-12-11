@@ -232,11 +232,15 @@ export function createGeneratorLowering(ctx) {
   function delegated(node, locals) {
     const { yields, returns, sent, async } = bodyType(node);
     const input = ctx.owned(ctx.expression(node.expression, locals), node.expression);
-    if (ctx.elementOf(input.type) === yields && !async) return input;
-    const inner = generatorParts(input.type);
-    // In an async generator, of async iterators only (a sync one would need an async-from-sync
-    // iterator forwarding throw()).
-    if (async && !inner?.async) fail(node.expression, 'yield* of a sync iterable in an async generator is unsupported');
+    // In an async generator, an array or sync iterator goes through an async-from-sync
+    // iterator, which awaits each value: of values or of promises of them.
+    const awaited = type => async && promisedOf(type ?? '') || type;
+    if (awaited(ctx.elementOf(input.type)) === yields) {
+      if (async) checkCopied(node.expression, 'yield* over an array');
+      return input;
+    }
+    let inner = generatorParts(input.type);
+    if (async && inner && !inner.async) inner = { ...inner, yields: awaited(inner.yields), async: true };
     if (!inner || inner.async !== async || inner.yields !== yields) {
       fail(node.expression, `yield* needs an iterator or array of ${yields}, got ${input.type}`);
     }
