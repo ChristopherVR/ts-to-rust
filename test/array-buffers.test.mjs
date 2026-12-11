@@ -12,7 +12,7 @@ test('ArrayBuffers and views over them match JavaScript', async t => {
 test('ArrayBuffer sharing the compiled code cannot reproduce fails closed', async t => {
   await rejects(t, [
     ['a Uint32Array over a buffer', 'export function f(): number { return new Uint32Array(new ArrayBuffer(8)).length; }', /only a Uint8Array can view an ArrayBuffer/u],
-    // Stored and used again, a buffer nothing writes is stored as a copy (src/byte-aliases.mjs);
+    // Stored and used again, a buffer nothing writes is stored as a copy (src/aliases.mjs);
     // one written afterwards would show the write through the stored view.
     ['a view of a buffer used again and written', 'export function f(): number { const b = new ArrayBuffer(2); const u = [new Uint8Array(b)]; new Uint8Array(b)[0] = 1; return b.byteLength + (u[0]?.[0] ?? 0); }', /cannot be used afterwards/u],
     ['a DataView write through a window', 'export function f(): number { const b = new Uint8Array(4); new DataView(b.buffer, 1, 2).setUint8(0, 1); return b[1] ?? 0; }', /writes through a window of the bytes are unsupported/u],

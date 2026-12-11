@@ -1,43 +1,64 @@
-// Which byte values may share memory, and which of that memory the program writes.
+// Which collection values may share memory, which of that memory the program changes, and which
+// it compares by identity.
 //
-// A Uint8Array view (`subarray`, `new Uint8Array(buffer, offset)`, `.buffer`, a DataView) shares
-// its source's bytes in JavaScript. The compiled code keeps a borrowed view as a slice and owns
-// its stored bytes, so storing a view (returning it, keeping it in a field or an array) copies
-// it. The copy is exact when no code writes those bytes while both can be read: then reading
-// the copy and reading the source see the same bytes, as sharing would.
+// JavaScript shares a collection (an array, Map, Set, dictionary object, typed array, ArrayBuffer
+// or DataView) with every reference to it, and a Uint8Array view (`subarray`,
+// `new Uint8Array(buffer, offset)`, `.buffer`, a DataView) shares its source's bytes. The compiled
+// code owns a collection in one place and copies it where JavaScript would share it, or, where a
+// copy could be told apart, shares the collection's whole kind through handles (src/transpile.mjs,
+// `failShared`). A copy is exact when no code changes the memory either side reads while both can
+// be read, and no code compares it by identity: reading the copy and reading the original then see
+// the same values, as sharing would. This analysis proves that per value, so values it proves
+// unaliased keep the owned representation.
 //
-// This is a whole-program, flow-insensitive points-to analysis over "memories": one per place
-// bytes are made (`new Uint8Array(n)`, `slice`, a host result, ...) and one per parameter of a
-// function called from outside the program. Every byte-valued expression gets the set of memories
-// it may view. Values held in containers are summarized coarsely, which only adds sharing:
+// It is a whole-program, flow-insensitive points-to analysis over "memories": one per place a
+// collection is made (a literal, `new Map()`, `slice`, a host result, ...) and one per parameter
+// of a function called from outside the program. Every collection-valued expression gets the set
+// of memories it may be (or view). Values held in containers are summarized coarsely, which only
+// adds sharing:
 // - a record or class field is one node per field name, whatever the object;
 // - array, Map and Set elements, values a generator yields, and every value passed to or
 //   returned from a call the analysis cannot resolve, are one `heap` node, which also flows into
 //   the parameters of every function that may be called that way (closures, functions used as
 //   values, methods named by such calls).
-// Writes (element writes, `set`/`fill`/`copyWithin`/`sort`/`reverse`, DataView setters, host
-// calls that may fill their arguments) mark every memory their target may view.
+// Changes (element and keyed writes, `delete`, `push`/`set`/`add`/`sort`/`fill`/..., DataView
+// setters, `Object.assign` targets, host calls that may fill their arguments) mark every memory
+// their target may be. Identity uses (`===`, `!==`, `Object.is`, Map keys and Set elements,
+// `includes`/`indexOf` arguments) mark every memory their operand may be as observed.
 import ts from 'typescript';
 
 const K = ts.SyntaxKind;
 const TYPED = new Set(['Uint8Array', 'Uint8ClampedArray', 'Int8Array', 'Uint16Array', 'Int16Array', 'Uint32Array',
   'Int32Array', 'Float32Array', 'Float64Array', 'BigInt64Array', 'BigUint64Array', 'Float16Array']);
 const BYTE_TYPES = new Set([...TYPED, 'ArrayBuffer', 'SharedArrayBuffer', 'ArrayBufferLike', 'DataView']);
-// Typed array and DataView methods that write their receiver.
-const WRITING_METHODS = new Set(['set', 'fill', 'copyWithin', 'sort', 'reverse']);
-// Byte-valued results of built-ins over a byte receiver that view it (rather than copy it).
-const VIEWING_METHODS = new Set(['subarray']);
-// Built-ins that may keep an argument (in a container, a promise, an object): a byte argument
-// of one escapes to the heap. Other built-ins only read their arguments.
+const COLLECTIONS = new Set(['Array', 'ReadonlyArray', 'Map', 'ReadonlyMap', 'Set', 'ReadonlySet']);
+// Built-in methods that change their receiver (a typed array, array, Map or Set).
+const CHANGING_METHODS = new Set(['set', 'fill', 'copyWithin', 'sort', 'reverse', 'push', 'pop', 'shift', 'unshift',
+  'splice', 'delete', 'clear', 'add']);
+// Built-in methods that return their receiver itself (`out.fill(0)`, `map.set(k, v)`), and
+// `subarray`, which views it.
+const SELF_METHODS = new Set(['fill', 'copyWithin', 'sort', 'reverse', 'set', 'add', 'subarray']);
+// Built-in methods that read their receiver without changing it or letting anything else see it.
+const READING_METHODS = new Set(['slice', 'indexOf', 'lastIndexOf', 'includes', 'join', 'at', 'every', 'some', 'find',
+  'findIndex', 'findLast', 'findLastIndex', 'reduce', 'reduceRight', 'forEach', 'map', 'filter', 'flatMap', 'toString',
+  'get', 'has', 'keys', 'values', 'entries', 'toSorted', 'toReversed']);
+// Built-ins that may keep an argument (in a container, a promise, an object): a collection
+// argument of one escapes to the heap. Other built-ins only read their arguments.
 const STORING = new Set(['push', 'unshift', 'splice', 'set', 'add', 'concat', 'of', 'fill', 'with', 'toSpliced',
   'resolve', 'reject', 'assign', 'defineProperty', 'setPrototypeOf', 'all', 'allSettled', 'race', 'any', 'then',
-  'catch', 'finally', 'from', 'fromEntries', 'apply', 'call', 'bind', 'construct', 'freeze']);
+  'catch', 'finally', 'fromEntries', 'apply', 'call', 'bind', 'construct', 'freeze']);
+// Built-ins that read the elements of their arguments into a new collection (`Array.from(xs)`,
+// `xs.concat(ys)`): the result holds what the arguments' elements hold.
+const SPREADING = new Set(['from', 'concat']);
+// Built-in methods whose first argument is compared by identity (as a key, element or search value).
+const IDENTITY_METHODS = new Set(['includes', 'indexOf', 'lastIndexOf', 'has', 'get', 'set', 'add', 'delete']);
 
-export function createByteAliases({ checker, files, isDefaultLibrary, identity }) {
+export function createAliases({ checker, files, isDefaultLibrary, identity }) {
   const allNodes = [];
   const nodes = new Map();
   const exprNodes = new Map();
   const writes = [];
+  const observes = [];
   let memories = 0;
   const heap = makeNode();
   const memoryOf = new Map();
@@ -75,52 +96,71 @@ export function createByteAliases({ checker, files, isDefaultLibrary, identity }
   }
 
   const builtinDeclaration = declaration => !declaration || isDefaultLibrary(declaration.getSourceFile());
+  const builtinType = type => type.getSymbol()?.declarations?.every(builtinDeclaration) ?? false;
   function typeName(type) {
     const symbol = type.aliasSymbol ?? type.getSymbol();
     return symbol?.getName();
   }
-  // A type that is (or may be, through a union or a Promise) a typed array, ArrayBuffer or DataView.
-  function isBytes(type, depth = 0) {
+  // A dictionary: an object type of an index signature and no named properties (`Record<string, T>`).
+  const dictionary = type => type.flags & ts.TypeFlags.Object && !checker.isArrayType(type) && !checker.isTupleType(type)
+    && checker.getIndexInfosOfType(type).length > 0 && !checker.getPropertiesOfType(type).length
+    && !type.getCallSignatures().length;
+  // A type that is (or may be, through a union or a Promise) a collection the analysis follows.
+  function isTracked(type, depth = 0) {
     if (!type || depth > 3) return false;
-    if (type.isUnion()) return type.types.some(part => isBytes(part, depth + 1));
+    if (type.isUnion()) return type.types.some(part => isTracked(part, depth + 1));
+    if (checker.isArrayType(type)) return true;
     const name = typeName(type);
-    if (name && BYTE_TYPES.has(name)) return type.getSymbol()?.declarations?.every(builtinDeclaration) ?? false;
-    if (name === 'Promise' || name === 'PromiseLike') return isBytes(checker.getTypeArguments(type)?.[0], depth + 1);
-    return false;
+    if (name && (BYTE_TYPES.has(name) || COLLECTIONS.has(name))) return builtinType(type);
+    if (name === 'Promise' || name === 'PromiseLike') return isTracked(checker.getTypeArguments(type)?.[0], depth + 1);
+    return dictionary(type);
   }
-  // A type whose values may hold bytes: bytes, or arrays, tuples, Maps, Sets, promises and
-  // objects of them.
+  // The types a container's elements, values or properties have: what reading from it gives.
+  function partsOf(type) {
+    const parts = [...(checker.getTypeArguments?.(type) ?? [])];
+    for (const info of checker.getIndexInfosOfType(type)) parts.push(info.type);
+    return parts;
+  }
+  // A type whose values may be or hold collections: collections, and arrays, tuples, Maps,
+  // Sets, promises and objects of them.
   const holding = new Map();
-  function holdsBytes(type, depth = 0) {
+  function holds(type, depth = 0) {
     if (!type || depth > 4) return false;
     if (holding.has(type)) return holding.get(type);
     holding.set(type, false);
-    let result = isBytes(type);
-    if (!result && type.isUnionOrIntersection()) result = type.types.some(part => holdsBytes(part, depth + 1));
+    let result = isTracked(type);
+    if (!result && type.isUnionOrIntersection()) result = type.types.some(part => holds(part, depth + 1));
     if (!result && type.flags & ts.TypeFlags.Object) {
-      const args = checker.getTypeArguments?.(type) ?? [];
-      result = args.some(arg => holdsBytes(arg, depth + 1))
+      result = partsOf(type).some(arg => holds(arg, depth + 1))
         || (ts.getObjectFlags(type) & ts.ObjectFlags.Anonymous || ts.getObjectFlags(type) & ts.ObjectFlags.Interface
           || ts.getObjectFlags(type) & ts.ObjectFlags.Class) && !builtinType(type)
-          && checker.getPropertiesOfType(type).some(property => holdsBytes(checker.getTypeOfSymbol(property), depth + 1));
+          && checker.getPropertiesOfType(type).some(property => holds(checker.getTypeOfSymbol(property), depth + 1));
     }
     holding.set(type, result);
     return result;
   }
-  const builtinType = type => type.getSymbol()?.declarations?.every(builtinDeclaration) ?? false;
-  const holdsAt = node => {
+  // Whether reading an element, value or property of a value of `type` may give a collection.
+  function elementsHold(type, depth = 0) {
+    if (!type || depth > 3) return false;
+    if (type.isUnionOrIntersection()) return type.types.some(part => elementsHold(part, depth + 1));
+    if (BYTE_TYPES.has(typeName(type) ?? '')) return false;
+    return partsOf(type).some(part => holds(part))
+      || !builtinType(type) && checker.getPropertiesOfType(type).some(property => holds(checker.getTypeOfSymbol(property)));
+  }
+  const typeAt = node => {
     try {
-      return holdsBytes(checker.getTypeAtLocation(node));
+      return checker.getTypeAtLocation(node);
     } catch {
-      return false;
+      return undefined;
     }
   };
+  const holdsAt = node => holds(typeAt(node));
+  const elementsHoldAt = node => elementsHold(typeAt(node));
+  const trackedAt = node => isTracked(typeAt(node));
   const bytesAt = node => {
-    try {
-      return isBytes(checker.getTypeAtLocation(node));
-    } catch {
-      return false;
-    }
+    const type = typeAt(node);
+    const parts = type?.isUnion() ? type.types : [type];
+    return parts.some(part => part && BYTE_TYPES.has(typeName(part) ?? '') && builtinType(part));
   };
   const strip = node => {
     while (ts.isParenthesizedExpression(node) || ts.isAsExpression(node) || ts.isNonNullExpression(node)
@@ -163,18 +203,18 @@ export function createByteAliases({ checker, files, isDefaultLibrary, identity }
         return;
       }
       const target = targets[Math.min(index, targets.length - 1)];
-      if (target && bytesAt(arg)) flow(expr(arg), target);
+      if (target && trackedAt(arg)) flow(expr(arg), target);
     });
   }
-  // A call the analysis cannot follow: byte arguments escape to the heap, the result may be any.
+  // A call the analysis cannot follow: collection arguments escape to the heap.
   function escape(args) {
     for (const arg of args) {
       if (ts.isSpreadElement(arg)) continue;
-      if (bytesAt(arg)) flow(expr(arg), heap);
+      if (trackedAt(arg)) flow(expr(arg), heap);
     }
   }
 
-  // The node of a byte-valued expression's memories.
+  // The node of a collection-valued expression's memories.
   function expr(node) {
     node = strip(node);
     let result = exprNodes.get(node);
@@ -204,11 +244,13 @@ export function createByteAliases({ checker, files, isDefaultLibrary, identity }
     if (ts.isPropertyAccessExpression(node)) {
       const name = node.name.text;
       if (name === 'buffer' && bytesAt(node.expression)) return [expr(node.expression)];
+      // A dictionary's property is one of its values.
+      if (trackedAt(node.expression) && !bytesAt(node.expression)) return [heap];
       return [fieldNode(name)];
     }
     if (ts.isElementAccessExpression(node)) {
       const key = strip(node.argumentExpression);
-      if (ts.isStringLiteral(key)) return [fieldNode(key.text)];
+      if (ts.isStringLiteral(key) && !trackedAt(node.expression)) return [fieldNode(key.text)];
       return [heap];
     }
     if (ts.isCallExpression(node)) return callSources(node);
@@ -224,10 +266,13 @@ export function createByteAliases({ checker, files, isDefaultLibrary, identity }
         const buffer = name === 'DataView' || parts.some(part => /ArrayBuffer/u.test(typeName(part) ?? ''));
         if (buffer) return [expr(first), fresh(node)];
       }
-      // Built-in constructors other than typed arrays may keep their arguments (`new Map`).
-      if (!(name && (TYPED.has(name) || name === 'DataView'))) escape(node.arguments ?? []);
-      return [fresh(node)];
+      if (name && (TYPED.has(name) || name === 'DataView')) return [fresh(node)];
+      // Other built-in constructors may keep their arguments (`new Response(bytes)`); `new Map(entries)`,
+      // `new Set(values)` and `new Array(...)` hold what their argument holds.
+      escape(node.arguments ?? []);
+      return (node.arguments ?? []).some(arg => elementsHoldAt(arg) || holdsAt(arg) && name === 'Array') ? [heap, fresh(node)] : [fresh(node)];
     }
+    if (ts.isArrayLiteralExpression(node) || ts.isObjectLiteralExpression(node)) return [fresh(node)];
     return [heap, fresh(node)];
   }
 
@@ -239,10 +284,12 @@ export function createByteAliases({ checker, files, isDefaultLibrary, identity }
     if (ts.isPropertyAccessExpression(callee)) {
       const receiver = callee.expression;
       const name = callee.name.text;
-      if (bytesAt(receiver) && builtinDeclaration(declaration)) {
-        // Typed array methods copy their arguments; `subarray` views the receiver.
-        if (VIEWING_METHODS.has(name)) return [expr(receiver)];
-        return [fresh(node)];
+      if (trackedAt(receiver) && builtinDeclaration(declaration)) {
+        // `sort`, `fill`, `set` and `add` return the receiver; `subarray` views it. Other
+        // methods make a new collection, holding the receiver's elements when they are
+        // collections (`items.at(0)`, `map.get(key)`).
+        if (SELF_METHODS.has(name)) return [expr(receiver)];
+        return elementsHoldAt(receiver) ? [heap, fresh(node)] : [fresh(node)];
       }
     }
     if (declaration && !builtinDeclaration(declaration) && isFunction(declaration) && declaration.body) {
@@ -265,15 +312,16 @@ export function createByteAliases({ checker, files, isDefaultLibrary, identity }
       return [heap, fresh(node)];
     }
     if (STORING.has(builtinName)) escape(args);
-    // A built-in over containers (`items.at(0)`, `map.get(key)`) or passing a value on
-    // (`Promise.resolve(bytes)`) returns what they hold; a built-in making bytes (`encode`,
-    // `Uint8Array.of`, `crypto.subtle.digest`) returns new memory.
-    const container = ts.isPropertyAccessExpression(callee) && holdsAt(callee.expression);
-    const passes = STORING.has(builtinName) && args.some(arg => ts.isSpreadElement(arg) || holdsAt(arg));
+    // A built-in over containers or passing a value on (`Promise.resolve(bytes)`,
+    // `Array.from(groups)`) returns what they hold; one making a collection (`encode`,
+    // `Uint8Array.of`, `Object.keys`) returns new memory.
+    const container = ts.isPropertyAccessExpression(callee) && elementsHoldAt(callee.expression);
+    const passes = args.some(arg => ts.isSpreadElement(arg) ? elementsHoldAt(arg.expression)
+      : SPREADING.has(builtinName) ? elementsHoldAt(arg) : STORING.has(builtinName) && holdsAt(arg));
     return container || passes ? [heap, fresh(node)] : [fresh(node)];
   }
 
-  // Record where `node` stores `value` (a byte-valued expression).
+  // Record where `node` stores `value` (a collection-valued expression).
   function store(target, value) {
     target = strip(target);
     const from = expr(value);
@@ -281,10 +329,10 @@ export function createByteAliases({ checker, files, isDefaultLibrary, identity }
       const symbol = symbolAt(target);
       if (symbol) flow(from, symbolNode(symbol));
     } else if (ts.isPropertyAccessExpression(target)) {
-      flow(from, fieldNode(target.name.text));
+      flow(from, trackedAt(target.expression) ? heap : fieldNode(target.name.text));
     } else if (ts.isElementAccessExpression(target)) {
       const key = strip(target.argumentExpression);
-      flow(from, ts.isStringLiteral(key) ? fieldNode(key.text) : heap);
+      flow(from, ts.isStringLiteral(key) && !trackedAt(target.expression) ? fieldNode(key.text) : heap);
     } else {
       flow(from, heap);
     }
@@ -301,7 +349,9 @@ export function createByteAliases({ checker, files, isDefaultLibrary, identity }
         const key = element.propertyName ?? element.name;
         const field = ts.isIdentifier(key) || ts.isStringLiteral(key) ? fieldNode(key.text) : heap;
         bind(element.name, element.dotDotDotToken ? heap : field);
-        if (element.initializer && bytesAt(element.initializer)) bind(element.name, expr(element.initializer));
+        // A dictionary's values are in the heap.
+        bind(element.name, heap);
+        if (element.initializer && trackedAt(element.initializer)) bind(element.name, expr(element.initializer));
       }
       return;
     }
@@ -309,7 +359,7 @@ export function createByteAliases({ checker, files, isDefaultLibrary, identity }
       for (const element of name.elements) {
         if (ts.isOmittedExpression(element)) continue;
         bind(element.name, heap);
-        if (element.initializer && bytesAt(element.initializer)) bind(element.name, expr(element.initializer));
+        if (element.initializer && trackedAt(element.initializer)) bind(element.name, expr(element.initializer));
       }
     }
   }
@@ -317,12 +367,16 @@ export function createByteAliases({ checker, files, isDefaultLibrary, identity }
     if (initializing(strip(target))) return;
     writes.push(expr(target));
   }
+  function observe(target) {
+    observes.push(expr(target));
+  }
 
-  // A write that fills a fresh typed array before anything else can see it: `out` is a local
-  // made by `new Uint8Array(n)` (or another fresh typed array) and never reassigned, the write is
-  // in the function that makes it, and every use of `out` that could let another value see its
-  // bytes (passing, returning, storing it, a view, a closure) comes after every write and in no
-  // loop with one. Nothing can observe such a write differently in a copy and a view.
+  // A write that fills a fresh collection before anything else can see it: `out` is a local
+  // made by `new Uint8Array(n)`, an array, Map, Set or object literal or `new Map()` and the like,
+  // never reassigned, the write is in the function that makes it, and every use of `out` that
+  // could let another value see it (passing, returning, storing it, a view, a closure) comes after
+  // every write and in no loop with one. Nothing can observe such a write differently in a copy
+  // and in a shared value.
   const initializers = new Map();
   function initializing(target) {
     if (!ts.isIdentifier(target)) return false;
@@ -333,11 +387,15 @@ export function createByteAliases({ checker, files, isDefaultLibrary, identity }
     const writesOf = initializers.get(declaration);
     return Boolean(writesOf?.has(target));
   }
+  const freshCollection = init => ts.isArrayLiteralExpression(init) || ts.isObjectLiteralExpression(init)
+    || ts.isNewExpression(init) && ts.isIdentifier(init.expression)
+      && (TYPED.has(init.expression.text) || ['Map', 'Set', 'Array'].includes(init.expression.text))
+      && builtinDeclaration(checker.getResolvedSignature(init)?.declaration);
   // The identifiers of `declaration`'s initialization writes, or undefined.
   function initializesOnly(declaration, symbol) {
     const init = declaration.initializer && strip(declaration.initializer);
-    if (!init || !ts.isNewExpression(init) || !ts.isIdentifier(init.expression) || !TYPED.has(init.expression.text)) return undefined;
-    const [first] = init.arguments ?? [];
+    if (!init || !freshCollection(init)) return undefined;
+    const [first] = ts.isNewExpression(init) ? init.arguments ?? [] : [];
     if (first && bytesAt(first) && /ArrayBuffer/u.test(typeName(checker.getTypeAtLocation(first)) ?? '')) return undefined;
     const owner = enclosingFunction(declaration) ?? declaration.getSourceFile();
     const written = [];
@@ -370,8 +428,8 @@ export function createByteAliases({ checker, files, isDefaultLibrary, identity }
     }
     return new Set(written);
   }
-  // How an identifier naming a typed array is used: a write of its elements, a read that lets
-  // nothing else see the bytes, an assignment to the name, or an escape.
+  // How an identifier naming a collection is used: a change, a read that lets nothing else see
+  // the collection, an assignment to the name, or an escape.
   function useOf(node) {
     let parent = node.parent;
     let child = node;
@@ -387,15 +445,19 @@ export function createByteAliases({ checker, files, isDefaultLibrary, identity }
         && outer.operatorToken.kind <= K.LastAssignment;
       const stepped = (ts.isPrefixUnaryExpression(outer) || ts.isPostfixUnaryExpression(outer))
         && (outer.operator === K.PlusPlusToken || outer.operator === K.MinusMinusToken);
-      return assigned || stepped ? 'write' : 'read';
+      if (assigned || stepped) return 'write';
+      // An element that is itself a collection could be changed through the element.
+      return elementsHoldAt(child) ? 'escape' : 'read';
     }
     if (ts.isPropertyAccessExpression(parent) && parent.expression === child) {
       const name = parent.name.text;
       const call = ts.isCallExpression(parent.parent) && parent.parent.expression === parent;
-      if (call && WRITING_METHODS.has(name)) return 'write';
-      if (name === 'length' || name === 'byteLength' || name === 'byteOffset') return 'read';
-      if (call && ['slice', 'indexOf', 'lastIndexOf', 'includes', 'join', 'at', 'every', 'some', 'find', 'findIndex',
-        'reduce', 'forEach', 'map', 'filter', 'toString'].includes(name)) return 'read';
+      if (call && CHANGING_METHODS.has(name)) {
+        // Storing a collection argument lets the argument be reached through this one.
+        return parent.parent.arguments.some(arg => holdsAt(arg)) && elementsHoldAt(child) ? 'escape' : 'write';
+      }
+      if (name === 'length' || name === 'byteLength' || name === 'byteOffset' || name === 'size') return 'read';
+      if (call && READING_METHODS.has(name) && !elementsHoldAt(child)) return 'read';
       return 'escape';
     }
     if (ts.isSpreadElement(parent) || ts.isForOfStatement(parent) && parent.expression === child) return 'read';
@@ -447,56 +509,64 @@ export function createByteAliases({ checker, files, isDefaultLibrary, identity }
     return parent && 'name' in parent && parent.name === node;
   }
 
+  const IDENTITY = new Set([K.EqualsEqualsEqualsToken, K.ExclamationEqualsEqualsToken, K.EqualsEqualsToken, K.ExclamationEqualsToken]);
   function visit(node) {
     if (ts.isVariableDeclaration(node) && node.initializer) {
-      if (ts.isIdentifier(node.name) ? bytesAt(node.initializer) : true) bind(node.name, bytesAt(node.initializer) ? expr(node.initializer) : heap);
+      if (ts.isIdentifier(node.name) ? trackedAt(node.initializer) : true) bind(node.name, trackedAt(node.initializer) ? expr(node.initializer) : heap);
     } else if (ts.isParameter(node)) {
-      if (node.initializer && bytesAt(node.initializer)) bind(node.name, expr(node.initializer));
+      if (node.initializer && trackedAt(node.initializer)) bind(node.name, expr(node.initializer));
       if (!ts.isIdentifier(node.name)) bind(node.name, heap);
       if (ts.isParameterPropertyDeclaration?.(node, node.parent) && ts.isIdentifier(node.name)) {
         flow(symbolNode(checker.getSymbolAtLocation(node.name)), fieldNode(node.name.text));
       }
-    } else if (ts.isPropertyDeclaration(node) && node.initializer && bytesAt(node.initializer)) {
+    } else if (ts.isPropertyDeclaration(node) && node.initializer && trackedAt(node.initializer)) {
       if (ts.isIdentifier(node.name) || ts.isPrivateIdentifier(node.name)) flow(expr(node.initializer), fieldNode(node.name.text));
     } else if (ts.isBinaryExpression(node)) {
       const op = node.operatorToken.kind;
       const assign = op === K.EqualsToken || op === K.QuestionQuestionEqualsToken || op === K.BarBarEqualsToken
         || op === K.AmpersandAmpersandEqualsToken;
       if (assign && ts.isArrayLiteralExpression(strip(node.left))) {
-        for (const element of strip(node.left).elements) if (bytesAt(element)) flow(heap, expr(element));
+        for (const element of strip(node.left).elements) if (trackedAt(element)) flow(heap, expr(element));
         for (const element of strip(node.left).elements) if (ts.isIdentifier(strip(element))) store(element, node.left);
-      } else if (assign && bytesAt(node.right)) {
+      } else if (assign && trackedAt(node.right)) {
         store(node.left, node.right);
       }
       if (op >= K.FirstCompoundAssignment && op <= K.LastCompoundAssignment || op === K.EqualsToken) {
         elementWrite(node.left);
       }
+      if (IDENTITY.has(op)) {
+        if (trackedAt(node.left)) observe(node.left);
+        if (trackedAt(node.right)) observe(node.right);
+      }
     } else if (ts.isPrefixUnaryExpression(node) || ts.isPostfixUnaryExpression(node)) {
       if (node.operator === K.PlusPlusToken || node.operator === K.MinusMinusToken) elementWrite(node.operand);
-    } else if (ts.isReturnStatement(node) && node.expression && bytesAt(node.expression)) {
+    } else if (ts.isDeleteExpression(node)) {
+      elementWrite(node.expression);
+    } else if (ts.isReturnStatement(node) && node.expression && trackedAt(node.expression)) {
       const fn = enclosingFunction(node);
       if (fn) flow(expr(node.expression), returnNode(fn));
-    } else if (ts.isArrowFunction(node) && !ts.isBlock(node.body) && bytesAt(node.body)) {
+    } else if (ts.isArrowFunction(node) && !ts.isBlock(node.body) && trackedAt(node.body)) {
       flow(expr(node.body), returnNode(node));
-    } else if (ts.isYieldExpression(node) && node.expression && bytesAt(node.expression)) {
+    } else if (ts.isYieldExpression(node) && node.expression && trackedAt(node.expression)) {
       flow(expr(node.expression), heap);
-    } else if (ts.isPropertyAssignment(node) && bytesAt(node.initializer)) {
-      if (ts.isIdentifier(node.name) || ts.isStringLiteral(node.name)) flow(expr(node.initializer), fieldNode(node.name.text));
+    } else if (ts.isPropertyAssignment(node) && trackedAt(node.initializer)) {
+      const dict = node.parent && trackedAt(node.parent);
+      if (!dict && (ts.isIdentifier(node.name) || ts.isStringLiteral(node.name))) flow(expr(node.initializer), fieldNode(node.name.text));
       else flow(expr(node.initializer), heap);
     } else if (ts.isShorthandPropertyAssignment(node)) {
       const symbol = checker.getShorthandAssignmentValueSymbol(node);
-      if (symbol && bytesAt(node.name)) flow(symbolNode(symbol), fieldNode(node.name.text));
+      if (symbol && trackedAt(node.name)) flow(symbolNode(symbol), node.parent && trackedAt(node.parent) ? heap : fieldNode(node.name.text));
     } else if (ts.isArrayLiteralExpression(node)) {
-      for (const element of node.elements) if (!ts.isSpreadElement(element) && bytesAt(element)) flow(expr(element), heap);
+      for (const element of node.elements) if (!ts.isSpreadElement(element) && trackedAt(element)) flow(expr(element), heap);
     } else if (ts.isForOfStatement(node) || ts.isForInStatement(node)) {
       const initializer = node.initializer;
       if (ts.isVariableDeclarationList(initializer)) for (const declaration of initializer.declarations) bind(declaration.name, heap);
-      else if (bytesAt(initializer)) flow(heap, expr(initializer));
+      else if (trackedAt(initializer)) flow(heap, expr(initializer));
     } else if (ts.isCatchClause(node) && node.variableDeclaration) {
       bind(node.variableDeclaration.name, heap);
     } else if (ts.isCallExpression(node) || ts.isNewExpression(node)) {
       callWrites(node);
-      if (bytesAt(node)) expr(node);
+      if (trackedAt(node)) expr(node);
       else if (ts.isCallExpression(node)) callSources(node);
       else if (node.arguments) escapeUnresolved(node);
     }
@@ -504,7 +574,7 @@ export function createByteAliases({ checker, files, isDefaultLibrary, identity }
       for (const param of params(node)) flow(heap, param);
       flow(returnNode(node), heap);
     }
-    if (ts.isExpression(node) && bytesAt(node) && !ts.isTypeNode?.(node)) expr(node);
+    if (ts.isExpression(node) && trackedAt(node) && !ts.isTypeNode?.(node)) expr(node);
     ts.forEachChild(node, visit);
   }
 
@@ -514,32 +584,39 @@ export function createByteAliases({ checker, files, isDefaultLibrary, identity }
     else escape([...node.arguments]);
   }
 
-  // `bytes[i] = v` and `bytes[i]++` write the bytes.
+  // `xs[i] = v`, `xs[i]++`, `dict.k = v` and `delete dict[k]` change the collection.
   function elementWrite(target) {
     target = strip(target);
-    if (ts.isElementAccessExpression(target) && bytesAt(target.expression)) write(target.expression);
+    if ((ts.isElementAccessExpression(target) || ts.isPropertyAccessExpression(target)) && trackedAt(target.expression)) {
+      write(target.expression);
+    }
   }
-  // Calls that write bytes: their methods, DataView setters, and host functions given bytes.
+  // Calls that change collections (their methods, DataView setters, `Object.assign`, host
+  // functions given bytes) or compare them by identity.
   function callWrites(node) {
     const callee = strip(node.expression);
     const declaration = checker.getResolvedSignature(node)?.declaration;
     const args = [...(node.arguments ?? [])];
-    if (ts.isCallExpression(node) && ts.isPropertyAccessExpression(callee) && bytesAt(callee.expression)
-        && builtinDeclaration(declaration)) {
-      const name = callee.name.text;
-      if (WRITING_METHODS.has(name) || /^set(?:U?Int|Float|BigU?Int)\d+$/u.test(name)) write(callee.expression);
-    }
     const builtin = builtinDeclaration(declaration);
+    if (ts.isCallExpression(node) && ts.isPropertyAccessExpression(callee) && trackedAt(callee.expression) && builtin) {
+      const name = callee.name.text;
+      if (CHANGING_METHODS.has(name) || /^set(?:U?Int|Float|BigU?Int)\d+$/u.test(name)) write(callee.expression);
+      // Typed arrays compare numbers; arrays, Maps and Sets compare their argument's identity.
+      if (IDENTITY_METHODS.has(name) && !bytesAt(callee.expression) && args[0] && !ts.isSpreadElement(args[0])
+          && trackedAt(args[0])) observe(args[0]);
+    }
+    const owner = ts.isPropertyAccessExpression(callee) && ts.isIdentifier(callee.expression) ? callee.expression.text : '';
     const name = ts.isPropertyAccessExpression(callee) ? callee.name.text : ts.isIdentifier(callee) ? callee.text : '';
-    const writer = builtin ? ['getRandomValues', 'encodeInto'].includes(name) || /^Atomics$/u.test(
-      ts.isPropertyAccessExpression(callee) && ts.isIdentifier(callee.expression) ? callee.expression.text : '')
+    if (builtin && owner === 'Object' && name === 'is') for (const arg of args) if (!ts.isSpreadElement(arg) && trackedAt(arg)) observe(arg);
+    if (builtin && owner === 'Object' && name === 'assign' && args[0] && trackedAt(args[0])) write(args[0]);
+    const writer = builtin ? ['getRandomValues', 'encodeInto'].includes(name) || owner === 'Atomics'
       : !declaration || !isFunction(declaration) || !declaration.body;
-    // A host function (declared, not compiled) may fill the bytes it is given.
+    // A host function (declared, not compiled) may change the collections it is given.
     const host = declaration && !builtin && !declaration.body && !files.has(declaration.getSourceFile());
-    if (builtin ? writer : host) for (const arg of args) if (!ts.isSpreadElement(arg) && bytesAt(arg)) write(arg);
+    if (builtin ? writer : host) for (const arg of args) if (!ts.isSpreadElement(arg) && trackedAt(arg)) write(arg);
   }
 
-  // Exported functions are called from outside with bytes of their own.
+  // Exported functions are called from outside with collections of their own.
   function exported(fn) {
     for (const param of params(fn)) {
       const node = makeNode();
@@ -584,22 +661,26 @@ export function createByteAliases({ checker, files, isDefaultLibrary, identity }
   solve();
   const written = new Set();
   for (const node of writes) for (const id of node.pts) written.add(id);
+  const observed = new Set();
+  for (const node of observes) for (const id of node.pts) observed.add(id);
 
   return {
-    // Whether copying the bytes `node` views is exact: no code writes any memory it may view.
+    // Whether copying the collection (or the bytes) `node` is or views is exact: no code changes
+    // any memory it may be, and none compares one by identity.
     copyExact(node) {
       const known = exprNodes.get(strip(node));
       if (!known) return false;
-      for (const id of known.pts) if (written.has(id)) return false;
+      for (const id of known.pts) if (written.has(id) || observed.has(id)) return false;
       return true;
     },
-    // Why copying is not exact, for diagnostics: the places that made the written memories it views.
+    // Why copying is not exact, for diagnostics: the places that made the changed or compared memories.
     describe(node) {
       const known = exprNodes.get(strip(node));
       if (!known) return 'not analyzed';
       const sites = new Map([...memoryOf].map(([site, id]) => [id, site]));
-      return [...known.pts].filter(id => written.has(id))
-        .map(id => sites.get(id)?.getText?.().slice(0, 60) ?? 'a parameter of an exported function').join('; ');
+      return [...known.pts].filter(id => written.has(id) || observed.has(id))
+        .map(id => (written.has(id) ? 'changed: ' : 'compared: ')
+          + (sites.get(id)?.getText?.().slice(0, 60) ?? 'a parameter of an exported function')).join('; ');
     },
   };
 }

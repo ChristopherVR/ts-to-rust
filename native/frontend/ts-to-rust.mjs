@@ -15393,7 +15393,7 @@ function createDynamic(ctx) {
     return void 0;
   }
   const ARRAY_READS = /* @__PURE__ */ new Set(["at", "concat", "includes", "indexOf", "join", "lastIndexOf", "slice"]);
-  const READING_METHODS = /* @__PURE__ */ new Set([
+  const READING_METHODS2 = /* @__PURE__ */ new Set([
     ...ARRAY_READS,
     "every",
     "filter",
@@ -15410,7 +15410,7 @@ function createDynamic(ctx) {
   function snapshot(node, locals) {
     const access = node.parent;
     const call2 = access?.parent;
-    if (!access || !typescript_default.isPropertyAccessExpression(access) || access.expression !== node || ARRAY_READS.has(access.name.text) || !READING_METHODS.has(access.name.text) || !call2 || !typescript_default.isCallExpression(call2) || call2.expression !== access || call2.questionDotToken || access.questionDotToken || !checker.isArrayType(checker.getTypeAtLocation(node))) return false;
+    if (!access || !typescript_default.isPropertyAccessExpression(access) || access.expression !== node || ARRAY_READS.has(access.name.text) || !READING_METHODS2.has(access.name.text) || !call2 || !typescript_default.isCallExpression(call2) || call2.expression !== access || call2.questionDotToken || access.questionDotToken || !checker.isArrayType(checker.getTypeAtLocation(node))) return false;
     for (const arg of call2.arguments) unchanging(arg, locals);
     return true;
   }
@@ -15422,7 +15422,7 @@ function createDynamic(ctx) {
       }
       if (typescript_default.isCallExpression(child)) {
         const callee = ctx.stripParens(child.expression);
-        const pure = typescript_default.isIdentifier(callee) && PURE_CALLS.has(callee.text) && ctx.builtin(callee) || builtinName2(callee, "Array", ["isArray"]) || builtinName2(callee, "Object", ["keys", "values", "entries", "hasOwn"]) || builtinName2(callee, "Number", ["isFinite", "isInteger", "isSafeInteger", "isNaN"]) || builtinName2(callee, "JSON", ["stringify"]) || typescript_default.isPropertyAccessExpression(callee) && !isDynamicNode(callee.expression) && !anyLike(checker.getTypeAtLocation(callee.expression)) || typescript_default.isPropertyAccessExpression(callee) && READING_METHODS.has(callee.name.text) || typescript_default.isPropertyAccessExpression(callee) && ["toString", "hasOwnProperty"].includes(callee.name.text);
+        const pure = typescript_default.isIdentifier(callee) && PURE_CALLS.has(callee.text) && ctx.builtin(callee) || builtinName2(callee, "Array", ["isArray"]) || builtinName2(callee, "Object", ["keys", "values", "entries", "hasOwn"]) || builtinName2(callee, "Number", ["isFinite", "isInteger", "isSafeInteger", "isNaN"]) || builtinName2(callee, "JSON", ["stringify"]) || typescript_default.isPropertyAccessExpression(callee) && !isDynamicNode(callee.expression) && !anyLike(checker.getTypeAtLocation(callee.expression)) || typescript_default.isPropertyAccessExpression(callee) && READING_METHODS2.has(callee.name.text) || typescript_default.isPropertyAccessExpression(callee) && ["toString", "hasOwnProperty"].includes(callee.name.text);
         const dynamicArgs = child.arguments.some((arg) => dynamicIn(arg, locals) || anyLike(checker.getTypeAtLocation(arg)));
         if (!pure && (dynamicArgs || typescript_default.isPropertyAccessExpression(callee))) {
           fail3(child, "a callback of an array method on a dynamically typed array cannot call what may change dynamic values");
@@ -16182,7 +16182,7 @@ function alwaysCaptured(program) {
   return always;
 }
 
-// src/byte-aliases.mjs
+// src/aliases.mjs
 var K15 = typescript_default.SyntaxKind;
 var TYPED2 = /* @__PURE__ */ new Set([
   "Uint8Array",
@@ -16199,8 +16199,51 @@ var TYPED2 = /* @__PURE__ */ new Set([
   "Float16Array"
 ]);
 var BYTE_TYPES = /* @__PURE__ */ new Set([...TYPED2, "ArrayBuffer", "SharedArrayBuffer", "ArrayBufferLike", "DataView"]);
-var WRITING_METHODS = /* @__PURE__ */ new Set(["set", "fill", "copyWithin", "sort", "reverse"]);
-var VIEWING_METHODS = /* @__PURE__ */ new Set(["subarray"]);
+var COLLECTIONS = /* @__PURE__ */ new Set(["Array", "ReadonlyArray", "Map", "ReadonlyMap", "Set", "ReadonlySet"]);
+var CHANGING_METHODS = /* @__PURE__ */ new Set([
+  "set",
+  "fill",
+  "copyWithin",
+  "sort",
+  "reverse",
+  "push",
+  "pop",
+  "shift",
+  "unshift",
+  "splice",
+  "delete",
+  "clear",
+  "add"
+]);
+var SELF_METHODS = /* @__PURE__ */ new Set(["fill", "copyWithin", "sort", "reverse", "set", "add", "subarray"]);
+var READING_METHODS = /* @__PURE__ */ new Set([
+  "slice",
+  "indexOf",
+  "lastIndexOf",
+  "includes",
+  "join",
+  "at",
+  "every",
+  "some",
+  "find",
+  "findIndex",
+  "findLast",
+  "findLastIndex",
+  "reduce",
+  "reduceRight",
+  "forEach",
+  "map",
+  "filter",
+  "flatMap",
+  "toString",
+  "get",
+  "has",
+  "keys",
+  "values",
+  "entries",
+  "toSorted",
+  "toReversed"
+]);
 var STORING = /* @__PURE__ */ new Set([
   "push",
   "unshift",
@@ -16224,7 +16267,6 @@ var STORING = /* @__PURE__ */ new Set([
   "then",
   "catch",
   "finally",
-  "from",
   "fromEntries",
   "apply",
   "call",
@@ -16232,11 +16274,14 @@ var STORING = /* @__PURE__ */ new Set([
   "construct",
   "freeze"
 ]);
-function createByteAliases({ checker, files, isDefaultLibrary, identity }) {
+var SPREADING = /* @__PURE__ */ new Set(["from", "concat"]);
+var IDENTITY_METHODS = /* @__PURE__ */ new Set(["includes", "indexOf", "lastIndexOf", "has", "get", "set", "add", "delete"]);
+function createAliases({ checker, files, isDefaultLibrary, identity }) {
   const allNodes = [];
   const nodes = /* @__PURE__ */ new Map();
   const exprNodes = /* @__PURE__ */ new Map();
   const writes = [];
+  const observes = [];
   let memories = 0;
   const heap = makeNode();
   const memoryOf = /* @__PURE__ */ new Map();
@@ -16271,46 +16316,59 @@ function createByteAliases({ checker, files, isDefaultLibrary, identity }) {
     return node;
   }
   const builtinDeclaration = (declaration) => !declaration || isDefaultLibrary(declaration.getSourceFile());
+  const builtinType = (type) => type.getSymbol()?.declarations?.every(builtinDeclaration) ?? false;
   function typeName(type) {
     const symbol = type.aliasSymbol ?? type.getSymbol();
     return symbol?.getName();
   }
-  function isBytes(type, depth = 0) {
+  const dictionary = (type) => type.flags & typescript_default.TypeFlags.Object && !checker.isArrayType(type) && !checker.isTupleType(type) && checker.getIndexInfosOfType(type).length > 0 && !checker.getPropertiesOfType(type).length && !type.getCallSignatures().length;
+  function isTracked(type, depth = 0) {
     if (!type || depth > 3) return false;
-    if (type.isUnion()) return type.types.some((part) => isBytes(part, depth + 1));
+    if (type.isUnion()) return type.types.some((part) => isTracked(part, depth + 1));
+    if (checker.isArrayType(type)) return true;
     const name = typeName(type);
-    if (name && BYTE_TYPES.has(name)) return type.getSymbol()?.declarations?.every(builtinDeclaration) ?? false;
-    if (name === "Promise" || name === "PromiseLike") return isBytes(checker.getTypeArguments(type)?.[0], depth + 1);
-    return false;
+    if (name && (BYTE_TYPES.has(name) || COLLECTIONS.has(name))) return builtinType(type);
+    if (name === "Promise" || name === "PromiseLike") return isTracked(checker.getTypeArguments(type)?.[0], depth + 1);
+    return dictionary(type);
+  }
+  function partsOf(type) {
+    const parts = [...checker.getTypeArguments?.(type) ?? []];
+    for (const info of checker.getIndexInfosOfType(type)) parts.push(info.type);
+    return parts;
   }
   const holding = /* @__PURE__ */ new Map();
-  function holdsBytes(type, depth = 0) {
+  function holds(type, depth = 0) {
     if (!type || depth > 4) return false;
     if (holding.has(type)) return holding.get(type);
     holding.set(type, false);
-    let result = isBytes(type);
-    if (!result && type.isUnionOrIntersection()) result = type.types.some((part) => holdsBytes(part, depth + 1));
+    let result = isTracked(type);
+    if (!result && type.isUnionOrIntersection()) result = type.types.some((part) => holds(part, depth + 1));
     if (!result && type.flags & typescript_default.TypeFlags.Object) {
-      const args = checker.getTypeArguments?.(type) ?? [];
-      result = args.some((arg) => holdsBytes(arg, depth + 1)) || (typescript_default.getObjectFlags(type) & typescript_default.ObjectFlags.Anonymous || typescript_default.getObjectFlags(type) & typescript_default.ObjectFlags.Interface || typescript_default.getObjectFlags(type) & typescript_default.ObjectFlags.Class) && !builtinType(type) && checker.getPropertiesOfType(type).some((property2) => holdsBytes(checker.getTypeOfSymbol(property2), depth + 1));
+      result = partsOf(type).some((arg) => holds(arg, depth + 1)) || (typescript_default.getObjectFlags(type) & typescript_default.ObjectFlags.Anonymous || typescript_default.getObjectFlags(type) & typescript_default.ObjectFlags.Interface || typescript_default.getObjectFlags(type) & typescript_default.ObjectFlags.Class) && !builtinType(type) && checker.getPropertiesOfType(type).some((property2) => holds(checker.getTypeOfSymbol(property2), depth + 1));
     }
     holding.set(type, result);
     return result;
   }
-  const builtinType = (type) => type.getSymbol()?.declarations?.every(builtinDeclaration) ?? false;
-  const holdsAt = (node) => {
+  function elementsHold(type, depth = 0) {
+    if (!type || depth > 3) return false;
+    if (type.isUnionOrIntersection()) return type.types.some((part) => elementsHold(part, depth + 1));
+    if (BYTE_TYPES.has(typeName(type) ?? "")) return false;
+    return partsOf(type).some((part) => holds(part)) || !builtinType(type) && checker.getPropertiesOfType(type).some((property2) => holds(checker.getTypeOfSymbol(property2)));
+  }
+  const typeAt = (node) => {
     try {
-      return holdsBytes(checker.getTypeAtLocation(node));
+      return checker.getTypeAtLocation(node);
     } catch {
-      return false;
+      return void 0;
     }
   };
+  const holdsAt = (node) => holds(typeAt(node));
+  const elementsHoldAt = (node) => elementsHold(typeAt(node));
+  const trackedAt = (node) => isTracked(typeAt(node));
   const bytesAt = (node) => {
-    try {
-      return isBytes(checker.getTypeAtLocation(node));
-    } catch {
-      return false;
-    }
+    const type = typeAt(node);
+    const parts = type?.isUnion() ? type.types : [type];
+    return parts.some((part) => part && BYTE_TYPES.has(typeName(part) ?? "") && builtinType(part));
   };
   const strip3 = (node) => {
     while (typescript_default.isParenthesizedExpression(node) || typescript_default.isAsExpression(node) || typescript_default.isNonNullExpression(node) || typescript_default.isTypeAssertionExpression(node) || typescript_default.isSatisfiesExpression?.(node)) node = node.expression;
@@ -16341,13 +16399,13 @@ function createByteAliases({ checker, files, isDefaultLibrary, identity }) {
         return;
       }
       const target = targets[Math.min(index, targets.length - 1)];
-      if (target && bytesAt(arg)) flow(expr(arg), target);
+      if (target && trackedAt(arg)) flow(expr(arg), target);
     });
   }
   function escape(args) {
     for (const arg of args) {
       if (typescript_default.isSpreadElement(arg)) continue;
-      if (bytesAt(arg)) flow(expr(arg), heap);
+      if (trackedAt(arg)) flow(expr(arg), heap);
     }
   }
   function expr(node) {
@@ -16378,11 +16436,12 @@ function createByteAliases({ checker, files, isDefaultLibrary, identity }) {
     if (typescript_default.isPropertyAccessExpression(node)) {
       const name = node.name.text;
       if (name === "buffer" && bytesAt(node.expression)) return [expr(node.expression)];
+      if (trackedAt(node.expression) && !bytesAt(node.expression)) return [heap];
       return [fieldNode(name)];
     }
     if (typescript_default.isElementAccessExpression(node)) {
       const key = strip3(node.argumentExpression);
-      if (typescript_default.isStringLiteral(key)) return [fieldNode(key.text)];
+      if (typescript_default.isStringLiteral(key) && !trackedAt(node.expression)) return [fieldNode(key.text)];
       return [heap];
     }
     if (typescript_default.isCallExpression(node)) return callSources(node);
@@ -16397,9 +16456,11 @@ function createByteAliases({ checker, files, isDefaultLibrary, identity }) {
         const buffer = name === "DataView" || parts.some((part) => /ArrayBuffer/u.test(typeName(part) ?? ""));
         if (buffer) return [expr(first), fresh(node)];
       }
-      if (!(name && (TYPED2.has(name) || name === "DataView"))) escape(node.arguments ?? []);
-      return [fresh(node)];
+      if (name && (TYPED2.has(name) || name === "DataView")) return [fresh(node)];
+      escape(node.arguments ?? []);
+      return (node.arguments ?? []).some((arg) => elementsHoldAt(arg) || holdsAt(arg) && name === "Array") ? [heap, fresh(node)] : [fresh(node)];
     }
+    if (typescript_default.isArrayLiteralExpression(node) || typescript_default.isObjectLiteralExpression(node)) return [fresh(node)];
     return [heap, fresh(node)];
   }
   function callSources(node) {
@@ -16410,9 +16471,9 @@ function createByteAliases({ checker, files, isDefaultLibrary, identity }) {
     if (typescript_default.isPropertyAccessExpression(callee)) {
       const receiver = callee.expression;
       const name = callee.name.text;
-      if (bytesAt(receiver) && builtinDeclaration(declaration)) {
-        if (VIEWING_METHODS.has(name)) return [expr(receiver)];
-        return [fresh(node)];
+      if (trackedAt(receiver) && builtinDeclaration(declaration)) {
+        if (SELF_METHODS.has(name)) return [expr(receiver)];
+        return elementsHoldAt(receiver) ? [heap, fresh(node)] : [fresh(node)];
       }
     }
     if (declaration && !builtinDeclaration(declaration) && isFunction(declaration) && declaration.body) {
@@ -16433,8 +16494,8 @@ function createByteAliases({ checker, files, isDefaultLibrary, identity }) {
       return [heap, fresh(node)];
     }
     if (STORING.has(builtinName2)) escape(args);
-    const container = typescript_default.isPropertyAccessExpression(callee) && holdsAt(callee.expression);
-    const passes = STORING.has(builtinName2) && args.some((arg) => typescript_default.isSpreadElement(arg) || holdsAt(arg));
+    const container = typescript_default.isPropertyAccessExpression(callee) && elementsHoldAt(callee.expression);
+    const passes = args.some((arg) => typescript_default.isSpreadElement(arg) ? elementsHoldAt(arg.expression) : SPREADING.has(builtinName2) ? elementsHoldAt(arg) : STORING.has(builtinName2) && holdsAt(arg));
     return container || passes ? [heap, fresh(node)] : [fresh(node)];
   }
   function store(target, value) {
@@ -16444,10 +16505,10 @@ function createByteAliases({ checker, files, isDefaultLibrary, identity }) {
       const symbol = symbolAt(target);
       if (symbol) flow(from, symbolNode(symbol));
     } else if (typescript_default.isPropertyAccessExpression(target)) {
-      flow(from, fieldNode(target.name.text));
+      flow(from, trackedAt(target.expression) ? heap : fieldNode(target.name.text));
     } else if (typescript_default.isElementAccessExpression(target)) {
       const key = strip3(target.argumentExpression);
-      flow(from, typescript_default.isStringLiteral(key) ? fieldNode(key.text) : heap);
+      flow(from, typescript_default.isStringLiteral(key) && !trackedAt(target.expression) ? fieldNode(key.text) : heap);
     } else {
       flow(from, heap);
     }
@@ -16463,7 +16524,8 @@ function createByteAliases({ checker, files, isDefaultLibrary, identity }) {
         const key = element.propertyName ?? element.name;
         const field = typescript_default.isIdentifier(key) || typescript_default.isStringLiteral(key) ? fieldNode(key.text) : heap;
         bind(element.name, element.dotDotDotToken ? heap : field);
-        if (element.initializer && bytesAt(element.initializer)) bind(element.name, expr(element.initializer));
+        bind(element.name, heap);
+        if (element.initializer && trackedAt(element.initializer)) bind(element.name, expr(element.initializer));
       }
       return;
     }
@@ -16471,13 +16533,16 @@ function createByteAliases({ checker, files, isDefaultLibrary, identity }) {
       for (const element of name.elements) {
         if (typescript_default.isOmittedExpression(element)) continue;
         bind(element.name, heap);
-        if (element.initializer && bytesAt(element.initializer)) bind(element.name, expr(element.initializer));
+        if (element.initializer && trackedAt(element.initializer)) bind(element.name, expr(element.initializer));
       }
     }
   }
   function write(target) {
     if (initializing(strip3(target))) return;
     writes.push(expr(target));
+  }
+  function observe(target) {
+    observes.push(expr(target));
   }
   const initializers = /* @__PURE__ */ new Map();
   function initializing(target) {
@@ -16489,10 +16554,11 @@ function createByteAliases({ checker, files, isDefaultLibrary, identity }) {
     const writesOf = initializers.get(declaration);
     return Boolean(writesOf?.has(target));
   }
+  const freshCollection = (init) => typescript_default.isArrayLiteralExpression(init) || typescript_default.isObjectLiteralExpression(init) || typescript_default.isNewExpression(init) && typescript_default.isIdentifier(init.expression) && (TYPED2.has(init.expression.text) || ["Map", "Set", "Array"].includes(init.expression.text)) && builtinDeclaration(checker.getResolvedSignature(init)?.declaration);
   function initializesOnly(declaration, symbol) {
     const init = declaration.initializer && strip3(declaration.initializer);
-    if (!init || !typescript_default.isNewExpression(init) || !typescript_default.isIdentifier(init.expression) || !TYPED2.has(init.expression.text)) return void 0;
-    const [first] = init.arguments ?? [];
+    if (!init || !freshCollection(init)) return void 0;
+    const [first] = typescript_default.isNewExpression(init) ? init.arguments ?? [] : [];
     if (first && bytesAt(first) && /ArrayBuffer/u.test(typeName(checker.getTypeAtLocation(first)) ?? "")) return void 0;
     const owner = enclosingFunction(declaration) ?? declaration.getSourceFile();
     const written3 = [];
@@ -16537,30 +16603,17 @@ function createByteAliases({ checker, files, isDefaultLibrary, identity }) {
       const outer = parent.parent;
       const assigned = typescript_default.isBinaryExpression(outer) && outer.left === parent && outer.operatorToken.kind >= K15.FirstAssignment && outer.operatorToken.kind <= K15.LastAssignment;
       const stepped = (typescript_default.isPrefixUnaryExpression(outer) || typescript_default.isPostfixUnaryExpression(outer)) && (outer.operator === K15.PlusPlusToken || outer.operator === K15.MinusMinusToken);
-      return assigned || stepped ? "write" : "read";
+      if (assigned || stepped) return "write";
+      return elementsHoldAt(child) ? "escape" : "read";
     }
     if (typescript_default.isPropertyAccessExpression(parent) && parent.expression === child) {
       const name = parent.name.text;
       const call = typescript_default.isCallExpression(parent.parent) && parent.parent.expression === parent;
-      if (call && WRITING_METHODS.has(name)) return "write";
-      if (name === "length" || name === "byteLength" || name === "byteOffset") return "read";
-      if (call && [
-        "slice",
-        "indexOf",
-        "lastIndexOf",
-        "includes",
-        "join",
-        "at",
-        "every",
-        "some",
-        "find",
-        "findIndex",
-        "reduce",
-        "forEach",
-        "map",
-        "filter",
-        "toString"
-      ].includes(name)) return "read";
+      if (call && CHANGING_METHODS.has(name)) {
+        return parent.parent.arguments.some((arg) => holdsAt(arg)) && elementsHoldAt(child) ? "escape" : "write";
+      }
+      if (name === "length" || name === "byteLength" || name === "byteOffset" || name === "size") return "read";
+      if (call && READING_METHODS.has(name) && !elementsHoldAt(child)) return "read";
       return "escape";
     }
     if (typescript_default.isSpreadElement(parent) || typescript_default.isForOfStatement(parent) && parent.expression === child) return "read";
@@ -16606,55 +16659,63 @@ function createByteAliases({ checker, files, isDefaultLibrary, identity }) {
     const parent = node.parent;
     return parent && "name" in parent && parent.name === node;
   }
+  const IDENTITY = /* @__PURE__ */ new Set([K15.EqualsEqualsEqualsToken, K15.ExclamationEqualsEqualsToken, K15.EqualsEqualsToken, K15.ExclamationEqualsToken]);
   function visit(node) {
     if (typescript_default.isVariableDeclaration(node) && node.initializer) {
-      if (typescript_default.isIdentifier(node.name) ? bytesAt(node.initializer) : true) bind(node.name, bytesAt(node.initializer) ? expr(node.initializer) : heap);
+      if (typescript_default.isIdentifier(node.name) ? trackedAt(node.initializer) : true) bind(node.name, trackedAt(node.initializer) ? expr(node.initializer) : heap);
     } else if (typescript_default.isParameter(node)) {
-      if (node.initializer && bytesAt(node.initializer)) bind(node.name, expr(node.initializer));
+      if (node.initializer && trackedAt(node.initializer)) bind(node.name, expr(node.initializer));
       if (!typescript_default.isIdentifier(node.name)) bind(node.name, heap);
       if (typescript_default.isParameterPropertyDeclaration?.(node, node.parent) && typescript_default.isIdentifier(node.name)) {
         flow(symbolNode(checker.getSymbolAtLocation(node.name)), fieldNode(node.name.text));
       }
-    } else if (typescript_default.isPropertyDeclaration(node) && node.initializer && bytesAt(node.initializer)) {
+    } else if (typescript_default.isPropertyDeclaration(node) && node.initializer && trackedAt(node.initializer)) {
       if (typescript_default.isIdentifier(node.name) || typescript_default.isPrivateIdentifier(node.name)) flow(expr(node.initializer), fieldNode(node.name.text));
     } else if (typescript_default.isBinaryExpression(node)) {
       const op = node.operatorToken.kind;
       const assign = op === K15.EqualsToken || op === K15.QuestionQuestionEqualsToken || op === K15.BarBarEqualsToken || op === K15.AmpersandAmpersandEqualsToken;
       if (assign && typescript_default.isArrayLiteralExpression(strip3(node.left))) {
-        for (const element of strip3(node.left).elements) if (bytesAt(element)) flow(heap, expr(element));
+        for (const element of strip3(node.left).elements) if (trackedAt(element)) flow(heap, expr(element));
         for (const element of strip3(node.left).elements) if (typescript_default.isIdentifier(strip3(element))) store(element, node.left);
-      } else if (assign && bytesAt(node.right)) {
+      } else if (assign && trackedAt(node.right)) {
         store(node.left, node.right);
       }
       if (op >= K15.FirstCompoundAssignment && op <= K15.LastCompoundAssignment || op === K15.EqualsToken) {
         elementWrite(node.left);
       }
+      if (IDENTITY.has(op)) {
+        if (trackedAt(node.left)) observe(node.left);
+        if (trackedAt(node.right)) observe(node.right);
+      }
     } else if (typescript_default.isPrefixUnaryExpression(node) || typescript_default.isPostfixUnaryExpression(node)) {
       if (node.operator === K15.PlusPlusToken || node.operator === K15.MinusMinusToken) elementWrite(node.operand);
-    } else if (typescript_default.isReturnStatement(node) && node.expression && bytesAt(node.expression)) {
+    } else if (typescript_default.isDeleteExpression(node)) {
+      elementWrite(node.expression);
+    } else if (typescript_default.isReturnStatement(node) && node.expression && trackedAt(node.expression)) {
       const fn = enclosingFunction(node);
       if (fn) flow(expr(node.expression), returnNode(fn));
-    } else if (typescript_default.isArrowFunction(node) && !typescript_default.isBlock(node.body) && bytesAt(node.body)) {
+    } else if (typescript_default.isArrowFunction(node) && !typescript_default.isBlock(node.body) && trackedAt(node.body)) {
       flow(expr(node.body), returnNode(node));
-    } else if (typescript_default.isYieldExpression(node) && node.expression && bytesAt(node.expression)) {
+    } else if (typescript_default.isYieldExpression(node) && node.expression && trackedAt(node.expression)) {
       flow(expr(node.expression), heap);
-    } else if (typescript_default.isPropertyAssignment(node) && bytesAt(node.initializer)) {
-      if (typescript_default.isIdentifier(node.name) || typescript_default.isStringLiteral(node.name)) flow(expr(node.initializer), fieldNode(node.name.text));
+    } else if (typescript_default.isPropertyAssignment(node) && trackedAt(node.initializer)) {
+      const dict = node.parent && trackedAt(node.parent);
+      if (!dict && (typescript_default.isIdentifier(node.name) || typescript_default.isStringLiteral(node.name))) flow(expr(node.initializer), fieldNode(node.name.text));
       else flow(expr(node.initializer), heap);
     } else if (typescript_default.isShorthandPropertyAssignment(node)) {
       const symbol = checker.getShorthandAssignmentValueSymbol(node);
-      if (symbol && bytesAt(node.name)) flow(symbolNode(symbol), fieldNode(node.name.text));
+      if (symbol && trackedAt(node.name)) flow(symbolNode(symbol), node.parent && trackedAt(node.parent) ? heap : fieldNode(node.name.text));
     } else if (typescript_default.isArrayLiteralExpression(node)) {
-      for (const element of node.elements) if (!typescript_default.isSpreadElement(element) && bytesAt(element)) flow(expr(element), heap);
+      for (const element of node.elements) if (!typescript_default.isSpreadElement(element) && trackedAt(element)) flow(expr(element), heap);
     } else if (typescript_default.isForOfStatement(node) || typescript_default.isForInStatement(node)) {
       const initializer = node.initializer;
       if (typescript_default.isVariableDeclarationList(initializer)) for (const declaration of initializer.declarations) bind(declaration.name, heap);
-      else if (bytesAt(initializer)) flow(heap, expr(initializer));
+      else if (trackedAt(initializer)) flow(heap, expr(initializer));
     } else if (typescript_default.isCatchClause(node) && node.variableDeclaration) {
       bind(node.variableDeclaration.name, heap);
     } else if (typescript_default.isCallExpression(node) || typescript_default.isNewExpression(node)) {
       callWrites(node);
-      if (bytesAt(node)) expr(node);
+      if (trackedAt(node)) expr(node);
       else if (typescript_default.isCallExpression(node)) callSources(node);
       else if (node.arguments) escapeUnresolved(node);
     }
@@ -16662,7 +16723,7 @@ function createByteAliases({ checker, files, isDefaultLibrary, identity }) {
       for (const param of params(node)) flow(heap, param);
       flow(returnNode(node), heap);
     }
-    if (typescript_default.isExpression(node) && bytesAt(node) && !typescript_default.isTypeNode?.(node)) expr(node);
+    if (typescript_default.isExpression(node) && trackedAt(node) && !typescript_default.isTypeNode?.(node)) expr(node);
     typescript_default.forEachChild(node, visit);
   }
   function escapeUnresolved(node) {
@@ -16672,24 +16733,30 @@ function createByteAliases({ checker, files, isDefaultLibrary, identity }) {
   }
   function elementWrite(target) {
     target = strip3(target);
-    if (typescript_default.isElementAccessExpression(target) && bytesAt(target.expression)) write(target.expression);
+    if ((typescript_default.isElementAccessExpression(target) || typescript_default.isPropertyAccessExpression(target)) && trackedAt(target.expression)) {
+      write(target.expression);
+    }
   }
   function callWrites(node) {
     const callee = strip3(node.expression);
     const declaration = checker.getResolvedSignature(node)?.declaration;
     const args = [...node.arguments ?? []];
-    if (typescript_default.isCallExpression(node) && typescript_default.isPropertyAccessExpression(callee) && bytesAt(callee.expression) && builtinDeclaration(declaration)) {
-      const name2 = callee.name.text;
-      if (WRITING_METHODS.has(name2) || /^set(?:U?Int|Float|BigU?Int)\d+$/u.test(name2)) write(callee.expression);
-    }
     const builtin = builtinDeclaration(declaration);
+    if (typescript_default.isCallExpression(node) && typescript_default.isPropertyAccessExpression(callee) && trackedAt(callee.expression) && builtin) {
+      const name2 = callee.name.text;
+      if (CHANGING_METHODS.has(name2) || /^set(?:U?Int|Float|BigU?Int)\d+$/u.test(name2)) write(callee.expression);
+      if (IDENTITY_METHODS.has(name2) && !bytesAt(callee.expression) && args[0] && !typescript_default.isSpreadElement(args[0]) && trackedAt(args[0])) observe(args[0]);
+    }
+    const owner = typescript_default.isPropertyAccessExpression(callee) && typescript_default.isIdentifier(callee.expression) ? callee.expression.text : "";
     const name = typescript_default.isPropertyAccessExpression(callee) ? callee.name.text : typescript_default.isIdentifier(callee) ? callee.text : "";
-    const writer = builtin ? ["getRandomValues", "encodeInto"].includes(name) || /^Atomics$/u.test(
-      typescript_default.isPropertyAccessExpression(callee) && typescript_default.isIdentifier(callee.expression) ? callee.expression.text : ""
-    ) : !declaration || !isFunction(declaration) || !declaration.body;
+    if (builtin && owner === "Object" && name === "is") {
+      for (const arg of args) if (!typescript_default.isSpreadElement(arg) && trackedAt(arg)) observe(arg);
+    }
+    if (builtin && owner === "Object" && name === "assign" && args[0] && trackedAt(args[0])) write(args[0]);
+    const writer = builtin ? ["getRandomValues", "encodeInto"].includes(name) || owner === "Atomics" : !declaration || !isFunction(declaration) || !declaration.body;
     const host = declaration && !builtin && !declaration.body && !files.has(declaration.getSourceFile());
     if (builtin ? writer : host) {
-      for (const arg of args) if (!typescript_default.isSpreadElement(arg) && bytesAt(arg)) write(arg);
+      for (const arg of args) if (!typescript_default.isSpreadElement(arg) && trackedAt(arg)) write(arg);
     }
   }
   function exported(fn) {
@@ -16735,20 +16802,23 @@ function createByteAliases({ checker, files, isDefaultLibrary, identity }) {
   solve();
   const written2 = /* @__PURE__ */ new Set();
   for (const node of writes) for (const id of node.pts) written2.add(id);
+  const observed = /* @__PURE__ */ new Set();
+  for (const node of observes) for (const id of node.pts) observed.add(id);
   return {
-    // Whether copying the bytes `node` views is exact: no code writes any memory it may view.
+    // Whether copying the collection (or the bytes) `node` is or views is exact: no code changes
+    // any memory it may be, and none compares one by identity.
     copyExact(node) {
       const known = exprNodes.get(strip3(node));
       if (!known) return false;
-      for (const id of known.pts) if (written2.has(id)) return false;
+      for (const id of known.pts) if (written2.has(id) || observed.has(id)) return false;
       return true;
     },
-    // Why copying is not exact, for diagnostics: the places that made the written memories it views.
+    // Why copying is not exact, for diagnostics: the places that made the changed or compared memories.
     describe(node) {
       const known = exprNodes.get(strip3(node));
       if (!known) return "not analyzed";
       const sites = new Map([...memoryOf].map(([site, id]) => [id, site]));
-      return [...known.pts].filter((id) => written2.has(id)).map((id) => sites.get(id)?.getText?.().slice(0, 60) ?? "a parameter of an exported function").join("; ");
+      return [...known.pts].filter((id) => written2.has(id) || observed.has(id)).map((id) => (written2.has(id) ? "changed: " : "compared: ") + (sites.get(id)?.getText?.().slice(0, 60) ?? "a parameter of an exported function")).join("; ");
     }
   };
 }
@@ -16858,7 +16928,7 @@ var dictOf = (type) => /^dict<(.*)>$/u.exec(type ?? "")?.[1];
 var mapOf = (type) => /^map<(f64|bool|text),(.*)>$/u.exec(type ?? "")?.slice(1);
 var setOf = (type) => /^set<(f64|bool|text)>$/u.exec(type ?? "")?.[1];
 var keyOf = (type) => mapOf(type)?.[0] ?? setOf(type);
-var COLLECTIONS = /* @__PURE__ */ new Set(["Map", "ReadonlyMap", "Set", "ReadonlySet"]);
+var COLLECTIONS2 = /* @__PURE__ */ new Set(["Map", "ReadonlyMap", "Set", "ReadonlySet"]);
 var ITERATOR_KEY = "@@iterator";
 var ASYNC_ITERATOR_KEY = "@@asyncIterator";
 var typedOf = (type) => /^typed<(u8|i8|u16|i16|u32|i32|f32|f64|view)>$/u.exec(type ?? "")?.[1];
@@ -17138,7 +17208,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     isHostModule
   );
   let aliasAnalysis;
-  const byteAliases = () => aliasAnalysis ??= createByteAliases({ checker, files: new Set(modules.keys()), isDefaultLibrary, identity });
+  const aliasesOf = () => aliasAnalysis ??= createAliases({ checker, files: new Set(modules.keys()), isDefaultLibrary, identity });
   const symbols = keyed();
   const funcs = keyed();
   const constants = keyed();
@@ -17272,7 +17342,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     }
   });
   let ctorState;
-  const CHANGING_METHODS = /* @__PURE__ */ new Set([
+  const CHANGING_METHODS2 = /* @__PURE__ */ new Set([
     "push",
     "pop",
     "shift",
@@ -17665,7 +17735,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       const element = ownedType(checker.getTypeArguments(type)[0]);
       return element && element !== "bytes" && element !== "dataview" ? arrayOf(element) : void 0;
     }
-    if (COLLECTIONS.has(type.symbol?.name) && type.symbol.declarations?.every(
+    if (COLLECTIONS2.has(type.symbol?.name) && type.symbol.declarations?.every(
       (decl) => isDefaultLibrary(decl.getSourceFile())
     )) {
       const [keyType, valueTypeArgument] = checker.getTypeArguments(type);
@@ -17804,7 +17874,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     const sharing = sharedCollectionOf(definedOf(target) ?? target);
     if (sharing?.sharedCollection === "typed<u8>" && value.type === "bytes") {
       const valueNode2 = node && (typescript_default.isShorthandPropertyAssignment(node) ? node.name : typescript_default.isPropertyAssignment(node) ? node.initializer : node);
-      if (!valueNode2 || !typescript_default.isExpression(valueNode2) || !byteAliases().copyExact(valueNode2)) {
+      if (!valueNode2 || !typescript_default.isExpression(valueNode2) || !aliasesOf().copyExact(valueNode2)) {
         fail2(node, "a Uint8Array view of bytes the program shares and writes is unsupported; pass a copy (slice) instead");
       }
       const made = { kind: "objnew", class: sharing.name, fields: [{ kind: "typednew", type: "typed<u8>", source: value.ir }] };
@@ -17872,7 +17942,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     if (definedOf(target) === value.type) return { kind: "some", value: value.ir };
     const valueNode = node && (typescript_default.isShorthandPropertyAssignment(node) ? node.name : typescript_default.isPropertyAssignment(node) ? node.initializer : node);
     if (value.type === "bytes" && (target === "typed<u8>" || definedOf(target) === "typed<u8>") && valueNode && typescript_default.isExpression(valueNode)) {
-      if (!byteAliases().copyExact(valueNode)) {
+      if (!aliasesOf().copyExact(valueNode)) {
         fail2(node, "storing this Uint8Array view copies its bytes, but the program may write them (or the bytes it views) while both are in use, which JavaScript would show through both; store a copy (slice) instead");
       }
       const copy = { kind: "typednew", type: "typed<u8>", source: value.ir };
@@ -17977,6 +18047,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     return { kind: "bytefallback", left: { kind: "optionalchain", input: value.ir, name, then }, right: FALSE };
   }
   function owned(value, node, symbol) {
+    if (sharedRead(value) && exactCopy(value, node)) return value;
     if (sharedRead(value)) {
       failShared(node, shareableKind(value.type), "storing an array, dictionary, Map or Set read from a field into another value would share it in JavaScript; copy it explicitly (for example [...x])");
     }
@@ -18026,8 +18097,8 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       if (typescript_default.isIdentifier(child) && child.pos > node.pos && referenced2 === symbol) later = true;
       else typescript_default.forEachChild(child, scan);
     })(currentFunction);
-    const copies = () => value.type === "typed<u8>" && byteAliases().copyExact(node);
-    const copy = () => ({ type: "typed<u8>", ir: { kind: "typednew", type: "typed<u8>", source: coerce(value, "bytes", node) } });
+    const copies = () => definedOf(value.type) === void 0 && exactCopy(value, node);
+    const copy = () => copyOf(value, node);
     if (later) {
       if (copies()) return copy();
       failShared(node, shareableKind(value.type), "an array stored in a value cannot be used afterwards (JavaScript would share it)");
@@ -18358,7 +18429,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     }
     if (!(defined.flags & typescript_default.TypeFlags.Object)) return name;
     if (defined.getCallSignatures().length) return `${name}${unsupportedSignature(defined, depth)}`;
-    if (COLLECTIONS.has(defined.symbol?.name) && defined.symbol.declarations?.every((decl) => isDefaultLibrary(decl.getSourceFile()))) {
+    if (COLLECTIONS2.has(defined.symbol?.name) && defined.symbol.declarations?.every((decl) => isDefaultLibrary(decl.getSourceFile()))) {
       const [key, value] = checker.getTypeArguments(defined);
       if (key && !["f64", "bool", "text"].includes(valueType(key))) return `${name} (key ${typeName(key)}: only numbers, strings and booleans)`;
       return value && !ownedType(value) ? `${name} (value ${unsupportedType(value, depth + 1)})` : name;
@@ -18664,7 +18735,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       d2.forEach((part, index2) => bindTypes(part, a2[index2], subst));
       return;
     }
-    if (COLLECTIONS.has(declared.symbol?.name) && COLLECTIONS.has(actual.symbol?.name)) {
+    if (COLLECTIONS2.has(declared.symbol?.name) && COLLECTIONS2.has(actual.symbol?.name)) {
       const [d2, a2] = [checker.getTypeArguments(declared), checker.getTypeArguments(actual)];
       d2.forEach((part, index2) => bindTypes(part, a2[index2], subst));
       return;
@@ -19242,7 +19313,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
         let at = child;
         while (typescript_default.isParenthesizedExpression(at.parent) || typescript_default.isNonNullExpression(at.parent)) at = at.parent;
         const parent = at.parent;
-        if (typescript_default.isPropertyAccessExpression(parent) && parent.expression === at && !CHANGING_METHODS.has(parent.name.text)) return;
+        if (typescript_default.isPropertyAccessExpression(parent) && parent.expression === at && !CHANGING_METHODS2.has(parent.name.text)) return;
         if (typescript_default.isElementAccessExpression(parent) && parent.expression === at && readsCollection(child)) return;
         if (readsCollection(child) && !typescript_default.isPropertyAccessExpression(parent)) return;
         if (typescript_default.isCallExpression(parent) && parent.arguments.includes(at)) {
@@ -19261,7 +19332,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     const top = typescript_default.isExpressionStatement(context) ? stripParens3(context.expression) : void 0;
     const changes = (child) => {
       let receiver;
-      if (typescript_default.isCallExpression(child) && typescript_default.isPropertyAccessExpression(child.expression) && CHANGING_METHODS.has(child.expression.name.text)) {
+      if (typescript_default.isCallExpression(child) && typescript_default.isPropertyAccessExpression(child.expression) && CHANGING_METHODS2.has(child.expression.name.text)) {
         receiver = child.expression.expression;
       } else if (typescript_default.isBinaryExpression(child) && typescript_default.isAssignmentOperator(child.operatorToken.kind) && typescript_default.isElementAccessExpression(stripParens3(child.left))) {
         receiver = stripParens3(child.left).expression;
@@ -19298,7 +19369,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     let at = node;
     while (typescript_default.isParenthesizedExpression(at.parent) || typescript_default.isNonNullExpression(at.parent) || typescript_default.isAsExpression(at.parent) || typescript_default.isSatisfiesExpression(at.parent)) at = at.parent;
     const parent = at.parent;
-    if (typescript_default.isPropertyAccessExpression(parent) && parent.expression === at) return !CHANGING_METHODS.has(parent.name.text);
+    if (typescript_default.isPropertyAccessExpression(parent) && parent.expression === at) return !CHANGING_METHODS2.has(parent.name.text);
     if (typescript_default.isElementAccessExpression(parent) && parent.expression === at) {
       let use = parent;
       while (typescript_default.isParenthesizedExpression(use.parent) || typescript_default.isNonNullExpression(use.parent)) use = use.parent;
@@ -20400,7 +20471,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
           return { type: "text", ir: { kind: "textfromcodes", args: args.map((arg) => arg.ir), points: name === "fromCodePoint" } };
         }
         if (name === "subarray") {
-          if (sharedCollectionAt(receiver) && !byteAliases().copyExact(node)) {
+          if (sharedCollectionAt(receiver) && !aliasesOf().copyExact(node)) {
             fail2(node, "a subarray of a Uint8Array the program shares and writes is unsupported; use slice for a copy");
           }
           let input = expression(receiver, locals);
@@ -22100,7 +22171,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     if ((typescript_default.isPropertyAccessExpression(parent) || typescript_default.isElementAccessExpression(parent)) && parent.expression === node) {
       const grand = parent.parent;
       if (typescript_default.isBinaryExpression(grand) && typescript_default.isAssignmentOperator(grand.operatorToken.kind) && grand.left === parent) return true;
-      if (typescript_default.isPropertyAccessExpression(parent) && typescript_default.isCallExpression(grand) && grand.expression === parent && CHANGING_METHODS.has(parent.name.text)) return true;
+      if (typescript_default.isPropertyAccessExpression(parent) && typescript_default.isCallExpression(grand) && grand.expression === parent && CHANGING_METHODS2.has(parent.name.text)) return true;
     }
     const callable = fnOf(definedOf(local.type) ?? local.type);
     if (typescript_default.isCallExpression(parent) && parent.arguments.includes(node)) {
@@ -24122,9 +24193,11 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
           }
           return typescript_default.isArrayLiteralExpression(node) || typescript_default.isObjectLiteralExpression(node) || typescript_default.isNewExpression(node) || typescript_default.isCallExpression(node) && (top || typescript_default.isIdentifier(stripParens3(node.expression))) || freshGroups(typescript_default.isNonNullExpression(node) ? node.expression : node);
         };
-        if ((expr.type === "bytes" || expr.type === "typed<u8>") && !fresh(init, true) && byteAliases().copyExact(init)) {
+        if ((expr.type === "bytes" || expr.type === "typed<u8>") && !fresh(init, true) && aliasesOf().copyExact(init)) {
           const view = expr.type === "bytes" ? expr.ir : coerce(expr, "bytes", init);
           expr = { type: "typed<u8>", ir: { kind: "typednew", type: "typed<u8>", source: view } };
+        } else if (!fresh(init, true) && !(typescript_default.isAwaitExpression(init) && expr.ir.kind === "await") && !writtenBack(decl, init, locals) && exactCopy(expr, init) && !sharedCollections.has(expr.type)) {
+          expr = copyOf(expr, init);
         } else if (!fresh(init, true) && !(typescript_default.isAwaitExpression(init) && expr.ir.kind === "await") && !writtenBack(decl, init, locals)) {
           failShared(decl, shareableKind(expr.type), "an array, dictionary, Map or Set local must own a fresh literal, new collection or call result; aliasing is unsupported");
         }
@@ -25371,7 +25444,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
   function changesMap(node) {
     if (!typescript_default.isCallExpression(node) || !typescript_default.isPropertyAccessExpression(node.expression) || !["set", "add", "delete", "clear"].includes(node.expression.name.text)) return false;
     const receiver = changedMap(node);
-    return typescript_default.isIdentifier(receiver) && COLLECTIONS.has(checker.getTypeAtLocation(receiver).symbol?.name);
+    return typescript_default.isIdentifier(receiver) && COLLECTIONS2.has(checker.getTypeAtLocation(receiver).symbol?.name);
   }
   function classOf(type) {
     return /^class<(.*)>$/u.exec(type ?? "")?.[1];
@@ -27105,7 +27178,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       if (definedOf(value.type)) fail2(receiver, "changing a collection that may be missing is unsupported here; test it first");
       return { kind: "field", object: value.ir, field: "items" };
     };
-    if (typescript_default.isCallExpression(update) && typescript_default.isPropertyAccessExpression(update.expression) && !q(update.expression) && !q(update) && CHANGING_METHODS.has(update.expression.name.text)) {
+    if (typescript_default.isCallExpression(update) && typescript_default.isPropertyAccessExpression(update.expression) && !q(update.expression) && !q(update) && CHANGING_METHODS2.has(update.expression.name.text)) {
       const receiver = stripParens3(update.expression.expression);
       const info = handleAt(receiver, locals);
       if (!info) return void 0;
@@ -27564,7 +27637,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
           if (callee.name.text === "push" && arrayClassAt(receiver)) into.direct.add(arrayClassAt(receiver).items);
           const state = FIELD_MUTATORS.has(callee.name.text) && stateCollectionAt(receiver);
           if (state) into.direct.add(state);
-          const shared = CHANGING_METHODS.has(callee.name.text) && sharedCollectionAt(receiver);
+          const shared = CHANGING_METHODS2.has(callee.name.text) && sharedCollectionAt(receiver);
           if (shared) into.direct.add(shared.items);
           const member = memberAt(callee, true);
           if (member?.kind === "method") {
@@ -27714,6 +27787,22 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       if (!(typescript_default.isNonNullExpression(node) || typescript_default.isParenthesizedExpression(node) || (typescript_default.isElementAccessExpression(node) || typescript_default.isPropertyAccessExpression(node)) && !q(node))) return false;
       node = node.expression;
     }
+  }
+  function flatCollection(type) {
+    type = definedOf(type) ?? type;
+    if (type === "typed<u8>") return true;
+    if (!elementOf(type) && !mapOf(type) && !setOf(type)) return false;
+    const inner = type.slice(type.indexOf("<") + 1, -1);
+    return !/array<|map<|set<|dict<|typed<|bytes|dataview|record<|class<|fn<|func<|tuple|host<|js</u.test(inner);
+  }
+  function exactCopy(value, node) {
+    return flatCollection(value.type) && node && aliasesOf().copyExact(stripAssertions(node));
+  }
+  function copyOf(value, node) {
+    const type = definedOf(value.type) ?? value.type;
+    if (type === "typed<u8>") return { type, ir: { kind: "typednew", type, source: coerce(value, "bytes", node) } };
+    const copy = (ir2) => ir2.kind === "conditional" ? { ...ir2, yes: copy(ir2.yes), no: copy(ir2.no) } : ir2.kind === "group" ? copy(ir2.value) : elementOf(type) ? { kind: "arrayslice", input: ir2, start: { kind: "literal", type: "f64", value: "0" } } : { kind: "mapcopy", input: ir2 };
+    return { type, ir: copy(value.ir) };
   }
   function sharedRead(value) {
     let ir2 = value.ir;
@@ -28216,6 +28305,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       return { type: value.type, ir: { kind: "arrayslice", input: value.ir, start: { kind: "literal", type: "f64", value: "0" } } };
     }
     const bare = stripAssertions(node);
+    if (sharedRead(value) && exactCopy(value, node)) return copyOf(value, node);
     if ((sharedRead(value) || typescript_default.isIdentifier(bare) && fieldCopies.has(checker.getSymbolAtLocation(bare))) && !frozenStateReturn(node)) {
       failShared(node, shareableKind(value.type), "returning an array, dictionary, Map or Set read from a field would share it in JavaScript; return a copy (for example [...x])");
     }
@@ -28728,7 +28818,8 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     const data = binding?.data && !binding.state && !returnedParams.get(check.declaration)?.has(check.index);
     const view = typescript_default.isCallExpression(argument) && typescript_default.isPropertyAccessExpression(argument.expression) && ["subarray", "fill", "set", "sort", "reverse", "copyWithin"].includes(argument.expression.name.text) && /^(bytes|dataview|typed<)/u.test(valueType(checker.getTypeAtLocation(argument.expression.expression)) ?? "");
     const fresh = typescript_default.isArrayLiteralExpression(argument) || typescript_default.isObjectLiteralExpression(argument) || typescript_default.isCallExpression(argument) && !view || typescript_default.isNewExpression(argument);
-    if (!fresh && !data && !check.last) {
+    const exact = flatCollection(safeValueType(checker.getTypeAtLocation(check.node)) ?? "") && aliasesOf().copyExact(argument);
+    if (!fresh && !data && !check.last && !exact) {
       const kind = shareableKind(safeValueType(checker.getTypeAtLocation(check.node)));
       if (returnedParams.get(check.declaration)?.has(check.index)) {
         failShared(check.node, kind, "the callee returns this array or dictionary, which JavaScript would share with the result; pass a fresh value");

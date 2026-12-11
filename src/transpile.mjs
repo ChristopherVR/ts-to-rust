@@ -13,7 +13,7 @@ import { createPromiseLowering, promisedOf } from './promises.mjs';
 import { createGeneratorLowering, generatorParts, stepOf, yieldedOf } from './generators.mjs';
 import { createDynamic, DYN } from './dynamic.mjs';
 import { alwaysCaptured, compileRegex, RegexError } from './regex.mjs';
-import { createByteAliases } from './byte-aliases.mjs';
+import { createAliases } from './aliases.mjs';
 
 const K = ts.SyntaxKind;
 const LOCAL_CLASS = 'class expressions are unsupported here (a class in a function compiles when the variables it uses from the function keep their values and hold primitives or class objects, it has no static fields and is not generic, and it is only constructed, extended, tested with instanceof or called for static methods; see Classes in functions in docs/language/classes.md)';
@@ -401,7 +401,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
   const { numbers: modules, namespaceImports, dependencies, dynamicImports, dynamicAliases, staticModules } = discoverModules(source,
     program, project, allowPackages, fail, compilePackages, units, interop, isHostModule);
   let aliasAnalysis;
-  const byteAliases = () => aliasAnalysis ??= createByteAliases({ checker, files: new Set(modules.keys()), isDefaultLibrary, identity });
+  const aliasesOf = () => aliasAnalysis ??= createAliases({ checker, files: new Set(modules.keys()), isDefaultLibrary, identity });
   const symbols = keyed();
   const funcs = keyed();
   const constants = keyed();
@@ -1171,9 +1171,9 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     const sharing = sharedCollectionOf(definedOf(target) ?? target);
     if (sharing?.sharedCollection === 'typed<u8>' && value.type === 'bytes') {
       // A view (`bytes.subarray(1)`) shares its bytes: a new handle holding a copy reads the same
-      // when nothing writes those bytes while both are in use (see src/byte-aliases.mjs).
+      // when nothing writes those bytes while both are in use (see src/aliases.mjs).
       const valueNode = node && (ts.isShorthandPropertyAssignment(node) ? node.name : ts.isPropertyAssignment(node) ? node.initializer : node);
-      if (!valueNode || !ts.isExpression(valueNode) || !byteAliases().copyExact(valueNode)) {
+      if (!valueNode || !ts.isExpression(valueNode) || !aliasesOf().copyExact(valueNode)) {
         fail(node, 'a Uint8Array view of bytes the program shares and writes is unsupported; pass a copy (slice) instead');
       }
       const made = { kind: 'objnew', class: sharing.name, fields: [{ kind: 'typednew', type: 'typed<u8>', source: value.ir }] };
@@ -1240,10 +1240,10 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     if (value.type === 'undefined' && definedOf(target)) return { kind: 'undefined', type: target };
     if (definedOf(target) === value.type) return { kind: 'some', value: value.ir };
     // A borrowed view stored as owned bytes is copied, which is exact when nothing writes the
-    // bytes it views (see src/byte-aliases.mjs).
+    // bytes it views (see src/aliases.mjs).
     const valueNode = node && (ts.isShorthandPropertyAssignment(node) ? node.name : ts.isPropertyAssignment(node) ? node.initializer : node);
     if (value.type === 'bytes' && (target === 'typed<u8>' || definedOf(target) === 'typed<u8>') && valueNode && ts.isExpression(valueNode)) {
-      if (!byteAliases().copyExact(valueNode)) {
+      if (!aliasesOf().copyExact(valueNode)) {
         fail(node, 'storing this Uint8Array view copies its bytes, but the program may write them (or the bytes it views) while both are in use, which JavaScript would show through both; store a copy (slice) instead');
       }
       const copy = { kind: 'typednew', type: 'typed<u8>', source: value.ir };
@@ -1383,6 +1383,8 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
   // That is only invisible to the program if the local is never used again, and the move is
   // not repeated by a loop the local outlives. A borrowed parameter cannot be given away.
   function owned(value, node, symbol) {
+    // A field read is a copy: exact when nothing changes or compares what it may be.
+    if (sharedRead(value) && exactCopy(value, node)) return value;
     if (sharedRead(value)) {
       failShared(node, shareableKind(value.type), 'storing an array, dictionary, Map or Set read from a field into another value would share it in JavaScript; copy it explicitly (for example [...x])');
     }
@@ -1440,10 +1442,10 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       if (ts.isIdentifier(child) && child.pos > node.pos && referenced === symbol) later = true;
       else ts.forEachChild(child, scan);
     })(currentFunction);
-    // Typed arrays whose bytes nothing writes (src/byte-aliases.mjs) are stored as a copy where
+    // Typed arrays whose bytes nothing writes (src/aliases.mjs) are stored as a copy where
     // a move would be seen: reading the copy and the local gives the same bytes sharing would.
-    const copies = () => value.type === 'typed<u8>' && byteAliases().copyExact(node);
-    const copy = () => ({ type: 'typed<u8>', ir: { kind: 'typednew', type: 'typed<u8>', source: coerce(value, 'bytes', node) } });
+    const copies = () => definedOf(value.type) === undefined && exactCopy(value, node);
+    const copy = () => copyOf(value, node);
     if (later) {
       if (copies()) return copy();
       failShared(node, shareableKind(value.type), 'an array stored in a value cannot be used afterwards (JavaScript would share it)');
@@ -4189,7 +4191,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
         if (name === 'subarray') {
           // A view of a shared handle's bytes is a view of a copy: exact only when nothing
           // writes them while the view is in use (views of shared bytes are not supported yet).
-          if (sharedCollectionAt(receiver) && !byteAliases().copyExact(node)) {
+          if (sharedCollectionAt(receiver) && !aliasesOf().copyExact(node)) {
             fail(node, 'a subarray of a Uint8Array the program shares and writes is unsupported; use slice for a copy');
           }
           let input = expression(receiver, locals);
@@ -8430,11 +8432,15 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
             // A match's named groups are a new object at each read.
             || freshGroups(ts.isNonNullExpression(node) ? node.expression : node);
         };
-        if ((expr.type === 'bytes' || expr.type === 'typed<u8>') && !fresh(init, true) && byteAliases().copyExact(init)) {
-          // Bytes nothing writes while both are in use (see src/byte-aliases.mjs): a copy reads
+        if ((expr.type === 'bytes' || expr.type === 'typed<u8>') && !fresh(init, true) && aliasesOf().copyExact(init)) {
+          // Bytes nothing writes while both are in use (see src/aliases.mjs): a copy reads
           // the same as the shared bytes.
           const view = expr.type === 'bytes' ? expr.ir : coerce(expr, 'bytes', init);
           expr = { type: 'typed<u8>', ir: { kind: 'typednew', type: 'typed<u8>', source: view } };
+        } else if (!fresh(init, true) && !(ts.isAwaitExpression(init) && expr.ir.kind === 'await')
+            && !writtenBack(decl, init, locals) && exactCopy(expr, init) && !sharedCollections.has(expr.type)) {
+          // An alias of collections nothing changes or compares: the local owns a copy.
+          expr = copyOf(expr, init);
         } else if (!fresh(init, true) && !(ts.isAwaitExpression(init) && expr.ir.kind === 'await')
             && !writtenBack(decl, init, locals)) {
           failShared(decl, shareableKind(expr.type), 'an array, dictionary, Map or Set local must own a fresh literal, new collection or call result; aliasing is unsupported');
@@ -12276,6 +12282,31 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     }
   }
 
+  // A collection whose elements, keys and values hold no other collection, record or object, so
+  // a copy of it is whole: copying it is exact when the alias analysis (src/aliases.mjs) proves
+  // that nothing changes or compares by identity what it may be.
+  function flatCollection(type) {
+    type = definedOf(type) ?? type;
+    if (type === 'typed<u8>') return true;
+    if (!elementOf(type) && !mapOf(type) && !setOf(type)) return false;
+    const inner = type.slice(type.indexOf('<') + 1, -1);
+    return !/array<|map<|set<|dict<|typed<|bytes|dataview|record<|class<|fn<|func<|tuple|host<|js</u.test(inner);
+  }
+  function exactCopy(value, node) {
+    return flatCollection(value.type) && node && aliasesOf().copyExact(stripAssertions(node));
+  }
+  // An owned copy of a flat collection value (see `flatCollection`).
+  function copyOf(value, node) {
+    const type = definedOf(value.type) ?? value.type;
+    if (type === 'typed<u8>') return { type, ir: { kind: 'typednew', type, source: coerce(value, 'bytes', node) } };
+    // A choice copies the value it chooses (`onA ? augA : augB`).
+    const copy = ir => ir.kind === 'conditional' ? { ...ir, yes: copy(ir.yes), no: copy(ir.no) }
+      : ir.kind === 'group' ? copy(ir.value)
+      : elementOf(type) ? { kind: 'arrayslice', input: ir, start: { kind: 'literal', type: 'f64', value: '0' } }
+      : { kind: 'mapcopy', input: ir };
+    return { type, ir: copy(value.ir) };
+  }
+
   function sharedRead(value) {
     let ir = value.ir;
     while (ir && (ir.kind === 'unwrap' || ir.kind === 'some' || ir.kind === 'group')) ir = ir.value;
@@ -12861,6 +12892,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       return { type: value.type, ir: { kind: 'arrayslice', input: value.ir, start: { kind: 'literal', type: 'f64', value: '0' } } };
     }
     const bare = stripAssertions(node);
+    if (sharedRead(value) && exactCopy(value, node)) return copyOf(value, node);
     if ((sharedRead(value) || ts.isIdentifier(bare) && fieldCopies.has(checker.getSymbolAtLocation(bare))) && !frozenStateReturn(node)) {
       failShared(node, shareableKind(value.type), 'returning an array, dictionary, Map or Set read from a field would share it in JavaScript; return a copy (for example [...x])');
     }
@@ -13411,7 +13443,9 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       && /^(bytes|dataview|typed<)/u.test(valueType(checker.getTypeAtLocation(argument.expression.expression)) ?? '');
     const fresh = ts.isArrayLiteralExpression(argument) || ts.isObjectLiteralExpression(argument)
       || ts.isCallExpression(argument) && !view || ts.isNewExpression(argument);
-    if (!fresh && !data && !check.last) {
+    // An argument nothing changes or compares by identity: the callee's copy reads the same.
+    const exact = flatCollection(safeValueType(checker.getTypeAtLocation(check.node)) ?? '') && aliasesOf().copyExact(argument);
+    if (!fresh && !data && !check.last && !exact) {
       const kind = shareableKind(safeValueType(checker.getTypeAtLocation(check.node)));
       if (returnedParams.get(check.declaration)?.has(check.index)) {
         failShared(check.node, kind, 'the callee returns this array or dictionary, which JavaScript would share with the result; pass a fresh value');

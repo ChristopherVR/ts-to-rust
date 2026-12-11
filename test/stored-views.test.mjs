@@ -5,7 +5,7 @@ import { compareStrings, rejects } from './support/compare.mjs';
 // A Uint8Array view (`subarray`) stored as owned bytes (returned, kept in a field or an array)
 // is copied. The copy is exact when no code writes the bytes it views while both are in use,
 // which a whole-program analysis of which byte values may share memory proves (see
-// src/byte-aliases.mjs); writes to other bytes (a fresh header) do not matter.
+// src/aliases.mjs); writes to other bytes (a fresh header) do not matter.
 test('stored views of bytes nothing writes match JavaScript', async t => {
   await compareStrings(t, readFileSync(new URL('./fixtures/stored-views.ts', import.meta.url), 'utf8'), ['main']);
 });

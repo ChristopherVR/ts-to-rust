@@ -40,7 +40,7 @@ Required parameters typed as the built-in `Uint8Array` (also `Uint8Array | Uint8
 
 ### Stored views
 
-A view (`bytes.subarray(...)`, or one of a whole `ArrayBuffer`) shares its source's bytes in JavaScript. Storing a view as owned bytes copies it: returning it, keeping it in a record or class field, or pushing it into an array. The copy is exact when no code writes those bytes while both can be read, because reading the copy and reading the source then see the same bytes. A whole-program analysis proves this (`src/byte-aliases.mjs`):
+A view (`bytes.subarray(...)`, or one of a whole `ArrayBuffer`) shares its source's bytes in JavaScript. Storing a view as owned bytes copies it: returning it, keeping it in a record or class field, or pushing it into an array. The copy is exact when no code writes those bytes while both can be read, because reading the copy and reading the source then see the same bytes. A whole-program analysis proves this (`src/aliases.mjs`, which does the same for [other collections](sharing.md#copies-that-need-no-handle)):
 
 - **Memories:** every byte value gets the set of places that may have made its bytes. Those places are a `new`, a `slice`, a host result, or a parameter of a function called from outside the program. A view has the same set as its source.
 - **Flows it follows:** locals, parameters (calls to the program's own functions and methods), returns, record fields (one per field name), and containers (array, Map and Set elements, and values passed to or returned from function values, which share one summary).
