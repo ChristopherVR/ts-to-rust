@@ -30,6 +30,43 @@ Digits outside the allowed range (and a computed radix outside 2 to 36) are a `R
 
 JavaScript integer operators `&`, `|`, `^`, `<<`, `>>`, `>>>` and `~`, plus their compound assignments, convert operands with ECMAScript ToInt32 (ToUint32 for the left side of `>>>`), mask shift counts to five bits and return a number. NaN, infinities, fractions, negative zero and values beyond 2^53 match JavaScript bit for bit.
 
+## Integer arithmetic
+
+A `number` is an `f64`, but where the compiler proves that a value is always an integer in a known range, the generated code computes it with Rust integers (`i32`, `u32` or `i64`) and converts to `f64` only where the value leaves that arithmetic. Values it starts from:
+
+- the results of `&`, `|`, `^`, `<<`, `>>`, `>>>` and `~` (an `i32`, or a `u32` for `>>>`);
+- typed array and `Uint8Array` element reads (`bytes[i]!`), and `.length`;
+- integer literals, and number locals whose every assignment is such a value.
+
+`+`, `-`, `*` and `%` of such values, `Math.min`/`Math.max`, conditionals and comparisons stay integers as long as every possible result is an integer of magnitude at most 2^53 (where `f64` arithmetic is exact, so the integer is the double JavaScript computes) and can never be `-0`: `*` needs non-negative factors, `%` a non-negative dividend. `x + x` of an int32 `x` is an `i64`, not a wrapping `i32` sum. The counter of a `for` loop whose condition bounds it (`for (let i = 0; i < bytes.length; i++)`, also `i + 2 < n`, `i += 3`, and counting down to a bound) is an integer when nothing else changes it; a sum that grows every iteration (`total += bytes[i]!`) stays an `f64`. Collections are assumed to hold at most 2^48 elements. Element reads and writes at an integer index skip the `f64` index checks, and a string constant indexed by an integer (`ALPHABET[n & 63]`) is read in place.
+
+```ts
+export function crc32(data: Uint8Array): number {
+  let crc = 0xffffffff;
+  for (let i = 0; i < data.length; i++) crc = CRC_TABLE[(crc ^ data[i]!) & 0xff]! ^ (crc >>> 8);
+  return (crc ^ 0xffffffff) >>> 0;
+}
+```
+
+```rust
+// Abridged: the generated code reads data[i] inline.
+pub fn crc32(data: &[u8]) -> f64 {
+    let mut crc: i64 = 4294967295_i64;
+    {
+        let mut i: i64 = 0_i64;
+        while i < ((data).len() as i64) {
+            let byte = data.get(usize::try_from(i).unwrap_or(usize::MAX)).copied().expect("value is not undefined");
+            crc = i64::from((CRC_TABLE.as_slice().get((((crc as i32) ^ i32::from(byte)) & 255_i32) as usize)
+                .copied().expect("value is not undefined") as i32) ^ (((crc as u32) >> 8) as i32));
+            i += 1_i64;
+        }
+    }
+    f64::from(((crc as i32) ^ (-1_i32)) as u32)
+}
+```
+
+Locals used inside closures or callbacks, and locals changed inside expressions (`x = i++`), stay `f64`.
+
 ## Exponentiation
 
 The `**` operator, `**=` on a number local and `Math.pow` follow V8:

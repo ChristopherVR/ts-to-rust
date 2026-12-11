@@ -22,6 +22,20 @@ mod __tsr_int_ops {
     }
 
     // @end-helper
+    // @helper int32_value
+    /// ToInt32 of a number used as an integer operand.
+    pub(super) fn int32_value(value: f64) -> i32 {
+        to_int32(value)
+    }
+
+    // @end-helper
+    // @helper uint32_value
+    /// ToUint32 of a number used as an integer operand.
+    pub(super) fn uint32_value(value: f64) -> u32 {
+        to_uint32(value)
+    }
+
+    // @end-helper
     // @helper int_and
     pub(super) fn and(left: f64, right: f64) -> f64 {
         f64::from(to_int32(left) & to_int32(right))

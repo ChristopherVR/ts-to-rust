@@ -542,21 +542,35 @@ impl<'m> Emitter<'m> {
                 let (Some(key_ty), Some(value_ty)) = (ty.map_key(), ty.map_value()) else {
                     return invalid("set requires a Map field");
                 };
-                let key = self.expression(key, scope)?.expect(key_ty, "Map key")?;
-                let key = temp(key, &mut place);
+                // A string local the value does not assign is read where the entry is stored.
+                let borrowed = self.borrowed_key(key_ty, key, &[value], scope)?;
+                let key = match borrowed {
+                    Some(_) => String::new(),
+                    None => {
+                        let key = self.expression(key, scope)?.expect(key_ty, "Map key")?;
+                        temp(key, &mut place)
+                    }
+                };
                 let value = self
                     .owned_value(value, scope)?
                     .expect(value_ty, "Map value")?;
                 let value = temp(value, &mut place);
-                (Scalar::Void, format!("set({key}, {value});"))
+                match borrowed {
+                    Some(view) => (Scalar::Void, format!("set_ref({view}, {value});")),
+                    None => (Scalar::Void, format!("set({key}, {value});")),
+                }
             }
             (Mutation::Add, [value]) => {
                 let Some(key_ty) = ty.map_key().filter(|_| ty.is_set()) else {
                     return invalid("add requires a Set field");
                 };
-                let value = self.expression(value, scope)?.expect(key_ty, "Set value")?;
-                let value = temp(value, &mut place);
-                (Scalar::Void, format!("add({value});"))
+                if let Some(view) = self.borrowed_key(key_ty, value, &[], scope)? {
+                    (Scalar::Void, format!("add_ref({view});"))
+                } else {
+                    let value = self.expression(value, scope)?.expect(key_ty, "Set value")?;
+                    let value = temp(value, &mut place);
+                    (Scalar::Void, format!("add({value});"))
+                }
             }
             (Mutation::Delete, [key]) => {
                 let Some(key_ty) = ty.map_key() else {

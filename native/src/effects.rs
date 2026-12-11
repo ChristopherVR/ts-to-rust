@@ -50,6 +50,8 @@ struct Effects<'a> {
     tries: Vec<TryBlock<'a>>,
     /// Names called as function values inside `try` blocks whose errors are caught.
     caught_invoked: Vec<&'a str>,
+    /// Names used inside closures, callbacks and other nested bodies.
+    nested: HashSet<&'a str>,
 }
 
 /// Every local name a body reads or writes.
@@ -63,6 +65,21 @@ pub(crate) fn used_names(body: &[Stmt]) -> HashSet<&str> {
     let mut effects = Effects::default();
     effects.statements(body);
     effects.names
+}
+
+/// Every name used inside a body's closures, callbacks, async blocks and other nested bodies
+/// (their own bindings included).
+pub(crate) fn nested_names(body: &[Stmt]) -> HashSet<&str> {
+    let mut effects = Effects::default();
+    effects.statements(body);
+    effects.nested
+}
+
+/// Every local an expression changes (increments, and changes inside its closures).
+pub(crate) fn expression_assigned(expr: &Expr) -> HashSet<&str> {
+    let mut effects = Effects::default();
+    effects.expression(expr);
+    effects.assigned
 }
 
 /// Every local name an expression reads or writes.
@@ -164,6 +181,7 @@ impl<'a> Effects<'a> {
         self.closures.extend(inner.closures);
         self.tries.extend(inner.tries);
         self.caught_invoked.extend(inner.caught_invoked);
+        self.nested.extend(inner.nested);
         self.data_view |= inner.data_view;
         self.throws |= inner.throws;
         self.has_try |= inner.has_try;
@@ -376,8 +394,12 @@ impl<'a> Effects<'a> {
         .flatten()
         {
             self.names.insert(name);
+            self.nested.insert(name);
         }
         self.statements(&callback.body);
+        let mut inner = self.nested();
+        inner.statements(&callback.body);
+        self.nested.extend(inner.names);
     }
 
     /// A closure's captures are uses of the enclosing body; its failures are its own.
@@ -386,6 +408,7 @@ impl<'a> Effects<'a> {
             let mut inner = self.nested();
             inner.statements(body);
             self.has_try |= inner.has_try;
+            self.nested.extend(inner.names.iter().copied());
             self.names.extend(inner.names);
             self.assigned.extend(inner.assigned);
             self.throws |= inner.throws;

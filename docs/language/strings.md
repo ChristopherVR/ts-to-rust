@@ -10,7 +10,7 @@ Checked `string` parameters, locals and results use owned Rust `Vec<u16>`: JavaS
 
 ## Supported operations
 
-- String literals, template literals, concatenation and append, strict equality.
+- String literals, template literals, concatenation and append, strict equality. `s += a + b + ...` on a local, where the pieces are literals, locals, numbers and single characters read at an integer index, appends each piece to `s`'s buffer instead of building the right side first.
 - `.length`, `.charCodeAt()`, `.charAt()`, `str[i]` (`undefined` out of range), `.slice()`.
 - `s.charCodeAt()` (and `charAt`, `codePointAt`) with no argument reads position 0, as JavaScript defaults it.
 - `text.codePointAt(i)` is the code point at a code unit index (a surrogate pair combined, a lone surrogate as itself) and `undefined` out of range, as `Option<f64>`.

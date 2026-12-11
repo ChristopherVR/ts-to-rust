@@ -1,7 +1,9 @@
+mod appends;
 mod classes;
 mod errors;
 mod generators;
 pub(crate) mod host;
+mod integers;
 pub(crate) mod interop;
 mod json;
 mod promises;
@@ -65,15 +67,35 @@ impl Rendered {
 #[derive(Clone, Default)]
 struct Scopes {
     frames: Vec<HashMap<String, (Local, String)>>,
+    /// Number locals held as Rust integers, per frame (see `integers`).
+    ints: Vec<HashMap<String, integers::IntLocal>>,
 }
 
 impl Scopes {
     fn enter(&mut self) {
         self.frames.push(HashMap::new());
+        self.ints.push(HashMap::new());
     }
 
     fn exit(&mut self) {
         self.frames.pop();
+        self.ints.pop();
+    }
+
+    /// Marks the innermost binding of `name` as held as an integer.
+    fn mark_int(&mut self, name: &str, local: integers::IntLocal) {
+        if let Some(frame) = self.ints.last_mut() {
+            frame.insert(name.to_owned(), local);
+        }
+    }
+
+    /// How the innermost binding of `name` is held, when it is a Rust integer.
+    fn int(&self, name: &str) -> Option<integers::IntLocal> {
+        let index = self
+            .frames
+            .iter()
+            .rposition(|frame| frame.contains_key(name))?;
+        self.ints.get(index)?.get(name).copied()
     }
 
     fn bind(&mut self, name: &str, local: Local, emitted: String) -> Result<()> {
@@ -157,6 +179,8 @@ pub(crate) struct Emitter<'m> {
     /// Every local name the body being emitted reads or writes, and how deeply statement lists
     /// of that body are nested.
     body_names: RefCell<HashSet<String>>,
+    /// The number locals of the body being emitted that are held as Rust integers.
+    int_plan: RefCell<integers::Plan>,
     body_depth: std::cell::Cell<usize>,
     /// `try` statements (by address) whose block can fail.
     fallible_tries: HashSet<usize>,
@@ -343,6 +367,7 @@ impl<'m> Emitter<'m> {
             declares: std::cell::Cell::new(false),
             unread_let: std::cell::Cell::new(false),
             body_names: RefCell::new(HashSet::new()),
+            int_plan: RefCell::default(),
             body_depth: std::cell::Cell::new(0),
             fallible_tries: failing.tries,
             catches: failing.catches,
@@ -1136,19 +1161,21 @@ impl<'m> Emitter<'m> {
         depth: usize,
         in_loop: Loop,
     ) -> Result<()> {
-        self.enter_body(items);
+        self.enter_body(items, scope);
         let emitted = self.statement_list(items, scope, result, depth, in_loop);
         self.body_depth.set(self.body_depth.get() - 1);
         emitted
     }
 
-    /// Entering the outermost statement list of a body records the names it uses.
-    fn enter_body(&self, items: &[Stmt]) {
+    /// Entering the outermost statement list of a body records the names it uses and plans
+    /// which of its number locals are integers.
+    fn enter_body(&self, items: &[Stmt], scope: &Scopes) {
         if self.body_depth.get() == 0 {
             *self.body_names.borrow_mut() = crate::effects::used_names(items)
                 .into_iter()
                 .map(str::to_owned)
                 .collect();
+            self.plan_integers(items, scope);
         }
         self.body_depth.set(self.body_depth.get() + 1);
     }
@@ -1231,7 +1258,7 @@ impl<'m> Emitter<'m> {
     /// A body whose every path ends in `return`, written with tail expressions so that the
     /// final value needs no `return` keyword.
     fn tail(&self, body: &[Stmt], scope: &mut Scopes, result: Scalar, depth: usize) -> Result<()> {
-        self.enter_body(body);
+        self.enter_body(body, scope);
         let emitted = self.tail_list(body, scope, result, depth);
         self.body_depth.set(self.body_depth.get() - 1);
         emitted
@@ -1368,6 +1395,13 @@ impl<'m> Emitter<'m> {
                 value,
             } => {
                 let unread = self.unread_let.replace(false);
+                if *ty == Scalar::F64
+                    && !unread
+                    && let Some(line) = self.int_let(name, *mutable, value, scope)?
+                {
+                    self.line(depth, &line);
+                    return Ok(());
+                }
                 if matches!(*ty, Scalar::Bytes | Scalar::DataView) && *mutable {
                     return invalid("mutable byte slice bindings are not supported");
                 }
@@ -1415,6 +1449,23 @@ impl<'m> Emitter<'m> {
                 let Some(binding) = scope.get(name).filter(|binding| binding.mutable) else {
                     return invalid(format!("cannot assign to non-mutable local {name:?}"));
                 };
+                if let Some(local) = scope.int(name) {
+                    let line = self.int_assign(node, local, scope)?;
+                    if !line.is_empty() {
+                        self.line(depth, &line);
+                    }
+                    return Ok(());
+                }
+                if *op == Assign::Add
+                    && binding.ty == Scalar::Text
+                    && let Some(lines) = self.text_append(name, value, scope)?
+                {
+                    let emitted = self.emitted_name(name, scope);
+                    for line in lines {
+                        self.line(depth, &format!("{emitted}.{line};"));
+                    }
+                    return Ok(());
+                }
                 let name = self.emitted_name(name, scope);
                 if binding.ty.is_collection() {
                     // A field under construction takes its first value (or a fresh one).
@@ -1805,6 +1856,13 @@ impl<'m> Emitter<'m> {
                 let element = ty.element().unwrap_or(Scalar::F64);
                 if op.binary().is_some() && element != Scalar::F64 {
                     return invalid("compound element assignment requires numbers");
+                }
+                if let Some(kind) = kind
+                    && *op == Assign::Set
+                    && let Some(line) = self.int_typed_set(&emitted, kind, index, value, scope)?
+                {
+                    self.line(depth, &line);
+                    return Ok(());
                 }
                 let index = self
                     .expression(index, scope)?
@@ -2467,15 +2525,31 @@ impl<'m> Emitter<'m> {
         let used = crate::effects::used_names(&callback.body);
         let mut inner = scope.clone();
         inner.enter();
+        let items = format!("__tsr_items_{label}");
+        let order = format!("__tsr_order_{label}");
         let item = format!("__tsr_item_{label}");
         let low = format!("__tsr_low_{label}");
         let high = format!("__tsr_high_{label}");
         let middle = format!("__tsr_middle_{label}");
+        let left = format!("__tsr_left_{label}");
+        let right = format!("__tsr_right_{label}");
         let reference = if element.is_owned() { "&" } else { "" };
-        let mut prologue = Vec::new();
-        for (name, value) in [
-            (&callback.element, item.clone()),
-            (&callback.other, format!("{sorted}[{middle}]")),
+        // The comparator runs in two places: inserting into a sorted run (the new element
+        // against one already placed) and merging runs (the right run's head against the
+        // left's). Either way its first argument is the later element.
+        let mut insertion = Vec::new();
+        let mut merge = Vec::new();
+        for (name, inserted, merged) in [
+            (
+                &callback.element,
+                format!("{items}[{item}]"),
+                format!("{items}[{order}[{right}]]"),
+            ),
+            (
+                &callback.other,
+                format!("{items}[{order}[{middle}]]"),
+                format!("{items}[{order}[{left}]]"),
+            ),
         ] {
             let Some(name) = name.as_ref().filter(|name| used.contains(name.as_str())) else {
                 continue;
@@ -2490,7 +2564,8 @@ impl<'m> Emitter<'m> {
                 },
             )?;
             let emitted = self.emitted_name(name, &inner);
-            prologue.push(format!("let {emitted} = {reference}{value};"));
+            insertion.push(format!("let {emitted} = {reference}{inserted};"));
+            merge.push(format!("let {emitted} = {reference}{merged};"));
         }
         let saved = self.output.replace(String::new());
         self.callbacks
@@ -2516,15 +2591,41 @@ impl<'m> Emitter<'m> {
             String::new()
         };
         let value = format!("__tsr_value_{label}");
+        let count = format!("__tsr_count_{label}");
+        let run = format!("__tsr_run_{label}");
+        let start = format!("__tsr_start_{label}");
+        let end = format!("__tsr_end_{label}");
+        let next = format!("__tsr_next_{label}");
+        let width = format!("__tsr_width_{label}");
+        let buffer = format!("__tsr_buffer_{label}");
+        let at = format!("__tsr_at_{label}");
+        let compare = |prologue: &[String], indent: &str| {
+            let mut text = String::new();
+            for line in prologue {
+                text.push_str(&format!("{indent}{line}\n"));
+            }
+            let body: String = body
+                .lines()
+                .map(|line| format!("{indent}{line}\n"))
+                .collect();
+            text.push_str(&format!(
+                "{indent}let {value}: f64 = {labeled}{{\n{body}{indent}}};\n"
+            ));
+            text
+        };
+        // A stable sort: binary insertion sort of runs of 32 elements (of the whole array
+        // below 64, as V8 sorts short arrays), then bottom-up merges of the runs, over the
+        // elements' positions. A NaN result counts as zero: the later element stays after.
         let mut text = format!(
-            "{{\n    let mut {sorted}: {ty} = ::std::vec::Vec::new();\n    for {item} in {values} {{\n        let mut {low} = 0_usize;\n        let mut {high} = {sorted}.len();\n        while {low} < {high} {{\n            let {middle} = {low} + ({high} - {low}) / 2;\n"
+            "{{\n    let {items}: {ty} = {values};\n    let {count} = {items}.len();\n    let {run} = if {count} < 64 {{ {count}.max(1) }} else {{ 32 }};\n    let mut {order}: ::std::vec::Vec<usize> = (0..{count}).collect();\n    let mut {start} = 0_usize;\n    while {start} < {count} {{\n        let {end} = ::core::cmp::min({start} + {run}, {count});\n        let mut {next} = {start} + 1;\n        while {next} < {end} {{\n            let {item} = {order}[{next}];\n            let mut {low} = {start};\n            let mut {high} = {next};\n            while {low} < {high} {{\n                let {middle} = {low} + ({high} - {low}) / 2;\n"
         );
-        for line in &prologue {
-            text.push_str(&format!("            {line}\n"));
-        }
-        // A NaN result counts as zero: the element stays after equal ones (a stable sort).
+        text.push_str(&compare(&insertion, "                "));
         text.push_str(&format!(
-            "            let {value}: f64 = {labeled}{{\n{body}            }};\n            if {value} < 0.0 {{\n                {high} = {middle};\n            }} else {{\n                {low} = {middle} + 1;\n            }}\n        }}\n        {sorted}.insert({low}, {item});\n    }}\n    {sorted}\n}}"
+            "                if {value} < 0.0 {{\n                    {high} = {middle};\n                }} else {{\n                    {low} = {middle} + 1;\n                }}\n            }}\n            {order}.copy_within({low}..{next}, {low} + 1);\n            {order}[{low}] = {item};\n            {next} += 1;\n        }}\n        {start} = {end};\n    }}\n    let mut {buffer} = {order}.clone();\n    let mut {width} = {run};\n    while {width} < {count} {{\n        let mut {start} = 0_usize;\n        while {start} < {count} {{\n            let {middle} = ::core::cmp::min({start} + {width}, {count});\n            let {end} = ::core::cmp::min({start} + 2 * {width}, {count});\n            let (mut {left}, mut {right}, mut {at}) = ({start}, {middle}, {start});\n            while {left} < {middle} && {right} < {end} {{\n"
+        ));
+        text.push_str(&compare(&merge, "                "));
+        text.push_str(&format!(
+            "                if {value} < 0.0 {{\n                    {buffer}[{at}] = {order}[{right}];\n                    {right} += 1;\n                }} else {{\n                    {buffer}[{at}] = {order}[{left}];\n                    {left} += 1;\n                }}\n                {at} += 1;\n            }}\n            {buffer}[{at}..{at} + {middle} - {left}].copy_from_slice(&{order}[{left}..{middle}]);\n            {at} += {middle} - {left};\n            {buffer}[{at}..{at} + {end} - {right}].copy_from_slice(&{order}[{right}..{end}]);\n            {start} = {end};\n        }}\n        ::core::mem::swap(&mut {order}, &mut {buffer});\n        {width} *= 2;\n    }}\n    let mut {sorted}: ::std::vec::Vec<::core::option::Option<{element}>> = {items}.into_iter().map(::core::option::Option::Some).collect();\n    {order}.iter().map(|&{item}| {sorted}[{item}].take().expect(\"each position appears once\")).collect::<{ty}>()\n}}"
         ));
         Ok((ty, text))
     }
@@ -3769,6 +3870,8 @@ impl<'m> Emitter<'m> {
     /// A local or a chain of record field reads that can be borrowed without copying.
     fn place(&self, expression: &Expr, scope: &Scopes) -> Result<Option<(String, Scalar)>> {
         match expression {
+            // A number held as an integer is read through `expression`, which converts it.
+            Expr::Variable { name } if scope.int(name).is_some() => Ok(None),
             Expr::Variable { name } => Ok(match scope.get(name) {
                 Some(local) => Some((self.emitted_name(name, scope).to_owned(), local.ty)),
                 None => match self.globals.get(name.as_str()) {
@@ -4082,9 +4185,42 @@ impl<'m> Emitter<'m> {
             .collect()
     }
 
+    /// A string Map key or Set value that is a local the later arguments do not assign: it
+    /// can be read where the entry is stored, as a borrowed view copied only into a new entry.
+    fn borrowed_key(
+        &self,
+        key_ty: Scalar,
+        key: &Expr,
+        later: &[&Expr],
+        scope: &Scopes,
+    ) -> Result<Option<String>> {
+        let Expr::Variable { name } = key else {
+            return Ok(None);
+        };
+        if key_ty != Scalar::Text
+            || scope.get(name).is_none()
+            || later
+                .iter()
+                .any(|value| crate::effects::expression_assigned(value).contains(name.as_str()))
+        {
+            return Ok(None);
+        }
+        self.text_view(key, scope).map(Some)
+    }
+
     fn text_view(&self, expression: &Expr, scope: &Scopes) -> Result<String> {
         if let Expr::TextLiteral { units } = expression {
             return Ok(format!("{units:?}.as_slice()"));
+        }
+        // A module string constant is a `&[u16]` already.
+        if let Expr::Variable { name } = expression
+            && scope.get(name).is_none()
+            && matches!(
+                self.globals.get(name.as_str()),
+                Some(Global::Constant(Scalar::Text))
+            )
+        {
+            return Ok(self.emitted_name(name, scope).to_owned());
         }
         if let Some((place, Scalar::Text)) = self.place(expression, scope)? {
             return Ok(format!("{place}.as_slice()"));
@@ -4164,6 +4300,9 @@ impl<'m> Emitter<'m> {
                 },
                 ty: rendered.ty,
             });
+        }
+        if let Some((ty, rust)) = self.int_fast_path(expr, scope, parenthesize)? {
+            return Ok(Rendered { ty, rust });
         }
         let (ty, rust) = match expr {
             Expr::Async { .. }
@@ -4347,6 +4486,17 @@ impl<'m> Emitter<'m> {
                     return invalid("too many arguments for string operation");
                 }
                 let view = self.text_view(input, scope)?;
+                if *op == T::Index
+                    && let [index] = args.as_slice()
+                    && self.int_expression(index, scope)?.is_some()
+                {
+                    // One code unit at an integer index, without converting the index.
+                    let read = self.element_at(&view, index, ".copied()", scope)?;
+                    return Ok(Rendered {
+                        ty: Scalar::OptionalText,
+                        rust: format!("{read}.map(|unit| ::std::vec![unit])"),
+                    });
+                }
                 let helpers: &[&'static str] = match op {
                     T::Trim | T::TrimStart | T::TrimEnd => &["trim", "text_space", "text_vec"],
                     T::Upper | T::Lower => &["change_case", "text_vec"],
@@ -4650,7 +4800,7 @@ impl<'m> Emitter<'m> {
                 if matches!(expr, Expr::MatchIndex { .. }) {
                     (Scalar::F64, format!("{value}.index"))
                 } else {
-                    (Scalar::F64, wrap(format!("{value}.captures.len() as f64")))
+                    (Scalar::F64, wrap(format!("{value}.length()")))
                 }
             }
             Expr::MatchGroup { input, name } => {
@@ -5068,6 +5218,17 @@ impl<'m> Emitter<'m> {
                 }
                 let target = self.emitted_name(name, scope).to_owned();
                 match (op, args.as_slice(), local.ty.map_value()) {
+                    (MapChange::Set, [k, v], Some(value))
+                        if let Some(view) = self.borrowed_key(key, k, &[v], scope)? =>
+                    {
+                        let v = self.owned_value(v, scope)?.expect(value, "Map value")?;
+                        (Scalar::Void, format!("{target}.set_ref({view}, {v})"))
+                    }
+                    (MapChange::Add, [k], None)
+                        if let Some(view) = self.borrowed_key(key, k, &[], scope)? =>
+                    {
+                        (Scalar::Void, format!("{target}.add_ref({view})"))
+                    }
                     (MapChange::Set, [k, v], Some(value)) => {
                         let k = self.expression(k, scope)?.expect(key, "Map key")?;
                         let v = self.owned_value(v, scope)?.expect(value, "Map value")?;
@@ -5753,7 +5914,11 @@ impl<'m> Emitter<'m> {
                 let Some(local) = scope.get(name) else {
                     return invalid(format!("unknown local {name:?}"));
                 };
-                if local.ty != Scalar::F64 || !local.mutable || local.borrowed {
+                if local.ty != Scalar::F64
+                    || !local.mutable
+                    || local.borrowed
+                    || scope.int(name).is_some()
+                {
                     return invalid("increment requires a mutable number local");
                 }
                 if delta.abs() != 1.0 {

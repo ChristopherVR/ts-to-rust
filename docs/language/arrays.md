@@ -34,7 +34,7 @@ JavaScript reference identity must never become observable, so aliasing a local 
 
 `sort(compare?)` and `reverse()` change the array in place and return it, so they apply to a fresh array (`[...xs].sort(...)`, a literal or a call result), or, as a statement, to a local array the function owns. Sorting a parameter or using the result of sorting a named array fails.
 
-Sorting is stable. A comparator is inlined (it may throw and use other locals, but not the array being sorted) and a NaN result counts as zero; without one, elements compare as strings by UTF-16 code units (string, number and boolean arrays only).
+Sorting is stable and takes O(n log n) comparisons (binary insertion within runs of 32 elements, the whole array below 64, then merges). A comparator is inlined (it may throw and use other locals, but not the array being sorted) and a NaN result counts as zero; without one, elements compare as strings by UTF-16 code units (string, number and boolean arrays only).
 
 ## Element reads
 
