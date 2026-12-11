@@ -195,6 +195,10 @@ export function emitPackage(model, types, rootNames, { errors, memberNames, extr
     // `f.apply(this, arguments)` lowered as `f(a, b, c)`.
     if (ts.isPropertyAccessExpression(node.parent) && node.parent.expression === node && ts.isCallExpression(node.parent.parent)
         && node.parent.parent.expression === node.parent && types.forwardedArguments(node.parent.parent)) return node.parent.parent;
+    // `f.call(x, ...)` of a function no class holds runs the copy for its receiver.
+    if (ts.isPropertyAccessExpression(node.parent) && node.parent.expression === node && node.parent.name.text === 'call'
+        && ts.isCallExpression(node.parent.parent) && node.parent.parent.expression === node.parent
+        && node.parent.parent.arguments.length && types.freeThis(model.valueAt(identifier)?.valueDeclaration)) return node.parent.parent;
     return ts.isCallExpression(node.parent) && node.parent.expression === node ? node.parent : undefined;
   }
   // `F.key` read of a constant property of a top-level function: its function's info.
@@ -627,7 +631,7 @@ export function emitPackage(model, types, rootNames, { errors, memberNames, extr
   // `f.call(node, ...)`) takes it as an explicit first parameter `__this`, typed by the classes
   // whose prototypes hold it; `f.call(x, ...)` becomes `f(x, ...)`.
   function thisClassOf(fn) {
-    if (!readsThis(fn)) return undefined;
+    if (!readsThis(fn) || types.freeThis(fn)) return undefined;
     const chains = (owners.get(fn) ?? []).filter(owner => owner.role === 'method').map(owner => {
       const list = [];
       for (let info = owner.info; info; info = info.base) list.unshift(info);
@@ -639,13 +643,63 @@ export function emitPackage(model, types, rootNames, { errors, memberNames, extr
     if (!common) jsFail(fn, '`this` in a function held by unrelated prototypes');
     return common;
   }
+  // How `this` of a top-level function no class holds lowers in its copy `s`, from the receivers
+  // its calls pass (src/infer.mjs, freeThis): `undefined` when every call passes `undefined`;
+  // `module` when every call passes one module's exports object (`g.reg(...)`), which compiled
+  // code cannot hold, so `this` may only be compared with `undefined` or `null` (inference folds
+  // the comparison), directly or through a `var self = this` alias; `param` for values (passed
+  // with `f.call(x, ...)`), an explicit first parameter `__this`.
+  function receiverMode(fn, s) {
+    if (!readsThis(fn) || !types.freeThis(fn)) return undefined;
+    const facts = types.receiverFacts(fn, s);
+    if (!facts.length) jsFail(fn, '`this` in a function that no prototype holds, used as a value: its receiver depends on how each call makes it');
+    if (facts.includes('global')) jsFail(fn, '`this` of a sloppy-mode function called without a receiver is the global object');
+    const module = types.moduleOfFunction(fn);
+    if (!module.strict && facts.some(fact => !/^(class|record|array|module):/u.test(fact))) {
+      jsFail(fn, '`this` of a sloppy-mode function given a primitive, `null` or `undefined` receiver is the global object or a wrapper');
+    }
+    if (facts.every(fact => fact === 'undefined')) return 'undefined';
+    if (facts.every(fact => fact === facts[0] && fact.startsWith('module:'))) return 'module';
+    if (facts.some(fact => fact.startsWith('module:'))) jsFail(fn, '`this` may be a module\'s exports object or another value');
+    return 'param';
+  }
+  // The `var x = this;` statements of `fn` whose alias `x` is never assigned again: with a
+  // module receiver they are left out, and a read of `x` that is not a folded comparison fails.
+  function receiverAliases(fn) {
+    const aliases = new Map();
+    (function visit(node) {
+      if (node !== fn && isFunctionNode(node) && !ts.isArrowFunction(node)) return;
+      if (ts.isVariableStatement(node) && node.declarationList.declarations.length === 1) {
+        const [declaration] = node.declarationList.declarations;
+        const symbol = ts.isIdentifier(declaration.name) && checker.getSymbolAtLocation(declaration.name);
+        if (symbol && declaration.initializer && strip(declaration.initializer).kind === K.ThisKeyword
+            && symbol.declarations.length === 1 && !writesSymbol(fn, symbol)) aliases.set(symbol, node);
+      }
+      ts.forEachChild(node, visit);
+    })(fn);
+    return aliases;
+  }
+  function writesSymbol(fn, symbol) {
+    let found = false;
+    (function visit(node) {
+      if (found) return;
+      const target = ts.isBinaryExpression(node) && ts.isAssignmentOperator(node.operatorToken.kind) ? node.left
+        : (ts.isPrefixUnaryExpression(node) || ts.isPostfixUnaryExpression(node))
+          && (node.operator === K.PlusPlusToken || node.operator === K.MinusMinusToken) ? node.operand : undefined;
+      if (target && ts.isIdentifier(strip(target)) && checker.getSymbolAtLocation(strip(target)) === symbol) found = true;
+      ts.forEachChild(node, visit);
+    })(fn);
+    return found;
+  }
   function emitFunction(fn, out, classRef, typed, name = fn.name.text) {
     const self = thisClassOf(fn);
+    const mode = self ? 'param' : receiverMode(fn, env.s);
     const { params, returns } = signature(fn, classRef, typed);
     if (self) params.unshift(`__this: ${classRef(self)}`);
+    else if (mode === 'param') params.unshift(`__this: ${typed(types.receiverType(fn, classRef, env.s), fn, 'the receiver this')}`);
     out.add(`export function ${name}(${params.join(', ')}): ${returns} `, fn.getStart(fn.getSourceFile()));
     const saved = env;
-    env = { ...env, thisOf: self ? fn : undefined };
+    env = { ...env, thisOf: mode ? fn : undefined, thisMode: mode, thisAliases: mode === 'module' ? receiverAliases(fn) : undefined };
     try {
       bodyText(fn, out, classRef, typed, [], returns);
     } finally {
@@ -959,8 +1013,14 @@ export function emitPackage(model, types, rootNames, { errors, memberNames, extr
           edits.push({ pos: parameter.name.end, end: parameter.name.end, text: ')', after: true });
         }
       }
-      if (ts.isBlock(node) && isFunctionNode(node.parent) && node.parent.body === node && hoistedVars(node.parent).length) {
-        const declared = hoistedVars(node.parent).map(declaration => {
+      // `var self = this;` of a module receiver: left out (its reads are folded comparisons).
+      if (ts.isVariableStatement(node) && [...env.thisAliases?.values() ?? []].includes(node)) {
+        edits.push({ pos: node.getStart(source), end: node.end, text: '' });
+        return;
+      }
+      const aliased = declaration => env.thisAliases?.has(checker.getSymbolAtLocation(declaration.name));
+      if (ts.isBlock(node) && isFunctionNode(node.parent) && node.parent.body === node && hoistedVars(node.parent).some(d => !aliased(d))) {
+        const declared = hoistedVars(node.parent).filter(declaration => !aliased(declaration)).map(declaration => {
           const inferred = types.variable(declaration, classRef, env.s);
           const type = typed(inferred, declaration, 'variable ' + declaration.name.text);
           // Not yet assigned is `undefined`; a type without it relies on the checker's
@@ -1125,16 +1185,39 @@ export function emitPackage(model, types, rootNames, { errors, memberNames, extr
       if (ts.isPropertyAccessExpression(node) && !isAssignmentTarget(node) && types.isDefiniteRead(node, env.s)) {
         edits.push({ pos: node.end, end: node.end, text: '!', after: true });
       }
-      // `this` of a top-level function is its `__this` parameter.
+      // `this` of a top-level function is its `__this` parameter, or `undefined` when every
+      // call of the copy passes that. A module receiver is only compared (see receiverMode).
       if (node.kind === K.ThisKeyword && env.thisOf && ownThisScope(node) === env.thisOf) {
-        edits.push({ pos: node.getStart(source), end: node.end, text: '__this' });
+        if (env.thisMode === 'module') jsFail(node, '`this` here is a module\'s exports object, which compiled code cannot hold; only comparing it with undefined or null is supported');
+        edits.push({ pos: node.getStart(source), end: node.end, text: env.thisMode === 'undefined' ? 'undefined' : '__this' });
+      }
+      if (ts.isIdentifier(node) && env.thisAliases?.size && !ts.isVariableDeclaration(node.parent)
+          && env.thisAliases.has(checker.getSymbolAtLocation(node))) {
+        jsFail(node, `${node.text} holds a module's exports object (this), which compiled code cannot hold; only comparing it with undefined or null is supported`);
       }
       // `f.call(x, ...)` of a top-level function taking `__this`.
       if (ts.isCallExpression(node) && ts.isPropertyAccessExpression(strip(node.expression)) && strip(node.expression).name.text === 'call') {
         const callee = strip(node.expression);
         const target = strip(callee.expression);
         const decl = (ts.isIdentifier(target) || ts.isPropertyAccessExpression(target)) && model.valueAt(target)?.valueDeclaration;
-        if (decl && types.specializable(decl) && readsThis(decl)) {
+        const calleeS = decl && types.freeThis(decl) ? types.calleeVariant(node, env.s) : undefined;
+        if (calleeS !== undefined) {
+          // A function no class holds: its copy for this receiver, which it takes as `__this`
+          // or (a constant receiver) not at all, when evaluating it has no effect.
+          const name = env.name(decl, calleeS, ts.isIdentifier(target) ? target : target.name);
+          const named = ts.isIdentifier(target) ? target : target.name;
+          if (name !== named.text) edits.push({ pos: named.getStart(source), end: named.end, text: name });
+          edits.push({ pos: callee.expression.end, end: callee.end, text: '' });
+          if (receiverMode(decl, calleeS) !== 'param') {
+            const [receiver, next] = node.arguments;
+            const plain = strip(receiver);
+            const pure = ts.isIdentifier(plain) || plain.kind === K.ThisKeyword || plain.kind === K.NullKeyword || ts.isLiteralExpression(plain);
+            if (!pure) jsFail(receiver, 'a receiver the function does not take must be a name or a literal (evaluating it must have no effect)');
+            edits.push({ pos: receiver.getStart(source), end: next ? next.getStart(source) : receiver.end, text: '' });
+            for (const argument of node.arguments.slice(1)) visit(argument);
+            return;
+          }
+        } else if (decl && types.specializable(decl) && readsThis(decl)) {
           if (!node.arguments.length) jsFail(node, 'call() of a function using `this` needs a receiver');
           edits.push({ pos: callee.expression.end, end: callee.end, text: '' });
         }

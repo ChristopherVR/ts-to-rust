@@ -454,6 +454,80 @@ export function main(): string {
 `, ['--compile-package', 'receiver']);
 });
 
+// A top-level function using `this` that no prototype holds gets the receiver each call passes:
+// `undefined` for `f(...)` (strict mode), the module's exports object for `ns.f(...)` (only
+// compared, as xmldom's grammar `reg` does), and `x` for `f.call(x, ...)`; an arrow function
+// inside it sees the same `this`.
+test('functions using this that no prototype holds get each call\'s receiver and match JavaScript', async t => {
+  const generated = await matchesNode(t, [{ receivers: {
+    'package.json': JSON.stringify({ name: 'receivers', version: '1.0.0', main: 'index.js', types: 'index.d.ts' }),
+    'index.d.ts': 'export declare function run(): string;\nexport declare function tags(): string;\n',
+    'grammar.js': [
+      "'use strict';",
+      'function reg(part) {',
+      '\tvar self = this;',
+      '\treturn [part].map(function (p) {',
+      "\t\tif (self === undefined && p === '|') throw new Error('use regg');",
+      "\t\treturn '(' + p + ')';",
+      "\t}).join('');",
+      '}',
+      'function bound() { return this !== undefined; }',
+      'exports.reg = reg;',
+      'exports.bound = bound;',
+    ].join('\n'),
+    'index.js': [
+      "'use strict';",
+      "var g = require('./grammar');",
+      'function Box(v) { this.v = v; }',
+      "function tag(p) { return this === undefined ? p + ':none' : p + ':' + this.v; }",
+      'function twice(p) { var get = () => this.v * 2; return p + get(); }',
+      "function run() { return g.reg('a') + g.reg('|') + ' ' + g.bound(); }",
+      'function tags() {',
+      '\tvar b = new Box(3);',
+      "\treturn tag('a') + ' ' + tag.call(b, 'b') + ' ' + tag.call(undefined, 'c') + ' ' + twice.call(new Box(5), 'd');",
+      '}',
+      'exports.run = run;',
+      'exports.tags = tags;',
+    ].join('\n'),
+  } }], `
+import { run, tags } from 'receivers';
+
+export function main(): string {
+  return run();
+}
+
+export function receivers(): string {
+  return tags();
+}
+`, ['--compile-package', 'receivers']);
+  // The copy given a Box takes it as an explicit receiver; the one given `undefined` does not.
+  assert.match(generated, /fn __tsr_m\d+_tag_2\(/u);
+});
+
+test('this of a function no prototype holds fails closed where its receiver is unknown or unsupported', t => {
+  const cases = [
+    // Used as a value: the receiver depends on how each call is made (`h()` gives `undefined`).
+    ["'use strict';\nfunction f() { return this === undefined; }\nfunction run() { var h = f; return String(h()); }\nexports.run = run;\n",
+      /index\.js:2:1: `this` in a function that no prototype holds, used as a value/u],
+    // Sloppy mode: `f()` passes the global object.
+    ["function f() { return this === undefined; }\nfunction run() { return String(f()); }\nexports.run = run;\n",
+      /index\.js:1:1: `this` of a sloppy-mode function called without a receiver is the global object/u],
+    // A module's exports object used as a value.
+    [{ 'index.js': "'use strict';\nvar m = require('./m');\nfunction run() { return String(m.f()); }\nexports.run = run;\n",
+      'm.js': "'use strict';\nfunction f() { return this.f === undefined; }\nexports.f = f;\n" },
+      /m\.js:2:23: `this` here is a module's exports object/u],
+  ];
+  for (const [text, message] of cases) {
+    const files = typeof text === 'string' ? { 'index.js': text } : text;
+    const { write, compile } = workspace(t, [{ bad: { 'package.json': JSON.stringify({ name: 'bad', main: 'index.js' }),
+      'index.d.ts': 'export declare function run(): string;\n', ...files } }]);
+    write('entry.ts', "import { run } from 'bad';\nexport function g(): string { return run(); }\n");
+    const result = compile('--compile-package', 'bad');
+    assert.notEqual(result.status, 0);
+    assert.match(result.stderr, message);
+  }
+});
+
 // A function given constant properties at load time: the properties are module constants.
 test('constant properties of functions compile as module constants and match JavaScript', async t => {
   await matchesNode(t, [{ walker: {
@@ -1193,7 +1267,7 @@ test('records that are class instances, known-false values and replace callbacks
 // unmodified package source as installed, prints what Node prints with the real package.
 // The goal: DOMParser, compiled from xmldom's own source, parses OOXML parts exactly like Node.
 // Until every construct it needs compiles, it fails closed at the first one (the grammar's
-// `reg`, which builds regular expressions at run time); once it compiles, the Rust must print
+// `reg` reading `arguments`; it then builds regular expressions at run time); once it compiles, the Rust must print
 // what Node prints.
 test('xmldom DOMParser parses and serializes OOXML parts like Node', async t => {
   const source = readFileSync(join(fixtures, '..', 'xmldom-parts', 'entry.ts'), 'utf8');
@@ -1201,7 +1275,7 @@ test('xmldom DOMParser parses and serializes OOXML parts like Node', async t => 
   write('entry.ts', source);
   const result = compile('--compile-package', '@xmldom/xmldom');
   if (result.status !== 0) {
-    assert.match(result.stderr, /xmldom[\\/]lib[\\/]grammar\.js:\d+:\d+: `this` in a function that no prototype holds/u);
+    assert.match(result.stderr, /xmldom[\\/]lib[\\/]grammar\.js:\d+:\d+: `arguments` is unsupported/u);
     return;
   }
   await matchesNode(t, [{ installed: '@xmldom/xmldom' }], source, ['--compile-package', '@xmldom/xmldom']);

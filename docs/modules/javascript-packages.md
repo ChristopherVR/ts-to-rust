@@ -125,6 +125,14 @@ Every copy of a top-level function that reachable code calls is lowered; copies 
 
 A top-level function using `this` that prototypes hold (`Node.prototype.toString = nodeSerializeToString`) takes the receiver as an explicit first parameter typed by the lowest class holding it, and `f.call(x, ...)` becomes `f(x, ...)`.
 
+A top-level function using `this` that no prototype holds gets the receiver each call passes, as in JavaScript, and the receiver's kind is part of the kinds its copies are specialized by (see [Function values and specialization](#function-values-and-specialization)); an arrow function inside it sees the same `this`:
+
+- `f(...)` passes `undefined` in a strict-mode module: `this` lowers to `undefined`, and `this === undefined` is the constant `true`.
+- `ns.f(...)` through a `require()` binding passes the module's exports object, which compiled code cannot hold: `this` (or a `var self = this` alias, which is then left out) may only be compared with `undefined` or `null`, which is constant (xmldom's grammar `reg` tests `self === undefined`).
+- `f.call(x, ...)` passes `x`: a copy given values takes them as an explicit first parameter `__this` typed by inference (`f(x, ...)`); a copy given `undefined` drops the receiver argument, which must then have no effect.
+
+Everything else fails closed: such a function used as a value (`var h = f; h()`: the receiver depends on how each call is made), called without a receiver in sloppy mode (`this` is the global object) or given a primitive, `null` or `undefined` receiver there (a wrapper or the global object), and a module receiver used other than in a comparison.
+
 A function whose result includes `undefined` and other types and whose body can fall off its end ends with `return undefined;`, and `s.charCodeAt()` (`charAt`, `codePointAt`) of a string passes the position 0 it defaults to.
 
 A package class that only inferred types name (a parameter typed `DocumentType`) is declared as well. The original function bodies are kept verbatim otherwise.
@@ -147,7 +155,7 @@ Its whole module initialization evaluates at compile time (a test compares the e
 
 `DOMParser` does not compile yet. Inference now gets through its constructor: a function value stored in a property (`this.assign = options.assign || conventions.assign`) is called through it (`this.assign(...)` flows the arguments to the functions the property holds); a property that only ever holds one constructor (`this.domHandler = options.domHandler || DOMHandler`) is not stored, and `new this.domHandler(...)` names the class; `f.apply(this, arguments)` in a strict-mode function whose every call passes one argument per parameter, with no parameter assigned before it, is `f(a, b, c)`; and a shared dictionary kind created in several modules is declared once and imported by the others.
 
-The first remaining blocker is the SAX parser's `parseStack`, an array holding both a plain record (`{ currentNSMap }`) and `ElementAttributes` instances; after it, the parser builds regular expressions at run time (`g.reg(...)`, `new RegExp(source, flags)`), which only literal regexes support today.
+The first remaining blocker is the SAX parser's `parseStack`, an array holding both a plain record (`{ currentNSMap }`) and `ElementAttributes` instances; after it, the parser builds regular expressions at run time (`g.reg(...)`, `new RegExp(source, flags)`), which only literal regexes support today. Compiled together with a program, the first construct that fails is the grammar's `reg`: its `this` lowers (see [Step 4](#step-4-lowering)), but it reads `arguments`.
 
 ## Constructs added for xmldom
 

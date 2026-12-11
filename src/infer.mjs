@@ -284,6 +284,20 @@ export function inferTypes(model, { seeds, imported, recordClasses = new Map() }
   // The shared copy ('') stands for the function where it is used as a value or exported to
   // the program (calls through function values reach it).
   const specializable = fn => fn && ts.isFunctionDeclaration(fn) && model.functions.has(checker.getSymbolAtLocation(fn.name));
+  // A top-level function reading `this` that no class holds (`function reg() { var self = this;
+  // ... }`): its receiver is whatever each call passes, as in JavaScript. `f(...)` passes
+  // `undefined` (the global object in sloppy mode: the fact `global`), `ns.f(...)` through a
+  // `require()` binding the module's exports object (the fact `module:FILE`), and
+  // `f.call(x, ...)` the value `x`. The receiver is part of the copy's kind, so each copy sees
+  // one kind of receiver; a copy used as a value has no receiver facts.
+  const freeThis = fn => specializable(fn) && usesThis(fn) && !owners.get(fn)?.length;
+  const receiverSlot = (fn, s = '') => slot('this:' + nodeId(fn) + s, 'this');
+  const moduleOfNode = node => [...model.modules.values()].find(item => item.source === node.getSourceFile());
+  function receiverOf(expression, context) {
+    expression = strip(expression);
+    const namespace = ts.isIdentifier(expression) && moduleOfNode(expression)?.namespaces.get(checker.getSymbolAtLocation(expression));
+    return namespace ? ['module:' + namespace.target] : typeOf(expression, context);
+  }
   const contains = (outer, node) => outer.getSourceFile() === node.getSourceFile() && node.pos >= outer.pos && node.end <= outer.end;
   // The variant suffix of a node read or declared in `context`.
   const sfx = (node, context) => context?.spec && contains(context.spec.fn, node) ? context.spec.suffix : '';
@@ -313,7 +327,7 @@ export function inferTypes(model, { seeds, imported, recordClasses = new Map() }
     // monomorphizes closures). A record is kinded by the functions it holds
     // (`{ enter: function ... }`), so options objects with different optional fields share a
     // copy; a load-time constant table is its own kind, so two tables never merge their values.
-    if (fact.startsWith('fn:')) return fact;
+    if (fact.startsWith('fn:') || fact.startsWith('module:')) return fact;
     if (fact === 'false') return 'boolean';
     if (fact.startsWith('record:')) {
       const root = find(Number(fact.slice(7)));
@@ -332,7 +346,7 @@ export function inferTypes(model, { seeds, imported, recordClasses = new Map() }
   // The copy of `fn` that a call with these argument facts runs, from code running in `context`.
   const kindsSeen = new Map();
   const constantRecords = new Set();
-  function variantFor(fn, call, argumentFacts, context) {
+  function variantFor(fn, call, argumentFacts, context, receiver = undefined) {
     const kinds = fn.parameters.map((parameter, index) => {
       const list = [...new Set((argumentFacts[index] ?? []).map(kindOf).filter(Boolean))].sort();
       const seen = kindsSeen.get(`${nodeId(fn)}:${index}`) ?? new Set();
@@ -340,7 +354,9 @@ export function inferTypes(model, { seeds, imported, recordClasses = new Map() }
       for (const kind of list) seen.add(kind);
       return seen.size > 1 ? list.join('|') : '*';
     });
-    const key = nodeId(fn) + '(' + kinds.join(',') + ')';
+    // The receiver of a function no class holds: `undefined` and `null` are kinds of their own.
+    const receiverKind = receiver && [...new Set(receiver.map(fact => isEmpty(fact) ? fact : kindOf(fact)))].sort().join('|');
+    const key = nodeId(fn) + '(' + kinds.join(',') + ')' + (receiver ? `this=${receiverKind}` : '');
     if (!variantIds.has(key)) {
       const suffix = '@' + variantIds.size;
       variantIds.set(key, suffix);
@@ -864,7 +880,7 @@ export function inferTypes(model, { seeds, imported, recordClasses = new Map() }
       const parameter = callback.parameters[index + 2];
       if (parameter) add(paramSlot(parameter, s), facts);
     });
-    walkFunction(callback, ts.isArrowFunction(callback) ? context.thisClasses : [], context.spec);
+    walkFunction(callback, ts.isArrowFunction(callback) ? context.thisClasses : [], context.spec, ts.isArrowFunction(callback) ? context.receiver : undefined);
     return returnSlot(callback, s);
   }
 
@@ -1789,6 +1805,8 @@ export function inferTypes(model, { seeds, imported, recordClasses = new Map() }
       case K.NullKeyword: return ['null'];
       case K.RegularExpressionLiteral: return ['regexp'];
       case K.ThisKeyword:
+        // A function no class holds: the receivers its calls pass (see receiverSlot).
+        if (context.receiver !== undefined) return read(context.receiver);
         if (!context.thisClasses.length) {
           note(node, '`this` outside a constructor, method or accessor');
           return [];
@@ -1873,7 +1891,7 @@ export function inferTypes(model, { seeds, imported, recordClasses = new Map() }
         return ['record:' + find(root)];
       }
       case K.FunctionExpression: case K.ArrowFunction:
-        walkFunction(node, ts.isArrowFunction(node) ? context.thisClasses : [], context.spec);
+        walkFunction(node, ts.isArrowFunction(node) ? context.thisClasses : [], context.spec, ts.isArrowFunction(node) ? context.receiver : undefined);
         return [fnFact(node, sfx(node, context))];
       case K.PrefixUnaryExpression: {
         const operand = typeOf(node.operand, context);
@@ -2077,6 +2095,16 @@ export function inferTypes(model, { seeds, imported, recordClasses = new Map() }
       const facts = typeOf(condition, context);
       if (facts.length && facts.every(fact => fact === 'undefined' || fact === 'null')) return true;
     }
+    // `a === b` (or `!==`) of pure operands each always `undefined`, or always `null` (`this` of
+    // a copy every call of which passes `undefined`): constant.
+    const compared = strip(condition);
+    if (ts.isBinaryExpression(compared) && [K.EqualsEqualsEqualsToken, K.ExclamationEqualsEqualsToken].includes(compared.operatorToken.kind)
+        && pureCondition(compared.left) && pureCondition(compared.right)) {
+      const single = list => list.length && list.every(fact => fact === list[0]) && isEmpty(list[0]) ? list[0] : undefined;
+      const left = single(typeOf(compared.left, context));
+      const right = single(typeOf(compared.right, context));
+      if (left && right) return (left === right) !== (compared.operatorToken.kind === K.EqualsEqualsEqualsToken);
+    }
     const refs = [];
     (function visit(node) {
       node = strip(node);
@@ -2269,6 +2297,21 @@ export function inferTypes(model, { seeds, imported, recordClasses = new Map() }
       sharing.allocations.set(nodeId(node) + sfx(node, context), { node, facts: ['record:' + find(root)] });
       return ['record:' + find(root)];
     }
+    // `f.call(x, ...args)` of a top-level function no class holds: `f(...args)` with receiver `x`.
+    if (ts.isPropertyAccessExpression(callee) && callee.name.text === 'call' && node.arguments.length
+        && !node.arguments.some(ts.isSpreadElement)) {
+      const target = strip(callee.expression);
+      const fn = ts.isIdentifier(target) || ts.isPropertyAccessExpression(target) ? functionAt(target) : undefined;
+      if (fn && freeThis(fn)) {
+        const receiver = receiverOf(node.arguments[0], context);
+        const args = node.arguments.slice(1);
+        const s = variantFor(fn, node, args.map(argument => typeOf(argument, context)), context, receiver);
+        add(receiverSlot(fn, s), receiver);
+        flowArguments(fn, args, context, [s]);
+        walkVariant(fn, s);
+        return read(returnSlot(fn, s));
+      }
+    }
     const direct = ts.isIdentifier(callee) || ts.isPropertyAccessExpression(callee) ? functionAt(callee) : undefined;
     if (direct) {
       if (!specializable(direct)) {
@@ -2278,7 +2321,10 @@ export function inferTypes(model, { seeds, imported, recordClasses = new Map() }
         return read(returnSlot(direct, s));
       }
       // A call of a top-level function runs its copy for the kinds of its arguments.
-      const s = variantFor(direct, node, node.arguments.map(argument => typeOf(argument, context)), context);
+      const receiver = !freeThis(direct) ? undefined : ts.isIdentifier(callee)
+        ? [moduleOfNode(direct)?.strict ? 'undefined' : 'global'] : receiverOf(callee.expression, context);
+      const s = variantFor(direct, node, node.arguments.map(argument => typeOf(argument, context)), context, receiver);
+      if (receiver) add(receiverSlot(direct, s), receiver);
       flowArguments(direct, node.arguments, context, [s]);
       if (s) walkVariant(direct, s);
       return read(returnSlot(direct, s));
@@ -2404,8 +2450,10 @@ export function inferTypes(model, { seeds, imported, recordClasses = new Map() }
   // ---- Statements ----
   const walked = new Set();
   // `spec`: the specialized copy of a top-level function the code belongs to, if any.
-  function walkFunction(fn, thisClasses, spec) {
-    const context = { fn, thisClasses, spec };
+  // `receiver`: the slot of `this` in a copy of a function no class holds (arrow functions
+  // inside it share it).
+  function walkFunction(fn, thisClasses, spec, receiver) {
+    const context = { fn, thisClasses, spec, receiver };
     const s = sfx(fn, context);
     if (!fn.body) return;
     if (s) seedFunction(fn, s);
@@ -2427,7 +2475,7 @@ export function inferTypes(model, { seeds, imported, recordClasses = new Map() }
   function walkVariant(fn, s) {
     if (walkedVariants.has(s)) return;
     walkedVariants.add(s);
-    walkFunction(fn, shared.get(fn) ?? [], { fn, suffix: s });
+    walkFunction(fn, shared.get(fn) ?? [], { fn, suffix: s }, freeThis(fn) ? receiverSlot(fn, s) : undefined);
   }
   function endsAbruptly(statement) {
     if (!statement) return false;
@@ -2880,6 +2928,12 @@ export function inferTypes(model, { seeds, imported, recordClasses = new Map() }
     binding: (info, classRef) => resultFor(symbolSlot(info.symbol, info.declaration), classRef),
     result: (fn, classRef, s = '') => resultFor(returnSlot(fn, s), classRef),
     specializable,
+    // A top-level function reading `this` that no class holds, and the receiver facts of its
+    // copy `s` (see freeThis): `undefined`, `global`, `module:FILE` or values.
+    freeThis,
+    receiverFacts: (fn, s = '') => read(receiverSlot(fn, s)),
+    receiverType: (fn, classRef, s = '') => resultFor(receiverSlot(fn, s), classRef),
+    moduleOfFunction: fn => moduleOfNode(fn),
     // The copies of a top-level function that matter: one per call string, and the shared copy
     // when the function is used as a value or has no direct calls.
     copiesOf,
