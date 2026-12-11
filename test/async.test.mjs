@@ -476,4 +476,16 @@ export async function views(): Promise<string> {
   }
   return out.join('|');
 }`, /a view of a typed array that changes later/u);
+
+// `return await f()` returns the awaited outcome as it is; Clippy (needless_question_mark)
+// rejects rewrapping it as `Ok(wait(..).await?)`.
+test('return await passes the awaited outcome through', async t => {
+  await compare(t, LOG + `
+async function word(n: number): Promise<string> { await 0; if (n < 0) throw new Error('negative'); return 'w' + n; }
+async function maybe(n: number): Promise<string | undefined> { await 0; return n > 0 ? 'm' + n : undefined; }
+export async function direct(): Promise<string> { return await word(1); }
+export async function failing(): Promise<string> { return await word(-1); }
+export async function widened(): Promise<string> { const m: string | undefined = await maybe(2); return m ?? 'none'; }
+export async function caught(): Promise<string> { try { return await word(-2); } catch { return 'caught'; } }
+`, ['direct', 'failing', 'widened', 'caught']);
 });
