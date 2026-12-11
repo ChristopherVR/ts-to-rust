@@ -30,10 +30,15 @@ export function f(): number { const b = new Uint8Array(3); const k = keep(b); po
   return keep;
 }
 export function f(): number { return parts()[0]?.[0] ?? 0; }`, /program may write them/u],
-    ['owned bytes kept and then written', `export function f(): number {
-  const b = Uint8Array.of(1, 2); const keep: Uint8Array[] = [b]; b[0] = 9; return keep[0]?.[0] ?? 0;
-}`, /cannot be used afterwards/u],
     ['the source filled', `function keep(src: Uint8Array): Uint8Array { return src.subarray(1); }
 export function f(): number { const b = new Uint8Array(3); const k = keep(b); b.fill(4); return k[0] ?? 0; }`, /program may write them/u],
   ]);
+});
+
+// Owned bytes kept in an array and then written are shared (handles), so the kept bytes show
+// the write, as in JavaScript.
+test('owned bytes kept and then written match JavaScript', async t => {
+  await compareStrings(t, `export function kept(): string {
+  const b = Uint8Array.of(1, 2); const keep: Uint8Array[] = [b]; b[0] = 9; return String(keep[0]?.[0] ?? 0) + ' ' + b.join();
+}`, ['kept']);
 });
