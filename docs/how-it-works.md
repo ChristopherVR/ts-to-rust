@@ -67,6 +67,7 @@ TypeScript types decide the Rust representation. The rule throughout: JavaScript
 | `T[]` parameter / local or result | `&[T]` / `Vec<T>` | `&mut Vec<T>` when the function changes it. |
 | Interface, object type, tuple of mixed types | A struct (record) | Immutable value. |
 | `Record<string, T>` | An insertion-ordered dictionary | JavaScript property order. |
+| `Record<string, unknown>`, `unknown`, `object`, `JSON.parse` results | `__tsr_dyn::Value` | A tagged value; arrays and objects are `Arc<RwLock<..>>` handles with JavaScript property order. See [dynamically typed values](language/dynamic-values.md). |
 | `Map<K, V>`, `Set<K>` | `__tsr_map` | Insertion-ordered, SameValueZero keys. |
 | Class instance | `Handle<RootTsrObject>` = `Arc<RwLock<..>>` | JavaScript identity; `===` compares identity. |
 | Function-typed parameter | `&mut dyn FnMut(..) -> R` | Borrowed closure. |

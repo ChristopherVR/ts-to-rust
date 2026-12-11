@@ -52,6 +52,7 @@ export default defineConfig({
           { text: 'Arrays', link: '/language/arrays' },
           { text: 'Bytes and binary data', link: '/language/bytes' },
           { text: 'Records and collections', link: '/language/records' },
+          { text: 'Dynamically typed values', link: '/language/dynamic-values' },
           { text: 'Functions and closures', link: '/language/functions' },
           { text: 'Classes', link: '/language/classes' },
           { text: 'Errors and exceptions', link: '/language/errors' },

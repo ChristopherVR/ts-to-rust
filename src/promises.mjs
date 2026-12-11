@@ -313,7 +313,7 @@ export function createPromiseLowering(ctx) {
   // `new Promise((resolve, reject) => { ... })`: the executor runs at once.
   function newPromise(node, locals) {
     const [executor, ...rest] = node.arguments ?? [];
-    const type = valueType(ctx.typeAt(node)) || discardedPromise(node, executor);
+    const type = discardedPromise(node, executor) || valueType(ctx.typeAt(node));
     if (!type) fail(node, 'unsupported promise type: ' + checker.typeToString(ctx.typeAt(node)));
     if (!executor || rest.length) fail(node, 'new Promise takes one executor function');
     const fnNode = plainFunction(executor, 'a Promise executor');

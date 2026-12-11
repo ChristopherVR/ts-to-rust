@@ -10,6 +10,7 @@ import { loadUnits, packageSourceFiles, unitContext, UnitMap, unitNotes, unitOpt
 import { createModuleEvaluator } from './const-eval.mjs';
 import { createPromiseLowering, promisedOf } from './promises.mjs';
 import { createGeneratorLowering, generatorParts, stepOf, yieldedOf } from './generators.mjs';
+import { createDynamic, DYN } from './dynamic.mjs';
 import { alwaysCaptured, compileRegex, RegexError } from './regex.mjs';
 import { createByteAliases } from './byte-aliases.mjs';
 
@@ -320,6 +321,17 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
       return { type: local.type, ir: local.cell ? { kind: 'cellget', cell: { kind: 'variable', name: local.name } }
         : { kind: 'variable', name: local.name } };
     } });
+  // Dynamically typed values (src/dynamic.mjs).
+  const dynamic = createDynamic({ checker, fail, expression: (node, locals) => expression(node, locals),
+    valueType: type => valueType(type), typeAt: node => typeAt(node), stripParens: node => stripParens(node),
+    owned: (value, node) => owned(value, node), builtin: identifier => builtin(identifier),
+    shorthandValue: (property, locals) => {
+      const local = locals.get(checker.getShorthandAssignmentValueSymbol(property));
+      if (!local) fail(property, 'a shorthand property must name a local');
+      return { type: local.type, ir: local.cell ? { kind: 'cellget', cell: { kind: 'variable', name: local.name } }
+        : { kind: 'variable', name: local.name } };
+    },
+    nullishOf, definedOf, unionOf, elementOf, tupleOf: type => tupleOf(type), arrayOf });
   const { numbers: modules, namespaceImports, dependencies } = discoverModules(source, program, project, allowPackages, fail,
     compilePackages, units, interop, isHostModule);
   let aliasAnalysis;
@@ -476,6 +488,7 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
     }
     const binding = { name, ...value };
     locals.set(symbol, binding);
+    if (value.type === DYN) dynamic.mark(symbol);
     return binding;
   }
 
@@ -759,6 +772,7 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
       }
       return typeSubst.get(type);
     }
+    if (dynamic.isDynamic(type)) return DYN;
     const handle = interop.valueType(type) ?? host.valueType(type);
     if (handle) return handle;
     const promised = promises.valueType(type);
@@ -966,6 +980,13 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
     // A record in a union with classes is an object of the union's handle type (see
     // `shareUnionRecords`), so the union and the record are the same value.
     if (sameHandle(value.type, target)) return value.ir;
+    if (target === DYN) return dynamic.box(value, node).ir;
+    // An optional property holding a dynamic value (`meta?: unknown`).
+    if (definedOf(target) === DYN && value.type !== 'undefined') return { kind: 'some', value: coerce(value, DYN, node) };
+    if (value.type === DYN) return dynamic.unbox(value, target, node).ir;
+    // `JSON.stringify` of a dynamic value used as the string TypeScript types it as (an
+    // `undefined` result panics).
+    if (value.type === 'optionaltext' && target === 'text' && node && isJsonText(node)) return { kind: 'unwrap', value: value.ir };
     const ownedFn = funcOf(target) ? target : funcOf(definedOf(target)) ? definedOf(target) : undefined;
     if (ownedFn && value.type === fnFromFunc(ownedFn)) {
       // A closure or module function becomes an owned function value.
@@ -1583,6 +1604,19 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
     return false;
   }
 
+  // A `JSON.stringify` call, or a const local initialized by one.
+  function isJsonText(node) {
+    node = stripParens(node);
+    if (ts.isIdentifier(node)) {
+      const declaration = checker.getSymbolAtLocation(node)?.valueDeclaration;
+      return Boolean(declaration && ts.isVariableDeclaration(declaration) && declaration.initializer
+        && declaration.parent.flags & ts.NodeFlags.Const && isJsonText(declaration.initializer));
+    }
+    return ts.isCallExpression(node) && ts.isPropertyAccessExpression(node.expression)
+      && ts.isIdentifier(node.expression.expression) && node.expression.expression.text === 'JSON'
+      && node.expression.name.text === 'stringify';
+  }
+
   function insideCaughtBlock(node) {
     for (let child = node, parent = node.parent; parent; child = parent, parent = parent.parent) {
       if (ts.isTryStatement(parent) && parent.catchClause && child === parent.tryBlock) return true;
@@ -1617,7 +1651,8 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
         fail(parameter, 'only named parameters without rest or modifiers are supported');
       }
       const declared = checker.getTypeAtLocation(parameter);
-      let type = declared.flags & ts.TypeFlags.Unknown ? unknownTypes[index] : valueType(declared);
+      // A method's `unknown` parameter (not compiled per use) takes dynamic values.
+      let type = declared.flags & ts.TypeFlags.Unknown ? unknownTypes[index] ?? DYN : valueType(declared);
       if (!type) fail(parameter, 'unsupported parameter type: ' + unsupportedType(declared));
       if (parameter.dotDotDotToken && (!elementOf(type) || tupleOf(type))) fail(parameter, 'a rest parameter must be an array');
       if (hasFn(type) && !fnOf(definedOf(type) ?? type)) fail(parameter, 'function values inside parameter types are unsupported');
@@ -1802,7 +1837,7 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
       const argument = node.arguments[index];
       if (declared.flags & ts.TypeFlags.Unknown) {
         if (!argument) fail(node, 'an unknown parameter needs an argument');
-        unknownTypes[index] = valueType(checker.getTypeAtLocation(argument));
+        unknownTypes[index] = valueType(checker.getTypeAtLocation(argument)) ?? (dynamic.isDynamicNode(argument) ? DYN : undefined);
         if (!unknownTypes[index]) fail(argument, 'unsupported argument type: ' + typeName(checker.getTypeAtLocation(argument)));
         return;
       }
@@ -2205,6 +2240,8 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
       if (then.type === 'void' || then.type === 'bytes' || then.type === 'dataview') {
         fail(node, 'unsupported optional chain result');
       }
+      // A dynamic value holds `undefined` itself.
+      if (then.type === DYN) return { type: DYN, ir: dynamic.fromOptional({ kind: 'optionalchain', input: base.ir, name, then: then.ir }) };
       const type = definedOf(then.type) ? then.type : optionalOf(then.type);
       if (!type) fail(node, 'unsupported optional chain result');
       return { type, ir: { kind: 'optionalchain', input: base.ir, name, then: then.ir } };
@@ -2213,7 +2250,15 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
     }
   }
 
+  // A dynamically typed value is read as the static type TypeScript narrowed it to here.
   function expression(node, locals) {
+    let value = lowerExpression(node, locals);
+    // An optional dynamic value (an optional property) reads as the value, `undefined` when unset.
+    if (value?.type === optionalOf(DYN)) value = { type: DYN, ir: dynamic.fromOptional(value.ir) };
+    return value?.type === DYN ? dynamic.narrow(value, node) : value;
+  }
+
+  function lowerExpression(node, locals) {
     if (chainValues.has(node)) return chainValues.get(node);
     if (isFunctionValue(node)) return closureExpression(node, locals);
     if (node.kind === K.ThisKeyword) return thisValue(node);
@@ -2241,6 +2286,8 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
     if (ts.isIdentifier(node) && locals.get(checker.getSymbolAtLocation(node))?.caught) {
       return caughtValue(node, locals.get(checker.getSymbolAtLocation(node)));
     }
+    const dynamicValue = dynamic.expression(node, locals);
+    if (dynamicValue) return dynamicValue;
     if (ts.isPropertyAccessExpression(node) || ts.isElementAccessExpression(node) || ts.isCallExpression(node)
         || ts.isNonNullExpression(node)) {
       const chained = optionalChain(node, locals);
@@ -2606,7 +2653,7 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
       const read = { kind: 'field', input: input.ir, name: field.name };
       // A narrowed optional field (records never change, so the narrowing holds).
       const narrowed = definedOf(field.type) && ownedType(checker.getTypeAtLocation(node));
-      if (narrowed && narrowed === definedOf(field.type)) return { type: narrowed, ir: { kind: 'unwrap', value: read } };
+      if (narrowed && narrowed === definedOf(field.type) && narrowed !== DYN) return { type: narrowed, ir: { kind: 'unwrap', value: read } };
       return { type: field.type, ir: read };
     }
     if (ts.isPropertyAccessExpression(node) && node.name.text === 'size' && !q(node)
@@ -2852,7 +2899,8 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
         const parts = declared.isUnion() ? declared.types : [declared];
         // With noUncheckedIndexedAccess off, an element or key read is typed as defined; its empty
         // value is JavaScript's `undefined` for a missing element.
-        const unchecked = !optionsAt(node).noUncheckedIndexedAccess
+        // `JSON.stringify` of a dynamic value is typed as a string but may be `undefined` too.
+        const unchecked = (!optionsAt(node).noUncheckedIndexedAccess || value.type === 'optionaltext' && isJsonText(operand))
           && !parts.some(part => part.flags & (ts.TypeFlags.Null | ts.TypeFlags.Undefined));
         if (unchecked && flag === ts.TypeFlags.Null && isPure(operand)) return { type: 'bool', ir: negated ? TRUE : FALSE };
         if (!parts.some(part => part.flags & flag) && !(unchecked && flag === ts.TypeFlags.Undefined)) {
@@ -3413,8 +3461,13 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
   // program does not fix fails there.
   function jsonCall(node, name, locals) {
     if (name === 'parse') {
-      fail(node, 'JSON.parse is unsupported: its result is untyped, and a declared type is not checked in JavaScript, '
-        + 'so typed Rust values could not reproduce what the program does with data of another shape');
+      // The result is a dynamically typed value; TypeScript's `any` is read as `unknown`.
+      const [textNode, reviver, ...more] = node.arguments;
+      if (!textNode || more.length || node.arguments.some(ts.isSpreadElement)) fail(node, 'JSON.parse takes a string and a reviver');
+      if (reviver && !isUndefined(reviver)) fail(reviver, 'JSON.parse with a reviver is unsupported');
+      const text = expression(textNode, locals);
+      if (text.type !== 'text') fail(textNode, 'JSON.parse of a value that is not a string is unsupported');
+      return dynamic.parse(text);
     }
     if (name !== 'stringify') fail(node, `JSON.${name} is unsupported`);
     const [valueNode, replacer, space, ...rest] = node.arguments;
@@ -3426,19 +3479,23 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
       fail(valueNode, 'JSON.stringify of a value that may be undefined returns undefined, not a string; test it first');
     }
     const ir = { kind: 'jsonstringify', value: value.ir, shape };
+    // A dynamic value TypeScript does not prove defined may be `undefined`: an optional string.
+    const declared = checker.getTypeAtLocation(valueNode);
+    if (shape.t === 'dyn' && (declared.flags & (ts.TypeFlags.Unknown | ts.TypeFlags.Any) || mayBeEmpty(declared))) ir.optional = true;
     if (space && !isUndefined(space)) {
       const gap = expression(space, locals);
       if (gap.type !== 'f64' && gap.type !== 'text') fail(space, 'JSON.stringify space must be a number or a string');
       ir.space = gap.ir;
       ir.spacetext = gap.type === 'text';
     }
-    return { type: 'text', ir };
+    return { type: ir.optional ? 'optionaltext' : 'text', ir };
   }
 
   // How JSON.stringify writes a value of the TypeScript type `type` (compiled as `irType`).
   // Records are entries of `jsonTable` (named by `ref`), so recursive types terminate.
   function jsonShape(type, irType, node) {
     const unsupported = what => fail(node, `JSON.stringify of ${what} is unsupported`);
+    if (irType === DYN) return { t: 'dyn' };
     if (irType === 'f64') return { t: 'number' };
     if (irType === 'bool') return { t: 'bool' };
     if (irType === 'text') return { t: 'text' };
@@ -5580,6 +5637,7 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
   // ECMAScript ToString for the values string concatenation and templates accept.
   function toText(value, node, empty = undefined) {
     if (value.type === 'text') return value.ir;
+    if (value.type === DYN) return dynamic.text(value);
     if (unionArray(value.type) || unionArray(definedOf(value.type))) {
       fail(node, 'converting a union with an array member to a string is unsupported');
     }
@@ -5685,6 +5743,7 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
     const symbol = ts.isIdentifier(subject) && checker.getSymbolAtLocation(subject);
     const local = symbol && locals.get(symbol);
     const value = local ? { type: local.type, ir: { kind: 'variable', name: local.name } } : expression(subject, locals);
+    if (value.type === DYN) return dynamic.typeofTest(value, literal.text, equality.get(node.operatorToken.kind));
     const union = unionAt(value.type);
     if (union && !nullishOf(value.type)) {
       // A primitive union: which member it holds (and, optional, whether it is undefined).
@@ -5773,6 +5832,7 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
     }
     const value = expression(node, locals);
     if (value.type === 'bool') return value;
+    if (value.type === DYN) return dynamic.truthy(value);
     if (unionOf(value.type)) return { type: 'bool', ir: { kind: 'union', op: 'truthy', value: value.ir, type: 'bool' } };
     if (unionOf(definedOf(value.type))) {
       const name = '__tsr_chain' + chainCount++;
@@ -6540,6 +6600,8 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
     if (promised) return promised;
     const yielded = generators.statement(update, locals);
     if (yielded) return yielded;
+    const dynamicUpdate = dynamic.update(update, locals);
+    if (dynamicUpdate) return dynamicUpdate;
     if (ts.isBinaryExpression(update) && update.operatorToken.kind === K.EqualsToken && !chainValues.has(update.right)
         && ts.isBinaryExpression(stripParens(update.right)) && stripParens(update.right).operatorToken.kind === K.EqualsToken) {
       // `a = b = value;`: the value is evaluated once and is the value of every assignment
@@ -6642,7 +6704,8 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
       // A call for its effect: a function returning nothing, or a result left unused.
       const call = expression(update, locals);
       if (call.ir.kind !== 'call' && call.ir.kind !== 'invoke' && call.ir.kind !== 'callfunc' && call.ir.kind !== 'mutate'
-          && call.ir.kind !== 'arraypop' && call.ir.kind !== 'host' && !(call.ir.kind === 'datecall' && call.ir.op.startsWith('set'))) {
+          && call.ir.kind !== 'arraypop' && call.ir.kind !== 'host' && !(call.ir.kind === 'datecall' && call.ir.op.startsWith('set'))
+          && !(call.ir.kind === 'dyn' && ['push', 'parse'].includes(call.ir.op))) {
         fail(update, 'only calls to module functions can be statements');
       }
       // A call that never returns (it always throws): control does not continue.
@@ -7260,6 +7323,20 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
       // iterator), whose results the loop awaits.
       if (node.awaitModifier && !methods) input = generators.asyncIterable(input, node.expression);
       const statements = ts.isBlock(node.statement) ? node.statement.statements : [node.statement];
+      if (input.type === DYN && !node.awaitModifier) {
+        if (fields || arrayMethod || pattern?.elements.some(item => !ts.isOmittedExpression(item)
+            && (!ts.isIdentifier(item.name) || item.dotDotDotToken || item.initializer))) {
+          fail(list, 'for...of over a dynamically typed array binds one name or [names]');
+        }
+        const bodyScope = new Map(locals);
+        const mutable = scope === ts.NodeFlags.Let;
+        const counter = { array: '__tsr_dyn_array' + forOfEntries++, index: '__tsr_dyn_index' + forOfEntries++ };
+        const name = pattern ? '__tsr_entry' + forOfEntries++
+          : bindLocal(list.declarations[0].name, { type: DYN, mutable }, bodyScope).name;
+        const parts = pattern?.elements.map(item => ts.isOmittedExpression(item) ? undefined
+          : bindLocal(item.name, { type: DYN, mutable }, bodyScope));
+        return dynamic.forOf(input, { name, mutable, parts }, lowerList(statements, bodyScope, result, true), counter);
+      }
       if (yieldedOf(input.type) || node.awaitModifier) {
         // An iterator: `next()` until it is done, `return()` when the body leaves early.
         const element = methods ? methods.yields : generatorParts(input.type).yields;
@@ -8499,6 +8576,8 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
   function narrowRead(value, node) {
     if (nullishOf(value.type)) return narrowNullish(value, node);
     if (unionAt(value.type)) return narrowUnion(value, node);
+    // A dynamic value holds `undefined` itself.
+    if (definedOf(value.type) === DYN) return { type: DYN, ir: dynamic.fromOptional(value.ir) };
     if (definedOf(value.type) && ownedType(checker.getTypeAtLocation(node)) === definedOf(value.type)) {
       return { type: definedOf(value.type), ir: { kind: 'unwrap', value: value.ir } };
     }
@@ -8767,6 +8846,8 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
   // object: the key is removed, so a later write adds it at the end of the property order.
   // (Deleting an own data property of a plain object always succeeds.)
   function deleteIr(node, locals) {
+    const dynamicDelete = dynamic.deletion(node, locals);
+    if (dynamicDelete) return dynamicDelete;
     const target = stripParens(node.expression);
     if (!ts.isElementAccessExpression(target) || q(target)) fail(node, 'delete is supported on dictionary keys and array-like indexes');
     const receiver = stripParens(target.expression);

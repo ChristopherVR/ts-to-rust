@@ -20,9 +20,16 @@ impl Emitter<'_> {
         shape: &JsonShape,
         space: Option<&Expr>,
         space_text: bool,
+        optional: bool,
         scope: &Scopes,
     ) -> Result<String> {
+        // A borrowed record parameter is a reference already.
+        let borrowed = matches!(value, Expr::Variable { name } if scope.get(name).is_some_and(|local| local.borrowed));
         let (binding, ty) = match self.place(value, scope)? {
+            Some((place, ty)) if borrowed && ty.record_name().is_some() => (
+                format!("let __tsr_json_0: &{} = {place};", Self::json_view(ty)),
+                ty,
+            ),
             Some((place, ty)) => (
                 format!("let __tsr_json_0: &{} = &{place};", Self::json_view(ty)),
                 ty,
@@ -40,7 +47,19 @@ impl Emitter<'_> {
             }
         };
         let mut body = String::new();
-        self.json_write(shape, ty, "__tsr_json_0", 0, &mut body)?;
+        let top_dynamic = matches!(shape, JsonShape::Dyn);
+        if top_dynamic {
+            if ty != Scalar::dynamic() {
+                return invalid("JSON dynamic shape over a static value");
+            }
+            // `undefined` writes nothing, and the result is `undefined`.
+            body.push_str("__tsr_json_defined = __tsr_json_0.json_write(out); ");
+        } else {
+            if optional {
+                return invalid("only a dynamic value's JSON can be undefined");
+            }
+            self.json_write(shape, ty, "__tsr_json_0", 0, &mut body)?;
+        }
         let text = self.text_module();
         let (gap, result) = match space {
             Some(space) => {
@@ -66,6 +85,20 @@ impl Emitter<'_> {
             }
             None => (String::new(), String::from("__tsr_json_out")),
         };
+        if top_dynamic {
+            let result = if optional {
+                format!(
+                    "if __tsr_json_defined {{ ::core::option::Option::Some({result}) }} else {{ ::core::option::Option::None }}"
+                )
+            } else {
+                format!(
+                    "if __tsr_json_defined {{ {result} }} else {{ panic!(\"JSON.stringify returned undefined where a string was expected\") }}"
+                )
+            };
+            return Ok(format!(
+                "{{ {binding} {gap}let mut __tsr_json_out: ::std::vec::Vec<u16> = ::std::vec::Vec::new(); let __tsr_json_defined; {{ let out = &mut __tsr_json_out; {body}}} {result} }}"
+            ));
+        }
         Ok(format!(
             "{{ {binding} {gap}let mut __tsr_json_out: ::std::vec::Vec<u16> = ::std::vec::Vec::new(); {{ let out = &mut __tsr_json_out; {body}}} {result} }}"
         ))
@@ -211,6 +244,13 @@ impl Emitter<'_> {
                 let name = self.json_record_function(*id, ty)?;
                 code.push_str(&format!("self::{name}(out, {var}); "));
             }
+            JsonShape::Dyn => {
+                if ty != Scalar::dynamic() {
+                    return invalid("JSON dynamic shape over a static value");
+                }
+                // `undefined` in an array is written as null.
+                code.push_str(&format!("if !{var}.json_write(out) {{ {NULL} }} "));
+            }
             JsonShape::Dict { v } => {
                 let Some(value) = ty.dict_value() else {
                     return invalid("JSON dictionary shape over a non-dictionary");
@@ -239,6 +279,25 @@ impl Emitter<'_> {
         key: &str,
         code: &mut String,
     ) -> Result<()> {
+        if matches!(shape, JsonShape::Dyn) {
+            // An `undefined` member is skipped.
+            code.push_str(&format!("if !{var}.is_undefined() {{ {COMMA} {key}"));
+            self.json_write(shape, ty, var, depth, code)?;
+            code.push_str("} ");
+            return Ok(());
+        }
+        if let JsonShape::Opt { null: false, v } = shape
+            && matches!(**v, JsonShape::Dyn)
+        {
+            // An unset optional dynamic property, or one holding `undefined`, is skipped.
+            let next = format!("__tsr_json_{}", depth + 1);
+            code.push_str(&format!(
+                "if let ::core::option::Option::Some({next}) = {var} && !{next}.is_undefined() {{ {COMMA} {key}"
+            ));
+            self.json_write(v, Scalar::dynamic(), &next, depth + 1, code)?;
+            code.push_str("} ");
+            return Ok(());
+        }
         if let JsonShape::Opt { null: false, v } = shape {
             let Some(inner) = ty.defined() else {
                 return invalid("JSON optional shape over a non-optional");

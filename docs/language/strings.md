@@ -42,7 +42,7 @@ Checked `string` parameters, locals and results use owned Rust `Vec<u16>`: JavaS
 
 A record's keys come out in the order its objects were created with, which the converter takes from the object literals that build the record: keys in source order, a leading spread of another record first. When the program does not fix one order (literals listing the keys in different orders, a spread that is not first, a key that may or may not come from a spread object's optional property, records built by interop), the call fails at conversion. Replacers, class instances and other objects whose fields change, function fields, values that may be `undefined` at the top level (the call would return `undefined`) and `toJSON` methods other than `Date`'s fail at conversion too.
 
-`JSON.parse` is unsupported: its result is untyped, and JavaScript does not check it against the declared type.
+`JSON.parse` returns a [dynamically typed value](dynamic-values.md#json), and `JSON.stringify` of one writes it in its run-time property order.
 
 ## Replacement functions
 

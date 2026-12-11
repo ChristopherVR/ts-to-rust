@@ -742,6 +742,13 @@ impl<'a> Effects<'a> {
                 self.expression(input);
                 self.expression(index);
             }
+            Expr::Dyn { op, args, .. } => {
+                if *op == crate::ir::DynOp::Parse {
+                    self.fatal = true;
+                    self.throws = true;
+                }
+                self.expressions(args);
+            }
             Expr::JsonStringify { value, space, .. } => {
                 self.expression(value);
                 if let Some(space) = space {

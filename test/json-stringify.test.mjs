@@ -76,6 +76,5 @@ test('JSON.stringify outside the exact forms fails at conversion', async t => {
     ['optional field spread', "interface P { a: number; b?: number }\nexport function f(p: P): string { const q: P = { ...p, b: 1 }; return JSON.stringify(q); }\n", /property order of/u],
     ['conflicting orders', "interface P { a: number; b: number }\nexport function f(): string { const p: P = { a: 1, b: 2 }; const q: P = { b: 1, a: 2 }; return JSON.stringify([p, q]); }\n", /different orders/u],
     ['class instance', "class C { a = 1; }\nexport function f(): string { return JSON.stringify(new C()); }\n", /JSON.stringify of/u],
-    ['parse', "export function f(): number { return JSON.parse('1'); }\n", /JSON.parse/u],
   ]);
 });

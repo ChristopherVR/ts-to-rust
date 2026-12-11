@@ -64,6 +64,8 @@ pub(crate) enum JsonShape {
     Ref {
         id: usize,
     },
+    /// A dynamically typed value (`dyn`), written by its runtime tag.
+    Dyn,
 }
 
 #[derive(Debug, Deserialize)]
@@ -288,6 +290,73 @@ pub(crate) enum NonFinite {
     Infinity,
     #[serde(rename = "-infinity")]
     NegativeInfinity,
+}
+
+/// Operations on dynamically typed values (`dyn`: `unknown`, `object`, `Record<string,
+/// unknown>`, `JSON.parse` results; see native/src/dyn_value.rs). Arguments are `dyn` values
+/// unless noted.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq)]
+#[serde(rename_all = "lowercase")]
+pub(crate) enum DynOp {
+    /// A static value as a `dyn` value; `null` says which empty value an optional's `None` is.
+    Box,
+    /// The static value (`type`) TypeScript proved a `dyn` value is; a value of another kind
+    /// panics. `null`: an optional target's `None` is `null`.
+    Unbox,
+    /// `undefined` and `null` as `dyn` values.
+    Undefined,
+    Null,
+    /// `typeof value` (a string), and `typeof value === name` (a boolean).
+    TypeOf,
+    TypeIs,
+    /// `Array.isArray(value)`.
+    IsArray,
+    /// `value == null`.
+    IsNullish,
+    /// ToBoolean.
+    Truthy,
+    /// `left === right`.
+    Equals,
+    /// `value[key]` of a string key, and of a number key.
+    Get,
+    GetAt,
+    /// `value[key] = item` (`[value, key, item]`).
+    Set,
+    SetAt,
+    /// `delete value[key]`, `key in value`, `Object.hasOwn(value, key)` (`[value, key]`).
+    Delete,
+    Has,
+    HasOwn,
+    /// `Object.keys`, `Object.values`, `Object.entries` (`type`: the array of pair records).
+    Keys,
+    Values,
+    Entries,
+    /// `array.push(item)`.
+    Push,
+    /// `String(value)` and `Number(value)`.
+    Text,
+    Number,
+    /// `Number.isFinite`, `Number.isInteger`, `Number.isSafeInteger`, `Number.isNaN`.
+    IsFinite,
+    IsInteger,
+    IsSafeInteger,
+    IsNan,
+    /// An array literal of `dyn` items.
+    Array,
+    /// An object literal: keys (strings) and values alternate.
+    Object,
+    /// `JSON.parse(text)` of a string: throws its SyntaxError.
+    Parse,
+    /// `left ?? right`, `left || right`, `left && right`.
+    Coalesce,
+    Or,
+    And,
+    /// An optional `dyn` (an optional chain's result) with `None` as `undefined`.
+    FromOptional,
+    /// Whether a `for...of` over an array is done at an index (`[value, index]`), and the
+    /// element there.
+    Done,
+    Item,
 }
 
 /// `Date` operations, in UTC only.
@@ -723,6 +792,9 @@ pub(crate) enum Expr {
         /// The space is a string (else a number).
         #[serde(default)]
         spacetext: bool,
+        /// A `dyn` value that may be `undefined`: the result is an optional string.
+        #[serde(default)]
+        optional: bool,
     },
     /// `Number.isFinite`, `Number.isInteger`, `Number.isNaN`, `Number.isSafeInteger`.
     NumberTest {
@@ -867,6 +939,18 @@ pub(crate) enum Expr {
     DateCall {
         op: DateOp,
         args: Vec<Expr>,
+    },
+    /// An operation on dynamically typed values (see `DynOp`).
+    Dyn {
+        op: DynOp,
+        #[serde(default)]
+        args: Vec<Expr>,
+        #[serde(default)]
+        null: bool,
+        #[serde(default, rename = "type")]
+        ty: Option<Scalar>,
+        #[serde(default)]
+        name: Option<String>,
     },
     /// `items.map(callback)` and the other callback methods; `initial` is reduce's start value.
     ArrayCallback {

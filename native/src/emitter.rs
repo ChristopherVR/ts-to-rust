@@ -1,5 +1,6 @@
 mod appends;
 mod classes;
+mod dynamic;
 mod errors;
 mod generators;
 pub(crate) mod host;
@@ -12,8 +13,9 @@ use crate::CompileError;
 use crate::effects::fallible_functions;
 use crate::ir::RegexOp;
 use crate::ir::{
-    Assign, Binary, Callback, CallbackOp, ClosureParam, DateOp, Encoding, Expr, Extremum, Field,
-    Item, MapChange, Math, MathCall, Module, NullishOp, Parameter, Scalar, Stmt, Unary, UnionOp,
+    Assign, Binary, Callback, CallbackOp, ClosureParam, DateOp, DynOp, Encoding, Expr, Extremum,
+    Field, Item, MapChange, Math, MathCall, Module, NullishOp, Parameter, Scalar, Stmt, Unary,
+    UnionOp,
 };
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
@@ -397,6 +399,17 @@ impl<'m> Emitter<'m> {
         }
         let (host_runtimes, host_crates) = emitter.host_runtimes();
         emitter.output.borrow_mut().push_str(&host_runtimes);
+        let dynamic_values = emitter
+            .output
+            .borrow()
+            .contains(&format!("{}::", dynamic::MODULE));
+        if dynamic_values {
+            if emitter.uses_global_name("__tsr_dyn") {
+                return invalid("module binding conflicts with the dynamic value runtime");
+            }
+            let source = emitter.dyn_source();
+            emitter.output.borrow_mut().push_str(&source);
+        }
         emitter.function_types()?;
         // Async generators build on the promise and generator runtimes.
         let uses_agen = emitter.output.borrow().contains("self::__tsr_agen::");
@@ -413,6 +426,7 @@ impl<'m> Emitter<'m> {
         if emitter.throws
             || uses_agen
             || emitter.interop.is_some()
+            || dynamic_values
             || host_runtimes.contains("super::__tsr_error::")
             || emitter.output.borrow().contains("self::__tsr_async::")
             || emitter.output.borrow().contains("self::__tsr_func::")
@@ -1587,6 +1601,14 @@ impl<'m> Emitter<'m> {
                         | Expr::Diverge { .. }
                         | Expr::Js { .. }
                         | Expr::Host { .. }
+                        | Expr::Dyn {
+                            op: DynOp::Set
+                                | DynOp::SetAt
+                                | DynOp::Delete
+                                | DynOp::Push
+                                | DynOp::Parse,
+                            ..
+                        }
                         | Expr::DateCall {
                             op: DateOp::SetTime
                                 | DateOp::SetUtcFullYear
@@ -3811,6 +3833,9 @@ impl<'m> Emitter<'m> {
             Expr::Invoke { callee, .. } => self.callee(callee, scope)?.2,
             Expr::Js { .. } => true,
             Expr::Host { op, .. } => host::throws(op, false),
+            Expr::Dyn {
+                op: DynOp::Parse, ..
+            } => true,
             _ => false,
         };
         // Inside a `try` block the failure is caught, so the value cannot be returned as is.
@@ -4739,9 +4764,14 @@ impl<'m> Emitter<'m> {
                 shape,
                 space,
                 spacetext,
+                optional,
             } => (
-                Scalar::Text,
-                self.json_stringify(value, shape, space.as_deref(), *spacetext, scope)?,
+                if *optional {
+                    Scalar::OptionalText
+                } else {
+                    Scalar::Text
+                },
+                self.json_stringify(value, shape, space.as_deref(), *spacetext, *optional, scope)?,
             ),
             Expr::NumberFormat { op, value, digits } => {
                 use crate::ir::NumberFormat as F;
@@ -6935,6 +6965,17 @@ impl<'m> Emitter<'m> {
                 (Scalar::F64, rust)
             }
             Expr::DateCall { op, args } => self.date_call(*op, args, scope)?,
+            Expr::Dyn {
+                op,
+                args,
+                null,
+                ty,
+                name,
+            } => {
+                let (ty, rust) =
+                    self.dyn_expression(*op, args, *null, *ty, name.as_deref(), scope, propagate)?;
+                (ty, wrap(rust))
+            }
             Expr::MathCall { name, args } => {
                 let args = args
                     .iter()

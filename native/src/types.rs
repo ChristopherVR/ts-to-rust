@@ -87,6 +87,10 @@ enum Def {
     Step(Scalar, Scalar),
     /// A value of the host platform layer (`crypto`, `crypto.subtle`, a `CryptoKey`).
     Host(Host),
+    /// A dynamically typed JavaScript value (`dyn`): `unknown`, `object`, `Record<string,
+    /// unknown>` and arrays of them, `JSON.parse` results. A tagged value whose arrays and
+    /// objects are shared handles (see native/src/dyn_value.rs).
+    Dyn,
 }
 
 /// The kinds of host platform values (see native/src/host/).
@@ -450,6 +454,11 @@ impl Scalar {
         Self::intern(Def::Host(kind))
     }
 
+    /// A dynamically typed JavaScript value.
+    pub(crate) fn dynamic() -> Self {
+        Self::intern(Def::Dyn)
+    }
+
     /// A handle to an object of a package kept as JavaScript.
     pub(crate) fn js_object() -> Self {
         Self::intern(Def::JsObject)
@@ -804,6 +813,7 @@ impl Scalar {
             "symbol" => Self::symbol(),
             "error" => Self::error(),
             "jsobject" => Self::js_object(),
+            "dyn" => Self::dynamic(),
             "date" => Self::date(),
             _ => {
                 let inner = |prefix: &str| {
@@ -972,6 +982,7 @@ impl fmt::Display for Scalar {
                 write!(f, "self::__tsr_gen::Step<{yields}, {returns}>")
             }
             Def::Host(kind) => f.write_str(kind.rust()),
+            Def::Dyn => f.write_str("self::__tsr_dyn::Value"),
         }
     }
 }
