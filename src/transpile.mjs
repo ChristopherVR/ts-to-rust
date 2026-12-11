@@ -2695,6 +2695,16 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
           args: [{ kind: 'literal', type: 'f64', value: node.operator === K.PlusPlusToken ? '1' : '-1' },
             { kind: 'literal', type: 'bool', value: String(ts.isPrefixUnaryExpression(node)) }] } };
       }
+      if (!local && (ts.isPropertyAccessExpression(operand) || ts.isElementAccessExpression(operand))) {
+        // A number field of a record local that changes in place (see `recordFieldWrite`).
+        const one = { kind: 'literal', type: 'f64', value: '1' };
+        const written = recordFieldWrite(operand, node.operator === K.PlusPlusToken ? '+=' : '-=', { ir: one }, locals);
+        if (written) {
+          if (written.length !== 1 || written[0].op === undefined) fail(node, 'increment of a field named by a key is unsupported as a value');
+          return { type: 'f64', ir: { kind: 'increment', name: written[0].name, field: written[0].field,
+            delta: node.operator === K.PlusPlusToken ? 1 : -1, prefix: ts.isPrefixUnaryExpression(node) } };
+        }
+      }
       if (local?.cell && local.type === 'f64') {
         return { type: 'f64', ir: { kind: 'cellincrement', cell: { kind: 'variable', name: local.name },
           delta: node.operator === K.PlusPlusToken ? 1 : -1, prefix: ts.isPrefixUnaryExpression(node) } };
@@ -3581,19 +3591,26 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
       }
       if (index >= args.length) return type === 'unit' ? UNIT : { kind: 'undefined', type };
       const argument = argNodes[index];
-      if (mutatedParams.get(fn.declaration)?.has(index) && isCollection(type)) {
-        // The callee changes this array or dictionary in place: pass a mutable local.
+      if (mutatedParams.get(fn.declaration)?.has(index) && (isCollection(type) || changingRecord(type))) {
+        // The callee changes this array, dictionary or record in place: pass a mutable local.
         const symbol = ts.isIdentifier(argument) && checker.getSymbolAtLocation(argument);
         const local = symbol && locals.get(symbol);
         if (!local || local.type !== type || (local.parameter && !local.changes) || local.loopBorrow) {
-          fail(argument, 'a function that changes this array or dictionary needs a local (or a parameter it may change)');
+          fail(argument, recordOf(type) ? 'a function that changes this record needs a record local (or a parameter it may change)'
+            : 'a function that changes this array or dictionary needs a local (or a parameter it may change)');
+        }
+        if (recordOf(type)) {
+          const problem = recordWriteProblem(symbol);
+          if (problem) fail(argument, problem);
+          if (!local.mutable && !local.changes) fail(argument, 'only a record local declared in this function can be changed by a call');
         }
         if (iterating.has(symbol)) fail(argument, keyOf(type) ? 'a Map or Set cannot change while it is iterated'
           : 'an array cannot change while for...of iterates it');
         argNodes.forEach((other, position) => {
           if (position === index) return;
           (function scan(child) {
-            if (ts.isIdentifier(child) && checker.getSymbolAtLocation(child) === symbol && !copyingRead(child)) {
+            if (ts.isIdentifier(child) && checker.getSymbolAtLocation(byteAlias(child) ?? child)
+                === checker.getSymbolAtLocation(byteAlias(argument) ?? argument) && !copyingRead(child)) {
               fail(other, 'an array passed to be changed cannot also be used in another argument');
             }
             ts.forEachChild(child, scan);
@@ -6076,7 +6093,7 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
           Object.values(ir).forEach(scan);
         })(expr.ir);
         for (const [symbol, local] of locals) {
-          if (typeof symbol !== 'symbol' && viewed.has(local.name) && changedAfter(symbol, decl.end)) {
+          if (typeof symbol !== 'symbol' && viewed.has(local.name) && (changedAfter(symbol, decl.end) || local.reassignable)) {
             fail(decl, 'a view of a typed array that changes later would show the change in JavaScript; copy it with slice()');
           }
         }
@@ -6141,9 +6158,11 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
             && !writtenBack(decl, init, locals)) {
           fail(decl, 'an array, dictionary, Map or Set local must own a fresh literal, new collection or call result; aliasing is unsupported');
         }
-        const local = bindLocal(decl.name, { type: expr.type, mutable: false }, locals);
+        // A `let` assigned again later takes each new value whole (see `collectionAssignment`).
+        const reassignable = Boolean(mutable && ts.isIdentifier(decl.name) && reassigned(decl.name));
+        const local = bindLocal(decl.name, { type: expr.type, mutable: reassignable, reassignable }, locals);
         const pushed = pushedArrays.has(checker.getSymbolAtLocation(decl.name));
-        return { kind: 'let', name: local.name, type: local.type, mutable: pushed, value: expr.ir };
+        return { kind: 'let', name: local.name, type: local.type, mutable: pushed || reassignable, value: expr.ir };
       }
       const declared = valueType(checker.getTypeAtLocation(decl.name));
       const type = decl.type || expr.type === 'undefined' || mutable && declared && definedOf(declared) === expr.type
@@ -6170,10 +6189,60 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
           value: { kind: 'cellnew', value: coerce(expr, type, decl.initializer) } };
       }
       // A `let` that nothing assigns again (a hoisted `var` assigned once) is immutable.
-      const changes = mutable && (!ts.isIdentifier(decl.name) || reassigned(decl.name));
+      // A record local whose fields are written changes in place (see `recordFieldWrite`).
+      const fieldsChange = Boolean(recordOf(type) && ts.isIdentifier(decl.name) && fieldWritten(decl.name));
+      const changes = Boolean(mutable && (!ts.isIdentifier(decl.name) || reassigned(decl.name))) || fieldsChange;
+      if (fieldsChange && mutable && reassigned(decl.name)) fail(decl, 'a record local whose fields change cannot be assigned again');
       const local = bindLocal(decl.name, { type, mutable: changes }, locals);
       return { kind: 'let', name: local.name, type, mutable: changes, value: coerce(expr, type, decl.initializer) };
     });
+  }
+
+  // `x = value` of an array, typed array, dictionary, Map or Set `let`: the local takes the new
+  // value whole (a fresh one, or a local at its last use). Nothing may still refer to the old
+  // value: no alias or view of the local, no closure using it, no loop iterating it.
+  function collectionAssignment(left, local, right, locals) {
+    const symbol = checker.getSymbolAtLocation(left);
+    for (const [other, binding] of locals) {
+      if (binding === local && other !== symbol) fail(left, 'an array with an alias cannot be assigned again (the alias would keep the old value in JavaScript)');
+    }
+    if (iterating.has(symbol)) fail(left, 'an array cannot be assigned again while for...of iterates it');
+    (function scan(node) {
+      if (ts.isIdentifier(node) && checker.getSymbolAtLocation(node) === symbol) {
+        for (let parent = node.parent; parent && parent !== currentFunction; parent = parent.parent) {
+          if (ts.isFunctionLike(parent)) fail(node, 'an array assigned again cannot be used by a closure');
+        }
+      }
+      ts.forEachChild(node, scan);
+    })(currentFunction);
+    const value = owned(expression(right, locals), right);
+    return [{ kind: 'assign', name: local.name, op: '=', value: coerce(value, local.type, right) }];
+  }
+
+  // Whether a field of the local `name` is written (`name.f = v`, `name[k] op= v`, `name.f++`).
+  function fieldWritten(name) {
+    const symbol = checker.getSymbolAtLocation(name);
+    let found = false;
+    (function scan(node) {
+      if (found) return;
+      if ((ts.isPropertyAccessExpression(node) || ts.isElementAccessExpression(node))
+          && ts.isIdentifier(stripParens(node.expression)) && checker.getSymbolAtLocation(stripParens(node.expression)) === symbol) {
+        let access = node;
+        while (ts.isParenthesizedExpression(access.parent)) access = access.parent;
+        const parent = access.parent;
+        if (ts.isBinaryExpression(parent) && ts.isAssignmentOperator(parent.operatorToken.kind) && parent.left === access
+            || (ts.isPrefixUnaryExpression(parent) || ts.isPostfixUnaryExpression(parent))
+              && (parent.operator === K.PlusPlusToken || parent.operator === K.MinusMinusToken)) found = true;
+      }
+      if (ts.isCallExpression(node)) {
+        const changed = changedArguments(node);
+        node.arguments.forEach((arg, index) => {
+          if (changed.has(index) && ts.isIdentifier(stripParens(arg)) && checker.getSymbolAtLocation(stripParens(arg)) === symbol) found = true;
+        });
+      }
+      ts.forEachChild(node, scan);
+    })(currentFunction ?? name.getSourceFile());
+    return found;
   }
 
   // Whether a local is assigned after its declaration, anywhere in the current function
@@ -6309,6 +6378,11 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
         const changed = elementWrite(operand, update.operator === K.PlusPlusToken ? '+=' : '-=', undefined, locals);
         if (changed) return changed;
       }
+      if (ts.isPropertyAccessExpression(operand) || ts.isElementAccessExpression(operand)) {
+        const one = { kind: 'literal', type: 'f64', value: '1' };
+        const written = recordFieldWrite(operand, update.operator === K.PlusPlusToken ? '+=' : '-=', { ir: one }, locals);
+        if (written) return written;
+      }
       const local = ts.isIdentifier(operand) && locals.get(checker.getSymbolAtLocation(operand));
       if (local?.cell && local.type === 'f64') {
         const cell = { kind: 'variable', name: local.name };
@@ -6377,6 +6451,10 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
     }
     if (!ts.isBinaryExpression(update)) fail(statement, 'unsupported statement: ' + K[statement.kind]);
     const { left, right, operatorToken } = update;
+    if (assignment.has(operatorToken.kind) && (ts.isElementAccessExpression(stripParens(left)) || ts.isPropertyAccessExpression(stripParens(left)))) {
+      const written = recordFieldWrite(stripParens(left), assignment.get(operatorToken.kind), right, locals);
+      if (written) return written;
+    }
     if (operatorToken.kind === K.EqualsToken && (ts.isElementAccessExpression(left) || ts.isPropertyAccessExpression(left))
         && !q(left) && ts.isIdentifier(left.expression)) {
       const symbol = checker.getSymbolAtLocation(left.expression);
@@ -6403,6 +6481,7 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
         value: { kind: 'pow', left: { kind: 'variable', name: local.name }, right: exponent.ir } }];
     }
     if (local?.cell) return cellAssignment(local, assignment.get(operatorToken.kind), right, left, locals);
+    if (local?.reassignable && operatorToken.kind === K.EqualsToken) return collectionAssignment(left, local, right, locals);
     const op = assignment.get(operatorToken.kind);
     if (!op || !local?.mutable) fail(left, 'assignment requires a mutable scalar let binding in this function');
     const expr = expression(right, locals);
@@ -6427,6 +6506,137 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
       fail(receiver, `${what}: an array cannot change while for...of iterates it`);
     }
     return { local, symbol: target ? checker.getSymbolAtLocation(target) : symbol };
+  }
+
+  // `record.field = value` (also `op=`, `++`, `--`, and `record[key]` with a literal key or a
+  // key typed as a union of field names) on a record local. Records are values in compiled
+  // code, while JavaScript changes the one object every reference sees; so the local must hold
+  // a fresh object literal of this function, no closure may use it, and every use of it other
+  // than reading or writing its fields must come after the last write (outside any loop that
+  // repeats a write after it). Then no copy of the object exists while it changes. `right` is
+  // a node, or `{ ir }` of a number for `++`/`--`.
+  function recordFieldWrite(left, op, right, locals) {
+    const receiver = stripParens(left.expression);
+    if (q(left) || !ts.isIdentifier(receiver)) return undefined;
+    const symbol = checker.getSymbolAtLocation(receiver);
+    const local = symbol && locals.get(symbol);
+    if (!local || !recordOf(local.type) || tupleOf(local.type)) return undefined;
+    if (local.parameter && !local.changes) fail(left, 'a record parameter cannot change (JavaScript would change the caller\'s object); build a new record');
+    const problem = recordWriteProblem(symbol);
+    if (problem) fail(left, problem);
+    const fields = recordFields(local.type);
+    let names;
+    if (ts.isPropertyAccessExpression(left)) names = [left.name.text];
+    else if (ts.isStringLiteralLike(left.argumentExpression)) names = [left.argumentExpression.text];
+    else {
+      const keyType = checker.getTypeAtLocation(left.argumentExpression);
+      const parts = keyType.isUnion() ? keyType.types : [keyType];
+      if (!parts.every(part => part.isStringLiteral())) fail(left, 'a record field write needs a literal key or a key typed as a union of field names');
+      names = parts.map(part => part.value);
+    }
+    const targets = names.map(name => {
+      const field = fields.find(candidate => candidate.name === name);
+      if (!field) fail(left, 'unknown record field ' + name);
+      return field;
+    });
+    if (new Set(targets.map(field => field.type)).size !== 1) fail(left, 'the fields a key names must have one type');
+    const type = targets[0].type;
+    let value;
+    if (right.ir) value = right.ir;
+    else {
+      const lowered = expression(right, locals);
+      value = op === '=' ? coerce(owned(lowered, right), type, right) : lowered.type === type ? lowered.ir
+        : fail(right, 'compound field assignment requires matching numbers or strings');
+      // An explicit `undefined` written to an optional field (see the presence facts above).
+      if (op === '=' && mayBeUndefined(lowered.type)) {
+        for (const field of targets) notePresence(presenceKey(local.type, field.name), { facts: ['undefined'], edges: [], site: left }, left);
+      }
+    }
+    if (op !== '=' && type !== 'f64' && !(op === '+=' && type === 'text')) fail(left, 'compound field assignment requires numbers (or += of strings)');
+    if (right.ir && type !== 'f64') fail(left, 'increment and decrement need a number field');
+    if (!local.mutable && !local.changes) fail(left, 'only a record local declared in this function can change its fields');
+    if (names.length === 1) return [{ kind: 'fieldset', name: local.name, field: targets[0].name, op, value }];
+    // A key of several fields: the key and value once, then the field the key names.
+    const key = expression(left.argumentExpression, locals);
+    if (key.type !== 'text') fail(left.argumentExpression, 'a record key must be a string');
+    const keyName = '__tsr_key_' + (++assignedCount);
+    const valueName = '__tsr_value_' + (++assignedCount);
+    const statements = [{ kind: 'let', name: keyName, type: 'text', mutable: false, value: key.ir },
+      { kind: 'let', name: valueName, type, mutable: false, value }];
+    const read = { kind: 'variable', name: valueName };
+    const chain = names.reduceRight((rest, name, index) => [{ kind: 'if',
+      test: { kind: 'binary', op: '===', left: { kind: 'variable', name: keyName },
+        right: { kind: 'textliteral', units: Array.from(name, char => char.charCodeAt(0)) } },
+      yes: [{ kind: 'fieldset', name: local.name, field: targets[index].name, op, value: read }],
+      ...(rest.length ? { no: rest } : {}) }], []);
+    return [...statements, ...chain];
+  }
+
+  // A record type (not a tuple) whose values a function may change in place through a parameter.
+  function changingRecord(type) {
+    return Boolean(recordOf(type)) && !tupleOf(type);
+  }
+
+  // Why the record local `symbol` cannot have its fields written (see `recordFieldWrite`), or
+  // undefined when it can.
+  const recordWriteChecks = new Map();
+  function recordWriteProblem(symbol) {
+    if (recordWriteChecks.has(symbol)) return recordWriteChecks.get(symbol);
+    const declaration = symbol.valueDeclaration;
+    const parameter = declaration && ts.isParameter(declaration);
+    let problem;
+    if (!declaration || !parameter && (!ts.isVariableDeclaration(declaration) || !declaration.initializer
+        || !ts.isObjectLiteralExpression(stripAssertions(declaration.initializer)))) {
+      problem = 'only a record local holding a fresh object literal can change its fields (JavaScript would change a shared object)';
+    } else {
+      const writes = [];
+      const others = [];
+      const inClosure = node => {
+        for (let parent = node.parent; parent && parent !== currentFunction; parent = parent.parent) {
+          if (ts.isFunctionLike(parent)) return true;
+        }
+        return false;
+      };
+      (function scan(node) {
+        if (ts.isIdentifier(node) && node !== declaration.name && checker.getSymbolAtLocation(node) === symbol) {
+          if (inClosure(node)) problem ??= 'a record local whose fields change cannot be used by a closure';
+          let use = node;
+          while (ts.isParenthesizedExpression(use.parent) || ts.isNonNullExpression(use.parent)) use = use.parent;
+          const parent = use.parent;
+          if ((ts.isPropertyAccessExpression(parent) || ts.isElementAccessExpression(parent)) && parent.expression === use) {
+            let access = parent;
+            while (ts.isParenthesizedExpression(access.parent)) access = access.parent;
+            const grand = access.parent;
+            if (ts.isBinaryExpression(grand) && ts.isAssignmentOperator(grand.operatorToken.kind) && grand.left === access
+                || (ts.isPrefixUnaryExpression(grand) || ts.isPostfixUnaryExpression(grand))
+                  && (grand.operator === K.PlusPlusToken || grand.operator === K.MinusMinusToken)) writes.push(grand);
+          } else if (ts.isCallExpression(parent) && parent.arguments.includes(use)
+              && changedArguments(parent).has(parent.arguments.indexOf(use))) {
+            // Lent to a function that changes it.
+            writes.push(parent);
+          } else others.push(node);
+        }
+        ts.forEachChild(node, scan);
+      })(currentFunction);
+      if (parameter && others.length) {
+        problem ??= 'a record parameter the function changes can only have its fields read and written, or be passed to a function that changes it (JavaScript would share the caller\'s object)';
+      }
+      for (const other of others) {
+        for (const write of writes) {
+          if (other.pos < write.end) {
+            problem ??= 'a record whose fields change cannot be used (other than reading its fields) before its last change: JavaScript would share the changed object';
+          }
+          for (let parent = other.parent; parent && parent !== currentFunction; parent = parent.parent) {
+            if (ts.isIterationStatement(parent, false) && write.pos >= parent.pos && write.end <= parent.end
+                && !(declaration.pos >= parent.pos && declaration.end <= parent.end)) {
+              problem ??= 'a record whose fields change in a loop cannot be used in that loop (other than reading its fields)';
+            }
+          }
+        }
+      }
+    }
+    recordWriteChecks.set(symbol, problem);
+    return problem;
   }
 
   // `items[i] = value` and `items[i] op= value` on a local array or typed array; without `right`,
@@ -7037,6 +7247,11 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
           if (ts.isBinaryExpression(node) && ts.isAssignmentOperator(node.operatorToken.kind)
               && (ts.isElementAccessExpression(node.left) || ts.isPropertyAccessExpression(node.left))) {
             mark(paramIndex(implementation, node.left.expression));
+          }
+          if ((ts.isPrefixUnaryExpression(node) || ts.isPostfixUnaryExpression(node))
+              && (node.operator === K.PlusPlusToken || node.operator === K.MinusMinusToken)
+              && (ts.isElementAccessExpression(stripParens(node.operand)) || ts.isPropertyAccessExpression(stripParens(node.operand)))) {
+            mark(paramIndex(implementation, stripParens(stripParens(node.operand).expression)));
           }
           if (ts.isCallExpression(node)) {
             const calleeMutated = changedArguments(node);
@@ -8867,7 +9082,8 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
         const binding = bindLocal(param.name, { type, parameter: true }, locals);
         return { name: binding.name, type, default: value };
       }
-      const changes = mutatedParams.get(implementation)?.has(index) && isCollection(fn.params[index]);
+      const changes = mutatedParams.get(implementation)?.has(index)
+        && (isCollection(fn.params[index]) || changingRecord(fn.params[index]));
       const binding = bindLocal(param.name, { type: fn.params[index], parameter: true, changes }, locals);
       if (changes) changingParams.add(checker.getSymbolAtLocation(param.name));
       return changes ? { name: binding.name, type: binding.type, mutable: true } : { name: binding.name, type: binding.type };
