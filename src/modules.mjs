@@ -502,9 +502,12 @@ function checkModuleSyntax(module, fail, dynamicImport, asyncModule) {
       dynamicImport(node);
       return;
     }
-    if (ts.isMetaProperty(node) && node.keywordToken === K.ImportKeyword) {
-      fail(node, 'import.meta is unsupported: compiled code has no module URL or loader (import.meta.url '
-        + 'would name the source file on the machine that ran it)');
+    // `import.meta.url`, `.dirname` and `.filename` are the host layer's (fixed at compile time);
+    // anything else of `import.meta` needs a loader compiled code does not have.
+    if (ts.isMetaProperty(node) && node.keywordToken === K.ImportKeyword
+        && !(ts.isPropertyAccessExpression(node.parent) && node.parent.expression === node
+          && ['url', 'dirname', 'filename'].includes(node.parent.name.text))) {
+      fail(node, 'import.meta is unsupported here: only import.meta.url, import.meta.dirname and import.meta.filename are');
     }
     if (!inFunction && ts.isForOfStatement(node) && node.awaitModifier) fail(node, 'top-level for await is unsupported');
     if (!inFunction && ts.isAwaitExpression(node)) {
