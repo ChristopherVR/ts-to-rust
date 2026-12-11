@@ -203,6 +203,43 @@ mod __tsr_text_ops {
     }
 
     // @end-helper
+    // @helper view_window
+    /// `new DataView(x.buffer, x.byteOffset + offset, length?)`: the bytes from `offset`
+    /// (ECMAScript ToIndex), `length` of them or the rest. An offset or length outside the
+    /// buffer is a RangeError; a window past the end of `x` that its buffer may still hold
+    /// (JavaScript would read the other bytes) panics, as compiled code only has `x`'s bytes.
+    pub(super) fn view_window(bytes: &[u8], offset: f64, length: Option<f64>, whole: bool) -> &[u8] {
+        let index = |value: f64| if value.is_nan() { 0.0 } else { value.trunc() };
+        let start = index(offset);
+        if start < 0.0 || start > 9_007_199_254_740_991.0 {
+            panic!("RangeError: Start offset {start} is outside the bounds of the buffer");
+        }
+        if start > bytes.len() as f64 {
+            if whole {
+                panic!("RangeError: Start offset {start} is outside the bounds of the buffer");
+            }
+            panic!("a DataView window past the end of its Uint8Array is unsupported");
+        }
+        let end = match length {
+            None => bytes.len() as f64,
+            Some(length) => {
+                let length = index(length);
+                if length < 0.0 || length > 9_007_199_254_740_991.0 {
+                    panic!("RangeError: Invalid DataView length {length}");
+                }
+                start + length
+            }
+        };
+        if end > bytes.len() as f64 {
+            if whole {
+                panic!("RangeError: Invalid DataView length {}", end - start);
+            }
+            panic!("a DataView window past the end of its Uint8Array is unsupported");
+        }
+        &bytes[start as usize..end as usize]
+    }
+
+    // @end-helper
     // @helper from_codes
     pub(super) fn from_codes(values: &[f64]) -> Vec<u16> {
         values

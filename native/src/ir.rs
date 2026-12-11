@@ -557,6 +557,17 @@ pub(crate) enum Expr {
         input: Box<Expr>,
         args: Vec<Expr>,
     },
+    /// The bytes a `DataView` with an offset (and length) covers within a Uint8Array's
+    /// bytes; `whole` when they are the whole buffer (owned bytes), so a window outside them
+    /// is JavaScript's RangeError.
+    ByteWindow {
+        input: Box<Expr>,
+        offset: Box<Expr>,
+        #[serde(default)]
+        length: Option<Box<Expr>>,
+        #[serde(default)]
+        whole: bool,
+    },
     ByteLength {
         input: Box<Expr>,
     },
@@ -964,6 +975,9 @@ pub(crate) enum Expr {
         length: Option<Box<Expr>>,
         #[serde(default)]
         source: Option<Box<Expr>>,
+        /// `new ArrayBuffer(length)`: the bytes of a buffer (its RangeError differs).
+        #[serde(default)]
+        buffer: bool,
     },
     /// A typed array index read: a number, or `undefined` outside the array.
     TypedAt {

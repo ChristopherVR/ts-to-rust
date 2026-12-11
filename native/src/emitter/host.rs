@@ -541,15 +541,6 @@ const OPS: &[Op] = &[
         false
     ),
     op!(
-        "bufferAll",
-        BUFFER,
-        "all",
-        None,
-        [Value(bytes)],
-        Returns::Type(bytes),
-        false
-    ),
-    op!(
         "crypto",
         CRYPTO,
         "Crypto",

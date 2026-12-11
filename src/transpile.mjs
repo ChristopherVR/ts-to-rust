@@ -323,6 +323,11 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
   const callables = keyed();
   // Filled in before function bodies are lowered (see the parameter fixpoint below).
   const mutatedParams = keyed();
+  // Optional chains (see below): links read as plain accesses, and `?.` of a link that is not.
+  const plainLinks = new Set();
+  const chainValues = new Map();
+  let chainCount = 0;
+  const q = node => Boolean(node.questionDotToken) && !plainLinks.has(node);
   // Function types (by the declaration of their call signature) -> the parameters a function
   // passed as that type changes in place: unified with the functions passed, so callers lend
   // those arguments mutably.
@@ -702,8 +707,6 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
 
   // Whether `valueType` gives owned bytes (`typed<u8>`, `typed<view>`) for a Uint8Array or
   // DataView: results, record fields and other values that keep them.
-  const plainLinks = new Set();
-  const q = node => Boolean(node.questionDotToken) && !plainLinks.has(node);
   let ownedBytes = false;
   function ownedType(type) {
     const saved = ownedBytes;
@@ -850,6 +853,11 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
       return 'match';
     }
     const bytes = type.symbol?.name;
+    // An `ArrayBuffer` is its bytes: owned bytes where a value keeps it, a borrowed read-only
+    // view as a parameter. Views over it share them (see `newTyped` and `new DataView`).
+    if (bytes === 'ArrayBuffer' && type.symbol.declarations?.every(decl => isDefaultLibrary(decl.getSourceFile()))) {
+      return ownedBytes ? 'typed<u8>' : 'bytes';
+    }
     if ((bytes === 'Uint8Array' || bytes === 'DataView' || TYPED_ARRAYS.has(bytes)) && type.symbol.declarations?.every(
       decl => isDefaultLibrary(decl.getSourceFile()))) {
       // A Uint8Array or DataView a value owns (a result, a record field) is owned bytes; a
@@ -2088,10 +2096,9 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
   }
 
   // Optional chains (`a?.b.c`): the base is tested once, and the rest of the chain is lowered
-  // with the base replaced by its defined value. Links already handled read as plain accesses
-  // (`plainLinks` and `q` are declared before the class pass, which reads call targets).
-  const chainValues = new Map();
-  let chainCount = 0;
+  // with the base replaced by its defined value. Links already handled read as plain accesses.
+  // (`plainLinks`, `chainValues`, `chainCount` and `q` are declared with the function's state:
+  // signatures are read before this point.)
   // The checker's type of an expression; inside an optional chain the tested base is defined.
   // A part of an active chain is typed `T | undefined` only because of the chain itself.
   const inChain = node => {
@@ -2607,6 +2614,19 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
         && TYPED_ARRAYS.has(node.expression.text)) {
       return newTyped(node, locals);
     }
+    if (ts.isNewExpression(node) && ts.isIdentifier(node.expression) && builtin(node.expression)
+        && node.expression.text === 'ArrayBuffer') {
+      // A fixed-length buffer of zero bytes; resizable buffers (`maxByteLength`) are unsupported.
+      const args = node.arguments ?? [];
+      if (args.length !== 1 || ts.isSpreadElement(args[0])) fail(node, 'new ArrayBuffer takes one length (resizable buffers are unsupported)');
+      const length = expression(args[0], locals);
+      if (length.type !== 'f64') fail(args[0], 'an ArrayBuffer length must be a number');
+      const literal = stripParens(args[0]);
+      if (insideCaughtBlock(node) && !(ts.isNumericLiteral(literal) && Number.isSafeInteger(Number(literal.text)))) {
+        fail(node, 'a computed ArrayBuffer length inside a try block with a catch clause is unsupported');
+      }
+      return { type: 'typed<u8>', ir: { kind: 'typednew', type: 'typed<u8>', length: length.ir, buffer: true } };
+    }
     if (ts.isBigIntLiteral(node)) {
       return { type: 'bigint', ir: { kind: 'literal', type: 'bigint', value: BigInt(node.text.slice(0, -1).replaceAll('_', '')).toString() } };
     }
@@ -2614,12 +2634,40 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
         && node.expression.text === 'DataView' && builtin(node.expression)) {
       const args = node.arguments ?? [];
       const properties = ['buffer', 'byteOffset', 'byteLength'];
+      if (args.length === 1 && !ts.isSpreadElement(args[0]) && !isBufferRead(args[0]) && isArrayBuffer(checker.getTypeAtLocation(args[0]))) {
+        // A view of a whole ArrayBuffer: its bytes.
+        const input = expression(args[0], locals);
+        if (input.type === 'bytes') return { type: 'dataview', ir: { kind: 'dataview', input: input.ir } };
+        if (input.type !== 'typed<u8>') fail(args[0], 'expected an ArrayBuffer');
+        return { type: 'dataview', ir: { kind: 'dataview', input: { kind: 'byteview', input: input.ir } } };
+      }
       if (args.length === 1 && ts.isPropertyAccessExpression(args[0]) && !q(args[0]) && args[0].name.text === 'buffer'
           && ts.isIdentifier(args[0].expression)) {
         // The whole buffer of an owned Uint8Array is exactly its bytes.
         const input = expression(args[0].expression, locals);
         if (input.type !== 'typed<u8>') fail(node, 'new DataView(x.buffer) requires an owned Uint8Array (a borrowed one may be a window of a larger buffer)');
         return { type: 'dataview', ir: { kind: 'dataview', input: { kind: 'byteview', input: input.ir } } };
+      }
+      const window = dataViewWindow(node);
+      if (window) {
+        // A window of the bytes: `new DataView(x.buffer, x.byteOffset + offset, length?)`, or
+        // `new DataView(x.buffer, offset, length?)` of owned bytes (which start their buffer).
+        const input = expression(window.bytes, locals);
+        if (input.type !== 'bytes' && input.type !== 'typed<u8>') fail(window.bytes, 'DataView requires a Uint8Array');
+        if (!window.relative && input.type !== 'typed<u8>') {
+          fail(node, 'a DataView offset into a borrowed Uint8Array must add its byteOffset (x.byteOffset + offset)');
+        }
+        const number = arg => {
+          const value = expression(arg, locals);
+          if (value.type !== 'f64') fail(arg, 'DataView offsets and lengths must be numbers');
+          return value.ir;
+        };
+        if (insideCaughtBlock(node)) fail(node, 'a DataView window inside a try block with a catch clause is unsupported');
+        const bytes = input.type === 'bytes' ? input.ir : { kind: 'byteview', input: input.ir };
+        const ir = { kind: 'bytewindow', input: bytes, offset: window.offset ? number(window.offset) : numberIr('f64', '0'),
+          whole: input.type === 'typed<u8>' };
+        if (window.length) ir.length = number(window.length);
+        return { type: 'dataview', ir: { kind: 'dataview', input: ir } };
       }
       if (node.typeArguments || args.length !== properties.length ||
           args.some((arg, index) => !ts.isPropertyAccessExpression(arg) || q(arg) ||
@@ -2676,6 +2724,8 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
       if (ts.isAsExpression(node) && ts.isConstTypeReference(node.type) || ts.isSatisfiesExpression(node)) return value;
       const target = valueType(checker.getTypeAtLocation(node));
       if (!target) fail(node, 'unsupported type assertion');
+      // Owned bytes asserted as a Uint8Array or ArrayBuffer stay owned.
+      if (target === 'bytes' && value.type === 'typed<u8>') return value;
       // An assertion that removes `undefined` (`x as string` of a `string | undefined`) asserts
       // it, as `x!` does.
       if (definedOf(value.type) === target) {
@@ -5000,6 +5050,22 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
       if (iterating.has(symbol)) fail(node, 'an array cannot change while for...of iterates it');
       return { type: elementRead(local.type), ir: { kind: 'arraypop', name: local.name } };
     }
+    if (name === 'slice' && ts.isPropertyAccessExpression(stripParens(target.expression)) && !q(stripParens(target.expression))
+        && stripParens(target.expression).name.text === 'buffer' && ts.isIdentifier(stripParens(target.expression).expression)
+        && node.arguments.length === 2) {
+      // `x.buffer.slice(x.byteOffset, x.byteOffset + x.byteLength)`: a copy of the bytes `x` views.
+      const bytes = stripParens(target.expression).expression;
+      const symbol = checker.getSymbolAtLocation(bytes);
+      const property = (arg, name) => ts.isPropertyAccessExpression(arg) && !q(arg) && arg.name.text === name
+        && ts.isIdentifier(arg.expression) && checker.getSymbolAtLocation(arg.expression) === symbol;
+      const [start, end] = node.arguments.map(stripParens);
+      if (symbol && property(start, 'byteOffset') && ts.isBinaryExpression(end) && end.operatorToken.kind === K.PlusToken
+          && property(stripParens(end.left), 'byteOffset') && property(stripParens(end.right), 'byteLength')) {
+        const input = expression(bytes, locals);
+        if (input.type === 'bytes') return { type: 'typed<u8>', ir: { kind: 'typednew', type: 'typed<u8>', source: input.ir } };
+        if (input.type === 'typed<u8>') return { type: 'typed<u8>', ir: { kind: 'arrayslice', input: input.ir, start: { kind: 'literal', type: 'f64', value: '0' } } };
+      }
+    }
     if (name === 'slice' && node.arguments.length <= 2 && (receiverType === 'bytes' || numericTyped(receiverType))) {
       // A copy: a borrowed Uint8Array's window copied out, or an owned typed array's slice.
       const input = expression(target.expression, locals);
@@ -5505,12 +5571,53 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
   }
 
   // `new Uint8Array(length | array | typedArray)`, and likewise Uint32Array and Int32Array.
+  // `new DataView(x.buffer, x.byteOffset + offset, length?)` (also `x.byteOffset` alone with a
+  // length other than `x.byteLength`, or a plain offset): the Uint8Array binding `x`, the
+  // offset added to its byteOffset (`relative`), and the length.
+  function dataViewWindow(node) {
+    const args = (node.arguments ?? []).map(stripParens);
+    if (node.typeArguments || args.length < 2 || args.length > 3 || args.some(ts.isSpreadElement)) return undefined;
+    const [buffer, offset, length] = args;
+    if (!ts.isPropertyAccessExpression(buffer) || q(buffer) || buffer.name.text !== 'buffer' || !ts.isIdentifier(buffer.expression)) return undefined;
+    const symbol = checker.getSymbolAtLocation(buffer.expression);
+    const property = (arg, name) => ts.isPropertyAccessExpression(arg) && !q(arg) && arg.name.text === name
+      && ts.isIdentifier(arg.expression) && checker.getSymbolAtLocation(arg.expression) === symbol;
+    if (property(offset, 'byteOffset')) {
+      if (length && property(length, 'byteLength')) return undefined;
+      return { bytes: buffer.expression, relative: true, offset: undefined, length };
+    }
+    if (ts.isBinaryExpression(offset) && offset.operatorToken.kind === K.PlusToken && property(stripParens(offset.left), 'byteOffset')) {
+      return { bytes: buffer.expression, relative: true, offset: offset.right, length };
+    }
+    return { bytes: buffer.expression, relative: false, offset, length };
+  }
+
+  // `x.buffer`: the buffer of a typed array, read only by the DataView idioms.
+  function isBufferRead(node) {
+    node = stripParens(node);
+    return ts.isPropertyAccessExpression(node) && node.name.text === 'buffer';
+  }
+
+  // Whether a checked type is the built-in ArrayBuffer.
+  function isArrayBuffer(type) {
+    return type.symbol?.name === 'ArrayBuffer' && type.symbol.declarations?.every(decl => isDefaultLibrary(decl.getSourceFile()));
+  }
+
   function newTyped(node, locals) {
     const type = `typed<${TYPED_ARRAYS.get(node.expression.text)}>`;
     const args = node.arguments ?? [];
     if (args.length > 1) fail(node, 'typed arrays over a shared buffer (offset and length arguments) are unsupported');
     if (!args.length) return { type, ir: { kind: 'typednew', type, length: { kind: 'literal', type: 'f64', value: '0' } } };
     if (ts.isSpreadElement(args[0])) fail(args[0], 'spread arguments are unsupported');
+    if (!isBufferRead(args[0]) && isArrayBuffer(checker.getTypeAtLocation(args[0]))) {
+      // A Uint8Array over a whole ArrayBuffer shares its bytes: a borrowed buffer is viewed in
+      // place, an owned one is given to the array (a fresh buffer, or a local at its last use).
+      if (type !== 'typed<u8>') fail(node, 'only a Uint8Array can view an ArrayBuffer');
+      const buffer = expression(args[0], locals);
+      if (buffer.type === 'bytes') return buffer;
+      if (buffer.type !== 'typed<u8>') fail(args[0], 'expected an ArrayBuffer');
+      return owned(buffer, args[0]);
+    }
     if (checker.getTypeAtLocation(args[0]).flags & ts.TypeFlags.NumberLike) {
       const length = expression(args[0], locals);
       if (length.type !== 'f64') fail(args[0], 'a typed array length must be a number');
@@ -5547,13 +5654,15 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
     }
     if (!ts.isNewExpression(init) || !ts.isIdentifier(init.expression) || init.expression.text !== 'DataView') return undefined;
     const first = init.arguments?.[0];
-    if (!first || !ts.isPropertyAccessExpression(first) || first.name.text !== 'buffer' || !ts.isIdentifier(first.expression)) {
-      return undefined;
-    }
+    // `new DataView(buffer)` of an ArrayBuffer binding names its bytes directly.
+    const named = first && ts.isIdentifier(first) && init.arguments.length === 1 && isArrayBuffer(checker.getTypeAtLocation(first))
+      ? first : first && ts.isPropertyAccessExpression(first) && first.name.text === 'buffer' && ts.isIdentifier(first.expression)
+        ? first.expression : undefined;
+    if (!named) return undefined;
     // The bytes must stay the same object for as long as the view is used.
-    const bytes = checker.getSymbolAtLocation(first.expression)?.valueDeclaration;
+    const bytes = checker.getSymbolAtLocation(named)?.valueDeclaration;
     return bytes && (ts.isParameter(bytes) || ts.isVariableDeclaration(bytes) && ts.getCombinedNodeFlags(bytes) & ts.NodeFlags.Const)
-      ? first.expression : undefined;
+      ? named : undefined;
   }
 
   // A call that changes a typed array in place (`x.set(...)`, `x.fill(...)`): the receiver.
@@ -5606,7 +5715,25 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
     const view = viewWrite(node);
     if (view) found.push(viewBacking(view) ?? view);
     if (changesMap(node)) found.push(changedMap(node));
-    return found.map(item => checker.getSymbolAtLocation(item)).filter(Boolean);
+    return found.map(item => checker.getSymbolAtLocation(byteAlias(item) ?? item)).filter(Boolean);
+  }
+
+  // `const bytes = new Uint8Array(buffer)` of an ArrayBuffer binding: the Uint8Array is the
+  // buffer's bytes under another name (writes through either show through the other). The
+  // buffer binding, or undefined.
+  function byteAlias(node) {
+    node = stripParens(node);
+    if (!ts.isIdentifier(node)) return undefined;
+    const declaration = checker.getSymbolAtLocation(node)?.valueDeclaration;
+    if (!declaration || !ts.isVariableDeclaration(declaration) || !declaration.initializer
+        || !(ts.getCombinedNodeFlags(declaration) & ts.NodeFlags.Const)) return undefined;
+    const init = stripAssertions(declaration.initializer);
+    if (!ts.isNewExpression(init) || !ts.isIdentifier(init.expression) || init.expression.text !== 'Uint8Array'
+        || init.arguments?.length !== 1 || !ts.isIdentifier(init.arguments[0])
+        || !isArrayBuffer(checker.getTypeAtLocation(init.arguments[0]))) return undefined;
+    const buffer = checker.getSymbolAtLocation(init.arguments[0])?.valueDeclaration;
+    return buffer && (ts.isParameter(buffer) || ts.isVariableDeclaration(buffer) && ts.getCombinedNodeFlags(buffer) & ts.NodeFlags.Const)
+      ? init.arguments[0] : undefined;
   }
 
   // Whether `symbol` (an owned Uint8Array) may change after `position` in the current function.
@@ -5891,9 +6018,34 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
           // Validate the constructor (it reads the whole buffer of the owned bytes).
           const view = expression(decl.initializer, locals);
           if (view.type !== 'dataview') fail(decl, 'unsupported DataView');
-          bindLocal(decl.name, { type: 'dataview', mutable: false, viewOf: backingLocal }, locals);
+          // A window of the bytes is a borrowed view below (it cannot write).
+          if (view.ir.input?.kind !== 'bytewindow') {
+            bindLocal(decl.name, { type: 'dataview', mutable: false, viewOf: backingLocal }, locals);
+            return [];
+          }
+        }
+      }
+      const aliased = !mutable && ts.isIdentifier(decl.name) && byteAlias(decl.name);
+      if (aliased) {
+        const target = locals.get(checker.getSymbolAtLocation(aliased));
+        if (target && (target.type === 'typed<u8>' || target.type === 'bytes') && !target.viewOf) {
+          // The buffer's bytes under another name: both names are the one Rust local.
+          const symbol = checker.getSymbolAtLocation(decl.name);
+          aliases.add(symbol);
+          locals.set(symbol, target);
           return [];
         }
+      }
+      if (!mutable && ts.isIdentifier(decl.name) && ts.isNewExpression(initializer) && ts.isIdentifier(initializer.expression)
+          && initializer.expression.text === 'DataView' && builtin(initializer.expression) && initializer.arguments?.length === 1
+          && ts.isNewExpression(stripParens(initializer.arguments[0]))
+          && isArrayBuffer(checker.getTypeAtLocation(initializer.arguments[0]))) {
+        // `const view = new DataView(new ArrayBuffer(n))`: the view is the only reference to a
+        // fresh buffer, so it owns the bytes.
+        const buffer = expression(initializer.arguments[0], locals);
+        if (buffer.type !== 'typed<u8>') fail(initializer.arguments[0], 'expected an ArrayBuffer');
+        const binding = bindLocal(decl.name, { type: 'typed<view>', mutable: true }, locals);
+        return [{ kind: 'let', name: binding.name, type: 'typed<view>', mutable: true, value: { kind: 'bufferview', input: buffer.ir } }];
       }
       const expr = expression(decl.initializer, locals);
       if (ts.isArrayBindingPattern(decl.name) && elementOf(expr.type)) return arrayPattern(decl, expr, mutable, locals);
@@ -6270,8 +6422,11 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
     if (symbols.get(canonical(symbol))?.data) fail(receiver, `module data cannot change (${what})`);
     if (local.loopBorrow) fail(receiver, `${what}: a value read from another collection cannot change (JavaScript would share it)`);
     if (local.parameter && !local.changes) fail(receiver, `${what}: a borrowed parameter cannot change; copy it into a local first`);
-    if (iterating.has(symbol)) fail(receiver, `${what}: an array cannot change while for...of iterates it`);
-    return { local, symbol };
+    const target = byteAlias(receiver);
+    if (iterating.has(symbol) || target && iterating.has(checker.getSymbolAtLocation(target))) {
+      fail(receiver, `${what}: an array cannot change while for...of iterates it`);
+    }
+    return { local, symbol: target ? checker.getSymbolAtLocation(target) : symbol };
   }
 
   // `items[i] = value` and `items[i] op= value` on a local array or typed array; without `right`,
@@ -6322,6 +6477,7 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
         const symbol = ts.isIdentifier(view) && checker.getSymbolAtLocation(view);
         const viewLocal = symbol && locals.get(symbol);
         const inline = ts.isNewExpression(view) && viewBacking(view);
+        if (inline && dataViewWindow(view)) fail(view, 'DataView writes through a window of the bytes are unsupported');
         if (inline && expression(view, locals).type !== 'dataview') fail(view, 'unsupported DataView');
         const backing = viewLocal?.viewOf || inline ? viewBacking(view) : view;
         target = changeableLocal(backing, 'DataView write', locals);
@@ -6845,6 +7001,7 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
   {
     const implementations = [...callables.values()].map(({ binding, implementation }) => ({ binding, implementation }));
     const paramIndex = (implementation, node) => {
+      node = byteAlias(node) ?? node;
       if (!ts.isIdentifier(node)) return -1;
       const declaration = checker.getSymbolAtLocation(node)?.valueDeclaration;
       return declaration && ts.isParameter(declaration) && declaration.parent === implementation
@@ -8465,7 +8622,7 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
         const calleeMutated = changedArguments(node);
         node.arguments.forEach((arg, index) => {
           if (calleeMutated.has(index) && ts.isIdentifier(arg)) {
-            const symbol = checker.getSymbolAtLocation(arg);
+            const symbol = checker.getSymbolAtLocation(byteAlias(arg) ?? arg);
             if (symbol) pushedArrays.add(symbol);
           }
         });
@@ -8695,7 +8852,7 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
         const calleeMutated = changedArguments(node);
         node.arguments.forEach((arg, index) => {
           if (calleeMutated.has(index) && ts.isIdentifier(arg)) {
-            const symbol = checker.getSymbolAtLocation(arg);
+            const symbol = checker.getSymbolAtLocation(byteAlias(arg) ?? arg);
             if (symbol) pushedArrays.add(symbol);
           }
         });

@@ -38,13 +38,21 @@ Required parameters typed as the built-in `Uint8Array` (also `Uint8Array | Uint8
 
 ### `ArrayBuffer`
 
-`ArrayBuffer | Uint8Array` is a `Uint8Array`: compiled code has no `ArrayBuffer` values (`bytes.buffer` is only accepted inside the `DataView` idioms), so `x instanceof Uint8Array` of such a value is `true`, `x instanceof ArrayBuffer` is `false`, and the conditional `x instanceof Uint8Array ? x : new Uint8Array(x)` is `x`.
+An `ArrayBuffer` is its bytes: owned bytes (`Vec<u8>`) where a value keeps it (locals, results, fields), a borrowed read-only slice as a parameter, like a `Uint8Array`. Fixed-length buffers only: resizing, `transfer` and detaching are not supported.
+
+- `new ArrayBuffer(length)` (zero bytes; ToIndex, with JavaScript's RangeError message), `byteLength` and `slice(start?, end?)` (a copy).
+- `new Uint8Array(buffer)` and `new DataView(buffer)` view the whole buffer and share its bytes. A `const` view of a `const` buffer local (or a parameter) is the buffer under another name: writes through any view show through the others and the buffer, as in JavaScript (`const out = new ArrayBuffer(n); const view = new DataView(out); const bytes = new Uint8Array(out); ...; return out;`). Elsewhere the view takes the buffer: a fresh buffer (`new Uint8Array(build())`), or a local at its last use.
+- `const view = new DataView(new ArrayBuffer(n))` owns its fresh buffer.
+- `x.buffer.slice(x.byteOffset, x.byteOffset + x.byteLength)` is a copy of the bytes `x` views.
+- A type assertion of owned bytes (`as ArrayBuffer`, `as Uint8Array`) keeps them owned.
+
+`ArrayBuffer | Uint8Array` is a `Uint8Array` (both are bytes), so `x instanceof Uint8Array` of such a value is `true`, `x instanceof ArrayBuffer` is `false`, and the conditional `x instanceof Uint8Array ? x : new Uint8Array(x)` is `x`. Passing two views of one buffer to a call that changes them, and keeping a view of a buffer that is used again, fail at conversion: the shared-buffer model behind them (a buffer handle with views of `(buffer, byteOffset, length)`) is not implemented yet.
 
 ### Not supported
 
 A callback over an array of owned `Uint8Array`s (`chunks.map((chunk: Uint8Array) => chunk.length)`) may declare its parameter `Uint8Array`: it borrows the element.
 
-Typed arrays over shared buffers (`new Uint8Array(buffer, offset)`), `copyWithin`, the results of `sort`/`reverse` and aliasing a typed array fail at conversion. Operations that panic on a RangeError fail at conversion inside a `try` block with a `catch` clause.
+Typed arrays over part of a buffer (`new Uint8Array(buffer, offset)`), other typed arrays over an `ArrayBuffer`, the results of `sort`/`reverse` and aliasing a typed array fail at conversion. Operations that panic on a RangeError fail at conversion inside a `try` block with a `catch` clause.
 
 ## `DataView`
 
@@ -61,9 +69,11 @@ Returning such a view returns the bytes. Writing NaN through a float setter pani
 
 Built-in `DataView` parameters are borrowed byte slices covering only the view's visible bytes. A checked constructor also accepts the exact idiom `new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength)` for one `Uint8Array` binding.
 
+A window of a `Uint8Array`'s bytes, `new DataView(bytes.buffer, bytes.byteOffset + offset, length?)` (or `new DataView(bytes.buffer, offset, length?)` of owned bytes, which start their buffer), is a borrowed view of those bytes, for reads only. The offset and length are ToIndex; a window outside owned bytes is JavaScript's RangeError (a panic). A window past the end of a borrowed `Uint8Array` panics: its buffer may hold more bytes, which JavaScript would read but compiled code does not have.
+
 - Signed/unsigned 8-, 16- and 32-bit integer reads support numeric offsets and little-endian flags (default big endian).
 - Out-of-window reads return a typed error. A module with these reads uses a shared `ReadError` for propagated range and strict text decode errors.
-- Arbitrary `ArrayBuffer` construction, `DataView` writes over borrowed bytes, floating-point and BigInt reads of borrowed views, and view identity are not supported.
+- `DataView` writes over borrowed bytes or a window, floating-point and BigInt reads of borrowed views, and view identity are not supported.
 
 In a module with a `try` statement, `DataView` range errors are catchable, with JavaScript's names and messages (see [Errors](errors.md#built-in-rangeerrors)).
 

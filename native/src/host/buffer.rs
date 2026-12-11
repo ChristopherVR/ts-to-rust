@@ -17,11 +17,6 @@ pub mod __tsr_host_buffer {
             .then_some(value as usize)
     }
 
-    /// `new Uint8Array(buffer)`: the buffer's bytes.
-    pub fn all(bytes: Vec<u8>) -> Vec<u8> {
-        bytes
-    }
-
     /// `new Uint8Array(buffer, offset)`.
     pub fn slice_from(mut bytes: Vec<u8>, offset: f64) -> Vec<u8> {
         match index(offset).filter(|&start| start <= bytes.len()) {

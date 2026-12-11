@@ -5593,7 +5593,12 @@ impl<'m> Emitter<'m> {
                     format!("self::{helper}::range({length})"),
                 )
             }
-            Expr::TypedNew { ty, length, source } => {
+            Expr::TypedNew {
+                ty,
+                length,
+                source,
+                buffer,
+            } => {
                 let Some(kind) = ty.typed() else {
                     return invalid("typed array construction requires a typed array type");
                 };
@@ -5607,7 +5612,11 @@ impl<'m> Emitter<'m> {
                         self.require_helpers(&["typed_new"]);
                         (
                             *ty,
-                            format!("self::{module}::zeroed::<{element}>({length})"),
+                            if *buffer {
+                                format!("self::{module}::zeroed_as::<{element}>({length}, true)")
+                            } else {
+                                format!("self::{module}::zeroed::<{element}>({length})")
+                            },
                         )
                     }
                     (None, Some(source)) => {
@@ -6662,6 +6671,33 @@ impl<'m> Emitter<'m> {
                 (
                     Scalar::Bytes,
                     format!("self::{helper}::subarray({input}, {start}, {end})"),
+                )
+            }
+            Expr::ByteWindow {
+                input,
+                offset,
+                length,
+                whole,
+            } => {
+                self.require_helpers(&["view_window"]);
+                let input = self
+                    .expression(input, scope)?
+                    .expect(Scalar::Bytes, "DataView bytes")?;
+                let offset = self
+                    .expression(offset, scope)?
+                    .expect(Scalar::F64, "DataView offset")?;
+                let length = match length {
+                    Some(length) => format!(
+                        "::core::option::Option::Some({})",
+                        self.expression(length, scope)?
+                            .expect(Scalar::F64, "DataView length")?
+                    ),
+                    None => "::core::option::Option::None".to_owned(),
+                };
+                let helper = self.text_module();
+                (
+                    Scalar::Bytes,
+                    format!("self::{helper}::view_window({input}, {offset}, {length}, {whole})"),
                 )
             }
             Expr::ByteLength { input } => {

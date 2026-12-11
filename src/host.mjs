@@ -295,7 +295,6 @@ export function createHost(ctx) {
       fail(source, 'a view of an ArrayBuffer needs a fresh buffer or a local read once');
     }
     const bytes = lower(source, locals, 'typed<u8>', 'the buffer');
-    if (args.length === 1) return bytes.kind === 'variable' ? host('bufferAll', [bytes], 'typed<u8>') : { type: 'typed<u8>', ir: bytes };
     if (ctx.insideCaughtBlock(node)) fail(node, 'a view of an ArrayBuffer with an offset (a RangeError out of bounds) inside a try block with a catch clause is unsupported');
     const offset = lower(args[1], locals, 'f64', 'the offset');
     if (args.length === 2) return host('bufferFrom', [bytes, offset], 'typed<u8>');
@@ -498,8 +497,10 @@ export function createHost(ctx) {
       return host('subtle', [lower(node.expression, locals, 'host<crypto>', 'the crypto object')], 'host<subtle>');
     }
     if (ts.isNewExpression(node) && ts.isIdentifier(node.expression) && node.expression.text === 'Uint8Array'
-        && libraryDeclared(checker.getSymbolAtLocation(node.expression)) && node.arguments?.length
+        && libraryDeclared(checker.getSymbolAtLocation(node.expression)) && node.arguments?.length > 1
         && isArrayBuffer(checker.getTypeAtLocation(node.arguments[0]))) {
+      // A view of a whole buffer shares its bytes (see the compiler's ArrayBuffer model); a
+      // view of part of one is made once, from a buffer nothing else reads.
       return bufferView(node, locals);
     }
     if (!ts.isCallExpression(node)) return undefined;

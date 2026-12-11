@@ -561,6 +561,18 @@ impl<'a> Effects<'a> {
                 self.expression(left);
                 self.expression(right);
             }
+            Expr::ByteWindow {
+                input,
+                offset,
+                length,
+                ..
+            } => {
+                self.expression(input);
+                self.expression(offset);
+                if let Some(length) = length {
+                    self.expression(length);
+                }
+            }
             Expr::ByteSubarray { input, args }
             | Expr::TextCharCodeAt { input, args }
             | Expr::TextCharAt { input, args }
