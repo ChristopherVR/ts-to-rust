@@ -87,6 +87,10 @@ const fnOf = type => {
   return { result: parts[0], params: parts.slice(1) };
 };
 const hasFn = type => Boolean(type?.includes('fn<'));
+// A function written as a value: an arrow, a function expression or a method of an object
+// literal (`{ get(name) { ... } }`, a function value whose `this` is the object).
+const isFunctionValue = node => ts.isArrowFunction(node) || ts.isFunctionExpression(node)
+  || ts.isMethodDeclaration(node) && ts.isObjectLiteralExpression(node.parent);
 // `func<R;P1;P2>`: an owned function value (a shared closure that values can hold); its
 // signature reads like `fn<...>`'s.
 const funcOf = type => type?.startsWith('func<') ? fnOf('fn<' + type.slice(5)) : undefined;
@@ -1158,7 +1162,7 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
     if (!ts.isIdentifier(declaration.name)) fail(declaration, 'module-level let requires a simple name');
     if (publicBinding) fail(declaration, 'exporting mutable module state (a live binding) is unsupported');
     const initializer = declaration.initializer && stripAssertions(declaration.initializer);
-    if (initializer && (ts.isArrowFunction(initializer) || ts.isFunctionExpression(initializer)
+    if (initializer && (isFunctionValue(initializer)
         || isRegexLiteral(initializer) || isEncoder(initializer) || isDecoder(initializer))) {
       fail(declaration, 'module state holding a function, regular expression, TextEncoder or TextDecoder is unsupported');
     }
@@ -1211,7 +1215,7 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
     if (ts.isArrayLiteralExpression(node)) return node.elements.forEach(validateData);
     if (ts.isTemplateExpression(node)) return node.templateSpans.forEach(span => validateData(span.expression));
     if (ts.isSpreadElement(node)) return validateData(node.expression);
-    if (ts.isArrowFunction(node) || ts.isFunctionExpression(node)) return;
+    if (isFunctionValue(node)) return;
     if (isCollectionConstructor(node) || isTypedConstructor(node)) return (node.arguments ?? []).forEach(validateData);
     // Compiled functions cannot reach mutable module state or I/O, so calling one while
     // building data is unobservable apart from when a panic would surface.
@@ -1414,7 +1418,7 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
       if (escapes) return;
       if (ts.isIdentifier(node) && node !== parameter.name && referenced(node) === symbol) {
         for (let outer = node.parent; outer && outer !== implementation; outer = outer.parent) {
-          if ((ts.isArrowFunction(outer) || ts.isFunctionExpression(outer) || ts.isFunctionDeclaration(outer))) {
+          if ((isFunctionValue(outer) || ts.isFunctionDeclaration(outer))) {
             let held = outer;
             while (ts.isParenthesizedExpression(held.parent)) held = held.parent;
             if (!((ts.isCallExpression(held.parent) || ts.isNewExpression(held.parent)) && held.parent.arguments?.includes(held))) escapes = true;
@@ -1453,7 +1457,7 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
     const values = [];
     if (!ts.isBlock(implementation.body)) values.push(implementation.body);
     (function scan(node) {
-      if (node !== implementation && (ts.isArrowFunction(node) || ts.isFunctionExpression(node) || ts.isFunctionDeclaration(node))) return;
+      if (node !== implementation && (isFunctionValue(node) || ts.isFunctionDeclaration(node))) return;
       if (ts.isReturnStatement(node) && node.expression) values.push(node.expression);
       ts.forEachChild(node, scan);
     })(implementation.body);
@@ -1464,7 +1468,7 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
     };
     return values.some(value => {
       value = stripAssertions(value);
-      if (ts.isArrowFunction(value) || ts.isFunctionExpression(value)) {
+      if (isFunctionValue(value)) {
         let captures = false;
         (function scan(node) {
           if (ts.isIdentifier(node)) {
@@ -1960,7 +1964,7 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
 
   function expression(node, locals) {
     if (chainValues.has(node)) return chainValues.get(node);
-    if (ts.isArrowFunction(node) || ts.isFunctionExpression(node)) return closureExpression(node, locals);
+    if (isFunctionValue(node)) return closureExpression(node, locals);
     if (node.kind === K.ThisKeyword) return thisValue(node);
     if (node.kind === K.SuperKeyword) fail(node, '`super` is only supported in super(...) and super.method() calls');
     if (ts.isClassExpression(node)) fail(node, 'class expressions are unsupported');
@@ -2200,6 +2204,12 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
         current.set(name, value);
       };
       const plainValue = property => {
+        if (ts.isMethodDeclaration(property)) {
+          if (property.asteriskToken || property.modifiers?.length || property.questionToken) {
+            fail(property, 'object literal methods must be plain (not async, generator or optional)');
+          }
+          return { value: owned(closureExpression(property, locals), property), pure: true };
+        }
         if (ts.isShorthandPropertyAssignment(property)) {
           // `{ name }` names the property; the value is the binding the checker resolves.
           const symbol = checker.getShorthandAssignmentValueSymbol(property);
@@ -2213,9 +2223,9 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
         return { value: owned(expression(property.initializer, locals), property.initializer), pure: isPure(property.initializer) };
       };
       const plainName = property => {
-        if (!(ts.isPropertyAssignment(property) || ts.isShorthandPropertyAssignment(property))
+        if (!(ts.isPropertyAssignment(property) || ts.isShorthandPropertyAssignment(property) || ts.isMethodDeclaration(property))
             || !(ts.isIdentifier(property.name) || ts.isStringLiteral(property.name))) {
-          fail(property, 'object literals support plain, shorthand and spread properties only');
+          fail(property, 'object literals support plain, shorthand, method and spread properties only');
         }
         return property.name.text;
       };
@@ -3548,7 +3558,7 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
     const type = collectionType(receiver);
     if (call.arguments.length !== 1) fail(call, 'forEach takes one callback (no thisArg)');
     const fnNode = stripParens(call.arguments[0]);
-    if (setOf(type) && (ts.isArrowFunction(fnNode) || ts.isFunctionExpression(fnNode)) && fnNode.parameters.length > 1) {
+    if (setOf(type) && (isFunctionValue(fnNode)) && fnNode.parameters.length > 1) {
       fail(fnNode.parameters[1], 'Set.forEach passes each value twice; use one parameter');
     }
     const input = expression(receiver, locals);
@@ -3569,7 +3579,7 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
   // (the only operations that leave lastIndex non-zero) are refused on shared g/y regexes.
   const regexPrograms = [];
   const regexIds = new Map();
-  const isFunctionNode = node => ts.isArrowFunction(stripParens(node)) || ts.isFunctionExpression(stripParens(node));
+  const isFunctionNode = node => isFunctionValue(stripParens(node));
   const textPatterns = new Map();
   function patternOfText(text, global) {
     const key = (global ? 'g' : '') + ':' + text;
@@ -3876,7 +3886,7 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
       return { kind: 'closure', type, params: [{ name }],
         body: [{ kind: 'return', value: { kind: 'math', name: initializer.name.text, value: { kind: 'variable', name } } }] };
     }
-    if (ts.isArrowFunction(initializer) || ts.isFunctionExpression(initializer)) {
+    if (isFunctionValue(initializer)) {
       if (closureCaptures(initializer, locals).reads.size) fail(node, 'a default function value cannot use parameters or locals');
       return closureExpression(initializer, locals, type).ir;
     }
@@ -4085,7 +4095,7 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
     const cells = new Set();
     const nested = [];
     (function visit(node) {
-      if (node !== fn && (ts.isArrowFunction(node) || ts.isFunctionExpression(node) || ts.isFunctionDeclaration(node)) && node.body) {
+      if (node !== fn && (isFunctionValue(node) || ts.isFunctionDeclaration(node)) && node.body) {
         nested.push(node);
       }
       ts.forEachChild(node, visit);
@@ -5350,7 +5360,7 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
         return [];
       }
       const initializer = stripParens(decl.initializer);
-      if (ts.isIdentifier(decl.name) && (ts.isArrowFunction(initializer) || ts.isFunctionExpression(initializer))) {
+      if (ts.isIdentifier(decl.name) && (isFunctionValue(initializer))) {
         if (mutable) fail(decl, 'a local holding a function must be const');
         return localClosure(decl.name, initializer, locals);
       }
