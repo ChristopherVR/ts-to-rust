@@ -46,7 +46,10 @@ mod __tsr_typed_ops {
     // @helper typed_u32
     /// ECMAScript ToUint32: the integer part modulo 2^32 (NaN and infinities are 0).
     pub(super) fn to_u32(value: f64) -> u32 {
-        if value.is_finite() {
+        if value.abs() < 9_223_372_036_854_775_808.0 {
+            // The exact integer part; its low 32 bits are that integer modulo 2^32.
+            value as i64 as u32
+        } else if value.is_finite() {
             value.trunc().rem_euclid(4_294_967_296.0) as u32
         } else {
             0
@@ -57,7 +60,10 @@ mod __tsr_typed_ops {
     // @helper typed_i32
     /// ECMAScript ToInt32: ToUint32 reinterpreted as a signed 32-bit integer.
     pub(super) fn to_i32(value: f64) -> i32 {
-        if value.is_finite() {
+        if value.abs() < 9_223_372_036_854_775_808.0 {
+            // The exact integer part; its low 32 bits are that integer modulo 2^32.
+            value as i64 as i32
+        } else if value.is_finite() {
             value.trunc().rem_euclid(4_294_967_296.0) as u32 as i32
         } else {
             0

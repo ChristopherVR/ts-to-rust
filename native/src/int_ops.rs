@@ -6,6 +6,11 @@ mod __tsr_int_ops {
         if !value.is_finite() {
             return 0;
         }
+        // Below 2^63 in magnitude, `as i64` is the exact integer part, and its low 32 bits are
+        // that integer modulo 2^32: the same result without a floating-point remainder.
+        if value.abs() < 9_223_372_036_854_775_808.0 {
+            return value as i64 as u32;
+        }
         value.trunc().rem_euclid(4_294_967_296.0) as u32
     }
 
