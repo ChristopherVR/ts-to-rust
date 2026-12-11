@@ -8695,16 +8695,15 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     })(currentFunction);
     for (const use of windowUses) {
       if (inClosure(use)) fail(use, 'a window written through cannot be used by a closure');
-      let outer = use;
-      while (ts.isParenthesizedExpression(outer.parent) || ts.isNonNullExpression(outer.parent)) outer = outer.parent;
-      const parent = outer.parent;
-      const allowed = (ts.isElementAccessExpression(parent) && parent.expression === outer)
-        || ts.isPropertyAccessExpression(parent) && parent.expression === outer
-          && ['length', 'subarray', 'slice', 'set', 'fill', 'join', 'indexOf', 'includes'].includes(parent.name.text)
-        || ts.isCallExpression(parent) && parent.arguments.includes(outer);
-      if (!allowed) fail(use, 'a window written through can only be indexed, measured or passed to calls (JavaScript would share it)');
+      if (windowUse(use) === 'escape') fail(use, 'a window written through can only be indexed, measured, read or passed to calls (JavaScript would share it)');
     }
     const last = Math.max(decl.end, ...windowUses.map(use => use.end));
+    // A borrow cannot be held across a suspension of an async function or a generator.
+    (function scan(node) {
+      if ((ts.isAwaitExpression(node) || ts.isYieldExpression(node) || ts.isForOfStatement(node) && node.awaitModifier)
+          && node.pos >= decl.end && node.pos < last) fail(node, 'a window written through cannot be in use across an await or a yield');
+      if (!ts.isFunctionLike(node) || node === currentFunction) ts.forEachChild(node, scan);
+    })(currentFunction);
     for (const use of arrayUses) {
       if (inClosure(use)) fail(use, 'a typed array viewed by a window written through cannot be used by a closure');
       if (use.pos < last) fail(use, 'a typed array cannot be used while a window written through it is in use');
@@ -10138,103 +10137,14 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
   function lowerList(statements, locals, result, inLoop) {
     const lowered = [];
     if (currentFunction && statements.some(ts.isFunctionDeclaration)) statements = hoistDeclarations(statements);
-    // Writable windows open in this list: the copy each writes back after its last use.
-    const windows = [];
-    for (const [index, statement] of statements.entries()) {
-      const window = writableWindow(statements, index, locals);
-      const ir = window ? openWindow(window, locals) : statementsIr(statement, locals, result, inLoop);
-      if (window) windows.push(window);
+    for (const statement of statements) {
+      const ir = statementsIr(statement, locals, result, inLoop);
       lowered.push(...ir);
       const exits = ir.some(item => ['return', 'throw', 'throwobject', 'rethrow', 'break', 'continue', 'breakto', 'continueto']
         .includes(item.kind));
       if (exits) break;
-      for (const open of windows.filter(item => item.last === index)) lowered.push(closeWindow(open, locals));
     }
     return lowered;
-  }
-
-  // `const w = o.subarray(a, b)` written through (`w[i] = v`, `w.set(...)`, passed to a function
-  // that changes it) while `o`, an owned local, is not used: `w` is a copy of the window, written
-  // back into `o` after its last use. Nothing can tell the copy from a view: `o` is not read,
-  // written or captured while `w` is in use, `w` does not escape (it is not stored, returned,
-  // viewed again or captured), and no break, continue or caught throw skips the write back.
-  function writableWindow(statements, index, locals) {
-    const statement = statements[index];
-    if (!ts.isVariableStatement(statement) || statement.declarationList.declarations.length !== 1
-        || !(statement.declarationList.flags & ts.NodeFlags.Const)) return undefined;
-    const [decl] = statement.declarationList.declarations;
-    const init = decl.initializer && stripParens(decl.initializer);
-    if (!ts.isIdentifier(decl.name) || decl.type || !init || !ts.isCallExpression(init) || q(init)
-        || !ts.isPropertyAccessExpression(init.expression) || q(init.expression) || init.expression.name.text !== 'subarray'
-        || init.arguments.length > 2 || init.arguments.some(ts.isSpreadElement)) return undefined;
-    const source = stripParens(init.expression.expression);
-    if (!ts.isIdentifier(source)) return undefined;
-    const sourceSymbol = checker.getSymbolAtLocation(source);
-    const sourceLocal = locals.get(sourceSymbol);
-    // A local the function owns: a return or a throw that skips the write back leaves nothing
-    // that could read `o` (a parameter's bytes would outlive the call).
-    if (sourceLocal?.type !== 'typed<u8>' || sourceLocal.cell || sourceLocal.viewOf || sourceLocal.parameter) return undefined;
-    const symbol = checker.getSymbolAtLocation(decl.name);
-    const owner = enclosingFunctionOf(statement);
-    let last = -1;
-    let written = false;
-    let ok = true;
-    const rest = statements.slice(index + 1);
-    rest.forEach((later, offset) => {
-      (function scan(node, nested) {
-        if (!ok) return;
-        if (ts.isIdentifier(node)) {
-          const at = checker.getSymbolAtLocation(node);
-          if (at === symbol) {
-            if (nested) ok = false;
-            last = offset;
-            const use = windowUse(node);
-            if (use === 'escape') ok = false;
-            if (use === 'write') written = true;
-          }
-        }
-        const inner = nested || ts.isFunctionLike(node) && node !== later;
-        ts.forEachChild(node, child => scan(child, inner));
-      })(later, false);
-    });
-    if (!ok || !written || last < 0) return undefined;
-    // `o` is not used from the window's start through its last use, nor anywhere in a function
-    // that could run meanwhile.
-    const range = rest.slice(0, last + 1);
-    const usesSource = node => {
-      let found = false;
-      (function scan(child) {
-        if (found) return;
-        if (ts.isIdentifier(child) && checker.getSymbolAtLocation(child) === sourceSymbol) found = true;
-        ts.forEachChild(child, scan);
-      })(node);
-      return found;
-    };
-    if (range.some(usesSource)) return undefined;
-    let captured = false;
-    (function scan(node, nested) {
-      if (captured) return;
-      if (nested && ts.isIdentifier(node) && checker.getSymbolAtLocation(node) === sourceSymbol) captured = true;
-      ts.forEachChild(node, child => scan(child, nested || ts.isFunctionLike(child)));
-    })(owner, false);
-    if (captured) return undefined;
-    // No jump leaves the range before the write back, and no catch in this function sees a throw.
-    let jumps = false;
-    for (const node of range) {
-      (function scan(child, loops) {
-        if (jumps) return;
-        if ((ts.isBreakStatement(child) || ts.isContinueStatement(child)) && (child.label || !loops)) jumps = true;
-        if (ts.isFunctionLike(child)) return;
-        const inner = loops || ts.isIterationStatement(child, false) || ts.isSwitchStatement(child) && ts.isBreakStatement(child);
-        ts.forEachChild(child, grand => scan(grand, inner || ts.isIterationStatement(child, false)
-          || ts.isSwitchStatement(child)));
-      })(node, false);
-    }
-    for (let at = statement.parent; at && at !== owner; at = at.parent) {
-      if (ts.isTryStatement(at.parent) && at.parent.tryBlock === at) return undefined;
-    }
-    if (jumps) return undefined;
-    return { decl, init, source, sourceLocal, last: index + 1 + last };
   }
 
   // How a writable window's name is used.
@@ -10277,48 +10187,6 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     }
     if (ts.isForOfStatement(parent) && parent.expression === child || ts.isSpreadElement(parent)) return 'read';
     return 'escape';
-  }
-
-  function enclosingFunctionOf(node) {
-    for (let at = node.parent; at; at = at.parent) if (ts.isFunctionLike(at) || ts.isSourceFile(at)) return at;
-    return node.getSourceFile();
-  }
-
-  // The window's copy: its bounds evaluated once, `w` an owned copy of `o`'s window, and the
-  // start of the window kept for the write back.
-  let windowCount = 0;
-  function openWindow(window, locals) {
-    const { decl, init, sourceLocal } = window;
-    const n = ++windowCount;
-    const statements = [];
-    const bound = (node, label) => {
-      const value = expression(node, locals);
-      if (value.type !== 'f64') fail(node, 'Uint8Array.subarray requires numeric arguments');
-      const name = `__tsr_window_${label}_${n}`;
-      statements.push({ kind: 'let', name, type: 'f64', mutable: false, value: value.ir });
-      locals.set(Symbol(name), { name, type: 'f64', mutable: false });
-      return { kind: 'variable', name };
-    };
-    const args = init.arguments.map((arg, index) => bound(arg, index ? 'end' : 'begin'));
-    const bytes = { kind: 'byteview', input: { kind: 'variable', name: sourceLocal.name } };
-    const start = `__tsr_window_start_${n}`;
-    // The start subarray resolves (a negative begin counts from the end, both are clamped).
-    statements.push({ kind: 'let', name: start, type: 'f64', mutable: false, value: { kind: 'binary', op: '-',
-      left: { kind: 'bytelength', input: bytes },
-      right: { kind: 'bytelength', input: { kind: 'bytesubarray', input: bytes, args: args.slice(0, 1) } } } });
-    locals.set(Symbol(start), { name: start, type: 'f64', mutable: false });
-    const local = bindLocal(decl.name, { type: 'typed<u8>', mutable: true }, locals);
-    statements.push({ kind: 'let', name: local.name, type: 'typed<u8>', mutable: true,
-      value: { kind: 'typednew', type: 'typed<u8>', source: { kind: 'bytesubarray', input: bytes, args } } });
-    window.start = start;
-    window.local = local;
-    return statements;
-  }
-
-  function closeWindow(window) {
-    return { kind: 'typedcopy', name: window.sourceLocal.name,
-      source: { kind: 'byteview', input: { kind: 'variable', name: window.local.name } },
-      offset: { kind: 'variable', name: window.start } };
   }
 
   function statementsIr(node, locals, result, inLoop = false) {
@@ -13752,7 +13620,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
         });
       }
       if (ts.isVariableDeclaration(node) && ts.isIdentifier(node.name) && node.initializer) {
-        // `const w = o.subarray(...)`: a writable window writes back into `o` (see writableWindow).
+        // `const w = o.subarray(...)`: a window written through borrows `o` mutably (see typedWindow).
         const init = stripParens(node.initializer);
         if (ts.isCallExpression(init) && ts.isPropertyAccessExpression(init.expression) && init.expression.name.text === 'subarray'
             && ts.isIdentifier(stripParens(init.expression.expression))) {

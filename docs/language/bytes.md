@@ -55,10 +55,10 @@ The same analysis lets an owned `Uint8Array` local be stored and still used afte
 
 ### Writable windows
 
-`const w = o.subarray(a, b)` of an owned local `o` can also be written through: element writes, `set` and `fill`, or passing `w` to a function that changes its parameter (fflate's deflate writes its output this way). `w` is then a copy of the window, and it is written back into `o` after `w`'s last use. Nothing can tell the copy from a view, because the compiler requires all of the following:
-- `o` is not read, written or captured by a closure from the window's start through its last use;
-- `w` is not stored, returned, viewed again or captured;
-- no `break`, `continue` or caught throw skips the write back.
+`const w = o.subarray(a, b)` of an owned local `o` (a `Uint8Array` or another numeric typed array) can also be written through: element writes, `set` and `fill`, or passing `w` to a function that changes its parameter (fflate's deflate writes its output this way). `w` is then a mutable borrow of `o`'s window (`&mut o[a..b]`), so every write lands in `o` at once, as through a JavaScript view; a `break`, `continue`, `return` or throw leaves nothing to write back. The compiler requires:
+- `o` is a local the function owns (not a parameter, closure capture or loop borrow), and it is not read, written or captured by a closure from the window's start through its last use, nor used in a loop that also uses `w` when `w` is declared outside it;
+- `w` is only indexed, measured, read (`slice`, `indexOf`, `join`, ...), written or passed to calls: it is not stored, returned, viewed again or captured;
+- no `await` or `yield` comes between the window's start and its last use.
 
 The start of the window is resolved as `subarray` resolves it, so negative bounds count from the end and bounds are clamped.
 
