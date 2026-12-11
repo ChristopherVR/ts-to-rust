@@ -95,7 +95,8 @@ test('load time sees a Node.js host: process, host functions and host constructo
 
 test('host state of the machine that runs the program fails closed at load time', t => {
   const cases = [
-    ["exports.x = process.env.READABLE_STREAM === 'disable';", /process\.env is state of the machine the program runs on/u],
+    ['exports.x = Object.keys(process.env);', /enumerating process\.env at load time is unsupported/u],
+    ["process.env.FOO = 'x';", /writing process\.env at load time is unsupported/u],
     ['exports.x = process.platform;', /process\.platform is state of the machine the program runs on/u],
     ['exports.x = Promise.resolve(1);', /the host function Promise\.resolve cannot run at load time/u],
     ['exports.x = new Map();', /the host function Map cannot run at load time/u],
@@ -119,6 +120,20 @@ test('a require cycle gives the exports a module has so far, as Node.js does', t
   assert.equal(failure(heap, pkg.entry), undefined);
   assert.equal(exports(pkg.entry).props.get('seen').value, require(join(root, 'node_modules', 'cycle')).seen);
   assert.equal(exports(pkg.entry).props.get('seen').value, 'early');
+});
+
+test('environment variables read while loading are read as unset and recorded where they were read', t => {
+  const root = project(t, { env: { 'package.json': manifest('env'), 'index.js': [
+    "'use strict';",
+    "exports.disabled = process.env.READABLE_STREAM === 'disable';",
+    "exports.debug = process.env['NODE_DEBUG'] || '';",
+    "exports.has = 'HOME_X' in process.env || Object.prototype.hasOwnProperty.call(process.env, 'OTHER_X');",
+  ].join('\n') } });
+  const { heap, pkg, exports } = evaluate(root, 'env');
+  assert.equal(failure(heap, pkg.entry), undefined);
+  const read = key => exports(pkg.entry).props.get(key).value;
+  assert.deepEqual([read('disabled'), read('debug'), read('has')], [false, '', false]);
+  assert.deepEqual([...new Set(heap.environment.map(({ name }) => name))], ['READABLE_STREAM', 'NODE_DEBUG', 'HOME_X', 'OTHER_X']);
 });
 
 // The evaluated heap of a whole package against what Node.js builds: own keys, attributes and
@@ -339,4 +354,25 @@ test('inference over a densely cyclic call graph ends, and a time budget fails c
   const stuck = infer({ TSR_INFER_BUDGET_MS: '1' });
   assert.notEqual(stuck.status, 0);
   assert.match(stuck.stderr, /type inference exceeds its time budget \(1 ms, round \d+\) in [\w$.]+ \(ring\/index\.js:\d+\)/u);
+});
+
+// A package that picks its output prefix from the environment while loading: compiled with
+// the variable unset, the program runs as Node.js does without it and fails when it is set.
+test('a package compiled with an environment variable unset checks it when the program starts', async t => {
+  const root = project(t, { logkit: {
+    'package.json': JSON.stringify({ name: 'logkit', version: '1.0.0', main: 'index.js', types: 'index.d.ts' }),
+    'index.d.ts': 'export declare function twice(n: number): string;\n',
+    'index.js': [
+    "'use strict';",
+    "var prefix = process.env.LOGKIT_DEBUG ? 'debug ' : '';",
+    'function twice(n) { return prefix + n * 2; }',
+    'exports.twice = twice;',
+  ].join('\n') } });
+  const source = "import { twice } from 'logkit';\nexport function main(): string { return twice(21); }\n";
+  delete process.env.LOGKIT_DEBUG;
+  assert.equal(await matchesNode(root, source, 'logkit'), '42');
+  const executable = join(root, process.platform === 'win32' ? 'main.exe' : 'main');
+  const set = spawnSync(executable, [], { encoding: 'utf8', windowsHide: true, env: { ...process.env, LOGKIT_DEBUG: '1' } });
+  assert.notEqual(set.status, 0);
+  assert.match(set.stderr, /logkit[\\/]index\.js:2:\d+: the package read the environment variable LOGKIT_DEBUG while loading and was compiled with it unset; it is set/u);
 });

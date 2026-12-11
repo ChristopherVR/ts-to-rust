@@ -244,6 +244,17 @@ function formatDiagnostic(diagnostic) {
   return `${diagnostic.file.fileName}:${line + 1}:${character + 1}: TS${diagnostic.code}: ${message}`;
 }
 
+// Whether Node.js runs the entry as a CommonJS module: a `.cts` file, a file whose implied
+// format is CommonJS (`module: node16`/`nodenext` and its package.json), or any but an `.mts`
+// file under `module: commonjs`. Otherwise its ES module syntax makes it an ES module.
+function isCommonJsEntry(source, options) {
+  const name = source.fileName;
+  if (/\.c[jt]s$/u.test(name)) return true;
+  if (/\.m[jt]s$/u.test(name)) return false;
+  if (source.impliedNodeFormat !== undefined) return source.impliedNodeFormat === ts.ModuleKind.CommonJS;
+  return options.module === ts.ModuleKind.CommonJS;
+}
+
 export function analyzeFile(input, project, { allowPackages = [], compilePackages = [], packageSources = [], interopPackages = [], builtinPackages = [] } = {}) {
   checkInteropPackages(interopPackages);
   const both = interopPackages.find(name => compilePackages.includes(name));
@@ -261,8 +272,8 @@ export function analyzeFile(input, project, { allowPackages = [], compilePackage
   // JavaScript packages compiled from source reach the program, and the TypeScript packages
   // that import them, as typed modules.
   let baseHost = hostOptions => ts.createCompilerHost(hostOptions);
+  let lowered;
   if (compilePackages.length) {
-    let lowered;
     try {
       // The TypeScript modules that may import a compiled package: the program's own (before
       // the packages are typed, a package import resolves to its declarations) and those of
@@ -301,7 +312,7 @@ export function analyzeFile(input, project, { allowPackages = [], compilePackage
   }
 
   return analyzeSource(source, program, project, { allowPackages, compilePackages, interopPackages,
-    units: units && unitContext(program, units) });
+    units: units && unitContext(program, units), environment: lowered?.environment ?? [] });
 }
 
 // Whether a module only declares, imports and re-exports types: every top-level statement is a
@@ -357,7 +368,7 @@ function failShared(node, kind, message) {
   }
 }
 
-function analyzeSharing(source, program, project, { allowPackages = [], compilePackages = [], units, interopPackages = [] } = {},
+function analyzeSharing(source, program, project, { allowPackages = [], compilePackages = [], units, interopPackages = [], environment = [] } = {},
   sharedKinds = new Set()) {
   const checker = units ? units.checker : program.getTypeChecker();
   const isDefaultLibrary = units ? units.isDefaultLibrary : file => program.isSourceFileDefaultLibrary(file);
@@ -14094,7 +14105,9 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
   }
   const ir = { version: 1, records, regexes: regexPrograms, classes: [...classIr, ...sharedClassIr()], items: emitted,
     ...(jsonTable.length ? { json: jsonTable } : {}),
-    ...(interopIr ? { interop: interopIr } : {}), ...(!exposed.size ? { typeonly: true } : {}) };
+    ...(interopIr ? { interop: interopIr } : {}), ...(!exposed.size ? { typeonly: true } : {}),
+    ...(isCommonJsEntry(source, program.getCompilerOptions()) ? { commonjs: true } : {}),
+    ...(environment.length ? { environment } : {}) };
   if (interopIr && sharedCollections.size && [...JSON.stringify(interopIr).matchAll(/class<([A-Za-z0-9]+)>/gu)]
     .some(match => sharedCollectionByName.has(match[1]))) {
     throw new Error(`${source.fileName}: a collection the program shares cannot cross into a package kept as JavaScript`);

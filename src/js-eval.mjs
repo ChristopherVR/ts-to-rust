@@ -572,6 +572,33 @@ export function evaluatePackage(pkg, sourceOf) {
   processObject.props.set('versions', dataProp(versionsObject, true, true, true));
   processObject.props.set('nextTick', dataProp(hostValue('process.nextTick', process.nextTick), true, true, true));
   processObject.hostGlobal = 'process';
+  // `process.env`: the environment of the machine the program runs on. Load-time code reads
+  // each variable as unset, and the reads are recorded (`environment`): the compiled program
+  // checks at start that they are unset, failing otherwise. Enumerating or writing it fails.
+  const environment = [];
+  class EnvironmentProps extends Map {
+    keys() { throw new Unsupported(site, 'enumerating process.env at load time is unsupported (its variables are those of the machine the program runs on)'); }
+    entries() { return this.keys(); }
+    values() { return this.keys(); }
+    forEach() { return this.keys(); }
+    [Symbol.iterator]() { return this.keys(); }
+    // Any other way of reading a variable (a property descriptor, ...) reads it as unset too.
+    get(key) {
+      if (typeof key === 'string') readEnvironment(key, site);
+      return undefined;
+    }
+    has(key) {
+      return this.get(key) !== undefined;
+    }
+    set() { throw new Unsupported(site, 'writing process.env at load time is unsupported'); }
+  }
+  const envObject = new JsObject(ObjectPrototype);
+  envObject.builtin = true;
+  envObject.props = new EnvironmentProps();
+  processObject.props.set('env', dataProp(envObject, true, true, true));
+  function readEnvironment(key, node) {
+    environment.push({ name: key, node });
+  }
   // `global` and `globalThis`: the global object, whose properties are the global bindings.
   const globalObject = new JsObject(ObjectPrototype);
   globalObject.builtin = true;
@@ -688,6 +715,10 @@ export function evaluatePackage(pkg, sourceOf) {
       if (isPrimitive(value) && typeof value !== 'symbol') return value;
       throw new Unsupported(node, `the member ${String(key)} of a host ${Object.prototype.toString.call(base.host).slice(8, -1)} is unsupported at load time`);
     }
+    if (base === envObject && typeof key === 'string') {
+      readEnvironment(key, node);
+      return getFrom(ObjectPrototype, key, base, node);
+    }
     if (base === processObject && typeof key === 'string' && !base.props.has(key) && key in process) {
       throw new Unsupported(node, `process.${key} is state of the machine the program runs on: initialization that reads it runs at run time, which compiled packages do not support yet`);
     }
@@ -708,6 +739,10 @@ export function evaluatePackage(pkg, sourceOf) {
     return prop.get === undefined ? undefined : call(prop.get, receiver, [], node);
   }
   function hasOwn(object, key, node) {
+    if (object === envObject && typeof key === 'string') {
+      readEnvironment(key, node);
+      return false;
+    }
     if (Array.isArray(object)) return key === 'length' || (arrayIndex(key) !== undefined && arrayIndex(key) < object.length);
     if (typeof object === 'string') return key === 'length' || (arrayIndex(key) !== undefined && arrayIndex(key) < object.length);
     if (object instanceof JsObject) return object.props.has(key);
@@ -715,6 +750,7 @@ export function evaluatePackage(pkg, sourceOf) {
     throw new Unsupported(node, 'hasOwnProperty of this value is unsupported at load time');
   }
   function has(object, key, node) {
+    if (object === envObject && typeof key === 'string') readEnvironment(key, node);
     if (Array.isArray(object)) {
       if (key === 'length' || (arrayIndex(key) !== undefined && arrayIndex(key) < object.length)) return true;
       return has(ArrayPrototype, key, node);
@@ -736,6 +772,7 @@ export function evaluatePackage(pkg, sourceOf) {
   }
   function set(base, key, value, node, strict) {
     if (++steps > STEP_BUDGET) throw new Unsupported(node, 'load-time evaluation exceeds its step budget');
+    if (base === envObject) throw new Unsupported(node, 'writing process.env at load time is unsupported');
     if (base !== null && typeof base === 'object') guardWrite(base, node);
     if (base === undefined || base === null) throwError(errors.get('TypeError'), `Cannot set properties of ${base}`, node);
     if (isPrimitive(base)) {
@@ -1667,6 +1704,8 @@ export function evaluatePackage(pkg, sourceOf) {
 
   return {
     modules: states,
+    // The environment variables load-time code read, as unset (see envObject).
+    environment,
     ObjectPrototype, FunctionPrototype, ErrorPrototype, ErrorCtor,
     isMutatedArray: array => mutatedArrays.has(array),
     arrayOrigin: array => arrayOrigins.get(array),

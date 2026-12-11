@@ -19,12 +19,30 @@ pub(crate) struct Module {
     /// The module only declares types: it compiles to an empty Rust module.
     #[serde(default)]
     pub typeonly: bool,
+    /// The program's entry is a CommonJS module (`.cts`, or `module: commonjs`): Node.js runs
+    /// its code as a task rather than in a promise job, which decides when `process.nextTick`
+    /// callbacks run (see `__tsr_async::run`).
+    #[serde(default)]
+    pub commonjs: bool,
     /// The record shapes `JSON.stringify` writes, named by `JsonShape::Ref`.
     #[serde(default)]
     pub json: Vec<JsonShape>,
     /// Timers run on a virtual clock instead of the wall clock (`--virtual-clock`).
     #[serde(default)]
     pub virtualclock: bool,
+    /// Environment variables JavaScript packages read while loading, which were compiled as
+    /// unset: the program checks them before its exported functions run.
+    #[serde(default)]
+    pub environment: Vec<EnvironmentAssumption>,
+}
+
+/// An environment variable a package module read while it loaded (`process.env.NAME`).
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct EnvironmentAssumption {
+    pub name: String,
+    /// Where the module read it (`file:line:column`).
+    pub origin: String,
 }
 
 /// How `JSON.stringify` writes a value, from its checked type.

@@ -15,7 +15,7 @@ function workspace(t) {
   const root = mkdtempSync(join(tmpdir(), 'ts-rust-tick-'));
   t.after(() => rmSync(root, { recursive: true, force: true }));
   writeFileSync(join(root, 'tsconfig.json'), JSON.stringify({ compilerOptions: { strict: true, target: 'ES2022', module: 'ESNext',
-    moduleResolution: 'Bundler' }, include: ['*.ts'] }));
+    moduleResolution: 'Bundler' }, include: ['*.ts', '*.cts'] }));
   const run = (command, args) => spawnSync(command, args, { cwd: root, encoding: 'utf8', timeout: 120_000, windowsHide: true });
   const compile = () => {
     const emitter = process.env.TS_TO_RUST_TEST_EMITTER;
@@ -60,16 +60,23 @@ export async function ticks(): Promise<string> {
 }
 `;
 
-test('process.nextTick callbacks run before promise jobs, as in Node', async t => {
-  const { root, run, compile } = workspace(t);
-  writeFileSync(join(root, 'entry.ts'), SOURCE);
-  await build({ absWorkingDir: root, entryPoints: ['entry.ts'], outfile: 'bundle.cjs', bundle: true, platform: 'node', format: 'cjs', logLevel: 'silent' });
-  // Called from the top level of a CommonJS main module, as compiled code's event loop starts it.
-  writeFileSync(join(root, 'main.cjs'), "require('./bundle.cjs').ticks().then(text => console.log(text.trim()));\n");
-  const node = run(process.execPath, ['main.cjs']);
+// Compiles `entry` and runs `ticks` in Rust and in Node.js, called from the top level of the
+// entry's own kind of module, as the compiled program's event loop starts it.
+async function compare(t, entry, commonJs) {
+  const { root, run } = workspace(t);
+  writeFileSync(join(root, entry), SOURCE);
+  const bundle = commonJs ? 'bundle.cjs' : 'bundle.mjs';
+  await build({ absWorkingDir: root, entryPoints: [entry], outfile: bundle, bundle: true, platform: 'node',
+    format: commonJs ? 'cjs' : 'esm', logLevel: 'silent' });
+  const main = commonJs ? 'main.cjs' : 'main.mjs';
+  writeFileSync(join(root, main), commonJs
+    ? "require('./bundle.cjs').ticks().then(text => console.log(text.trim()));\n"
+    : "import { ticks } from './bundle.mjs';\nticks().then(text => console.log(text.trim()));\n");
+  const node = run(process.execPath, [main]);
   assert.equal(node.status, 0, node.stderr);
   const expected = node.stdout.trim();
-  const compiled = compile();
+  const compiled = run(process.execPath, [cli, '--project', 'tsconfig.json', '--input', entry, '--output', 'generated.rs',
+    ...(process.env.TS_TO_RUST_TEST_EMITTER ? ['--emitter', process.env.TS_TO_RUST_TEST_EMITTER] : [])]);
   assert.equal(compiled.status, 0, compiled.stderr);
   writeFileSync(join(root, 'main.rs'), '#[allow(dead_code)]\nmod generated;\n'
     + 'fn main() { println!("{}", String::from_utf16(&generated::ticks().unwrap()).unwrap().trim()); }\n');
@@ -77,7 +84,17 @@ test('process.nextTick callbacks run before promise jobs, as in Node', async t =
   const built = run('clippy-driver', ['--edition=2024', '-Dwarnings', 'main.rs', '-o', executable]);
   assert.equal(built.status, 0, built.stderr);
   assert.equal(run(executable, []).stdout.trim(), expected);
+  return expected;
+}
+
+test('process.nextTick in a CommonJS entry: ticks run before promise jobs, as in Node', async t => {
+  const expected = await compare(t, 'entry.cts', true);
   assert.match(expected, /^sync tick1 tick2 tick-nested p1 micro p-in-tick p2 tick-in-p1 /u);
+});
+
+test('process.nextTick in an ES module entry: its promise jobs run before its ticks, as in Node', async t => {
+  const expected = await compare(t, 'entry.ts', false);
+  assert.match(expected, /^sync p1 micro p2 tick1 tick2 tick-in-p1 tick-nested p-in-tick /u);
 });
 
 test('process.nextTick outside its supported form fails closed', t => {

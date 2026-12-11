@@ -144,16 +144,18 @@ export function lowerPackages(input, projectRoot, names, sources = [input], { bu
     }
   }
   const virtual = new Map();
+  const environment = [];
   const memberNames = new Set(sources.flatMap(file => [...usedNames(file)]));
   for (const pkg of packages) {
     const imported = sources.map(file => importedNames(file, pkg.name));
     const names = imported.includes(undefined) ? undefined : new Set(imported.flatMap(set => [...set]));
     const { model, types } = analyzePackage(pkg, undefined, names);
+    environment.push(...model.environment);
     const files = emitPackage(model, types, names, { memberNames });
     for (const file of files.values()) virtual.set(resolve(file.path), file);
     pkg.virtualEntry = resolve(virtualPath(pkg.entry));
   }
-  return { packages, virtual };
+  return { packages, virtual, environment };
 }
 
 // Inference coverage of a whole package: every binding, parameter, property and result of

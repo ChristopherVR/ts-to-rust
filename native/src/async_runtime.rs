@@ -1553,14 +1553,46 @@ pub mod __tsr_async {
     ///
     /// As `run` does.
     pub fn run_sync<T>(body: impl FnOnce() -> T) -> T {
+        run_sync_in(Entry::Task, body)
+    }
+
+    /// `run_sync` for an entry of the given kind (see `Entry`).
+    ///
+    /// # Panics
+    ///
+    /// As `run` does.
+    pub fn run_sync_in<T>(entry: Entry, body: impl FnOnce() -> T) -> T {
         if running() {
             return body();
         }
         begin();
         let _running = Running;
         let value = body();
-        drive();
+        drive_entry(entry);
         value
+    }
+
+    /// How Node.js runs the entry module's code, which decides when `process.nextTick`
+    /// callbacks queued by it run.
+    #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+    pub enum Entry {
+        /// A CommonJS module: its code runs as a task, so its ticks run before any promise job.
+        Task,
+        /// An ES module: its evaluation is a promise job, so the promise jobs it queues (and
+        /// those they queue) run before its ticks.
+        PromiseJob,
+    }
+
+    /// `drive` after the entry's code ran: for an ES module, the promise jobs it queued run
+    /// first, then its ticks (Node.js drains V8's queue after a module's evaluation, before
+    /// its own tick queue).
+    fn drive_entry(entry: Entry) {
+        if entry == Entry::PromiseJob {
+            while let Some(job) = next_microtask() {
+                job();
+            }
+        }
+        drive();
     }
 
     /// Runs a program to completion: `start` (which calls an async function), then every
@@ -1574,11 +1606,23 @@ pub mod __tsr_async {
     /// settles. An unhandled rejection or an uncaught exception in a callback ends the
     /// process (see `uncaught`).
     pub fn run<T: Clone + Send + 'static>(start: impl FnOnce() -> Promise<T>) -> Result<T, Error> {
+        run_in(Entry::Task, start)
+    }
+
+    /// `run` for an entry of the given kind (see `Entry`).
+    ///
+    /// # Panics
+    ///
+    /// As `run` does.
+    pub fn run_in<T: Clone + Send + 'static>(
+        entry: Entry,
+        start: impl FnOnce() -> Promise<T>,
+    ) -> Result<T, Error> {
         begin();
         let _running = Running;
         let promise = start();
         promise.mark_handled();
-        drive();
+        drive_entry(entry);
         promise
             .outcome()
             .expect("the promise settles before the event loop runs out of work")
@@ -1593,6 +1637,18 @@ pub mod __tsr_async {
     pub fn run_result<T: Clone + Send + 'static>(
         start: impl FnOnce() -> Result<Promise<T>, Error>,
     ) -> Result<T, Error> {
-        run(|| start().unwrap_or_else(Promise::rejected))
+        run_result_in(Entry::Task, start)
+    }
+
+    /// `run_result` for an entry of the given kind (see `Entry`).
+    ///
+    /// # Panics
+    ///
+    /// As `run` does.
+    pub fn run_result_in<T: Clone + Send + 'static>(
+        entry: Entry,
+        start: impl FnOnce() -> Result<Promise<T>, Error>,
+    ) -> Result<T, Error> {
+        run_in(entry, || start().unwrap_or_else(Promise::rejected))
     }
 }

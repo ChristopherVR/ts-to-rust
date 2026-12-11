@@ -768,7 +768,13 @@ export function buildModel(program, pkg, { errors } = {}) {
     })(body);
   }
 
-  const model = { program, checker, pkg, modules, classes, functions, variables, resolve, valueAt, classOfIdentifier, findMember };
+  // Environment variables read while loading, as unset: the program checks them at start.
+  const environment = [...new Map(heap.environment.map(({ name, node }) => {
+    const origin = node ? where(node) : pkg.entry;
+    return [name + '\0' + origin, { name, origin }];
+  })).values()];
+  const model = { program, checker, pkg, modules, classes, functions, variables, resolve, valueAt, classOfIdentifier, findMember,
+    environment };
   model.inBounds = boundsProver(model);
   // A load-time call of a top-level function declaration (see heap.callFunction).
   model.evaluateCall = (fn, args) => heap.callFunction(fileOf.get(fn.getSourceFile()), fn.name.text, args);

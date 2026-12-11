@@ -160,6 +160,10 @@ pub(crate) struct Emitter<'m> {
     typed_helpers: std::cell::OnceCell<String>,
     dict_helper: bool,
     regexes: &'m [crate::ir::RegexProgram],
+    /// See `Module::commonjs`.
+    commonjs: bool,
+    /// See `Module::environment`.
+    environment: &'m [crate::ir::EnvironmentAssumption],
     used_regexes: RefCell<std::collections::BTreeSet<usize>>,
     helper_fragments: RefCell<HashSet<&'static str>>,
     loop_labels: std::cell::Cell<usize>,
@@ -255,6 +259,24 @@ enum Loop {
 }
 
 impl<'m> Emitter<'m> {
+    /// `__tsr_check_environment`: package modules were evaluated while compiling, with the
+    /// environment variables they read unset. Node.js reads them when the program starts, so
+    /// the program fails if one is set (exported functions call this first).
+    fn environment_check(&self) -> String {
+        let mut checks = String::new();
+        for assumption in self.environment {
+            writeln!(
+                checks,
+                "            ({:?}, {:?}),",
+                assumption.name, assumption.origin
+            )
+            .expect("writing to a String cannot fail");
+        }
+        format!(
+            "\n/// Fails when an environment variable a JavaScript package read while loading is set: the\n/// package was compiled with it unset.\nfn __tsr_check_environment() {{\n    static CHECKED: ::std::sync::Once = ::std::sync::Once::new();\n    CHECKED.call_once(|| {{\n        const READ: &[(&str, &str)] = &[\n{checks}        ];\n        for &(name, origin) in READ {{\n            assert!(\n                ::std::env::var_os(name).is_none(),\n                \"{{origin}}: the package read the environment variable {{name}} while loading and was compiled with it unset; it is set, which compiled packages do not support yet\"\n            );\n        }}\n    }});\n}}\n"
+        )
+    }
+
     pub(crate) fn compile(module: &'m Module) -> Result<String> {
         let mut globals = HashMap::new();
         let mut has_exports = false;
@@ -371,6 +393,8 @@ impl<'m> Emitter<'m> {
             typed_helpers: std::cell::OnceCell::new(),
             dict_helper: false,
             regexes: &module.regexes,
+            commonjs: module.commonjs,
+            environment: &module.environment,
             used_regexes: RefCell::default(),
             helper_fragments: RefCell::default(),
             loop_labels: std::cell::Cell::new(0),
@@ -411,6 +435,13 @@ impl<'m> Emitter<'m> {
         }
         for function in emitter.box_functions.borrow().values() {
             emitter.output.borrow_mut().push_str(function);
+        }
+        if !module.environment.is_empty() {
+            if emitter.uses_global_name("__tsr_check_environment") {
+                return invalid("module binding conflicts with the environment check");
+            }
+            let checks = emitter.environment_check();
+            emitter.output.borrow_mut().push_str(&checks);
         }
         if emitter.interop.is_some() {
             if emitter.uses_global_name("__tsr_js") {
@@ -1181,6 +1212,9 @@ impl<'m> Emitter<'m> {
                 .expect("writing to a String cannot fail");
                 for line in &defaults {
                     self.line(1, line);
+                }
+                if *exported && !self.environment.is_empty() {
+                    self.line(1, "self::__tsr_check_environment();");
                 }
                 if void {
                     self.statements(body, &mut scope, *result, 1, Loop::Outside)?;

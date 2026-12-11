@@ -95,6 +95,8 @@ impl Emitter<'_> {
         } else {
             ""
         };
+        // An ES module's code runs in a promise job; a CommonJS module's as a task.
+        let entry = if self.commonjs { "Task" } else { "PromiseJob" };
         let Some(value) = result.promised() else {
             // A synchronous export of a program with interop packages: the event loop starts
             // when the export runs outside one, for the timers and jobs a package queues.
@@ -105,7 +107,7 @@ impl Emitter<'_> {
             };
             writeln!(
                 self.output.borrow_mut(),
-                "\n/// Runs `{name}`, then every job and timer it leads to, as Node.js runs a program\n/// before it exits.\n{allow}pub fn {public}({}){arrow} {{\n    {ASYNC}::run_sync({body})\n}}",
+                "\n/// Runs `{name}`, then every job and timer it leads to, as Node.js runs a program\n/// before it exits.\n{allow}pub fn {public}({}){arrow} {{\n    {ASYNC}::run_sync_in({ASYNC}::Entry::{entry}, {body})\n}}",
                 signature.join(", ")
             )
             .expect("writing to a String cannot fail");
@@ -120,13 +122,13 @@ impl Emitter<'_> {
         };
         let fallible = self.fallible.contains(name);
         let (run, start) = match (fallible, args.is_empty()) {
-            (false, true) => ("run", internal.clone()),
-            (false, false) => ("run", format!("|| {internal}({})", args.join(", "))),
-            (true, _) => ("run_result", format!("|| {internal}({})", args.join(", "))),
+            (false, true) => ("run_in", internal.clone()),
+            (false, false) => ("run_in", format!("|| {internal}({})", args.join(", "))),
+            (true, _) => ("run_result_in", format!("|| {internal}({})", args.join(", "))),
         };
         writeln!(
             self.output.borrow_mut(),
-            "\n/// Runs `{name}` to completion: every job and timer it leads to, as Node.js runs a\n/// program before it exits.\n{allow}pub fn {public}({}) -> ::core::result::Result<{value}, {ERROR}> {{\n    {ASYNC}::{run}({start})\n}}",
+            "\n/// Runs `{name}` to completion: every job and timer it leads to, as Node.js runs a\n/// program before it exits.\n{allow}pub fn {public}({}) -> ::core::result::Result<{value}, {ERROR}> {{\n    {ASYNC}::{run}({ASYNC}::Entry::{entry}, {start})\n}}",
             signature.join(", ")
         )
         .expect("writing to a String cannot fail");
