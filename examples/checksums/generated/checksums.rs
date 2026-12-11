@@ -13,7 +13,7 @@ fn make_crc_table() -> ::std::vec::Vec<u32> {
                     k += 1_i32;
                 }
             }
-            { let __tsr_slot = n as usize; let __tsr_value = c as u32; if let Some(__tsr_slot) = table.get_mut(__tsr_slot) { *__tsr_slot = __tsr_value; } }
+            { let __tsr_slot = n as usize; let __tsr_value = c as u32; if let Some(__tsr_slot) = table.as_mut_slice().get_mut(__tsr_slot) { *__tsr_slot = __tsr_value; } }
             n += 1_i32;
         }
     }

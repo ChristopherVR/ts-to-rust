@@ -1232,7 +1232,9 @@ impl Emitter<'_> {
     /// at an integer index, or of the element at a number index when it names one.
     /// `items[index] = value` on an integer typed array when both are integers: the element
     /// type's conversion of an integer is its two's-complement wrap, which `as` performs, and
-    /// a write outside the array is ignored. The index is evaluated before the value.
+    /// a write outside the array is ignored. The index is evaluated before the value. The write
+    /// goes through a slice, so a `&mut Vec` parameter only written this way is not a Clippy
+    /// `ptr_arg` (the parameter stays a `Vec` for the writes that need one).
     pub(super) fn int_typed_set(
         &self,
         items: &str,
@@ -1277,7 +1279,7 @@ impl Emitter<'_> {
             format!("{value_name} as {element}")
         };
         Ok(Some(format!(
-            "{{ let {slot} = {position}; let {value_name} = {}; if let Some({slot}) = {items}.get_mut({slot}) {{ *{slot} = {converted}; }} }}",
+            "{{ let {slot} = {position}; let {value_name} = {}; if let Some({slot}) = {items}.as_mut_slice().get_mut({slot}) {{ *{slot} = {converted}; }} }}",
             unparen(&stored.rust)
         )))
     }
