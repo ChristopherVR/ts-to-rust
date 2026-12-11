@@ -351,6 +351,9 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
   let assignedCount = 0;
   let inlineSuffix = '';
   let errorRoot;
+  // Synthetic abstract roots joining class hierarchies that a union type mixes (see
+  // `mergeClassUnions`).
+  const unionRoots = [];
   let currentThis;
   // Async functions and promises (see src/promises.mjs).
   const promises = createPromiseLowering({
@@ -7565,14 +7568,118 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
       }
       info.base = base;
     }
+    mergeClassUnions();
     const depth = info => info.base ? depth(info.base) + 1 : 0;
     const ordered = [...classList].sort((a, b) => depth(a) - depth(b));
     for (const info of ordered) {
       info.depth = depth(info);
-      info.root = info.base ? info.base.root : info;
+      info.root = info.base ? info.base.root : info.unionBase ?? info;
     }
     for (const info of ordered) collectMembers(info);
     for (const info of ordered) bindMembers(info);
+  }
+
+  // `A | B` of classes from different hierarchies: their top classes get one synthetic abstract
+  // root, so a value of the union is one handle type whose `instanceof` tests and narrowing work
+  // as within a hierarchy. Members both classes have are read and called by testing the class
+  // (see `unionMember`). Unions found in type annotations, aliases and conditional values.
+  function mergeClassUnions() {
+    const top = info => {
+      let current = info;
+      while (current.base) current = current.base;
+      return current;
+    };
+    const parent = new Map();
+    const find = info => {
+      while (parent.get(info) !== info) info = parent.get(info);
+      return info;
+    };
+    const join = (a, b) => {
+      for (const info of [a, b]) if (!parent.has(info)) parent.set(info, info);
+      const [x, y] = [find(a), find(b)];
+      if (x !== y) parent.set(y, x);
+    };
+    const consider = type => {
+      if (!type?.isUnion?.()) return;
+      const parts = type.types.filter(part => !(part.flags & (ts.TypeFlags.Undefined | ts.TypeFlags.Null)));
+      const infos = parts.map(part => part.flags & ts.TypeFlags.Object && part.symbol && part.symbol.flags & ts.SymbolFlags.Class
+        && !part.getConstructSignatures().length ? classBySymbol.get(part.symbol) : undefined);
+      if (infos.length < 2 || !infos.every(Boolean)) return;
+      const tops = [...new Set(infos.map(top))];
+      if (tops.length < 2 || tops.some(info => info === errorRoot || info.synthetic)) return;
+      for (const other of tops.slice(1)) join(tops[0], other);
+    };
+    for (const module of modules.keys()) {
+      (function scan(node) {
+        if (ts.isUnionTypeNode(node) || ts.isConditionalExpression(node)) consider(checker.getTypeAtLocation(node));
+        ts.forEachChild(node, scan);
+      })(module);
+    }
+    const groups = new Map();
+    for (const info of parent.keys()) {
+      const key = find(info);
+      if (!groups.has(key)) groups.set(key, []);
+      groups.get(key).push(info);
+    }
+    for (const members of groups.values()) {
+      const root = { unionRoot: true, tsName: members.map(info => info.tsName ?? info.name).join(' | '),
+        name: className(members.map(info => info.name).join('Or')), abstract: true, fields: [], members: new Map(),
+        statics: new Map(), redeclared: [], methods: [], depth: 0, irNames: new Set() };
+      root.root = root;
+      // Not a base class in TypeScript's sense (no `super`, no inherited members): only the
+      // root its hierarchy's handle type and field names come from, and its emitted base.
+      for (const info of members) info.unionBase = root;
+      unionRoots.push(root);
+    }
+  }
+
+  // A member that `node` (`x.m`, of a union of classes from merged hierarchies) names in each
+  // class of the union: the classes, in the union's order, with the member each one has.
+  function unionMember(node) {
+    const type = checker.getNonNullableType(typeAt(node.expression));
+    if (!type.isUnion()) return undefined;
+    const parts = type.types.map(classInstance);
+    if (parts.length < 2 || !parts.every(Boolean) || new Set(parts.map(info => info.root)).size !== 1
+        || !parts[0].root.unionRoot) return undefined;
+    const key = node.name.text;
+    const members = parts.map(info => {
+      for (let current = info; current; current = current.base) {
+        const member = current.members.get(key);
+        if (member) return member;
+      }
+      return undefined;
+    });
+    if (!members.every(Boolean)) return undefined;
+    return parts.map((info, index) => ({ info, member: members[index] }));
+  }
+
+  // `x.m` or `x.m(...)` through a union of classes: one branch per class, each testing
+  // `x instanceof C` (the last needs no test), lowered as if `x` were that class. Every branch
+  // must give one type; the receiver is read once per test, so it must be pure.
+  let forcedMember;
+  function unionDispatch(node, access, locals, lower) {
+    const choices = unionMember(access);
+    if (!choices) return undefined;
+    if (!isPure(access.expression)) fail(access.expression, 'a member of a union of classes needs the object held by a name');
+    const object = expression(access.expression, locals);
+    const branches = choices.map(({ member }) => {
+      const saved = forcedMember;
+      forcedMember = { node: access, member };
+      try {
+        return lower();
+      } finally {
+        forcedMember = saved;
+      }
+    });
+    if (branches.some(branch => !branch) || new Set(branches.map(branch => branch.type)).size !== 1) {
+      fail(node, 'the classes of a union must give this member one type');
+    }
+    let ir = branches.at(-1).ir;
+    for (let index = choices.length - 2; index >= 0; index--) {
+      ir = { kind: 'conditional', test: { kind: 'instanceof', value: object.ir, class: choices[index].info.name },
+        yes: branches[index].ir, no: ir };
+    }
+    return { type: branches[0].type, ir };
   }
 
   // A class instance iterated (for...of, spread, an iterable argument): a call of its
@@ -7838,6 +7945,7 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
 
   // The class member a property access names: a field, static field, method or accessor.
   function memberAt(node, quiet = false) {
+    if (forcedMember?.node === node) return forcedMember.member;
     const symbol = checker.getSymbolAtLocation(node.name);
     const declarations = symbol?.declarations ?? [];
     const found = new Set(declarations.map(decl => memberByDecl.get(decl)).filter(Boolean));
@@ -7898,6 +8006,10 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
   // A field, static field or getter read.
   function memberRead(node, locals) {
     if (node.expression.kind === K.SuperKeyword) fail(node, 'super.property is unsupported; only super.method() calls are');
+    if (forcedMember?.node !== node) {
+      const union = unionDispatch(node, node, locals, () => memberRead(node, locals));
+      if (union) return union;
+    }
     const member = memberAt(node);
     if (!member) return undefined;
     if (member.kind === 'method') fail(node, 'a method cannot be used as a value; wrap the call in an arrow function');
@@ -7929,6 +8041,10 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
     }
     if (!ts.isPropertyAccessExpression(callee) || q(callee) || q(node)) return undefined;
     const isSuper = callee.expression.kind === K.SuperKeyword;
+    if (!isSuper && forcedMember?.node !== callee) {
+      const union = unionDispatch(node, callee, locals, () => classCall(node, locals));
+      if (union) return union;
+    }
     const member = memberAt(callee);
     if (!member) return undefined;
     if ((member.kind === 'field' || member.kind === 'static') && funcOf(definedOf(member.type) ?? member.type)) return undefined;
@@ -9394,8 +9510,9 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
   decideJsonOrders();
   // Only records the emitted code names, directly or through other records' fields.
   const named = text => [...text.matchAll(/record<([A-Za-z0-9]+)>/gu)].map(match => match[1]);
-  const classIr = [...(errorRoot ? [errorRoot] : []), ...classList].map(info => ({ name: info.name,
-    ...(info.base ? { base: info.base.name } : {}), abstract: Boolean(info.abstract), error: Boolean(info.synthetic),
+  const classIr = [...(errorRoot ? [errorRoot] : []), ...unionRoots, ...classList].map(info => ({ name: info.name,
+    ...(info.base ?? info.unionBase ? { base: (info.base ?? info.unionBase).name } : {}), abstract: Boolean(info.abstract),
+    error: Boolean(info.error),
     fields: info.fields.map(field => ({ name: field.ir, type: field.type })) }));
   const interopIr = interop.ir();
   const reachable = new Set(named(JSON.stringify(emitted) + JSON.stringify(classIr)

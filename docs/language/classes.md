@@ -44,6 +44,10 @@ A method returning an array field (`guides(): string[] { return this.lines; }`) 
 
 Classes extending `Error` share a root holding `name` (`"Error"` unless the class sets it) and `message`. `throw new MyError(...)` returns an `Err` whose `Display` matches `toString`, and the error carries the thrown object (`error.value`, an `Arc<dyn Any + Send + Sync>`). See [Errors and exceptions](errors.md).
 
+## Unions of classes
+
+A union of classes from different hierarchies (`type Entry = Storage | Stream`, written in a type annotation, an alias or a conditional value) gives those hierarchies one synthetic abstract root, so every value of the union is one handle type: `instanceof`, narrowing by a discriminant field (`entry.kind === 'storage'`) and `===` work as within one hierarchy. A field, accessor or method that every class of the union has is read or called by testing the class (`entry instanceof Storage ? ... : ...`); its types must agree in every class, and the object must be held by a name (a pure expression). Writing a member through the union, unions with `Error` classes and unions of classes with records fail at conversion.
+
 ## Narrowing of fields
 
 TypeScript's narrowing of an optional field (`if (this.x !== undefined) use(this.x)`) is trusted: if a call in between resets the field, the read panics where JavaScript would continue with `undefined`. Increments of optional number fields the checker narrows are supported.
