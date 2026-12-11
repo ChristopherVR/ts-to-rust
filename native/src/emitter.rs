@@ -4725,6 +4725,12 @@ impl<'m> Emitter<'m> {
             } else {
                 left
             };
+            // `x >= a && x < b` of plain operands is a range test (Clippy's
+            // manual_range_contains); `||` of the negated tests stays as written (for NaN the
+            // range form differs), with one operand hidden from the lint.
+            if let Some(rust) = range_test(&left, op, &right) {
+                return wrap(rust);
+            }
             // A leading block in an ungrouped tail can be parsed as a statement.
             if !parenthesize && left.starts_with('{') {
                 format!("({left}) {op} {right}")
@@ -8661,4 +8667,79 @@ fn strip_outer_parens(text: &str) -> &str {
         }
     }
     if depth == 0 { inner } else { text }
+}
+
+/// A comparison of plain operands (a name, field path or literal) rendered as `a op b`.
+fn plain_comparison(source: &str) -> Option<(&str, &str, &str)> {
+    let source = source
+        .strip_prefix('(')
+        .and_then(|inner| inner.strip_suffix(')'))
+        .unwrap_or(source);
+    let mut parts = source.split(' ');
+    let (left, op, right) = (parts.next()?, parts.next()?, parts.next()?);
+    let plain = |operand: &str| {
+        let operand = operand.strip_prefix('-').unwrap_or(operand);
+        !operand.is_empty()
+            && operand
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '.')
+    };
+    (parts.next().is_none() && plain(left) && plain(right) && matches!(op, "<" | "<=" | ">" | ">="))
+        .then_some((left, op, right))
+}
+
+/// A comparison as (subject, bound, whether the bound is a lower one, inclusive), read both ways:
+/// `a <= x` is also `x >= a`.
+fn comparison_sides<'a>(
+    (a, op, b): (&'a str, &'a str, &'a str),
+) -> [(&'a str, &'a str, bool, bool); 2] {
+    let flipped = match op {
+        "<" => ">",
+        "<=" => ">=",
+        ">" => "<",
+        _ => "<=",
+    };
+    [
+        (a, b, op.starts_with('>'), op.ends_with('=')),
+        (b, a, flipped.starts_with('>'), flipped.ends_with('=')),
+    ]
+}
+
+/// `x >= a && x < b` (in either order and either spelling) as `(a..b).contains(&x)`, which
+/// Clippy asks for; `x < a || x >= b` keeps its form with its second `x` behind `identity`,
+/// since `!(a..b).contains(&x)` is true for NaN where the comparisons are false.
+fn range_test(left: &str, op: Binary, right: &str) -> Option<String> {
+    if !matches!(op, Binary::And | Binary::Or) {
+        return None;
+    }
+    let (l, r) = (plain_comparison(left)?, plain_comparison(right)?);
+    for (subject, first, first_lower, first_inclusive) in comparison_sides(l) {
+        for (other, second, second_lower, second_inclusive) in comparison_sides(r) {
+            let literal = subject.starts_with(|c: char| c.is_ascii_digit() || c == '-');
+            if subject != other || first_lower == second_lower || literal {
+                continue;
+            }
+            if op == Binary::Or {
+                let hide = |operand: &str| {
+                    if operand == subject {
+                        format!("::core::convert::identity({operand})")
+                    } else {
+                        operand.to_owned()
+                    }
+                };
+                return Some(format!("{left} || {} {} {}", hide(r.0), r.1, hide(r.2)));
+            }
+            let ((low, low_inclusive), (high, high_inclusive)) = if first_lower {
+                ((first, first_inclusive), (second, second_inclusive))
+            } else {
+                ((second, second_inclusive), (first, first_inclusive))
+            };
+            if !low_inclusive {
+                return None;
+            }
+            let range = if high_inclusive { "..=" } else { ".." };
+            return Some(format!("({low}{range}{high}).contains(&{subject})"));
+        }
+    }
+    None
 }

@@ -82,3 +82,29 @@ test('module data that cannot be computed deterministically fails closed', async
       /module data|unsupported/u],
   ]);
 });
+
+const NULL_SOURCE = `
+const MARKS: readonly (string | null)[] = ['x', null, 'z'];
+const HOLES: readonly (number | null)[] = Array.from({ length: 4 }, (_, i) => i % 2 ? null : Math.sqrt(i + 1));
+const ROWS: readonly { readonly name: string; readonly parent: string | null }[] = [{ name: 'root', parent: null }, { name: 'a', parent: 'root' }];
+
+export function nulls(): string {
+  return MARKS.map(mark => String(mark)).join(',') + ';' + HOLES.map(hole => hole === null ? 'null' : String(hole)).join(',') + ';'
+    + ROWS.map(row => row.name + ':' + (row.parent ?? '-')).join(',');
+}
+
+export function ranges(): string {
+  const out: string[] = [];
+  for (const x of [-1, 0, 0.5, 9, 10, NaN]) {
+    const low = 0;
+    const high = 10;
+    out.push(String(x >= low && x < high) + String(x >= 0 && x <= 9) + String(low <= x && high > x) + String(x < low || x >= high)
+      + String(x > low && x < high));
+  }
+  return out.join(',');
+}
+`;
+
+test('module data holding null and range tests compile and pass Clippy', async t => {
+  await compareStrings(t, NULL_SOURCE, ['nulls', 'ranges']);
+});
