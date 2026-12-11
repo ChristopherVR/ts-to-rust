@@ -157,10 +157,12 @@ export function emitPackage(model, types, rootNames, { errors, memberNames, extr
     else if (declaration.info.init && !declaration.info.constant) scan(declaration.info.init);
   }
 
-  // A Node.js built-in read at load time and used by reachable code fails here, before the
-  // inference of the code using it is reported.
+  // A Node.js built-in read at load time, or mutable module state, used by reachable code fails
+  // here, before the inference of the code using it is reported.
   for (const declaration of reachable) {
-    if (!errors && declaration.kind === 'variable' && declaration.info.nodeBuiltin) jsFail(declaration.info.declaration, declaration.info.failure);
+    if (!errors && declaration.kind === 'variable' && (declaration.info.nodeBuiltin || declaration.info.mutableState)) {
+      jsFail(declaration.info.declaration, declaration.info.failure);
+    }
   }
 
   const nodeKey = node => node.getSourceFile().fileName + ':' + node.pos;

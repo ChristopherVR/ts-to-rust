@@ -202,7 +202,7 @@ export function evaluatePackage(pkg, sourceOf) {
   };
   const enumerableKeys = object => ownKeys(object).filter(key => typeof key === 'string' && object.props.get(key).enumerable);
   method(ObjectCtor, 'keys', (self, [object], node) => {
-    if (Array.isArray(object)) return object.map((_, index) => String(index));
+    if (Array.isArray(object)) return object.flatMap((_, index) => [String(index)]); // (holes are not keys)
     return enumerableKeys(objectArg(object, node, 'Object.keys'));
   }, 1);
   method(ObjectCtor, 'values', (self, [object], node) => enumerableKeys(objectArg(object, node, 'Object.values')).map(key => get(object, key, node)), 1);
@@ -298,13 +298,9 @@ export function evaluatePackage(pkg, sourceOf) {
   const arrayMethods = {
     slice: (list, [start, end]) => newArray(list.slice(start, end)),
     concat: (list, args, node) => {
-      const result = [...list];
-      for (const arg of args) {
-        if (Array.isArray(arg)) result.push(...arg);
-        else if (arg instanceof JsObject) throw new Unsupported(node, 'concat of an object');
-        else result.push(arg);
-      }
-      return result;
+      if (args.some(arg => arg instanceof JsObject)) throw new Unsupported(node, 'concat of an object');
+      // (The host keeps holes, as JavaScript does.)
+      return list.concat(...args);
     },
     join: (list, [separator], node) => list.map(item => item == null ? '' : toStr(item, node)).join(separator === undefined ? ',' : toStr(separator, node)),
     indexOf: (list, [value, from]) => list.indexOf(value, from),
@@ -526,7 +522,8 @@ export function evaluatePackage(pkg, sourceOf) {
       if (key === 'length') return base.length;
       const index = arrayIndex(key);
       if (index !== undefined) {
-        if (index < base.length && !(index in base)) throw new Unsupported(node, 'holes in arrays are unsupported at load time');
+        // A hole reads through the prototype chain, where no built-in has index properties.
+        if (index < base.length && !(index in base)) return undefined;
         return base[index];
       }
       if (typeof key === 'string' && Object.hasOwn(base, key)) return base[key]; // exec results: index, input, groups
@@ -576,7 +573,8 @@ export function evaluatePackage(pkg, sourceOf) {
     }
     if (Array.isArray(base)) {
       const index = arrayIndex(key);
-      if (index === undefined || index > base.length) throw new Unsupported(node, 'only element writes inside or at the end of an array are supported at load time');
+      // A write past the end leaves holes, as in JavaScript (`table[3] = f` on an empty array).
+      if (index === undefined) throw new Unsupported(node, 'only element writes of an array are supported at load time');
       base[index] = value;
       mutatedArrays.add(base);
       return;
@@ -1001,7 +999,7 @@ export function evaluatePackage(pkg, sourceOf) {
   }
   function forInKeys(value, node) {
     if (value === undefined || value === null) return [];
-    if (Array.isArray(value)) return value.map((_, index) => String(index));
+    if (Array.isArray(value)) return value.flatMap((_, index) => [String(index)]); // (holes are not keys)
     if (typeof value === 'string') return [...Array(value.length).keys()].map(String);
     if (!(value instanceof JsObject)) throw new Unsupported(node, 'for...in over this value is unsupported at load time');
     const keys = [];
@@ -1261,8 +1259,9 @@ export function evaluatePackage(pkg, sourceOf) {
       case K.TypeOfExpression: {
         const operand = strip(node.expression);
         if (ts.isIdentifier(operand) && !scope.find(operand.text)) {
-          if (!hostGlobal(operand.text)) return 'undefined';
-          throw new Unsupported(node, `typeof the global ${operand.text} is unsupported at load time`);
+          // A global the evaluator does not model: its presence (and kind) on Node.js, for
+          // feature tests; using its value still fails closed.
+          return hostGlobal(operand.text) ? typeof globalThis[operand.text] : 'undefined';
         }
         return typeOfValue(evaluate(operand, scope));
       }

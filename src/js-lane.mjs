@@ -66,6 +66,13 @@ function usedNames(input) {
 // installed packages by Node's CommonJS resolution, `exports` included).
 function requireHost(pkg) {
   const host = ts.createCompilerHost(inferenceOptions);
+  // A module read with its wrapper function blanked out (see unwrapModule in js-packages).
+  const getSourceFile = host.getSourceFile.bind(host);
+  host.getSourceFile = (fileName, languageVersion, ...rest) => {
+    const text = pkg.modules.get(resolve(fileName))?.text;
+    return text === undefined ? getSourceFile(fileName, languageVersion, ...rest)
+      : ts.createSourceFile(fileName, text, languageVersion, true, ts.ScriptKind.JS);
+  };
   const resolveDefault = (literal, containingFile, redirected, compilerOptions) => ts.resolveModuleName(literal.text, containingFile,
     compilerOptions, host, undefined, redirected).resolvedModule;
   host.resolveModuleNameLiterals = (literals, containingFile, redirected, compilerOptions) => literals.map(literal => {

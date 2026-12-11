@@ -311,14 +311,16 @@ export function buildModel(program, pkg, { errors } = {}) {
               namedImports.add(declaration);
               continue;
             }
-            if (writesTo(symbol, undefined, true)) jsFail(declaration, 'mutable module state is unsupported: ' + declaration.name.text);
+            // Mutable module state fails when code the program reaches uses it (src/js-emit.mjs).
+            const mutable = writesTo(symbol, undefined, true);
             const loadTime = writesTo(symbol, undefined);
             if ((!declaration.initializer || loadTime) && !evaluated(module, statement).ok) {
               jsFail(declaration, 'a module variable without an initializer or assigned at load time needs evaluation: '
                 + evaluated(module, statement).reason);
             }
             const info = { name: declaration.name.text, symbol, declaration, init: declaration.initializer && unfrozen(declaration.initializer),
-              module, loadTime: loadTime || !declaration.initializer };
+              module, loadTime: loadTime || !declaration.initializer,
+              ...(mutable ? { mutableState: true, failure: 'mutable module state is unsupported: ' + declaration.name.text } : {}) };
             variables.set(symbol, info);
             module.declarations.push({ kind: 'variable', info, node: declaration });
           }
@@ -657,7 +659,7 @@ export function buildModel(program, pkg, { errors } = {}) {
     // Module variables: the binding's value at the end of initialization.
     for (const info of variables.values()) {
       const state = heap.modules.get(info.module.file);
-      if (state?.status !== 'done') continue;
+      if (state?.status !== 'done' || info.mutableState) continue;
       const value = state.scope.vars.get(info.name)?.value;
       const init = info.init && strip(info.init);
       const fresh = init && !info.loadTime && (

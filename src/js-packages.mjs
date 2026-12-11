@@ -149,7 +149,9 @@ export function loadPackage(name, fromDirectory, projectRoot) {
   while (pending.length) {
     const { file, folder: home, name: owner } = pending.pop();
     if (modules.has(file)) continue;
-    const text = readFileSync(file, 'utf8');
+    const original = readFileSync(file, 'utf8');
+    const unwrapped = unwrapModule(ts.createSourceFile(file, original, ts.ScriptTarget.ES2022, true, ts.ScriptKind.JS));
+    const text = unwrapped ?? original;
     const source = ts.createSourceFile(file, text, ts.ScriptTarget.ES2022, true, ts.ScriptKind.JS);
     const requires = new Map();
     const builtins = new Map();
@@ -184,7 +186,7 @@ export function loadPackage(name, fromDirectory, projectRoot) {
       requires.set(call.specifier, target);
       pending.push({ file: target, folder: found.folder, name: spec.name });
     }
-    modules.set(file, { file, requires, builtins, folder: home, package: owner });
+    modules.set(file, { file, requires, builtins, folder: home, package: owner, ...(unwrapped === undefined ? {} : { text }) });
   }
   return { name, folder, entry, types: types && realpathSync.native(types), modules, packages };
 }
@@ -210,4 +212,100 @@ function exportTypes(data) {
     }
   })(root);
   return found;
+}
+
+// A module whose whole body is a function called once with its `exports` (the "non-node
+// wrapper" of xpath and similar UMD builds):
+//
+//   var lib = (typeof exports === 'undefined') ? {} : exports;
+//   (function (exports) { "use strict"; ... exports.select = ...; })(lib);
+//
+// On Node the function runs once, at load time, with the module's own `exports`, so its body
+// behaves exactly as the module's top level would: the same object is `exports`, and its
+// declarations are visible to nothing else. The module is read with the wrapper blanked out
+// (positions are unchanged), when that equivalence is evident: the module's other statements
+// only alias `exports`; the body uses no `this`, `arguments` or `return` of the wrapper, and
+// declares no name the module or CommonJS already binds. Returns the new text, or undefined.
+export function unwrapModule(source) {
+  const text = source.text;
+  const isExports = node => {
+    node = stripParens(node);
+    if (ts.isIdentifier(node)) return node.text === 'exports';
+    if (ts.isPropertyAccessExpression(node)) return ts.isIdentifier(node.expression) && node.expression.text === 'module' && node.name.text === 'exports';
+    if (!ts.isConditionalExpression(node)) return false;
+    // `typeof exports === 'undefined' ? {} : exports` (or the negation): `exports` on Node.
+    const test = stripParens(node.condition);
+    if (!ts.isBinaryExpression(test)) return false;
+    const operator = test.operatorToken.kind;
+    const equal = operator === ts.SyntaxKind.EqualsEqualsEqualsToken || operator === ts.SyntaxKind.EqualsEqualsToken;
+    if (!equal && operator !== ts.SyntaxKind.ExclamationEqualsEqualsToken && operator !== ts.SyntaxKind.ExclamationEqualsToken) return false;
+    const [a, b] = [stripParens(test.left), stripParens(test.right)];
+    const typeofExports = item => ts.isTypeOfExpression(item) && ts.isIdentifier(stripParens(item.expression)) && stripParens(item.expression).text === 'exports';
+    const undefinedText = item => ts.isStringLiteral(item) && item.text === 'undefined';
+    if (!(typeofExports(a) && undefinedText(b) || typeofExports(b) && undefinedText(a))) return false;
+    return isExports(equal ? node.whenFalse : node.whenTrue);
+  };
+  const aliases = new Set();
+  let wrapper;
+  for (const statement of source.statements) {
+    if (ts.isExpressionStatement(statement) && ts.isStringLiteral(statement.expression)) continue;
+    if (ts.isVariableStatement(statement)) {
+      for (const declaration of statement.declarationList.declarations) {
+        if (!ts.isIdentifier(declaration.name) || !declaration.initializer || !isExports(declaration.initializer)) return undefined;
+        aliases.add(declaration.name.text);
+      }
+      continue;
+    }
+    const call = ts.isExpressionStatement(statement) && stripParens(statement.expression);
+    const fn = call && ts.isCallExpression(call) && stripParens(call.expression);
+    if (wrapper || !fn || !ts.isFunctionExpression(fn) || fn.asteriskToken || fn.modifiers?.length || !fn.body) return undefined;
+    if (fn.parameters.length > 1 || call.arguments.length !== fn.parameters.length) return undefined;
+    if (fn.parameters.length) {
+      const [parameter] = fn.parameters;
+      const [argument] = call.arguments;
+      if (!ts.isIdentifier(parameter.name) || parameter.name.text !== 'exports' || parameter.initializer || parameter.dotDotDotToken) return undefined;
+      if (!(isExports(argument) || ts.isIdentifier(argument) && aliases.has(argument.text))) return undefined;
+    }
+    wrapper = { statement, fn };
+  }
+  if (!wrapper) return undefined;
+  // The wrapper's own `this`, `arguments` and `return`, and the names its body declares.
+  const { fn } = wrapper;
+  const declared = new Set();
+  let own = true;
+  // Names the body's top level declares (`let`, `const`, classes and functions there, and `var`
+  // anywhere outside nested functions); the wrapper's `this`, `arguments` and `return`.
+  for (const statement of fn.body.statements) {
+    if ((ts.isFunctionDeclaration(statement) || ts.isClassDeclaration(statement)) && statement.name) declared.add(statement.name.text);
+    if (ts.isVariableStatement(statement)) {
+      for (const declaration of statement.declarationList.declarations) if (ts.isIdentifier(declaration.name)) declared.add(declaration.name.text);
+    }
+  }
+  (function visit(node, arrow) {
+    if (!own) return;
+    if (node !== fn.body && ts.isFunctionLike(node)) {
+      // An arrow function sees the wrapper's `this` and `arguments` (its `return` is its own).
+      if (ts.isArrowFunction(node)) ts.forEachChild(node, child => visit(child, true));
+      return;
+    }
+    if (ts.isReturnStatement(node) && !arrow || node.kind === ts.SyntaxKind.ThisKeyword
+        || ts.isIdentifier(node) && node.text === 'arguments') own = false;
+    if (!arrow && ts.isVariableDeclarationList(node) && !(node.flags & ts.NodeFlags.BlockScoped)) {
+      for (const declaration of node.declarations) if (ts.isIdentifier(declaration.name)) declared.add(declaration.name.text);
+    }
+    ts.forEachChild(node, child => visit(child, arrow));
+  })(fn.body, false);
+  if (!own) return undefined;
+  for (const name of ['exports', 'require', 'module', '__filename', '__dirname', ...aliases]) if (declared.has(name)) return undefined;
+  const blank = (from, to) => text.slice(from, to).replace(/[^\r\n]/gu, ' ');
+  const { statement } = wrapper;
+  const open = fn.body.getStart(source) + 1;
+  const close = fn.body.end - 1;
+  return text.slice(0, statement.getStart(source)) + blank(statement.getStart(source), open) + text.slice(open, close)
+    + blank(close, statement.end) + text.slice(statement.end);
+}
+
+function stripParens(node) {
+  while (node && ts.isParenthesizedExpression(node)) node = node.expression;
+  return node;
 }

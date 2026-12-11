@@ -310,3 +310,75 @@ exports.report = report;
   });
   await compareWithNode(space, ['--compile-package', 'probe'], ['run']);
 });
+
+// `umd`: a module whose whole body is a function called once with its `exports` (xpath's
+// "non-node wrapper"), building a sparse table at load time and keeping a warn-once flag.
+const UMD = {
+  'umd/package.json': { name: 'umd', main: 'umd.js', types: 'umd.d.ts' },
+  'umd/umd.d.ts': `export declare class Parser { constructor(); run(op: number, a: number, b: number): number; }
+export declare function evaluate(op: number, a: number, b: number): number;
+export declare function legacy(): number;
+`,
+  'umd/umd.js': `// non-node wrapper
+var umd = (typeof exports === 'undefined') ? {} : exports;
+
+(function (exports) {
+    "use strict";
+
+    var warned = false;
+
+    function Parser() {
+        this.init();
+    }
+    Parser.prototype = new Object();
+    Parser.prototype.constructor = Parser;
+    Parser.prototype.init = function () {
+        this.offset = 100;
+    };
+    Parser.prototype.run = function (op, a, b) {
+        var name = NAMES[op];
+        var offset = this.offset === undefined ? 0 : this.offset;
+        return name === 'add' ? a + b + offset : name === 'mul' ? a * b + offset : -1;
+    };
+
+    // A sparse table built at load time, read back by load-time code.
+    var table = [];
+    table[3] = 'add';
+    table[5] = 'mul';
+    var NAMES = table.map(function (name) { return name; }).concat(['', '']).slice(0, 6).join(',').split(',');
+    var known = table.length + (table[1] === undefined ? 10 : 0) + Object.keys(table).length;
+
+    function evaluate(op, a, b) {
+        return new Parser().run(op, a, b) + known;
+    }
+    function legacy() {
+        if (!warned) {
+            warned = true;
+        }
+        return 1;
+    }
+
+    exports.Parser = Parser;
+    exports.evaluate = evaluate;
+    exports.legacy = legacy;
+})(umd);
+`,
+};
+
+test('a module wrapped in a function called with its exports compiles as its body and matches Node', async t => {
+  const space = workspace(t, {
+    ...installed(UMD),
+    'app/entry.ts': `import { evaluate, Parser } from 'umd';
+export function run(): string {
+  const p = new Parser();
+  return evaluate(3, 2, 5) + ' ' + evaluate(5, 2, 5) + ' ' + evaluate(4, 2, 5) + ' ' + p.run(3, 1, 1);
+}
+`,
+  });
+  await compareWithNode(space, ['--compile-package', 'umd'], ['run']);
+  // Mutable module state (the warn-once flag) fails only where the program reaches it.
+  space.write('app/entry.ts', "import { legacy } from 'umd';\nexport function run(): number { return legacy(); }\n");
+  const result = space.compile(['--compile-package', 'umd']);
+  assert.notEqual(result.status, 0);
+  assert.match(result.stderr, /umd\.js:7:9: mutable module state is unsupported: warned/u);
+});
