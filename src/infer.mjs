@@ -67,7 +67,7 @@ export function arrayPrototypeCall(node, alias) {
 const isFunctionNode = node => ts.isFunctionExpression(node) || ts.isFunctionDeclaration(node) || ts.isArrowFunction(node)
   || ts.isMethodDeclaration(node) || ts.isGetAccessorDeclaration(node) || ts.isSetAccessorDeclaration(node);
 
-export function inferTypes(model, { seeds, imported, recordClasses = new Map() } = {}) {
+export function inferTypes(model, { seeds, imported, recordClasses = new Map(), assignedVars = new Set() } = {}) {
   const { checker, classes } = model;
   const owners = ownersOf(model);
   const classByOrder = new Map([...classes.values()].map(info => [info.order, info]));
@@ -275,6 +275,9 @@ export function inferTypes(model, { seeds, imported, recordClasses = new Map() }
   // [slot, 'missing'] for an argument a call leaves out, [slot, undefined] for anything else
   // (a callback called by a built-in, a declared type, a default).
   const argumentSources = [];
+  // Caches of the class discriminants (see impliedClass), used while inference runs.
+  const constantValues = new Map();
+  let runtimeKeyWrites, runtimeSymbols;
   const fromArgument = (id, node) => argumentSources.push([id, node]);
 
   // ---- Specialization ----
@@ -463,7 +466,7 @@ export function inferTypes(model, { seeds, imported, recordClasses = new Map() }
   // its constructor chain.
   const alwaysAssigned = (list, key) => list.length > 0
     && list.every(info => [info, ...subclassesOf(info)].every(sub => definitelyAssigned(sub).has(key)));
-  const definiteReads = new Set();
+  const definiteReads = new Map();
 
   // Properties assigned by every run of the constructor chain before it returns: unconditional
   // top-level statements of each constructor. Others may be read before they are written, as
@@ -718,7 +721,10 @@ export function inferTypes(model, { seeds, imported, recordClasses = new Map() }
     });
     const signature = checker.getSignatureFromDeclaration(fn);
     const returned = signature && checker.getReturnTypeOfSignature(signature);
-    const result = returned && !hasAny(returned) && !(returned.flags & F.Void) ? fromType(returned, ownerOf(fn)) : [];
+    // `void` (a result the checker takes from a callee without a value, such as one that only
+    // throws) is no evidence, alone or in a union: inference follows the callee itself.
+    const members = !returned || hasAny(returned) ? [] : returned.isUnion() ? returned.types : [returned];
+    const result = members.filter(member => !(member.flags & F.Void)).flatMap(member => fromType(member, ownerOf(fn)));
     checkerSeeds.set(fn, { params, result });
     seedFunction(fn, '');
   }
@@ -911,6 +917,9 @@ export function inferTypes(model, { seeds, imported, recordClasses = new Map() }
     return returnSlot(callback, s);
   }
 
+  // `a.indexOf(x)` (`lastIndexOf`, `includes`) with an `x` that may be null or undefined:
+  // the array element and the argument's facts.
+  const searches = new Map();
   function arrayMethod(receiver, name, node, context) {
     const element = arrayElement(receiver);
     const args = node.arguments;
@@ -925,12 +934,11 @@ export function inferTypes(model, { seeds, imported, recordClasses = new Map() }
         return ['number'];
       case 'pop': case 'shift':
         return element === undefined ? [] : [...read(element), 'undefined'];
-      case 'indexOf': case 'lastIndexOf':
-        for (const argument of args) typeOf(argument, context);
-        return ['number'];
-      case 'includes':
-        for (const argument of args) typeOf(argument, context);
-        return ['boolean'];
+      case 'indexOf': case 'lastIndexOf': case 'includes': {
+        const facts = args.map(argument => typeOf(argument, context));
+        if (args.length === 1 && element !== undefined && facts[0].some(isEmpty)) searches.set(nodeId(node) + sfx(node, context), { element, facts: facts[0] });
+        return [name === 'includes' ? 'boolean' : 'number'];
+      }
       case 'join':
         for (const argument of args) typeOf(argument, context);
         return ['string'];
@@ -1113,17 +1121,20 @@ export function inferTypes(model, { seeds, imported, recordClasses = new Map() }
     const guard = guardOf(call, ref);
     if (!guard) return list;
     const evidence = parameterEvidence(ref);
-    const kept = list.filter(fact => {
-      if (!narrowBy(guard.test, truth, guard.parameter, [fact]).length) return false;
-      if (!evidence || !(PRIMITIVES.includes(fact) || isEmpty(fact))) return true;
-      if (!evidence.kinds.has(fact)) return false;
-      if (fact !== 'number' || !guard.pure) return true;
+    // A class fact may narrow to a subclass (see impliedClass).
+    const kept = [...new Set(list.flatMap(fact => {
+      const narrowed = narrowBy(guard.test, truth, guard.parameter, [fact]);
+      if (!narrowed.length) return [];
+      if (fact.startsWith('class:')) return narrowed;
+      if (!evidence || !(PRIMITIVES.includes(fact) || isEmpty(fact))) return [fact];
+      if (!evidence.kinds.has(fact)) return [];
+      if (fact !== 'number' || !guard.pure) return [fact];
       return [...evidence.numbers].some(value => {
         const result = model.evaluateCall(guard.fn, [value]);
         return 'error' in result || Boolean(result.value) === truth;
-      });
-    });
-    if (kept.length < list.length) callNarrowings++;
+      }) ? [fact] : [];
+    }))];
+    if (kept.length < list.length || kept.some(fact => !list.includes(fact))) callNarrowings++;
     return kept;
   }
   // The evidence of the arguments a parameter `ref` names receives, or undefined.
@@ -1618,6 +1629,13 @@ export function inferTypes(model, { seeds, imported, recordClasses = new Map() }
         if (!test) return list;
         return list.filter(fact => test(fact) === positive);
       }
+      // `ref.nodeType === TEXT_NODE`: an instance of the classes whose constant matches (see
+      // impliedClass).
+      if (positive && ts.isPropertyAccessExpression(side) && !side.questionDotToken && sameRef(refOf(strip(side.expression)), ref)) {
+        const value = constantValue(other);
+        const kept = value && classNarrowing(list, side.name.text, value.value, strict);
+        if (kept) return kept;
+      }
       if (!sameRef(refOf(side), ref)) continue;
       // `ref !== false` leaves out the known-false boolean (and `=== false` keeps only booleans).
       if (strict && other.kind === K.FalseKeyword) return list.filter(fact => positive ? fact === 'boolean' || fact === 'false' : fact !== 'false');
@@ -1638,11 +1656,42 @@ export function inferTypes(model, { seeds, imported, recordClasses = new Map() }
     if (ts.isIfStatement(statement)) return exits(statement.thenStatement) && exits(statement.elseStatement);
     return false;
   }
+  // Whether evaluating a statement always reads a member of `ref` (outside branches, closures
+  // and optional chains): an expression statement, a declaration's initializers, a `return`,
+  // `throw` or `if` condition.
+  let dereferenceNarrowings = 0;
+  function dereferences(statement, ref) {
+    const roots = ts.isExpressionStatement(statement) || ts.isReturnStatement(statement) || ts.isThrowStatement(statement)
+      || ts.isIfStatement(statement) || ts.isSwitchStatement(statement) ? [statement.expression]
+      : ts.isVariableStatement(statement) ? statement.declarationList.declarations.map(declaration => declaration.initializer) : [];
+    let found = false;
+    const visit = node => {
+      if (!node || found || isFunctionNode(node)) return;
+      if ((ts.isPropertyAccessExpression(node) || ts.isElementAccessExpression(node)) && !node.questionDotToken
+          && sameRef(refOf(strip(node.expression)), ref)) {
+        found = true;
+        return;
+      }
+      if (ts.isBinaryExpression(node) && [K.AmpersandAmpersandToken, K.BarBarToken, K.QuestionQuestionToken].includes(node.operatorToken.kind)) {
+        visit(node.left);
+        return;
+      }
+      if (ts.isConditionalExpression(node)) {
+        visit(node.condition);
+        return;
+      }
+      if (ts.isCallExpression(node) && node.questionDotToken) return;
+      ts.forEachChild(node, visit);
+    };
+    roots.forEach(visit);
+    return found;
+  }
   function narrow(node, list) {
     if (!list.length) return list;
     const ref = refOf(node);
     if (!ref) return list;
     if (ref.symbol && changedByClosure(ref.symbol)) return list;
+    let dereferenced = false;
     for (let child = node, parent = node.parent; parent && !isFunctionNode(child); child = parent, parent = parent.parent) {
       const guard = (condition, truth, region) => {
         if (!assigns(region, ref, node)) list = narrowBy(condition, truth, ref, list);
@@ -1671,6 +1720,14 @@ export function inferTypes(model, { seeds, imported, recordClasses = new Map() }
         const index = statements.indexOf(child);
         for (let i = index - 1; i >= 0; i--) {
           const statement = statements[i];
+          // A statement that always reads a member of the reference (`ref.x`) has thrown a
+          // TypeError unless the reference held an object (as TypeScript trusts narrowing,
+          // calls in between are taken to leave it alone).
+          // (Applied last, where nothing else narrows the read.)
+          if (dereferences(statement, ref)
+              && !statements.slice(i + 1, index).some(later => assigns(later, ref)) && !assigns(statements[index], ref, node)) {
+            dereferenced = true;
+          }
           if (!ts.isIfStatement(statement)) continue;
           // Everything after the guard up to the read must leave the reference alone.
           const changed = statements.slice(i + 1, index).some(later => assigns(later, ref)) || assigns(statements[index], ref, node);
@@ -1680,6 +1737,10 @@ export function inferTypes(model, { seeds, imported, recordClasses = new Map() }
             && !assigns(statement.thenStatement, ref)) list = narrowBy(statement.expression, true, ref, list);
         }
       }
+    }
+    if (dereferenced && list.some(isEmpty)) {
+      list = list.filter(fact => !isEmpty(fact));
+      dereferenceNarrowings++;
     }
     return list;
   }
@@ -1691,10 +1752,14 @@ export function inferTypes(model, { seeds, imported, recordClasses = new Map() }
   const readFacts = new Map();
   const forInReads = new Set();
   const emptyReads = new Set();
+  const dereferencedReads = new Set();
   function narrowedRead(node, list, context) {
     const before = callNarrowings;
+    const dereferencedBefore = dereferenceNarrowings;
     const facts = narrow(node, list);
     const key = nodeId(node) + sfx(node, context);
+    if (dereferenceNarrowings !== dereferencedBefore) dereferencedReads.add(key);
+    else dereferencedReads.delete(key);
     readFacts.set(key, facts);
     if (facts.some(isEmpty)) emptyReads.add(key);
     const primitives = list => [...new Set(list.filter(fact => PRIMITIVES.includes(fact)))];
@@ -2009,7 +2074,9 @@ export function inferTypes(model, { seeds, imported, recordClasses = new Map() }
         }
         // A record read with a computed key is a dictionary; a missing key reads `undefined`.
         if (recordsOf(object).length && dictionaryKey(node, index, context)) {
-          return recordsOf(object).flatMap(root => [...read(makeDictionary(root)), 'undefined']);
+          const present = index.every(fact => fact === 'string') && ownKeyGuarded(node);
+          if (present) presentReads.add(nodeId(node) + sfx(node, context));
+          return recordsOf(object).flatMap(root => present ? read(makeDictionary(root)) : [...read(makeDictionary(root)), 'undefined']);
         }
         note(node, 'element access on a value that is not an array');
         return [];
@@ -2105,6 +2172,74 @@ export function inferTypes(model, { seeds, imported, recordClasses = new Map() }
   // `Array.prototype.m.call(list, ...)` whose receiver is only instances of array-like classes:
   // the roots of their hierarchies.
   const arrayLikeCalls = new Map();
+  // Dictionary reads of a key an own-key test just proved present.
+  const presentReads = new Set();
+  // Whether the element read `d[k]` (plain names) is the whole value of the first statement
+  // under `if (<own-key test of d and k>)` (a `return`, an expression statement, a declaration's
+  // initializer or the right side of an assignment to a name): nothing runs between the test
+  // and the read, so the key is still present. Own-key tests are
+  // `Object.prototype.hasOwnProperty.call(d, k)`, `Object.hasOwn(d, k)` and calls of a function
+  // whose body only returns one of them over its parameters. (`in` also sees inherited keys.)
+  function ownKeyGuarded(node) {
+    const object = strip(node.expression);
+    const key = strip(node.argumentExpression);
+    if (!ts.isIdentifier(object) || !ts.isIdentifier(key)) return false;
+    let statement = node;
+    for (let parent = node.parent; ; parent = parent.parent) {
+      if (ts.isParenthesizedExpression(parent)) { statement = parent; continue; }
+      if (ts.isReturnStatement(parent) || ts.isExpressionStatement(parent)) { statement = parent; break; }
+      if (ts.isVariableDeclaration(parent) && parent.initializer === statement && ts.isIdentifier(parent.name)
+          && ts.isVariableDeclarationList(parent.parent) && parent.parent.declarations.length === 1 && ts.isVariableStatement(parent.parent.parent)) {
+        statement = parent.parent.parent;
+        break;
+      }
+      if (ts.isBinaryExpression(parent) && parent.operatorToken.kind === K.EqualsToken && parent.right === statement
+          && ts.isIdentifier(strip(parent.left)) && ts.isExpressionStatement(parent.parent)) {
+        statement = parent.parent;
+        break;
+      }
+      return false;
+    }
+    const block = statement.parent;
+    const branch = ts.isBlock(block) && block.statements[0] === statement ? block : statement;
+    const test = branch.parent;
+    if (!ts.isIfStatement(test) || test.thenStatement !== branch) return false;
+    const same = (a, b) => ts.isIdentifier(strip(a)) && checker.getSymbolAtLocation(strip(a)) === checker.getSymbolAtLocation(b);
+    const conjuncts = condition => {
+      condition = strip(condition);
+      return ts.isBinaryExpression(condition) && condition.operatorToken.kind === K.AmpersandAmpersandToken
+        ? [...conjuncts(condition.left), ...conjuncts(condition.right)] : [condition];
+    };
+    return conjuncts(test.expression).some(condition => {
+      const tested = ownKeyTest(condition);
+      return tested && same(tested[0], object) && same(tested[1], key);
+    });
+  }
+  // The [object, key] arguments of an own-key test call, if it is one.
+  function ownKeyTest(call, depth = 0) {
+    if (!ts.isCallExpression(call) || call.arguments.length !== 2 || call.arguments.some(ts.isSpreadElement)) return undefined;
+    const callee = strip(call.expression);
+    const text = callee.getText().replace(/\s+/gu, '');
+    if (text === 'Object.prototype.hasOwnProperty.call' || text === 'Object.hasOwn') {
+      // With the global `Object` (no local of that name).
+      for (let scope = call.parent; scope; scope = scope.parent) {
+        if (scope.locals?.has('Object')) return undefined;
+      }
+      return [call.arguments[0], call.arguments[1]];
+    }
+    if (depth || !ts.isIdentifier(callee)) return undefined;
+    const declaration = model.valueAt(callee)?.valueDeclaration;
+    if (!declaration || !ts.isFunctionDeclaration(declaration) || declaration.parameters.length !== 2 || !declaration.body
+        || declaration.body.statements.length !== 1 || !ts.isReturnStatement(declaration.body.statements[0])) return undefined;
+    const name = declaration.name && checker.getSymbolAtLocation(declaration.name);
+    if (!name || runtimeAssigned(name)) return undefined;
+    const inner = declaration.body.statements[0].expression && ownKeyTest(strip(declaration.body.statements[0].expression), 1);
+    if (!inner) return undefined;
+    const position = node => declaration.parameters.findIndex(parameter => ts.isIdentifier(parameter.name) && ts.isIdentifier(strip(node))
+      && checker.getSymbolAtLocation(parameter.name) === checker.getSymbolAtLocation(strip(node)));
+    const [object, key] = inner.map(position);
+    return object >= 0 && key >= 0 && object !== key ? [call.arguments[object], call.arguments[key]] : undefined;
+  }
   function dictionaryKey(node, index, context) {
     if (!index.length || !index.every(fact => fact === 'string' || isEmpty(fact))) return false;
     if (index.some(isEmpty)) convertedKeys.add(nodeId(node) + sfx(node, context));
@@ -2285,7 +2420,7 @@ export function inferTypes(model, { seeds, imported, recordClasses = new Map() }
         const facts = read(propertySlot(owner, key));
         result.push(...facts);
         if (!alwaysAssigned(classesOf(receiver), key)) result.push('undefined');
-        else if (!facts.includes('undefined')) definiteReads.add(nodeId(node) + sfx(node, context));
+        else if (!facts.includes('undefined')) definiteReads.set(nodeId(node) + sfx(node, context), { owner, key });
         else definiteReads.delete(nodeId(node) + sfx(node, context));
       } else if (owner) result.push(...read(propertySlot(owner, key)));
       else if (!hoist(info, key)) note(node, `property ${key} is not declared by class ${info.name}`);
@@ -2411,7 +2546,7 @@ export function inferTypes(model, { seeds, imported, recordClasses = new Map() }
           const owner = !methods.length && declaringClass(info, key);
           const held = owner ? functionsOf(read(propertySlot(owner, key))) : [];
           if (held.length) {
-            result.push(...callFunctions(held, node.arguments, context));
+            result.push(...callFunctions(held, node.arguments, context, node));
             continue;
           }
           if (!methods.length) note(callee, `class ${info.name} has no method ${key}`);
@@ -2460,12 +2595,12 @@ export function inferTypes(model, { seeds, imported, recordClasses = new Map() }
       }
       // A function held by a record field, and `f.call(thisArg, ...args)` of a function value.
       const held = recordsOf(receiver).flatMap(root => functionsOf(read(recordField(root, key))));
-      if (held.length) return callFunctions(held, node.arguments, context);
+      if (held.length) return callFunctions(held, node.arguments, context, node);
       if (key === 'call' && functionsOf(receiver).length) return callFunctions(functionsOf(receiver), node.arguments.slice(1), context);
     } else {
       // A parameter, local or expression (`(f || g)(x)`) holding a function value.
       const held = functionsOf(typeOf(callee, context));
-      if (held.length) return callFunctions(held, node.arguments, context);
+      if (held.length) return callFunctions(held, node.arguments, context, node);
     }
     // A built-in function sees the collection itself.
     const argumentFacts = node.arguments.map(argument => typeOf(argument, context));
@@ -2488,8 +2623,14 @@ export function inferTypes(model, { seeds, imported, recordClasses = new Map() }
     return shifted.get(node);
   }
 
-  function callFunctions(list, args, context) {
+  // Calls of function values: the functions each may call.
+  const valueCalls = new Map();
+  function callFunctions(list, args, context, call) {
     const result = [];
+    if (call) {
+      const key = nodeId(call) + sfx(call, context);
+      valueCalls.set(key, [...new Set([...(valueCalls.get(key) ?? []), ...list.map(({ node }) => node)])]);
+    }
     for (const { node: fn, s } of list) {
       flowArguments(fn, args, context, [s]);
       result.push(...read(returnSlot(fn, s)));
@@ -2533,7 +2674,33 @@ export function inferTypes(model, { seeds, imported, recordClasses = new Map() }
     if (ts.isReturnStatement(statement) || ts.isThrowStatement(statement)) return true;
     if (ts.isBlock(statement)) return endsAbruptly(statement.statements.at(-1));
     if (ts.isIfStatement(statement)) return endsAbruptly(statement.thenStatement) && endsAbruptly(statement.elseStatement);
+    // A loop whose condition is `true` (or missing) and that no `break` leaves never completes.
+    if (ts.isWhileStatement(statement) || ts.isDoStatement(statement) || ts.isForStatement(statement)) {
+      const condition = ts.isForStatement(statement) ? statement.condition : statement.expression;
+      return (!condition || condition.kind === K.TrueKeyword) && !breaksOut(statement);
+    }
+    // A `switch` with a `default` clause whose last clause ends abruptly (the others end
+    // abruptly or fall through to it) and that no `break` leaves.
+    if (ts.isSwitchStatement(statement)) {
+      const clauses = statement.caseBlock.clauses;
+      return clauses.some(ts.isDefaultClause) && endsAbruptly(clauses.at(-1).statements.at(-1)) && !breaksOut(statement);
+    }
     return false;
+  }
+  // Whether a `break` inside `loop` (a loop or `switch`, not in a nested function) leaves it:
+  // an unlabeled one outside nested loops and switches, or any labeled one (conservatively).
+  function breaksOut(loop) {
+    let found = false;
+    (function visit(node, nested) {
+      if (found || isFunctionNode(node) || ts.isClassLike(node)) return;
+      if (ts.isBreakStatement(node) && (node.label || !nested)) {
+        found = true;
+        return;
+      }
+      const inner = nested || (node !== loop && (ts.isIterationStatement(node, false) || ts.isSwitchStatement(node)));
+      ts.forEachChild(node, child => visit(child, inner));
+    })(loop, false);
+    return found;
   }
   function walkStatements(statements, context) {
     for (const [index, statement] of statements.entries()) {
@@ -2588,6 +2755,7 @@ export function inferTypes(model, { seeds, imported, recordClasses = new Map() }
   const outsideBlock = new Map();
   function usedOutsideItsBlock(symbol) {
     if (outsideBlock.has(symbol)) return outsideBlock.get(symbol);
+    if (assignedVars.has(symbol)) return false;
     const declarations = symbol.declarations.filter(ts.isVariableDeclaration);
     let found = false;
     if (declarations.length && declarations.every(decl => !(decl.parent.flags & ts.NodeFlags.BlockScoped))) {
@@ -2808,7 +2976,234 @@ export function inferTypes(model, { seeds, imported, recordClasses = new Map() }
       if (literals.length && recordAsClass(root, target, literals)) for (const node of literals) converted.set(node, target);
     }
   }
-  if (converted.size > recordClasses.size) return inferTypes(model, { seeds, imported, recordClasses: converted });
+  if (converted.size > recordClasses.size) return inferTypes(model, { seeds, imported, recordClasses: converted, assignedVars });
+
+  // ---- Hoisted vars assigned before every read ----
+  // A `var` read outside the block that declares it (`tagStart`, assigned at the top of a
+  // `try` block and read after its `catch`) is `undefined` there only if no assignment ran
+  // first. A definite-assignment analysis of its function proves every such read assigned:
+  // each path from the function's start to the read assigns it. A `catch` clause starts in
+  // the state of the first point of its `try` block that may throw (a call, a member read, an
+  // operator on a value that may be an object, ...); evaluating names, literals, operators on
+  // primitives, and `length` or the non-throwing string methods of a string with primitive
+  // arguments cannot throw. Reads inside closures, labels and `finally` are not analyzed.
+  // Inference then runs again without the `undefined` of those vars.
+  const PRIMITIVE_FACTS = new Set(['string', 'number', 'boolean', 'false', 'undefined', 'null']);
+  const primitiveValue = node => {
+    node = strip(node);
+    if (ts.isLiteralExpression(node) || [K.TrueKeyword, K.FalseKeyword, K.NullKeyword].includes(node.kind)) return true;
+    if (ts.isIdentifier(node)) {
+      const facts = node.text === 'undefined' ? ['undefined'] : factsAt(node);
+      return Boolean(facts?.length) && facts.every(fact => PRIMITIVE_FACTS.has(fact));
+    }
+    if (ts.isBinaryExpression(node) && ARITHMETIC.has(node.operatorToken.kind)) return primitiveValue(node.left) && primitiveValue(node.right);
+    if (ts.isPrefixUnaryExpression(node)) return primitiveValue(node.operand);
+    return false;
+  };
+  const ARITHMETIC = new Set([K.PlusToken, K.MinusToken, K.AsteriskToken, K.SlashToken, K.PercentToken, K.LessThanToken,
+    K.GreaterThanToken, K.LessThanEqualsToken, K.GreaterThanEqualsToken, K.EqualsEqualsToken, K.ExclamationEqualsToken,
+    K.AmpersandToken, K.BarToken, K.CaretToken, K.LessThanLessThanToken, K.GreaterThanGreaterThanToken]);
+  const SAFE_STRING_METHODS = new Set(['indexOf', 'lastIndexOf', 'charAt', 'charCodeAt', 'substring', 'slice', 'substr',
+    'toLowerCase', 'toUpperCase', 'trim', 'startsWith', 'endsWith', 'includes']);
+  const proved = new Set(assignedVars);
+  for (const [symbol, outside] of outsideBlock) {
+    if (outside && !proved.has(symbol) && provesAssigned(symbol)) proved.add(symbol);
+  }
+  if (proved.size > assignedVars.size) return inferTypes(model, { seeds, imported, recordClasses, assignedVars: proved });
+  function factsAt(node) {
+    const id = nodeId(node);
+    const lists = [...readFacts].filter(([key]) => key === id || key.startsWith(id + '@')).map(([, facts]) => facts);
+    return lists.length ? lists.flat() : undefined;
+  }
+  // Whether evaluating `node` itself (its operands evaluated) may throw.
+  function mayThrow(node) {
+    if (ts.isLiteralExpression(node) || [K.TrueKeyword, K.FalseKeyword, K.NullKeyword].includes(node.kind)) return false;
+    if (ts.isParenthesizedExpression(node) || ts.isTypeOfExpression(node)) return false;
+    if (ts.isIdentifier(node)) {
+      const declaration = checker.getSymbolAtLocation(node)?.valueDeclaration;
+      return !(node.text === 'undefined' || declaration && (ts.isParameter(declaration) || ts.isFunctionDeclaration(declaration)
+        || ts.isVariableDeclaration(declaration) && !(declaration.parent.flags & ts.NodeFlags.BlockScoped)));
+    }
+    if (ts.isPrefixUnaryExpression(node)) return node.operator !== K.ExclamationToken && !primitiveValue(node.operand);
+    if (ts.isBinaryExpression(node)) {
+      const kind = node.operatorToken.kind;
+      if ([K.AmpersandAmpersandToken, K.BarBarToken, K.EqualsEqualsEqualsToken, K.ExclamationEqualsEqualsToken, K.CommaToken].includes(kind)) return false;
+      if (kind === K.EqualsToken) return !ts.isIdentifier(strip(node.left));
+      return !(ARITHMETIC.has(kind) && primitiveValue(node.left) && primitiveValue(node.right));
+    }
+    if (ts.isConditionalExpression(node)) return false;
+    // A property of a string (`length`, a method about to be called).
+    if (ts.isPropertyAccessExpression(node) && (node.name.text === 'length' || SAFE_STRING_METHODS.has(node.name.text))) {
+      const facts = ts.isIdentifier(strip(node.expression)) ? factsAt(strip(node.expression)) : undefined;
+      return !(facts?.length && facts.every(fact => fact === 'string'));
+    }
+    if (ts.isCallExpression(node) && ts.isPropertyAccessExpression(node.expression) && SAFE_STRING_METHODS.has(node.expression.name.text)) {
+      const receiver = strip(node.expression.expression);
+      const facts = ts.isIdentifier(receiver) ? factsAt(receiver) : undefined;
+      return !(facts?.length && facts.every(fact => fact === 'string') && node.arguments.every(primitiveValue));
+    }
+    return true;
+  }
+  function provesAssigned(symbol) {
+    const declarations = symbol.declarations.filter(ts.isVariableDeclaration);
+    const fn = declarations.length && ts.findAncestor(declarations[0].parent, isFunctionNode);
+    if (!fn || !fn.body || !ts.isBlock(fn.body)) return false;
+    const isRef = node => ts.isIdentifier(node) && checker.getSymbolAtLocation(node) === symbol;
+    const unassigned = [];
+    let unsupported = false;
+    const frames = [];
+    const throwPoint = a => {
+      if (frames.length) frames.at(-1).state &&= a;
+    };
+    // The state after evaluating an expression.
+    function ex(node, a) {
+      if (!node || unsupported) return a;
+      if (isFunctionNode(node) || ts.isClassLike(node)) return a;
+      if (isRef(node)) {
+        if (!a) unassigned.push(node);
+        return a;
+      }
+      if (ts.isBinaryExpression(node)) {
+        const kind = node.operatorToken.kind;
+        if (kind === K.EqualsToken && isRef(strip(node.left))) return ex(node.right, a) || true;
+        if ([K.AmpersandAmpersandToken, K.BarBarToken, K.QuestionQuestionToken].includes(kind)) {
+          const left = ex(node.left, a);
+          ex(node.right, left);
+          return left;
+        }
+      }
+      if (ts.isConditionalExpression(node)) {
+        const condition = ex(node.condition, a);
+        return ex(node.whenTrue, condition) && ex(node.whenFalse, condition);
+      }
+      ts.forEachChild(node, child => {
+        // Names of properties are not evaluated.
+        if ((ts.isPropertyAccessExpression(node) || ts.isPropertyAssignment(node)) && child === node.name) return;
+        if (ts.isExpression(child) || ts.isSpreadElement(child) || ts.isObjectLiteralElement(child) || ts.isTemplateSpan(child)) a = ex(child, a);
+      });
+      if (mayThrow(node)) {
+        throwPoint(a);
+      }
+      return a;
+    }
+    // { out: state at normal completion (null: none), breaks: states at unlabeled breaks }
+    function st(node, a) {
+      if (unsupported || !node) return { out: a, breaks: [] };
+      const and = states => states.filter(state => state !== null).reduce((x, y) => x && y, true);
+      const anyOut = states => states.some(state => state !== null);
+      if (ts.isBlock(node)) return list(node.statements, a);
+      if (ts.isVariableStatement(node)) {
+        for (const declaration of node.declarationList.declarations) {
+          if (!declaration.initializer) continue;
+          a = ex(declaration.initializer, a);
+          if (isRef(declaration.name)) a = true;
+        }
+        return { out: a, breaks: [] };
+      }
+      if (ts.isExpressionStatement(node)) return { out: ex(node.expression, a), breaks: [] };
+      if (ts.isEmptyStatement(node) || ts.isFunctionDeclaration(node)) return { out: a, breaks: [] };
+      if (ts.isReturnStatement(node)) {
+        ex(node.expression, a);
+        return { out: null, breaks: [] };
+      }
+      if (ts.isThrowStatement(node)) {
+        throwPoint(ex(node.expression, a));
+        return { out: null, breaks: [] };
+      }
+      if (ts.isBreakStatement(node) && !node.label) return { out: null, breaks: [a] };
+      if (ts.isContinueStatement(node) && !node.label) return { out: null, breaks: [] };
+      if (ts.isIfStatement(node)) {
+        const condition = ex(node.expression, a);
+        const then = st(node.thenStatement, condition);
+        const otherwise = node.elseStatement ? st(node.elseStatement, condition) : { out: condition, breaks: [] };
+        const outs = [then.out, otherwise.out];
+        return { out: anyOut(outs) ? and(outs) : null, breaks: [...then.breaks, ...otherwise.breaks] };
+      }
+      if (ts.isWhileStatement(node) || ts.isForStatement(node) || ts.isDoStatement(node)) {
+        if (ts.isForStatement(node) && node.initializer) {
+          if (ts.isVariableDeclarationList(node.initializer)) {
+            for (const declaration of node.initializer.declarations) {
+              if (!declaration.initializer) continue;
+              a = ex(declaration.initializer, a);
+              if (isRef(declaration.name)) a = true;
+            }
+          } else a = ex(node.initializer, a);
+        }
+        const condition = ts.isDoStatement(node) ? undefined : node.condition ?? (ts.isWhileStatement(node) ? node.expression : undefined);
+        const forever = !condition || condition.kind === K.TrueKeyword;
+        let entry = ts.isDoStatement(node) ? a : ex(condition, a);
+        const body = st(node.statement, entry);
+        if (ts.isForStatement(node) && body.out !== null) ex(node.incrementor, body.out);
+        const exits = [...body.breaks];
+        if (ts.isDoStatement(node)) {
+          if (body.out !== null) exits.push(ex(node.expression, body.out));
+        } else if (!forever) exits.push(entry);
+        return { out: exits.length ? and(exits) : null, breaks: [] };
+      }
+      if (ts.isForInStatement(node) || ts.isForOfStatement(node)) {
+        a = ex(node.expression, a);
+        const body = st(node.statement, a);
+        return { out: and([a, ...body.breaks]), breaks: [] };
+      }
+      if (ts.isSwitchStatement(node)) {
+        const subject = ex(node.expression, a);
+        const breaks = [];
+        let previous = null;
+        let hasDefault = false;
+        for (const clause of node.caseBlock.clauses) {
+          let entry = subject;
+          if (ts.isCaseClause(clause)) entry = ex(clause.expression, subject);
+          else hasDefault = true;
+          if (previous !== null) entry = entry && previous;
+          const result = list(clause.statements, entry);
+          breaks.push(...result.breaks);
+          previous = result.out;
+        }
+        const exits = [...breaks, previous];
+        if (!hasDefault) exits.push(subject);
+        return { out: anyOut(exits) ? and(exits) : null, breaks: [] };
+      }
+      if (ts.isTryStatement(node) && node.catchClause && !node.finallyBlock) {
+        frames.push({ state: true });
+        const body = st(node.tryBlock, a);
+        const frame = frames.pop();
+        const handler = st(node.catchClause.block, frame.state);
+        const outs = [body.out, handler.out];
+        return { out: anyOut(outs) ? and(outs) : null, breaks: [...body.breaks, ...handler.breaks] };
+      }
+      unsupported = true;
+      return { out: a, breaks: [] };
+    }
+    function list(statements, a) {
+      const breaks = [];
+      for (const statement of statements) {
+        const result = st(statement, a);
+        breaks.push(...result.breaks);
+        if (result.out === null) return { out: null, breaks };
+        a = result.out;
+      }
+      return { out: a, breaks };
+    }
+    list(fn.body.statements, false);
+    if (unsupported) return false;
+    // Every read outside the declaring blocks: in this function (not a closure), assigned.
+    const scopeOf = list => {
+      const parent = list.parent;
+      if (ts.isForStatement(parent) || ts.isForInStatement(parent) || ts.isForOfStatement(parent)) return parent;
+      if (ts.isCaseClause(parent.parent) || ts.isDefaultClause(parent.parent)) return parent.parent.parent;
+      return parent.parent;
+    };
+    let ok = true;
+    (function visit(node) {
+      if (!ok) return;
+      if (ts.isIdentifier(node) && isRef(node) && !declarations.some(decl => decl.name === node)
+          && !declarations.some(decl => node.pos >= decl.pos && node.end <= scopeOf(decl.parent).end)) {
+        if (ts.findAncestor(node.parent, isFunctionNode) !== fn || unassigned.includes(node)) ok = false;
+      }
+      ts.forEachChild(node, visit);
+    })(fn.body);
+    return ok;
+  }
   // Whether constructing an instance of `info` (and its bases) only stores constants or fresh
   // objects in properties of `this`, so that no code can observe whether it ran.
   function pureConstruction(info) {
@@ -2935,6 +3330,147 @@ export function inferTypes(model, { seeds, imported, recordClasses = new Map() }
       }
       ts.forEachChild(node, visit);
     })(module.source);
+  }
+
+  // ---- Properties that tell classes apart ----
+  // `x.nodeType === TEXT_NODE` where every class `x` may hold has a constant `nodeType` (a
+  // primitive prototype data member, or none: `undefined`) that no run-time code writes: the
+  // comparison holds exactly for instances of the classes whose constant matches. The class
+  // of them all, when narrower than what `x` holds, is what the comparison implies.
+  // A value stored or passed on (not called, tested or read through).
+  function escapes(node) {
+    let outer = node;
+    while (ts.isParenthesizedExpression(outer.parent)) outer = outer.parent;
+    const parent = outer.parent;
+    if (ts.isCallExpression(parent)) return parent.expression !== outer;
+    if (ts.isBinaryExpression(parent)) {
+      const kind = parent.operatorToken.kind;
+      if (kind === K.EqualsToken) return parent.right === outer;
+      if (kind === K.AmpersandAmpersandToken || kind === K.BarBarToken || kind === K.QuestionQuestionToken) return parent.right === outer && escapes(parent);
+      return false;
+    }
+    if (ts.isIfStatement(parent) || ts.isWhileStatement(parent) || ts.isTypeOfExpression(parent) || ts.isPrefixUnaryExpression(parent)
+      || ts.isPropertyAccessExpression(parent) && parent.expression === outer) return false;
+    if (ts.isConditionalExpression(parent)) return parent.condition !== outer && escapes(parent);
+    return true;
+  }
+  function runtimeAssigned(symbol) {
+    if (!runtimeSymbols) {
+      runtimeSymbols = new Set();
+      for (const module of model.modules.values()) {
+        (function visit(node, inside) {
+          let target;
+          if (ts.isBinaryExpression(node) && ts.isAssignmentOperator(node.operatorToken.kind)) target = strip(node.left);
+          if ((ts.isPrefixUnaryExpression(node) || ts.isPostfixUnaryExpression(node))
+              && (node.operator === K.PlusPlusToken || node.operator === K.MinusMinusToken)) target = strip(node.operand);
+          if (inside && target && ts.isIdentifier(target)) runtimeSymbols.add(model.resolve(checker.getSymbolAtLocation(target)));
+          ts.forEachChild(node, child => visit(child, inside || isFunctionNode(child)));
+        })(module.source, false);
+      }
+    }
+    return runtimeSymbols.has(symbol);
+  }
+  function writtenKeys() {
+    if (runtimeKeyWrites) return runtimeKeyWrites;
+    runtimeKeyWrites = new Set();
+    for (const module of model.modules.values()) {
+      (function visit(node, inside) {
+        let target;
+        if (ts.isBinaryExpression(node) && ts.isAssignmentOperator(node.operatorToken.kind)) target = strip(node.left);
+        if ((ts.isPrefixUnaryExpression(node) || ts.isPostfixUnaryExpression(node))
+            && (node.operator === K.PlusPlusToken || node.operator === K.MinusMinusToken)) target = strip(node.operand);
+        if (ts.isDeleteExpression(node)) target = strip(node.expression);
+        if (inside && target && ts.isPropertyAccessExpression(target)) runtimeKeyWrites.add(target.name.text);
+        // `Object.defineProperty` and friends, and `Reflect`, called at run time or held as a
+        // value (which run-time code may call).
+        if (ts.isPropertyAccessExpression(node) && ts.isIdentifier(node.expression) && (node.expression.text === 'Reflect'
+            || node.expression.text === 'Object' && /^define(Property|Properties)$|^assign$|^setPrototypeOf$/u.test(node.name.text))
+            && !checker.getSymbolAtLocation(node.expression)?.declarations?.some(decl => !decl.getSourceFile().isDeclarationFile)
+            && (inside || escapes(node))) runtimeKeyWrites.add('*');
+        ts.forEachChild(node, child => visit(child, inside || isFunctionNode(child)));
+      })(module.source, false);
+    }
+    return runtimeKeyWrites;
+  }
+  function constantOf(info, key) {
+    for (const current of chain(info).reverse()) {
+      const member = current.members.get(key);
+      if (!member) continue;
+      if (member.kind !== 'data' || !member.constant && !member.init) return { unknown: true };
+      let value;
+      if (member.constant) value = member.constant.value;
+      else {
+        // A prototype data initializer: a literal, or a module binding no function assigns.
+        const init = strip(member.init);
+        const symbol = ts.isIdentifier(init) ? model.resolve(checker.getSymbolAtLocation(init)) : undefined;
+        if (!(ts.isLiteralExpression(init) || symbol && !runtimeAssigned(symbol))) return { unknown: true };
+        const folded = model.fold(init);
+        if (folded.error) return { unknown: true };
+        value = folded.value;
+      }
+      return value !== null && (typeof value === 'object' || typeof value === 'function') ? { unknown: true } : { value };
+    }
+    return { value: undefined };
+  }
+  // The value of a literal or of a module binding no function assigns: { value } or undefined.
+  function constantBinding(node) {
+    const symbol = ts.isIdentifier(node) ? model.resolve(checker.getSymbolAtLocation(node)) : undefined;
+    const declaration = symbol?.valueDeclaration;
+    return Boolean(declaration && (ts.isVariableDeclaration(declaration) || ts.isFunctionDeclaration(declaration))
+      && !enclosingFunction(declaration) && !runtimeAssigned(symbol));
+  }
+  function constantValue(node) {
+    node = strip(node);
+    if (constantValues.has(node)) return constantValues.get(node);
+    let result;
+    // A property (`Node.ELEMENT_NODE`) of such a binding that no run-time code writes.
+    const property = ts.isPropertyAccessExpression(node) && ts.isIdentifier(node.expression) && !writtenKeys().has(node.name.text)
+      && !writtenKeys().has('*') && constantBinding(node.expression);
+    if (ts.isLiteralExpression(node) || property || constantBinding(node)) {
+      const folded = model.fold(node);
+      if (!folded.error && (folded.value === null || typeof folded.value !== 'object' && typeof folded.value !== 'function')) result = { value: folded.value };
+    }
+    constantValues.set(node, result);
+    return result;
+  }
+  function impliedClass(access, value, strict, s) {
+    return impliedClassOf(readFacts.get(nodeId(access.expression) + s), access.name.text, value, strict);
+  }
+  // The facts `x` keeps where `x.key === value` holds: each class fact becomes the lowest
+  // class of its instances whose constant matches (none: dropped), and empty values are
+  // dropped (reading their property throws). Undefined when some fact has no known constant.
+  function classNarrowing(facts, key, value, strict) {
+    if (!facts.length || facts.some(fact => !fact.startsWith('class:') && !isEmpty(fact))) return undefined;
+    if (writtenKeys().has(key) || writtenKeys().has('*')) return undefined;
+    const kept = [];
+    for (const root of classesOf(facts)) {
+      const matching = [];
+      for (const info of classes.values()) {
+        if (!chain(info).includes(root)) continue;
+        const constant = constantOf(info, key);
+        if (constant.unknown) return undefined;
+        // eslint-disable-next-line eqeqeq
+        if (strict ? constant.value === value : constant.value == value) matching.push(info);
+      }
+      if (matching.length) kept.push('class:' + lowestCommonClass(matching).order);
+    }
+    return [...new Set(kept)];
+  }
+  function impliedClassOf(facts, key, value, strict) {
+    if (!facts || !facts.length || facts.some(fact => !fact.startsWith('class:') && !isEmpty(fact))) return undefined;
+    const roots = classesOf(facts);
+    if (!roots.length || writtenKeys().has(key) || writtenKeys().has('*')) return undefined;
+    const all = [...classes.values()].filter(info => roots.some(root => chain(info).includes(root)));
+    const matching = [];
+    for (const info of all) {
+      const constant = constantOf(info, key);
+      if (constant.unknown) return undefined;
+      // eslint-disable-next-line eqeqeq
+      if (strict ? constant.value === value : constant.value == value) matching.push(info);
+    }
+    if (!matching.length) return undefined;
+    const target = lowestCommonClass(matching);
+    return target && all.some(info => !chain(info).includes(target)) ? target : undefined;
   }
 
   // ---- Results ----
@@ -3131,11 +3667,22 @@ export function inferTypes(model, { seeds, imported, recordClasses = new Map() }
     stored: (info, key, classRef) => resultFor(propertySlot(info, key), classRef),
     declaringClass,
     isHoisted,
+    // A hoisted `var` proved assigned before every read outside its block (see provesAssigned).
+    isProvedAssigned: declaration => ts.isIdentifier(declaration.name) && assignedVars.has(checker.getSymbolAtLocation(declaration.name)),
     isDefiniteRead: (node, s = '') => definiteReads.has(nodeId(node) + s),
+    // The type a definite read has: what its field stores.
+    definiteReadType: (node, classRef, s = '') => {
+      const read = definiteReads.get(nodeId(node) + s);
+      return read && resultFor(propertySlot(read.owner, read.key), classRef);
+    },
     // A read of the object a `for...in` iterates, inside its body: never null or undefined.
     isIteratedObjectRead: node => forInReads.has(nodeId(node)),
+    // A read narrowed past null and undefined by an earlier member read (see dereferences).
+    isDereferencedRead: (node, s = '') => dereferencedReads.has(nodeId(node) + s),
     // Whether a read may see `null` or `undefined` (in any copy).
     mayBeEmptyRead: (node, s = '') => emptyReads.has(nodeId(node) + s),
+    // A dictionary read of a key an own-key test proved present (see ownKeyGuarded).
+    isPresentRead: (node, s = '') => presentReads.has(nodeId(node) + s),
     // Whether a property access may reach a member of a package class (or its static): false
     // only when its receiver is known to be something else.
     mayReachMember: node => {
@@ -3171,6 +3718,53 @@ export function inferTypes(model, { seeds, imported, recordClasses = new Map() }
     builtinTypeof,
     isBuiltinDefault,
     convertsKey: (node, s = '') => convertedKeys.has(nodeId(node) + s),
+    // How many arguments the functions a call of a function value may call can see: the most
+    // parameters any declares (undefined when unknown, or when one reads `arguments`).
+    valueCallArity: (call, s = '') => {
+      const list = valueCalls.get(nodeId(call) + s);
+      if (!list?.length) return undefined;
+      let readsArguments = false;
+      for (const fn of list) {
+        (function visit(node) {
+          if (ts.isIdentifier(node) && node.text === 'arguments') readsArguments = true;
+          if (node === fn || !isFunctionNode(node) || ts.isArrowFunction(node)) ts.forEachChild(node, visit);
+        })(fn);
+      }
+      return readsArguments || list.some(fn => fn.parameters.some(parameter => parameter.dotDotDotToken)) ? undefined
+        : Math.max(...list.map(fn => fn.parameters.length));
+    },
+    // The class `x.key === value` (`==` unless strict) implies `x` is an instance of (see
+    // impliedClass), or undefined.
+    impliedClass: (access, value, strict, s = '') => impliedClass(access, value, strict, s),
+    // The value of a literal, a module binding no function assigns, or a property of one no
+    // run-time code writes: { value } (a primitive) or undefined.
+    constantValue: node => constantValue(node),
+    // `function isElement(node) { return node && node.nodeType === ELEMENT_NODE; }`: when its
+    // test holds, the parameter holds an instance of a class narrower than its type:
+    // { parameter, info } (a type predicate), or undefined.
+    guardClass: (fn, s = '') => {
+      if (!ts.isFunctionDeclaration(fn) || !fn.body || fn.body.statements.length !== 1) return undefined;
+      const [statement] = fn.body.statements;
+      if (!ts.isReturnStatement(statement) || !statement.expression) return undefined;
+      for (const parameter of fn.parameters) {
+        if (!ts.isIdentifier(parameter.name) || parameter.dotDotDotToken || parameter.initializer) continue;
+        const ref = { symbol: model.resolve(checker.getSymbolAtLocation(parameter.name)) };
+        if (assigns(fn.body, ref)) continue;
+        const facts = read(paramSlot(parameter, s));
+        const narrowed = narrowBy(statement.expression, true, ref, facts);
+        if (!narrowed.length || narrowed.some(fact => !fact.startsWith('class:'))) continue;
+        const info = lowestCommonClass(classesOf(narrowed));
+        const all = [...classes.values()].filter(other => classesOf(facts).some(root => chain(other).includes(root)));
+        if (info && all.some(other => !chain(other).includes(info))) return { parameter, info };
+      }
+      return undefined;
+    },
+    // Whether `a.indexOf(x)` searches for a null or undefined `x` that no element can be
+    // (the search then finds nothing).
+    searchesAbsent: (node, s = '') => {
+      const search = searches.get(nodeId(node) + s);
+      return Boolean(search) && read(search.element).length > 0 && !read(search.element).some(isEmpty);
+    },
     arrayLikeCall: (node, s = '') => arrayLikeCalls.get(nodeId(node) + s),
     writesDictionary: (node, s = '') => dictionaryWrites.has(nodeId(node) + s),
     // A function used as a value (its shared copy runs), or one the program may import.

@@ -1339,6 +1339,149 @@ test('for...in over a dictionary that may be null matches JavaScript', async t =
   } }], "import { run } from 'merge';\nexport function main(): string { return run('') + ';' + run('b,a,c'); }\n", ['--compile-package', 'merge']);
 });
 
+// A `var` read after the `try`/`catch` that assigns it is proved assigned on every path (a
+// `catch` starts where the first statement that may throw does), loops and switches that
+// never complete give no `undefined` result, and a dictionary read under an own-key test is
+// present.
+test('vars assigned on every path, never-completing loops and own-key reads match JavaScript', async t => {
+  await matchesNode(t, [{ scan: {
+    'package.json': JSON.stringify({ name: 'scan', version: '1.0.0', main: 'index.js', types: 'index.d.ts' }),
+    'index.d.ts': 'export declare function run(text: string): string;\n',
+    'index.js': [
+      "'use strict';",
+      'function hasOwn(object, key) {',
+      '\treturn Object.prototype.hasOwnProperty.call(object, key);',
+      '}',
+      "var NAMES = { amp: '&', lt: '<' };",
+      'function fail(message) {',
+      '\tthrow new Error(message);',
+      '}',
+      'function lookup(name) {',
+      '\tif (hasOwn(NAMES, name)) {',
+      '\t\treturn NAMES[name];',
+      '\t}',
+      "\treturn '?' + name;",
+      '}',
+      'function find(text, from) {',
+      '\tvar i = from;',
+      '\twhile (true) {',
+      '\t\tif (i >= text.length) return -1;',
+      "\t\tif (text.charAt(i) === ';') return i;",
+      '\t\ti++;',
+      '\t}',
+      '}',
+      'function kind(c) {',
+      '\tswitch (c) {',
+      "\t\tcase '&':",
+      '\t\t\treturn 1;',
+      "\t\tcase '<':",
+      '\t\t\treturn 2;',
+      '\t\tdefault:',
+      "\t\t\treturn fail('bad ' + c);",
+      '\t}',
+      '}',
+      'function scan(text) {',
+      "\tvar out = '';",
+      '\tvar start = 0;',
+      '\twhile (true) {',
+      '\t\ttry {',
+      "\t\t\tvar at = text.indexOf('&', start);",
+      '\t\t\tif (at < 0) break;',
+      '\t\t\tvar end = find(text, at);',
+      '\t\t\tif (end < 0) end = text.length;',
+      "\t\t\tout += lookup(text.substring(at + 1, end)) + ',';",
+      '\t\t} catch (e) {',
+      '\t\t\tend = -1;',
+      '\t\t}',
+      '\t\tstart = Math.max(end, at) + 1;',
+      '\t}',
+      '\treturn out;',
+      '}',
+      'function run(text) {',
+      '\tvar result = scan(text);',
+      '\ttry {',
+      "\t\tkind('x');",
+      '\t} catch (e) {',
+      "\t\tresult += '!';",
+      '\t}',
+      "\treturn result + kind('<');",
+      '}',
+      'exports.run = run;',
+    ].join('\n'),
+  } }], "import { run } from 'scan';\nexport function main(): string { return run('a&amp;b&lt;c&zz;d&q'); }\n", ['--compile-package', 'scan']);
+});
+
+// A property every class sets to its own constant tells the classes apart: comparing it
+// narrows to the matching classes (`item.kind === LEAF` also tests `instanceof`, and a guard
+// function testing it is a type predicate). Calls of function values drop arguments no
+// callee declares (and pass missing ones as `undefined`, as calls of nested functions do),
+// `indexOf` of a value that may be undefined finds nothing then, and a member read
+// narrows later reads of its receiver past null and undefined.
+test('properties telling classes apart and calls of function values match JavaScript', async t => {
+  await matchesNode(t, [{ kinds: {
+    'package.json': JSON.stringify({ name: 'kinds', version: '1.0.0', main: 'index.js', types: 'index.d.ts' }),
+    'index.d.ts': 'export declare function run(text: string): string;\n',
+    'index.js': [
+      '\'use strict\';',
+      'var LEAF = 1;',
+      'var BRANCH = 2;',
+      'function Item() {}',
+      'Item.LEAF = 1;',
+      'function Leaf(text) {',
+      '\tthis.text = text;',
+      '}',
+      'Leaf.prototype = Object.create(Item.prototype);',
+      'Leaf.prototype.kind = 1;',
+      'Leaf.prototype.shout = function () {',
+      '\treturn this.text.toUpperCase();',
+      '};',
+      'function Branch(items) {',
+      '\tthis.items = items;',
+      '}',
+      'Branch.prototype = Object.create(Item.prototype);',
+      'Branch.prototype.kind = 2;',
+      'function isLeaf(item) {',
+      '\treturn item.kind === Item.LEAF;',
+      '}',
+      'var NAMES = [\'a\', \'b\'];',
+      'function describe(item, visit) {',
+      '\tif (item.kind === LEAF) return item.shout() + item.kind;',
+      '\tvar out = [];',
+      '\tfor (var i = 0; i < item.items.length; i++) {',
+      '\t\tvar child = item.items[i];',
+      '\t\tif (isLeaf(child)) out.push(visit(child, i));',
+      '\t\telse out.push(describe(child, visit));',
+      '\t}',
+      '\treturn out.join(\',\');',
+      '}',
+      'function lookup(name) {',
+      '\treturn NAMES.indexOf(name) + \':\' + NAMES.includes(name);',
+      '}',
+      'function pad(text, width, fill) {',
+      '\tfill = fill || \' \';',
+      '\twhile (text.length < width) text = fill + text;',
+      '\treturn text;',
+      '}',
+      'function size(holder) {',
+      '\tvar n = holder.name.length;',
+      '\treturn holder.name.slice(n - 1);',
+      '}',
+      'function run(text) {',
+      '\tvar leaves = text.split(\' \').map(function (word) {',
+      '\t\treturn new Leaf(word);',
+      '\t});',
+      '\tvar tree = new Branch([new Leaf(\'go\'), new Branch(leaves.slice())]);',
+      '\tvar labels = describe(tree, function (leaf) {',
+      '\t\treturn pad(leaf.shout(), 4);',
+      '\t});',
+      '\tvar holder = { name: text.length > 3 ? text : undefined };',
+      '\treturn \'[\' + labels + \' \' + lookup(text.length > 100 ? \'b\' : undefined) + \' \' + lookup(\'b\') + \' \' + size(holder);',
+      '}',
+      'exports.run = run;',
+    ].join('\n'),
+  } }], "import { run } from 'kinds';\nexport function main(): string { return run('ab cd ef') + ' ' + run('ab c'); }\n", ['--compile-package', 'kinds']);
+});
+
 // The goal: a program building a DOM with @xmldom/xmldom, compiled together with the
 // unmodified package source as installed, prints what Node prints with the real package.
 // The goal: DOMParser, compiled from xmldom's own source, parses OOXML parts exactly like Node.
@@ -1351,7 +1494,7 @@ test('xmldom DOMParser parses and serializes OOXML parts like Node', async t => 
   write('entry.ts', source);
   const result = compile('--compile-package', '@xmldom/xmldom');
   if (result.status !== 0) {
-    assert.match(result.stderr, /xmldom[\\/]lib[\\/]conventions\.js:377:\d+: TS2345: Argument of type 'string \| undefined'/u);
+    assert.match(result.stderr, /xmldom[\\/]lib[\\/]sax\.js:110:\d+: TS2532: Object is possibly 'undefined'/u);
     return;
   }
   await matchesNode(t, [{ installed: '@xmldom/xmldom' }], source, ['--compile-package', '@xmldom/xmldom']);

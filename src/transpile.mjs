@@ -3004,6 +3004,11 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
         if (insideCaughtBlock(node)) fail(node, 'a non-null assertion inside a try block with a catch clause is unsupported');
         return { type: target, ir: { kind: 'unwrap', value: value.ir } };
       }
+      // `x as T | null` of a `T | null | undefined` asserts it is not `undefined`.
+      if (nullishOf(value.type) && optionalOf(nullishOf(value.type)) === target) {
+        if (insideCaughtBlock(node)) fail(node, 'a non-null assertion inside a try block with a catch clause is unsupported');
+        return { type: target, ir: { kind: 'unwrap', value: value.ir } };
+      }
       return { type: target, ir: coerce(value, target, node) };
     }
     if (ts.isPrefixUnaryExpression(node)) {
@@ -7890,7 +7895,7 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
         : ts.isVariableDeclarationList(node.initializer) ? declarationsIr(node.initializer, scope)
         : updateIr(node.initializer, scope);
       let test;
-      if (node.condition) {
+      if (node.condition && stripParens(node.condition).kind !== ts.SyntaxKind.TrueKeyword) {
         test = condition(node.condition, scope);
         if (test.type !== 'bool') fail(node.condition, 'for requires a boolean condition');
       }
@@ -8093,7 +8098,10 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
       if (truthyReturn) return [{ kind: 'return', value: callbackReturn(node.expression, locals, result) }];
       const view = viewReturn(node.expression, locals, result);
       if (view) return [{ kind: 'return', value: coerce(view, result, node.expression) }];
-      return [{ kind: 'return', value: coerce(returned(expression(node.expression, locals), node.expression), result, node.expression) }];
+      const value = expression(node.expression, locals);
+      // `return f()` of a call that never returns: the call alone (nothing is returned).
+      if (value.type === 'never') return [{ kind: 'expr', value: { kind: 'diverge', value: value.ir, type: 'void' } }];
+      return [{ kind: 'return', value: coerce(returned(value, node.expression), result, node.expression) }];
     }
     if (ts.isIfStatement(node)) {
       const test = condition(node.expression, locals);
@@ -8119,6 +8127,10 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
         test: { kind: 'variable', name }, update, body }];
     }
     if (ts.isWhileStatement(node)) {
+      // `while (true)` is a loop without a test (Rust's `loop`, which never completes without a `break`).
+      if (stripParens(node.expression).kind === ts.SyntaxKind.TrueKeyword) {
+        return [{ kind: 'for', init: [], test: null, update: [], body: block(node.statement, true) }];
+      }
       const test = condition(node.expression, locals);
       if (test.type !== 'bool') fail(node.expression, 'while requires a boolean condition');
       return [{ kind: 'while', test: test.ir, body: block(node.statement, true) }];

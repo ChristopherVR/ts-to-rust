@@ -12,7 +12,7 @@ export function main(): string {
     const root = doc.documentElement!;
     out.push(root.tagName + ' ' + String(root.namespaceURI) + ' ' + String(root.childNodes!.length) + ' ' + String(root.attributes!.length));
     const first = root.attributes!.item(0);
-    if (first) out.push(first.name + '=' + root.getAttribute(first.name));
+    if (first) out.push(first.name + '=' + root.getAttribute(String(first.name)));
     out.push(new XMLSerializer().serializeToString(doc));
   });
   return out.join('\n');

@@ -1360,6 +1360,15 @@ impl<'m> Emitter<'m> {
                 self.line(depth, &tail);
             }
             Stmt::Unreachable => self.line(depth, UNREACHABLE),
+            Stmt::Expr {
+                value: Expr::Diverge { .. },
+            } => self.statements(
+                std::slice::from_ref(last),
+                scope,
+                result,
+                depth,
+                Loop::Outside,
+            )?,
             Stmt::Throw { .. } | Stmt::ThrowObject { .. } => {
                 let error = match last {
                     Stmt::Throw { name, message } => self.thrown(name, message, scope)?,
@@ -8011,6 +8020,10 @@ fn returns_in_tail(body: &[Stmt]) -> bool {
         Some(
             Stmt::Return { .. } | Stmt::Throw { .. } | Stmt::ThrowObject { .. } | Stmt::Unreachable,
         ) => true,
+        // A call that never returns (the block diverges).
+        Some(Stmt::Expr {
+            value: Expr::Diverge { .. },
+        }) => true,
         Some(Stmt::If {
             yes, no: Some(no), ..
         }) => returns_in_tail(yes) && returns_in_tail(no),

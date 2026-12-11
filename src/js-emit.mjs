@@ -861,6 +861,9 @@ export function emitPackage(model, types, rootNames, { errors, memberNames, extr
       // A function that never returns (it ends with `throw` and has no `return`) is `never`.
       returns = inferred.error === 'no evidence' ? (alwaysThrows(fn) ? 'never' : 'void') : typed(inferred, fn, 'the result');
       if (returns === 'undefined') returns = 'void';
+      // A guard whose test implies the class of a parameter is a type predicate.
+      const guard = returns === 'boolean' && types.guardClass(fn, env.s);
+      if (guard) returns = `${guard.parameter.name.text} is ${classRef(guard.info)}`;
     }
     return { params: parts, returns };
   }
@@ -1250,6 +1253,52 @@ export function emitPackage(model, types, rootNames, { errors, memberNames, extr
     return ts.isBinaryExpression(node) && [K.BarBarToken, K.AmpersandAmpersandToken].includes(node.operatorToken.kind)
       && isPureRead(node.left) && isPureRead(node.right);
   }
+  function readsArguments(fn) {
+    let found = false;
+    (function visit(node) {
+      if (ts.isIdentifier(node) && node.text === 'arguments') found = true;
+      if (node === fn || !isFunctionNode(node) || ts.isArrowFunction(node)) ts.forEachChild(node, visit);
+    })(fn);
+    return found;
+  }
+  // Effect free, or a read of a property that no package class member (accessor) can serve.
+  function readOnly(node) {
+    node = strip(node);
+    if (ts.isPropertyAccessExpression(node)) return !node.questionDotToken && !types.mayReachMember(node) && readOnly(node.expression);
+    return effectFree(node);
+  }
+  function impliedComparison(node) {
+    const strict = [K.EqualsEqualsEqualsToken, K.ExclamationEqualsEqualsToken].includes(node.operatorToken.kind);
+    for (const [access, other] of [[strip(node.left), strip(node.right)], [strip(node.right), strip(node.left)]]) {
+      if (!ts.isPropertyAccessExpression(access) || !ts.isIdentifier(access.expression) || access.questionDotToken) continue;
+      if (!(ts.isLiteralExpression(other) || ts.isIdentifier(other) || ts.isPropertyAccessExpression(other))) continue;
+      const constant = types.constantValue(other);
+      if (!constant) continue;
+      const { value } = constant;
+      const info = types.impliedClass(access, value, strict, env.s);
+      if (info) return { access, info };
+    }
+    return undefined;
+  }
+  // An expression whose evaluation has no effect and cannot throw: names, literals, `typeof`,
+  // `!`, `&&`, `||` and strict comparisons of such, and `==` / `!=` with a string literal
+  // operand that is compared with a `typeof`.
+  function effectFree(node) {
+    node = strip(node);
+    if (ts.isIdentifier(node) || ts.isLiteralExpression(node) || [K.TrueKeyword, K.FalseKeyword, K.NullKeyword].includes(node.kind)) return true;
+    if (ts.isTypeOfExpression(node)) return ts.isIdentifier(strip(node.expression));
+    if (ts.isPrefixUnaryExpression(node) && node.operator === K.ExclamationToken) return effectFree(node.operand);
+    if (!ts.isBinaryExpression(node)) return false;
+    const kind = node.operatorToken.kind;
+    if ([K.AmpersandAmpersandToken, K.BarBarToken, K.EqualsEqualsEqualsToken, K.ExclamationEqualsEqualsToken].includes(kind)) {
+      return effectFree(node.left) && effectFree(node.right);
+    }
+    if (kind === K.EqualsEqualsToken || kind === K.ExclamationEqualsToken) {
+      const [a, b] = [strip(node.left), strip(node.right)];
+      return ts.isTypeOfExpression(a) && ts.isStringLiteral(b) || ts.isTypeOfExpression(b) && ts.isStringLiteral(a) ? effectFree(a) && effectFree(b) : false;
+    }
+    return false;
+  }
   function collectEdits(root, edits, classRef, typed) {
     const source = root.getSourceFile();
     const chained = [];
@@ -1282,7 +1331,11 @@ export function emitPackage(model, types, rootNames, { errors, memberNames, extr
           // Not yet assigned is `undefined`; a type without it relies on the checker's
           // definite assignment analysis.
           const empty = inferred.nullable === 'undefined' || inferred.nullable === 'both';
-          return `${declaration.name.text}: ${type}${empty ? ' = undefined' : ''}`;
+          // A var proved assigned before every read (where the checker's analysis, which takes
+          // any statement of a `try` block to throw, may not see it) starts with a placeholder
+          // no read observes.
+          const placeholder = !empty && types.isProvedAssigned(declaration) ? { number: ' = 0', string: " = ''", boolean: ' = false' }[type] ?? '' : '';
+          return `${declaration.name.text}: ${type}${empty ? ' = undefined' : placeholder}`;
         });
         const at = node.getStart(source) + 1;
         edits.push({ pos: at, end: at, text: ` let ${declared.join(', ')};`, after: true });
@@ -1386,6 +1439,24 @@ export function emitPackage(model, types, rootNames, { errors, memberNames, extr
         for (const value of values) visit(value);
         return;
       }
+      // An `if` with a condition free of effects whose other branch inference proves
+      // unreachable is the live branch (so the checker sees that it always runs): its
+      // statements in place, when they declare nothing block-scoped.
+      if (ts.isIfStatement(node) && node.elseStatement && ts.isBlock(node.parent) && effectFree(node.expression)
+          && types.isDead(node.thenStatement, env.s) !== types.isDead(node.elseStatement, env.s)) {
+        const live = types.isDead(node.thenStatement, env.s) ? node.elseStatement : node.thenStatement;
+        const statements = ts.isBlock(live) ? live.statements : [live];
+        const scoped = statement => ts.isVariableStatement(statement) && statement.declarationList.flags & ts.NodeFlags.BlockScoped
+          || ts.isClassDeclaration(statement) || ts.isFunctionDeclaration(statement);
+        if (!statements.some(scoped)) {
+          const from = statements.length ? statements[0].getStart(source) : live.end;
+          const to = statements.length ? statements.at(-1).end : live.end;
+          edits.push({ pos: node.getStart(source), end: from, text: '' });
+          edits.push({ pos: to, end: node.end, text: '' });
+          for (const statement of statements) visit(statement);
+          return;
+        }
+      }
       // A branch inference proves unreachable is an empty block.
       if (ts.isStatement(node) && ts.isIfStatement(node.parent) && node !== node.parent.expression && types.isDead(node, env.s)) {
         edits.push({ pos: node.getStart(source), end: node.end, text: '{}' });
@@ -1415,6 +1486,44 @@ export function emitPackage(model, types, rootNames, { errors, memberNames, extr
         edits.push({ pos: live.end, end: node.end, text: ')' });
         visit(live);
         return;
+      }
+      // A call of a function value with more arguments than any function it may call declares:
+      // the extra arguments, when evaluating them has no effect, are left out.
+      if (ts.isCallExpression(node) && !node.arguments.some(ts.isSpreadElement)) {
+        // A nested function declaration called by name.
+        const callee = strip(node.expression);
+        const declared = ts.isIdentifier(callee) ? model.valueAt(callee)?.valueDeclaration : undefined;
+        const nested = declared && ts.isFunctionDeclaration(declared) && !ts.isSourceFile(declared.parent) && !readsArguments(declared)
+          && !declared.parameters.some(parameter => parameter.dotDotDotToken) ? declared.parameters.length : undefined;
+        const arity = nested ?? types.valueCallArity(node, env.s);
+        // Fewer arguments: the missing ones are passed as `undefined` (function types have no
+        // optional parameters).
+        if (arity !== undefined && arity > node.arguments.length) {
+          const missing = Array.from({ length: arity - node.arguments.length }, () => 'undefined');
+          const at = node.arguments.length ? node.arguments.at(-1).end : node.end - 1;
+          edits.push({ pos: at, end: at, text: (node.arguments.length ? ', ' : '') + missing.join(', '), after: true });
+        }
+        if (arity !== undefined && arity < node.arguments.length && node.arguments.slice(arity).every(readOnly)) {
+          const from = arity ? node.arguments[arity - 1].end : node.arguments[0].getStart(source);
+          edits.push({ pos: from, end: node.arguments.at(-1).end, text: '' });
+          visit(node.expression);
+          for (const argument of node.arguments.slice(0, arity)) visit(argument);
+          return;
+        }
+      }
+      // `x.nodeType === TEXT_NODE` that implies the class of `x` (see infer's impliedClass) also
+      // tests it, so the checker narrows `x`: `(x.k === c && x instanceof C)` (for `!==`,
+      // `(x.k !== c || !(x instanceof C))`). The test cannot fail where the comparison holds.
+      if (ts.isBinaryExpression(node) && [K.EqualsEqualsEqualsToken, K.ExclamationEqualsEqualsToken, K.EqualsEqualsToken,
+        K.ExclamationEqualsToken].includes(node.operatorToken.kind)) {
+        const implied = impliedComparison(node);
+        if (implied) {
+          const negated = [K.ExclamationEqualsEqualsToken, K.ExclamationEqualsToken].includes(node.operatorToken.kind);
+          const name = implied.access.expression.text;
+          edits.push({ pos: node.getStart(source), end: node.getStart(source), text: '(' });
+          edits.push({ pos: node.end, end: node.end, after: true,
+            text: negated ? ` || !(${name} instanceof ${classRef(implied.info)}))` : ` && ${name} instanceof ${classRef(implied.info)})` });
+        }
       }
       // `a === b` of pure operands that never share a type is always false (`!==` true).
       if (ts.isBinaryExpression(node) && types.isFoldedComparison(node, env.s)) {
@@ -1470,6 +1579,18 @@ export function emitPackage(model, types, rootNames, { errors, memberNames, extr
           && types.mayBeEmptyRead(node.expression, env.s)) {
         edits.push({ pos: node.getStart(source), end: node.getStart(source), text: `if (${node.expression.text} != null) ` });
       }
+      // `a.indexOf(x)` for an `x` that may be null or undefined, which no element is: nothing is
+      // found then (`-1`, or `false` for `includes`).
+      if (ts.isCallExpression(node) && ts.isPropertyAccessExpression(node.expression) && node.arguments.length === 1
+          && ts.isIdentifier(node.arguments[0]) && types.searchesAbsent(node, env.s)) {
+        const missing = node.expression.name.text === 'includes' ? 'false' : '-1';
+        edits.push({ pos: node.getStart(source), end: node.getStart(source), text: `(${node.arguments[0].text} == null ? ${missing} : ` });
+        edits.push({ pos: node.end, end: node.end, text: ')', after: true });
+      }
+      // A dictionary read of a key an own-key test just proved present.
+      if (ts.isElementAccessExpression(node) && !isAssignmentTarget(node) && types.isPresentRead(node, env.s)) {
+        edits.push({ pos: node.end, end: node.end, text: '!', after: true });
+      }
       // The object a `for...in` iterates, read in its body, is neither null nor undefined.
       if (ts.isIdentifier(node) && !isAssignmentTarget(node) && !ts.isShorthandPropertyAssignment(node.parent)
           && types.isIteratedObjectRead(node)) {
@@ -1478,6 +1599,17 @@ export function emitPackage(model, types, rootNames, { errors, memberNames, extr
       // A hoisted field read through a handle whose every instance has assigned it.
       // An update (`x.n++`, `x.n += 1`) reads it first.
       if (ts.isPropertyAccessExpression(node) && !isAssignmentTarget(node) && types.isDefiniteRead(node, env.s)) {
+        // A field that stores `null` too only loses `undefined`: `(x.f as T | null)` (a
+        // receiver of a member read asserts both: reading a member of null throws).
+        const receiver = (ts.isPropertyAccessExpression(node.parent) || ts.isElementAccessExpression(node.parent)) && node.parent.expression === node;
+        const stored = !receiver && types.definiteReadType(node, classRef, env.s);
+        if (stored && !stored.error && stored.nullable === 'null') {
+          edits.push({ pos: node.getStart(source), end: node.getStart(source), text: '(' });
+          edits.push({ pos: node.end, end: node.end, text: ` as ${typed(stored, node, 'property ' + node.name.text)})`, after: true });
+        } else edits.push({ pos: node.end, end: node.end, text: '!', after: true });
+      } else if ((ts.isPropertyAccessExpression(node) || ts.isIdentifier(node)) && !isAssignmentTarget(node)
+          && !ts.isShorthandPropertyAssignment(node.parent) && types.isDereferencedRead(node, env.s)) {
+        // Read after a statement that read one of its members (see infer's dereferences).
         edits.push({ pos: node.end, end: node.end, text: '!', after: true });
       }
       // `this` of a top-level function is its `__this` parameter, or `undefined` when every
