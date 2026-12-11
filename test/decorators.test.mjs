@@ -679,7 +679,7 @@ test('decorators, mixins and classes in functions fail closed where they would d
       /cannot load there: .*console is not defined/u],
     ['function dec(t: undefined, c: ClassFieldDecoratorContext<A, number>) { c.addInitializer(function (this: A) { if (c.access.has(this)) this.y = 3; }); }\nclass A { y = 1; @dec x = 2; }\nexport function f(): number { return new A().y; }',
       /context.access.has of a field is unsupported/u],
-    ['function dec(t: (this: A) => number, c: ClassMethodDecoratorContext<A>) { return function (this: A): number { return typeof c.addInitializer === 'function' ? 1 : 0; }; }\n' + method,
+    ['function dec(t: (this: A) => number, c: ClassMethodDecoratorContext<A>) { return function (this: A): number { return typeof c.addInitializer === "function" ? 1 : 0; }; }\n' + method,
       /context.addInitializer is unsupported at run time/u],
     ['function dec(t: (this: A, n?: number) => number, c: ClassMethodDecoratorContext) { return function (this: A, ...args: [number?]): number { return args.length; }; }\nclass A { @dec m(n?: number): number { return n ?? 0; } }\nexport function f(): number { return new A().m(); }',
       /calls may pass fewer/u],
@@ -689,7 +689,7 @@ test('decorators, mixins and classes in functions fail closed where they would d
       /arguments of a mixin other than its base must be literals, consts, or object and array literals/u],
     ['export function f(k: number): number { let j = k; class P { n(): number { return j; } } j += 1; return new P().n(); }', /class declarations in functions are unsupported here/u],
     ['export function f(k: number): number { const P = class { n = k; }; return new P().n; }', /can use k from the function only in its constructor and instance methods/u],
-    ['export function f(k: number): unknown { class P { n(): number { return k; } } return P; }', /class declarations in functions are unsupported here/u],
+    ['export function f(k: number): number { class P { n(): number { return k; } } const K = P; return new K().n(); }', /class declarations in functions are unsupported here/u],
   ]) {
     write('entry.ts', source);
     const result = compile();
