@@ -1688,6 +1688,151 @@ test('dictionaries with a prototype match JavaScript', async t => {
   } }], "import { run } from 'inherit';\nexport function main(): string { return run('a=urn:a b=urn:b a xml 2=n 2 / b c', 'x') + ',' + run('a=1 a / a', 'y'); }\n", ['--compile-package', 'inherit']);
 });
 
+// A parameter that only receives regular expression constants (xmldom's `p.getMatch(g.Comment)`,
+// through a record of closures) and is read only by a fold selecting by it is passed as a key:
+// the regular expressions stay compiled at compile time.
+test('regular expression constants passed through closures match JavaScript', async t => {
+  await matchesNode(t, [{ keyed: {
+    'package.json': JSON.stringify({ name: 'keyed', version: '1.0.0', main: 'index.js', types: 'index.d.ts' }),
+    'index.d.ts': "export declare function run(text: string): string;\n",
+    'grammar.js': "'use strict';\nexports.Word = /[a-z]+/i;\nexports.Space = /\\s+/;\n",
+    'index.js': [
+      "'use strict';",
+      "var g = require('./grammar');",
+      'function wrap(re) {',
+      "\treturn new RegExp('^' + re.source, re.flags);",
+      '}',
+      'function scanner(text) {',
+      '\tvar index = 0;',
+      '\tfunction getMatch(pattern) {',
+      '\t\tvar expr = wrap(pattern);',
+      '\t\tvar match = expr.exec(text.substring(index));',
+      '\t\tif (match) {',
+      '\t\t\tindex += match[0].length;',
+      '\t\t\treturn match[0];',
+      '\t\t}',
+      '\t\treturn null;',
+      '\t}',
+      '\treturn {',
+      '\t\tgetMatch: getMatch,',
+      '\t\tgetIndex: function () {',
+      '\t\t\treturn index;',
+      '\t\t},',
+      '\t};',
+      '}',
+      'function run(text) {',
+      '\tvar p = scanner(text);',
+      '\tvar out = [];',
+      '\tfor (var i = 0; i < 6; i++) {',
+      '\t\tvar word = p.getMatch(g.Word);',
+      '\t\tif (word !== null) {',
+      "\t\t\tout.push('w:' + word);",
+      '\t\t\tcontinue;',
+      '\t\t}',
+      '\t\tvar space = p.getMatch(g.Space);',
+      '\t\tif (space !== null) {',
+      "\t\t\tout.push('s' + space.length);",
+      '\t\t\tcontinue;',
+      '\t\t}',
+      "\t\tout.push('@' + p.getIndex());",
+      '\t\tbreak;',
+      '\t}',
+      "\treturn out.join(',');",
+      '}',
+      'exports.run = run;',
+    ].join('\n'),
+  } }], "import { run } from 'keyed';\nexport function main(): string { return run('Hello  world !x') + ' ' + run('ab cd'); }\n", ['--compile-package', 'keyed']);
+});
+
+// A regular expression parameter that also receives a value not known at compile time stays a
+// `RegExp`, which the Rust lane does not compile yet: it fails closed.
+test('regular expression parameters given run-time values fail closed', t => {
+  const { write, compile } = workspace(t, [{ dynamic: { 'package.json': JSON.stringify({ name: 'dynamic', main: 'index.js', types: 'index.d.ts' }),
+    'index.d.ts': 'export declare function run(text: string): string;\n',
+    'index.js': [
+      "'use strict';",
+      'var WORD = /[a-z]+/;',
+      'function wrap(re) {',
+      "\treturn new RegExp('^' + re.source, re.flags);",
+      '}',
+      'function run(text) {',
+      '\tfunction first(pattern) {',
+      '\t\tvar match = wrap(pattern).exec(text);',
+      "\t\treturn match ? match[0] : '';",
+      '\t}',
+      '\treturn first(WORD) + first(new RegExp(text));',
+      '}',
+      'exports.run = run;',
+    ].join('\n') } }]);
+  write('entry.ts', "import { run } from 'dynamic';\nexport function g(): string { return run('ab'); }\n");
+  const result = compile('--compile-package', 'dynamic');
+  assert.notEqual(result.status, 0);
+  assert.match(result.stderr, /index\.js:\d+:\d+: unsupported parameter type: RegExp/u);
+});
+
+// A dictionary read right after an own-key test of the same names (`hasOwn(d, k) && d[k]`,
+// `hasOwn(d, k) ? d[k] : x`, xmldom's raw-text element tests) is present.
+test('dictionary reads guarded by && and ?: own-key tests match JavaScript', async t => {
+  await matchesNode(t, [{ guarded: {
+    'package.json': JSON.stringify({ name: 'guarded', version: '1.0.0', main: 'index.js', types: 'index.d.ts' }),
+    'index.d.ts': "export declare function run(tags: string): string;\n",
+    'index.js': [
+      "'use strict';",
+      'function hasOwn(object, key) {',
+      '\treturn Object.prototype.hasOwnProperty.call(object, key);',
+      '}',
+      'var RAW = { script: false, style: false, textarea: true, title: true };',
+      'function isRaw(tag) {',
+      '\tvar key = tag.toLowerCase();',
+      '\treturn hasOwn(RAW, key) && !RAW[key];',
+      '}',
+      'function isEscapable(tag) {',
+      '\tvar key = tag.toLowerCase();',
+      '\treturn hasOwn(RAW, key) && RAW[key];',
+      '}',
+      'function describe(tag) {',
+      '\tvar key = tag.toLowerCase();',
+      "\treturn hasOwn(RAW, key) ? String(RAW[key]) : 'none';",
+      '}',
+      'function run(tags) {',
+      "\treturn tags.split(' ').map(function (tag) {",
+      "\t\treturn tag + ':' + isRaw(tag) + ':' + isEscapable(tag) + ':' + describe(tag);",
+      "\t}).join(' ');",
+      '}',
+      'exports.run = run;',
+    ].join('\n'),
+  } }], "import { run } from 'guarded';\nexport function main(): string { return run('Script TITLE div toString'); }\n", ['--compile-package', 'guarded']);
+});
+
+// A local given one module table or another (xmldom picks its entity map by MIME type).
+test('locals reassigned between module tables match JavaScript', async t => {
+  await matchesNode(t, [{ tables: {
+    'package.json': JSON.stringify({ name: 'tables', version: '1.0.0', main: 'index.js', types: 'index.d.ts' }),
+    'index.d.ts': "export function decode(html: boolean, names: string[]): string;",
+    'index.js': [
+      "'use strict';",
+      "var XML = { amp: '&', lt: '<', gt: '>' };",
+      "var HTML = { amp: '&', lt: '<', gt: '>', nbsp: '\\u00a0', copy: '\\u00a9' };",
+      'function lookup(map, names) {',
+      '\tvar out = [];',
+      '\tfor (var i = 0; i < names.length; i++) {',
+      '\t\tvar k = names[i];',
+      "\t\tout.push(Object.prototype.hasOwnProperty.call(map, k) ? map[k] : '?');",
+      '\t}',
+      "\treturn out.join(',');",
+      '}',
+      'function decode(html, names) {',
+      '\tvar table = XML;',
+      '\tif (html) {',
+      '\t\ttable = HTML;',
+      '\t}',
+      '\treturn lookup(table, names);',
+      '}',
+      'exports.decode = decode;',
+    ].join('\n'),
+  } }], "import { decode } from 'tables';\nexport function main(): string { return decode(false, ['amp', 'nbsp', 'lt']) + '|' + decode(true, ['amp', 'nbsp', 'copy', 'x']); }\n", ['--compile-package', 'tables']);
+});
+
 // A property every class sets to its own constant tells the classes apart: comparing it
 // narrows to the matching classes (`item.kind === LEAF` also tests `instanceof`, and a guard
 // function testing it is a type predicate). Calls of function values drop arguments no
@@ -1771,7 +1916,7 @@ test('xmldom DOMParser parses and serializes OOXML parts like Node', async t => 
   write('entry.ts', source);
   const result = compile('--compile-package', '@xmldom/xmldom');
   if (result.status !== 0) {
-    assert.match(result.stderr, /xmldom[\\/]lib[\\/]sax\.js:665:\d+: unsupported result type: .*getMatch: \(args: RegExp\)/u);
+    assert.match(result.stderr, /xmldom[\\/]lib[\\/]dom-parser\.js:228:\d+: an array, dictionary, Map or Set local must own a fresh literal/u);
     return;
   }
   await matchesNode(t, [{ installed: '@xmldom/xmldom' }], source, ['--compile-package', '@xmldom/xmldom']);

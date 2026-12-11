@@ -2256,7 +2256,11 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
     };
     const link = links.reverse().find(candidate => !itself(candidate));
     if (!link) return undefined;
-    const base = expression(link.expression, locals);
+    let base = expression(link.expression, locals);
+    // A `T | null | undefined` base: both empty values end the chain.
+    if (!definedOf(base.type) && nullishOf(base.type)) {
+      base = { type: optionalOf(nullishOf(base.type)), ir: { kind: 'nullish', op: 'flatten', value: base.ir } };
+    }
     plainLinks.add(link);
     try {
       const defined = definedOf(base.type);
@@ -3205,6 +3209,8 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
         // `n || 0`, `s || 'default'`: the right side runs only when the left does not decide.
         return { type: left.type, ir: { kind: 'choose', and: operator === K.AmpersandAmpersandToken, left: left.ir, right: right.ir } };
       }
+      // `a || b` of a pure `a` that is always `undefined` or `null` (a field no one sets): `b`.
+      if (operator === K.BarBarToken && isPure(node.left) && ['undefined', 'unit', 'nullunit'].includes(left.type)) return right;
       // `a || b` of a number, string or boolean that may be `undefined` (any expression, read
       // once), with a right side of that type or optional.
       if (operator === K.BarBarToken && !nullishOf(left.type) && ['f64', 'text', 'bool'].includes(definedOf(left.type) ?? left.type)) {
@@ -4528,8 +4534,45 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
   }
   const runtimeRegexes = new Set();
 
+  // Whether `body` assigns the parameter `symbol` (`x = ...`, `x += ...`, `x++`).
+  function parameterAssigned(body, symbol) {
+    let assigned = false;
+    (function scan(node) {
+      if (ts.isBinaryExpression(node) && ts.isAssignmentOperator(node.operatorToken.kind) && ts.isIdentifier(stripParens(node.left))
+          && checker.getSymbolAtLocation(stripParens(node.left)) === symbol) assigned = true;
+      if ((ts.isPrefixUnaryExpression(node) || ts.isPostfixUnaryExpression(node))
+          && (node.operator === K.PlusPlusToken || node.operator === K.MinusMinusToken) && ts.isIdentifier(stripParens(node.operand))
+          && checker.getSymbolAtLocation(stripParens(node.operand)) === symbol) assigned = true;
+      ts.forEachChild(node, scan);
+    })(body);
+    return assigned;
+  }
+
+  // `c ? /a/ : /b/` (nested): a regular expression chosen among literals (the package lowering
+  // selects a fold by a keyed parameter this way).
+  function isRegexChoice(node) {
+    node = stripAssertions(node);
+    if (!ts.isConditionalExpression(node)) return false;
+    const leaf = branch => isRegexLiteral(stripAssertions(branch)) || isRegexChoice(branch);
+    return leaf(node.whenTrue) && leaf(node.whenFalse);
+  }
+
   function regexOf(node) {
     node = stripAssertions(node);
+    // A choice, given directly or by a const local it initializes.
+    const choiceOf = (choice, fresh) => {
+      choice = stripAssertions(choice);
+      const branch = part => isRegexChoice(part) ? choiceOf(part, fresh) : { ...regexOf(stripAssertions(part)), fresh };
+      return { choice: { condition: choice.condition, yes: branch(choice.whenTrue), no: branch(choice.whenFalse) } };
+    };
+    if (isRegexChoice(node)) return choiceOf(node, true);
+    if (ts.isIdentifier(node)) {
+      const declaration = canonical(checker.getSymbolAtLocation(node))?.valueDeclaration;
+      if (declaration && ts.isVariableDeclaration(declaration) && declaration.initializer
+          && ts.getCombinedNodeFlags(declaration) & ts.NodeFlags.Const && isRegexChoice(declaration.initializer)) {
+        return choiceOf(declaration.initializer, false);
+      }
+    }
     let literal = node;
     let fresh = true;
     let declaration;
@@ -5187,6 +5230,33 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
       ts.forEachChild(node, scan);
     })(currentFunction);
     return !later;
+  }
+
+  // Whether a `let` collection local is only ever given module data (`m = TABLE_A` and later
+  // `m = TABLE_B`), and nothing changes it or a value it holds.
+  function dataReassigned(decl) {
+    const symbol = checker.getSymbolAtLocation(decl.name);
+    const scope = decl.parent.parent.parent;
+    let sound = true;
+    (function scan(node) {
+      if (!sound) return;
+      if (ts.isIdentifier(node) && node !== decl.name && checker.getSymbolAtLocation(node) === symbol) {
+        let site = node;
+        while (ts.isParenthesizedExpression(site.parent) || ts.isNonNullExpression(site.parent)) site = site.parent;
+        const parent = site.parent;
+        if (ts.isBinaryExpression(parent) && parent.left === site && ts.isAssignmentOperator(parent.operatorToken.kind)) {
+          if (parent.operatorToken.kind !== K.EqualsToken || !dataRoot(parent.right)
+              || !ts.isExpressionStatement(parent.parent)) sound = false;
+        } else if ((ts.isPropertyAccessExpression(parent) || ts.isElementAccessExpression(parent)) && parent.expression === site
+            && ts.isDeleteExpression(parent.parent)) {
+          sound = false;
+        } else if (isWriteSite(node, { type: 'void' })) {
+          sound = false;
+        }
+      }
+      ts.forEachChild(node, scan);
+    })(scope);
+    return sound;
   }
 
   function isWriteSite(id, local) {
@@ -6049,6 +6119,41 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
     };
     const call = (op, regex, input, args = []) => ({ kind: 'regexcall', op, regex: regex.id, input, args });
     const receiverRegex = regexOf(target.expression);
+    if (receiverRegex?.choice && (name === 'test' || name === 'exec') && node.arguments.length === 1) {
+      // A choice among literals: its condition decides which program runs. The condition is
+      // evaluated again here, so it may only read bindings that cannot have changed (const
+      // locals, parameters nothing assigns) through operators without effects.
+      const input = text(node.arguments[0]);
+      const lower = regex => {
+        if (!regex.choice) {
+          stateful(regex, name);
+          if (name === 'exec' && (regex.program.global || regex.program.sticky)) fail(node, 'exec on a global or sticky regex literal is unsupported');
+          return call(name, regex, input);
+        }
+        const { condition } = regex.choice;
+        (function stable(part) {
+          if (ts.isIdentifier(part)) {
+            const local = locals.get(checker.getSymbolAtLocation(part));
+            if (!local || local.mutable || local.cell) fail(part, 'a regular expression chosen at run time must be chosen by const locals or unassigned parameters');
+          } else if (!(ts.isStringLiteral(part) || ts.isNumericLiteral(part) || ts.isParenthesizedExpression(part)
+              || ts.isBinaryExpression(part) && [K.EqualsEqualsEqualsToken, K.ExclamationEqualsEqualsToken,
+                K.AmpersandAmpersandToken, K.BarBarToken].includes(part.operatorToken.kind)
+              || ts.isPrefixUnaryExpression(part) && part.operator === K.ExclamationToken)) {
+            fail(part, 'a regular expression chosen at run time must be chosen by comparisons without effects');
+          }
+          if (ts.isBinaryExpression(part)) [part.left, part.right].forEach(stable);
+          else if (ts.isParenthesizedExpression(part) || ts.isPrefixUnaryExpression(part)) stable(part.expression ?? part.operand);
+        })(condition);
+        const test = expression(condition, locals);
+        if (test.type !== 'bool') fail(condition, 'expected a boolean condition');
+        return { kind: 'conditional', test: test.ir, yes: lower(regex.choice.yes), no: lower(regex.choice.no) };
+      };
+      // (The input is evaluated once: only one branch runs.)
+      return name === 'test' ? { type: 'bool', ir: lower(receiverRegex) } : { type: optionalOf('match'), ir: lower(receiverRegex) };
+    }
+    if (receiverRegex?.choice || regexOf(node.arguments[0] ?? node)?.choice) {
+      fail(node, 'a regular expression chosen at run time is supported only as the receiver of test and exec');
+    }
     if (receiverRegex && (name === 'test' || name === 'exec') && node.arguments.length === 1) {
       stateful(receiverRegex, name);
       const input = text(node.arguments[0]);
@@ -6933,8 +7038,8 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
           ...assignMember(stored.left, memberAt(stored.left), '=', read, stored.right, locals),
           { kind: 'let', name: local.name, type: declared, mutable, value: coerce(owned(read, stored.right), declared, decl) }];
       }
-      if (!mutable && ts.isIdentifier(decl.name) && isRegexLiteral(stripAssertions(decl.initializer))
-          && !regexNeedsValue(decl)) {
+      if (!mutable && ts.isIdentifier(decl.name) && (isRegexLiteral(stripAssertions(decl.initializer))
+          && !regexNeedsValue(decl) || isRegexChoice(decl.initializer))) {
         return [];
       }
       const initializer = stripParens(decl.initializer);
@@ -7035,16 +7140,16 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
           locals.set(symbol, aliased);
           return [];
         }
-        if (!mutable && dataRoot(init)) {
-          // Module data never changes, and this local cannot change it either: a copy is
-          // indistinguishable from the shared value.
-          if (!elementOf(expr.type)) fail(decl, 'only arrays read from module data can be bound to a local');
+        if (dataRoot(init) && ts.isIdentifier(decl.name) && (!mutable && elementOf(expr.type) || dataReassigned(decl))) {
+          // Module data never changes, and this local cannot change it either (a `let` is
+          // only given other module data): a copy is indistinguishable from the shared value.
+          if (!elementOf(expr.type) && !dictOf(expr.type)) fail(decl, 'only arrays and dictionaries read from module data can be bound to a local');
           const symbol = checker.getSymbolAtLocation(decl.name);
           if (pushedArrays.has(symbol)) fail(decl, 'an array read from module data cannot change (JavaScript would change the shared data)');
           loopBorrowed.add(symbol);
-          const local = bindLocal(decl.name, { type: expr.type, mutable: false, loopBorrow: true }, locals);
-          return { kind: 'let', name: local.name, type: local.type, mutable: false,
-            value: { kind: 'arrayconcat', type: expr.type, parts: [expr.ir] } };
+          const local = bindLocal(decl.name, { type: expr.type, mutable, loopBorrow: true }, locals);
+          return { kind: 'let', name: local.name, type: local.type, mutable,
+            value: elementOf(expr.type) ? { kind: 'arrayconcat', type: expr.type, parts: [expr.ir] } : expr.ir };
         }
         const copy = !mutable && ts.isIdentifier(decl.name) && recordFieldCopy(init, expr);
         if (copy) {
@@ -9916,6 +10021,18 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
           bindParameterProperty(param, local, locals);
           return { name: local.name, type: local.type };
         });
+        // A parameter the constructor assigns (`options = options || {}`) is copied into a
+        // mutable local of the same name, as in functions.
+        owner.ctor.parameters.forEach((param, index) => {
+          const symbol = ts.isIdentifier(param.name) && checker.getSymbolAtLocation(param.name);
+          const local = symbol && locals.get(symbol);
+          if (!local || !owner.ctor.body || param.modifiers?.length || owner.ctorSignature.defaults[index] || isCell(symbol)
+              || isCollection(local.type) || hasFn(local.type) || !parameterAssigned(owner.ctor.body, symbol)) return;
+          local.mutable = true;
+          delete local.parameter;
+          params[index].name = `__tsr_in_${local.name}`;
+          body.push({ kind: 'let', name: local.name, type: local.type, mutable: true, value: { kind: 'variable', name: params[index].name } });
+        });
       }
       constructLevel(info, args, [], info.node, body, locals);
       if (!ctorState.allocated) allocate(body, info.ctor ?? info.node, true);
@@ -10458,16 +10575,7 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
       // the caller lends (changed in place) is the caller's, so it cannot be assigned.
       const ownedBytes = local?.type === 'typed<u8>' && !local.changes;
       if (!local || isCollection(local.type) && !ownedBytes || hasFn(local.type)) return;
-      let assigned = false;
-      (function scan(node) {
-        if (ts.isBinaryExpression(node) && ts.isAssignmentOperator(node.operatorToken.kind) && ts.isIdentifier(stripParens(node.left))
-            && checker.getSymbolAtLocation(stripParens(node.left)) === symbol) assigned = true;
-        if ((ts.isPrefixUnaryExpression(node) || ts.isPostfixUnaryExpression(node))
-            && (node.operator === K.PlusPlusToken || node.operator === K.MinusMinusToken) && ts.isIdentifier(stripParens(node.operand))
-            && checker.getSymbolAtLocation(stripParens(node.operand)) === symbol) assigned = true;
-        ts.forEachChild(node, scan);
-      })(implementation.body);
-      if (!assigned) return;
+      if (!parameterAssigned(implementation.body, symbol)) return;
       local.mutable = true;
       if (ownedBytes) local.reassignable = true;
       delete local.parameter;

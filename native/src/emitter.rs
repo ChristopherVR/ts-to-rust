@@ -1492,14 +1492,19 @@ impl<'m> Emitter<'m> {
                     return invalid("mutable byte slice bindings are not supported");
                 }
                 self.check_type(*ty, &mut Vec::new())?;
-                if ty.is_collection() && !is_fresh(value) {
+                // Module data never changes: a local holds a copy of it.
+                let data = ty.is_collection() && self.module_data_read(value, scope);
+                if ty.is_collection() && !is_fresh(value) && !data {
                     return invalid(
                         "an array local must own a fresh array; aliasing is unsupported",
                     );
                 }
-                let expr = self
-                    .expression(value, scope)?
-                    .expect(*ty, "local initializer")?;
+                let expr = if data {
+                    self.owned_value(value, scope)?
+                } else {
+                    self.expression(value, scope)?
+                }
+                .expect(*ty, "local initializer")?;
                 self.bind_local(
                     scope,
                     name,
@@ -4052,6 +4057,18 @@ impl<'m> Emitter<'m> {
             return invalid(format!("expected an array, got {}", value.ty));
         }
         Ok(format!("{}.as_slice()", value.rust))
+    }
+
+    /// Whether `expression` reads a module data constant, or a field of one.
+    fn module_data_read(&self, expression: &Expr, scope: &Scopes) -> bool {
+        match expression {
+            Expr::Variable { name } => {
+                scope.get(name).is_none()
+                    && matches!(self.globals.get(name.as_str()), Some(Global::Constant(ty)) if is_data(*ty))
+            }
+            Expr::Field { input, .. } => self.module_data_read(input, scope),
+            _ => false,
+        }
     }
 
     /// A local or a chain of record field reads that can be borrowed without copying.

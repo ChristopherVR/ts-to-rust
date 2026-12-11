@@ -343,6 +343,90 @@ export function check(n: number): number {
   assert.equal(success(run(executable, [])), 'Limit: over 3 false');
 });
 
+// A constructor that assigns its parameters (`options = options || {}`) works on mutable
+// copies of them; the object it was given is still shared with the caller. `a || b` of an
+// `a` that is always undefined is `b`.
+test('constructors assigning their parameters match JavaScript', async t => {
+  const { root, run, write, compile } = workspace(t);
+  write('entry.ts', `
+function twice(x: number): number {
+  return x * 2;
+}
+type Options = { locator?: boolean; name?: string; scale?: undefined };
+export class Parser {
+  locator: boolean;
+  name: string;
+  scale: (x: number) => number;
+  constructor(options?: Options, count?: number) {
+    options = options || {};
+    // A field no caller sets is always undefined: the fallback.
+    this.scale = options.scale || twice;
+    count = (count ?? 0) + 1;
+    if (options.locator === undefined) {
+      options.locator = true;
+    }
+    this.locator = options.locator;
+    this.name = (options.name ?? 'none') + count;
+  }
+}
+export function main(): string {
+  const shared: Options = { name: 'x' };
+  const a = new Parser(shared, 2);
+  return String(new Parser().locator) + ' ' + String(new Parser({ locator: false }).locator) + ' ' + a.name + ' '
+    + String(shared.locator) + ' ' + new Parser().name + ' ' + a.scale(21);
+}
+`);
+  await build({ absWorkingDir: root, entryPoints: ['entry.ts'], outfile: 'bundle.cjs',
+    bundle: true, platform: 'node', format: 'cjs', logLevel: 'silent' });
+  const expected = require(join(root, 'bundle.cjs')).main();
+  success(compile());
+  write('main.rs', [
+    'mod generated;',
+    'fn main() {',
+    '    println!("{}", String::from_utf16(&generated::main().unwrap()).unwrap());',
+    '}',
+  ].join('\n'));
+  const executable = join(root, process.platform === 'win32' ? 'main.exe' : 'main');
+  success(run('clippy-driver', ['--edition=2024', '-Dwarnings', 'main.rs', '-o', executable]));
+  assert.equal(success(run(executable, [])), expected);
+});
+
+// `a?.b` of a class value that may be `null` or `undefined`: both end the chain.
+test('optional chains on values that may be null or undefined match JavaScript', async t => {
+  const { root, run, write, compile } = workspace(t);
+  write('entry.ts', `
+export class Item {
+  name: string;
+  next: Item | null | undefined;
+  constructor(name: string, next: Item | null | undefined) {
+    this.name = name;
+    this.next = next;
+  }
+}
+function describe(item: Item): string {
+  return String(item.next?.name) + ':' + String(item.next?.next?.name);
+}
+export function main(): string {
+  const tail = new Item('tail', null);
+  return [describe(new Item('a', undefined)), describe(tail), describe(new Item('b', tail)),
+    describe(new Item('c', new Item('d', new Item('e', undefined))))].join(' ');
+}
+`);
+  await build({ absWorkingDir: root, entryPoints: ['entry.ts'], outfile: 'bundle.cjs',
+    bundle: true, platform: 'node', format: 'cjs', logLevel: 'silent' });
+  const expected = require(join(root, 'bundle.cjs')).main();
+  success(compile());
+  write('main.rs', [
+    'mod generated;',
+    'fn main() {',
+    '    println!("{}", String::from_utf16(&generated::main()).unwrap());',
+    '}',
+  ].join('\n'));
+  const executable = join(root, process.platform === 'win32' ? 'main.exe' : 'main');
+  success(run('clippy-driver', ['--edition=2024', '-Dwarnings', 'main.rs', '-o', executable]));
+  assert.equal(success(run(executable, [])), expected);
+});
+
 test('classes fail closed where Rust would differ from JavaScript', t => {
   const { write, compile } = workspace(t);
   const counter = 'class Counter { items: number[] = []; count = 0; add(n: number): void { this.items.push(n); } }\n';

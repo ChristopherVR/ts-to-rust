@@ -259,13 +259,30 @@ Class discriminants and calls (the DOM's `nodeType`):
   order). An argument that may be `undefined` throws JavaScript's TypeError (catchable); an
   update of an entry (`d[k]++`, `d[k] += x`) and `k in d` fail closed.
 
-The lowered `sax.js` now type-checks. The first remaining blocker is in the Rust lane: the
-`parseUtils` record of closures, whose `getMatch(args)` takes the grammar's regular expressions
-(`p.getMatch(g.Comment)`) as a parameter, a `RegExp` value. After it come the grammar's `reg`
-reading `arguments` (`Array.prototype.slice.call(arguments)`; its `this` lowers, see
-[Step 4](#step-4-lowering)) for the calls that do not fold, the `parseHtmlSpecialContent`
-raw-text `closeTag` regular expression built at run time from a tag name and `console.error`
-in the default error reporter.
+- A parameter whose every argument is a regular expression constant (`p.getMatch(g.Comment)`,
+  through the `parseUtils` record of closures) and that its function reads only inside folds
+  selecting by it is passed as a key, the constant's `/source/flags` text: the folds compare the
+  key, and the regular expressions stay compiled at compile time. Nothing else can observe the
+  object, as the folds read only its immutable source and flags. A parameter that also receives
+  a value not known at compile time stays a `RegExp`, which fails closed for now. In the Rust
+  lane, a const local holding a choice among regular expression literals (`k === "/a/" ? /a/ :
+  /b/`) is the receiver of `test` and `exec`, which run the chosen program; the choice may only
+  compare const locals and unassigned parameters.
+
+- A dictionary read right after an own-key test of the same names, `hasOwn(d, k) && d[k]` or
+  `hasOwn(d, k) ? d[k] : x` (xmldom's raw-text element tests), is present: nothing runs
+  between the test and the read.
+- A constructor that assigns a parameter (`options = options || {}` in `DOMParser`) works on
+  a mutable copy of it, as functions do; and `a || b` of an `a` that is always `undefined` (an
+  option no caller passes, `options.assign || conventions.assign`) is `b`.
+
+The first remaining blocker is in `DOMParser.prototype.parseFromString` (`dom-parser.js:228`):
+the local `entityMap`, which holds the module's entity tables (`entities.XML_ENTITIES`, then
+`entities.HTML_ENTITIES` for HTML). After it come the grammar's `reg` reading `arguments`
+(`Array.prototype.slice.call(arguments)`; its `this` lowers, see [Step 4](#step-4-lowering))
+for calls that do not fold, the `parseHtmlSpecialContent` raw-text `closeTag` regular
+expression built at run time from a tag name and `console.error` in the default error
+reporter.
 
 ## Constructs added for xmldom
 

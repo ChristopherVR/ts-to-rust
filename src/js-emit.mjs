@@ -298,18 +298,73 @@ export function emitPackage(model, types, rootNames, { errors, memberNames, extr
     if (!results.every(({ fresh }) => fresh)) return { error: 'the value exists at load time' };
     if (results.length === 1) return { text: regexText(results[0].value), dependsOn: results.dependsOn };
     // Selected by the parameter's source and flags (all the evaluation read of it).
-    const { name } = results[0].when;
+    const { name, parameter } = results[0].when;
     const arms = [];
     for (const { value, when } of results) {
       if (!(when.value instanceof RegExp)) return { error: `parameter ${name} holds a value other than a regular expression` };
-      const test = `${name}.source === ${JSON.stringify(when.value.source)} && ${name}.flags === ${JSON.stringify(when.value.flags)}`;
-      const existing = arms.find(arm => arm.test === test);
+      const key = regexText(when.value);
+      const existing = arms.find(arm => arm.key === key);
       if (existing && existing.text !== regexText(value)) return { error: `the result depends on more than ${name}'s source and flags` };
-      if (!existing) arms.push({ test, text: regexText(value) });
+      if (!existing) arms.push({ key, source: when.value.source, flags: when.value.flags, text: regexText(value) });
     }
-    const last = arms.pop();
-    return { text: '(' + arms.map(arm => `${arm.test} ? ${arm.text} : `).join('') + last.text + ')', dependsOn: results.dependsOn };
+    return { select: { parameter, name, arms }, dependsOn: results.dependsOn };
   }
+  // The text of a fold: a literal, or a selection over the parameter's value (its key when the
+  // parameter is keyed, see keyedParameters; otherwise its source and flags).
+  function foldText(fold) {
+    if (!fold.select) return fold.text;
+    const { parameter, name, arms } = fold.select;
+    const keyed = keyedParameters().has(parameter);
+    const test = arm => keyed ? `${name} === ${JSON.stringify(arm.key)}`
+      : `${name}.source === ${JSON.stringify(arm.source)} && ${name}.flags === ${JSON.stringify(arm.flags)}`;
+    return '(' + arms.slice(0, -1).map(arm => `${test(arm)} ? ${arm.text} : `).join('') + arms.at(-1).text + ')';
+  }
+  // A parameter whose every argument is a regular expression constant (`p.getMatch(g.Comment)`)
+  // and that its function reads only inside folds selecting by it is lowered as a key: the
+  // constant's `/source/flags` text, which each call passes instead. Nothing else can observe
+  // the object (the folds read only its immutable source and flags), and the argument
+  // expressions fold, so leaving them out has no effect. The regular expressions stay compiled
+  // at compile time. Other parameters holding regular expressions stay `RegExp` values.
+  let keyedCache;
+  function keyedParameters() {
+    if (keyedCache) return keyedCache;
+    keyedCache = new Map();
+    if (!foldsReady) settleFolds();
+    const foldsOf = new Map();
+    for (const [node, fold] of folds) {
+      if (fold.error || !fold.select) continue;
+      if (!foldsOf.has(fold.select.parameter)) foldsOf.set(fold.select.parameter, []);
+      foldsOf.get(fold.select.parameter).push(node);
+    }
+    for (const [parameter, nodes] of foldsOf) {
+      if (!parameter || !ts.isParameter(parameter) || !ts.isIdentifier(parameter.name) || parameter.initializer || parameter.dotDotDotToken) continue;
+      const symbol = checker.getSymbolAtLocation(parameter.name);
+      let inside = true;
+      (function visit(node) {
+        if (!inside) return;
+        if (ts.isIdentifier(node) && node !== parameter.name && checker.getSymbolAtLocation(node) === symbol
+            && !nodes.some(fold => fold.pos <= node.pos && node.end <= fold.end)) inside = false;
+        ts.forEachChild(node, visit);
+      })(parameter.parent);
+      const sources = inside && types.argumentsOf(parameter);
+      if (!sources || sources.includes('missing')) continue;
+      const keys = new Map();
+      for (const source of sources) {
+        const values = foldValues(source);
+        if (values.error || values.length !== 1 || !(values[0].value instanceof RegExp)) break;
+        if (types.argumentTargets(source).some(other => other !== parameter)) break;
+        keys.set(source, regexText(values[0].value));
+      }
+      if (keys.size !== sources.length) continue;
+      keyedCache.set(parameter, keys);
+      types.keyParameter(parameter);
+    }
+    return keyedCache;
+  }
+  const keyedArgument = node => {
+    for (const keys of keyedParameters().values()) if (keys.has(node)) return keys.get(node);
+    return undefined;
+  };
   const exportNodes = new Set([...model.modules.values()].flatMap(module => [...module.exports.values()].map(exported => exported.node)));
   const entry = model.modules.get(model.pkg.entry);
 
@@ -593,6 +648,8 @@ export function emitPackage(model, types, rootNames, { errors, memberNames, extr
   }
 
   const files = new Map();
+  // Settled before any type is written: a keyed parameter is typed `string`.
+  keyedParameters();
   for (const module of model.modules.values()) files.set(module.file, emitModule(module));
   // A shared collection kind is a handle: a class holding the array or dictionary, declared by
   // the module that creates its values.
@@ -1437,8 +1494,16 @@ export function emitPackage(model, types, rootNames, { errors, memberNames, extr
       // A regular expression built at run time from values known at compile time: a literal.
       if (regexBuilder(node)) {
         const folded = foldRegex(node);
-        if (folded.text) {
-          edits.push({ pos: node.getStart(source), end: node.end, text: folded.text });
+        if (!folded.error) {
+          edits.push({ pos: node.getStart(source), end: node.end, text: foldText(folded) });
+          return;
+        }
+      }
+      // An argument of a keyed parameter: the key of its constant.
+      if (ts.isExpression(node) && ts.isCallExpression(node.parent) && node.parent.arguments.includes(node)) {
+        const key = keyedArgument(node);
+        if (key !== undefined) {
+          edits.push({ pos: node.getStart(source), end: node.end, text: JSON.stringify(key) });
           return;
         }
       }

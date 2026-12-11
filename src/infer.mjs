@@ -289,7 +289,15 @@ export function inferTypes(model, { seeds, imported, recordClasses = new Map(), 
   // `s` is a variant suffix: '' for the shared (monomorphic) copy of a function, '@N' for the
   // copy specialized for one call string (see Specialization below).
   const symbolSlot = (symbol, node, s = '') => slot('sym:' + nodeId(symbol.valueDeclaration ?? node) + s, symbol.name);
-  const paramSlot = (parameter, s = '') => slot('sym:' + nodeId(parameter) + s, ts.isIdentifier(parameter.name) ? parameter.name.text : '?');
+  const slotParameter = new Map();
+  const paramSlot = (parameter, s = '') => {
+    const id = slot('sym:' + nodeId(parameter) + s, ts.isIdentifier(parameter.name) ? parameter.name.text : '?');
+    slotParameter.set(id, parameter);
+    return id;
+  };
+  // Parameters lowered as the key of the constant regular expression each call passes (see
+  // js-emit's keyedParameters): typed `string`.
+  const keyedParameters = new Set();
   const returnSlot = (fn, s = '') => slot('ret:' + nodeId(fn) + s, 'result');
   const elementSlot = (node, s = '') => slot('elem:' + nodeId(node) + s, 'element');
   // Where the values of parameters come from: [slot, argument node] for call arguments,
@@ -2255,6 +2263,20 @@ export function inferTypes(model, { seeds, imported, recordClasses = new Map(), 
     const object = strip(node.expression);
     const key = strip(node.argumentExpression);
     if (!ts.isIdentifier(object) || !ts.isIdentifier(key)) return false;
+    const tests = condition => {
+      const tested = ownKeyTest(strip(condition));
+      return Boolean(tested) && ts.isIdentifier(strip(tested[0])) && ts.isIdentifier(strip(tested[1]))
+        && checker.getSymbolAtLocation(strip(tested[0])) === checker.getSymbolAtLocation(object)
+        && checker.getSymbolAtLocation(strip(tested[1])) === checker.getSymbolAtLocation(key);
+    };
+    // `hasOwn(d, k) && d[k]` and `hasOwn(d, k) ? d[k] : x`: nothing runs between the test and
+    // the read.
+    let operand = node;
+    while (ts.isParenthesizedExpression(operand.parent)) operand = operand.parent;
+    const around = operand.parent;
+    if (ts.isBinaryExpression(around) && around.operatorToken.kind === K.AmpersandAmpersandToken && around.right === operand
+        && tests(around.left)) return true;
+    if (ts.isConditionalExpression(around) && around.whenTrue === operand && tests(around.condition)) return true;
     let statement = node;
     for (let parent = node.parent; ; parent = parent.parent) {
       if (ts.isParenthesizedExpression(parent)) { statement = parent; continue; }
@@ -3698,7 +3720,7 @@ export function inferTypes(model, { seeds, imported, recordClasses = new Map(), 
         if (ts.isMethodDeclaration(fn) || usesThis(fn)) return { error: 'function value using `this`' };
         const params = fn.parameters.map(parameter => {
           if (!ts.isIdentifier(parameter.name) || parameter.dotDotDotToken) throw new SlotError('function value with a pattern or rest parameter');
-          const type = part(paramSlot(parameter, s), 'function parameter');
+          const type = keyedParameters.has(parameter) ? 'string' : part(paramSlot(parameter, s), 'function parameter');
           return `${parameter.name.text}: ${type}`;
         });
         const result = find(returnSlot(fn, s)) === id ? { error: 'recursive' } : typeOfSlot(returnSlot(fn, s), classRef, stack);
@@ -3769,7 +3791,15 @@ export function inferTypes(model, { seeds, imported, recordClasses = new Map(), 
     // The class an object literal is an instance of (see recordAsClass), or undefined.
     recordClass: node => recordClasses.get(node),
     // `s`: the variant suffix of the copy being lowered ('' for the shared copy).
-    parameter: (parameter, classRef, s = '') => resultFor(paramSlot(parameter, s), classRef),
+    parameter: (parameter, classRef, s = '') => keyedParameters.has(parameter) ? { text: 'string' }
+      : resultFor(paramSlot(parameter, s), classRef),
+    // The parameters an argument node flows into (in any copy).
+    argumentTargets: node => [...new Set(argumentSources.filter(([, source]) => source === node)
+      .map(([id]) => slotParameter.get(id)).filter(Boolean))],
+    keyParameter: parameter => {
+      keyedParameters.add(parameter);
+      typeCache.clear();
+    },
     variable: (declaration, classRef, s = '') => resultFor(symbolSlot(checker.getSymbolAtLocation(declaration.name), declaration, s), classRef),
     // Whether a local's `false` values lower to `null` (see falseAsNull).
     falseIsNull: (declaration, s = '') => falseAsNull.has(find(symbolSlot(checker.getSymbolAtLocation(declaration.name), declaration, s))),
