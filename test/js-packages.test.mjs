@@ -1443,6 +1443,35 @@ export function main(): string {
 `, ['--compile-package', 'stamp']);
 });
 
+// zip's file comments: `com && strToU8(com)` is `'' | Uint8Array` (or undefined), stored in a
+// merged record and read back as a length.
+test('comment bytes in the style of fflate zip match JavaScript', async t => {
+  await matchesNode(t, [{ notes: {
+    'package.json': JSON.stringify({ name: 'notes', version: '1.0.0', main: 'index.js', types: 'index.d.ts' }),
+    'index.d.ts': [
+      'export interface NoteOptions { comment?: string; level?: number; }',
+      'export declare function note(name: string, opts: NoteOptions): string;',
+    ].join('\n') + '\n',
+    'index.js': [
+      "'use strict';",
+      "var enc = function (s) { var o = new Uint8Array(s.length); for (var i = 0; i < s.length; ++i) o[i] = s.charCodeAt(i); return o; };",
+      "function note(name, p) {",
+      "\tvar f = enc(name), s = f.length;",
+      "\tvar com = p.comment, m = com && enc(com), ms = m && m.length;",
+      "\tvar r = { f: f, m: m, u: s != name.length || (m && (com.length != ms)) };",
+      "\tvar tot = 22 + s + (ms || 0);",
+      "\treturn tot + ':' + (r.m ? r.m.length : 0) + ':' + r.u;",
+      "}",
+      "exports.note = note;",
+    ].join('\n'),
+  } }], `
+import { note } from 'notes';
+export function main(): string {
+  return [note('a.txt', {}), note('b', { comment: '' }), note('c', { comment: 'hi', level: 1 })].join(' ');
+}
+`, ['--compile-package', 'notes']);
+});
+
 test('typed array code in the style of fflate matches JavaScript', async t => {
   await matchesNode(t, [{ bits: {
     'package.json': JSON.stringify({ name: 'bits', version: '1.0.0', main: 'index.js', types: 'index.d.ts' }),

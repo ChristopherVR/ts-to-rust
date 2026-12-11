@@ -58,6 +58,10 @@ A union may also have one array member (`string | readonly string[]`, `number | 
 A union may instead have one class member (`LiteElement | string`, also optional, also as array elements): a generic Rust enum (`StringOrObject<T>`) holding the object's handle. `typeof` (`"object"`), `instanceof` (of a pure operand) and narrowing tell the members apart; `===` compares a held object by identity and a primitive by value, as JavaScript does. The collector traces the objects such unions hold. `String()`, template literals and `+` of such a union fail at conversion (JavaScript would call the object's `toString`).
 - An array literal (also `[]`) where such a union is expected is its array member.
 
+The object member may also be a numeric typed array (`'' | Uint8Array`, `string | Uint8Array`, also optional), held as its owned elements in the same enum: `typeof` is `"object"` for it, `Array.isArray` is `false`, and a narrowed read (`m ? m.length : 0`, also of a record field) reads the bytes.
+
+Where TypeScript types `a && b` or `a || b` of a pure `a` as such a union (`com && strToU8(com)` is `'' | Uint8Array | undefined`; `s != n || (m && c)`), the falsy `a` (or the truthy one) is kept as it is: `''`, `0`, `false` and `undefined` stay distinct. A union value also flows into a union with more members.
+
 A union may instead have a `Date` member with primitives (`Date | string | number`, also optional), an enum whose `Date` variant is the shared Date handle:
 
 - `typeof` is `"object"` for the Date; truthiness is true for it.

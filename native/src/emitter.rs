@@ -4977,7 +4977,7 @@ impl<'m> Emitter<'m> {
                 op: crate::ir::UnionOp::Get,
                 value,
                 ty,
-            } if ty.element().is_some() => {
+            } if ty.union_object_element().is_some() => {
                 let Some((place, union)) = self.place(value, scope)? else {
                     return Ok(None);
                 };
@@ -5112,7 +5112,11 @@ impl<'m> Emitter<'m> {
         let union = union_path(union);
         let take = |text: &str, member: Scalar| match (borrowed, member) {
             (true, Scalar::Text) => format!("{text}.clone()"),
-            (true, _) if member.element().is_some() || member.is_class() || member == Scalar::date() => {
+            (true, _)
+                if member.union_object_element().is_some()
+                    || member.is_class()
+                    || member == Scalar::date() =>
+            {
                 format!("{text}.clone()")
             }
             (true, _) => format!("*{text}"),

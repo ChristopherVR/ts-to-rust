@@ -95,3 +95,27 @@ export function main(): string {
 }
 `, ['main']);
 });
+
+// A union of a string and a typed array (`'' | Uint8Array`, from `com && strToU8(com)`): `&&`
+// keeps the falsy left value as it is, `typeof` is "object" and `Array.isArray` false for the
+// bytes, and a union widens into a larger one.
+test('unions of a string and a typed array match JavaScript', async t => {
+  await compareStrings(t, `
+function enc(s: string): Uint8Array {
+  const out = new Uint8Array(s.length);
+  for (let i = 0; i < s.length; i++) out[i] = s.charCodeAt(i) & 255;
+  return out;
+}
+function header(com: string | undefined): string {
+  const m = com && enc(com);
+  const ms = m && m.length;
+  const u = com !== undefined && m && (com.length != ms);
+  const tot = 10 + (ms || 0);
+  const col = m && m.length;
+  return [String(tot), String(u), String(col ? 1 : 0), typeof m, String(Array.isArray(m)), String(m ? m.length : -1)].join(':');
+}
+export function main(): string {
+  return [header(undefined), header(''), header('ab'), header('xyz')].join(' ');
+}
+`, ['main']);
+});

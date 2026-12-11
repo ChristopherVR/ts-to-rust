@@ -23,7 +23,9 @@ const K = ts.SyntaxKind;
 const F = ts.TypeFlags;
 // `false` is the boolean known to be false (the falsy side of `test && value`); a slot holding
 // both is `boolean`.
-const PRIMITIVES = ['number', 'string', 'boolean', 'false'];
+// `false` and `''` are the falsy values of booleans and strings that `a && b` keeps as they are.
+const PRIMITIVES = ['number', 'string', 'boolean', 'false', "''"];
+const textFact = fact => fact === 'string' || fact === "''";
 // Built-in objects that are values of their declared library type (`lib:Uint8Array`): typed
 // arrays and text codecs. Their members' results come from the library declarations.
 const LIBRARY_OBJECTS = new Set([...TYPED_ARRAY_NAMES, 'TextEncoder', 'TextDecoder', 'Date']);
@@ -180,8 +182,9 @@ export function inferTypes(model, { seeds, imported, recordClasses = new Map(), 
     if (!absentOnly && list.includes('undefined')) storesUndefined.add(target);
     for (let fact of list) {
       fact = canonicalFact(fact);
-      if (set.has(fact) || fact === 'false' && set.has('boolean')) continue;
+      if (set.has(fact) || fact === 'false' && set.has('boolean') || fact === "''" && set.has('string')) continue;
       if (fact === 'boolean') set.delete('false');
+      if (fact === 'string') set.delete("''");
       // A slot holds one array type and one record type: two flowing arrays share their
       // elements, two flowing records share their fields.
       // A slot holds one function type: two flowing functions share parameters and result. The
@@ -410,6 +413,7 @@ export function inferTypes(model, { seeds, imported, recordClasses = new Map(), 
     // copy; a load-time constant table is its own kind, so two tables never merge their values.
     if (fact.startsWith('fn:') || fact.startsWith('module:')) return fact;
     if (fact === 'false') return 'boolean';
+    if (fact === "''") return 'string';
     if (fact.startsWith('record:')) {
       const root = find(Number(fact.slice(7)));
       if ([...constantRecords].some(id => find(id) === root)) return 'record:' + root;
@@ -1417,7 +1421,7 @@ export function inferTypes(model, { seeds, imported, recordClasses = new Map(), 
     return found;
   }
   const TYPEOF = {
-    number: fact => fact === 'number', string: fact => fact === 'string', boolean: fact => fact === 'boolean' || fact === 'false',
+    number: fact => fact === 'number', string: textFact, boolean: fact => fact === 'boolean' || fact === 'false',
     undefined: fact => fact === 'undefined', bigint: () => false, symbol: fact => fact === 'symbol',
     function: fact => /^(fn|ctor|method):/u.test(fact),
     object: fact => fact === 'null' || fact === 'regexp' || fact === 'match' || /^(class|array|record|lib):/u.test(fact),
@@ -1941,7 +1945,7 @@ export function inferTypes(model, { seeds, imported, recordClasses = new Map(), 
       return narrowBy(condition.operand, !truth, ref, list);
     }
     if (sameRef(refOf(condition), ref)) {
-      return truth ? list.filter(fact => !isEmpty(fact) && fact !== 'false') : list.filter(fact => !truthyOnly(fact));
+      return truth ? list.filter(fact => !isEmpty(fact) && fact !== 'false' && fact !== "''") : list.filter(fact => !truthyOnly(fact));
     }
     if (ts.isCallExpression(condition)) return narrowByCall(condition, truth, ref, list);
     if (!ts.isBinaryExpression(condition)) return list;
@@ -2487,7 +2491,7 @@ export function inferTypes(model, { seeds, imported, recordClasses = new Map(), 
         if (classesOf(object).length && index.every(fact => fact === 'number')) {
           return classesOf(object).flatMap(info => model.inBounds(node) ? read(indexSlot(info)) : [...read(indexSlot(info)), 'undefined']);
         }
-        if (object.includes('string')) return ['string', 'undefined'];
+        if (object.some(textFact)) return ['string', 'undefined'];
         // A match: its captures (index 0, the whole match, is always a string; a group may not
         // take part).
         if (object.includes('match') && index.every(fact => fact === 'number')) {
@@ -2537,7 +2541,7 @@ export function inferTypes(model, { seeds, imported, recordClasses = new Map(), 
         return [...truthyFacts(node.left, typeOf(node.left, context), context), ...truthyFacts(node.right, typeOf(node.right, context), context)];
       }
     }
-    return facts.filter(fact => !isEmpty(fact));
+    return facts.filter(fact => !isEmpty(fact) && fact !== "''");
   }
 
   function binary(node, context) {
@@ -2556,7 +2560,7 @@ export function inferTypes(model, { seeds, imported, recordClasses = new Map(), 
       const left = typeOf(node.left, context);
       const right = typeOf(node.right, context);
       let value = ['number'];
-      if (operator === K.PlusEqualsToken && (left.includes('string') || right.includes('string'))) value = ['string'];
+      if (operator === K.PlusEqualsToken && (left.some(textFact) || right.some(textFact))) value = ['string'];
       // An element read outside a typed array is `undefined`, which the operator makes NaN.
       if (operator !== K.EqualsToken && !value.includes('string') && isUnchecked(node.right, context)
           && !right.every(fact => fact === 'boolean' || fact === 'false' || fact === 'lib:Date')
@@ -2601,7 +2605,7 @@ export function inferTypes(model, { seeds, imported, recordClasses = new Map(), 
     if (operator === K.InstanceOfKeyword) observe(left);
     switch (operator) {
       case K.PlusToken:
-        if (left.includes('string') || right.includes('string')) return ['string'];
+        if (left.some(textFact) || right.some(textFact)) return ['string'];
         if (left.length && right.length && left.every(f => f === 'number') && right.every(f => f === 'number')) return ['number'];
         return left.length && right.length ? ['number'] : [];
       case K.MinusToken: case K.AsteriskToken: case K.SlashToken: case K.PercentToken: case K.AsteriskAsteriskToken:
@@ -2626,7 +2630,7 @@ export function inferTypes(model, { seeds, imported, recordClasses = new Map(), 
           const empty = new Set(left.filter(isEmpty));
           emptyAnds.set(nodeId(node) + sfx(node, context), empty.size === 2 ? 'both' : [...empty][0] ?? 'none');
         }
-        return right.length ? [...right, ...left.filter(f => isEmpty(f) || PRIMITIVES.includes(f)).map(f => f === 'boolean' ? 'false' : f)] : [];
+        return right.length ? [...right, ...left.filter(f => isEmpty(f) || PRIMITIVES.includes(f)).map(f => f === 'boolean' ? 'false' : f === 'string' ? "''" : f)] : [];
       // `a || b` is a truthy `a` or `b`.
       // `a || b` is a truthy `a` or `b`; `b` is never evaluated when `a` is always truthy.
       case K.BarBarToken: {
@@ -2657,7 +2661,7 @@ export function inferTypes(model, { seeds, imported, recordClasses = new Map(), 
       case K.CommaToken: return right;
       case K.EqualsEqualsEqualsToken: case K.ExclamationEqualsEqualsToken: {
         // Strict equality of pure operands whose values never share a type is constant.
-        const kind = fact => fact === 'false' ? 'boolean' : fact === 'null' || fact === 'undefined' || PRIMITIVES.includes(fact) || fact === 'symbol' ? fact
+        const kind = fact => fact === 'false' ? 'boolean' : fact === "''" ? 'string' : fact === 'null' || fact === 'undefined' || PRIMITIVES.includes(fact) || fact === 'symbol' ? fact
           : /^(fn|ctor|method):/u.test(fact) ? 'function' : 'object';
         const a = new Set(left.map(kind));
         if (left.length && right.length && pureCondition(node.left) && pureCondition(node.right)
@@ -2759,7 +2763,7 @@ export function inferTypes(model, { seeds, imported, recordClasses = new Map(), 
     return object >= 0 && key >= 0 && object !== key ? [call.arguments[object], call.arguments[key]] : undefined;
   }
   function dictionaryKey(node, index, context) {
-    if (!index.length || !index.every(fact => fact === 'string' || isEmpty(fact))) return false;
+    if (!index.length || !index.every(fact => textFact(fact) || isEmpty(fact))) return false;
     if (index.some(isEmpty)) convertedKeys.add(nodeId(node) + sfx(node, context));
     return true;
   }
@@ -3028,12 +3032,12 @@ export function inferTypes(model, { seeds, imported, recordClasses = new Map(), 
       matched = true;
       result.push(...libraryMember(receiver, key));
     }
-    if (key === 'length' && (receiver.includes('string') || arrayElement(receiver, true) !== undefined)) return ['number'];
+    if (key === 'length' && (receiver.some(textFact) || arrayElement(receiver, true) !== undefined)) return ['number'];
     if (receiver.includes('match') && !matched) {
       if (key === 'index' || key === 'length') return ['number'];
       if (key === 'input') return ['string'];
     }
-    if (receiver.includes('string') && !matched) return builtinResult(stringType(), key);
+    if (receiver.some(textFact) && !matched) return builtinResult(stringType(), key);
     if (!matched) {
       const facts = checkerFacts(node);
       if (!facts.length && receiver.length === 0) note(node, `property ${key} of an untyped value`);
@@ -3218,7 +3222,7 @@ export function inferTypes(model, { seeds, imported, recordClasses = new Map(), 
         node.arguments.forEach((argument, index) => collectionUse(argument, argumentFacts[index], context));
         return libraryMember(receiver, key);
       }
-      if (receiver.includes('string')) {
+      if (receiver.some(textFact)) {
         const argumentFacts = node.arguments.map(argument => typeOf(argument, context));
         // `s.replace(pattern, fn)`: `fn` is called with the matched text (a callback declaring
         // more parameters would see the groups, offset and input).
@@ -4386,9 +4390,13 @@ export function inferTypes(model, { seeds, imported, recordClasses = new Map(), 
     if (kinds.has('method')) return { error: 'method value' };
     if (kinds.has('ctor')) return { error: 'constructor function value' };
     // Numbers, strings and booleans together are a primitive union (`number | string`).
-    // Also with a Date (`Date | string | number`, a declared option).
-    if (rest.length > 1 && rest.every(fact => PRIMITIVES.includes(fact) || fact === 'lib:Date')) {
-      const union = [...(has('lib:Date') ? ['Date'] : []), ...PRIMITIVES.filter(has)].join(' | ');
+    // Also with a Date (`Date | string | number`, a declared option), or with one typed array
+    // (`com && strToU8(com)`: `string | Uint8Array`).
+    const typedFacts = [...new Set(rest.filter(fact => TYPED_ARRAY_NAMES.includes(fact.slice(4)) && fact.startsWith('lib:')))];
+    if (rest.length > 1 && typedFacts.length <= 1 && rest.some(fact => PRIMITIVES.includes(fact))
+        && rest.every(fact => PRIMITIVES.includes(fact) || fact === 'lib:Date' || typedFacts.includes(fact))
+        && !(typedFacts.length && has('lib:Date'))) {
+      const union = [...(has('lib:Date') ? ['Date'] : []), ...typedFacts.map(fact => fact.slice(4)), ...PRIMITIVES.filter(has)].join(' | ');
       if (both) return { text: union + ' | null | undefined', nullable: 'both' };
       return { text: empty.length ? `${union} | ${empty[0]}` : union, nullable: empty[0] };
     }

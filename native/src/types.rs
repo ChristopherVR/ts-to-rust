@@ -453,7 +453,7 @@ impl Scalar {
         let arrays: Vec<Self> = members
             .iter()
             .copied()
-            .filter(|member| member.element().is_some() || member.is_class())
+            .filter(|member| member.union_object_element().is_some() || member.is_class())
             .collect();
         let date = Self::date();
         let mut ordered: Vec<Self> = [Self::F64, Self::Bool, Self::Text, date]
@@ -467,6 +467,7 @@ impl Scalar {
             && !(members.contains(&date) && !arrays.is_empty())
             && arrays.iter().all(|array| {
                 array.is_class()
+                    || array.typed().is_some()
                     || array.element().is_some_and(|element| {
                         !matches!(element.def(), Def::Fn(..) | Def::Func(..))
                     })
@@ -483,7 +484,19 @@ impl Scalar {
     pub(crate) fn union_array(self) -> Option<Self> {
         self.union_members()?
             .into_iter()
-            .find(|member| member.element().is_some())
+            .find(|member| member.union_object_element().is_some())
+    }
+
+    /// The element type of a union's object member: an array's element, or a numeric typed
+    /// array's (`Uint8Array` is held as the `Vec<u8>` of the enum's array variant).
+    pub(crate) fn union_object_element(self) -> Option<String> {
+        if let Some(element) = self.element() {
+            return Some(element.to_string());
+        }
+        match self.typed() {
+            Some(Typed::View) | None => None,
+            Some(kind) => Some(kind.rust().to_owned()),
+        }
     }
 
     /// The members of a primitive union.
@@ -514,7 +527,7 @@ impl Scalar {
             Self::Bool => Some("Boolean"),
             Self::Text => Some("String"),
             _ if member == Self::date() => Some("Date"),
-            _ if member.element().is_some() => Some("Array"),
+            _ if member.union_object_element().is_some() => Some("Array"),
             _ if member.is_class() => Some("Object"),
             _ => None,
         }
@@ -1111,10 +1124,10 @@ impl fmt::Display for Scalar {
                     .collect();
                 write!(f, "self::__tsr_union::{}", names.join("Or"))?;
                 match members.last() {
-                    // The array member's element type is the enum's type parameter, as is the
-                    // handle type of an object member.
-                    Some(last) if last.element().is_some() => {
-                        write!(f, "<{}>", last.element().expect("an array"))
+                    // The array member's element type (or a typed array's) is the enum's type
+                    // parameter, as is the handle type of an object member.
+                    Some(last) if last.union_object_element().is_some() => {
+                        write!(f, "<{}>", last.union_object_element().expect("an array"))
                     }
                     Some(last) if last.is_class() => write!(f, "<{last}>"),
                     _ => Ok(()),

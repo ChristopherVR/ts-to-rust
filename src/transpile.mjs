@@ -53,8 +53,9 @@ const definedOf = type => type === 'optionalnumber' ? 'f64' : type === 'optional
 const nullishOf = type => /^nullish<(.*)>$/u.exec(type ?? '')?.[1];
 const recordOf = type => /^record<(.*)>$/u.exec(type ?? '')?.[1];
 // `union<f64;text>`: a union of `f64`, `bool`, `text` and `date`, or of the primitives and at
-// most one array type (`union<text;array<text>>`, last) or one class handle type
-// (`union<text;class<Element>>`, last), with two or more members (a Rust enum).
+// most one array or numeric typed array type (`union<text;array<text>>`, `union<text;typed<u8>>`,
+// last) or one class handle type (`union<text;class<Element>>`, last), with two or more members
+// (a Rust enum).
 const UNION_ORDER = ['f64', 'bool', 'text', 'date'];
 // Split a type list at its top-level `;`.
 function splitTypes(inner) {
@@ -75,7 +76,7 @@ function splitTypes(inner) {
 const unionOf = type => {
   if (!type?.startsWith('union<') || !type.endsWith('>')) return undefined;
   const members = splitTypes(type.slice(6, -1));
-  const arrays = members.filter(member => /^(array|class)<.*>$/u.test(member));
+  const arrays = members.filter(member => /^(array|class)<.*>$|^typed<(u8|i8|u16|i16|u32|i32)>$/u.test(member));
   return members.length > 1 && arrays.length <= 1 && members.at(-1) === (arrays[0] ?? members.at(-1))
     && !(arrays.length && members.includes('date'))
     && members.every(member => UNION_ORDER.includes(member) || arrays.includes(member)) ? members : undefined;
@@ -83,9 +84,16 @@ const unionOf = type => {
 const unionType = members => `union<${[...UNION_ORDER.filter(member => members.includes(member)),
   ...members.filter(member => !UNION_ORDER.includes(member))].join(';')}>`;
 // The array member of a union, if it has one.
-const unionArray = type => unionOf(type)?.find(member => member.startsWith('array<'));
+// The array (or numeric typed array) member of a union, if it has one.
+const unionArray = type => unionOf(type)?.find(member => member.startsWith('array<') || member.startsWith('typed<'));
 // The object (class handle) member of a union, if it has one.
 const unionObject = type => unionOf(type)?.find(member => member.startsWith('class<'));
+// A member a union may hold besides primitives: an array (of no functions), a numeric typed
+// array or a class handle.
+const heldObject = member => elementOf(member) && !hasFn(member)
+  || /^typed<(u8|i8|u16|i16|u32|i32)>$/u.test(member) || /^class<[^<>]*>$/u.test(member);
+// A union member's type: a `Uint8Array` (borrowed `bytes` where it is read) is held as owned bytes.
+const heldMember = member => member === 'bytes' ? 'typed<u8>' : member;
 const dictOf = type => /^dict<(.*)>$/u.exec(type ?? '')?.[1];
 // `map<K,V>` and `set<K>`: JavaScript Map and Set with number, string or boolean keys.
 const mapOf = type => /^map<(f64|bool|text),(.*)>$/u.exec(type ?? '')?.slice(1);
@@ -1142,16 +1150,17 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
         return !empty ? record : optionalOf(record);
       }
       // `boolean` is the union `true | false`.
-      const types = new Set(defined.map(part => part.flags & F.BooleanLiteral ? 'bool' : valueType(part)));
+      // (A `Uint8Array` member is the union's own bytes.)
+      const types = new Set(defined.map(part => part.flags & F.BooleanLiteral ? 'bool' : valueType(part))
+        .map(member => heldMember(member)));
       // A union of numbers, strings and booleans (`number | string`) is an enum.
-      // Also with one array member (`string | readonly string[]`): `Array.isArray` and `typeof`
-      // tell it apart from the primitives.
+      // Also with one array member (`string | readonly string[]`) or typed array member
+      // (`'' | Uint8Array`): `Array.isArray` and `typeof` tell it apart from the primitives.
       // Or with one class (`LiteElement | string`): `typeof` and `instanceof` tell it apart.
-      const other = member => elementOf(member) && !hasFn(member) || /^class<[^<>]*>$/u.test(member);
       if (types.size > 1 && [...types].every(member => UNION_ORDER.includes(member))
           || types.size > 1 && !types.has('date') && [...types].filter(member => !UNION_ORDER.includes(member)).length === 1
-          && [...types].some(other)
-          && [...types].every(member => UNION_ORDER.includes(member) || other(member))) {
+          && [...types].some(heldObject)
+          && [...types].every(member => UNION_ORDER.includes(member) || heldObject(member))) {
         const union = unionType([...types]);
         return defined.length === type.types.length ? union : optionalOf(union);
       }
@@ -1343,7 +1352,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     if (union && union.members.includes(value.type)) {
       // A member flowing into a union (or an optional or nullable union). The union owns an
       // array member: a local moves in at its last use (JavaScript would share it).
-      if (elementOf(value.type) && node) value = owned(value, node);
+      if ((elementOf(value.type) || typedOf(value.type)) && node) value = owned(value, node);
       value = { type: union.type, ir: { kind: 'union', op: 'wrap', value: value.ir, type: union.type } };
       if (value.type === target) return value.ir;
     } else if (union && unionOf(definedOf(value.type)) === undefined && union.members.includes(definedOf(value.type))) {
@@ -1352,6 +1361,20 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       value = { type: optionalOf(union.type), ir: { kind: 'optionalchain', input: value.ir, name,
         then: { kind: 'union', op: 'wrap', value: { kind: 'variable', name }, type: union.type } } };
       if (value.type === target) return value.ir;
+    }
+    // A union (or optional union) into a wider one: each member re-wrapped, `undefined` kept.
+    const from = unionAt(value.type);
+    if (union && from && !nullishOf(value.type) && !nullishOf(target) && from.type !== union.type
+        && from.members.every(member => union.members.includes(member)) && (definedOf(target) || !definedOf(value.type))) {
+      const name = '__tsr_chain' + chainCount++;
+      const held = { kind: 'variable', name };
+      const wrap = member => ({ kind: 'union', op: 'wrap', type: union.type,
+        value: { kind: 'union', op: 'get', value: held, type: member } });
+      const widened = from.members.slice(0, -1).reduceRight((rest, member) => ({ kind: 'conditional',
+        test: { kind: 'union', op: 'is', value: held, type: member }, yes: wrap(member), no: rest }), wrap(from.members.at(-1)));
+      const input = definedOf(value.type) ? value.ir : { kind: 'some', value: value.ir };
+      const ir = { kind: 'optionalchain', input, name, then: widened };
+      return definedOf(target) ? ir : { kind: 'unwrap', value: ir };
     }
     if (unionAt(value.type) && !union) return unionNarrowed(value, target, node);
     if (target === 'unit' && value.type === 'undefined' && !value.null) return UNIT;
@@ -1411,6 +1434,23 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     const parent = at.parent;
     if (ts.isParameter(parent) && parent.initializer === at) return true;
     return false;
+  }
+
+  // A falsy value of `value` (`undefined`, `''`, `0`, NaN or `false`) as `target`, a union or
+  // an optional union holding it. A union value is re-wrapped by the member it holds; members
+  // that are never falsy (an array, a typed array, a Date) cannot occur.
+  function falsyValue(value, target, node) {
+    const members = unionAt(value.type) && !nullishOf(value.type) ? unionAt(value.type).members : undefined;
+    if (!members) return coerce(value, target, node);
+    const held = definedOf(value.type) ? { kind: 'unwrap', value: value.ir } : value.ir;
+    const falsy = members.filter(member => ['f64', 'bool', 'text'].includes(member));
+    if (!falsy.length) return coerce({ type: 'undefined', ir: null }, target, node);
+    const as = member => coerce({ type: member, ir: { kind: 'union', op: 'get', value: held, type: member } }, target, node);
+    const ir = falsy.slice(0, -1).reduceRight((rest, member) => ({ kind: 'conditional',
+      test: { kind: 'union', op: 'is', value: held, type: member }, yes: as(member), no: rest }), as(falsy.at(-1)));
+    if (!definedOf(value.type)) return ir;
+    return { kind: 'conditional', test: { kind: 'isundefined', value: value.ir, negate: false },
+      yes: coerce({ type: 'undefined', ir: null }, target, node), no: ir };
   }
 
   // The compiler options of the unit `node` belongs to.
@@ -1483,6 +1523,8 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
         .filter(member => unionAt(value.type).members.includes(member)));
       if (members.size === 1) [narrowed] = members;
     }
+    // A Uint8Array read narrowed from a union is its bytes member.
+    if (narrowed === 'bytes' && unionAt(value.type).members.includes('typed<u8>')) narrowed = 'typed<u8>';
     if (!narrowed || narrowed === value.type || unionAt(narrowed)) return value;
     return { type: narrowed, ir: unionNarrowed(value, narrowed, node) };
   }
@@ -3657,6 +3699,8 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       // A narrowed optional field (records never change, so the narrowing holds).
       const narrowed = definedOf(field.type) && ownedType(checker.getTypeAtLocation(node));
       if (narrowed && narrowed === definedOf(field.type) && narrowed !== DYN) return { type: narrowed, ir: { kind: 'unwrap', value: read } };
+      // A union field read where TypeScript narrowed it (`r.m ? r.m.length : 0`).
+      if (unionAt(field.type) && !nullishOf(field.type) && isPure(node)) return narrowUnion({ type: field.type, ir: read }, node);
       return { type: field.type, ir: read };
     }
     if (ts.isPropertyAccessExpression(node) && node.name.text === 'size' && !q(node)
@@ -4251,6 +4295,25 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
             yes: coerce({ type: 'undefined', ir: null, null: true }, type, node.left),
             no: coerce({ type: 'undefined', ir: null, null: false }, type, node.left) };
           return { type, ir: { kind: 'conditional', test: test.ir, yes: coerce(right, type, node.right), no: empty } };
+        }
+      }
+      // `a || b` of a pure `a` whose result is a primitive union (`s != n || (m && c)`): `a` when
+      // it is truthy (a boolean test is then `true`), else `b`.
+      if (operator === K.BarBarToken && isPure(node.left) && (left.type === 'bool' || unionAt(left.type) && !nullishOf(left.type))) {
+        const type = valueType(checker.getTypeAtLocation(node));
+        if (type && unionAt(type) && !nullishOf(type)) {
+          const test = condition(node.left, locals);
+          const yes = left.type === 'bool' ? coerce({ type: 'bool', ir: TRUE }, type, node.left) : coerce(left, type, node.left);
+          return { type, ir: { kind: 'conditional', test: test.ir, yes, no: coerce(right, type, node.right) } };
+        }
+      }
+      // `a && b` of a pure `a` whose result is a primitive union (`com && strToU8(com)`, `'' |
+      // Uint8Array`; `m && m.length`): `b` when `a` is truthy, else `a`'s falsy value as it is.
+      if (operator === K.AmpersandAmpersandToken && isPure(node.left) && left.type !== 'bool') {
+        const type = valueType(checker.getTypeAtLocation(node));
+        if (type && unionAt(type) && !nullishOf(type)) {
+          const test = condition(node.left, locals);
+          return { type, ir: { kind: 'conditional', test: test.ir, yes: coerce(right, type, node.right), no: falsyValue(left, type, node.left) } };
         }
       }
       // `test && value` of a boolean test and a value of another type: the value, or `false`
@@ -7043,7 +7106,10 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       if (node.arguments.length !== 1 || ts.isSpreadElement(node.arguments[0])) fail(node, 'Array.isArray takes one argument');
       const value = expression(node.arguments[0], locals);
       const array = unionArray(value.type);
-      if (array) return { type: 'bool', ir: { kind: 'union', op: 'is', value: value.ir, type: array } };
+      // A typed array is not an array.
+      const held = unionArray(definedOf(value.type) ?? value.type);
+      if (held && typedOf(held) && isPure(node.arguments[0])) return { type: 'bool', ir: FALSE };
+      if (array && !typedOf(array)) return { type: 'bool', ir: { kind: 'union', op: 'is', value: value.ir, type: array } };
       if (!isPure(node.arguments[0])) fail(node, 'Array.isArray of an expression with side effects is unsupported');
       if (elementOf(value.type)) return { type: 'bool', ir: TRUE };
       if (UNION_ORDER.includes(value.type) || unionOf(value.type) || recordOf(value.type) || classOf(value.type)

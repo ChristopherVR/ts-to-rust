@@ -143,6 +143,8 @@ A parameter that only ever holds a record of functions (`walkDOM(node, ctx, { en
 
 Regular expression values are `RegExp`; `Symbol()` values are `symbol`.
 
+The falsy value `a && b` keeps of a string `a` is `''`, as `false` is of a boolean: `ms = m && m.length` is `number | '' | undefined`, so `ms || 0` is a number. Values of primitive kinds with a `Date` or one typed array are a primitive union (`Date | string | number`, `Uint8Array | ''`).
+
 ### Narrowing
 
 Inference is flow-sensitive where TypeScript's narrowing is: a read of a local, parameter or one-level property path (`x`, `this.x`, `o.x`) sees only the facts its guards allow (`typeof`, `==`/`===` against `null` and `undefined`, truthiness, `instanceof`, `!`, `&&`, `||`, conditionals, loop conditions and an earlier `if (guard) return;`, `throw`, `break` or `continue` in the same block), as long as nothing in the guarded region can assign it before the read (an assignment earlier in the region, or one in a loop inside the region that also contains the read; `while (x) { use(x); x = x.next; }` narrows `use(x)`) and no closure changes the local. `a && b` is `b` or a falsy `a`; `a || b` is a truthy `a` (a truthy `x && y` is a truthy `y`) or `b`, and only `a` when `a` is always truthy (an object or function). A `var` read outside its block before an initialized declaration has run includes `undefined`.
