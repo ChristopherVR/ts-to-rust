@@ -4301,6 +4301,23 @@ pub mod __tsr_union {
     }
 
     #[derive(Clone, Debug)]
+    pub enum NumberOrObject<O> {
+        Number(f64),
+        Object(O),
+    }
+
+    impl<O: PartialEq> PartialEq for NumberOrObject<O> {
+        fn eq(&self, other: &Self) -> bool {
+            #[allow(unreachable_patterns)]
+            match (self, other) {
+            (Self::Number(a), Self::Number(b)) => a == b,
+                (Self::Object(a), Self::Object(b)) => a == b,
+                _ => false,
+            }
+        }
+    }
+
+    #[derive(Clone, Debug)]
     pub enum BooleanOrArray<A> {
         Boolean(bool),
         Array(::std::vec::Vec<A>),
@@ -4311,6 +4328,23 @@ pub mod __tsr_union {
             #[allow(unreachable_patterns)]
             match (self, other) {
             (Self::Boolean(a), Self::Boolean(b)) => a == b,
+                _ => false,
+            }
+        }
+    }
+
+    #[derive(Clone, Debug)]
+    pub enum BooleanOrObject<O> {
+        Boolean(bool),
+        Object(O),
+    }
+
+    impl<O: PartialEq> PartialEq for BooleanOrObject<O> {
+        fn eq(&self, other: &Self) -> bool {
+            #[allow(unreachable_patterns)]
+            match (self, other) {
+            (Self::Boolean(a), Self::Boolean(b)) => a == b,
+                (Self::Object(a), Self::Object(b)) => a == b,
                 _ => false,
             }
         }
@@ -4335,6 +4369,25 @@ pub mod __tsr_union {
     }
 
     #[derive(Clone, Debug)]
+    pub enum NumberOrBooleanOrObject<O> {
+        Number(f64),
+        Boolean(bool),
+        Object(O),
+    }
+
+    impl<O: PartialEq> PartialEq for NumberOrBooleanOrObject<O> {
+        fn eq(&self, other: &Self) -> bool {
+            #[allow(unreachable_patterns)]
+            match (self, other) {
+            (Self::Number(a), Self::Number(b)) => a == b,
+            (Self::Boolean(a), Self::Boolean(b)) => a == b,
+                (Self::Object(a), Self::Object(b)) => a == b,
+                _ => false,
+            }
+        }
+    }
+
+    #[derive(Clone, Debug)]
     pub enum StringOrArray<A> {
         String(::std::vec::Vec<u16>),
         Array(::std::vec::Vec<A>),
@@ -4345,6 +4398,23 @@ pub mod __tsr_union {
             #[allow(unreachable_patterns)]
             match (self, other) {
             (Self::String(a), Self::String(b)) => a == b,
+                _ => false,
+            }
+        }
+    }
+
+    #[derive(Clone, Debug)]
+    pub enum StringOrObject<O> {
+        String(::std::vec::Vec<u16>),
+        Object(O),
+    }
+
+    impl<O: PartialEq> PartialEq for StringOrObject<O> {
+        fn eq(&self, other: &Self) -> bool {
+            #[allow(unreachable_patterns)]
+            match (self, other) {
+            (Self::String(a), Self::String(b)) => a == b,
+                (Self::Object(a), Self::Object(b)) => a == b,
                 _ => false,
             }
         }
@@ -4369,6 +4439,25 @@ pub mod __tsr_union {
     }
 
     #[derive(Clone, Debug)]
+    pub enum NumberOrStringOrObject<O> {
+        Number(f64),
+        String(::std::vec::Vec<u16>),
+        Object(O),
+    }
+
+    impl<O: PartialEq> PartialEq for NumberOrStringOrObject<O> {
+        fn eq(&self, other: &Self) -> bool {
+            #[allow(unreachable_patterns)]
+            match (self, other) {
+            (Self::Number(a), Self::Number(b)) => a == b,
+            (Self::String(a), Self::String(b)) => a == b,
+                (Self::Object(a), Self::Object(b)) => a == b,
+                _ => false,
+            }
+        }
+    }
+
+    #[derive(Clone, Debug)]
     pub enum BooleanOrStringOrArray<A> {
         Boolean(bool),
         String(::std::vec::Vec<u16>),
@@ -4381,6 +4470,25 @@ pub mod __tsr_union {
             match (self, other) {
             (Self::Boolean(a), Self::Boolean(b)) => a == b,
             (Self::String(a), Self::String(b)) => a == b,
+                _ => false,
+            }
+        }
+    }
+
+    #[derive(Clone, Debug)]
+    pub enum BooleanOrStringOrObject<O> {
+        Boolean(bool),
+        String(::std::vec::Vec<u16>),
+        Object(O),
+    }
+
+    impl<O: PartialEq> PartialEq for BooleanOrStringOrObject<O> {
+        fn eq(&self, other: &Self) -> bool {
+            #[allow(unreachable_patterns)]
+            match (self, other) {
+            (Self::Boolean(a), Self::Boolean(b)) => a == b,
+            (Self::String(a), Self::String(b)) => a == b,
+                (Self::Object(a), Self::Object(b)) => a == b,
                 _ => false,
             }
         }
@@ -4401,6 +4509,27 @@ pub mod __tsr_union {
             (Self::Number(a), Self::Number(b)) => a == b,
             (Self::Boolean(a), Self::Boolean(b)) => a == b,
             (Self::String(a), Self::String(b)) => a == b,
+                _ => false,
+            }
+        }
+    }
+
+    #[derive(Clone, Debug)]
+    pub enum NumberOrBooleanOrStringOrObject<O> {
+        Number(f64),
+        Boolean(bool),
+        String(::std::vec::Vec<u16>),
+        Object(O),
+    }
+
+    impl<O: PartialEq> PartialEq for NumberOrBooleanOrStringOrObject<O> {
+        fn eq(&self, other: &Self) -> bool {
+            #[allow(unreachable_patterns)]
+            match (self, other) {
+            (Self::Number(a), Self::Number(b)) => a == b,
+            (Self::Boolean(a), Self::Boolean(b)) => a == b,
+            (Self::String(a), Self::String(b)) => a == b,
+                (Self::Object(a), Self::Object(b)) => a == b,
                 _ => false,
             }
         }

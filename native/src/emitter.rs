@@ -4291,7 +4291,9 @@ impl<'m> Emitter<'m> {
         let union = union_path(union);
         let take = |text: &str, member: Scalar| match (borrowed, member) {
             (true, Scalar::Text) => format!("{text}.clone()"),
-            (true, _) if member.element().is_some() => format!("{text}.clone()"),
+            (true, _) if member.element().is_some() || member.is_class() => {
+                format!("{text}.clone()")
+            }
             (true, _) => format!("*{text}"),
             (false, _) => text.to_owned(),
         };
@@ -4333,13 +4335,16 @@ impl<'m> Emitter<'m> {
                             Scalar::F64 => "a number",
                             Scalar::Bool => "a boolean",
                             Scalar::Text => "a string",
+                            _ if ty.is_class() => "an object",
                             _ => "an array",
                         }
                     ),
                 )
             }
             UnionOp::Text => {
-                if union_type.union_array().is_some() {
+                if union_type.union_array().is_some()
+                    || members.last().is_some_and(|member| member.is_class())
+                {
                     return invalid(format!("{union_type} has no string conversion"));
                 }
                 if members.contains(&Scalar::F64) {
@@ -7828,6 +7833,11 @@ fn union_module() -> String {
             .collect();
         module.push_str(&format!(
             "\n    #[derive(Clone, Debug)]\n    pub enum {name}<A> {{\n{variants}        Array(::std::vec::Vec<A>),\n    }}\n\n    impl<A> PartialEq for {name}<A> {{\n        fn eq(&self, other: &Self) -> bool {{\n            #[allow(unreachable_patterns)]\n            match (self, other) {{\n{equal}                _ => false,\n            }}\n        }}\n    }}\n"
+        ));
+        // With an object member instead (`string | Element`): a handle, compared by identity.
+        let name = name.replace("Array", "Object");
+        module.push_str(&format!(
+            "\n    #[derive(Clone, Debug)]\n    pub enum {name}<O> {{\n{variants}        Object(O),\n    }}\n\n    impl<O: PartialEq> PartialEq for {name}<O> {{\n        fn eq(&self, other: &Self) -> bool {{\n            #[allow(unreachable_patterns)]\n            match (self, other) {{\n{equal}                (Self::Object(a), Self::Object(b)) => a == b,\n                _ => false,\n            }}\n        }}\n    }}\n"
         ));
     }
     module.push_str("}\n");

@@ -246,6 +246,7 @@ impl Scalar {
                 inner.traced()
             }
             Def::Map(_, value) => value.traced(),
+            Def::Union(members) => members.iter().any(|member| member.traced()),
             _ => false,
         }
     }
@@ -419,12 +420,13 @@ impl Scalar {
         }
     }
 
-    /// A union of two or more of `f64`, `bool`, `text` and one array type (last).
+    /// A union of two or more of `f64`, `bool`, `text` and one array type or one class handle
+    /// type (last).
     pub(crate) fn union(members: &[Self]) -> Option<Self> {
         let arrays: Vec<Self> = members
             .iter()
             .copied()
-            .filter(|member| member.element().is_some())
+            .filter(|member| member.element().is_some() || member.is_class())
             .collect();
         let mut ordered: Vec<Self> = [Self::F64, Self::Bool, Self::Text]
             .into_iter()
@@ -434,9 +436,10 @@ impl Scalar {
         (ordered.len() >= 2
             && arrays.len() <= 1
             && arrays.iter().all(|array| {
-                array
-                    .element()
-                    .is_some_and(|element| !matches!(element.def(), Def::Fn(..) | Def::Func(..)))
+                array.is_class()
+                    || array.element().is_some_and(|element| {
+                        !matches!(element.def(), Def::Fn(..) | Def::Func(..))
+                    })
             })
             && members.iter().all(|member| {
                 matches!(*member, Self::F64 | Self::Bool | Self::Text) || arrays.contains(member)
@@ -479,6 +482,7 @@ impl Scalar {
             Self::Bool => Some("Boolean"),
             Self::Text => Some("String"),
             _ if member.element().is_some() => Some("Array"),
+            _ if member.is_class() => Some("Object"),
             _ => None,
         }
     }
@@ -1002,10 +1006,14 @@ impl fmt::Display for Scalar {
                     .filter_map(|member| Self::union_variant(*member))
                     .collect();
                 write!(f, "self::__tsr_union::{}", names.join("Or"))?;
-                match members.last().and_then(|member| member.element()) {
-                    // The array member's element type is the enum's type parameter.
-                    Some(element) => write!(f, "<{element}>"),
-                    None => Ok(()),
+                match members.last() {
+                    // The array member's element type is the enum's type parameter, as is the
+                    // handle type of an object member.
+                    Some(last) if last.element().is_some() => {
+                        write!(f, "<{}>", last.element().expect("an array"))
+                    }
+                    Some(last) if last.is_class() => write!(f, "<{last}>"),
+                    _ => Ok(()),
                 }
             }
             Def::JsObject => f.write_str("self::__tsr_js::Object"),

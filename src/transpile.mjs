@@ -51,7 +51,8 @@ const definedOf = type => type === 'optionalnumber' ? 'f64' : type === 'optional
 const nullishOf = type => /^nullish<(.*)>$/u.exec(type ?? '')?.[1];
 const recordOf = type => /^record<(.*)>$/u.exec(type ?? '')?.[1];
 // `union<f64;text>`: a union of `f64`, `bool` and `text`, and at most one array type
-// (`union<text;array<text>>`, last), with two or more members (a Rust enum).
+// (`union<text;array<text>>`, last) or one class handle type (`union<text;class<Element>>`,
+// last), with two or more members (a Rust enum).
 const UNION_ORDER = ['f64', 'bool', 'text'];
 // Split a type list at its top-level `;`.
 function splitTypes(inner) {
@@ -72,14 +73,16 @@ function splitTypes(inner) {
 const unionOf = type => {
   if (!type?.startsWith('union<') || !type.endsWith('>')) return undefined;
   const members = splitTypes(type.slice(6, -1));
-  const arrays = members.filter(member => /^array<.*>$/u.test(member));
+  const arrays = members.filter(member => /^(array|class)<.*>$/u.test(member));
   return members.length > 1 && arrays.length <= 1 && members.at(-1) === (arrays[0] ?? members.at(-1))
     && members.every(member => UNION_ORDER.includes(member) || arrays.includes(member)) ? members : undefined;
 };
 const unionType = members => `union<${[...UNION_ORDER.filter(member => members.includes(member)),
   ...members.filter(member => !UNION_ORDER.includes(member))].join(';')}>`;
 // The array member of a union, if it has one.
-const unionArray = type => unionOf(type)?.find(member => !UNION_ORDER.includes(member));
+const unionArray = type => unionOf(type)?.find(member => member.startsWith('array<'));
+// The object (class handle) member of a union, if it has one.
+const unionObject = type => unionOf(type)?.find(member => member.startsWith('class<'));
 const dictOf = type => /^dict<(.*)>$/u.exec(type ?? '')?.[1];
 // `map<K,V>` and `set<K>`: JavaScript Map and Set with number, string or boolean keys.
 const mapOf = type => /^map<(f64|bool|text),(.*)>$/u.exec(type ?? '')?.slice(1);
@@ -893,10 +896,12 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
       // A union of numbers, strings and booleans (`number | string`) is an enum.
       // Also with one array member (`string | readonly string[]`): `Array.isArray` and `typeof`
       // tell it apart from the primitives.
+      // Or with one class (`LiteElement | string`): `typeof` and `instanceof` tell it apart.
+      const other = member => elementOf(member) && !hasFn(member) || /^class<[^<>]*>$/u.test(member);
       if (types.size > 1 && [...types].every(member => UNION_ORDER.includes(member))
           || types.size > 1 && [...types].filter(member => !UNION_ORDER.includes(member)).length === 1
-          && [...types].some(member => elementOf(member) && !hasFn(member))
-          && [...types].every(member => UNION_ORDER.includes(member) || elementOf(member) && !hasFn(member))) {
+          && [...types].some(other)
+          && [...types].every(member => UNION_ORDER.includes(member) || other(member))) {
         const union = unionType([...types]);
         return defined.length === type.types.length ? union : optionalOf(union);
       }
@@ -2431,6 +2436,8 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
     if (filled) return filled;
     const items = arrayItems(node, locals);
     if (items) return items;
+    const changed = arrayClassCall(node, locals, false);
+    if (changed) return changed;
     if (isFunctionValue(node)) return closureExpression(node, locals);
     if (node.kind === K.ThisKeyword) return thisValue(node);
     if (node.kind === K.SuperKeyword) fail(node, '`super` is only supported in super(...) and super.method() calls');
@@ -6530,6 +6537,9 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
     if (unionArray(value.type) || unionArray(definedOf(value.type))) {
       fail(node, 'converting a union with an array member to a string is unsupported');
     }
+    if (unionObject(value.type) || unionObject(definedOf(value.type))) {
+      fail(node, 'converting a union with an object member to a string is unsupported');
+    }
     if (unionOf(value.type)) return { kind: 'union', op: 'text', value: value.ir, type: 'text' };
     if (unionOf(definedOf(value.type))) {
       // "undefined" (or "null") or the held value's text.
@@ -6637,7 +6647,7 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
     const union = unionAt(value.type);
     if (union && !nullishOf(value.type)) {
       // A primitive union: which member it holds (and, optional, whether it is undefined).
-      const member = { number: 'f64', boolean: 'bool', string: 'text', object: unionArray(union.type) }[literal.text];
+      const member = { number: 'f64', boolean: 'bool', string: 'text', object: unionArray(union.type) ?? unionObject(union.type) }[literal.text];
       const holds = ir => union.members.includes(member) ? { kind: 'union', op: 'is', value: ir, type: member } : FALSE;
       let ir;
       if (unionOf(value.type)) ir = holds(value.ir);
@@ -8946,11 +8956,15 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
     if (info.extended) fail(info.node, 'extending a class that extends Array is unsupported');
     if (heritage.typeArguments?.length !== 1) fail(heritage, 'extends Array needs its element type: Array<T>');
     for (const member of info.node.members) {
-      if (ts.isConstructorDeclaration(member)) fail(member, 'a constructor of a class extending Array is unsupported (Array\'s constructor takes a length or the elements)');
-      if (ts.isPropertyDeclaration(member) && !member.modifiers?.some(modifier => modifier.kind === K.StaticKeyword)) {
-        fail(member, 'fields of a class extending Array are unsupported; declare methods');
-      }
       if (ts.isIndexSignatureDeclaration(member)) fail(member, 'an index signature of a class extending Array is unsupported');
+      // `map`, `filter`, `slice` and the other methods making a new array construct it with the
+      // class's constructor (Symbol.species): observable when the class has its own constructor
+      // or a field initializer with an effect.
+      if (ts.isConstructorDeclaration(member) || ts.isPropertyDeclaration(member) && member.initializer
+          && !member.modifiers?.some(modifier => modifier.kind === K.StaticKeyword) && !isPure(member.initializer)
+          && !ts.isArrayLiteralExpression(member.initializer) && !ts.isObjectLiteralExpression(member.initializer)) {
+        info.speciesEffects ??= member;
+      }
     }
     const declared = checker.getTypeFromTypeNode(heritage.typeArguments[0]);
     const element = ownedType(declared);
@@ -8978,6 +8992,108 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
     return checker.getBaseTypes(type).find(base => checker.isArrayType(base)) ?? type;
   }
   const ARRAY_MUTATORS = new Set(['pop', 'shift', 'unshift', 'splice', 'sort', 'reverse', 'fill', 'copyWithin']);
+  // Array methods whose result is made by ArraySpeciesCreate: an instance of a subclass.
+  const SPECIES_METHODS = new Set(['map', 'filter', 'slice', 'splice', 'concat', 'flat', 'flatMap']);
+  // The object (a class extending Array) a call's receiver is, evaluated as an object.
+  function arrayObject(receiver, info, locals) {
+    itemsNode = receiver;
+    let object;
+    try {
+      object = expression(receiver, locals);
+    } finally {
+      itemsNode = undefined;
+    }
+    if (classOf(object.type) !== info.root.name) fail(receiver, `expected a ${info.tsName}`);
+    return object;
+  }
+  // `list.pop()`, `list.shift()`, `list.push(x)` and `list.unshift(x)` as values (also as
+  // statements), and `list.splice(...)`, `list.fill(...)`, `list.sort(...)` and
+  // `list.reverse()` as statements, of an instance of a class extending Array: changes of its
+  // elements field in place. `statement` is set for an expression statement.
+  function arrayClassCall(node, locals, statement) {
+    if (!ts.isCallExpression(node) || !ts.isPropertyAccessExpression(node.expression) || q(node.expression) || q(node)) return undefined;
+    const name = node.expression.name.text;
+    if (!ARRAY_MUTATORS.has(name) && name !== 'push') return undefined;
+    const receiver = node.expression.expression;
+    const info = arrayClassAt(receiver);
+    if (!info || !arrayView(checker.getTypeAtLocation(receiver))) return undefined;
+    const declarations = checker.getSymbolAtLocation(node.expression.name)?.declarations ?? [];
+    if (!declarations.length || !declarations.every(decl => isDefaultLibrary(decl.getSourceFile()))) return undefined;
+    const args = node.arguments;
+    if (args.some(ts.isSpreadElement)) fail(node, 'spread arguments are unsupported');
+    const object = arrayObject(receiver, info, locals);
+    const target = { kind: 'field', object: object.ir, field: info.items.ir };
+    const element = elementOf(info.items.type);
+    const values = (list, type) => list.map(arg => coerce(owned(expression(arg, locals), arg), type, arg));
+    const number = arg => coerce(expression(arg, locals), 'f64', arg);
+    const change = (op, lowered, type) => ({ type, ir: { kind: 'mutate', target, op, args: lowered } });
+    switch (name) {
+      case 'push':
+        if (statement && !args.length) return { type: 'void', ir: undefined };
+        return statement ? change('push', values(args, element), 'void') : change('pushlength', values(args, element), 'f64');
+      case 'pop': case 'shift':
+        if (args.length) fail(node, `${name} takes no arguments`);
+        return change(name, [], elementRead(info.items.type));
+      case 'unshift':
+        return change('unshift', values(args, element), 'f64');
+      default:
+    }
+    if (!statement) {
+      fail(node, `${name} of a ${info.tsName} as a value is unsupported (it returns ${name === 'splice' ? 'a new array made with the class\'s constructor' : 'the object'}); call it as a statement`);
+    }
+    switch (name) {
+      case 'splice': {
+        if (!args.length) return { type: 'void', ir: undefined };
+        const [start, count, ...items] = args;
+        return change('splice', [number(start), { kind: 'literal', type: 'bool', value: String(Boolean(count)) },
+          count ? number(count) : numberIr('f64', '0'), ...values(items, element)], 'void');
+      }
+      case 'fill': {
+        if (!args.length || args.length > 3) fail(node, 'fill takes a value and an optional start and end');
+        const [value, start, end] = args;
+        return change('fill', [...values([value], element), start ? number(start) : numberIr('f64', '0'),
+          end && !isUndefined(end) ? number(end) : numberIr('f64', 'Infinity')], 'void');
+      }
+      case 'sort': case 'reverse': {
+        // V8 sorts a copy of the elements and writes them back: a comparator reading the list
+        // sees it unchanged, as it does here.
+        if (name === 'reverse' && args.length) fail(node, 'reverse takes no arguments');
+        if (args.length > 1) fail(node, 'sort takes at most a comparator');
+        if (!isPure(receiver)) fail(receiver, `${name} of a ${info.tsName} needs the object held by a name`);
+        const ir = { kind: 'arraysort', input: { kind: 'load', target } };
+        if (name === 'reverse') ir.reverse = true;
+        else if (args.length) ir.callback = lowerCallback(args[0], locals, { element, result: 'f64', owner: 'sort' });
+        else if (!['text', 'f64', 'bool'].includes(element)) {
+          fail(node, 'sort without a comparator compares strings; supported for string, number and boolean arrays');
+        }
+        return { type: 'void', statements: [{ kind: 'store', target, value: ir }] };
+      }
+      default:
+        fail(node, `${name} of a ${info.tsName} is unsupported`);
+    }
+  }
+  // `list[i] = value` and `list.length = n` statements of an instance of a class extending Array.
+  function arrayClassWrite(update, locals) {
+    if (!ts.isBinaryExpression(update) || !ts.isAssignmentOperator(update.operatorToken.kind)) return undefined;
+    const left = stripParens(update.left);
+    const index = ts.isElementAccessExpression(left) && !q(left);
+    const length = ts.isPropertyAccessExpression(left) && !q(left) && left.name.text === 'length';
+    if (!index && !length) return undefined;
+    const info = arrayClassAt(left.expression);
+    if (!info) return undefined;
+    if (update.operatorToken.kind !== K.EqualsToken) {
+      fail(update, `compound assignment of ${length ? 'the length' : 'an element'} of a ${info.tsName} is unsupported; assign it (list[i] = value, list.length = n)`);
+    }
+    const object = arrayObject(left.expression, info, locals);
+    const target = { kind: 'field', object: object.ir, field: info.items.ir };
+    if (length) {
+      const value = coerce(expression(update.right, locals), 'f64', update.right);
+      return [{ kind: 'expr', value: { kind: 'mutate', target, op: 'setlength', args: [value] } }];
+    }
+    const key = coerce(expression(left.argumentExpression, locals), 'f64', left.argumentExpression);
+    const value = coerce(owned(expression(update.right, locals), update.right), elementOf(info.items.type), update.right);
+    return [{ kind: 'expr', value: { kind: 'mutate', target, op: 'setindex', args: [key, value] } }];
+  }
   // `list.length`, `list[i]`, `list.map(...)`, `for (x of list)`, `[...list]`, `Array.from(list)`
   // of an instance of a class extending Array: its elements, read from its array field.
   let itemsNode;
@@ -8998,18 +9114,20 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
     const info = arrayClassAt(node);
     if (!info) return undefined;
     if (ts.isPropertyAccessExpression(parent) && (ARRAY_MUTATORS.has(parent.name.text) || parent.name.text === 'push')) {
-      fail(parent, parent.name.text === 'push' ? `push of a ${info.tsName} used as a value is unsupported; push as a statement`
-        : `${parent.name.text} of a ${info.tsName} is unsupported (only push changes it in place)`);
+      fail(parent, `${parent.name.text} of a ${info.tsName} must be called (as a statement, or pop, shift, push or unshift as a value)`);
+    }
+    if (SPECIES_METHODS.has(parent.name?.text) && info.speciesEffects) {
+      fail(parent, `${parent.name.text} of a ${info.tsName} makes its result with the class's constructor (Symbol.species), which here has effects (its own constructor or a field initializer); copy the elements first ([...list].${parent.name.text}(...))`);
     }
     if (ts.isPropertyAccessExpression(parent) && parent.name.text === 'length' && ts.isBinaryExpression(parent.parent)
         && parent.parent.left === parent && ts.isAssignmentOperator(parent.parent.operatorToken.kind)) {
-      fail(parent, `setting the length of a ${info.tsName} is unsupported`);
+      fail(parent, `setting the length of a ${info.tsName} is only supported as a statement (list.length = n)`);
     }
     if (ts.isElementAccessExpression(parent) && (ts.isBinaryExpression(parent.parent) && parent.parent.left === parent
         && ts.isAssignmentOperator(parent.parent.operatorToken.kind) || ts.isDeleteExpression(parent.parent)
         || (ts.isPrefixUnaryExpression(parent.parent) || ts.isPostfixUnaryExpression(parent.parent))
           && [K.PlusPlusToken, K.MinusMinusToken].includes(parent.parent.operator))) {
-      fail(parent, `changing an element of a ${info.tsName} in place is unsupported; push elements`);
+      fail(parent, `changing an element of a ${info.tsName} is only supported as an assignment statement (list[i] = value)`);
     }
     itemsNode = node;
     let object;
@@ -10134,7 +10252,7 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
       info = classOfType(checker.getTypeAtLocation(node), node);
       if (!info) fail(node, 'unsupported type arguments of a generic class: ' + typeName(checker.getTypeAtLocation(node)));
     } else if (node.typeArguments) fail(node, 'explicit type arguments are unsupported');
-    if (info.items && node.arguments?.length) {
+    if (info.items && node.arguments?.length && !info.ctor) {
       fail(node, `new ${info.tsName}(...) with arguments is unsupported (Array's constructor takes a length or the elements); push them`);
     }
     const args = argumentValues(info.ctorBinding, node, locals);
@@ -10181,6 +10299,24 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
     if (!info && ts.isIdentifier(right) && right.text === 'Error' && builtin(right) && errorRoot) info = errorRoot;
     if (!info) fail(node.right, 'instanceof requires a class declared in the compiled modules');
     const value = expression(node.left, locals);
+    const unionHandle = unionObject(definedOf(value.type) ?? value.type);
+    if (unionHandle && !nullishOf(value.type)) {
+      // A union with an object member: whether it holds an object, which is an instance.
+      if (!isPure(node.left)) fail(node.left, 'instanceof of a union needs a pure operand');
+      if (info.generic) fail(node.right, 'instanceof of a generic class on a union is unsupported');
+      const union = definedOf(value.type) ?? value.type;
+      const test = ir => {
+        const holds = { kind: 'union', op: 'is', value: ir, type: unionHandle };
+        if (info.root.name !== objectOf(unionHandle)) return FALSE;
+        if (!info.base && classList.every(other => other === info || other.root !== info.root)) return holds;
+        return { kind: 'binary', op: '&&', left: holds,
+          right: { kind: 'instanceof', value: { kind: 'union', op: 'get', value: ir, type: unionHandle }, class: info.name } };
+      };
+      if (union === value.type) return { type: 'bool', ir: test(value.ir) };
+      const name = '__tsr_chain' + chainCount++;
+      return { type: 'bool', ir: { kind: 'bytefallback', left: { kind: 'optionalchain', input: value.ir, name,
+        then: test({ kind: 'variable', name }) }, right: FALSE } };
+    }
     if (!objectOf(value.type)) fail(node.left, 'instanceof requires an object of a compiled class');
     if (info.generic) {
       // `x instanceof Box` holds for every instantiation of Box in x's hierarchy.
@@ -10202,6 +10338,10 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
   function classUpdate(update, locals) {
     const logical = logicalAssignment(update, locals);
     if (logical) return logical.statements;
+    const changed = arrayClassCall(update, locals, true);
+    if (changed) return changed.statements ?? (changed.ir ? [{ kind: 'expr', value: changed.ir }] : []);
+    const written = arrayClassWrite(update, locals);
+    if (written) return written;
     if ((ts.isPrefixUnaryExpression(update) || ts.isPostfixUnaryExpression(update))
         && (update.operator === K.PlusPlusToken || update.operator === K.MinusMinusToken)) {
       let operand = stripParens(update.operand);
@@ -10872,6 +11012,12 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
       // (nested functions are skipped: their returns are their own)
       if (cls.base && superIndex < 0) fail(ctor, 'a derived class constructor must call super(...) as a top-level statement');
       const leaf = cls === ctorState.info;
+      if (cls.items && superIndex >= 0) {
+        // `super()` makes the (empty) array this object is: its elements field starts empty.
+        const call = stripParens(statements[superIndex].expression);
+        if (call.arguments.length) fail(call, 'super(...) of a class extending Array with arguments is unsupported (Array\'s constructor takes a length or the elements); push them');
+        statements.splice(superIndex, 1);
+      }
       if (!cls.base) {
         initializeFields(cls, body, scope);
         constructorStatements(statements, scope, body, leaf);

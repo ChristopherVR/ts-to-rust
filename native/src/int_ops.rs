@@ -72,6 +72,23 @@ mod __tsr_int_ops {
     }
 
     // @end-helper
+    // @helper relative_index
+    /// A relative index into `len` elements (`splice`'s start, `fill`'s bounds): ToIntegerOrInfinity,
+    /// counted from the end when negative, clamped to `0..=len`.
+    pub(super) fn relative_index(value: f64, len: usize) -> usize {
+        let whole = if value.is_nan() { 0.0 } else { value.trunc() };
+        let length = len as f64;
+        let index = if whole < 0.0 { (length + whole).max(0.0) } else { whole.min(length) };
+        index as usize
+    }
+
+    /// A count (`splice`'s delete count): ToIntegerOrInfinity clamped to `0..=most`.
+    pub(super) fn clamped_count(value: f64, most: usize) -> usize {
+        let whole = if value.is_nan() { 0.0 } else { value.trunc() };
+        whole.max(0.0).min(most as f64) as usize
+    }
+
+    // @end-helper
     // @helper truthy
     /// ECMAScript ToBoolean for numbers: false for both zeros and NaN.
     pub(super) fn truthy(value: f64) -> bool {

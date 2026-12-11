@@ -64,13 +64,14 @@ A method returning an array field (`guides(): string[] { return this.lines; }`) 
 
 ## Classes extending Array
 
-`class AttrList extends Array<Attr>` declares methods (and getters) for arrays of `Attr`. Its instances are objects like other class instances, shared and compared by identity, holding their elements in an array field:
+`class AttrList extends Array<Attr>` declares methods (and getters, fields and a constructor) for arrays of `Attr`. Its instances are objects like other class instances, shared and compared by identity, holding their elements in an array field:
 
 - `list.length`, `list[i]`, `for (const a of list)`, `[...list]`, `Array.from(list)` and Array's other reading methods (`map`, `some`, `join`, ...) read the elements, as a read of an array field: a copy, exact while the surrounding statement does not change the list (else conversion fails, as for [collections in fields](#collections-in-fields)). In methods, `this.length` and `this[i]` read the object's own elements.
-- `list.push(...)` as a statement appends in place, also `this.push(...)` in methods.
-- `new AttrList()` is an empty list; `list instanceof AttrList` and `list instanceof Array` are true.
+- Changes in place, as JavaScript makes them: `push`, `pop`, `shift` and `unshift` (also as values: the new length, or the element removed or `undefined`), and as statements `splice(start, count?, ...items)`, `fill(value, start?, end?)`, `sort(compare?)` and `reverse()` (V8 sorts a copy of the elements and writes them back, so a comparator reading the list sees it unchanged, as here), `list[i] = value` (an index at the end appends) and `list.length = n` (shortening). An element written beyond the end, or a longer length, makes holes in JavaScript; that panics.
+- The class may have fields and its own constructor, which calls `super()` without arguments before using `this` (`this.push(...)` in the constructor works); `new Stack('s')` passes its arguments to that constructor. Without a constructor, `new AttrList()` is an empty list.
+- `list instanceof AttrList` and `list instanceof Array` are true.
 
-Results of `map`, `filter` and `slice` are plain arrays here, while JavaScript makes them `AttrList`s; the difference can only be seen through `instanceof AttrList`, which requires an operand of a compiled class, so it fails at conversion on those. Fail at conversion: constructors, fields and index signatures in such a class, arguments to `new AttrList(...)`, a class extending it, generic classes extending Array, the other in-place changes (`sort`, `reverse`, `pop`, `shift`, `unshift`, `splice`, `fill`, `copyWithin`, element assignment, setting `length`), and passing a list where an array is expected (copy it with `[...list]`).
+`map`, `filter`, `slice` and the other methods making a new array create it with the class's constructor in JavaScript (`Symbol.species`). Here their results are plain arrays: exact when that construction cannot be observed (TypeScript types the results as plain arrays, and `instanceof AttrList` of one fails at conversion since it requires an object of a compiled class). When the class has its own constructor or a field initializer with an effect, those methods fail at conversion (copy the elements first: `[...list].map(...)`). Also failing at conversion: index signatures in such a class, arguments to `new AttrList(...)` without a constructor of its own, `super(...)` with arguments, a class extending it, generic classes extending Array, `copyWithin`, `splice`, `fill`, `sort` and `reverse` used as values, compound element assignment (`list[i] += 1`), and passing a list where an array is expected (copy it with `[...list]`).
 
 ## Objects made while the modules load
 

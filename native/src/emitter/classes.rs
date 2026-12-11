@@ -416,6 +416,10 @@ impl<'m> Emitter<'m> {
             out.insert(FUNCTIONS.to_owned());
         } else if let Some(inner) = ty.cell_value() {
             self.handle_roots(inner, out, records);
+        } else if let Some(members) = ty.union_members() {
+            for member in members {
+                self.handle_roots(member, out, records);
+            }
         } else if let Some(inner) = ty
             .defined()
             .or_else(|| ty.element())
@@ -476,6 +480,19 @@ impl<'m> Emitter<'m> {
             }
             let body = self.trace_value(inner, &binding, group, records, depth + 1)?;
             return Some(block(format!("if let {pattern} = {value}.as_ref()"), body));
+        }
+        if let Some(members) = ty.union_members() {
+            // The array or object member (the last): traced when the union holds it.
+            let last = *members.last()?;
+            let variant = Scalar::union_variant(last)?;
+            let body = self.trace_value(last, &binding, group, records, depth + 1)?;
+            return Some(block(
+                format!(
+                    "if let {}::{variant}({binding}) = &{value}",
+                    super::union_path(ty)
+                ),
+                body,
+            ));
         }
         for (inner, iterate) in [
             (ty.element(), "iter"),
@@ -1014,6 +1031,97 @@ impl<'m> Emitter<'m> {
                     ),
                 ));
             }
+            (op, args) if Self::array_change(op) => {
+                let Some(element) = ty.element() else {
+                    return invalid("an in-place array change requires an array field");
+                };
+                let mut values = Vec::new();
+                for (index, value) in args.iter().enumerate() {
+                    // Every argument is evaluated before the array changes, as JavaScript does.
+                    let expected = match (op, index) {
+                        (Mutation::PushLength | Mutation::Unshift, _)
+                        | (Mutation::Fill, 0)
+                        | (Mutation::SetIndex, 1) => element,
+                        (Mutation::Splice, 1) => Scalar::Bool,
+                        (Mutation::Splice, index) if index > 2 => element,
+                        _ => Scalar::F64,
+                    };
+                    let value = if expected == element {
+                        self.owned_value(value, scope)?
+                    } else {
+                        self.expression(value, scope)?
+                    }
+                    .expect(expected, "array change argument")?;
+                    values.push(temp(value, &mut place));
+                }
+                let flatten = if ty.flattens_element() {
+                    ".flatten()"
+                } else {
+                    ""
+                };
+                let optional = ty.optional_element();
+                self.require_helpers(&["relative_index"]);
+                let module = self.int_module().to_owned();
+                let relative =
+                    |value: &str| format!("self::{module}::relative_index({value}, v.len())");
+                let (result, body) = match (op, values.as_slice()) {
+                    (Mutation::PushLength, values) => (
+                        Scalar::F64,
+                        format!("v.extend([{}]); v.len() as f64", values.join(", ")),
+                    ),
+                    (Mutation::Pop, []) => (
+                        optional.expect("an array has optional elements"),
+                        format!("v.pop(){flatten}"),
+                    ),
+                    (Mutation::Shift, []) => (
+                        optional.expect("an array has optional elements"),
+                        format!("(!v.is_empty()).then(|| v.remove(0)){flatten}"),
+                    ),
+                    (Mutation::Unshift, values) => (
+                        Scalar::F64,
+                        format!("v.splice(0..0, [{}]); v.len() as f64", values.join(", ")),
+                    ),
+                    (Mutation::Splice, [start, counted, count, items @ ..]) => (
+                        Scalar::Void,
+                        format!(
+                            "let start = {}; let count = if {counted} {{ self::{module}::clamped_count({count}, v.len() - start) }} else {{ v.len() - start }}; v.splice(start..start + count, [{}]);",
+                            relative(start),
+                            items.join(", ")
+                        ),
+                    ),
+                    (Mutation::Fill, [value, start, end]) => (
+                        Scalar::Void,
+                        format!(
+                            "let start = {}; let end = {}.max(start); v[start..end].fill({value});",
+                            relative(start),
+                            relative(end)
+                        ),
+                    ),
+                    (Mutation::SetIndex, [index, value]) => (
+                        Scalar::Void,
+                        format!(
+                            "let index = {index}; if index >= 0.0 && index.fract() == 0.0 && index < v.len() as f64 {{ v[index as usize] = {value}; }} else if index == v.len() as f64 && index < 4294967295.0 {{ v.push({value}); }} else {{ ::core::panic!(\"an element write beyond the end of an array (a hole) is unsupported\") }}"
+                        ),
+                    ),
+                    (Mutation::SetLength, [length]) => (
+                        Scalar::Void,
+                        format!(
+                            "let length = {length}; if length >= 0.0 && length.fract() == 0.0 && length <= v.len() as f64 {{ v.truncate(length as usize); }} else {{ ::core::panic!(\"a length that is greater than the array's (holes) or not an array length is unsupported\") }}"
+                        ),
+                    ),
+                    _ => return invalid("unsupported in-place array change"),
+                };
+                let target = match &place.accessor {
+                    Some(field) => format!("o.mut_{field}()"),
+                    None => "v".to_owned(),
+                };
+                let binding = if place.accessor.is_some() { "o" } else { "v" };
+                let change = format!(
+                    "{}.with_mut(|{binding}| {{ let v = {target}; {body} }})",
+                    place.receiver
+                );
+                return Ok((result, wrap_prelude(&place.prelude, change)));
+            }
             _ => return invalid("unsupported in-place change of a field"),
         };
         let target = match &place.accessor {
@@ -1030,6 +1138,21 @@ impl<'m> Emitter<'m> {
             format!("{}.with_mut(|{binding}| {target}.{call})", place.receiver)
         };
         Ok((result, wrap_prelude(&place.prelude, change)))
+    }
+
+    /// The in-place changes of an array held in a field (see `Mutation`).
+    fn array_change(op: Mutation) -> bool {
+        matches!(
+            op,
+            Mutation::PushLength
+                | Mutation::Pop
+                | Mutation::Shift
+                | Mutation::Unshift
+                | Mutation::Splice
+                | Mutation::Fill
+                | Mutation::SetIndex
+                | Mutation::SetLength
+        )
     }
 
     /// `Handle::new(Root::Class { .. })`: a new object of a concrete class.

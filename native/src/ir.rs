@@ -126,6 +126,25 @@ pub(crate) enum Mutation {
     /// `typed[index] = value` of a typed array: converted to the element type; an index
     /// outside the array writes nothing.
     TypedSet,
+    /// `array.push(values...)` as a value: the new length.
+    PushLength,
+    /// `array.pop()`: the last element, or `undefined` when empty.
+    Pop,
+    /// `array.shift()`: the first element, or `undefined` when empty.
+    Shift,
+    /// `array.unshift(values...)`: the new length.
+    Unshift,
+    /// `array.splice(start, deleteCount?, items...)` as a statement (the arguments are the
+    /// start, whether a delete count is given, the delete count, then the items).
+    Splice,
+    /// `array.fill(value, start, end)` as a statement (`start` and `end` as JavaScript
+    /// defaults them).
+    Fill,
+    /// `array[index] = value`: an index at the end appends; one beyond it, or one that is not
+    /// an array index, panics (JavaScript would make a hole or a plain property).
+    SetIndex,
+    /// `array.length = n`: removes the elements from `n`; a greater length (holes) panics.
+    SetLength,
 }
 
 /// A compiled regular expression literal (see src/regex.mjs and native/src/regex.rs).

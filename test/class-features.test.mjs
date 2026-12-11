@@ -204,6 +204,46 @@ class AttrList extends Array<Attr> {
   get names(): string { return this.map(a => a.name).join('+'); }
 }
 const EMPTY_ATTRS: AttrList = new AttrList();
+// A class extending Array with its own constructor and fields, changed in place.
+let made = 0;
+class Stack extends Array<number> {
+  readonly label: string;
+  hits = 0;
+  constructor(label: string) {
+    super();
+    made++;
+    this.label = label;
+    this.push(1, 2);
+  }
+  top(): number | undefined { this.hits++; return this[this.length - 1]; }
+}
+class Words extends Array<string> {
+  tag = 'p';
+  describe(): string { return this.tag + ':' + this.join(','); }
+}
+export function arrayChanges(): string {
+  const s = new Stack('s');
+  let out = s.label + s.length + ',' + made + ',';
+  out += s.push(5, 6) + ',' + s.pop() + ',' + s.shift() + ',' + s.unshift(9) + ',';
+  s.splice(1, 1, 7, 8);
+  out += s.join('-') + ',';
+  s.splice(-1);
+  s[0] = 4;
+  s[s.length] = 3;
+  out += s.join('-') + ',' + s.top() + s.hits + ',';
+  s.sort((a, b) => b - a);
+  out += s.join('-') + ',';
+  s.reverse();
+  s.fill(0, 1, 2);
+  out += s.join('-') + ',';
+  s.length = 1;
+  out += s.join('-') + ',' + s.length + ',' + String(s.pop() ?? -1) + String(s.pop() ?? -1) + String(s.shift() ?? -2);
+  const w = new Words();
+  w.push('b', 'a');
+  w.sort();
+  out += ',' + w.describe() + ',' + w.map(x => x + x).join('') + ',' + w.filter(x => x > 'a').length + ',' + (w instanceof Array);
+  return out;
+}
 class Elem {
   private cache?: AttrList;
   constructor(readonly attrs: string[]) {}
@@ -334,6 +374,37 @@ export function functionFields(): string {
   b.always(xs, 5);
   return out + ' ' + xs.join(',');
 }
+// A union of a class with string: told apart by typeof and instanceof, compared by identity.
+class El {
+  readonly children: XNode[] = [];
+  parent: El | null = null;
+  constructor(readonly tag: string) {}
+  add(n: XNode): void { if (typeof n !== 'string') n.parent = this; this.children.push(n); }
+  get text(): string {
+    let out = '';
+    for (const c of this.children) out += typeof c === 'string' ? c : c.text;
+    return out;
+  }
+  get first(): XNode | null { return this.children[0] ?? null; }
+}
+type XNode = El | string;
+function kindOf(n: XNode): string { return n instanceof El ? 'el:' + n.tag : 'text:' + n; }
+export function classStringUnions(): string {
+  const root = new El('r');
+  const b = new El('b');
+  b.add('inner');
+  root.add('hello ');
+  root.add(b);
+  root.add(' world');
+  let out = root.text + '|';
+  for (const c of root.children) out += kindOf(c) + ',' + typeof c + ',';
+  const first = root.first;
+  out += first === null ? 'none' : typeof first === 'string' ? first : first.tag;
+  out += String(root.children[1] === b) + String(root.children[0] === 'hello ') + String(root.children[1] === root.children[2]);
+  const n: XNode = b;
+  if (typeof n !== 'string') out += n.tag + (n.parent === root);
+  return out;
+}
 `;
 
 test('generic classes, private members, super accessors, static blocks and class expressions match JavaScript', async t => {
@@ -367,10 +438,11 @@ test('class features fail closed where they would differ from JavaScript', t => 
   for (const [source, message] of [
     ['function dec(target: unknown, context: ClassDecoratorContext): void {}\n@dec class A { x = 1; }\nexport function f(): number { return new A().x; }', /decorators are unsupported/u],
     ['class A { m(): number { return 1; } }\nclass B extends A { @((t: unknown, c: ClassMethodDecoratorContext) => {}) override m(): number { return 2; } }\nexport function f(): number { return new B().m(); }', /decorators are unsupported/u],
-    ['class L extends Array<number> { sum(): number { return this.reduce((a, b) => a + b, 0); } }\nexport function f(): number { const l = new L(); l.push(2, 1); l.sort(); return l.sum(); }', /sort changes the array in place|sort of a L is unsupported/u],
-    ['class L extends Array<number> {}\nexport function f(): number { const l = new L(); l.push(1); l[0] = 2; return l.length; }', /changing an element of a L in place is unsupported|assignment requires/u],
+    ['class L extends Array<number> {}\nexport function f(): number { const l = new L(); l.push(2, 1); return l.sort().length; }', /sort of a L as a value is unsupported/u],
+    ['class L extends Array<number> {}\nexport function f(): number { const l = new L(); l.push(1); l.length += 2; return l.length; }', /compound assignment of the length of a L is unsupported/u],
     ['class L extends Array<number> {}\nexport function f(): number { return new L(3).length; }', /with arguments is unsupported/u],
-    ['class L extends Array<number> { tag = 1; }\nexport function f(): number { return new L().tag; }', /fields of a class extending Array are unsupported/u],
+    ['let n = 0;\nclass L extends Array<number> { constructor() { super(); n++; } }\nexport function f(): number { const l = new L(); l.push(1); return l.map(x => x).length + n; }', /makes its result with the class's constructor \(Symbol.species\)/u],
+    ['class L extends Array<number> { constructor() { super(2); } }\nexport function f(): number { return new L().length; }', /super\(...\) of a class extending Array with arguments is unsupported/u],
     ['class L extends Array<number> {}\nclass M extends L {}\nexport function f(): number { return new M().length; }', /extending a class that extends Array is unsupported/u],
     ['class L extends Array<number> {}\nfunction total(xs: number[]): number { return xs.length; }\nexport function f(): number { return total(new L()); }', /expected array<f64>, got class<L>/u],
     ['class P { n = 0; }\nclass R { static a = new P(); static b: P[] = [R.a, new P()]; }\nexport function f(): number { return R.a.n + (R.b[0]?.n ?? 0); }', /shared by two values/u],
@@ -384,6 +456,7 @@ test('class features fail closed where they would differ from JavaScript', t => 
     ['let C = class { x = 1; };\nexport function f(): number { C = class { x = 2; }; return new C().x; }', /unsupported module state type/u],
     ['class C { static #v = 1; static get n(): number { return C.#v; } static set n(x: number) { C.#v = x; } }\nexport function f(): number { C.n += 2; return C.n; }', /compound assignment through an accessor is unsupported/u],
     ['type Bump = (xs: number[]) => void;\nclass B { bump: Bump | undefined; }\nexport function f(): number { const b = new B(); b.bump = xs => { xs.push(1); }; const a: number[] = []; b.bump?.(a); return a.length; }', /array parameters are borrowed read-only/u],
+    ['class E { t = 1; }\ntype N = E | string;\nfunction g(n: N): string { return String(n); }\nexport function f(): string { return g(new E()); }', /converting a union with an object member to a string is unsupported/u],
     ['class B { map: ((f: (n: number) => number) => number) | undefined; }\nexport function f(): number { return new B().map ? 1 : 0; }', /function values taking functions are unsupported/u],
   ]) {
     write('entry.ts', source);

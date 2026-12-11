@@ -62,6 +62,19 @@ export function closures(n: number): number {
   }
   return total;
 }
+// A cycle through a union of a class with string (a parent pointer and children).
+class El { children: (El | string)[] = []; parent: El | undefined; }
+export function elements(n: number): number {
+  let total = 0;
+  for (let i = 0; i < n; i++) {
+    const root = new El();
+    const child = new El();
+    child.parent = root;
+    root.children.push('text', child);
+    total += root.children.length;
+  }
+  return total;
+}
 export function keepButton(): void { const b = new Button('kept'); attach(b); Registry.button = b; }
 export function clickKept(): string {
   const b = Registry.button;
@@ -140,6 +153,7 @@ fn main() {
     println!("{}", generated::pets(5000.0));
     println!("{}", generated::leaves(5000.0));
     println!("{}", generated::closures(5000.0).unwrap());
+    println!("{}", generated::elements(5000.0));
     // Collections ran while the loops allocated: far fewer objects than were created remain.
     assert!(live_objects() - base < 3000, "live {}", live_objects() - base);
     collect();
@@ -193,7 +207,7 @@ test('reference cycles between objects are reclaimed without changing results', 
   await build({ absWorkingDir: root, entryPoints: ['entry.ts'], outfile: 'bundle.cjs',
     bundle: true, platform: 'node', format: 'cjs', logLevel: 'silent' });
   const js = require(join(root, 'bundle.cjs'));
-  const expected = [js.trees(5000), js.peers(5000), js.pets(5000), js.leaves(5000), js.closures(5000)].map(String);
+  const expected = [js.trees(5000), js.peers(5000), js.pets(5000), js.leaves(5000), js.closures(5000), js.elements(5000)].map(String);
   js.keepButton();
   const held = js.keep();
   expected.push(js.kept(), held.path(), js.chain().path(), js.clickKept(), 'ok');
