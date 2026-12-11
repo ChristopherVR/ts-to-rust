@@ -19,6 +19,7 @@ Checked `string` parameters, locals and results use owned Rust `Vec<u16>`: JavaS
 - `trim`, `trimStart`, `trimEnd`, `toUpperCase`, `toLowerCase`, `substring`, `padStart`, `padEnd`, `repeat`, `lastIndexOf` and `split`.
 - A direct `text.split(separator).join(joiner?)` is lowered as one UTF-16 transformation with no intermediate array. The separator and any explicit joiner must be strings; the default joiner is a comma. Empty pieces, empty separators and non-overlapping matches follow JavaScript. For this idiom, split limits, regular expressions, optional calls and first-class split arrays remain outside the lowering.
 - Comparisons with `<`, `<=`, `>` and `>=` by UTF-16 code units.
+- `a.localeCompare(b)` without locales or options, for ASCII strings: Node compares with ICU's root collation (CLDR root, tertiary strength), which the runtime reproduces for ASCII. Letters compare case-insensitively first (`a` before `B`), digits come before letters, punctuation and white space before digits in ICU's order (`_` before `-` before `,`), control characters other than white space are ignored, and strings that differ only in case order lowercase first. The result is -1, 0 or 1. A string with a character outside ASCII panics with a clear message, since its collation is not implemented; passing locales or options fails at conversion (`Intl` is unsupported).
 - `for (const ch of text)`, `[...text]` and `Array.from(text)` iterate by code point: a surrogate pair is one element, a lone surrogate its own.
 
 `repeat` with a negative or infinite count or a result longer than JavaScript strings can be, and `padStart`/`padEnd` beyond that length, are RangeErrors: they panic, unless the module has a `try` statement, in which case they are catchable errors (a literal count or length proved to be in range stays infallible). See [Errors](errors.md#built-in-rangeerrors).
@@ -27,6 +28,19 @@ Checked `string` parameters, locals and results use owned Rust `Vec<u16>`: JavaS
 
 - `Number(text)` is StringToNumber: surrounding white space is ignored, the empty string is 0, `0x`/`0o`/`0b` integers round once to the nearest double, a signed `Infinity`, otherwise a whole decimal literal or NaN. `Number(b)` of a boolean is 0 or 1.
 - `String(x)` and template literals convert numbers, booleans, optional values (`"undefined"` when missing), `null`, primitive unions and caught errors as JavaScript does.
+
+## JSON.stringify
+
+`JSON.stringify(value, undefined | null, space?)` writes the value as V8 does, from its checked type:
+
+- Numbers in their shortest round-trip form, with `NaN` and the infinities as `null` (and `-0` as `0`); booleans; strings quoted with JSON's escapes (`\"`, `\\`, `\b`, `\f`, `\n`, `\r`, `\t`, other control characters as `\u00xx`, lone surrogates as `\udxxx`).
+- Arrays and tuples, with `undefined` elements written as `null`; string-keyed dictionaries in their property order; records with `undefined` fields left out; `null` values.
+- Dates through `toJSON`: the ISO string, or `null` for an invalid date. `Map` and `Set` have no own properties: `{}`. Typed arrays are objects of their indexes (`{"0":1,"1":2}`).
+- `space` as a number (up to 10 spaces) or a string (its first 10 code units) lays the text out as JavaScript does; empty arrays and objects stay `[]` and `{}`.
+
+A record's keys come out in the order its objects were created with, which the converter takes from the object literals that build the record: keys in source order, a leading spread of another record first. When the program does not fix one order (literals listing the keys in different orders, a spread that is not first, a key that may or may not come from a spread object's optional property, records built by interop), the call fails at conversion. Replacers, class instances and other objects whose fields change, function fields, values that may be `undefined` at the top level (the call would return `undefined`) and `toJSON` methods other than `Date`'s fail at conversion too.
+
+`JSON.parse` is unsupported: its result is untyped, and JavaScript does not check it against the declared type.
 
 ## Replacement functions
 

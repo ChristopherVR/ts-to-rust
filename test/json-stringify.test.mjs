@@ -1,0 +1,81 @@
+// JSON.stringify of records, arrays, dictionaries, strings, numbers, dates and collections,
+// with and without a space, compared with Node.
+import { test } from 'node:test';
+import { compareStrings, rejects } from './support/compare.mjs';
+
+const SOURCE = `
+interface Point { x: number; y: number; label?: string; tags: string[] }
+interface Doc {
+  title: string;
+  points: Point[];
+  meta: Record<string, number | null>;
+  when: Date;
+  flag: boolean | undefined;
+  nested: Point | null;
+  pair: [number, string | undefined];
+  mixed: (string | number)[];
+}
+interface Base { id: number; name: string }
+interface Named { id: number; name: string; extra: boolean; more: string }
+
+function doc(): Doc {
+  const p: Point = { y: 2, x: 1, tags: ['a', 'b"c\\n\\\\', '\\t\\b\\f\\r'] };
+  const q: Point = { y: 4.5, x: -0, label: 'hi\\u0001\\u001f\\ud800 \\udc00x \\ud83d\\ude00 ~', tags: [] };
+  const meta: Record<string, number | null> = {};
+  meta['b'] = 1;
+  meta['a'] = NaN;
+  meta['2'] = null;
+  meta['1'] = -Infinity;
+  meta['01'] = 1e21;
+  meta['x'] = 1.5e-7;
+  return { title: 't', points: [p, q], meta, when: new Date(0), flag: undefined, nested: null, pair: [1, undefined], mixed: ['a', 2] };
+}
+
+export function compact(): string {
+  const d = doc();
+  const e: Doc = { ...d, title: 'e', when: new Date(NaN), flag: true, nested: d.points[1] ?? null, meta: {} };
+  const base: Base = { id: 1, name: 'b' };
+  const named: Named = { ...base, extra: false, more: 'two' };
+  const map = new Map<string, number>();
+  map.set('a', 1);
+  const set = new Set<number>();
+  set.add(1);
+  const bytes = new Uint8Array([1, 2]);
+  const floats = new Int16Array([-1, 300, 0]);
+  const nest: number[][] = [[], [1], [2, 3]];
+  return [JSON.stringify(d), JSON.stringify(e), JSON.stringify(named), JSON.stringify(base),
+    JSON.stringify([1, 'x', true]), JSON.stringify('s"\\u0000'), JSON.stringify(-0), JSON.stringify(NaN),
+    JSON.stringify(map), JSON.stringify(set),
+    JSON.stringify(bytes), JSON.stringify(floats),
+    JSON.stringify(new Date(Date.UTC(2020, 1, 29, 1, 2, 3, 4))), JSON.stringify(nest),
+    JSON.stringify([undefined, 1] as (number | undefined)[]), JSON.stringify(false)].join('\\n');
+}
+
+export function spaced(): string {
+  const d = doc();
+  const out: string[] = [];
+  for (const space of [2, 0, -1, 1.9, 12, Infinity, NaN]) out.push(JSON.stringify(d, undefined, space));
+  for (const space of ['', '\\t', '--', 'abcdefghijklmnop']) out.push(JSON.stringify(d, null, space));
+  const nest: number[][][] = [[], [[]], [[1], [2, 3]]];
+  out.push(JSON.stringify(nest, undefined, 1));
+  const nothing = new Map<string, string>();
+  out.push(JSON.stringify({ empty: [] as number[], nothing }, undefined, 4));
+  return out.join('\\n');
+}
+`;
+
+test('JSON.stringify matches JavaScript', async t => {
+  await compareStrings(t, SOURCE, ['compact', 'spaced']);
+});
+
+test('JSON.stringify outside the exact forms fails at conversion', async t => {
+  await rejects(t, [
+    ['replacer function', "export function f(): string { return JSON.stringify([1], (k, v) => v); }\n", /unsupported/u],
+    ['replacer array', "export function f(): string { return JSON.stringify({ a: 1 }, ['a']); }\n", /JSON.stringify with a replacer is unsupported/u],
+    ['may be undefined', "export function f(x: number | undefined): string { return JSON.stringify(x); }\n", /may be undefined/u],
+    ['optional field spread', "interface P { a: number; b?: number }\nexport function f(p: P): string { const q: P = { ...p, b: 1 }; return JSON.stringify(q); }\n", /property order of/u],
+    ['conflicting orders', "interface P { a: number; b: number }\nexport function f(): string { const p: P = { a: 1, b: 2 }; const q: P = { b: 1, a: 2 }; return JSON.stringify([p, q]); }\n", /different orders/u],
+    ['class instance', "class C { a = 1; }\nexport function f(): string { return JSON.stringify(new C()); }\n", /JSON.stringify of/u],
+    ['parse', "export function f(): number { return JSON.parse('1'); }\n", /JSON.parse/u],
+  ]);
+});

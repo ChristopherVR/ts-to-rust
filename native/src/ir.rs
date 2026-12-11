@@ -19,6 +19,58 @@ pub(crate) struct Module {
     /// The module only declares types: it compiles to an empty Rust module.
     #[serde(default)]
     pub typeonly: bool,
+    /// The record shapes `JSON.stringify` writes, named by `JsonShape::Ref`.
+    #[serde(default)]
+    pub json: Vec<JsonShape>,
+}
+
+/// How `JSON.stringify` writes a value, from its checked type.
+#[derive(Debug, Deserialize)]
+#[serde(tag = "t", rename_all = "lowercase", deny_unknown_fields)]
+pub(crate) enum JsonShape {
+    Number,
+    Bool,
+    Text,
+    /// A `Date`: its ISO string, or `null` for an invalid date (`toJSON`).
+    Date,
+    /// A union of primitives.
+    Union,
+    /// A `Map` or `Set`: no own enumerable properties, so `{}`.
+    Empty,
+    /// A typed array: an object of its indexes.
+    Typed,
+    /// An `Option`: `None` is `null`, or `undefined` (skipped as an object property, `null`
+    /// in an array).
+    Opt {
+        null: bool,
+        v: Box<JsonShape>,
+    },
+    Array {
+        v: Box<JsonShape>,
+    },
+    /// A tuple record: its fields in order, as an array.
+    Tuple {
+        items: Vec<JsonField>,
+    },
+    /// A record: its fields in JavaScript property order.
+    Record {
+        name: String,
+        fields: Vec<JsonField>,
+    },
+    Dict {
+        v: Box<JsonShape>,
+    },
+    /// The record shape at this index of the module's `json` table.
+    Ref {
+        id: usize,
+    },
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct JsonField {
+    pub field: String,
+    pub v: JsonShape,
 }
 
 /// A class. Every class of one hierarchy shares the handle type of its root (`class<Root>`);
@@ -150,6 +202,8 @@ pub(crate) enum TextOp {
     /// The string's iteration (`for...of`, spread, `Array.from`): its code points, each a
     /// string; a lone surrogate is one element.
     CodePoints,
+    /// `a.localeCompare(b)` without locales or options, for ASCII strings (ICU root collation).
+    LocaleCompare,
 }
 
 /// Operations on a `T | null | undefined` value (`Option<Option<T>>`: `None` is
@@ -635,6 +689,16 @@ pub(crate) enum Expr {
         value: Box<Expr>,
         #[serde(default)]
         digits: Option<Box<Expr>>,
+    },
+    /// `JSON.stringify(value, undefined, space?)` of a value written as `shape` says.
+    JsonStringify {
+        value: Box<Expr>,
+        shape: JsonShape,
+        #[serde(default)]
+        space: Option<Box<Expr>>,
+        /// The space is a string (else a number).
+        #[serde(default)]
+        spacetext: bool,
     },
     /// `Number.isFinite`, `Number.isInteger`, `Number.isNaN`, `Number.isSafeInteger`.
     NumberTest {

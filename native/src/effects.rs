@@ -664,6 +664,12 @@ impl<'a> Effects<'a> {
                 self.expression(input);
                 self.expression(index);
             }
+            Expr::JsonStringify { value, space, .. } => {
+                self.expression(value);
+                if let Some(space) = space {
+                    self.expression(space);
+                }
+            }
             Expr::NumberFormat { value, digits, .. } => {
                 self.expression(value);
                 if let Some(digits) = digits {

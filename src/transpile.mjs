@@ -455,6 +455,25 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
   const recordsByShape = new Map();
   const recordNames = new Set();
   const recordList = [];
+  // JSON.stringify shapes (records, by id) and the creation order facts of records: per record
+  // name, `edges` (key -> keys created after it), `includes` (records whose objects a spread
+  // copies first) and `unknown` (a creation whose order is not fixed).
+  const jsonTable = [];
+  const jsonRecords = new Map();
+  const recordOrders = new Map();
+  const orderFacts = name => {
+    if (!recordOrders.has(name)) recordOrders.set(name, { edges: new Map(), includes: new Set(), unknown: undefined });
+    return recordOrders.get(name);
+  };
+  const noteChain = (name, keys) => {
+    const facts = orderFacts(name);
+    for (let index = 1; index < keys.length; index++) {
+      if (!facts.edges.has(keys[index - 1])) facts.edges.set(keys[index - 1], new Set());
+      facts.edges.get(keys[index - 1]).add(keys[index]);
+    }
+  };
+  // Records that code changes (see `findSharedRecords`): name -> the synthetic class that
+  // holds them as shared objects.
   const sharedRecords = new Map();
   const unionRecordNames = new Set();
   // The name of a record whose objects are shared (a `record<N>` or optional one), if any.
@@ -2427,6 +2446,7 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
         const { value, pure } = plainValue(property);
         assign(name, { ir: coerce(value, field.type, property), pure, origin: written(value, property) }, property);
       }
+      noteLiteralOrder(type, node, fields);
       const values = fields.map(field => {
         const value = current.get(field.name);
         if (mayBeUndefined(field.type)) notePresence(presenceKey(type, field.name), value?.origin ?? MISSING, node);
@@ -3005,6 +3025,10 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
       const owns = ownPropertyTest(node, locals);
       if (owns) return owns;
       if (ts.isPropertyAccessExpression(target) && !q(target) && ts.isIdentifier(target.expression)
+          && target.expression.text === 'JSON' && builtin(target.expression)) {
+        return jsonCall(node, target.name.text, locals);
+      }
+      if (ts.isPropertyAccessExpression(target) && !q(target) && ts.isIdentifier(target.expression)
           && target.expression.text === 'Object' && builtin(target.expression) && target.name.text === 'hasOwn'
           && args.length === 2 && dictOf(args[0].type) && args[1].type === 'text') {
         return { type: 'bool', ir: { kind: 'dicthas', input: args[0].ir, key: args[1].ir, inherited: false } };
@@ -3066,6 +3090,202 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
       ir = { kind: 'conditional', test, yes: read(field), no: ir };
     }
     return { type, ir };
+  }
+
+  // The property order an object literal of a record creates: keys in source order of first
+  // appearance. A leading spread of a record copies that record's keys first (its own order);
+  // a later spread, a spread bringing keys the record does not have, or a key whose position
+  // depends on whether a spread optional field is present leave the order unknown.
+  function noteLiteralOrder(type, node, fields) {
+    const name = recordOf(type);
+    if (tupleOf(type)) return;
+    const facts = orderFacts(name);
+    const keys = [];
+    let base;
+    node.properties.forEach((property, index) => {
+      if (ts.isSpreadAssignment(property)) {
+        const spread = stripAssertions(property.expression);
+        if (ts.isConditionalExpression(spread)) {
+          for (const branch of [spread.whenTrue, spread.whenFalse].map(stripAssertions)) {
+            if (!ts.isObjectLiteralExpression(branch)) continue;
+            for (const inner of branch.properties) {
+              const key = inner.name && (ts.isIdentifier(inner.name) || ts.isStringLiteral(inner.name)) && inner.name.text;
+              if (key && !keys.includes(key)) keys.push(key);
+              if (base?.fields.some(field => field.name === key)) facts.unknown ??= property;
+            }
+          }
+          return;
+        }
+        const sourceType = valueType(typeAt(spread));
+        const source = recordOf(sourceType) && !tupleOf(sourceType) && recordFields(sourceType);
+        if (index !== 0 || !source || source.some(field => !fields.some(own => own.name === field.name))) {
+          facts.unknown ??= property;
+          return;
+        }
+        base = { name: recordOf(sourceType), fields: source, type: checker.getNonNullableType(typeAt(spread)) };
+        if (base.name !== name) facts.includes.add(base.name);
+        return;
+      }
+      const key = property.name && (ts.isIdentifier(property.name) || ts.isStringLiteral(property.name)) ? property.name.text : undefined;
+      if (key === undefined) return;
+      const inherited = base?.fields.find(field => field.name === key);
+      if (inherited) {
+        // The spread object has the key, so it keeps its position there, unless it may be missing.
+        const optional = Boolean(checker.getPropertyOfType(base.type, key)?.flags & ts.SymbolFlags.Optional);
+        if (optional) facts.unknown ??= property;
+        return;
+      }
+      if (!keys.includes(key)) keys.push(key);
+    });
+    if (base && keys.length) {
+      // Every key the spread copies comes before the new keys.
+      for (const field of base.fields) noteChain(name, [field.name, keys[0]]);
+    }
+    noteChain(name, keys);
+  }
+
+  // The JSON key order of every record a JSON.stringify shape writes: a topological order of
+  // the creation facts (keys no object has together need no order between them), with
+  // canonical array-index keys first in ascending order, as JavaScript orders own properties.
+  function decideJsonOrders() {
+    const interopRecords = new Set();
+    const interopIr = interop.ir();
+    if (interopIr) for (const type of interopIr.types) if (type.t === 'record') interopRecords.add(type.name);
+    for (const entry of jsonRecords.values()) {
+      const shape = entry.shape;
+      const edges = new Map();
+      const seen = new Set();
+      let unknown;
+      (function gather(name) {
+        if (seen.has(name)) return;
+        seen.add(name);
+        if (interopRecords.has(name)) unknown ??= entry.node;
+        const facts = recordOrders.get(name);
+        if (!facts) return;
+        unknown ??= facts.unknown;
+        for (const [from, to] of facts.edges) {
+          if (!edges.has(from)) edges.set(from, new Set());
+          to.forEach(key => edges.get(from).add(key));
+        }
+        facts.includes.forEach(gather);
+      })(shape.name);
+      if (unknown) {
+        fail(entry.node, `JSON.stringify needs the property order of ${shape.name} objects, which the program does not fix `
+          + `(see ${unknown.getSourceFile().fileName}:${unknown.getSourceFile().getLineAndCharacterOfPosition(unknown.getStart()).line + 1})`);
+      }
+      const keys = shape.fields.map(field => field.field);
+      const incoming = new Map(keys.map(key => [key, 0]));
+      for (const [from, to] of edges) {
+        if (!incoming.has(from)) continue;
+        for (const key of to) if (incoming.has(key)) incoming.set(key, incoming.get(key) + 1);
+      }
+      const order = [];
+      const ready = keys.filter(key => incoming.get(key) === 0);
+      while (ready.length) {
+        const key = ready.shift();
+        order.push(key);
+        for (const next of edges.get(key) ?? []) {
+          if (!incoming.has(next)) continue;
+          incoming.set(next, incoming.get(next) - 1);
+          if (incoming.get(next) === 0) ready.push(next);
+        }
+      }
+      if (order.length !== keys.length) {
+        fail(entry.node, `JSON.stringify needs the property order of ${shape.name} objects, but the program creates them in different orders`);
+      }
+      const index = key => /^(?:0|[1-9][0-9]{0,9})$/u.test(key) && Number(key) < 2 ** 32 - 1 ? Number(key) : undefined;
+      const indexed = order.filter(key => index(key) !== undefined).sort((a, b) => index(a) - index(b));
+      const named = order.filter(key => index(key) === undefined);
+      shape.fields = [...indexed, ...named].map(key => shape.fields.find(field => field.field === key));
+    }
+  }
+
+  // `JSON.stringify(value, replacer?, space?)`: the emitter writes the value as V8 does, from a
+  // shape the checked type gives (see `jsonShape`). Objects list their keys in JavaScript's
+  // property order, which for a record is the order its object literals create them in: that
+  // order is decided once lowering ends (`decideJsonOrders`), and a record whose order the
+  // program does not fix fails there.
+  function jsonCall(node, name, locals) {
+    if (name === 'parse') {
+      fail(node, 'JSON.parse is unsupported: its result is untyped, and a declared type is not checked in JavaScript, '
+        + 'so typed Rust values could not reproduce what the program does with data of another shape');
+    }
+    if (name !== 'stringify') fail(node, `JSON.${name} is unsupported`);
+    const [valueNode, replacer, space, ...rest] = node.arguments;
+    if (!valueNode || rest.length || node.arguments.some(ts.isSpreadElement)) fail(node, 'JSON.stringify takes a value, a replacer and a space');
+    if (replacer && !isUndefined(replacer)) fail(replacer, 'JSON.stringify with a replacer is unsupported');
+    const value = expression(valueNode, locals);
+    const shape = jsonShape(checker.getTypeAtLocation(valueNode), value.type, valueNode);
+    if (shape.t === 'opt' && !shape.null) {
+      fail(valueNode, 'JSON.stringify of a value that may be undefined returns undefined, not a string; test it first');
+    }
+    const ir = { kind: 'jsonstringify', value: value.ir, shape };
+    if (space && !isUndefined(space)) {
+      const gap = expression(space, locals);
+      if (gap.type !== 'f64' && gap.type !== 'text') fail(space, 'JSON.stringify space must be a number or a string');
+      ir.space = gap.ir;
+      ir.spacetext = gap.type === 'text';
+    }
+    return { type: 'text', ir };
+  }
+
+  // How JSON.stringify writes a value of the TypeScript type `type` (compiled as `irType`).
+  // Records are entries of `jsonTable` (named by `ref`), so recursive types terminate.
+  function jsonShape(type, irType, node) {
+    const unsupported = what => fail(node, `JSON.stringify of ${what} is unsupported`);
+    if (irType === 'f64') return { t: 'number' };
+    if (irType === 'bool') return { t: 'bool' };
+    if (irType === 'text') return { t: 'text' };
+    if (irType === 'date') return { t: 'date' };
+    if (unionOf(irType)) return { t: 'union' };
+    const parts = type.isUnion() ? type.types : [type];
+    const defined = checker.getNonNullableType(type);
+    const nullish = nullishOf(irType);
+    if (nullish) return { t: 'opt', null: false, v: { t: 'opt', null: true, v: jsonShape(defined, nullish, node) } };
+    if (definedOf(irType)) {
+      const undefinedPart = parts.some(part => part.flags & (ts.TypeFlags.Undefined | ts.TypeFlags.Void));
+      const nullPart = parts.some(part => part.flags & ts.TypeFlags.Null);
+      return { t: 'opt', null: nullPart && !undefinedPart, v: jsonShape(defined, definedOf(irType), node) };
+    }
+    if (tupleOf(irType)) {
+      const items = checker.isTupleType(defined) ? checker.getTypeArguments(defined) : [];
+      const fields = tupleOf(irType);
+      if (items.length !== fields.length) unsupported('this tuple');
+      return { t: 'tuple', items: fields.map((field, index) => ({ field: field.name, v: jsonShape(items[index], field.type, node) })) };
+    }
+    if (elementOf(irType)) {
+      const element = checker.getIndexTypeOfType(defined, ts.IndexKind.Number);
+      if (!element) unsupported('this array');
+      return { t: 'array', v: jsonShape(element, elementOf(irType), node) };
+    }
+    if (dictOf(irType)) {
+      const element = checker.getIndexTypeOfType(defined, ts.IndexKind.String);
+      if (!element) unsupported('this dictionary');
+      return { t: 'dict', v: jsonShape(element, dictOf(irType), node) };
+    }
+    if (mapOf(irType) || setOf(irType)) return { t: 'empty' };
+    if (numericTyped(irType) || irType === 'bytes') return { t: 'typed' };
+    const record = recordOf(irType);
+    if (record && !sharedRecordOf(irType)) {
+      const key = record + '|' + checker.typeToString(defined);
+      if (jsonRecords.has(key)) return { t: 'ref', id: jsonRecords.get(key).id };
+      const entry = { id: jsonTable.length, shape: { t: 'record', name: record, fields: [] }, node };
+      jsonTable.push(entry.shape);
+      jsonRecords.set(key, entry);
+      for (const field of recordFields(irType)) {
+        if (hasFn(field.type)) fail(node, `JSON.stringify of a record with the function field ${field.name} is unsupported`);
+        const property = checker.getPropertyOfType(defined, field.name);
+        if (!property) unsupported('this record');
+        const propertyType = checker.getTypeOfSymbolAtLocation(property, node);
+        let shape = jsonShape(propertyType, field.type, node);
+        // A missing optional property is `undefined`, which JSON.stringify skips.
+        if (shape.t === 'opt' && property.flags & ts.SymbolFlags.Optional) shape = { ...shape, null: false };
+        entry.shape.fields.push({ field: field.name, v: shape });
+      }
+      return { t: 'ref', id: entry.id };
+    }
+    if (classOf(irType) || sharedRecordOf(irType)) unsupported('an object whose fields change (a class instance)');
+    unsupported(irType);
   }
 
   function ownPropertyTest(node, locals) {
@@ -4156,6 +4376,7 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
       const body = owned.result === 'void' ? [{ kind: 'expr', value: call }] : [{ kind: 'return', value: call }];
       return { kind: 'func', type: field.type, value: { kind: 'closure', type: fnFromFunc(field.type), params, body } };
     });
+    orderFacts(recordOf(target)).unknown ??= node;
     return { kind: 'recordliteral', type: target, fields };
   }
 
@@ -4757,7 +4978,8 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
     const ops = { trim: ['trim', []], trimStart: ['trimstart', []], trimEnd: ['trimend', []],
       toUpperCase: ['upper', []], toLowerCase: ['lower', []], substring: ['substring', ['f64', 'f64']],
       padStart: ['padstart', ['f64', 'text']], padEnd: ['padend', ['f64', 'text']], repeat: ['repeat', ['f64']],
-      lastIndexOf: ['lastindexof', ['text', 'f64']], split: ['split', ['text', 'f64']] };
+      lastIndexOf: ['lastindexof', ['text', 'f64']], split: ['split', ['text', 'f64']],
+      localeCompare: ['localecompare', ['text']] };
     if (search[name]) {
       const input = expression(target.expression, locals);
       const [needle, position] = expectTypes(args(), ['text', 'f64']);
@@ -4768,11 +4990,15 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
     }
     if (ops[name]) {
       if (name === 'split' && (!node.arguments.length || regexOf(node.arguments[0]))) return undefined;
+      if (name === 'localeCompare' && node.arguments.length > 1) {
+        fail(node, 'localeCompare with locales or options needs Intl, which is unsupported; without them, '
+          + 'ASCII strings compare by ICU root collation');
+      }
       const [op, types] = ops[name];
       const input = expression(target.expression, locals);
       const values = expectTypes(args(), types);
       if ((name === 'lastIndexOf' || name === 'repeat') && !values.length) fail(node, name + ' requires an argument');
-      const type = name === 'lastIndexOf' ? 'f64' : name === 'split' ? arrayOf('text') : 'text';
+      const type = name === 'lastIndexOf' || name === 'localeCompare' ? 'f64' : name === 'split' ? arrayOf('text') : 'text';
       return { type, ir: { kind: 'textop', op, input: input.ir, args: values } };
     }
     return undefined;
@@ -8581,6 +8807,11 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
         return undefined;
       }
       const values = [];
+      if (!tupleOf(type)) {
+        const name = recordOf(type);
+        if (Object.keys(value).some(key => !fields.some(field => field.name === key))) orderFacts(name).unknown ??= node;
+        noteChain(name, Object.keys(value));
+      }
       for (const [index, field] of fields.entries()) {
         const item = materialize(tupleOf(type) ? value[index] : value[field.name], field.type, node, depth + 1);
         if (!item) return undefined;
@@ -8679,6 +8910,7 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
   }
 
   decideSpreads();
+  decideJsonOrders();
   // Only records the emitted code names, directly or through other records' fields.
   const named = text => [...text.matchAll(/record<([A-Za-z0-9]+)>/gu)].map(match => match[1]);
   const classIr = [...(errorRoot ? [errorRoot] : []), ...classList].map(info => ({ name: info.name,
@@ -8695,6 +8927,7 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
   const records = recordList.filter(record => reachable.has(record.name) && !sharedRecords.has(record.name))
     .map(({ name, fields }) => ({ name, fields }));
   const ir = { version: 1, records, regexes: regexPrograms, classes: [...classIr, ...sharedClassIr()], items: emitted,
+    ...(jsonTable.length ? { json: jsonTable } : {}),
     ...(interopIr ? { interop: interopIr } : {}), ...(!exposed.size ? { typeonly: true } : {}) };
   if (!sharedRecords.size) return ir;
   // Values of shared records are objects of their synthetic classes.

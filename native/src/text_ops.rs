@@ -809,4 +809,158 @@ mod __tsr_text_ops {
     }
 
     // @end-helper
+    // @helper json_quote
+    /// JSON.stringify's QuoteJSONString: `"` and `\` escaped, the short escapes and `\u00XX`
+    /// for other control characters, and `\uXXXX` (lowercase) for lone surrogates.
+    pub(super) fn json_quote(out: &mut Vec<u16>, text: &[u16]) {
+        fn hex(out: &mut Vec<u16>, unit: u16) {
+            out.extend_from_slice(&[92, 117]);
+            for shift in [12, 8, 4, 0] {
+                let digit = (unit >> shift) & 15;
+                out.push(if digit < 10 { 48 + digit } else { 87 + digit });
+            }
+        }
+        out.push(34);
+        let mut index = 0;
+        while index < text.len() {
+            let unit = text[index];
+            match unit {
+                0x22 => out.extend_from_slice(&[92, 34]),
+                0x5C => out.extend_from_slice(&[92, 92]),
+                0x08 => out.extend_from_slice(&[92, 98]),
+                0x0C => out.extend_from_slice(&[92, 102]),
+                0x0A => out.extend_from_slice(&[92, 110]),
+                0x0D => out.extend_from_slice(&[92, 114]),
+                0x09 => out.extend_from_slice(&[92, 116]),
+                0..=0x1F => hex(out, unit),
+                0xD800..=0xDBFF if text.get(index + 1).is_some_and(|next| (0xDC00..0xE000).contains(next)) => {
+                    out.extend_from_slice(&text[index..index + 2]);
+                    index += 1;
+                }
+                0xD800..=0xDFFF => hex(out, unit),
+                _ => out.push(unit),
+            }
+            index += 1;
+        }
+        out.push(34);
+    }
+
+    // @end-helper
+    // @helper json_indent
+    /// JSON.stringify's layout with a gap, applied to its compact output: each member on its
+    /// own line, indented by the gap once per level, `": "` after keys; empty objects and arrays
+    /// stay `{}` and `[]`.
+    pub(super) fn json_indent(compact: &[u16], gap: &[u16]) -> Vec<u16> {
+        if gap.is_empty() {
+            return compact.to_vec();
+        }
+        let newline = |out: &mut Vec<u16>, depth: usize| {
+            out.push(10);
+            for _ in 0..depth {
+                out.extend_from_slice(gap);
+            }
+        };
+        let mut out = Vec::with_capacity(compact.len() * 2);
+        let mut depth = 0_usize;
+        let mut in_string = false;
+        let mut escaped = false;
+        let mut index = 0;
+        while index < compact.len() {
+            let unit = compact[index];
+            if in_string {
+                out.push(unit);
+                if escaped {
+                    escaped = false;
+                } else if unit == 92 {
+                    escaped = true;
+                } else if unit == 34 {
+                    in_string = false;
+                }
+            } else {
+                match unit {
+                    34 => {
+                        in_string = true;
+                        out.push(unit);
+                    }
+                    123 | 91 => {
+                        let close = if unit == 123 { 125 } else { 93 };
+                        out.push(unit);
+                        if compact.get(index + 1) == Some(&close) {
+                            out.push(close);
+                            index += 1;
+                        } else {
+                            depth += 1;
+                            newline(&mut out, depth);
+                        }
+                    }
+                    125 | 93 => {
+                        depth -= 1;
+                        newline(&mut out, depth);
+                        out.push(unit);
+                    }
+                    44 => {
+                        out.push(44);
+                        newline(&mut out, depth);
+                    }
+                    58 => out.extend_from_slice(&[58, 32]),
+                    _ => out.push(unit),
+                }
+            }
+            index += 1;
+        }
+        out
+    }
+
+    // @end-helper
+    // @helper json_gap_number
+    /// The gap of a numeric `space`: that many spaces, at most 10.
+    pub(super) fn json_gap_number(space: f64) -> Vec<u16> {
+        let count = if space.is_nan() { 0.0 } else { space.trunc().min(10.0) };
+        if count < 1.0 { Vec::new() } else { ::std::vec![32; count as usize] }
+    }
+
+    // @end-helper
+    // @helper json_gap_text
+    /// The gap of a string `space`: its first 10 code units.
+    pub(super) fn json_gap_text(space: &[u16]) -> Vec<u16> {
+        space[..space.len().min(10)].to_vec()
+    }
+
+    // @end-helper
+    // @helper locale_compare
+    /// `a.localeCompare(b)` without locales or options: ICU's root collation (CLDR root, the
+    /// default tertiary strength, punctuation not ignored), implemented for ASCII text only.
+    /// Each character's primary weight is its rank below (0: ignorable control characters);
+    /// strings compare by primary weights, then by case (lowercase first). Secondary weights
+    /// of ASCII characters are all equal. Other text panics: its collation is not implemented.
+    pub(super) fn locale_compare(a: &[u16], b: &[u16]) -> f64 {
+        const PRIMARY: [u8; 128] = [
+            0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 2, 3, 4, 5, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 6, 12, 16, 28, 38, 29, 27, 15, 17, 18, 24, 32, 9, 8, 14, 25, 39, 40, 41, 42, 43, 44, 45, 46, 47, 48, 11, 10, 33, 34, 35, 13, 23, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 61, 62, 63, 64, 65, 66, 67, 68, 69, 70, 71, 72, 73, 74, 19, 26, 20, 31, 7, 30, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 61, 62, 63, 64, 65, 66, 67, 68, 69, 70, 71, 72, 73, 74, 21, 36, 22, 37, 0
+        ];
+        fn weights(text: &[u16]) -> (Vec<u8>, Vec<bool>) {
+            let mut primary = Vec::with_capacity(text.len());
+            let mut upper = Vec::with_capacity(text.len());
+            for &unit in text {
+                assert!(
+                    unit < 128,
+                    "localeCompare is only supported for ASCII strings (ICU collation of other characters is not implemented)"
+                );
+                let weight = PRIMARY[usize::from(unit)];
+                if weight != 0 {
+                    primary.push(weight);
+                    upper.push((65..=90).contains(&unit));
+                }
+            }
+            (primary, upper)
+        }
+        let (a_primary, a_upper) = weights(a);
+        let (b_primary, b_upper) = weights(b);
+        match a_primary.cmp(&b_primary).then_with(|| a_upper.cmp(&b_upper)) {
+            ::core::cmp::Ordering::Less => -1.0,
+            ::core::cmp::Ordering::Equal => 0.0,
+            ::core::cmp::Ordering::Greater => 1.0,
+        }
+    }
+
+    // @end-helper
 }
