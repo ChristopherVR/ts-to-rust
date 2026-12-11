@@ -7,6 +7,7 @@
 import { existsSync, readFileSync, realpathSync, statSync } from 'node:fs';
 import { builtinModules } from 'node:module';
 import { basename, dirname, extname, join, relative, resolve, sep } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import ts from 'typescript';
 import { insideDirectory } from './package-resolution.mjs';
 
@@ -70,11 +71,39 @@ function resolveRelative(from, request, folder, name) {
 }
 
 // Node.js built-in modules (`fs`, `node:worker_threads`): a package may require them, but they
-// are not compiled (see src/js-eval.mjs: their members exist only for load-time feature tests).
+// are not compiled (see src/js-eval.mjs: their members exist only for load-time feature tests),
+// unless the built-in map below names an npm package that implements one.
 export function builtinModuleName(specifier) {
   const name = specifier.startsWith('node:') ? specifier.slice(5) : specifier;
   return builtinModules.includes(name) ? name : undefined;
 }
+
+// Node.js built-in modules compiled from an npm package that implements them in JavaScript
+// (the browserify packages): `require('events')` in a compiled package loads the `events`
+// package from source. `--builtin-package NAME=PACKAGE` changes an entry, `NAME=` removes it.
+export const DEFAULT_BUILTIN_PACKAGES = Object.freeze({
+  events: 'events',
+  util: 'util',
+  stream: 'readable-stream',
+  buffer: 'buffer',
+  string_decoder: 'string_decoder',
+});
+
+// The built-in map for a list of `NAME=PACKAGE` overrides of the default.
+export function builtinPackageMap(overrides = []) {
+  const map = new Map(Object.entries(DEFAULT_BUILTIN_PACKAGES));
+  for (const entry of overrides) {
+    const match = /^(?:node:)?([^=]+)=(.*)$/u.exec(entry);
+    if (!match || !builtinModuleName(match[1])) throw new Error(`--builtin-package expects NAME=PACKAGE with a Node.js built-in module NAME: ${entry}`);
+    if (match[2] && !packageName.test(match[2])) throw new Error(`--builtin-package ${match[1]}: not a package name: ${match[2]}`);
+    if (match[2]) map.set(match[1], match[2]);
+    else map.delete(match[1]);
+  }
+  return map;
+}
+
+// The compiler's own installation, where the packages of the built-in map are pinned.
+const compilerDirectory = dirname(fileURLToPath(import.meta.url));
 
 // Static `require('literal')` calls of one module, with the node of each call.
 export function requireCalls(source) {
@@ -131,7 +160,7 @@ function packageFile(found, name, subpath) {
 // `require` calls, relative ones inside a package and bare ones naming other installed
 // packages, which are compiled from source with it (found from the requiring module as Node's
 // `require` finds them). Node.js built-in modules are recorded, not loaded.
-export function loadPackage(name, fromDirectory, projectRoot) {
+export function loadPackage(name, fromDirectory, projectRoot, { builtinPackages = builtinPackageMap() } = {}) {
   if (!packageName.test(name)) throw new Error('Expected an exact package name after --compile-package: ' + name);
   const root = locatePackage(name, fromDirectory, projectRoot, 'package is not installed within the selected project');
   const { folder, data } = root;
@@ -146,9 +175,10 @@ export function loadPackage(name, fromDirectory, projectRoot) {
   // the graph reaches -> its name.
   const packages = new Map([[folder, name]]);
   const modules = new Map();
-  const pending = [{ file: entry, folder, name }];
+  // `bound`: the directory package lookups stay inside (none for the compiler's own packages).
+  const pending = [{ file: entry, folder, name, bound: projectRoot }];
   while (pending.length) {
-    const { file, folder: home, name: owner } = pending.pop();
+    const { file, folder: home, name: owner, bound } = pending.pop();
     if (modules.has(file)) continue;
     const original = readFileSync(file, 'utf8');
     const unwrapped = unwrapModule(ts.createSourceFile(file, original, ts.ScriptTarget.ES2022, true, ts.ScriptKind.JS));
@@ -165,27 +195,44 @@ export function loadPackage(name, fromDirectory, projectRoot) {
       if (call.specifier.startsWith('./') || call.specifier.startsWith('../')) {
         const target = resolveRelative(file, call.specifier, home, owner);
         requires.set(call.specifier, target);
-        pending.push({ file: target, folder: home, name: owner });
+        pending.push({ file: target, folder: home, name: owner, bound });
         continue;
       }
       const builtin = builtinModuleName(call.specifier);
-      if (builtin) {
+      const mapped = builtin && builtinPackages.get(builtin);
+      if (builtin && !mapped) {
         builtins.set(call.specifier, builtin);
         continue;
       }
-      const spec = packageNameOf(call.specifier);
+      const spec = mapped ? { name: mapped, subpath: '' } : packageNameOf(call.specifier);
       if (!spec) throw new Error(`${at()}: unsupported require('${call.specifier}')`);
       let found;
+      let within = bound;
       try {
-        found = locatePackage(spec.name, dirname(file), projectRoot, 'package is not installed');
+        // A mapped built-in is the copy pinned with the compiler, else one the project installs.
+        if (mapped) {
+          try {
+            found = locatePackage(spec.name, compilerDirectory, undefined, 'package is not installed');
+            within = undefined;
+          } catch {
+            found = locatePackage(spec.name, dirname(file), projectRoot, 'package is not installed');
+            within = projectRoot;
+          }
+        } else found = locatePackage(spec.name, dirname(file), bound, 'package is not installed');
       } catch (error) {
-        throw new Error(`${at()}: package dependency ${call.specifier} cannot be compiled: ${error.message}`);
+        const what = mapped ? `the Node.js built-in ${builtin} (compiled from the package ${mapped}, see --builtin-package)` : `package dependency ${call.specifier}`;
+        throw new Error(`${at()}: ${what} cannot be compiled: ${error.message}`);
+      }
+      // The package a built-in maps to requiring that built-in itself would load itself in place
+      // of Node.js's module: no package provides it there.
+      if (mapped && found.folder === home) {
+        throw new Error(`${at()}: require('${call.specifier}') is the Node.js built-in ${builtin}, which compiles from the package ${mapped} (see --builtin-package); ${mapped} requires it itself, so no compiled module provides it`);
       }
       const known = packages.get(found.folder);
       if (known === undefined) packages.set(found.folder, spec.name);
       const target = packageFile(found, spec.name, spec.subpath);
       requires.set(call.specifier, target);
-      pending.push({ file: target, folder: found.folder, name: spec.name });
+      pending.push({ file: target, folder: found.folder, name: spec.name, bound: within });
     }
     modules.set(file, { file, requires, builtins, folder: home, package: owner, ...(unwrapped === undefined ? {} : { text }) });
   }

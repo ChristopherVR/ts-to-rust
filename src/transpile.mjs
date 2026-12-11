@@ -244,7 +244,7 @@ function formatDiagnostic(diagnostic) {
   return `${diagnostic.file.fileName}:${line + 1}:${character + 1}: TS${diagnostic.code}: ${message}`;
 }
 
-export function analyzeFile(input, project, { allowPackages = [], compilePackages = [], packageSources = [], interopPackages = [] } = {}) {
+export function analyzeFile(input, project, { allowPackages = [], compilePackages = [], packageSources = [], interopPackages = [], builtinPackages = [] } = {}) {
   checkInteropPackages(interopPackages);
   const both = interopPackages.find(name => compilePackages.includes(name));
   if (both) throw new Error(`--interop-package ${both}: the package is also selected by --compile-package`);
@@ -270,7 +270,7 @@ export function analyzeFile(input, project, { allowPackages = [], compilePackage
       const sources = [...new Set([...ts.createProgram({ rootNames: hostRoots(input, options), options }).getSourceFiles()
         .filter(file => !file.isDeclarationFile && !file.fileName.split(/[\\/]/u).includes('node_modules'))
         .map(file => resolve(file.fileName)), ...packageSourceFiles(packageSources).map(file => resolve(file))])];
-      lowered = lowerPackages(input, project && dirname(project), compilePackages, sources);
+      lowered = lowerPackages(input, project && dirname(project), compilePackages, sources, { builtinPackages });
     } catch (error) {
       if (error instanceof JsError) throw new Error(error.message);
       throw error;

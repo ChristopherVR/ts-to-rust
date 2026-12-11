@@ -10,7 +10,7 @@
 import { readFileSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
 import ts from 'typescript';
-import { loadPackage } from './js-packages.mjs';
+import { builtinPackageMap, loadPackage } from './js-packages.mjs';
 import { buildModel, jsFail } from './js-model.mjs';
 import { coverage, inferTypes } from './infer.mjs';
 import { emitPackage, mapPosition, virtualPath } from './js-emit.mjs';
@@ -126,8 +126,9 @@ function analyzePackage(pkg, errors, imported) {
 // Analyze the packages and return the typed modules that replace their JavaScript. `sources`
 // are the program's TypeScript modules (the input and every module it reaches): a package
 // imported by a dependency of the input keeps what that dependency imports and names.
-export function lowerPackages(input, projectRoot, names, sources = [input]) {
-  const packages = names.map(name => loadPackage(name, dirname(input), projectRoot));
+export function lowerPackages(input, projectRoot, names, sources = [input], { builtinPackages = [] } = {}) {
+  const builtins = builtinPackageMap(builtinPackages);
+  const packages = names.map(name => loadPackage(name, dirname(input), projectRoot, { builtinPackages: builtins }));
   // Each package is analyzed with the packages it requires; one package's modules cannot be
   // analyzed twice (selected on its own and required by another, or required by two).
   const analyzedBy = new Map();
@@ -153,8 +154,8 @@ export function lowerPackages(input, projectRoot, names, sources = [input]) {
 
 // Inference coverage of a whole package: every binding, parameter, property and result of
 // its JavaScript, whether reachable from a program or not.
-export function packageCoverage(name, fromDirectory) {
-  const pkg = loadPackage(name, fromDirectory);
+export function packageCoverage(name, fromDirectory, { builtinPackages = [] } = {}) {
+  const pkg = loadPackage(name, fromDirectory, undefined, { builtinPackages: builtinPackageMap(builtinPackages) });
   const errors = [];
   const { model, types } = analyzePackage(pkg, errors);
   const relativeTo = message => message.replaceAll(pkg.folder.replaceAll('\\', '/') + '/', '').replaceAll(pkg.folder + '\\', '');

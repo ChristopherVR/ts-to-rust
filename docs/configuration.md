@@ -11,7 +11,7 @@ The compiler is configured entirely by command-line flags and by the project's `
 ```text
 node bin/ts-to-rust.mjs [--project tsconfig.json] [--emitter path] [--allow-package name]...
   [--compile-package name]... [--package-source name=dir]... [--interop-package name]...
-  [--virtual-clock] --input file.ts|file.mts|file.cts --output file.rs
+  [--builtin-package builtin=package]... [--virtual-clock] --input file.ts|file.mts|file.cts --output file.rs
 ```
 
 The synopses on this page run the front end from a checkout (`node bin/ts-to-rust.mjs`); the [installed binary](#the-installed-binary) takes the same arguments as `ts-to-rust ...`.
@@ -25,6 +25,7 @@ The synopses on this page run the front end from a checkout (`node bin/ts-to-rus
 | `--allow-package` | exact package name | yes | Include an installed package's TypeScript source, resolved under the program's own options. See [Module resolution](modules/resolution.md). |
 | `--package-source` | `NAME=DIR` | yes | Compile a TypeScript package from `DIR` under its own `DIR/tsconfig.json`. `DIR/package.json`'s `name` must be `NAME`; a name may be given once. See [TypeScript packages](modules/typescript-packages.md). |
 | `--compile-package` | exact package name | yes | Compile an untyped CommonJS package from its JavaScript with inferred types. See [JavaScript packages](modules/javascript-packages.md). |
+| `--builtin-package` | `builtin=package` or `builtin=` | yes | Change the built-in map of `--compile-package`: compile the Node.js built-in module `builtin`, when a compiled package requires it, from the npm package `package`; `builtin=` keeps Node.js's own module (not compiled). See [Node.js built-in modules](modules/javascript-packages.md#node-js-built-in-modules). |
 | `--interop-package` | exact package name | yes | Keep the package as JavaScript, run by embedded QuickJS. Cannot be combined with `--compile-package` for the same package. See [Interop mode](modules/interop.md). |
 | `--virtual-clock` | | no | Run timers on a virtual clock instead of the wall clock, for deterministic tests: a program never waits for a timer. See [Timers](language/async.md#timers). |
 | `--help` | | | Print usage and exit. |
@@ -59,7 +60,7 @@ Exit status 0 means the audit passed; 1 means it was blocked or an operational e
 ## `ts-to-rust infer` (inference coverage)
 
 ```text
-node bin/ts-to-rust.mjs infer --package name [--from dir] [--report report.json]
+node bin/ts-to-rust.mjs infer --package name [--from dir] [--report report.json] [--builtin-package builtin=package]...
 ```
 
 | Flag | Value | Meaning |
