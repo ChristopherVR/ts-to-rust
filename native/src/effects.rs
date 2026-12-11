@@ -820,7 +820,9 @@ impl<'a> Effects<'a> {
             }
             Expr::PromiseAllTuple { items, .. } => self.expressions(items),
             Expr::QueueMicrotask { callback } => self.expression(callback),
-            Expr::SetTimeout { callback, delay } => {
+            Expr::SetTimeout {
+                callback, delay, ..
+            } => {
                 self.expression(callback);
                 self.expression(delay);
             }

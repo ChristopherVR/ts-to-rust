@@ -157,8 +157,9 @@ test('inline and cached fatal/replacement decoders preserve JS results and error
 test('unsupported decoder behavior fails without replacing valid native source', async t => {
   for (const [label, setup, expression, expected] of [
     ['streaming', '', "new TextDecoder('utf-8').decode(bytes, {stream: true})", /one-shot/u],
-    ['other label', '', "new TextDecoder('windows-1252').decode(bytes)", /literal encoding/u],
-    ['dynamic options', 'const keep = true;', "new TextDecoder('utf-8', { ignoreBOM: keep }).decode(bytes)", /options must be literal boolean/u],
+    ['ICU label', '', "new TextDecoder('shift_jis').decode(bytes)", /shift_jis encoding is not supported by the host layer/u],
+    ['unknown label', '', "new TextDecoder('utf-7').decode(bytes)", /"utf-7" encoding is not supported/u],
+    ['options object', 'const options = { fatal: true };', "new TextDecoder('utf-8', options).decode(bytes)", /options must be an object literal/u],
     ['shadow constructor', 'declare class TextDecoder { decode(bytes: Uint8Array): string; }', 'new TextDecoder().decode(bytes)', /unsupported class modifier: declare/u],
     ['exported decoder', 'export const decoder = new TextDecoder();', 'decoder.decode(bytes)', /must remain private/u],
   ]) await t.test(label, child => {

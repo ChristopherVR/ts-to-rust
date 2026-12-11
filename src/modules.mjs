@@ -15,7 +15,7 @@ function matchesAlias(path, pattern) {
     && path.length >= pattern.length - 1;
 }
 
-export function discoverModules(source, program, project, allowPackages, fail, compilePackages = [], units, interop) {
+export function discoverModules(source, program, project, allowPackages, fail, compilePackages = [], units, interop, isHostModule) {
   const checker = units ? units.checker : program.getTypeChecker();
   const { paths } = program.getCompilerOptions();
   const packages = allowlistedPackages(program, project, allowPackages);
@@ -185,6 +185,16 @@ export function discoverModules(source, program, project, allowPackages, fail, c
         if (!symbol) fail(statement, 'unresolved CommonJS import');
         visitDependency(reference.expression, statement, true);
         namespaceImports.add(symbol);
+      } else if (ts.isImportDeclaration(statement) && ts.isStringLiteral(statement.moduleSpecifier)
+          && isHostModule?.(statement.moduleSpecifier.text)) {
+        // A Node.js built-in module the host platform layer provides (src/host.mjs): its
+        // functions lower to host operations where they are called.
+        const clause = statement.importClause;
+        if (!clause?.isTypeOnly && (!clause?.namedBindings || clause.name || !ts.isNamedImports(clause.namedBindings)
+            || statement.attributes)) {
+          fail(statement, `import named functions of ${statement.moduleSpecifier.text} (import { readFileSync } from 'node:fs')`);
+        }
+        continue;
       } else if ((ts.isImportDeclaration(statement) || ts.isExportDeclaration(statement))
           && interop?.importStatement(statement, fail)) {
         // A package kept as JavaScript (--interop-package): not a module of the program.

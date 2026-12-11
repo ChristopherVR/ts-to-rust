@@ -4,7 +4,7 @@ import vm from 'node:vm';
 import { lowerPackages, originOf, packageHost } from './js-lane.mjs';
 import { JsError } from './js-model.mjs';
 import { discoverModules, typeOnlyStatement } from './modules.mjs';
-import { createHost } from './host.mjs';
+import { createHost, hostRoots, isHostModule } from './host.mjs';
 import { checkInteropPackages, createInterop } from './interop.mjs';
 import { loadUnits, packageSourceFiles, unitContext, UnitMap, unitNotes, unitOptions } from './package-units.mjs';
 import { createModuleEvaluator } from './const-eval.mjs';
@@ -224,7 +224,7 @@ export function analyzeFile(input, project, { allowPackages = [], compilePackage
       // The TypeScript modules that may import a compiled package: the program's own (before
       // the packages are typed, a package import resolves to its declarations) and those of
       // every package compiled from source.
-      const sources = [...new Set([...ts.createProgram({ rootNames: [input], options }).getSourceFiles()
+      const sources = [...new Set([...ts.createProgram({ rootNames: hostRoots(input, options), options }).getSourceFiles()
         .filter(file => !file.isDeclarationFile && !file.fileName.split(/[\\/]/u).includes('node_modules'))
         .map(file => resolve(file.fileName)), ...packageSourceFiles(packageSources).map(file => resolve(file))])];
       lowered = lowerPackages(input, project && dirname(project), compilePackages, sources);
@@ -240,7 +240,7 @@ export function analyzeFile(input, project, { allowPackages = [], compilePackage
   const units = packageSources.length ? loadUnits(packageSources, baseHost) : undefined;
   if (units?.owner(resolve(input))) throw new Error('Input belongs to a package compiled from source: ' + input);
   const host = units ? units.wrapHost(baseHost(options), options) : baseHost(options);
-  const program = ts.createProgram({ rootNames: [input], options, host });
+  const program = ts.createProgram({ rootNames: hostRoots(input, options), options, host });
   const source = program.getSourceFile(input);
   if (!source) throw new Error('Input TypeScript file could not be loaded: ' + input);
   const diagnostics = ts.getPreEmitDiagnostics(program).filter(d => d.category === ts.DiagnosticCategory.Error);
@@ -282,6 +282,7 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
   const host = createHost({ checker, fail, isDefaultLibrary, expression: (node, locals) => expression(node, locals),
     coerce: (value, target, node) => coerce(value, target, node), stripAssertions: node => stripAssertions(node),
     isPure: node => isPure(node), insideCaughtBlock: node => insideCaughtBlock(node),
+    staticDecoder: node => staticDecoder(node),
     shorthandValue: (property, locals) => {
       const local = locals.get(checker.getShorthandAssignmentValueSymbol(property));
       if (!local) fail(property, 'a shorthand property of a host API argument must name a local');
@@ -289,7 +290,7 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
         : { kind: 'variable', name: local.name } };
     } });
   const { numbers: modules, namespaceImports, dependencies } = discoverModules(source, program, project, allowPackages, fail,
-    compilePackages, units, interop);
+    compilePackages, units, interop, isHostModule);
   const symbols = keyed();
   const funcs = keyed();
   const constants = keyed();
@@ -322,7 +323,7 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
   let currentThis;
   // Async functions and promises (see src/promises.mjs).
   const promises = createPromiseLowering({
-    checker, fail, isDefaultLibrary, hasFn, elementOf,
+    checker, fail, isDefaultLibrary, hasFn, elementOf, domException: (node, locals) => host.domException(node, locals),
     isComposite: type => isCollection(type) || Boolean(recordOf(type)),
     valueType: type => valueType(type), coerce: (value, target, node) => coerce(value, target, node),
     owned: (value, node) => owned(value, node), returned: (value, node) => returned(value, node),
@@ -1827,7 +1828,7 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
             encoders.add(checker.getSymbolAtLocation(declaration.name));
             continue;
           }
-          if (isDecoder(declaration.initializer)) {
+          if (isDecoder(declaration.initializer) && decoderConfig(declaration.initializer)) {
             if (hasExport || exportedBinding === checker.getSymbolAtLocation(declaration.name)) {
               fail(declaration, 'TextDecoder objects must remain private');
             }
@@ -2059,6 +2060,9 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
   const typeAt = node => chainValues.size && inChain(node)
     ? checker.getNonNullableType(checker.getTypeAtLocation(node)) : checker.getTypeAtLocation(node);
   function optionalChain(node, locals) {
+    // `signal?.throwIfAborted()` and other host calls for their effect (src/host.mjs).
+    const hosted = host.optionalCall(node, locals);
+    if (hosted) return hosted;
     let link;
     for (let current = node; ts.isPropertyAccessExpression(current) || ts.isElementAccessExpression(current)
         || ts.isCallExpression(current) || ts.isNonNullExpression(current); current = current.expression) {
@@ -2951,6 +2955,7 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
           let input = expression(node.arguments[0], locals);
           if (input.type === 'typed<u8>') input = { type: 'bytes', ir: coerce(input, 'bytes', node.arguments[0]) };
           if (input.type !== 'bytes') fail(node, 'TextDecoder input must be a Uint8Array');
+          if (decoder.single !== undefined) return host.decodeSingleByte(decoder.single, decoder.fatal, input.ir);
           return { type: 'text', ir: { kind: 'decodetext', ...decoder, input: input.ir } };
         }
       }
@@ -5551,6 +5556,14 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
     return found;
   }
 
+  // A decoder configured at compile time: a module binding of one, or `new TextDecoder(...)`
+  // with a literal label and literal options.
+  function staticDecoder(node) {
+    node = stripParens(node);
+    if (isDecoder(node)) return decoderConfig(node);
+    return ts.isIdentifier(node) ? decoders.get(checker.getSymbolAtLocation(node)) : undefined;
+  }
+
   function isDecoder(node) {
     return node && ts.isNewExpression(node) && ts.isIdentifier(node.expression)
       && node.expression.text === 'TextDecoder';
@@ -5564,18 +5577,20 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
     const args = ctor.arguments ?? [];
     if (ctor.typeArguments || args.length > 2) fail(ctor, 'unsupported TextDecoder constructor arguments');
     const label = args[0];
-    const encoding = label === undefined ? 'utf8' : ts.isStringLiteral(label) ? decoderLabels.get(label.text) : undefined;
-    if (!encoding) fail(label, 'TextDecoder requires a supported literal encoding');
+    // A label computed at run time makes a host decoder value (src/host.mjs).
+    if (label !== undefined && !ts.isStringLiteral(label)) return undefined;
+    const resolved = label === undefined ? { utf: 'utf-8' } : host.literalEncoding(label, label.text);
+    const encoding = resolved.utf ? decoderLabels.get(resolved.utf) : 'single';
     const options = args[1];
     let keepBom = false;
     let fatal = false;
     if (options) {
-      if (!ts.isObjectLiteralExpression(options)) fail(options, 'TextDecoder options must be a literal object');
+      if (!ts.isObjectLiteralExpression(options)) return undefined;
       const seen = new Set();
       for (const option of options.properties) {
         if (!ts.isPropertyAssignment(option) || !(ts.isIdentifier(option.name) || ts.isStringLiteral(option.name))
             || ![K.TrueKeyword, K.FalseKeyword].includes(option.initializer.kind)) {
-          fail(option, 'TextDecoder options must be literal boolean properties');
+          return undefined;
         }
         const key = option.name.text;
         if (!['fatal', 'ignoreBOM'].includes(key) || seen.has(key)) fail(option, 'unsupported or repeated TextDecoder option');
@@ -5585,6 +5600,7 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
         if (key === 'ignoreBOM') keepBom = enabled;
       }
     }
+    if (encoding === 'single') return { single: resolved.single, fatal };
     return { encoding, keep_bom: keepBom, fatal };
   }
 
@@ -6128,7 +6144,7 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
       // A call for its effect: a function returning nothing, or a result left unused.
       const call = expression(update, locals);
       if (call.ir.kind !== 'call' && call.ir.kind !== 'invoke' && call.ir.kind !== 'callfunc' && call.ir.kind !== 'mutate'
-          && call.ir.kind !== 'arraypop' && !(call.ir.kind === 'datecall' && call.ir.op.startsWith('set'))) {
+          && call.ir.kind !== 'arraypop' && call.ir.kind !== 'host' && !(call.ir.kind === 'datecall' && call.ir.op.startsWith('set'))) {
         fail(update, 'only calls to module functions can be statements');
       }
       // A call that never returns (it always throws): control does not continue.
@@ -6728,6 +6744,8 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
         if (!errorRoot || classOf(value.type) !== errorRoot.name) fail(node, 'only objects of classes extending Error can be thrown');
         return [{ kind: 'throwobject', value: value.ir }];
       }
+      const dom = thrown && host.domException(thrown, locals);
+      if (dom) return [{ kind: 'throw', name: dom.name, message: dom.message }];
       const errors = ['Error', 'TypeError', 'RangeError', 'SyntaxError', 'ReferenceError', 'EvalError', 'URIError'];
       if (!thrown || !ts.isNewExpression(thrown) || !ts.isIdentifier(thrown.expression)
           || !errors.includes(thrown.expression.text) || !builtin(thrown.expression)) {

@@ -9,7 +9,9 @@
 // The target is a host with these APIs (as Node.js is): feature detection of them
 // (`typeof globalThis.crypto`, `crypto?.getRandomValues`) folds to present, while other
 // non-ECMAScript globals stay absent (see `hostTypeof` in transpile.mjs).
+import { fileURLToPath } from 'node:url';
 import ts from 'typescript';
+import { ENCODINGS, FIRST_SINGLE_BYTE, encodingOfLabel } from './host-encoding.mjs';
 
 const K = ts.SyntaxKind;
 
@@ -19,6 +21,11 @@ const HOST_TYPES = new Map([
   ['SubtleCrypto', { type: 'host<subtle>', members: { digest: 'function', importKey: 'function', encrypt: 'function',
     decrypt: 'function', sign: 'function', verify: 'function' } }],
   ['CryptoKey', { type: 'host<cryptokey>', members: {} }],
+  ['AbortController', { type: 'host<abortcontroller>', members: { signal: 'object', abort: 'function' } }],
+  ['AbortSignal', { type: 'host<abortsignal>', members: { aborted: 'boolean', throwIfAborted: 'function' } }],
+  // Only `performance.now()` (see `expression`); the object is not a value.
+  ['Performance', { members: { now: 'function' } }],
+  ['TextDecoder', { type: 'host<textdecoder>', members: { decode: 'function', encoding: 'string', fatal: 'boolean', ignoreBOM: 'boolean' } }],
 ]);
 // Host globals and their `typeof`; objects name their interface in HOST_TYPES.
 const HOST_GLOBALS = new Map([
@@ -26,9 +33,38 @@ const HOST_GLOBALS = new Map([
   ['atob', { typeof: 'function' }],
   ['btoa', { typeof: 'function' }],
   ['structuredClone', { typeof: 'function' }],
+  ['encodeURIComponent', { typeof: 'function' }],
+  ['encodeURI', { typeof: 'function' }],
+  ['decodeURIComponent', { typeof: 'function' }],
+  ['decodeURI', { typeof: 'function' }],
+  ['performance', { typeof: 'object', interface: 'Performance' }],
+  ['AbortController', { typeof: 'function' }],
+  ['AbortSignal', { typeof: 'function' }],
 ]);
+// Global functions from one string to a string (that can throw).
+const TEXT_FUNCTIONS = new Set(['atob', 'btoa', 'encodeURIComponent', 'encodeURI', 'decodeURIComponent', 'decodeURI']);
 const USAGES = { encrypt: 1, decrypt: 2, sign: 4, verify: 8, deriveKey: 16, deriveBits: 32, wrapKey: 64, unwrapKey: 128 };
 const TYPED = new Map([['Uint8Array', 'typed<u8>'], ['Uint32Array', 'typed<u32>'], ['Int32Array', 'typed<i32>']]);
+
+// The Node.js built-in modules the layer provides, and the declarations of them it adds to a
+// program without `@types/node` (they declare only the supported functions).
+const HOST_MODULES = new Set(['node:fs', 'fs', 'node:fs/promises', 'fs/promises']);
+const NODE_DECLARATIONS = fileURLToPath(new URL('./host-node.d.ts', import.meta.url));
+
+export const isHostModule = specifier => HOST_MODULES.has(specifier);
+
+// A program's root files: the input, and the layer's Node.js declarations unless the program
+// has `@types/node`.
+export function hostRoots(input, options) {
+  const types = ts.resolveTypeReferenceDirective('node', input, options, ts.sys).resolvedTypeReferenceDirective;
+  return types ? [input] : [input, NODE_DECLARATIONS];
+}
+
+const normalized = path => path.replace(/\\/gu, '/');
+// A declaration of a Node.js built-in module: the layer's own, or `@types/node`'s.
+const isNodeDeclarationFile = file => normalized(file.fileName) === normalized(NODE_DECLARATIONS)
+  || normalized(file.fileName).includes('/node_modules/@types/node/');
+const TEXT_ENCODINGS = new Map([['utf8', false], ['utf-8', false], ['latin1', true]]);
 
 export function createHost(ctx) {
   const { checker, fail, isDefaultLibrary } = ctx;
@@ -273,8 +309,190 @@ export function createHost(ctx) {
     return interfaceAt(node.expression.expression) === 'Crypto' ? strip(node.arguments[0]) : undefined;
   }
 
+  // A literal label's encoding for a decoder the front end configures at compile time: one of
+  // the UTF encodings, or { single } (its index among ENCODINGS). Fails for a label Node.js
+  // rejects or decodes with ICU.
+  function literalEncoding(node, label) {
+    const encoding = encodingOfLabel(label);
+    if (!encoding || encoding === 'replacement') fail(node, `TextDecoder: the "${label}" encoding is not supported (a RangeError)`);
+    const index = ENCODINGS.indexOf(encoding);
+    if (index >= FIRST_SINGLE_BYTE) return { single: index, name: encoding };
+    if (!encoding.startsWith('utf-')) fail(node, `TextDecoder: the ${encoding} encoding is not supported by the host layer`);
+    return { utf: encoding };
+  }
+
+  // `decodeSingleByte`: decoding with a single-byte encoding the front end resolved.
+  function decodeSingleByte(index, fatal, input) {
+    return host('decodeSingleByte', [{ kind: 'literal', type: 'f64', value: String(index) },
+      { kind: 'literal', type: 'bool', value: String(fatal) }, input], 'text');
+  }
+
+  // `new TextDecoder(label?, { fatal?, ignoreBOM? }?)` as a value: a decoder whose label is
+  // resolved at run time.
+  function newDecoder(node, locals) {
+    const args = node.arguments ?? [];
+    if (args.length > 2 || args.some(ts.isSpreadElement)) fail(node, 'TextDecoder takes a label and options');
+    const given = args[0] && !(ts.isIdentifier(strip(args[0])) && strip(args[0]).text === 'undefined') ? strip(args[0]) : undefined;
+    // A literal label Node.js rejects, or that names an encoding the layer lacks, fails here.
+    if (given && ts.isStringLiteralLike(given)) literalEncoding(given, given.text);
+    const label = given ? lower(given, locals, 'text', 'the TextDecoder label') : { kind: 'literal', type: 'text', value: 'utf-8' };
+    const flags = { fatal: { kind: 'literal', type: 'bool', value: 'false' }, ignoreBOM: { kind: 'literal', type: 'bool', value: 'false' } };
+    if (args[1]) {
+      const properties = literalProperties(args[1], 'TextDecoder options', ['fatal', 'ignoreBOM']);
+      if (!properties) fail(args[1], 'TextDecoder options must be an object literal');
+      for (const [key, value] of properties) flags[key] = lower(value, locals, 'bool', `the ${key} option`);
+    }
+    return host('textDecoder', [label, flags.fatal, flags.ignoreBOM], 'host<textdecoder>');
+  }
+
+  function decoderCall(node, method, receiver, locals) {
+    const args = node.arguments;
+    if (method === 'decode') {
+      if (args.length !== 1 || ts.isSpreadElement(args[0])) fail(node, 'only one-shot TextDecoder.decode of one Uint8Array is supported');
+      return host('textDecode', [receiver, lower(args[0], locals, 'bytes', 'TextDecoder input')], 'text');
+    }
+    fail(node, `TextDecoder.${method} is not supported`);
+  }
+
+  // The Node.js module function a call's callee names (`readFileSync` imported from 'node:fs'):
+  // its module without the `node:` prefix, and its name.
+  function nodeFunction(callee) {
+    callee = strip(callee);
+    if (!ts.isIdentifier(callee)) return undefined;
+    let symbol = checker.getSymbolAtLocation(callee);
+    if (symbol && symbol.flags & ts.SymbolFlags.Alias) symbol = checker.getAliasedSymbol(symbol);
+    const declaration = symbol?.declarations?.[0];
+    if (!declaration || !isNodeDeclarationFile(declaration.getSourceFile())) return undefined;
+    let module = declaration.parent;
+    while (module && !ts.isModuleDeclaration(module)) module = module.parent;
+    if (!module || !ts.isStringLiteral(module.name)) return undefined;
+    return { module: module.name.text.replace(/^node:/u, ''), name: symbol.name };
+  }
+
+  // A literal text encoding of `readFileSync(path, encoding)`: whether it is Latin-1.
+  function textEncoding(node) {
+    let literal = strip(node);
+    const properties = literalProperties(literal, 'readFile options', ['encoding']);
+    if (properties) literal = properties.get('encoding') && strip(properties.get('encoding'));
+    if (!literal || !ts.isStringLiteralLike(literal) || !TEXT_ENCODINGS.has(literal.text)) {
+      fail(node, "readFile: the encoding must be the literal 'utf8', 'utf-8' or 'latin1'");
+    }
+    return { kind: 'literal', type: 'bool', value: String(TEXT_ENCODINGS.get(literal.text)) };
+  }
+
+  function recursiveOption(node, locals) {
+    if (!node) return { kind: 'literal', type: 'bool', value: 'false' };
+    const properties = literalProperties(node, 'mkdir options', ['recursive']);
+    if (!properties) fail(node, 'mkdir options must be an object literal');
+    const recursive = properties.get('recursive');
+    return recursive ? lower(recursive, locals, 'bool', 'the recursive option') : { kind: 'literal', type: 'bool', value: 'false' };
+  }
+
+  // `readFileSync(...)` and the other functions of `node:fs` and `node:fs/promises`.
+  function nodeCall(node, { module, name }, locals) {
+    const args = node.arguments;
+    if (args.some(ts.isSpreadElement)) fail(node, 'spread arguments are unsupported');
+    const promised = module === 'fs/promises';
+    if (module !== 'fs' && !promised) fail(node, `${module}.${name} is not supported by the host layer`);
+    const base = promised ? { readFile: 'readFile', writeFile: 'writeFile', readdir: 'readdir', mkdir: 'mkdir' }[name]
+      : { readFileSync: 'readFile', writeFileSync: 'writeFile', existsSync: 'exists', readdirSync: 'readdir', mkdirSync: 'mkdir' }[name];
+    if (!base) fail(node, `${name} of ${module} is not supported by the host layer`);
+    const op = suffix => `fs.${suffix}${promised ? '' : 'Sync'}`;
+    const path = () => lower(args[0], locals, 'text', 'the path');
+    const promise = inner => promised ? `promise<${inner}>` : inner;
+    const expect = (count, usage) => {
+      if (!count.includes(args.length)) fail(node, `${name} takes ${usage}`);
+    };
+    if (base === 'readFile') {
+      expect([1, 2], 'a path and an optional encoding');
+      if (args.length === 1) return host(op('readFile'), [path()], promise('typed<u8>'));
+      return host(op('readFileText'), [path(), textEncoding(args[1])], promise('text'));
+    }
+    if (base === 'writeFile') {
+      expect([2], 'a path and a string or Uint8Array');
+      const data = ctx.expression(strip(args[1]), locals);
+      if (data.type === 'text') return host(op('writeFileText'), [path(), data.ir], promise('void'));
+      if (data.type !== 'typed<u8>' && data.type !== 'bytes') fail(args[1], `${name}: the data must be a string or a Uint8Array`);
+      const bytes = data.type === 'bytes' ? data.ir : ctx.coerce(data, 'bytes', args[1]);
+      return host(op('writeFileBytes'), [path(), bytes], promise('void'));
+    }
+    if (base === 'exists') {
+      expect([1], 'a path');
+      return host('fs.existsSync', [path()], 'bool');
+    }
+    if (base === 'readdir') {
+      expect([1], 'a path (options are unsupported)');
+      return host(op('readdir'), [path()], promise('array<text>'));
+    }
+    expect([1, 2], 'a path and optional { recursive }');
+    return host(op('mkdir'), [path(), recursiveOption(args[1], locals)], promise('void'));
+  }
+
+  // A signal that may be undefined (`signal?.aborted`).
+  function maybeSignal(node, locals) {
+    const value = ctx.expression(strip(node), locals);
+    if (value.type === 'host<abortsignal>') return { optional: false, ir: value.ir };
+    if (value.type === 'optional<host<abortsignal>>') return { optional: true, ir: value.ir };
+    fail(node, `expected an AbortSignal, got ${value.type}`);
+  }
+
+  // `signal?.throwIfAborted()`: a host call for its effect on a receiver that may be undefined.
+  function optionalCall(node, locals) {
+    if (!ts.isCallExpression(node) || node.questionDotToken || !ts.isPropertyAccessExpression(node.expression)) return undefined;
+    const target = node.expression;
+    if (!target.questionDotToken || target.name.text !== 'throwIfAborted' || node.arguments.length
+        || interfaceAt(target.expression) !== 'AbortSignal') return undefined;
+    const signal = maybeSignal(target.expression, locals);
+    return host(signal.optional ? 'throwIfAbortedOptional' : 'throwIfAborted', [signal.ir], 'void');
+  }
+
   function expression(node, locals) {
+    if (ts.isCallExpression(node)) {
+      const imported = nodeFunction(node.expression);
+      if (imported) return nodeCall(node, imported, locals);
+    }
+    if (ts.isNewExpression(node) && ts.isIdentifier(node.expression) && node.expression.text === 'TextDecoder'
+        && libraryDeclared(checker.getSymbolAtLocation(node.expression))) {
+      return newDecoder(node, locals);
+    }
+    if (ts.isNewExpression(node) && ts.isIdentifier(node.expression) && node.expression.text === 'AbortController'
+        && libraryDeclared(checker.getSymbolAtLocation(node.expression))) {
+      if (node.arguments?.length) fail(node, 'AbortController takes no arguments');
+      return host('abortController', [], 'host<abortcontroller>');
+    }
+    if (ts.isPropertyAccessExpression(node) && !(ts.isCallExpression(node.parent) && node.parent.expression === node)) {
+      const owner = interfaceAt(node.expression);
+      if (owner === 'AbortController' && node.name.text === 'signal') {
+        return host('abortSignal', [lower(node.expression, locals, 'host<abortcontroller>', 'the controller')], 'host<abortsignal>');
+      }
+      if (owner === 'AbortSignal' && node.name.text === 'aborted') {
+        return host('aborted', [lower(node.expression, locals, 'host<abortsignal>', 'the signal')], 'bool');
+      }
+      if (owner === 'AbortSignal' || owner === 'AbortController') fail(node, `${owner}.${node.name.text} is not supported by the host layer`);
+    }
+    if (ts.isCallExpression(node) && ts.isPropertyAccessExpression(node.expression) && ts.isIdentifier(node.expression.expression)
+        && node.expression.expression.text === 'AbortSignal' && libraryDeclared(checker.getSymbolAtLocation(node.expression.expression))) {
+      const method = node.expression.name.text;
+      if (method === 'abort' && !node.arguments.length) return host('abortedSignal', [], 'host<abortsignal>');
+      if (method === 'timeout' && node.arguments.length === 1) {
+        const delay = strip(node.arguments[0]);
+        if (ts.isNumericLiteral(delay) && !(Number.isInteger(Number(delay.text)) && Number(delay.text) <= 0xFFFFFFFF)) {
+          fail(delay, 'AbortSignal.timeout takes an integer delay from 0 to 2^32 - 1');
+        }
+        return host('abortTimeout', [lower(delay, locals, 'f64', 'the delay')], 'host<abortsignal>');
+      }
+      fail(node, `AbortSignal.${method} is not supported by the host layer`);
+    }
+    if (ts.isPropertyAccessExpression(node) && interfaceAt(node.expression) === 'TextDecoder'
+        && ['encoding', 'fatal', 'ignoreBOM'].includes(node.name.text) && !ctx.staticDecoder(node.expression)) {
+      const op = { encoding: 'textDecoderEncoding', fatal: 'textDecoderFatal', ignoreBOM: 'textDecoderIgnoreBom' }[node.name.text];
+      return host(op, [lower(node.expression, locals, 'host<textdecoder>', 'the decoder')], node.name.text === 'encoding' ? 'text' : 'bool');
+    }
     const name = globalName(node);
+    if (ts.isCallExpression(node) && ts.isPropertyAccessExpression(node.expression) && node.expression.name.text === 'now'
+        && globalName(node.expression.expression) === 'performance' && !node.arguments.length) {
+      return host('performanceNow', [], 'f64');
+    }
     if (name === 'crypto') return host('crypto', [], 'host<crypto>');
     if (ts.isPropertyAccessExpression(node) && node.name.text === 'subtle' && interfaceAt(node.expression) === 'Crypto') {
       return host('subtle', [lower(node.expression, locals, 'host<crypto>', 'the crypto object')], 'host<subtle>');
@@ -286,7 +504,7 @@ export function createHost(ctx) {
     }
     if (!ts.isCallExpression(node)) return undefined;
     const callee = globalName(node.expression);
-    if (callee === 'atob' || callee === 'btoa') {
+    if (TEXT_FUNCTIONS.has(callee)) {
       if (node.arguments.length !== 1) fail(node, `${callee} takes one string`);
       return host(callee, [lower(node.arguments[0], locals, 'text', `the ${callee} argument`)], 'text');
     }
@@ -299,8 +517,8 @@ export function createHost(ctx) {
     if (!ts.isPropertyAccessExpression(target)) return undefined;
     const owner = interfaceAt(target.expression);
     if (!owner) return undefined;
-    if (node.questionDotToken || target.questionDotToken) fail(node, 'optional calls of host methods are unsupported');
     const method = target.name.text;
+    if (node.questionDotToken || target.questionDotToken) fail(node, 'optional calls of host methods are unsupported');
     if (owner === 'Crypto') {
       const crypto = lower(target.expression, locals, 'host<crypto>', 'the crypto object');
       if (method === 'randomUUID' && !node.arguments.length) return host('randomUUID', [crypto], 'text');
@@ -314,6 +532,18 @@ export function createHost(ctx) {
         return host('getRandomValues', [crypto, value.ir], value.type);
       }
       fail(node, `crypto.${method} is not supported by the host layer`);
+    }
+    if (owner === 'AbortController' && method === 'abort') {
+      if (node.arguments.length) fail(node, 'abort(reason) is not supported by the host layer; abort() uses the default AbortError');
+      return host('abort', [lower(target.expression, locals, 'host<abortcontroller>', 'the controller')], 'void');
+    }
+    if (owner === 'AbortSignal' && method === 'throwIfAborted' && !node.arguments.length) {
+      return host('throwIfAborted', [lower(target.expression, locals, 'host<abortsignal>', 'the signal')], 'void');
+    }
+    if (owner === 'TextDecoder') {
+      // A decoder the front end configures at compile time decodes there (see transpile.mjs).
+      if (ctx.staticDecoder(target.expression)) return undefined;
+      return decoderCall(node, method, lower(target.expression, locals, 'host<textdecoder>', 'the decoder'), locals);
     }
     if (owner === 'SubtleCrypto') {
       return subtleCall(node, method, lower(target.expression, locals, 'host<subtle>', 'crypto.subtle'), locals);
@@ -333,5 +563,20 @@ export function createHost(ctx) {
     return [{ kind: 'hostupdate', op: 'getRandomValues', name: target.local.name, args: [crypto] }];
   }
 
-  return { typeofPath, memberTypeof, truthy, valueType, expression, update, randomFillTarget };
+  // `new DOMException(message?, name?)` with a literal name: the error's name and message, or
+  // undefined for another expression.
+  function domException(node, locals) {
+    node = strip(node);
+    if (!ts.isNewExpression(node) || !ts.isIdentifier(node.expression) || node.expression.text !== 'DOMException'
+        || !libraryDeclared(checker.getSymbolAtLocation(node.expression))) return undefined;
+    const args = node.arguments ?? [];
+    if (args.length > 2 || args.some(ts.isSpreadElement)) fail(node, 'DOMException takes a message and a name');
+    const name = args[1] && strip(args[1]);
+    if (name && !ts.isStringLiteralLike(name)) fail(name, 'the DOMException name must be a string literal');
+    const message = args[0] ? lower(args[0], locals, 'text', 'the DOMException message') : { kind: 'textliteral', units: [] };
+    // The emitter takes any name with this prefix (it checks the built-in errors' names).
+    return { name: 'DOMException:' + (name ? name.text : 'Error'), message };
+  }
+
+  return { domException, optionalCall, typeofPath, memberTypeof, truthy, valueType, expression, update, randomFillTarget, literalEncoding, decodeSingleByte };
 }

@@ -393,7 +393,7 @@ test('unsupported async forms fail closed', t => {
   const response = await fetch('https://example.com');
   return response.status;
 }`, /host platform layer/u);
-  rejects(t, `export function f(): void { setInterval(() => {}, 10); }`, /setInterval is unsupported/u);
+  rejects(t, `export function f(): void { requestIdleCallback(() => {}); }`, /requestIdleCallback is unsupported/u);
   rejects(t, `export async function f(): Promise<number> {
   const results = await Promise.allSettled([Promise.resolve(1)]);
   return results.length;

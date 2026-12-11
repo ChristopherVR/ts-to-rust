@@ -74,6 +74,58 @@ fn promised_bool() -> Scalar {
     Scalar::promise(Scalar::Bool).expect("a promise of a boolean")
 }
 
+fn decoder() -> Scalar {
+    Scalar::host(Host::TextDecoder)
+}
+
+fn boolean() -> Scalar {
+    Scalar::Bool
+}
+
+fn void() -> Scalar {
+    Scalar::Void
+}
+
+fn number() -> Scalar {
+    Scalar::F64
+}
+
+fn optional_number() -> Scalar {
+    Scalar::OptionalNumber
+}
+
+fn controller() -> Scalar {
+    Scalar::host(Host::AbortController)
+}
+
+fn abort_signal() -> Scalar {
+    Scalar::host(Host::AbortSignal)
+}
+
+fn optional_signal() -> Scalar {
+    Scalar::optional(abort_signal()).expect("an optional signal")
+}
+
+fn optional_bool() -> Scalar {
+    Scalar::optional(Scalar::Bool).expect("an optional boolean")
+}
+
+fn texts() -> Scalar {
+    Scalar::array(Scalar::Text).expect("an array of strings")
+}
+
+fn promised_text() -> Scalar {
+    Scalar::promise(Scalar::Text).expect("a promise of a string")
+}
+
+fn promised_texts() -> Scalar {
+    Scalar::promise(texts()).expect("a promise of strings")
+}
+
+fn promised_void() -> Scalar {
+    Scalar::promise(Scalar::Void).expect("a promise of nothing")
+}
+
 fn bytes() -> Scalar {
     Scalar::typed_of(Typed::U8)
 }
@@ -81,6 +133,13 @@ fn bytes() -> Scalar {
 const BASE64: &str = "__tsr_host_base64";
 const CRYPTO: &str = "__tsr_host_crypto";
 const BUFFER: &str = "__tsr_host_buffer";
+const URI: &str = "__tsr_host_uri";
+const ENCODING: &str = "__tsr_host_encoding";
+const TIME: &str = "__tsr_host_time";
+const FS: &str = "__tsr_host_fs";
+const ABORT: &str = "__tsr_host_abort";
+/// The event loop (native/src/async_runtime.rs), embedded with promises.
+const ASYNC: &str = "__tsr_async";
 
 /// The crates a runtime fragment needs (`None` for the parts outside fragments).
 type FragmentCrates = (Option<&'static str>, &'static [&'static str]);
@@ -89,6 +148,11 @@ type FragmentCrates = (Option<&'static str>, &'static [&'static str]);
 const MODULES: &[(&str, &str, &[FragmentCrates])] = &[
     (BASE64, include_str!("../host/base64.rs"), &[]),
     (BUFFER, include_str!("../host/buffer.rs"), &[]),
+    (URI, include_str!("../host/uri.rs"), &[]),
+    (ENCODING, include_str!("../host/encoding.rs"), &[]),
+    (TIME, include_str!("../host/time.rs"), &[]),
+    (FS, include_str!("../host/fs.rs"), &[]),
+    (ABORT, include_str!("../host/abort.rs"), &[]),
     (
         CRYPTO,
         include_str!("../host/crypto.rs"),
@@ -125,6 +189,321 @@ macro_rules! op {
 use Param::{Bits, Bool, Bytes, Number, Text, Value};
 
 const OPS: &[Op] = &[
+    op!(
+        "abortedOptional",
+        ABORT,
+        "aborted_optional",
+        None,
+        [Value(optional_signal)],
+        Returns::Type(optional_bool),
+        false
+    ),
+    op!(
+        "throwIfAbortedOptional",
+        ABORT,
+        "throw_if_aborted_optional",
+        None,
+        [Value(optional_signal)],
+        Returns::Type(void),
+        true
+    ),
+    op!(
+        "abortController",
+        ABORT,
+        "controller()",
+        None,
+        [],
+        Returns::Type(controller),
+        false
+    ),
+    op!(
+        "abortSignal",
+        ABORT,
+        "signal",
+        None,
+        [Value(controller)],
+        Returns::Type(abort_signal),
+        false
+    ),
+    op!(
+        "abort",
+        ABORT,
+        "abort",
+        None,
+        [Value(controller)],
+        Returns::Type(void),
+        false
+    ),
+    op!(
+        "aborted",
+        ABORT,
+        "aborted",
+        None,
+        [Value(abort_signal)],
+        Returns::Type(boolean),
+        false
+    ),
+    op!(
+        "throwIfAborted",
+        ABORT,
+        "throw_if_aborted",
+        None,
+        [Value(abort_signal)],
+        Returns::Type(void),
+        true
+    ),
+    op!(
+        "abortedSignal",
+        ABORT,
+        "aborted_signal()",
+        None,
+        [],
+        Returns::Type(abort_signal),
+        false
+    ),
+    op!(
+        "abortTimeout",
+        ABORT,
+        "timeout",
+        Some("host_abort_timeout"),
+        [Number],
+        Returns::Type(abort_signal),
+        false
+    ),
+    op!(
+        "fs.readFileSync",
+        FS,
+        "read_file",
+        None,
+        [Text],
+        Returns::Type(bytes),
+        true
+    ),
+    op!(
+        "fs.readFileTextSync",
+        FS,
+        "read_file_text",
+        None,
+        [Text, Bool],
+        Returns::Type(text),
+        true
+    ),
+    op!(
+        "fs.writeFileTextSync",
+        FS,
+        "write_file_text",
+        None,
+        [Text, Text],
+        Returns::Type(void),
+        true
+    ),
+    op!(
+        "fs.writeFileBytesSync",
+        FS,
+        "write_file_bytes",
+        None,
+        [Text, Bytes],
+        Returns::Type(void),
+        true
+    ),
+    op!(
+        "fs.existsSync",
+        FS,
+        "exists",
+        None,
+        [Text],
+        Returns::Type(boolean),
+        false
+    ),
+    op!(
+        "fs.readdirSync",
+        FS,
+        "read_dir",
+        None,
+        [Text],
+        Returns::Type(texts),
+        true
+    ),
+    op!(
+        "fs.mkdirSync",
+        FS,
+        "mkdir",
+        None,
+        [Text, Bool],
+        Returns::Type(void),
+        true
+    ),
+    op!(
+        "fs.readFile",
+        FS,
+        "read_file_async",
+        Some("host_fs_promises"),
+        [Text],
+        Returns::Type(promised_bytes),
+        false
+    ),
+    op!(
+        "fs.readFileText",
+        FS,
+        "read_file_text_async",
+        Some("host_fs_promises"),
+        [Text, Bool],
+        Returns::Type(promised_text),
+        false
+    ),
+    op!(
+        "fs.writeFileText",
+        FS,
+        "write_file_text_async",
+        Some("host_fs_promises"),
+        [Text, Text],
+        Returns::Type(promised_void),
+        false
+    ),
+    op!(
+        "fs.writeFileBytes",
+        FS,
+        "write_file_bytes_async",
+        Some("host_fs_promises"),
+        [Text, Bytes],
+        Returns::Type(promised_void),
+        false
+    ),
+    op!(
+        "fs.readdir",
+        FS,
+        "read_dir_async",
+        Some("host_fs_promises"),
+        [Text],
+        Returns::Type(promised_texts),
+        false
+    ),
+    op!(
+        "fs.mkdir",
+        FS,
+        "mkdir_async",
+        Some("host_fs_promises"),
+        [Text, Bool],
+        Returns::Type(promised_void),
+        false
+    ),
+    op!(
+        "performanceNow",
+        TIME,
+        "performance_now()",
+        None,
+        [],
+        Returns::Type(number),
+        false
+    ),
+    op!(
+        "clearTimer",
+        ASYNC,
+        "clear_timer",
+        None,
+        [Value(number)],
+        Returns::Type(void),
+        false
+    ),
+    op!(
+        "clearOptionalTimer",
+        ASYNC,
+        "clear_optional_timer",
+        None,
+        [Value(optional_number)],
+        Returns::Type(void),
+        false
+    ),
+    op!(
+        "textDecoder",
+        ENCODING,
+        "text_decoder",
+        None,
+        [Text, Bool, Bool],
+        Returns::Type(decoder),
+        true
+    ),
+    op!(
+        "textDecode",
+        ENCODING,
+        "decode",
+        None,
+        [Value(decoder), Bytes],
+        Returns::Type(text),
+        true
+    ),
+    op!(
+        "textDecoderEncoding",
+        ENCODING,
+        "encoding",
+        None,
+        [Value(decoder)],
+        Returns::Type(text),
+        false
+    ),
+    op!(
+        "textDecoderFatal",
+        ENCODING,
+        "fatal",
+        None,
+        [Value(decoder)],
+        Returns::Type(boolean),
+        false
+    ),
+    op!(
+        "textDecoderIgnoreBom",
+        ENCODING,
+        "ignore_bom",
+        None,
+        [Value(decoder)],
+        Returns::Type(boolean),
+        false
+    ),
+    op!(
+        "decodeSingleByte",
+        ENCODING,
+        "decode_single_byte",
+        None,
+        [Bits, Bool, Bytes],
+        Returns::Type(text),
+        true
+    ),
+    op!(
+        "encodeURIComponent",
+        URI,
+        "encode_uri_component",
+        None,
+        [Text],
+        Returns::Type(text),
+        true
+    ),
+    op!(
+        "encodeURI",
+        URI,
+        "encode_uri",
+        None,
+        [Text],
+        Returns::Type(text),
+        true
+    ),
+    op!(
+        "decodeURIComponent",
+        URI,
+        "decode_uri_component",
+        None,
+        [Text],
+        Returns::Type(text),
+        true
+    ),
+    op!(
+        "decodeURI",
+        URI,
+        "decode_uri",
+        None,
+        [Text],
+        Returns::Type(text),
+        true
+    ),
     op!(
         "atob",
         BASE64,

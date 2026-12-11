@@ -1091,10 +1091,13 @@ pub(crate) enum Expr {
     QueueMicrotask {
         callback: Box<Expr>,
     },
-    /// `setTimeout(callback, delay)`.
+    /// `setTimeout(callback, delay)`, or with `repeat` `setInterval(callback, delay)`: the
+    /// timer's id.
     SetTimeout {
         callback: Box<Expr>,
         delay: Box<Expr>,
+        #[serde(default)]
+        repeat: bool,
     },
     // Generators and iteration (see native/src/emitter/generators.rs).
     /// A generator function's body: a `gen<yields>` that runs it lazily, one `yield` per

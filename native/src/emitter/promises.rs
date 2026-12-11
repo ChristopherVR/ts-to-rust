@@ -377,14 +377,23 @@ impl Emitter<'_> {
                     format!("{ASYNC}::queue_microtask({callback})"),
                 )
             }
-            Expr::SetTimeout { callback, delay } => {
+            Expr::SetTimeout {
+                callback,
+                delay,
+                repeat,
+            } => {
                 let delay = self
                     .expression(delay, scope)?
                     .expect(Scalar::F64, "timer delay")?;
                 let callback = self.detached(callback, scope, &[], Scalar::Void)?;
+                let function = if *repeat {
+                    "set_interval"
+                } else {
+                    "set_timeout"
+                };
                 (
-                    Scalar::Void,
-                    format!("{ASYNC}::set_timeout({delay}, {callback})"),
+                    Scalar::F64,
+                    format!("{ASYNC}::{function}({delay}, {callback})"),
                 )
             }
             _ => return invalid("expected a promise expression"),
@@ -426,9 +435,12 @@ impl Emitter<'_> {
                     "EvalError",
                     "URIError",
                 ];
-                if !ERRORS.contains(&name.as_str()) {
-                    return invalid(format!("unsupported error constructor {name}"));
-                }
+                // `new DOMException(message, name)` names any error (see src/host.mjs).
+                let name = match name.strip_prefix("DOMException:") {
+                    Some(name) => name,
+                    None if ERRORS.contains(&name.as_str()) => name.as_str(),
+                    None => return invalid(format!("unsupported error constructor {name}")),
+                };
                 let message = self
                     .expression(message, scope)?
                     .expect(Scalar::Text, "error message")?;

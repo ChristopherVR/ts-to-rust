@@ -16,8 +16,9 @@ const HOST_GLOBALS = new Set(['fetch', 'Worker', 'SharedWorker', 'DecompressionS
   'XMLHttpRequest', 'WebSocket', 'OffscreenCanvas', 'createImageBitmap', 'requestAnimationFrame', 'Blob', 'FileReader',
   'Response', 'Request', 'ReadableStream', 'WritableStream', 'TransformStream', 'BroadcastChannel', 'MessageChannel']);
 // Timer and job APIs whose scheduling is not modelled yet.
-const UNSUPPORTED_SCHEDULING = new Set(['setInterval', 'clearInterval', 'clearTimeout', 'setImmediate', 'clearImmediate',
-  'requestIdleCallback']);
+const UNSUPPORTED_SCHEDULING = new Set(['setImmediate', 'clearImmediate', 'requestIdleCallback']);
+// Timers: their calls return the timer's id.
+const TIMERS = new Set(['setTimeout', 'setInterval']);
 
 export { promisedOf };
 
@@ -197,6 +198,8 @@ export function createPromiseLowering(ctx) {
       const local = locals.get(checker.getSymbolAtLocation(bare));
       if (local?.caught) return { kind: 'caughterror', name: local.name };
     }
+    const dom = ctx.domException?.(bare, locals);
+    if (dom) return { kind: 'newerror', name: dom.name, message: dom.message };
     if (ts.isNewExpression(bare) && ts.isIdentifier(bare.expression) && ERRORS.includes(bare.expression.text)
         && ctx.builtin(bare.expression)) {
       const args = bare.arguments ?? [];
@@ -476,14 +479,29 @@ export function createPromiseLowering(ctx) {
       return { kind: 'queuemicrotask', callback: detached(node.arguments[0], locals, [], 'void', 'a queueMicrotask callback') };
     }
     const [callback, delay, ...rest] = node.arguments;
-    if (!callback || rest.length) fail(node, 'setTimeout takes a callback and a delay (extra arguments are unsupported)');
+    const name = callee.text;
+    if (!callback || rest.length) fail(node, `${name} takes a callback and a delay (extra arguments are unsupported)`);
     let delayIr = { kind: 'literal', type: 'f64', value: '0' };
     if (delay) {
       const value = ctx.expression(delay, locals);
       if (value.type !== 'f64') fail(delay, 'a timer delay must be a number');
       delayIr = value.ir;
     }
-    return { kind: 'settimeout', callback: detached(callback, locals, [], 'void', 'a setTimeout callback'), delay: delayIr };
+    return { kind: 'settimeout', callback: detached(callback, locals, [], 'void', `a ${name} callback`), delay: delayIr,
+      repeat: name === 'setInterval' };
+  }
+
+  // `clearTimeout(handle)` / `clearInterval(handle)` of a timer id (or undefined or null).
+  function clearTimer(node, locals) {
+    const name = node.expression.text;
+    if (node.arguments.length > 1 || node.arguments.some(ts.isSpreadElement)) fail(node, `${name} takes one timer`);
+    const handle = node.arguments[0];
+    const nothing = { type: 'void', ir: { kind: 'host', op: 'clearOptionalTimer', args: [{ kind: 'undefined', type: 'optionalnumber' }] } };
+    if (!handle || ts.isIdentifier(handle) && handle.text === 'undefined' || handle.kind === K.NullKeyword) return nothing;
+    const value = ctx.expression(handle, locals);
+    if (value.type === 'f64') return { type: 'void', ir: { kind: 'host', op: 'clearTimer', args: [value.ir] } };
+    if (value.type === 'optionalnumber') return { type: 'void', ir: { kind: 'host', op: 'clearOptionalTimer', args: [value.ir] } };
+    fail(handle, `${name} takes a timer handle (or undefined), got ${value.type}`);
   }
 
   function isGlobalCall(node, name) {
@@ -522,9 +540,9 @@ export function createPromiseLowering(ctx) {
     if (ts.isIdentifier(callee)) {
       const local = locals.get(checker.getSymbolAtLocation(callee));
       if (local?.resolver) return settle(node, local, locals);
-      if ((callee.text === 'queueMicrotask' || callee.text === 'setTimeout') && ctx.builtin(callee)) {
-        fail(node, `${callee.text} can only be called as a statement`);
-      }
+      if (callee.text === 'queueMicrotask' && ctx.builtin(callee)) fail(node, 'queueMicrotask can only be called as a statement');
+      if (TIMERS.has(callee.text) && ctx.builtin(callee)) return { type: 'f64', ir: scheduling(node, locals) };
+      if ((callee.text === 'clearTimeout' || callee.text === 'clearInterval') && ctx.builtin(callee)) return clearTimer(node, locals);
     }
     if (ts.isPropertyAccessExpression(callee) && isPromiseGlobal(callee.expression)) return promiseStatic(node, locals);
     if (ts.isPropertyAccessExpression(callee) && ['then', 'catch', 'finally'].includes(callee.name.text)
@@ -550,7 +568,7 @@ export function createPromiseLowering(ctx) {
       }
       return [{ kind: 'expr', value: value.ir }];
     }
-    if (isGlobalCall(node, 'queueMicrotask') || isGlobalCall(node, 'setTimeout')) {
+    if (isGlobalCall(node, 'queueMicrotask') || isGlobalCall(node, 'setTimeout') || isGlobalCall(node, 'setInterval')) {
       return [{ kind: 'expr', value: scheduling(node, locals) }];
     }
     if (ts.isAwaitExpression(node) || ts.isCallExpression(node) || ts.isNewExpression(node)) {

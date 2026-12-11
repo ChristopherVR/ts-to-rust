@@ -34,6 +34,10 @@ pub mod __tsr_async {
     struct Timer {
         due: f64,
         order: u64,
+        /// The id `setTimeout` returned (`clearTimeout` removes the timer).
+        id: u64,
+        /// The timer does not keep the loop running (an unref'd timer in Node.js).
+        background: bool,
         job: Job,
     }
 
@@ -45,6 +49,10 @@ pub mod __tsr_async {
         /// The virtual clock, in milliseconds.
         now: f64,
         order: u64,
+        /// The last timer id handed out.
+        last_id: u64,
+        /// The intervals not cleared yet (one may be running).
+        intervals: Vec<u64>,
         rejected: Vec<Arc<dyn Tracked>>,
         /// Host operations in the order they started, each completed by a job that settles its
         /// promise (see `host_ready` and `host_thread`).
@@ -607,14 +615,35 @@ pub mod __tsr_async {
         }));
     }
 
-    /// `setTimeout(callback, delay)`: a timer on the virtual clock. Like Node.js, a delay that
-    /// is not a number from 1 to 2^31 - 1 milliseconds is 1.
-    pub fn set_timeout(delay: f64, callback: impl FnOnce() -> Result<(), Error> + Send + 'static) {
-        let delay = if (1.0..=2_147_483_647.0).contains(&delay) {
+    /// The virtual time all event loops have skipped, in milliseconds (see `skipped_time`).
+    static SKIPPED: Mutex<f64> = Mutex::new(0.0);
+
+    /// The milliseconds the virtual clock has jumped ahead over the program's lifetime, which
+    /// `performance.now()` adds to the real time that passed.
+    pub fn skipped_time() -> f64 {
+        *lock(&SKIPPED)
+    }
+
+    fn skip(delta: f64) {
+        *lock(&SKIPPED) += delta;
+    }
+
+    /// A timer delay: like Node.js, a delay that is not a number from 1 to 2^31 - 1
+    /// milliseconds is 1.
+    fn coerce_delay(delay: f64) -> f64 {
+        if (1.0..=2_147_483_647.0).contains(&delay) {
             delay
         } else {
             1.0
-        };
+        }
+    }
+
+    /// Adds a timer running `job` after `delay` virtual milliseconds.
+    fn arm(id: u64, delay: f64, job: Job) {
+        arm_timer(id, delay, false, job);
+    }
+
+    fn arm_timer(id: u64, delay: f64, background: bool, job: Job) {
         with_loop(|state| {
             assert!(state.running, "a timer was set outside __tsr_async::run");
             let order = state.order;
@@ -622,13 +651,102 @@ pub mod __tsr_async {
             state.timers.push(Timer {
                 due: state.now + delay,
                 order,
-                job: Box::new(move || {
-                    if let Err(error) = callback() {
-                        uncaught(&error);
-                    }
-                }),
+                id,
+                background,
+                job,
             });
         });
+    }
+
+    fn next_id() -> u64 {
+        with_loop(|state| {
+            state.last_id += 1;
+            state.last_id
+        })
+    }
+
+    /// `setTimeout(callback, delay)`: a timer on the virtual clock; returns its id.
+    pub fn set_timeout(
+        delay: f64,
+        callback: impl FnOnce() -> Result<(), Error> + Send + 'static,
+    ) -> f64 {
+        let id = next_id();
+        arm(
+            id,
+            coerce_delay(delay),
+            Box::new(move || {
+                if let Err(error) = callback() {
+                    uncaught(&error);
+                }
+            }),
+        );
+        id as f64
+    }
+
+    /// A timer that does not keep the event loop running (Node.js's unref'd timers, such as
+    /// `AbortSignal.timeout`'s): it runs only while other work is left.
+    pub fn set_background_timeout(
+        delay: f64,
+        callback: impl FnOnce() -> Result<(), Error> + Send + 'static,
+    ) {
+        let id = next_id();
+        arm_timer(
+            id,
+            coerce_delay(delay),
+            true,
+            Box::new(move || {
+                if let Err(error) = callback() {
+                    uncaught(&error);
+                }
+            }),
+        );
+    }
+
+    /// `setInterval(callback, delay)`: a timer that runs a copy of `callback` every `delay`
+    /// virtual milliseconds until it is cleared; returns its id. As in Node.js, the next run is
+    /// scheduled after the callback returns, unless the callback cleared the interval.
+    pub fn set_interval<F>(delay: f64, callback: F) -> f64
+    where
+        F: FnOnce() -> Result<(), Error> + Clone + Send + 'static,
+    {
+        let id = next_id();
+        with_loop(|state| state.intervals.push(id));
+        repeat(id, coerce_delay(delay), callback);
+        id as f64
+    }
+
+    fn repeat<F>(id: u64, delay: f64, callback: F)
+    where
+        F: FnOnce() -> Result<(), Error> + Clone + Send + 'static,
+    {
+        arm(
+            id,
+            delay,
+            Box::new(move || {
+                if let Err(error) = callback.clone()() {
+                    uncaught(&error);
+                }
+                if with_loop(|state| state.intervals.contains(&id)) {
+                    repeat(id, delay, callback);
+                }
+            }),
+        );
+    }
+
+    /// `clearTimeout(id)` and `clearInterval(id)` (which clear either kind): removes the timer;
+    /// an id of no pending timer does nothing.
+    pub fn clear_timer(id: f64) {
+        with_loop(|state| {
+            state.timers.retain(|timer| timer.id as f64 != id);
+            state.intervals.retain(|&interval| interval as f64 != id);
+        });
+    }
+
+    /// `clearTimeout(handle)` of a handle that may be `undefined` or `null`.
+    pub fn clear_optional_timer(id: Option<f64>) {
+        if let Some(id) = id {
+            clear_timer(id);
+        }
     }
 
     /// An async function's body, polled from the reaction job that resumes it.
@@ -759,8 +877,15 @@ pub mod __tsr_async {
             if !advance && state.timers[index].due > state.now {
                 return None;
             }
+            // Only timers that keep the loop running move the clock.
+            if advance && state.timers.iter().all(|timer| timer.background) {
+                return None;
+            }
             let timer = state.timers.swap_remove(index);
-            state.now = state.now.max(timer.due);
+            if timer.due > state.now {
+                skip(timer.due - state.now);
+                state.now = timer.due;
+            }
             Some(timer.job)
         })
     }

@@ -1,0 +1,421 @@
+// The host platform layer, second part: URI coding, text encodings, timers, abort signals, the
+// file system and compression, each compared with Node byte for byte.
+import { test } from 'node:test';
+import { matchesNode } from './support/host.mjs';
+
+// A deterministic pseudo-random source for generated inputs (mulberry32).
+function random(seed) {
+  return () => {
+    seed = (seed + 0x6D2B79F5) | 0;
+    let t = Math.imul(seed ^ (seed >>> 15), 1 | seed);
+    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+}
+
+const CODES = `
+function codes(text: string): string {
+  const out: number[] = [];
+  for (let i = 0; i < text.length; i++) out.push(text.charCodeAt(i));
+  return out.join('.');
+}
+`;
+
+test('URI encoding and decoding match Node, including every URIError', async t => {
+  const next = random(11);
+  const pieces = ['a', 'Z', '0', '-', '_', '.', '!', '~', '*', "'", '(', ')', ';', '/', '?', ':', '@', '&', '=', '+', '$', ',', '#',
+    ' ', '%', 'é', '€', '😀', '\uD800', '\uDC00', '\u0000', '\u007F', '\u0080', '￿'];
+  const encodeInputs = ['', 'abc', 'a b&c=d/e?f#g', 'ü€😀', '\uD800', 'x\uDC00', '😀\uD83D', '%'];
+  for (let i = 0; i < 300; i++) {
+    let text = '';
+    const length = Math.floor(next() * 8);
+    for (let j = 0; j < length; j++) text += pieces[Math.floor(next() * pieces.length)];
+    encodeInputs.push(text);
+  }
+  const escapes = ['%41', '%2F', '%2f', '%3B', '%23', '%25', '%C3%A9', '%E2%82%AC', '%F0%9F%98%80', '%', '%4', '%G1', '%C3', '%C3%',
+    '%C3%2', '%C3A9', '%80', '%BF', '%C0%80', '%C1%BF', '%E0%80%80', '%ED%A0%80', '%F4%90%80%80', '%F8%80%80%80%80', '%FF',
+    '%E2%82', '%F0%9F%98', '%C3%C3', 'a', '/', '%%', '%7F', '%00'];
+  const decodeInputs = ['', 'abc', '%41%42', 'a%20b', '%E2%82%AC%F0%9F%98%80', '%;/?:@&=+$,#', ...escapes];
+  for (let i = 0; i < 400; i++) {
+    let text = '';
+    const length = Math.floor(next() * 5);
+    for (let j = 0; j < length; j++) text += escapes[Math.floor(next() * escapes.length)];
+    decodeInputs.push(text);
+  }
+  const source = `${CODES}
+const ENCODE: readonly string[] = ${JSON.stringify(encodeInputs)};
+const DECODE: readonly string[] = ${JSON.stringify(decodeInputs)};
+
+function each(inputs: readonly string[], f: (text: string) => string): string {
+  const out: string[] = [];
+  for (const input of inputs) {
+    try {
+      out.push(codes(f(input)));
+    } catch (error) {
+      out.push('<' + (error instanceof URIError) + ' ' + (error as Error).name + ': ' + (error as Error).message + '>');
+    }
+  }
+  return out.join('|');
+}
+
+export function component(): string {
+  return each(ENCODE, text => encodeURIComponent(text));
+}
+export function uri(): string {
+  return each(ENCODE, text => encodeURI(text));
+}
+export function decodeComponent(): string {
+  return each(DECODE, text => decodeURIComponent(text));
+}
+export function decodeWhole(): string {
+  return each(DECODE, text => decodeURI(text));
+}
+export function roundTrip(): string {
+  return decodeURIComponent(encodeURIComponent('a b/ü€😀')) + decodeURI(encodeURI('http://x/ä?q=1#f'));
+}
+`;
+  await matchesNode(t, source);
+});
+
+test('TextDecoder resolves every label and decodes every single-byte encoding as Node does', async t => {
+  const { LABELS, ENCODINGS, FIRST_SINGLE_BYTE } = await import('../src/host-encoding.mjs');
+  const next = random(5);
+  // Labels Node.js decodes with ICU are left out: compiled code panics for them.
+  const icu = new Set(ENCODINGS.slice(0, FIRST_SINGLE_BYTE).filter(name => !name.startsWith('utf-') && name !== 'replacement'));
+  const labels = [...LABELS.keys()].filter(label => !icu.has(LABELS.get(label)));
+  const variants = labels.flatMap(label => [label, ` ${label.toUpperCase()}\n`, `\f${label}\t`]);
+  variants.push('', 'bogus', 'utf 8', ' utf-8', 'Koi8-r', 'latinı', 'utf-8\u0000', 'replacement', 'hz-gb-2312', 'iso-2022-kr');
+  const singles = ENCODINGS.slice(FIRST_SINGLE_BYTE);
+  const random8 = [];
+  for (let i = 0; i < 60; i++) {
+    const length = Math.floor(next() * 12);
+    random8.push(Array.from({ length }, () => next() < 0.5 ? Math.floor(next() * 256) : [0xef, 0xbb, 0xbf, 0xff, 0xfe, 0xd8, 0xdc, 0xc3, 0xa9, 0x80][Math.floor(next() * 10)]));
+  }
+  const source = `${CODES}
+const LABELS: readonly string[] = ${JSON.stringify(variants)};
+const SINGLES: readonly string[] = ${JSON.stringify(singles)};
+const RANDOM: readonly (readonly number[])[] = ${JSON.stringify(random8)};
+
+export function labels(): string {
+  const out: string[] = [];
+  for (const label of LABELS) {
+    try {
+      const decoder = new TextDecoder(label);
+      out.push(decoder.encoding + ' ' + decoder.fatal + ' ' + decoder.ignoreBOM);
+    } catch (error) {
+      out.push('<' + (error instanceof RangeError) + ' ' + (error as Error).message + '>');
+    }
+  }
+  return out.join('|');
+}
+
+function all(): Uint8Array {
+  const bytes = new Uint8Array(256);
+  for (let i = 0; i < 256; i++) bytes[i] = i;
+  return bytes;
+}
+
+export function singleByte(): string {
+  const out: string[] = [];
+  for (const name of SINGLES) {
+    out.push(codes(new TextDecoder(name).decode(all())));
+    const fatal = new TextDecoder(name, { fatal: true });
+    try {
+      out.push(codes(fatal.decode(all())));
+    } catch (error) {
+      out.push('<' + (error instanceof TypeError) + ' ' + (error as Error).message + '>');
+    }
+    out.push(codes(fatal.decode(new Uint8Array([0x41, 0x7f]))));
+  }
+  return out.join('|');
+}
+
+export function utf(): string {
+  const out: string[] = [];
+  for (const name of ['utf-8', 'utf-16le', 'utf-16be']) {
+    for (const fatal of [false, true]) {
+      for (const ignoreBOM of [false, true]) {
+        const decoder = new TextDecoder(name, { fatal, ignoreBOM });
+        for (const input of RANDOM) {
+          try {
+            out.push(codes(decoder.decode(new Uint8Array(input))));
+          } catch (error) {
+            out.push('<' + (error as Error).name + ': ' + (error as Error).message + '>');
+          }
+        }
+      }
+    }
+  }
+  return out.join('|');
+}
+
+const LATIN = new TextDecoder('latin1');
+const STRICT = new TextDecoder('windows-1253', { fatal: true });
+
+export function literal(): string {
+  const bytes = new Uint8Array([0x41, 0x80, 0x9f, 0xe9, 0xff]);
+  let out = codes(LATIN.decode(bytes)) + ' ' + codes(new TextDecoder('iso-8859-2').decode(bytes));
+  try {
+    out += ' ' + STRICT.decode(new Uint8Array([0xaa]));
+  } catch (error) {
+    out += ' <' + (error as Error).name + ': ' + (error as Error).message + '>';
+  }
+  const local = new TextDecoder('koi8-r', { fatal: false });
+  return out + ' ' + codes(local.decode(bytes));
+}
+
+// Upstream's fallback pattern: a label computed at run time, with a fallback decoder.
+function decoderFor(label: string): TextDecoder | undefined {
+  try {
+    return new TextDecoder(label === 'utf8' ? 'utf-8' : label);
+  } catch {
+    return undefined;
+  }
+}
+
+function decoderOr(label: string): TextDecoder {
+  try {
+    return new TextDecoder(label);
+  } catch {
+    return new TextDecoder('windows-1252');
+  }
+}
+
+export function fallback(): string {
+  const bytes = new Uint8Array([0xc3, 0xa9, 0x80]);
+  const out: string[] = [];
+  for (const page of [1250, 1251, 1252, 1257, 1300, 28591, 28592]) {
+    const label = page >= 28591 ? 'iso-8859-' + (page - 28590) : 'windows-' + page;
+    const decoder = decoderOr(label);
+    out.push(decoder.encoding + '=' + codes(decoder.decode(bytes)));
+    const found = decoderFor(label);
+    out.push(found ? codes(found.decode(bytes)) : 'none');
+  }
+  return out.join('|');
+}
+`;
+  await matchesNode(t, source);
+});
+
+test('setTimeout ids, clearTimeout, setInterval and clearInterval run in Node order', async t => {
+  // Node's timers run on the real clock (about 15 ms coarse on Windows, and an interval drifts by
+  // that much each run), so events are spaced widely enough to keep Node's own order fixed.
+  const source = `
+class Log {
+  text = '';
+  count = 0;
+  timer: number | undefined = undefined;
+  put(entry: string): void { this.text += entry + ' '; }
+}
+
+class Repeater {
+  count = 0;
+  timer: number | undefined = undefined;
+  constructor(readonly log: Log) {}
+  start(): void {
+    this.timer = setInterval(() => {
+      this.count++;
+      this.log.put('self' + this.count);
+      if (this.count === 3) clearInterval(this.timer);
+    }, 330);
+  }
+}
+
+export async function timers(): Promise<string> {
+  const log = new Log();
+  const cancelled = setTimeout(() => log.put('never'), 60);
+  const kept = setTimeout(() => log.put('t100'), 100);
+  log.put(String(cancelled !== kept) + (kept ? 'truthy' : 'falsy'));
+  clearTimeout(cancelled);
+  clearTimeout(undefined);
+  clearInterval(undefined);
+  const ticker = setInterval(() => {
+    log.count++;
+    log.put('tick' + log.count);
+  }, 200);
+  setTimeout(() => {
+    clearInterval(ticker);
+    log.put('stop');
+  }, 500);
+  new Repeater(log).start();
+  queueMicrotask(() => log.put('micro'));
+  await new Promise<void>(resolve => setTimeout(() => resolve(), 1400));
+  log.put('end');
+  return log.text;
+}
+
+export async function optional(): Promise<string> {
+  const log = new Log();
+  let pending: number | undefined;
+  for (const delay of [40, 80, 120]) {
+    if (pending !== undefined) clearTimeout(pending);
+    pending = setTimeout(() => log.put('fired' + delay), delay);
+  }
+  await new Promise<void>(resolve => setTimeout(() => resolve(), 200));
+  return log.text;
+}
+`;
+  await matchesNode(t, source);
+});
+
+test('performance.now is monotonic and sees the time timers wait', async t => {
+  const source = `
+export async function elapsed(): Promise<string> {
+  const start = performance.now();
+  const again = performance.now();
+  await new Promise<void>(resolve => setTimeout(() => resolve(), 120));
+  const end = performance.now();
+  return [again >= start, end - start >= 110, end - start < 5000, typeof performance === 'object', typeof performance.now === 'function'].join(' ');
+}
+`;
+  await matchesNode(t, source, 'elapsed: true true true true true\n');
+});
+
+test('node:fs reads, writes, lists and makes directories as Node does, with its errors', async t => {
+  const { mkdtempSync, rmSync } = await import('node:fs');
+  const { tmpdir } = await import('node:os');
+  const { join } = await import('node:path');
+  const base = mkdtempSync(join(tmpdir(), 'ts-rust-fs-'));
+  t.after(() => rmSync(base, { recursive: true, force: true }));
+  const next = random(3);
+  const bytes = Array.from({ length: 300 }, () => next() < 0.6 ? Math.floor(next() * 128) : Math.floor(next() * 256));
+  const source = `${CODES}
+import { existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { mkdir, readdir, readFile, writeFile } from 'node:fs/promises';
+
+const BASE = ${JSON.stringify(base)};
+const BYTES: readonly number[] = ${JSON.stringify(bytes)};
+
+function list(bytes: Uint8Array): string {
+  const out: number[] = [];
+  for (const byte of bytes) out.push(byte);
+  return out.join(',');
+}
+
+function attempt(f: () => string): string {
+  try {
+    return f();
+  } catch (error) {
+    return '<' + (error as Error).name + ': ' + (error as Error).message + '>';
+  }
+}
+
+export function sync(): string {
+  const dir = BASE + '/sync';
+  mkdirSync(dir + '/a/b', { recursive: true });
+  mkdirSync(dir + '/a/b', { recursive: true });
+  const out: string[] = [];
+  out.push(attempt(() => { mkdirSync(dir + '/a'); return 'made'; }));
+  writeFileSync(dir + '/text.txt', 'h\\u00e9llo \\ud83d\\ude00 \\ud800!');
+  writeFileSync(dir + '/bytes.bin', new Uint8Array(BYTES));
+  writeFileSync(dir + '/a/empty.txt', '');
+  out.push(codes(readFileSync(dir + '/text.txt', 'utf8')));
+  out.push(codes(readFileSync(dir + '/bytes.bin', { encoding: 'utf-8' })));
+  out.push(codes(readFileSync(dir + '/bytes.bin', 'latin1')));
+  out.push(list(readFileSync(dir + '/bytes.bin')));
+  out.push(String(readFileSync(dir + '/a/empty.txt').length));
+  out.push(readdirSync(dir).join(','), readdirSync(dir + '/a').join(','));
+  out.push([existsSync(dir), existsSync(dir + '/text.txt'), existsSync(dir + '/missing'), existsSync('')].join(','));
+  out.push(attempt(() => readFileSync(dir + '/missing.txt', 'utf8')));
+  out.push(attempt(() => codes(readFileSync(dir, 'utf8'))));
+  out.push(attempt(() => readdirSync(dir + '/missing').join(',')));
+  out.push(attempt(() => readdirSync(dir + '/text.txt').join(',')));
+  out.push(attempt(() => { writeFileSync(dir + '/missing/x.txt', 'x'); return 'written'; }));
+  out.push(attempt(() => { writeFileSync(dir + '/a', 'x'); return 'written'; }));
+  out.push(attempt(() => { mkdirSync(dir + '/missing/deeper'); return 'made'; }));
+  out.push(attempt(() => { mkdirSync(dir + '/text.txt', { recursive: true }); return 'made'; }));
+  return out.join('|');
+}
+
+class Log {
+  text = '';
+  put(entry: string): void { this.text += entry + ' '; }
+}
+
+export async function promises(): Promise<string> {
+  const dir = BASE + '/async';
+  await mkdir(dir + '/sub', { recursive: true });
+  await writeFile(dir + '/one.txt', 'one');
+  await writeFile(dir + '/two.bin', new Uint8Array([1, 2, 255]));
+  const log = new Log();
+  const read = readFile(dir + '/one.txt', 'utf8').then(text => { log.put('read ' + text); });
+  Promise.resolve().then(() => log.put('micro'));
+  log.put('sync');
+  await read;
+  const texts = await Promise.all([readFile(dir + '/one.txt', 'latin1'), readFile(dir + '/two.bin', 'latin1')]);
+  log.put(texts.map(text => codes(text)).join(';'));
+  log.put(list(await readFile(dir + '/two.bin')));
+  const names = await readdir(dir);
+  log.put(names.join(','));
+  try {
+    await readFile(dir + '/missing.txt');
+  } catch (error) {
+    log.put('<' + (error as Error).message + '>');
+  }
+  try {
+    await mkdir(dir + '/sub');
+  } catch (error) {
+    log.put('<' + (error as Error).message + '>');
+  }
+  return log.text;
+}
+`;
+  await matchesNode(t, source);
+});
+
+test('AbortController, AbortSignal.timeout and DOMException match Node', async t => {
+  const source = `
+function check(signal: AbortSignal | undefined): string {
+  try {
+    signal?.throwIfAborted();
+    if (signal?.aborted) throw new DOMException('Export cancelled', 'AbortError');
+    return 'running';
+  } catch (error) {
+    return '<' + (error as Error).name + ': ' + (error as Error).message + '>';
+  }
+}
+
+export function controls(): string {
+  const controller = new AbortController();
+  const signal = controller.signal;
+  const out = [check(undefined), check(signal), String(signal.aborted)];
+  controller.abort();
+  controller.abort();
+  out.push(String(signal.aborted), String(controller.signal.aborted), check(signal), check(AbortSignal.abort()));
+  try {
+    throw new DOMException('plain');
+  } catch (error) {
+    out.push((error as Error).name + ':' + (error as Error).message);
+  }
+  return out.join(' ');
+}
+
+class Log {
+  text = '';
+  put(entry: string): void { this.text += entry + ' '; }
+}
+
+export async function timeout(): Promise<string> {
+  const log = new Log();
+  const signal = AbortSignal.timeout(150);
+  log.put(check(signal));
+  await new Promise<void>(resolve => setTimeout(() => resolve(), 50));
+  log.put(check(signal));
+  await new Promise<void>(resolve => setTimeout(() => resolve(), 300));
+  log.put(check(signal));
+  // A pending timeout signal does not keep the program running.
+  AbortSignal.timeout(100000);
+  return log.text;
+}
+
+export async function rejection(): Promise<string> {
+  try {
+    await Promise.reject(new DOMException('gone', 'NotFoundError'));
+    return 'no';
+  } catch (error) {
+    return (error as Error).name + ': ' + (error as Error).message;
+  }
+}
+`;
+  await matchesNode(t, source);
+});

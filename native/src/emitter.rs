@@ -1336,9 +1336,12 @@ impl<'m> Emitter<'m> {
             "EvalError",
             "URIError",
         ];
-        if !ERRORS.contains(&name) {
-            return invalid(format!("unsupported error constructor {name}"));
-        }
+        // `new DOMException(message, name)` names any error (see src/host.mjs).
+        let name = match name.strip_prefix("DOMException:") {
+            Some(name) => name,
+            None if ERRORS.contains(&name) => name,
+            None => return invalid(format!("unsupported error constructor {name}")),
+        };
         if !(self.current_fallible.get() || self.catching()) || !self.throws {
             return invalid("throw outside a fallible function");
         }
@@ -1557,6 +1560,7 @@ impl<'m> Emitter<'m> {
                         | Expr::ArrayPop { .. }
                         | Expr::Diverge { .. }
                         | Expr::Js { .. }
+                        | Expr::Host { .. }
                         | Expr::DateCall {
                             op: DateOp::SetTime
                                 | DateOp::SetUtcFullYear
