@@ -59,3 +59,26 @@ export function wordPackage(title: string): string {
   ];
   return `[Content_Types].xml\n${contentTypes(parts)}\n\n_rels/.rels\n${packageRelationships('/word/document.xml', title)}`;
 }
+
+const WORDPROCESSING_NS = 'http://schemas.openxmlformats.org/wordprocessingml/2006/main';
+
+// A word/document.xml-like part with `paragraphs` paragraphs of runs and text: the benchmark.
+export function documentPart(paragraphs: number): string {
+  const doc = new DOMImplementation().createDocument(WORDPROCESSING_NS, 'w:document', null);
+  const body = doc.createElementNS(WORDPROCESSING_NS, 'w:body');
+  doc.documentElement!.appendChild(body);
+  for (let i = 0; i < paragraphs; i++) {
+    const paragraph = doc.createElementNS(WORDPROCESSING_NS, 'w:p');
+    paragraph.setAttribute('w:rsidR', `00${(i * 7919) % 1000000}`);
+    for (let r = 0; r < 3; r++) {
+      const run = doc.createElementNS(WORDPROCESSING_NS, 'w:r');
+      const text = doc.createElementNS(WORDPROCESSING_NS, 'w:t');
+      if (r === 1) text.setAttribute('xml:space', 'preserve');
+      text.appendChild(doc.createTextNode(`Paragraph ${i}, run ${r}: <tags> & "quotes" `));
+      run.appendChild(text);
+      paragraph.appendChild(run);
+    }
+    body.appendChild(paragraph);
+  }
+  return DECLARATION + new XMLSerializer().serializeToString(doc);
+}

@@ -75,6 +75,23 @@ _rels/.rels
 <Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><!-- Quarterly report: Q3 & Q4 --><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/>...</Relationships>
 ```
 
+## Benchmark
+
+`node examples/run.mjs xml-build --bench` builds a `word/document.xml` of 20,000 paragraphs
+(180,000 nodes, 5.4 million characters) with `documentPart` and serializes it, best of five runs
+(release build, Rust 1.99.0, Node 24.14.1, AMD Ryzen 7 9800X3D, Windows 11, on a heavily loaded
+machine, so treat these as rough):
+
+| | Node | Rust (generated) |
+|---|---|---|
+| `documentPart(20000)` | 357-505 ms | 1.36-1.78 s |
+
+The compiled DOM is about 3-4x slower than V8 running xmldom. Every node is an
+`Arc<RwLock<..>>` object with 36 fields, and xmldom's code reads and writes them one at a time;
+the largest remaining costs are the per-node `NodeList` index (`this[i] = child` keyed by the
+index as a string), copies of records read out of shared arrays, and the serializer's
+namespace bookkeeping.
+
 ## Notes
 
 - The compiler looks for compiled packages only inside the project (the tsconfig's folder), so this

@@ -71,7 +71,7 @@ For each example, `run.mjs`:
 
 ## Performance
 
-The two benchmarks were measured with release builds on an AMD Ryzen 7 9800X3D (8 cores,
+The benchmarks were measured with release builds on an AMD Ryzen 7 9800X3D (8 cores,
 16 threads), Windows 11, Rust 1.99.0 and Node 24.14.1, on a machine that was also running other
 work. Each example's README has the full table.
 
@@ -82,7 +82,8 @@ work. Each example's README has the full table.
 | CRC-32 over 64 MiB | 107-130 ms | 109-135 ms |
 | Adler-32 over 64 MiB | 36-44 ms | 38-43 ms |
 | base64 of 16 MiB | 580-690 ms | 34-38 ms |
-| text-stats on 4.4 MB of text (whole run) | 0.25-0.39 s | 0.31-0.35 s |
+| text-stats `analyze` on 4.4 MB of text | 123-184 ms | 104-128 ms |
+| xml-build: 20,000-paragraph `document.xml` built and serialized with xmldom | 357-505 ms | 1.36-1.78 s |
 
 Floating-point code compiles to the same arithmetic V8 runs, and the `Send + Sync` output then
 scales across cores. Integer code runs on Rust integers where the compiler proves the values

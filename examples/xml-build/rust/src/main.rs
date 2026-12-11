@@ -8,6 +8,7 @@
 mod package_parts;
 
 use package_parts::{__tsr_error::Error, Part};
+use std::time::Instant;
 
 fn utf16(text: &str) -> Vec<u16> {
     text.encode_utf16().collect()
@@ -39,5 +40,22 @@ fn main() -> Result<(), Error> {
         "{}",
         String::from_utf16_lossy(&package_parts::content_types(&parts)?)
     );
+    println!();
+    println!("word/document.xml with two paragraphs");
+    println!("{}", String::from_utf16_lossy(&package_parts::document_part(2.0)?));
+
+    if std::env::args().any(|arg| arg == "--bench") {
+        // 20,000 paragraphs (180,000 nodes) built and serialized; best of five.
+        let mut fastest = f64::INFINITY;
+        let mut xml = Vec::new();
+        for _ in 0..5 {
+            let start = Instant::now();
+            xml = package_parts::document_part(20000.0)?;
+            fastest = fastest.min(start.elapsed().as_secs_f64() * 1000.0);
+        }
+        let ending = String::from_utf16_lossy(&xml[xml.len() - 60..]);
+        println!("{} characters, ending {ending}", xml.len());
+        eprintln!("document.xml 20,000 paragraphs {fastest:>7.1} ms");
+    }
     Ok(())
 }

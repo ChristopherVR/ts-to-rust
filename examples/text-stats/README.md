@@ -88,6 +88,20 @@ top 10 words:
 10. have  5
 ```
 
+## Benchmark
+
+`node examples/run.mjs text-stats --bench` also runs `analyze` on the sample repeated 3,000 times
+(4.4 MB, 816,000 words), best of ten runs (release build, Rust 1.99.0, Node 24.14.1, AMD Ryzen 7
+9800X3D, Windows 11, on a heavily loaded machine, so treat these as rough):
+
+| | Node | Rust (generated) |
+|---|---|---|
+| `analyze`, 4.4 MB | 123-184 ms | 104-128 ms |
+
+The generated code reads each line's matches in place, moves each line from `split` into
+`addLine` instead of copying it, compares `line.trim() === ''` without building the trimmed
+string, and runs `this.words++` and the `counts` update under one lock with one hash lookup.
+
 ## Notes
 
 - `localeCompare` and `toFixed` are not supported yet, so the comparator uses `<` (code-unit
