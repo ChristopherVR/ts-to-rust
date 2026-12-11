@@ -482,6 +482,8 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
     while (symbol && (symbol.flags & ts.SymbolFlags.Alias)) {
       if (visited.has(symbol)) return undefined;
       visited.add(symbol);
+      // A synthesized alias (the `default` of an `export =` module) resolves to nothing.
+      if (!symbol.declarations?.length) return undefined;
       if (symbol.declarations?.some(decl => decl.isTypeOnly
           || ts.isImportSpecifier(decl) && decl.parent.parent.isTypeOnly
           || ts.isExportSpecifier(decl) && decl.parent.parent.isTypeOnly)) return undefined;
@@ -2445,10 +2447,19 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
   }
 
   const dynamicReads = new Set();
+  // The `default` of a CommonJS module's namespace: its `module.exports` (`export =`).
+  function commonJsDefault(call) {
+    const binding = commonJsExports.get(dynamicImports.get(call).target);
+    if (!binding) fail(call, 'import() of this CommonJS module is unsupported: its export = is not a compiled binding');
+    return binding;
+  }
   function targetSymbol(node) {
     if (ts.isIdentifier(node)) {
       const symbol = checker.getSymbolAtLocation(node);
-      if (dynamicAliases.has(symbol)) return canonical(dynamicAliases.get(symbol));
+      if (dynamicAliases.has(symbol)) {
+        const alias = dynamicAliases.get(symbol);
+        return alias.commonJsOf ? commonJsDefault(alias.commonJsOf) : canonical(alias);
+      }
       const declaration = symbol?.declarations?.find(ts.isImportEqualsDeclaration);
       if (declaration && ts.isExternalModuleReference(declaration.moduleReference)) {
         return commonJsExports.get(dependencies.get(declaration.moduleReference.expression));
@@ -2460,7 +2471,8 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
       return canonical(checker.getSymbolAtLocation(node.name));
     }
     if (ts.isPropertyAccessExpression(node) && !q(node) && awaitedImport(node.expression)) {
-      return canonical(checker.getSymbolAtLocation(node.name));
+      const call = awaitedImport(node.expression);
+      return dynamicImports.get(call).commonJs ? commonJsDefault(call) : canonical(checker.getSymbolAtLocation(node.name));
     }
   }
 
@@ -2626,6 +2638,10 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
       dynamicReads.add(node);
       const value = owned(expression(node, locals), node);
       dynamicReads.delete(node);
+      if (hasFn(value.type)) {
+        fail(node, 'reading a function from an import() result directly is unsupported; destructure it (const { ' + node.name.text
+          + ': f } = await import(...))');
+      }
       const promise = dynamicImport(awaitedImport(node.expression), value);
       return { type: value.type, ir: { kind: 'await', value: promise.ir, fresh: true } };
     }

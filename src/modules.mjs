@@ -31,7 +31,7 @@ export function discoverModules(source, program, project, allowPackages, fail, c
   let staticModules;
   const rootPath = project && realpathSync(dirname(project));
 
-  function visitDependency(specifier, owner, require = false) {
+  function visitDependency(specifier, owner, require = false, dynamic = false) {
     if (!require && owner.getSourceFile().fileName.endsWith('.cts')) {
       fail(owner, 'CommonJS dependencies must use static TypeScript import = require');
     }
@@ -54,7 +54,7 @@ export function discoverModules(source, program, project, allowPackages, fail, c
       if (!target || target.isDeclarationFile || !/\.(?:ts|mts|cts)$/u.test(target.fileName)) {
         reject('package dependency must resolve to TypeScript source');
       }
-      if (!require && target.fileName.endsWith('.cts')) {
+      if (!require && !dynamic && target.fileName.endsWith('.cts')) {
         reject('ESM loading of CommonJS is unsupported; use a static TypeScript import = require');
       }
       dependencies.set(specifier, target);
@@ -85,8 +85,11 @@ export function discoverModules(source, program, project, allowPackages, fail, c
     if (require && (!target.fileName.endsWith('.cts') || relative && !name.endsWith('.cjs'))) {
       reject('static require must resolve to checked .cts source; use a .cjs runtime extension for relative imports');
     }
-    if (!require && target.fileName.endsWith('.cts')) {
+    if (!require && !dynamic && target.fileName.endsWith('.cts')) {
       reject('ESM loading of CommonJS is unsupported; use a static TypeScript import = require');
+    }
+    if (dynamic && target.fileName.endsWith('.cts') && relative && !name.endsWith('.cjs')) {
+      reject('import() of checked .cts source uses its .cjs runtime extension');
     }
     dependencies.set(specifier, target);
     if (pending.has(target) && (require || target.fileName.endsWith('.cts'))) {
@@ -255,9 +258,12 @@ export function discoverModules(source, program, project, allowPackages, fail, c
     if (interop?.interopName(specifier.text)) {
       fail(call, 'import() of a package kept as JavaScript is unsupported (its loading runs in the package engine); import it statically');
     }
-    dynamicUse(call);
-    visitDependency(specifier, call);
-    dynamicImports.set(call, { target: dependencies.get(specifier) });
+    if (isCommonJs(call.getSourceFile())) {
+      fail(call, 'import() in a CommonJS module is unsupported: TypeScript emits it as a require in a promise job, not as Node loads modules');
+    }
+    const commonJs = dynamicUse(call);
+    visitDependency(specifier, call, false, true);
+    dynamicImports.set(call, { target: dependencies.get(specifier), commonJs });
   }
   for (const [module, members] of component) checkCycle(module, members);
   if (dynamicImports.size) timeDynamicImports();
@@ -277,26 +283,30 @@ export function discoverModules(source, program, project, allowPackages, fail, c
     while (ts.isParenthesizedExpression(awaited.parent)) awaited = awaited.parent;
     const parent = awaited.parent;
     const moduleSymbol = checker.getSymbolAtLocation(call.arguments[0]);
-    if (moduleSymbol?.exports?.has('export=')) {
-      fail(call, 'import() of a CommonJS module (export =) is unsupported: Node loads CommonJS on its own schedule');
-    }
+    // A CommonJS module's namespace (with `export =`): `default` is its `module.exports`; which
+    // other names it has depends on Node's scan of the source, so only `default` is read.
+    const commonJs = Boolean(moduleSymbol?.exports?.has('export='));
+    const defaultOnly = node => fail(node, 'import() of a CommonJS module (export =) gives its module.exports as default; '
+      + 'read only that (const { default: x } = await import(...)): its other names depend on how Node scans the source');
     const exports = moduleSymbol ? checker.getExportsOfModule(moduleSymbol) : [];
     const exported = name => exports.find(symbol => symbol.name === name);
     if (exported('then')) {
       fail(call, 'import() of a module that exports then is unsupported: its namespace is a thenable, which the import adopts');
     }
-    if (ts.isExpressionStatement(parent)) return;
+    if (ts.isExpressionStatement(parent)) return commonJs;
     if (ts.isPropertyAccessExpression(parent) && parent.expression === awaited && !parent.questionDotToken) {
       if (ts.isCallExpression(parent.parent) && parent.parent.expression === parent) {
         fail(parent, 'calling a member of an import() result directly is unsupported; name the namespace (const m = await import(...)) and call m.' + parent.name.text);
       }
-      return;
+      if (commonJs && parent.name.text !== 'default') defaultOnly(parent);
+      return commonJs;
     }
     const list = ts.isVariableDeclaration(parent) && parent.initializer === awaited ? parent.parent : undefined;
     if (!list || !(list.flags & ts.NodeFlags.Const) || !ts.isVariableStatement(list.parent)) fail(call, usage);
     if (ts.isIdentifier(parent.name)) {
+      if (commonJs) defaultOnly(parent.name);
       namespaceImports.add(checker.getSymbolAtLocation(parent.name));
-      return;
+      return commonJs;
     }
     if (!ts.isObjectBindingPattern(parent.name)) fail(parent.name, usage);
     for (const element of parent.name.elements) {
@@ -305,6 +315,11 @@ export function discoverModules(source, program, project, allowPackages, fail, c
         fail(element, 'destructuring an import() result supports plain names only ({ a, b: c })');
       }
       const name = (element.propertyName ?? element.name).text;
+      if (commonJs) {
+        if (name !== 'default') defaultOnly(element);
+        dynamicAliases.set(checker.getSymbolAtLocation(element.name), { commonJsOf: call });
+        continue;
+      }
       const property = exported(name);
       if (!property) fail(element, 'the module has no export ' + name);
       let target = property;
@@ -315,6 +330,13 @@ export function discoverModules(source, program, project, allowPackages, fail, c
       }
       dynamicAliases.set(checker.getSymbolAtLocation(element.name), property);
     }
+    return commonJs;
+  }
+
+  // Node loads a CommonJS module (checked .cts source, or a package compiled from JavaScript)
+  // as one module of its ES module graph: its requires are not part of that graph.
+  function isCommonJs(module) {
+    return module.fileName.endsWith('.cts') || isCompiledPackageFile(module);
   }
 
   // When each import() settles, as Node.js 24 settles it (see `__tsr_async::import`): at once
@@ -343,7 +365,13 @@ export function discoverModules(source, program, project, allowPackages, fail, c
       return depth(start);
     };
     const loaded = closure(source);
-    staticModules = loaded;
+    // What runs before the program does: the static graph and what its CommonJS requires.
+    staticModules = new Set();
+    (function evaluate(module) {
+      if (staticModules.has(module)) return;
+      staticModules.add(module);
+      for (const next of isCommonJs(module) ? required(module) : requests(module)) evaluate(next);
+    })(source);
     const targets = new Map();
     for (const [call, entry] of dynamicImports) {
       if (!targets.has(entry.target)) targets.set(entry.target, call);
@@ -363,10 +391,21 @@ export function discoverModules(source, program, project, allowPackages, fail, c
 
     // The modules a module's JavaScript requests, in source order: the imports and re-exports
     // TypeScript emits (it drops those that name only types or are never used as values).
+    function required(module) {
+      return module.statements.flatMap(statement => {
+        const specifier = ts.isImportEqualsDeclaration(statement) && ts.isExternalModuleReference(statement.moduleReference)
+          ? statement.moduleReference.expression
+          : (ts.isImportDeclaration(statement) || ts.isExportDeclaration(statement)) ? statement.moduleSpecifier : undefined;
+        const target = specifier && dependencies.get(specifier);
+        return target ? [target] : [];
+      });
+    }
+
     function requests(module) {
       if (requestCache.has(module)) return requestCache.get(module);
       const result = [];
       requestCache.set(module, result);
+      if (isCommonJs(module)) return result;
       const used = valueReferences(module);
       for (const statement of module.statements) {
         let specifier;
@@ -404,7 +443,9 @@ export function discoverModules(source, program, project, allowPackages, fail, c
   function isValue(symbol) {
     let target = symbol;
     while (target && target.flags & ts.SymbolFlags.Alias) {
-      if (target.declarations?.some(declaration => declaration.isTypeOnly || ts.isImportSpecifier(declaration) && declaration.parent.parent.isTypeOnly)) return false;
+      // A synthesized alias (the `default` of an `export =` module) has no declaration.
+      if (!target.declarations?.length) return true;
+      if (target.declarations.some(declaration => declaration.isTypeOnly || ts.isImportSpecifier(declaration) && declaration.parent.parent.isTypeOnly)) return false;
       target = checker.getImmediateAliasedSymbol(target);
     }
     return Boolean(target && target.flags & ts.SymbolFlags.Value);

@@ -98,23 +98,31 @@ const EXPECTED = [
   'again: 1 2 3 4 5 6 7 8 T5 9 | 10 11 12 13 14 15 16 17 C51 18 19 20 21 22 23 24 25 26 t2 27 28 29 30 n1 n2',
 ];
 
-test('import() settles when Node 24 settles it', async t => {
+// Runs `names` of the program (entry.ts and `modules`) as ES modules on Node 24, when this is
+// Node 24, and compiled; both must give `expected`. `nodeNext` compiles under NodeNext (for .cts).
+async function traces(t, entry, modules, names, expected, nodeNext = false) {
   const { root, run, write, compile } = workspace(t);
-  write('entry.ts', ENTRY);
-  for (const [path, text] of Object.entries(MODULES)) write(path, text);
-  const names = ['first', 'joined', 'again'];
+  write('entry.ts', entry);
+  for (const [path, text] of Object.entries(modules)) write(path, text);
+  const options = nodeNext ? { module: ts.ModuleKind.NodeNext, moduleResolution: ts.ModuleResolutionKind.NodeNext }
+    : { module: ts.ModuleKind.ESNext, moduleResolution: ts.ModuleResolutionKind.Bundler };
+  if (nodeNext) {
+    write('package.json', '{"type":"module"}');
+    write('tsconfig.json', JSON.stringify({ compilerOptions: { strict: true, noUncheckedIndexedAccess: true,
+      exactOptionalPropertyTypes: true, target: 'ES2022', module: 'NodeNext', moduleResolution: 'NodeNext' },
+    include: ['*.ts', '*.cts'] }));
+  }
   if (process.versions.node.split('.')[0] === '24') {
     // The program as ES modules, the JavaScript TypeScript emits for it.
     const out = join(root, 'esm');
     mkdirSync(out);
     writeFileSync(join(out, 'package.json'), '{"type":"module"}');
-    const files = ['entry.ts', ...Object.keys(MODULES)].map(file => join(root, file));
-    ts.createProgram(files, { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.ESNext,
-      moduleResolution: ts.ModuleResolutionKind.Bundler, strict: true, outDir: out }).emit();
-    const entry = await import(pathToFileURL(join(out, 'entry.js')).href);
-    const traces = [];
-    for (const name of names) traces.push(`${name}: ${(await entry[name]()).trimEnd()}`);
-    assert.deepEqual(traces, EXPECTED);
+    const files = ['entry.ts', ...Object.keys(modules)].map(file => join(root, file));
+    ts.createProgram(files, { target: ts.ScriptTarget.ES2022, ...options, strict: true, outDir: out }).emit();
+    const program = await import(pathToFileURL(join(out, 'entry.js')).href);
+    const actual = [];
+    for (const name of names) actual.push(`${name}: ${(await program[name]()).trimEnd()}`);
+    assert.deepEqual(actual, expected);
   }
   success(compile());
   write('main.rs', [
@@ -126,8 +134,32 @@ test('import() settles when Node 24 settles it', async t => {
   ].join('\n'));
   const executable = join(root, process.platform === 'win32' ? 'main.exe' : 'main');
   success(run('clippy-driver', ['--edition=2024', '-Dwarnings', 'main.rs', '-o', executable]));
-  assert.deepEqual(success(run(executable, [])).split(/\r?\n/u), EXPECTED);
-});
+  assert.deepEqual(success(run(executable, [])).split(/\r?\n/u), expected);
+}
+
+test('import() settles when Node 24 settles it', t => traces(t, ENTRY, MODULES, ['first', 'joined', 'again'], EXPECTED));
+
+// A CommonJS module is one module of the ES module graph (its requires are not): 11 jobs for
+// its first import, 8 after. Its namespace's `default` is its module.exports.
+test('import() of CommonJS settles when Node 24 settles it', t => traces(t, LOG + `
+async function zip(log: Log, label: string): Promise<void> { const { default: z } = await import('./zip.cjs'); log.put(label + z(3)); }
+export async function run(): Promise<string> {
+  const log = new Log();
+  const chain = ticks(log, 30);
+  const a = zip(log, 'a');
+  const b = zip(log, 'b');
+  await a; await b;
+  const { default: c } = await import('./zip.cjs');
+  log.put('c' + c(4));
+  await import('./zip.cjs');
+  log.put('d');
+  await chain;
+  return log.text;
+}
+`, {
+  'zip.cts': "import helper = require('./helper.cjs');\nfunction zip(n: number): number { return helper(n) * 10; }\nexport = zip;\n",
+  'helper.cts': 'function helper(n: number): number { return n + 1; }\nexport = helper;\n',
+}, ['run'], ['run: 1 2 3 4 5 6 7 8 9 10 11 a40 b40 12 13 14 15 16 17 18 19 20 21 c50 22 23 24 25 26 27 28 29 d 30'], true));
 
 const USE = "export async function f(): Promise<number> {\n";
 test('import() that cannot settle exactly fails at conversion', t => rejects(t, [
