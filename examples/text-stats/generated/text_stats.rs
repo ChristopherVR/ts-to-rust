@@ -132,69 +132,16 @@ pub fn text_stats_top_words(this: &TextStats, limit: f64) -> ::std::vec::Vec<Wor
     }
     entries = {
     let __tsr_items_0: ::std::vec::Vec<WordCount> = ::core::mem::take(&mut entries);
-    let __tsr_count_0 = __tsr_items_0.len();
-    let __tsr_run_0 = if __tsr_count_0 < 64 { __tsr_count_0.max(1) } else { 32 };
-    let mut __tsr_order_0: ::std::vec::Vec<usize> = (0..__tsr_count_0).collect();
-    let mut __tsr_start_0 = 0_usize;
-    while __tsr_start_0 < __tsr_count_0 {
-        let __tsr_end_0 = ::core::cmp::min(__tsr_start_0 + __tsr_run_0, __tsr_count_0);
-        let mut __tsr_next_0 = __tsr_start_0 + 1;
-        while __tsr_next_0 < __tsr_end_0 {
-            let __tsr_item_0 = __tsr_order_0[__tsr_next_0];
-            let mut __tsr_low_0 = __tsr_start_0;
-            let mut __tsr_high_0 = __tsr_next_0;
-            while __tsr_low_0 < __tsr_high_0 {
-                let __tsr_middle_0 = __tsr_low_0 + (__tsr_high_0 - __tsr_low_0) / 2;
-                let a = &__tsr_items_0[__tsr_item_0];
-                let b = &__tsr_items_0[__tsr_order_0[__tsr_middle_0]];
-                let __tsr_value_0: f64 = {
-                                { let __tsr_choice = b.count - a.count; if __tsr_choice != 0.0 && !__tsr_choice.is_nan() { __tsr_choice } else { if a.word.as_slice() < b.word.as_slice() { -1_f64 } else { 1_f64 } } }
-                };
-                if __tsr_value_0 < 0.0 {
-                    __tsr_high_0 = __tsr_middle_0;
-                } else {
-                    __tsr_low_0 = __tsr_middle_0 + 1;
-                }
-            }
-            __tsr_order_0.copy_within(__tsr_low_0..__tsr_next_0, __tsr_low_0 + 1);
-            __tsr_order_0[__tsr_low_0] = __tsr_item_0;
-            __tsr_next_0 += 1;
-        }
-        __tsr_start_0 = __tsr_end_0;
-    }
-    let mut __tsr_buffer_0 = __tsr_order_0.clone();
-    let mut __tsr_width_0 = __tsr_run_0;
-    while __tsr_width_0 < __tsr_count_0 {
-        let mut __tsr_start_0 = 0_usize;
-        while __tsr_start_0 < __tsr_count_0 {
-            let __tsr_middle_0 = ::core::cmp::min(__tsr_start_0 + __tsr_width_0, __tsr_count_0);
-            let __tsr_end_0 = ::core::cmp::min(__tsr_start_0 + 2 * __tsr_width_0, __tsr_count_0);
-            let (mut __tsr_left_0, mut __tsr_right_0, mut __tsr_at_0) = (__tsr_start_0, __tsr_middle_0, __tsr_start_0);
-            while __tsr_left_0 < __tsr_middle_0 && __tsr_right_0 < __tsr_end_0 {
-                let a = &__tsr_items_0[__tsr_order_0[__tsr_right_0]];
-                let b = &__tsr_items_0[__tsr_order_0[__tsr_left_0]];
-                let __tsr_value_0: f64 = {
-                                { let __tsr_choice = b.count - a.count; if __tsr_choice != 0.0 && !__tsr_choice.is_nan() { __tsr_choice } else { if a.word.as_slice() < b.word.as_slice() { -1_f64 } else { 1_f64 } } }
-                };
-                if __tsr_value_0 < 0.0 {
-                    __tsr_buffer_0[__tsr_at_0] = __tsr_order_0[__tsr_right_0];
-                    __tsr_right_0 += 1;
-                } else {
-                    __tsr_buffer_0[__tsr_at_0] = __tsr_order_0[__tsr_left_0];
-                    __tsr_left_0 += 1;
-                }
-                __tsr_at_0 += 1;
-            }
-            __tsr_buffer_0[__tsr_at_0..__tsr_at_0 + __tsr_middle_0 - __tsr_left_0].copy_from_slice(&__tsr_order_0[__tsr_left_0..__tsr_middle_0]);
-            __tsr_at_0 += __tsr_middle_0 - __tsr_left_0;
-            __tsr_buffer_0[__tsr_at_0..__tsr_at_0 + __tsr_end_0 - __tsr_right_0].copy_from_slice(&__tsr_order_0[__tsr_right_0..__tsr_end_0]);
-            __tsr_start_0 = __tsr_end_0;
-        }
-        ::core::mem::swap(&mut __tsr_order_0, &mut __tsr_buffer_0);
-        __tsr_width_0 *= 2;
-    }
-    let mut __tsr_sorted_0: ::std::vec::Vec<::core::option::Option<WordCount>> = __tsr_items_0.into_iter().map(::core::option::Option::Some).collect();
-    __tsr_order_0.iter().map(|&__tsr_item_0| __tsr_sorted_0[__tsr_item_0].take().expect("each position appears once")).collect::<::std::vec::Vec<WordCount>>()
+    let __tsr_order_0 = self::__tsr_array_ops::timsort(__tsr_items_0.len(), &mut |__tsr_left_0: usize, __tsr_right_0: usize| -> ::core::result::Result<f64, ::core::convert::Infallible> {
+        let a = &__tsr_items_0[__tsr_left_0];
+        let b = &__tsr_items_0[__tsr_right_0];
+        ::core::result::Result::Ok({
+        { let __tsr_choice = b.count - a.count; if __tsr_choice != 0.0 && !__tsr_choice.is_nan() { __tsr_choice } else { if a.word.as_slice() < b.word.as_slice() { -1_f64 } else { 1_f64 } } }
+        })
+    });
+    let __tsr_order_0 = match __tsr_order_0 { ::core::result::Result::Ok(order) => order, ::core::result::Result::Err(never) => match never {} };
+    let mut __tsr_items_0: ::std::vec::Vec<::core::option::Option<WordCount>> = __tsr_items_0.into_iter().map(::core::option::Option::Some).collect();
+    __tsr_order_0.iter().map(|&position| __tsr_items_0[position].take().expect("each position appears once")).collect::<::std::vec::Vec<WordCount>>()
 };
     self::__tsr_array_ops::slice(entries.as_slice(), 0_f64, limit)
 }
@@ -3105,6 +3052,526 @@ mod __tsr_array_ops {
         let start = relative(start);
         let end = relative(end).max(start);
         items[start..end].to_vec()
+    }
+
+    /// V8's `Array.prototype.sort` (third_party/v8/builtins/array-sort.tq): a TimSort over the
+    /// positions `0..length`, calling `compare(x, y)` (two element positions) in exactly the
+    /// order V8 calls the comparator, with a NaN result counting as 0. The result is the sorted
+    /// order of the positions. An error from the comparator stops the sort.
+    pub(super) fn timsort<E>(
+        length: usize,
+        compare: &mut dyn FnMut(usize, usize) -> ::core::result::Result<f64, E>,
+    ) -> ::core::result::Result<::std::vec::Vec<usize>, E> {
+        let mut sort = TimSort { work: (0..length).collect(), runs: ::std::vec::Vec::new(), min_gallop: 7, compare };
+        if length < 2 {
+            return Ok(sort.work);
+        }
+        let mut remaining = length;
+        let mut low = 0;
+        let min_run = min_run_length(remaining);
+        while remaining != 0 {
+            let mut run = sort.count_and_make_run(low, low + remaining)?;
+            if run < min_run {
+                let forced = min_run.min(remaining);
+                sort.binary_insertion_sort(low, low + run, low + forced)?;
+                run = forced;
+            }
+            sort.runs.push((low, run));
+            sort.merge_collapse()?;
+            low += run;
+            remaining -= run;
+        }
+        sort.merge_force_collapse()?;
+        Ok(sort.work)
+    }
+
+    fn min_run_length(mut n: usize) -> usize {
+        let mut r = 0;
+        while n >= 64 {
+            r |= n & 1;
+            n >>= 1;
+        }
+        n + r
+    }
+
+    const MIN_GALLOP_WINS: usize = 7;
+
+    struct TimSort<'c, E> {
+        work: ::std::vec::Vec<usize>,
+        runs: ::std::vec::Vec<(usize, usize)>,
+        min_gallop: usize,
+        compare: &'c mut dyn FnMut(usize, usize) -> ::core::result::Result<f64, E>,
+    }
+
+    impl<E> TimSort<'_, E> {
+        fn order(&mut self, x: usize, y: usize) -> ::core::result::Result<f64, E> {
+            let value = (self.compare)(x, y)?;
+            Ok(if value.is_nan() { 0.0 } else { value })
+        }
+
+        fn count_and_make_run(&mut self, low: usize, high: usize) -> ::core::result::Result<usize, E> {
+            if low + 1 == high {
+                return Ok(1);
+            }
+            let mut run = 2;
+            let element_low = self.work[low];
+            let element_low_pre = self.work[low + 1];
+            let order = self.order(element_low_pre, element_low)?;
+            let descending = order < 0.0;
+            let mut previous = element_low_pre;
+            for index in low + 2..high {
+                let current = self.work[index];
+                let order = self.order(current, previous)?;
+                if descending {
+                    if order >= 0.0 {
+                        break;
+                    }
+                } else if order < 0.0 {
+                    break;
+                }
+                previous = current;
+                run += 1;
+            }
+            if descending {
+                self.work[low..low + run].reverse();
+            }
+            Ok(run)
+        }
+
+        fn binary_insertion_sort(&mut self, low: usize, start: usize, high: usize) -> ::core::result::Result<(), E> {
+            let mut start = if low == start { start + 1 } else { start };
+            while start < high {
+                let mut left = low;
+                let mut right = start;
+                let pivot = self.work[start];
+                while left < right {
+                    let middle = left + ((right - left) >> 1);
+                    let order = self.order(pivot, self.work[middle])?;
+                    if order < 0.0 {
+                        right = middle;
+                    } else {
+                        left = middle + 1;
+                    }
+                }
+                self.work.copy_within(left..start, left + 1);
+                self.work[left] = pivot;
+                start += 1;
+            }
+            Ok(())
+        }
+
+        fn established(&self, n: usize) -> bool {
+            if n < 2 {
+                return true;
+            }
+            self.runs[n - 2].1 > self.runs[n - 1].1 + self.runs[n].1
+        }
+
+        fn merge_collapse(&mut self) -> ::core::result::Result<(), E> {
+            while self.runs.len() > 1 {
+                let mut n = self.runs.len() - 2;
+                if !self.established(n + 1) || !self.established(n) {
+                    if self.runs[n - 1].1 < self.runs[n + 1].1 {
+                        n -= 1;
+                    }
+                    self.merge_at(n)?;
+                } else if self.runs[n].1 <= self.runs[n + 1].1 {
+                    self.merge_at(n)?;
+                } else {
+                    break;
+                }
+            }
+            Ok(())
+        }
+
+        fn merge_force_collapse(&mut self) -> ::core::result::Result<(), E> {
+            while self.runs.len() > 1 {
+                let mut n = self.runs.len() - 2;
+                if n > 0 && self.runs[n - 1].1 < self.runs[n + 1].1 {
+                    n -= 1;
+                }
+                self.merge_at(n)?;
+            }
+            Ok(())
+        }
+
+        fn merge_at(&mut self, i: usize) -> ::core::result::Result<(), E> {
+            let (mut base_a, mut length_a) = self.runs[i];
+            let (base_b, mut length_b) = self.runs[i + 1];
+            self.runs[i].1 = length_a + length_b;
+            self.runs.remove(i + 1);
+            let key_right = self.work[base_b];
+            let k = self.gallop_right_in(None, key_right, base_a, length_a, 0)?;
+            base_a += k;
+            length_a -= k;
+            if length_a == 0 {
+                return Ok(());
+            }
+            let key_left = self.work[base_a + length_a - 1];
+            length_b = self.gallop_left_in(None, key_left, base_b, length_b, length_b - 1)?;
+            if length_b == 0 {
+                return Ok(());
+            }
+            if length_a <= length_b {
+                self.merge_low(base_a, length_a, base_b, length_b)
+            } else {
+                self.merge_high(base_a, length_a, base_b, length_b)
+            }
+        }
+
+        // `temp` selects the array searched: the temporary run of a merge, or the work array.
+        fn at(&self, temp: Option<&[usize]>, index: usize) -> usize {
+            match temp {
+                Some(temp) => temp[index],
+                None => self.work[index],
+            }
+        }
+
+        fn gallop_left_in(
+            &mut self,
+            temp: Option<&[usize]>,
+            key: usize,
+            base: usize,
+            length: usize,
+            hint: usize,
+        ) -> ::core::result::Result<usize, E> {
+            let mut last = 0_usize;
+            let mut offset = 1_usize;
+            let hinted = self.at(temp, base + hint);
+            let mut order = self.order(hinted, key)?;
+            if order < 0.0 {
+                let max = length - hint;
+                while offset < max {
+                    let element = self.at(temp, base + hint + offset);
+                    order = self.order(element, key)?;
+                    if order >= 0.0 {
+                        break;
+                    }
+                    last = offset;
+                    offset = (offset << 1) + 1;
+                }
+                if offset > max {
+                    offset = max;
+                }
+                last += hint;
+                offset += hint;
+            } else {
+                let max = hint + 1;
+                while offset < max {
+                    let element = self.at(temp, base + hint - offset);
+                    order = self.order(element, key)?;
+                    if order < 0.0 {
+                        break;
+                    }
+                    last = offset;
+                    offset = (offset << 1) + 1;
+                }
+                if offset > max {
+                    offset = max;
+                }
+                let previous = last;
+                // `hint - offset` may be -1 (then `last + 1` below is 0).
+                last = (hint + 1).wrapping_sub(offset).wrapping_sub(1);
+                offset = hint - previous;
+            }
+            last = last.wrapping_add(1);
+            while last < offset {
+                let middle = last + ((offset - last) >> 1);
+                let element = self.at(temp, base + middle);
+                order = self.order(element, key)?;
+                if order < 0.0 {
+                    last = middle + 1;
+                } else {
+                    offset = middle;
+                }
+            }
+            Ok(offset)
+        }
+
+        fn gallop_right_in(
+            &mut self,
+            temp: Option<&[usize]>,
+            key: usize,
+            base: usize,
+            length: usize,
+            hint: usize,
+        ) -> ::core::result::Result<usize, E> {
+            let mut last = 0_usize;
+            let mut offset = 1_usize;
+            let hinted = self.at(temp, base + hint);
+            let mut order = self.order(key, hinted)?;
+            if order < 0.0 {
+                let max = hint + 1;
+                while offset < max {
+                    let element = self.at(temp, base + hint - offset);
+                    order = self.order(key, element)?;
+                    if order >= 0.0 {
+                        break;
+                    }
+                    last = offset;
+                    offset = (offset << 1) + 1;
+                }
+                if offset > max {
+                    offset = max;
+                }
+                let previous = last;
+                last = (hint + 1).wrapping_sub(offset).wrapping_sub(1);
+                offset = hint - previous;
+            } else {
+                let max = length - hint;
+                while offset < max {
+                    let element = self.at(temp, base + hint + offset);
+                    order = self.order(key, element)?;
+                    if order < 0.0 {
+                        break;
+                    }
+                    last = offset;
+                    offset = (offset << 1) + 1;
+                }
+                if offset > max {
+                    offset = max;
+                }
+                last += hint;
+                offset += hint;
+            }
+            last = last.wrapping_add(1);
+            while last < offset {
+                let middle = last + ((offset - last) >> 1);
+                let element = self.at(temp, base + middle);
+                order = self.order(key, element)?;
+                if order < 0.0 {
+                    offset = middle;
+                } else {
+                    last = middle + 1;
+                }
+            }
+            Ok(offset)
+        }
+
+        fn merge_low(&mut self, base_a: usize, mut length_a: usize, base_b: usize, mut length_b: usize) -> ::core::result::Result<(), E> {
+            let temp: ::std::vec::Vec<usize> = self.work[base_a..base_a + length_a].to_vec();
+            let mut dest = base_a;
+            let mut cursor_temp = 0;
+            let mut cursor_b = base_b;
+            self.work[dest] = self.work[cursor_b];
+            dest += 1;
+            cursor_b += 1;
+            length_b -= 1;
+            // Ok(true): copy B then the last of A; Ok(false): copy the rest of A.
+            let copy_b = 'merge: {
+                if length_b == 0 {
+                    break 'merge false;
+                }
+                if length_a == 1 {
+                    break 'merge true;
+                }
+                let mut min_gallop = self.min_gallop;
+                loop {
+                    let mut wins_a = 0_usize;
+                    let mut wins_b = 0_usize;
+                    loop {
+                        let order = self.order(self.work[cursor_b], temp[cursor_temp])?;
+                        if order < 0.0 {
+                            self.work[dest] = self.work[cursor_b];
+                            dest += 1;
+                            cursor_b += 1;
+                            wins_b += 1;
+                            length_b -= 1;
+                            wins_a = 0;
+                            if length_b == 0 {
+                                break 'merge false;
+                            }
+                            if wins_b >= min_gallop {
+                                break;
+                            }
+                        } else {
+                            self.work[dest] = temp[cursor_temp];
+                            dest += 1;
+                            cursor_temp += 1;
+                            wins_a += 1;
+                            length_a -= 1;
+                            wins_b = 0;
+                            if length_a == 1 {
+                                break 'merge true;
+                            }
+                            if wins_a >= min_gallop {
+                                break;
+                            }
+                        }
+                    }
+                    min_gallop += 1;
+                    let mut first = true;
+                    while wins_a >= MIN_GALLOP_WINS || wins_b >= MIN_GALLOP_WINS || first {
+                        first = false;
+                        min_gallop = (min_gallop - 1).max(1);
+                        self.min_gallop = min_gallop;
+                        let key = self.work[cursor_b];
+                        wins_a = self.gallop_right_in(Some(&temp), key, cursor_temp, length_a, 0)?;
+                        if wins_a > 0 {
+                            self.work[dest..dest + wins_a].copy_from_slice(&temp[cursor_temp..cursor_temp + wins_a]);
+                            dest += wins_a;
+                            cursor_temp += wins_a;
+                            length_a -= wins_a;
+                            if length_a == 1 {
+                                break 'merge true;
+                            }
+                            if length_a == 0 {
+                                break 'merge false;
+                            }
+                        }
+                        self.work[dest] = self.work[cursor_b];
+                        dest += 1;
+                        cursor_b += 1;
+                        length_b -= 1;
+                        if length_b == 0 {
+                            break 'merge false;
+                        }
+                        let key = temp[cursor_temp];
+                        wins_b = self.gallop_left_in(None, key, cursor_b, length_b, 0)?;
+                        if wins_b > 0 {
+                            self.work.copy_within(cursor_b..cursor_b + wins_b, dest);
+                            dest += wins_b;
+                            cursor_b += wins_b;
+                            length_b -= wins_b;
+                            if length_b == 0 {
+                                break 'merge false;
+                            }
+                        }
+                        self.work[dest] = temp[cursor_temp];
+                        dest += 1;
+                        cursor_temp += 1;
+                        length_a -= 1;
+                        if length_a == 1 {
+                            break 'merge true;
+                        }
+                    }
+                    min_gallop += 1;
+                    self.min_gallop = min_gallop;
+                }
+            };
+            if copy_b {
+                self.work.copy_within(cursor_b..cursor_b + length_b, dest);
+                self.work[dest + length_b] = temp[cursor_temp];
+            } else if length_a > 0 {
+                self.work[dest..dest + length_a].copy_from_slice(&temp[cursor_temp..cursor_temp + length_a]);
+            }
+            Ok(())
+        }
+
+        fn merge_high(&mut self, base_a: usize, mut length_a: usize, base_b: usize, mut length_b: usize) -> ::core::result::Result<(), E> {
+            let temp: ::std::vec::Vec<usize> = self.work[base_b..base_b + length_b].to_vec();
+            // Cursors are one past the position they name, so they never go below zero.
+            let mut dest = base_b + length_b;
+            let mut cursor_temp = length_b;
+            let mut cursor_a = base_a + length_a;
+            self.work[dest - 1] = self.work[cursor_a - 1];
+            dest -= 1;
+            cursor_a -= 1;
+            length_a -= 1;
+            let copy_a = 'merge: {
+                if length_a == 0 {
+                    break 'merge false;
+                }
+                if length_b == 1 {
+                    break 'merge true;
+                }
+                let mut min_gallop = self.min_gallop;
+                loop {
+                    let mut wins_a = 0_usize;
+                    let mut wins_b = 0_usize;
+                    loop {
+                        let order = self.order(temp[cursor_temp - 1], self.work[cursor_a - 1])?;
+                        if order < 0.0 {
+                            self.work[dest - 1] = self.work[cursor_a - 1];
+                            dest -= 1;
+                            cursor_a -= 1;
+                            wins_a += 1;
+                            length_a -= 1;
+                            wins_b = 0;
+                            if length_a == 0 {
+                                break 'merge false;
+                            }
+                            if wins_a >= min_gallop {
+                                break;
+                            }
+                        } else {
+                            self.work[dest - 1] = temp[cursor_temp - 1];
+                            dest -= 1;
+                            cursor_temp -= 1;
+                            wins_b += 1;
+                            length_b -= 1;
+                            wins_a = 0;
+                            if length_b == 1 {
+                                break 'merge true;
+                            }
+                            if wins_b >= min_gallop {
+                                break;
+                            }
+                        }
+                    }
+                    min_gallop += 1;
+                    let mut first = true;
+                    while wins_a >= MIN_GALLOP_WINS || wins_b >= MIN_GALLOP_WINS || first {
+                        first = false;
+                        min_gallop = (min_gallop - 1).max(1);
+                        self.min_gallop = min_gallop;
+                        let key = temp[cursor_temp - 1];
+                        let k = self.gallop_right_in(None, key, base_a, length_a, length_a - 1)?;
+                        wins_a = length_a - k;
+                        if wins_a > 0 {
+                            dest -= wins_a;
+                            cursor_a -= wins_a;
+                            self.work.copy_within(cursor_a..cursor_a + wins_a, dest);
+                            length_a -= wins_a;
+                            if length_a == 0 {
+                                break 'merge false;
+                            }
+                        }
+                        self.work[dest - 1] = temp[cursor_temp - 1];
+                        dest -= 1;
+                        cursor_temp -= 1;
+                        length_b -= 1;
+                        if length_b == 1 {
+                            break 'merge true;
+                        }
+                        let key = self.work[cursor_a - 1];
+                        let k = self.gallop_left_in(Some(&temp), key, 0, length_b, length_b - 1)?;
+                        wins_b = length_b - k;
+                        if wins_b > 0 {
+                            dest -= wins_b;
+                            cursor_temp -= wins_b;
+                            self.work[dest..dest + wins_b].copy_from_slice(&temp[cursor_temp..cursor_temp + wins_b]);
+                            length_b -= wins_b;
+                            if length_b == 1 {
+                                break 'merge true;
+                            }
+                            if length_b == 0 {
+                                break 'merge false;
+                            }
+                        }
+                        self.work[dest - 1] = self.work[cursor_a - 1];
+                        dest -= 1;
+                        cursor_a -= 1;
+                        length_a -= 1;
+                        if length_a == 0 {
+                            break 'merge false;
+                        }
+                    }
+                    min_gallop += 1;
+                    self.min_gallop = min_gallop;
+                }
+            };
+            if copy_a {
+                // The first element of run B belongs at the front of the merge.
+                dest -= length_a;
+                cursor_a -= length_a;
+                self.work.copy_within(cursor_a..cursor_a + length_a, dest);
+                self.work[dest - 1] = temp[cursor_temp - 1];
+            } else if length_b > 0 {
+                self.work[dest - length_b..dest].copy_from_slice(&temp[..length_b]);
+            }
+            Ok(())
+        }
     }
 
 }

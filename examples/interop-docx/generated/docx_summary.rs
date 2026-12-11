@@ -98,7 +98,7 @@ fn __tsr_async_summarize(path: ::std::vec::Vec<::core::primitive::u16>) -> self:
     let document: self::__tsr_js::Object = __tsr_js_op10_method_parse_from_string(__tsr_js_op9_new_domparser()?, document_xml.clone(), ::std::vec![97, 112, 112, 108, 105, 99, 97, 116, 105, 111, 110, 47, 120, 109, 108])?;
     let again: ::std::vec::Vec<::core::primitive::u16> = __tsr_js_op14_method_serialize_to_string(__tsr_js_op13_new_xmlserializer()?, document.clone())?;
     lines.push(self::__tsr_text_ops::concat(::std::vec![100, 111, 99, 117, 109, 101, 110, 116, 46, 120, 109, 108, 32, 114, 111, 117, 110, 100, 32, 116, 114, 105, 112, 58, 32], (if again.as_slice() == document_xml.as_slice() { ::std::vec![105, 100, 101, 110, 116, 105, 99, 97, 108] } else { ::std::vec![99, 104, 97, 110, 103, 101, 100] }).as_slice()));
-    let bytes: ::std::vec::Vec<u8> = self::__tsr_async::wait(__tsr_js_op15_method_generate_async(zip.clone(), &Record { type_: ::std::vec![117, 105, 110, 116, 56, 97, 114, 114, 97, 121], compression: ::std::vec![68, 69, 70, 76, 65, 84, 69] })?).await?;
+    let bytes: ::std::vec::Vec<u8> = self::__tsr_async::wait(__tsr_js_op15_method_generate_async(zip.clone(), &Record { type_: ::std::vec![117, 105, 110, 116, 56, 97, 114, 114, 97, 121], compression: ::std::vec![68, 69, 70, 76, 65, 84, 69] })?).await?.as_slice().to_vec();
     let reread: self::__tsr_js::Object = self::__tsr_async::wait(__tsr_js_op4_method_default_load_async(bytes.as_slice())?).await?;
     let count: self::__tsr_cell::Cell<f64> = <self::__tsr_cell::Cell<f64>>::new(0_f64);
     __tsr_js_op16_method_for_each(reread.clone(), { let count = count.clone(); self::__TsrFn18 { 0: ::std::sync::Arc::new(move |___tsr_arg0: ::std::vec::Vec<::core::primitive::u16>, ___tsr_arg1: self::__tsr_js::Object| -> ::core::result::Result<(), self::__tsr_error::Error> {
@@ -39290,4 +39290,6 @@ mod __tsr_array_ops {
         }
     }
 
+}
+mod __tsr_typed_ops {
 }
