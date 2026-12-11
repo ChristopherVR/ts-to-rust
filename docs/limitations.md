@@ -70,4 +70,4 @@ Each language page ends with the cases in its area that fail at conversion.
 
 ## Performance
 
-Native performance depends on the workload. The [checksums example](../examples/checksums/) includes a benchmark against Node.js.
+Native performance depends on the workload. The [checksums example](https://github.com/ChristopherVR/ts-to-rust/tree/main/examples/checksums) includes a benchmark against Node.js.
