@@ -52,10 +52,11 @@ fn event_log_new() -> EventLog {
     let mut __tsr_field_events: ::std::vec::Vec<::std::vec::Vec<::core::primitive::u16>>;
     __tsr_field_events = ::std::vec::Vec::<::std::vec::Vec<::core::primitive::u16>>::new();
     let this: EventLog = self::__tsr_object::Handle::new(EventLogTsrObject::EventLog { events: __tsr_field_events });
-    this.clone()
+    this
 }
 
-fn event_log_add(this: &EventLog, event: ::std::vec::Vec<::core::primitive::u16>) {
+#[allow(clippy::ptr_arg)]
+fn event_log_add(this: &EventLog, event: &::std::vec::Vec<::core::primitive::u16>) {
     { let __tsr_arg0 = event.clone(); this.with_mut(|o| o.mut_events().push(__tsr_arg0)) };
 }
 
@@ -101,9 +102,9 @@ let __tsr_own_source = source.to_owned();
 self::__tsr_async::spawn(async move {
     let log = &__tsr_own_log;
     let source = &__tsr_own_source;
-    event_log_add(log, self::__tsr_text_ops::concat(::std::vec![114, 101, 113, 117, 101, 115, 116, 32], source.name.as_slice()));
+    event_log_add(log, &(self::__tsr_text_ops::concat(::std::vec![114, 101, 113, 117, 101, 115, 116, 32], source.name.as_slice())));
     self::__tsr_async::wait(sleep(source.latency_ms)).await?;
-    event_log_add(log, self::__tsr_text_ops::concat(self::__tsr_text_ops::concat(self::__tsr_text_ops::concat(self::__tsr_text_ops::concat(::std::vec![114, 101, 115, 112, 111, 110, 115, 101, 32], source.name.as_slice()), [32, 40].as_slice()), (self::__tsr_int_ops::number_text(source.latency_ms)).as_slice()), [32, 109, 115, 41].as_slice()));
+    event_log_add(log, &(self::__tsr_text_ops::concat(self::__tsr_text_ops::concat(self::__tsr_text_ops::concat(self::__tsr_text_ops::concat(::std::vec![114, 101, 115, 112, 111, 110, 115, 101, 32], source.name.as_slice()), [32, 40].as_slice()), (self::__tsr_int_ops::number_text(source.latency_ms)).as_slice()), [32, 109, 115, 41].as_slice())));
     if source.body.as_slice() == [].as_slice() {
         return ::core::result::Result::Err(self::__tsr_error::Error::new("Error", self::__tsr_text_ops::concat(::std::vec![101, 109, 112, 116, 121, 32, 114, 101, 115, 112, 111, 110, 115, 101, 32, 102, 114, 111, 109, 32], source.name.as_slice())));
     }
@@ -119,7 +120,7 @@ self::__tsr_async::spawn(async move {
     let log = &__tsr_own_log;
     self::__tsr_async::wait(self::__tsr_async::Promise::resolved(())).await?;
     let count: f64 = self::__tsr_text_ops::split(text.as_slice(), [32].as_slice(), ::core::option::Option::None).as_slice().len() as f64;
-    event_log_add(log, self::__tsr_text_ops::concat(self::__tsr_text_ops::concat(self::__tsr_text_ops::concat(self::__tsr_text_ops::concat(::std::vec![112, 97, 114, 115, 101, 100, 32], name.as_slice()), [58, 32].as_slice()), (self::__tsr_int_ops::number_text(count)).as_slice()), [32, 119, 111, 114, 100, 115].as_slice()));
+    event_log_add(log, &(self::__tsr_text_ops::concat(self::__tsr_text_ops::concat(self::__tsr_text_ops::concat(self::__tsr_text_ops::concat(::std::vec![112, 97, 114, 115, 101, 100, 32], name.as_slice()), [58, 32].as_slice()), (self::__tsr_int_ops::number_text(count)).as_slice()), [32, 119, 111, 114, 100, 115].as_slice())));
     ::core::result::Result::Ok(count)
 })
 }
@@ -142,25 +143,25 @@ self::__tsr_async::spawn_promise(async move {
 fn __tsr_async_run_pipeline() -> self::__tsr_async::Promise<::std::vec::Vec<::core::primitive::u16>> {
     self::__tsr_async::spawn(async move {
     let log: EventLog = event_log_new();
-    event_log_add(&log, ::std::vec![115, 116, 97, 114, 116]);
+    event_log_add(&log, &(::std::vec![115, 116, 97, 114, 116]));
     self::__tsr_async::set_timeout(0_f64, {
 let log = log.clone();
 move || -> ::core::result::Result<(), self::__tsr_error::Error> {
-    event_log_add(&log, ::std::vec![116, 105, 109, 101, 114, 40, 48, 41, 32, 102, 105, 114, 101, 115]);
+    event_log_add(&log, &(::std::vec![116, 105, 109, 101, 114, 40, 48, 41, 32, 102, 105, 114, 101, 115]));
     ::core::result::Result::Ok(())
 }
 });
     self::__tsr_async::queue_microtask({
 let log = log.clone();
 move || -> ::core::result::Result<(), self::__tsr_error::Error> {
-    event_log_add(&log, ::std::vec![109, 105, 99, 114, 111, 116, 97, 115, 107, 32, 114, 117, 110, 115, 32, 98, 101, 102, 111, 114, 101, 32, 97, 110, 121, 32, 116, 105, 109, 101, 114]);
+    event_log_add(&log, &(::std::vec![109, 105, 99, 114, 111, 116, 97, 115, 107, 32, 114, 117, 110, 115, 32, 98, 101, 102, 111, 114, 101, 32, 97, 110, 121, 32, 116, 105, 109, 101, 114]));
     ::core::result::Result::Ok(())
 }
 });
     (self::__tsr_async::Promise::resolved(())).then({
 let log = log.clone();
 move |_: ()| -> ::core::result::Result<(), self::__tsr_error::Error> {
-    event_log_add(&log, ::std::vec![116, 104, 101, 110, 40, 41, 32, 99, 97, 108, 108, 98, 97, 99, 107]);
+    event_log_add(&log, &(::std::vec![116, 104, 101, 110, 40, 41, 32, 99, 97, 108, 108, 98, 97, 99, 107]));
     ::core::result::Result::Ok(())
 }
 }, ::core::result::Result::Err);
@@ -175,37 +176,37 @@ move |_: ()| -> ::core::result::Result<(), self::__tsr_error::Error> {
         }
     __tsr_out_5
 })).await?;
-    event_log_add(&log, self::__tsr_text_ops::concat(self::__tsr_text_ops::concat(self::__tsr_text_ops::concat(self::__tsr_text_ops::concat(::std::vec![97, 108, 108, 32, 115, 111, 117, 114, 99, 101, 115, 32, 100, 111, 110, 101, 58, 32], (counts.as_slice().iter().map(|value| self::__tsr_int_ops::number_text(*value)).collect::<::std::vec::Vec<_>>().join([32, 43, 32].as_slice())).as_slice()), [32, 61, 32].as_slice()), (self::__tsr_int_ops::number_text({
-    let mut __tsr_acc_6: f64 = 0_f64;
-    for __tsr_item_6 in counts.as_slice().iter().copied() {
-            let n = __tsr_item_6;
-            let sum: f64 = __tsr_acc_6;
-            let __tsr_value_6: f64 = {
+    event_log_add(&log, &(self::__tsr_text_ops::concat(self::__tsr_text_ops::concat(self::__tsr_text_ops::concat(self::__tsr_text_ops::concat(::std::vec![97, 108, 108, 32, 115, 111, 117, 114, 99, 101, 115, 32, 100, 111, 110, 101, 58, 32], (counts.as_slice().iter().map(|value| self::__tsr_int_ops::number_text(*value)).collect::<::std::vec::Vec<_>>().join([32, 43, 32].as_slice())).as_slice()), [32, 61, 32].as_slice()), (self::__tsr_int_ops::number_text({
+    let mut __tsr_acc_7: f64 = 0_f64;
+    for __tsr_item_7 in counts.as_slice().iter().copied() {
+            let n = __tsr_item_7;
+            let sum: f64 = __tsr_acc_7;
+            let __tsr_value_7: f64 = {
                 sum + n
             };
-            __tsr_acc_6 = __tsr_value_6;
+            __tsr_acc_7 = __tsr_value_7;
         }
-    __tsr_acc_6
-})).as_slice()), [32, 119, 111, 114, 100, 115].as_slice()));
+    __tsr_acc_7
+})).as_slice()), [32, 119, 111, 114, 100, 115].as_slice())));
     let winner: ::std::vec::Vec<::core::primitive::u16> = self::__tsr_async::wait(self::__tsr_async::race(::std::vec![sleep(30_f64).then(move |_: ()| -> ::core::result::Result<::std::vec::Vec<::core::primitive::u16>, self::__tsr_error::Error> {
     ::core::result::Result::Ok(::std::vec![115, 108, 111, 119, 32, 109, 105, 114, 114, 111, 114])
 }, ::core::result::Result::Err), sleep(5_f64).then(move |_: ()| -> ::core::result::Result<::std::vec::Vec<::core::primitive::u16>, self::__tsr_error::Error> {
     ::core::result::Result::Ok(::std::vec![102, 97, 115, 116, 32, 109, 105, 114, 114, 111, 114])
 }, ::core::result::Result::Err)])).await?;
-    event_log_add(&log, self::__tsr_text_ops::concat(::std::vec![114, 97, 99, 101, 32, 119, 111, 110, 32, 98, 121, 32], winner.as_slice()));
+    event_log_add(&log, &(self::__tsr_text_ops::concat(::std::vec![114, 97, 99, 101, 32, 119, 111, 110, 32, 98, 121, 32], winner.as_slice())));
     let __tsr_outcome_0: ::core::result::Result<u8, self::__tsr_error::Error> = '__tsr_try_0: {
         __tsr_catch!(self::__tsr_async::wait(download(&log, &Source { name: ::std::vec![98, 114, 111, 107, 101, 110], latency_ms: 1_f64, body: ::std::vec![] })).await, '__tsr_try_0);
         ::core::result::Result::Ok(0)
     };
     let __tsr_outcome_0 = match __tsr_outcome_0 {
         ::core::result::Result::Err(error) => {
-            event_log_add(&log, self::__tsr_text_ops::concat(::std::vec![114, 101, 99, 111, 118, 101, 114, 101, 100, 32, 102, 114, 111, 109, 32], (self::__tsr_error::text(&error.name, &error.message)).as_slice()));
+            event_log_add(&log, &(self::__tsr_text_ops::concat(::std::vec![114, 101, 99, 111, 118, 101, 114, 101, 100, 32, 102, 114, 111, 109, 32], (self::__tsr_error::text(&error.name, &error.message)).as_slice())));
             ::core::result::Result::Ok(0)
         }
         completion => completion,
     };
     {
-        event_log_add(&log, ::std::vec![99, 108, 101, 97, 110, 117, 112]);
+        event_log_add(&log, &(::std::vec![99, 108, 101, 97, 110, 117, 112]));
     }
     ::core::result::Result::Ok(event_log_format(&log))
 })

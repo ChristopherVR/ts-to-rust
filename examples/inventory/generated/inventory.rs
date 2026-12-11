@@ -219,7 +219,7 @@ pub fn inventory_error_new(message: ::std::vec::Vec<::core::primitive::u16>) -> 
     __tsr_field_message = message.clone();
     __tsr_field_name = ::std::vec![73, 110, 118, 101, 110, 116, 111, 114, 121, 69, 114, 114, 111, 114];
     let this: JsError = self::__tsr_object::Handle::new(JsErrorTsrObject::InventoryError { name: __tsr_field_name, message: __tsr_field_message });
-    this.clone()
+    this
 }
 
 #[allow(unused_mut, unused_assignments, clippy::needless_late_init)]
@@ -233,7 +233,7 @@ pub fn out_of_stock_error_new(sku: ::std::vec::Vec<::core::primitive::u16>, requ
     __tsr_field_name = ::std::vec![73, 110, 118, 101, 110, 116, 111, 114, 121, 69, 114, 114, 111, 114];
     __tsr_field_name = ::std::vec![79, 117, 116, 79, 102, 83, 116, 111, 99, 107, 69, 114, 114, 111, 114];
     let this: JsError = self::__tsr_object::Handle::new(JsErrorTsrObject::OutOfStockError { name: __tsr_field_name, message: __tsr_field_message });
-    this.clone()
+    this
 }
 
 pub fn item_price_on(this: &Item, __day: self::__tsr_date::Date) -> f64 {
@@ -257,7 +257,7 @@ pub fn book_new(sku: ::std::vec::Vec<::core::primitive::u16>, name: ::std::vec::
     __tsr_field_quantity = quantity_2;
     __tsr_field_author = author.clone();
     let this: Item = self::__tsr_object::Handle::new(ItemTsrObject::Book { sku: __tsr_field_sku, name: __tsr_field_name, unit_cents: __tsr_field_unit_cents, quantity: __tsr_field_quantity, author: __tsr_field_author });
-    this.clone()
+    this
 }
 
 pub fn book_get_category(_this: &Item) -> ::std::vec::Vec<::core::primitive::u16> {
@@ -281,7 +281,7 @@ pub fn perishable_new(sku: ::std::vec::Vec<::core::primitive::u16>, name: ::std:
     __tsr_field_quantity = quantity_3;
     __tsr_field_best_before = best_before.clone();
     let this: Item = self::__tsr_object::Handle::new(ItemTsrObject::Perishable { sku: __tsr_field_sku, name: __tsr_field_name, unit_cents: __tsr_field_unit_cents, quantity: __tsr_field_quantity, best_before: __tsr_field_best_before });
-    this.clone()
+    this
 }
 
 pub fn perishable_get_category(_this: &Item) -> ::std::vec::Vec<::core::primitive::u16> {
@@ -306,7 +306,7 @@ pub fn inventory_new() -> Inventory {
     __tsr_field_items = self::__tsr_map::Map::<::std::vec::Vec<::core::primitive::u16>, Item>::new();
     __tsr_field_movements = ::std::vec::Vec::<Movement>::new();
     let this: Inventory = self::__tsr_object::Handle::new(InventoryTsrObject::Inventory { items: __tsr_field_items, movements: __tsr_field_movements });
-    this.clone()
+    this
 }
 
 pub fn inventory_add(this: &Inventory, item: &Item, at: self::__tsr_date::Date) -> ::core::result::Result<(), self::__tsr_error::Error> {
@@ -409,9 +409,9 @@ pub fn simulate() -> ::core::result::Result<::std::vec::Vec<::core::primitive::u
 
 fn item_price_on_dyn(this: &Item, __tsr_a0: self::__tsr_date::Date) -> f64 {
     if this.with(|o| ::core::matches!(o, ItemTsrObject::Perishable { .. })) {
-        return perishable_price_on(this, __tsr_a0.clone());
+        return perishable_price_on(this, __tsr_a0);
     }
-    item_price_on(this, __tsr_a0.clone())
+    item_price_on(this, __tsr_a0)
 }
 
 fn item_get_category_dyn(this: &Item) -> ::std::vec::Vec<::core::primitive::u16> {

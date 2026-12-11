@@ -11,8 +11,9 @@ const CHART: &[u16] = &[104, 116, 116, 112, 58, 47, 47, 115, 99, 104, 101, 109, 
 
 const DRAWING: &[u16] = &[104, 116, 116, 112, 58, 47, 47, 115, 99, 104, 101, 109, 97, 115, 46, 111, 112, 101, 110, 120, 109, 108, 102, 111, 114, 109, 97, 116, 115, 46, 111, 114, 103, 47, 100, 114, 97, 119, 105, 110, 103, 109, 108, 47, 50, 48, 48, 54, 47, 109, 97, 105, 110];
 
+#[allow(clippy::ptr_arg)]
 #[allow(clippy::unnecessary_unwrap)]
-fn texts(parent: self::__tsr_js::Object, ns: ::std::vec::Vec<::core::primitive::u16>, local: ::std::vec::Vec<::core::primitive::u16>) -> ::core::result::Result<::std::vec::Vec<::std::vec::Vec<::core::primitive::u16>>, self::__tsr_error::Error> {
+fn texts(parent: self::__tsr_js::Object, ns: &::std::vec::Vec<::core::primitive::u16>, local: &::std::vec::Vec<::core::primitive::u16>) -> ::core::result::Result<::std::vec::Vec<::std::vec::Vec<::core::primitive::u16>>, self::__tsr_error::Error> {
     let found: self::__tsr_js::Object = __tsr_js_op0_method_get_elements_by_tag_name_ns(parent.clone(), ns.clone(), local.clone())?;
     let mut out: ::std::vec::Vec<::std::vec::Vec<::core::primitive::u16>> = ::std::vec::Vec::<::std::vec::Vec<::core::primitive::u16>>::new();
     {
@@ -44,21 +45,21 @@ fn __tsr_async_summarize(path: ::std::vec::Vec<::core::primitive::u16>) -> self:
     }
     let xml: ::std::vec::Vec<::core::primitive::u16> = self::__tsr_async::wait(__tsr_js_op8_method_async(__tsr_js_op7_method_file(zip.clone(), ::std::vec![119, 111, 114, 100, 47, 99, 104, 97, 114, 116, 115, 47, 99, 104, 97, 114, 116, 49, 46, 120, 109, 108])?.expect("value is not undefined"), ::std::vec![115, 116, 114, 105, 110, 103])?).await?;
     let chart: self::__tsr_js::Object = __tsr_js_op11_get_document_element(__tsr_js_op10_method_parse_from_string(__tsr_js_op9_new_domparser()?, xml.clone(), ::std::vec![97, 112, 112, 108, 105, 99, 97, 116, 105, 111, 110, 47, 120, 109, 108])?)?.expect("value is not undefined");
-    lines.push(self::__tsr_text_ops::concat(::std::vec![99, 104, 97, 114, 116, 32, 116, 105, 116, 108, 101, 58, 32], (texts(chart.clone(), DRAWING.to_vec(), ::std::vec![116])?.as_slice().join([].as_slice())).as_slice()));
-    let direction: ::core::option::Option<::core::option::Option<::std::vec::Vec<::core::primitive::u16>>> = { let __tsr_optional = match __tsr_js_op2_method_item(__tsr_js_op0_method_get_elements_by_tag_name_ns(chart.clone(), CHART.to_vec(), ::std::vec![98, 97, 114, 68, 105, 114])?, 0_f64)? { ::core::option::Option::Some(__tsr_chain0) => __tsr_js_op12_method_get_attribute(__tsr_chain0.clone(), ::std::vec![118, 97, 108])?, ::core::option::Option::None => ::core::option::Option::None }; if __tsr_optional.is_some() { __tsr_optional } else { ::core::option::Option::Some(::core::option::Option::Some(::std::vec![110, 111, 110, 101])) } };
+    lines.push(self::__tsr_text_ops::concat(::std::vec![99, 104, 97, 114, 116, 32, 116, 105, 116, 108, 101, 58, 32], (texts(chart.clone(), &(DRAWING.to_vec()), &(::std::vec![116]))?.as_slice().join([].as_slice())).as_slice()));
+    let direction: ::core::option::Option<::core::option::Option<::std::vec::Vec<::core::primitive::u16>>> = { let __tsr_optional = match __tsr_js_op2_method_item(__tsr_js_op0_method_get_elements_by_tag_name_ns(chart.clone(), CHART.to_vec(), ::std::vec![98, 97, 114, 68, 105, 114])?, 0_f64)? { ::core::option::Option::Some(__tsr_chain0) => __tsr_js_op12_method_get_attribute(__tsr_chain0, ::std::vec![118, 97, 108])?, ::core::option::Option::None => ::core::option::Option::None }; if __tsr_optional.is_some() { __tsr_optional } else { ::core::option::Option::Some(::core::option::Option::Some(::std::vec![110, 111, 110, 101])) } };
     lines.push(self::__tsr_text_ops::concat(::std::vec![98, 97, 114, 32, 100, 105, 114, 101, 99, 116, 105, 111, 110, 58, 32], direction.as_ref().expect("value is not undefined").as_ref().expect("value is not undefined").as_slice()));
     let series: self::__tsr_js::Object = __tsr_js_op0_method_get_elements_by_tag_name_ns(chart.clone(), CHART.to_vec(), ::std::vec![115, 101, 114])?;
     {
         let mut i: f64 = 0_f64;
         while i < __tsr_js_op1_get_length(series.clone())? {
             let ser: self::__tsr_js::Object = __tsr_js_op2_method_item(series.clone(), i)?.expect("value is not undefined");
-            let name: ::std::vec::Vec<::core::primitive::u16> = texts(__tsr_js_op2_method_item(__tsr_js_op0_method_get_elements_by_tag_name_ns(ser.clone(), CHART.to_vec(), ::std::vec![116, 120])?, 0_f64)?.expect("value is not undefined"), CHART.to_vec(), ::std::vec![118])?.as_slice().join([].as_slice());
+            let name: ::std::vec::Vec<::core::primitive::u16> = texts(__tsr_js_op2_method_item(__tsr_js_op0_method_get_elements_by_tag_name_ns(ser.clone(), CHART.to_vec(), ::std::vec![116, 120])?, 0_f64)?.expect("value is not undefined"), &(CHART.to_vec()), &(::std::vec![118]))?.as_slice().join([].as_slice());
             let cat: self::__tsr_js::Object = __tsr_js_op2_method_item(__tsr_js_op0_method_get_elements_by_tag_name_ns(ser.clone(), CHART.to_vec(), ::std::vec![99, 97, 116])?, 0_f64)?.expect("value is not undefined");
             let val: self::__tsr_js::Object = __tsr_js_op2_method_item(__tsr_js_op0_method_get_elements_by_tag_name_ns(ser.clone(), CHART.to_vec(), ::std::vec![118, 97, 108])?, 0_f64)?.expect("value is not undefined");
-            let categories: ::std::vec::Vec<::std::vec::Vec<::core::primitive::u16>> = texts(cat.clone(), CHART.to_vec(), ::std::vec![118])?;
+            let categories: ::std::vec::Vec<::std::vec::Vec<::core::primitive::u16>> = texts(cat.clone(), &(CHART.to_vec()), &(::std::vec![118]))?;
             let values: ::std::vec::Vec<f64> = {
     let mut __tsr_out_0: ::std::vec::Vec<f64> = ::std::vec::Vec::new();
-    for __tsr_item_0 in texts(val.clone(), CHART.to_vec(), ::std::vec![118])?.as_slice().iter() {
+    for __tsr_item_0 in texts(val.clone(), &(CHART.to_vec()), &(::std::vec![118]))?.as_slice().iter() {
             let text = __tsr_item_0;
             let __tsr_value_0: f64 = {
                 self::__tsr_text_ops::to_number(text.as_slice())

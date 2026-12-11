@@ -104,24 +104,31 @@ pub fn text_stats_new() -> TextStats {
     __tsr_field_characters = 0_f64;
     __tsr_field_longest_line = ::std::vec![];
     let this: TextStats = self::__tsr_object::Handle::new(TextStatsTsrObject::TextStats { counts: __tsr_field_counts, lines: __tsr_field_lines, blank_lines: __tsr_field_blank_lines, words: __tsr_field_words, characters: __tsr_field_characters, longest_line: __tsr_field_longest_line });
-    this.clone()
+    this
 }
 
 #[allow(clippy::unnecessary_unwrap)]
 pub fn text_stats_add_line(this: &TextStats, line: ::std::vec::Vec<::core::primitive::u16>) {
-    { let __tsr_value = this.with(|o| *o.ref_lines()) + 1_f64; this.with_mut(|o| *o.mut_lines() = __tsr_value); }
-    { let __tsr_value = this.with(|o| *o.ref_characters()) + (line.as_slice().len() as f64); this.with_mut(|o| *o.mut_characters() = __tsr_value); }
-    if (self::__tsr_text_ops::trim(line.as_slice(), true, true)).as_slice() == [].as_slice() {
-        { let __tsr_value = this.with(|o| *o.ref_blank_lines()) + 1_f64; this.with_mut(|o| *o.mut_blank_lines() = __tsr_value); }
+    this.with_mut(|o| {
+        { let __tsr_value = (*o.ref_lines()) + 1_f64; *o.mut_lines() = __tsr_value; }
+        { let __tsr_value = (*o.ref_characters()) + (line.as_slice().len() as f64); *o.mut_characters() = __tsr_value; }
+    });
+    if self::__tsr_text_ops::trimmed(line.as_slice(), true, true) == [].as_slice() {
+        this.with_mut(|o| {
+            { let __tsr_value = (*o.ref_blank_lines()) + 1_f64; *o.mut_blank_lines() = __tsr_value; }
+        });
         return;
     }
     if (line.as_slice().len() as f64) > this.with(|o| o.ref_longest_line().len() as f64) {
         this.with_mut(|o| *o.mut_longest_line() = line.clone());
     }
-    for match_ in self::__tsr_regex::match_all(&__TSR_REGEX_0, (self::__tsr_text_ops::change_case(line.as_slice(), false)).as_slice()).as_slice().iter() {
-        let word: ::std::vec::Vec<::core::primitive::u16> = match_.get(0).expect("value is not undefined");
-        { let __tsr_value = this.with(|o| *o.ref_words()) + 1_f64; this.with_mut(|o| *o.mut_words() = __tsr_value); }
-        { let __tsr_arg0 = (this.with(|o| o.ref_counts().get(word.as_slice()))).unwrap_or(0_f64) + 1_f64; this.with_mut(|o| { o.mut_counts().set_ref(word.as_slice(), __tsr_arg0); }) };
+    let mut __tsr_capture_0: ::std::vec::Vec<u16> = ::std::vec::Vec::new();
+    for match_ in self::__tsr_regex::matches(&__TSR_REGEX_0, (self::__tsr_text_ops::change_case(line.as_slice(), false)).as_slice()) {
+        let word: &::std::vec::Vec<u16> = { __tsr_capture_0.clear(); __tsr_capture_0.extend_from_slice(match_.slice(0).expect("value is not undefined")); &__tsr_capture_0 };
+        this.with_mut(|o| {
+            { let __tsr_value = (*o.ref_words()) + 1_f64; *o.mut_words() = __tsr_value; }
+            o.mut_counts().update_ref(word.as_slice(), |__tsr_entry| (__tsr_entry).unwrap_or(0_f64) + 1_f64);
+        });
     }
 }
 
@@ -148,13 +155,13 @@ pub fn text_stats_top_words(this: &TextStats, limit: f64) -> ::std::vec::Vec<Wor
 
 pub fn text_stats_summary(this: &TextStats) -> ::std::vec::Vec<::core::primitive::u16> {
     let average: f64 = this.with(|o| *o.ref_words()) / IntoIterator::into_iter([1_f64, this.with(|o| *o.ref_lines()) - this.with(|o| *o.ref_blank_lines())]).fold(f64::NEG_INFINITY, |__tsr_extremum_accumulator, __tsr_extremum_next| { if __tsr_extremum_accumulator.is_nan() || __tsr_extremum_next.is_nan() { f64::NAN } else if __tsr_extremum_next > __tsr_extremum_accumulator || (__tsr_extremum_next == 0.0 && __tsr_extremum_accumulator == 0.0 && __tsr_extremum_next.is_sign_positive()) { __tsr_extremum_next } else { __tsr_extremum_accumulator } });
-    ::std::vec![self::__tsr_text_ops::concat(self::__tsr_text_ops::concat(self::__tsr_text_ops::concat(self::__tsr_text_ops::concat(::std::vec![108, 105, 110, 101, 115, 58, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32], (self::__tsr_int_ops::number_text(this.with(|o| *o.ref_lines()))).as_slice()), [32, 40].as_slice()), (self::__tsr_int_ops::number_text(this.with(|o| *o.ref_blank_lines()))).as_slice()), [32, 98, 108, 97, 110, 107, 41].as_slice()), self::__tsr_text_ops::concat(self::__tsr_text_ops::concat(self::__tsr_text_ops::concat(self::__tsr_text_ops::concat(::std::vec![119, 111, 114, 100, 115, 58, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32], (self::__tsr_int_ops::number_text(this.with(|o| *o.ref_words()))).as_slice()), [32, 40].as_slice()), (self::__tsr_int_ops::number_text(this.with(|o| o.ref_counts().size()))).as_slice()), [32, 100, 105, 115, 116, 105, 110, 99, 116, 41].as_slice()), self::__tsr_text_ops::concat(::std::vec![99, 104, 97, 114, 97, 99, 116, 101, 114, 115, 58, 32, 32, 32, 32, 32], (self::__tsr_int_ops::number_text(this.with(|o| *o.ref_characters()))).as_slice()), self::__tsr_text_ops::concat(::std::vec![119, 111, 114, 100, 115, 32, 112, 101, 114, 32, 108, 105, 110, 101, 58, 32], (self::__tsr_int_ops::number_text(({ let __tsr_round_number = average * 100_f64; if !__tsr_round_number.is_finite() || __tsr_round_number == 0.0 { __tsr_round_number } else if (-0.5..0.0).contains(&__tsr_round_number) { -0.0_f64 } else { let __tsr_round_floor = __tsr_round_number.floor(); if __tsr_round_number - __tsr_round_floor < 0.5 { __tsr_round_floor } else { __tsr_round_floor + 1.0 } } }) / 100_f64)).as_slice()), self::__tsr_text_ops::concat(self::__tsr_text_ops::concat(::std::vec![108, 111, 110, 103, 101, 115, 116, 32, 108, 105, 110, 101, 58, 32, 32, 32, 34], (self::__tsr_text_ops::trim((this.with(|o| o.ref_longest_line().clone())).as_slice(), true, true)).as_slice()), [34].as_slice())].as_slice().join([10].as_slice())
+    ::std::vec![self::__tsr_text_ops::concat(self::__tsr_text_ops::concat(self::__tsr_text_ops::concat(self::__tsr_text_ops::concat(::std::vec![108, 105, 110, 101, 115, 58, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32], (self::__tsr_int_ops::number_text(this.with(|o| *o.ref_lines()))).as_slice()), [32, 40].as_slice()), (self::__tsr_int_ops::number_text(this.with(|o| *o.ref_blank_lines()))).as_slice()), [32, 98, 108, 97, 110, 107, 41].as_slice()), self::__tsr_text_ops::concat(self::__tsr_text_ops::concat(self::__tsr_text_ops::concat(self::__tsr_text_ops::concat(::std::vec![119, 111, 114, 100, 115, 58, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32], (self::__tsr_int_ops::number_text(this.with(|o| *o.ref_words()))).as_slice()), [32, 40].as_slice()), (self::__tsr_int_ops::number_text(this.with(|o| o.ref_counts().size()))).as_slice()), [32, 100, 105, 115, 116, 105, 110, 99, 116, 41].as_slice()), self::__tsr_text_ops::concat(::std::vec![99, 104, 97, 114, 97, 99, 116, 101, 114, 115, 58, 32, 32, 32, 32, 32], (self::__tsr_int_ops::number_text(this.with(|o| *o.ref_characters()))).as_slice()), self::__tsr_text_ops::concat(::std::vec![119, 111, 114, 100, 115, 32, 112, 101, 114, 32, 108, 105, 110, 101, 58, 32], (self::__tsr_int_ops::number_text(({ let __tsr_round_number = average * 100_f64; if !__tsr_round_number.is_finite() || __tsr_round_number == 0.0 { __tsr_round_number } else if (-0.5..0.0).contains(&__tsr_round_number) { -0.0_f64 } else { let __tsr_round_floor = __tsr_round_number.floor(); if __tsr_round_number - __tsr_round_floor < 0.5 { __tsr_round_floor } else { __tsr_round_floor + 1.0 } } }) / 100_f64)).as_slice()), self::__tsr_text_ops::concat(self::__tsr_text_ops::concat(::std::vec![108, 111, 110, 103, 101, 115, 116, 32, 108, 105, 110, 101, 58, 32, 32, 32, 34], self::__tsr_text_ops::trimmed((this.with(|o| o.ref_longest_line().clone())).as_slice(), true, true)), [34].as_slice())].as_slice().join([10].as_slice())
 }
 
 pub fn analyze(text: ::std::vec::Vec<::core::primitive::u16>, limit: f64) -> ::std::vec::Vec<::core::primitive::u16> {
     let stats: TextStats = text_stats_new();
-    for line in self::__tsr_regex::split(&__TSR_REGEX_1, text.as_slice(), None).as_slice().iter() {
-        text_stats_add_line(&stats, line.clone());
+    for line in (self::__tsr_regex::split(&__TSR_REGEX_1, text.as_slice(), None)).into_iter() {
+        text_stats_add_line(&stats, line);
     }
     let width: f64 = {
     let mut __tsr_acc_1: f64 = f64::NEG_INFINITY;
@@ -1270,6 +1277,16 @@ pub mod __tsr_regex {
         /// `match.length`: the groups and the whole match.
         pub fn length(&self) -> f64 {
             self.caps.len() as f64
+        }
+
+        /// `match.index` (a lazily found match is never the list of a global match).
+        pub fn index(&self) -> f64 {
+            self.index
+        }
+
+        /// `match.index` read through an optional chain.
+        pub fn index_of(&self) -> Option<f64> {
+            Some(self.index)
         }
     }
 
@@ -2737,6 +2754,25 @@ pub mod __tsr_map {
             }
         }
 
+        /// `map.set(key, f(map.get(key)))` with one lookup: `value` gets the current value
+        /// (None for a new key, which is copied and added last).
+        pub fn update_ref(&mut self, key: &K::Query, value: impl FnOnce(Option<V>) -> V)
+        where
+            K::Query: ::std::borrow::ToOwned<Owned = K>,
+        {
+            match K::find(&self.index, key) {
+                Some(position) => {
+                    if let Some(entry) = self.entries[position].as_mut() {
+                        entry.1 = value(Some(entry.1.clone()));
+                    }
+                }
+                None => {
+                    let value = value(None);
+                    self.set(key.to_owned(), value);
+                }
+            }
+        }
+
         pub fn delete(&mut self, key: &K::Query) -> bool {
             let Some(position) = K::take(&mut self.index, key) else {
                 return false;
@@ -2907,6 +2943,11 @@ mod __tsr_text_ops {
     }
 
     pub(super) fn trim(text: &[u16], start: bool, end: bool) -> Vec<u16> {
+        trimmed(text, start, end).to_vec()
+    }
+
+    /// The part of `text` that `trim` / `trimStart` / `trimEnd` keeps, borrowed.
+    pub(super) fn trimmed(text: &[u16], start: bool, end: bool) -> &[u16] {
         let mut from = 0;
         let mut to = text.len();
         if start {
@@ -2919,7 +2960,7 @@ mod __tsr_text_ops {
                 to -= 1;
             }
         }
-        text[from..to].to_vec()
+        &text[from..to]
     }
 
     /// `toUpperCase` / `toLowerCase`: full Unicode mappings (including final sigma, which
