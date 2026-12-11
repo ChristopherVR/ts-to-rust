@@ -83,7 +83,7 @@ A `RegExp` is an object with identity and a mutable `lastIndex`, so it compiles 
 - `s.match(text)`, `s.matchAll(text)` and `s.search(text)` compile the string as a pattern at run time, as JavaScript does.
 - A `const` regex used only in calls that cannot observe its `lastIndex` (a non-sticky `match`, `replace`, `matchAll`, `search` or `split`, or `test`/`exec` of a regex that is neither global nor sticky) has no Rust value: those calls use the static program directly.
 - The match of a global `s.match(re)` with a `RegExp` value is the list of matches: `m[i]` and `m.length` read it, and `m.index` panics (JavaScript gives `undefined`). The array a global `match` of a literal returns becomes such a match where one is expected (passed to a `RegExpMatchArray` parameter, for example).
-- The `v` flag (unicodeSets) is unsupported: it fails at conversion in a literal and panics in a pattern compiled at run time.
+- The `v` flag (unicodeSets, TypeScript target ES2024) works in literals and at run time: nested classes, `--` and `&&`, and strings with `\q{..}` (matched longest first). Under `i`, a single character of `\q{..}` matches only its simple case folding, as in V8 (`/[\q{K}]/vi` matches `k` but not `K`). Properties of strings (`\p{RGI_Emoji}` and the like) fail at conversion in a literal and panic in a pattern compiled at run time.
 
 ## Not supported
 

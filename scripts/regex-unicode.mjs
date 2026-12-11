@@ -342,6 +342,21 @@ function caseClasses(unicode) {
     .sort((a, b) => a[0] - b[0]);
 }
 
+// With the `v` flag, V8 keeps a single character of `\q{..}` as its simple case folding (the
+// one member of its class that it matches under `i`): each class's index of that member.
+function caseFolds(classes) {
+  return classes.map(members => {
+    const folds = new Set(members.map(code => {
+      const probe = new RegExp(`^[\\q{\\u{${code.toString(16)}}}]$`, 'vi');
+      const matched = members.filter(other => probe.test(String.fromCodePoint(other)));
+      if (matched.length !== 1) throw new Error(`\\q{${code.toString(16)}} matches ${matched.length} members`);
+      return matched[0];
+    }));
+    if (folds.size !== 1) throw new Error(`case class of ${members[0].toString(16)} folds to several members`);
+    return members.indexOf([...folds][0]);
+  });
+}
+
 const sets = [];
 const setIds = new Map();
 function setId(list) {
@@ -406,6 +421,9 @@ const lines = [
   `    pub const CASE_CLASSES: &str = ${JSON.stringify(encodeClasses(caseClasses(false)))};`,
   '    /// The same with the `u` flag.',
   `    pub const CASE_CLASSES_U: &str = ${JSON.stringify(encodeClasses(caseClasses(true)))};`,
+  '    /// For each class with the `u` flag, the index of its simple case folding (what the `v`',
+  '    /// flag keeps of a character in `\\q{..}` under `i`).',
+  `    pub const CASE_FOLDS_U: &str = ${JSON.stringify(encode(caseFolds(caseClasses(true))))};`,
   '    /// `\\p{Name}`: binary properties and General_Category values, to an index of `SETS`.',
   `    pub static LONE: &[(&str, usize)] = &[${names(lone)}];`,
   '    /// `\\p{General_Category=Value}` (also `gc=`).',

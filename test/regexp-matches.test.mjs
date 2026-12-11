@@ -77,3 +77,68 @@ test('assignments to collections and function locals used as values fail at conv
       /assignment used as a value/u],
   ]);
 });
+
+// The v flag needs ES2024 (TypeScript rejects it for older targets).
+const ES2024 = JSON.stringify({ compilerOptions: { strict: true, noUncheckedIndexedAccess: true,
+  exactOptionalPropertyTypes: true, target: 'ES2024', module: 'ESNext', moduleResolution: 'Bundler' }, include: ['*.ts'] });
+
+// Set operations, nested classes and strings, in literals and patterns compiled at run time
+// (with V8's SyntaxErrors); under i a single character of \q{..} is kept case-folded, as V8 does.
+const SETS = String.raw`
+const INPUTS = ['abc', 'ABC', 'Kk\u212a', 'σΣς', 'xyz 123', '😀a', 'ab-AB', 'é', '', 'bcBC'];
+function show(re: RegExp): string {
+  const out: string[] = [];
+  for (const s of INPUTS) {
+    out.push(s.replace(re, '[$&]'));
+    out.push(String(s.split(re).length));
+    out.push(String(s.search(re)));
+  }
+  return out.join('|');
+}
+export function literals(): string {
+  return [
+    show(/[\p{L}--[a-z]]/gv),
+    show(/[[a-z]&&[^aeiou]]/gv),
+    show(/[\q{abc|ab|a}x]/gv),
+    show(/[\q{ab|AB}]/giv),
+    show(/[\q{K}]/giv),
+    show(/[^\q{a}]/giv),
+    show(/[\P{Ll}]/giv),
+    show(/[^\P{Ll}]/gv),
+    show(/[\w--\d]+/gv),
+    show(/[\q{}a]/gv),
+    show(/[[\q{bc}]&&[\q{bc|c}]]/giv),
+    show(/^[\d\-\&]+$/v),
+    show(/\P{Lu}/giv),
+    show(/./gv),
+  ].join('\n');
+}
+export function dynamic(): string {
+  const patterns = ['[\\p{L}--[a-z]]', '[\\q{abc|ab|a}x]', '[\\q{K}]', '[^\\P{Ll}]', '[a&&&b]', '[^\\q{ab}]', '[a-z--b-c]'];
+  const out: string[] = [];
+  for (const p of patterns) {
+    for (const f of ['gv', 'giv']) {
+      try {
+        out.push(show(new RegExp(p, f)));
+      } catch (e) {
+        out.push(e instanceof SyntaxError ? e.message : 'other');
+      }
+    }
+  }
+  return out.join('\n');
+}
+export function flagsOf(): string {
+  const re = /[a]/v;
+  return re.flags + re.unicodeSets + re.unicode + re.source;
+}
+`;
+
+test('the v flag matches JavaScript', async t => {
+  await compareStrings(t, SETS, ['literals', 'dynamic', 'flagsOf'], { 'tsconfig.json': ES2024 });
+});
+
+test('properties of strings fail at conversion', t => {
+  rejects(t, [
+    ['RGI_Emoji', 'export function f(s: string): boolean { return new RegExp("\\\\p{RGI_Emoji}", "v").test(s); }', /property of strings/u],
+  ]);
+});

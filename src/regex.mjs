@@ -94,6 +94,18 @@ function closure(set, unicode) {
   return union(set, extra);
 }
 
+// With the `v` flag, V8 keeps a single character of `\q{..}` as its simple case folding: the
+// one member of its case class that it matches under `i`.
+const folds = new Map();
+function simpleFold(code) {
+  if (folds.has(code)) return folds.get(code);
+  const members = classesFor(true).find(list => list.includes(code)) ?? [code];
+  const probe = new RegExp(`^[\\q{\\u{${code.toString(16)}}}]$`, 'vi');
+  const fold = members.find(other => probe.test(String.fromCodePoint(other))) ?? code;
+  folds.set(code, fold);
+  return fold;
+}
+
 // ---------------------------------------------------------------------------------------------
 // Unicode property escapes, enumerated with Node over every code point.
 
@@ -124,10 +136,12 @@ function property(name) {
 // Parser.
 
 const SYNTAX = new Set('^$\\.*+?()[]{}|/');
+const STRING_PROPERTIES = new Set(['Basic_Emoji', 'Emoji_Keycap_Sequence', 'RGI_Emoji_Modifier_Sequence',
+  'RGI_Emoji_Flag_Sequence', 'RGI_Emoji_Tag_Sequence', 'RGI_Emoji_ZWJ_Sequence', 'RGI_Emoji']);
 
 export function compileRegex(pattern, flags) {
   for (const flag of flags) {
-    if (!'dgimsuy'.includes(flag)) unsupported(`regular expression flag ${flag} is unsupported`);
+    if (!'dgimsuvy'.includes(flag)) unsupported(`regular expression flag ${flag} is unsupported`);
   }
   let compiled;
   try {
@@ -135,7 +149,9 @@ export function compileRegex(pattern, flags) {
   } catch (error) {
     unsupported('invalid regular expression: ' + error.message);
   }
-  const unicode = flags.includes('u');
+  // The `v` flag (unicodeSets) is the `u` flag with nested classes, set operations and strings.
+  const sets = flags.includes('v');
+  const unicode = flags.includes('u') || sets;
   const ignoreCase = flags.includes('i');
   const dotAll = flags.includes('s');
   const max = unicode ? MAX : BMP;
@@ -233,11 +249,11 @@ export function compileRegex(pattern, flags) {
   function classEscape() {
     const char = String.fromCodePoint(peek());
     const word = () => (unicode && ignoreCase ? closure(WORD, true) : WORD);
-    const sets = { d: () => DIGITS, s: () => SPACE, w: word };
+    const escapes = { d: () => DIGITS, s: () => SPACE, w: word };
     const lower = char.toLowerCase();
-    if (sets[lower] && 'dswDSW'.includes(char)) {
+    if (escapes[lower] && 'dswDSW'.includes(char)) {
       pos++;
-      const set = sets[lower]();
+      const set = foldedForSets(escapes[lower]());
       return char === lower ? set : complement(set, max);
     }
     if ((char === 'p' || char === 'P') && unicode) {
@@ -249,10 +265,114 @@ export function compileRegex(pattern, flags) {
         name += String.fromCodePoint(chars[pos++]);
       }
       pos++;
-      const set = property(name);
+      if (sets && STRING_PROPERTIES.has(name)) unsupported(`the property of strings \\p{${name}} is unsupported`);
+      const set = foldedForSets(property(name));
       return char === 'p' ? set : complement(set, max);
     }
     return undefined;
+  }
+
+  // With `v` and `i`, a complement is of the case-closed set.
+  function foldedForSets(set) {
+    return sets && ignoreCase ? closure(set, true) : set;
+  }
+
+  // A class of the `v` flag (Node has checked its syntax): characters, case-closed under `i`
+  // (except single characters of `\q{..}`, which V8 keeps case-folded), and strings that are
+  // not one character long.
+  function classSet() {
+    const negate = eat('^');
+    const leaf = ranges => ({ ranges: ignoreCase ? closure(normalize(ranges), true) : normalize(ranges), strings: [] });
+    const key = string => string.map(code => (ignoreCase ? simpleFold(code) : code)).join();
+    const merge = (into, other) => {
+      into.ranges = union(into.ranges, other.ranges);
+      for (const string of other.strings) if (!into.strings.some(known => key(known) === key(string))) into.strings.push(string);
+    };
+    const character = () => {
+      if (eat('\\')) {
+        if (eat('b')) return 0x08;
+        if ('&-!#%,:;<=>@`~'.includes(String.fromCodePoint(peek()))) return chars[pos++];
+        return characterEscape(true);
+      }
+      return chars[pos++];
+    };
+    const operand = () => {
+      if (is('\\') && is('q', 1)) {
+        pos += 3;
+        const out = { ranges: [], strings: [] };
+        let string = [];
+        for (;;) {
+          if (is('|') || is('}')) {
+            if (string.length === 1) {
+              const code = ignoreCase ? simpleFold(string[0]) : string[0];
+              out.ranges = union(out.ranges, [[code, code]]);
+            } else if (!out.strings.some(known => key(known) === key(string))) out.strings.push(string);
+            string = [];
+            if (eat('}')) return { set: out };
+            pos++;
+          } else string.push(character());
+        }
+      }
+      if (is('\\')) {
+        const saved = pos++;
+        const escape = classEscape();
+        if (escape) return { set: leaf(escape) };
+        pos = saved;
+      }
+      if (eat('[')) return { set: classSet() };
+      return { code: character() };
+    };
+    let out = { ranges: [], strings: [] };
+    if (!is(']')) {
+      const first = operand();
+      const op = is('-') && is('-', 1) ? '-' : is('&') && is('&', 1) ? '&' : undefined;
+      if (op) {
+        out = first.set ?? leaf([[first.code, first.code]]);
+        while (!is(']')) {
+          pos += 2;
+          const next = operand();
+          const other = next.set ?? leaf([[next.code, next.code]]);
+          const keys = new Set(other.strings.map(key));
+          const ranges = op === '&' ? other.ranges : complement(other.ranges, max);
+          out = {
+            ranges: normalize(out.ranges.flatMap(([low, high]) => ranges
+              .map(([from, to]) => [Math.max(low, from), Math.min(high, to)]))),
+            strings: out.strings.filter(string => keys.has(key(string)) === (op === '&')),
+          };
+        }
+      } else {
+        let pending = first.code;
+        if (first.set) merge(out, first.set);
+        while (!is(']')) {
+          if (eat('-')) {
+            const high = operand().code;
+            merge(out, leaf([[pending, high]]));
+            pending = undefined;
+            continue;
+          }
+          if (pending !== undefined) merge(out, leaf([[pending, pending]]));
+          const next = operand();
+          pending = next.code;
+          if (next.set) merge(out, next.set);
+        }
+        if (pending !== undefined) merge(out, leaf([[pending, pending]]));
+      }
+    }
+    pos++;
+    return negate ? { ranges: complement(out.ranges, max), strings: [] } : out;
+  }
+
+  // A `v` class as an atom: its strings, longest first, then its characters, then the empty
+  // string.
+  function classSetNode(set) {
+    if (!set.strings.length) return { t: 'set', ranges: set.ranges };
+    const strings = [...set.strings].sort((a, b) => b.length - a.length);
+    const empty = strings.at(-1).length === 0;
+    if (empty) strings.pop();
+    const items = strings.map(string => ({ t: 'seq', items: string.map(code => atomSet([[code, code]])) }));
+    if (set.ranges.length) items.push({ t: 'set', ranges: set.ranges });
+    if (empty) items.push({ t: 'seq', items: [] });
+    return { t: 'alt', items };
   }
 
   function classAtom() {
@@ -353,7 +473,7 @@ export function compileRegex(pattern, flags) {
       expect(')');
       return { t: 'group', index, body };
     }
-    if (eat('[')) return characterClass();
+    if (eat('[')) return sets ? classSetNode(classSet()) : characterClass();
     if (eat('\\')) {
       if (isDigit(peek()) && peek() !== 0x30) {
         let text = '';

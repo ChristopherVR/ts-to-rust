@@ -4,7 +4,8 @@ pub mod __tsr_regex_compile {
     //! included: identity and octal escapes, literal braces, quantified lookaheads), with its
     //! SyntaxError messages, building the same programs `src/regex.mjs` builds for literals.
     //! Case-insensitive classes and `\p{..}` sets come from `__tsr_regex_unicode`, generated
-    //! with Node. The `v` flag (unicodeSets) is unsupported and panics.
+    //! with Node. With the `v` flag (unicodeSets), classes nest and take set operations and
+    //! strings (`\q{..}`); properties of strings (`\p{RGI_Emoji}`) are unsupported and panic.
 
     use super::__tsr_regex::{Node, RegExp, Regex, Thrown, UNBOUNDED};
     use super::__tsr_regex_unicode as data;
@@ -103,6 +104,30 @@ pub mod __tsr_regex_compile {
     /// The same with the `u` flag.
     pub fn canonicalize_u(code: u32) -> u32 {
         canonical_in(&CASE_U, code)
+    }
+
+    /// Each cased character with the `u` flag and its simple case folding, sorted.
+    static FOLDS: LazyLock<Vec<(u32, u32)>> = LazyLock::new(|| {
+        let indexes = decode(data::CASE_FOLDS_U);
+        let mut folds: Vec<(u32, u32)> = CASE_U
+            .classes
+            .iter()
+            .zip(indexes)
+            .flat_map(|(members, index)| {
+                let fold = members[index as usize];
+                members.iter().map(move |&code| (code, fold))
+            })
+            .collect();
+        folds.sort_unstable();
+        folds
+    });
+
+    /// A character's simple case folding.
+    fn simple_fold(code: u32) -> u32 {
+        match FOLDS.binary_search_by_key(&code, |&(member, _)| member) {
+            Ok(index) => FOLDS[index].1,
+            Err(_) => code,
+        }
     }
 
     fn has(set: &[(u32, u32)], value: u32) -> bool {
@@ -227,6 +252,35 @@ pub mod __tsr_regex_compile {
     const INVALID_CHARACTER_CLASS: &str = "Invalid character class";
     const UNTERMINATED_CHARACTER_CLASS: &str = "Unterminated character class";
     const OUT_OF_ORDER_CHARACTER_CLASS: &str = "Range out of order in character class";
+    const INVALID_CHARACTER_IN_CLASS: &str = "Invalid character in character class";
+    const INVALID_SET_OPERATION: &str = "Invalid set operation in character class";
+    const NEGATED_CLASS_WITH_STRINGS: &str = "Negated character class may contain strings";
+
+    /// The properties of strings of the `v` flag.
+    const STRING_PROPERTIES: [&str; 7] = [
+        "Basic_Emoji",
+        "Emoji_Keycap_Sequence",
+        "RGI_Emoji_Modifier_Sequence",
+        "RGI_Emoji_Flag_Sequence",
+        "RGI_Emoji_Tag_Sequence",
+        "RGI_Emoji_ZWJ_Sequence",
+        "RGI_Emoji",
+    ];
+
+    /// A class of the `v` flag: characters (case-closed under `i`), strings that are not one
+    /// character long, and whether its syntax may contain strings (a negated class may not).
+    #[derive(Default)]
+    struct ClassSet {
+        ranges: Ranges,
+        strings: Vec<Vec<u32>>,
+        may_strings: bool,
+    }
+
+    /// An operand of a `v` class: a single character (which may start a range) or a set.
+    enum Operand {
+        Char(u32),
+        Set(ClassSet),
+    }
 
     type Parse<T> = Result<T, &'static str>;
 
@@ -271,6 +325,10 @@ pub mod __tsr_regex_compile {
         frames: Vec<Frame>,
         /// Names of `\k<name>` references, resolved after parsing.
         references: Vec<String>,
+        /// The `v` flag.
+        sets: bool,
+        /// A property of strings was used (unsupported once the pattern parses).
+        string_property: bool,
     }
 
     fn is_digit(c: u32) -> bool {
@@ -336,13 +394,19 @@ pub mod __tsr_regex_compile {
                 if c == '\\' as u32 {
                     i += 1;
                 } else if c == '[' as u32 {
+                    let mut depth = 0;
                     while at(i) != END {
                         let c = at(i);
                         i += 1;
                         if c == '\\' as u32 {
                             i += 1;
+                        } else if c == '[' as u32 && self.sets {
+                            depth += 1;
                         } else if c == ']' as u32 {
-                            break;
+                            if depth == 0 {
+                                break;
+                            }
+                            depth -= 1;
                         }
                     }
                 } else if c == '(' as u32 {
@@ -526,6 +590,10 @@ pub mod __tsr_regex_compile {
                 return self.group();
             }
             if c == '[' as u32 {
+                if self.sets {
+                    let set = self.class_set()?;
+                    return Ok((self.set_node(set), Kind::Other));
+                }
                 return Ok((self.class()?, Kind::Other));
             }
             if c == '.' as u32 {
@@ -640,6 +708,27 @@ pub mod __tsr_regex_compile {
                 's' | 'S' => SPACE.to_vec(),
                 'w' | 'W' if self.unicode && self.ignore_case => closure(WORD.to_vec(), true),
                 'w' | 'W' => WORD.to_vec(),
+                'p' if self.sets && self.string_property_at(self.pos + 2) => {
+                    while !self.is('}') {
+                        self.pos += 1;
+                    }
+                    self.pos += 1;
+                    self.string_property = true;
+                    return Ok(Some(Vec::new()));
+                }
+                'p' | 'P' if self.sets && self.ignore_case => {
+                    // With `v` and `i`, a complement is of the case-closed set.
+                    self.pos += 2;
+                    let Some(set) = self.property() else {
+                        return Err(if in_class {
+                            INVALID_CLASS_PROPERTY_NAME
+                        } else {
+                            INVALID_PROPERTY_NAME
+                        });
+                    };
+                    let set = closure(set, true);
+                    return Ok(Some(if letter == 'P' { complement(&set, max) } else { set }));
+                }
                 'p' | 'P' if self.unicode => {
                     self.pos += 2;
                     let Some(set) = self.property() else {
@@ -654,11 +743,333 @@ pub mod __tsr_regex_compile {
                 _ => return Ok(None),
             };
             self.pos += 2;
+            let set = if self.sets && self.ignore_case {
+                closure(set, true)
+            } else {
+                set
+            };
             Ok(Some(if letter.is_ascii_uppercase() {
                 complement(&set, max)
             } else {
                 set
             }))
+        }
+
+        /// Whether `{name}` at `at` names a property of strings.
+        fn string_property_at(&self, at: usize) -> bool {
+            if self.chars.get(at) != Some(&('{' as u32)) {
+                return false;
+            }
+            let name: Option<String> = self.chars[at + 1..]
+                .iter()
+                .take_while(|&&c| c != '}' as u32)
+                .map(|&c| char::from_u32(c))
+                .collect();
+            let closed = self.chars[at + 1..].contains(&('}' as u32));
+            closed && name.is_some_and(|name| STRING_PROPERTIES.contains(&name.as_str()))
+        }
+
+        /// A set of the `v` flag's class as a single character atom, or an alternation of its
+        /// strings, longest first, then its characters, then the empty string.
+        fn set_node(&self, set: ClassSet) -> Node {
+            if set.strings.is_empty() {
+                return Node::Set(Cow::Owned(set.ranges));
+            }
+            let mut strings = set.strings;
+            strings.sort_by_key(|string| ::core::cmp::Reverse(string.len()));
+            let empty = strings.last().is_some_and(Vec::is_empty);
+            if empty {
+                strings.pop();
+            }
+            let mut items: Vec<Node> = strings
+                .iter()
+                .map(|string| {
+                    Node::Seq(string.iter().map(|&c| self.atom_set(singleton(c))).collect())
+                })
+                .collect();
+            if !set.ranges.is_empty() {
+                items.push(Node::Set(Cow::Owned(set.ranges)));
+            }
+            if empty {
+                items.push(Node::Seq(Vec::new()));
+            }
+            Node::Alt(items)
+        }
+
+        /// A set of characters as a `v` class operand: case-closed under `i`.
+        fn leaf(&self, ranges: Ranges) -> ClassSet {
+            let ranges = normalize(ranges);
+            ClassSet {
+                ranges: if self.ignore_case {
+                    closure(ranges, true)
+                } else {
+                    ranges
+                },
+                strings: Vec::new(),
+                may_strings: false,
+            }
+        }
+
+        /// A string's identity under `i`: its characters canonicalized.
+        fn key(&self, string: &[u32]) -> Vec<u32> {
+            if self.ignore_case {
+                string.iter().map(|&c| canonicalize_u(c)).collect()
+            } else {
+                string.to_vec()
+            }
+        }
+
+        fn operand_set(&self, operand: Operand) -> ClassSet {
+            match operand {
+                Operand::Char(c) => self.leaf(singleton(c)),
+                Operand::Set(set) => set,
+            }
+        }
+
+        fn add_set(&self, out: &mut ClassSet, set: ClassSet) {
+            out.ranges = normalize(out.ranges.drain(..).chain(set.ranges).collect());
+            for string in set.strings {
+                let key = self.key(&string);
+                if !out.strings.iter().any(|other| self.key(other) == key) {
+                    out.strings.push(string);
+                }
+            }
+            out.may_strings |= set.may_strings;
+        }
+
+        /// `[..]` with the `v` flag (the position at the bracket).
+        fn class_set(&mut self) -> Parse<ClassSet> {
+            self.pos += 1;
+            let negate = self.is('^');
+            if negate {
+                self.pos += 1;
+            }
+            let set = if self.is(']') {
+                self.pos += 1;
+                ClassSet::default()
+            } else {
+                let first = self.set_operand()?;
+                if self.is('-') && self.next() == '-' as u32 {
+                    self.class_operation(first, '-')?
+                } else if self.is('&') && self.next() == '&' as u32 {
+                    self.class_operation(first, '&')?
+                } else {
+                    self.class_union(first)?
+                }
+            };
+            if !negate {
+                return Ok(set);
+            }
+            if set.may_strings {
+                return Err(NEGATED_CLASS_WITH_STRINGS);
+            }
+            Ok(ClassSet {
+                ranges: complement(&set.ranges, MAX),
+                strings: Vec::new(),
+                may_strings: false,
+            })
+        }
+
+        /// A union of characters, ranges and operands, up to and past the closing bracket.
+        fn class_union(&mut self, first: Operand) -> Parse<ClassSet> {
+            let mut out = ClassSet::default();
+            let mut pending = None;
+            match first {
+                Operand::Char(c) => pending = Some(c),
+                Operand::Set(set) => self.add_set(&mut out, set),
+            }
+            while self.current() != END && !self.is(']') {
+                if self.is('-') {
+                    if self.next() == '-' as u32 {
+                        return Err(INVALID_SET_OPERATION);
+                    }
+                    let Some(low) = pending.take() else {
+                        return Err(INVALID_CHARACTER_CLASS);
+                    };
+                    self.pos += 1;
+                    let Operand::Char(high) = self.set_operand()? else {
+                        return Err(INVALID_CHARACTER_CLASS);
+                    };
+                    if low > high {
+                        return Err(OUT_OF_ORDER_CHARACTER_CLASS);
+                    }
+                    let range = self.leaf(vec![(low, high)]);
+                    self.add_set(&mut out, range);
+                    continue;
+                }
+                if self.is('&') && self.next() == '&' as u32 {
+                    return Err(INVALID_SET_OPERATION);
+                }
+                if let Some(c) = pending.take() {
+                    let single = self.leaf(singleton(c));
+                    self.add_set(&mut out, single);
+                }
+                match self.set_operand()? {
+                    Operand::Char(c) => pending = Some(c),
+                    Operand::Set(set) => self.add_set(&mut out, set),
+                }
+            }
+            if self.current() == END {
+                return Err(UNTERMINATED_CHARACTER_CLASS);
+            }
+            self.pos += 1;
+            if let Some(c) = pending {
+                let single = self.leaf(singleton(c));
+                self.add_set(&mut out, single);
+            }
+            Ok(out)
+        }
+
+        /// `a--b--c` or `a&&b&&c`, up to and past the closing bracket.
+        fn class_operation(&mut self, first: Operand, op: char) -> Parse<ClassSet> {
+            let mut out = self.operand_set(first);
+            while self.current() != END && !self.is(']') {
+                if !(self.is(op) && self.next() == op as u32) {
+                    return Err(INVALID_SET_OPERATION);
+                }
+                self.pos += 2;
+                if self.is(op) {
+                    return Err(INVALID_CHARACTER_IN_CLASS);
+                }
+                let operand = self.set_operand()?;
+                let other = self.operand_set(operand);
+                let keys: Vec<Vec<u32>> = other.strings.iter().map(|s| self.key(s)).collect();
+                let intersect = op == '&';
+                let strings = ::core::mem::take(&mut out.strings)
+                    .into_iter()
+                    .filter(|string| keys.contains(&self.key(string)) == intersect)
+                    .collect();
+                let ranges = if intersect {
+                    complement(&other.ranges, MAX)
+                } else {
+                    other.ranges
+                };
+                // A minus B, or A minus the complement of B.
+                let mut kept = Vec::new();
+                let removed = complement(&ranges, MAX);
+                for &(low, high) in &out.ranges {
+                    for &(from, to) in &removed {
+                        let (start, end) = (low.max(from), high.min(to));
+                        if start <= end {
+                            kept.push((start, end));
+                        }
+                    }
+                }
+                out.ranges = normalize(kept);
+                out.strings = strings;
+                if intersect {
+                    out.may_strings &= other.may_strings;
+                }
+            }
+            if self.current() == END {
+                return Err(UNTERMINATED_CHARACTER_CLASS);
+            }
+            self.pos += 1;
+            Ok(out)
+        }
+
+        /// A `v` class operand: a nested class, `\q{..}`, a class escape or one character.
+        fn set_operand(&mut self) -> Parse<Operand> {
+            if self.is('\\') {
+                if self.next() == 'q' as u32 {
+                    return self.string_disjunction().map(Operand::Set);
+                }
+                let before = ::core::mem::take(&mut self.string_property);
+                let escape = self.class_escape(true)?;
+                let strings = self.string_property;
+                // Kept until the pattern has parsed (its errors come first).
+                self.string_property |= before;
+                if let Some(set) = escape {
+                    let mut set = self.leaf(set);
+                    set.may_strings = strings;
+                    return Ok(Operand::Set(set));
+                }
+            }
+            if self.is('[') {
+                return self.class_set().map(Operand::Set);
+            }
+            self.set_character().map(Operand::Char)
+        }
+
+        /// `\q{a|bc|}` (the position at the backslash).
+        fn string_disjunction(&mut self) -> Parse<ClassSet> {
+            self.pos += 2;
+            if !self.is('{') {
+                return Err(INVALID_ESCAPE);
+            }
+            self.pos += 1;
+            let mut ranges = Vec::new();
+            let mut strings: Vec<Vec<u32>> = Vec::new();
+            let mut string = Vec::new();
+            loop {
+                if self.current() == END || self.is('}') || self.is('|') {
+                    let done = !self.is('|');
+                    let string = ::core::mem::take(&mut string);
+                    if string.len() == 1 {
+                        ranges.push((string[0], string[0]));
+                    } else {
+                        let key = self.key(&string);
+                        if !strings.iter().any(|other| self.key(other) == key) {
+                            strings.push(string);
+                        }
+                    }
+                    if self.current() != END {
+                        self.pos += 1;
+                    }
+                    if done {
+                        break;
+                    }
+                    continue;
+                }
+                string.push(self.set_character()?);
+            }
+            // V8 keeps a single character of `\q{..}` case-folded but not case-closed: under
+            // `i`, `[\q{K}]` matches `k` and not `K`.
+            let ignore_case = self.ignore_case;
+            let ranges = ranges
+                .into_iter()
+                .map(|(c, _)| {
+                    let c = if ignore_case { simple_fold(c) } else { c };
+                    (c, c)
+                })
+                .collect();
+            Ok(ClassSet {
+                ranges: normalize(ranges),
+                may_strings: !strings.is_empty(),
+                strings,
+            })
+        }
+
+        /// One character of a `v` class.
+        fn set_character(&mut self) -> Parse<u32> {
+            let c = self.current();
+            if c == '\\' as u32 {
+                let next = self.next();
+                if next == 'b' as u32 {
+                    self.pos += 2;
+                    return Ok(0x08);
+                }
+                if next == END {
+                    return Err(ESCAPE_AT_END);
+                }
+                self.pos += 1;
+                if "&-!#%,:;<=>@`~".chars().any(|p| p as u32 == next) {
+                    self.pos += 1;
+                    return Ok(next);
+                }
+                return self.character_escape(true);
+            }
+            if c == END {
+                return Err(UNTERMINATED_CHARACTER_CLASS);
+            }
+            if "()[]{}/-\\|".chars().any(|p| p as u32 == c) {
+                return Err(INVALID_CHARACTER_IN_CLASS);
+            }
+            if "&!#$%*+,.:;<=>?@^`~".chars().any(|p| p as u32 == c) && self.next() == c {
+                return Err(INVALID_SET_OPERATION);
+            }
+            self.pos += 1;
+            Ok(c)
         }
 
         /// `{name}` or `{name=value}` after `\p`.
@@ -1217,12 +1628,9 @@ pub mod __tsr_regex_compile {
             message.push(u16::from(b'\''));
             return Err(syntax_error(message));
         }
-        assert!(
-            !seen.contains('v'),
-            "unsupported: the v flag (unicodeSets) in a regular expression compiled at run time"
-        );
         let canonical: String = ORDER.chars().filter(|flag| seen.contains(*flag)).collect();
-        let unicode = seen.contains('u');
+        let sets = seen.contains('v');
+        let unicode = seen.contains('u') || sets;
         let chars: Vec<u32> = if unicode {
             ::core::char::decode_utf16(pattern.iter().copied())
                 .map(|c| c.map_or_else(|lone| u32::from(lone.unpaired_surrogate()), u32::from))
@@ -1246,6 +1654,8 @@ pub mod __tsr_regex_compile {
                 alternatives: 0,
             }],
             references: Vec::new(),
+            sets,
+            string_property: false,
         };
         parser.scan();
         let parsed = parser.disjunction().and_then(|node| {
@@ -1272,6 +1682,10 @@ pub mod __tsr_regex_compile {
             text.extend(message.encode_utf16());
             syntax_error(text)
         })?;
+        assert!(
+            !parser.string_property,
+            "unsupported: a property of strings (\\p{{RGI_Emoji}} and the like) in a regular expression"
+        );
         resolve(&mut node, &parser.references, &names);
         Ok(Regex {
             source: Cow::Owned(escape_source(pattern)),

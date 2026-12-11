@@ -464,7 +464,7 @@ impl<'m> Emitter<'m> {
                 }
                 names.push(format!("(::std::string::String::from({name:?}), {group})"));
             }
-            if !program.flags.chars().all(|flag| "dgimsuy".contains(flag)) {
+            if !program.flags.chars().all(|flag| "dgimsuvy".contains(flag)) {
                 return invalid("unsupported regex flags");
             }
             let source: Vec<String> = program.source.iter().map(u16::to_string).collect();
