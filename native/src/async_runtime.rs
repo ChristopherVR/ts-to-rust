@@ -57,6 +57,22 @@ pub mod __tsr_async {
         /// Host operations in the order they started, each completed by a job that settles its
         /// promise (see `host_ready` and `host_thread`).
         host: VecDeque<Arc<HostSlot>>,
+        /// `setImmediate` callbacks (Node.js's check phase), with their ids.
+        immediates: VecDeque<(u64, Job)>,
+        /// A job queue this loop shares with another engine (see `attach`), and the jobs it
+        /// holds for this loop by id.
+        external: Option<Arc<dyn External>>,
+        parked: ::std::collections::HashMap<u64, Job>,
+        last_parked: u64,
+    }
+
+    /// A job queue shared with another engine (an embedded JavaScript engine in interop mode):
+    /// once attached, every job of this loop is queued there, so the jobs of both run in one
+    /// order. `enqueue` queues the parked job `id` (the engine runs it with `run_parked`);
+    /// `drain` runs that queue until it is empty (a microtask checkpoint).
+    pub trait External: Send + Sync {
+        fn enqueue(&self, id: u64);
+        fn drain(&self) -> Result<(), Error>;
     }
 
     /// Where a host operation leaves the job that completes it.
@@ -137,12 +153,95 @@ pub mod __tsr_async {
 
     /// Queues a job on the microtask queue (HostEnqueuePromiseJob).
     fn enqueue(job: Job) {
-        with_loop(|state| {
+        let external = with_loop(|state| {
             assert!(
                 state.running,
                 "a promise job was queued outside __tsr_async::run"
             );
-            state.microtasks.push_back(job);
+            match &state.external {
+                Some(external) => {
+                    state.last_parked += 1;
+                    state.parked.insert(state.last_parked, job);
+                    Some((Arc::clone(external), state.last_parked))
+                }
+                None => {
+                    state.microtasks.push_back(job);
+                    None
+                }
+            }
+        });
+        if let Some((external, id)) = external {
+            external.enqueue(id);
+        }
+    }
+
+    /// Whether an event loop runs on this thread.
+    pub fn running() -> bool {
+        with_loop(|state| state.running)
+    }
+
+    /// Whether this thread's loop shares its job queue already.
+    pub fn attached() -> bool {
+        with_loop(|state| state.external.is_some())
+    }
+
+    /// Shares this thread's job queue with another engine for the rest of the run: the jobs
+    /// queued so far move there first, in order.
+    pub fn attach(external: Arc<dyn External>) {
+        let moved: Vec<Job> = with_loop(|state| {
+            assert!(state.running, "a job queue was attached outside __tsr_async::run");
+            state.external = Some(Arc::clone(&external));
+            state.microtasks.drain(..).collect()
+        });
+        for job in moved {
+            enqueue(job);
+        }
+    }
+
+    /// Runs the parked job `id` (the shared queue reached it).
+    ///
+    /// # Panics
+    ///
+    /// When this thread's loop holds no such job (it belongs to another thread's loop).
+    pub fn run_parked(id: u64) {
+        let job = with_loop(|state| state.parked.remove(&id))
+            .expect("a shared promise job runs on the thread that queued it");
+        job();
+    }
+
+    /// `setImmediate(callback)`: runs in the loop's check phase, after timers and host tasks
+    /// that are due and before the clock moves. Returns its id.
+    pub fn set_immediate(job: Box<dyn FnOnce() + Send>) -> u64 {
+        let id = next_id();
+        with_loop(|state| {
+            assert!(state.running, "an immediate was set outside __tsr_async::run");
+            state.immediates.push_back((id, job));
+        });
+        id
+    }
+
+    /// `clearImmediate(id)`.
+    pub fn clear_immediate(id: u64) {
+        with_loop(|state| state.immediates.retain(|(other, _)| *other != id));
+    }
+
+    /// A timer for another engine's callback: `job` runs after `delay` (already coerced as
+    /// Node.js does) virtual milliseconds; a `background` timer does not keep the loop
+    /// running. Returns its id (`clear_timer` removes it).
+    pub fn set_host_timer(delay: f64, background: bool, job: Box<dyn FnOnce() + Send>) -> u64 {
+        let id = next_id();
+        arm_timer(id, coerce_delay(delay), background, job);
+        id
+    }
+
+    /// Makes a pending timer keep the loop running or not (`timeout.ref()`, `unref()`).
+    pub fn set_timer_background(id: u64, background: bool) {
+        with_loop(|state| {
+            for timer in &mut state.timers {
+                if timer.id == id {
+                    timer.background = background;
+                }
+            }
         });
     }
 
@@ -170,6 +269,8 @@ pub mod __tsr_async {
         /// A value an async function or callback returned, wrapped only to share one result
         /// type with returned promises: resolving with it fulfills at once.
         direct: bool,
+        /// Called at once when the promise settles (see `Promise::observe`).
+        observers: Vec<Reaction<T>>,
     }
 
     /// A JavaScript promise: pending, fulfilled or rejected, with its reactions.
@@ -210,6 +311,7 @@ pub mod __tsr_async {
                 handled: false,
                 resolved,
                 direct,
+                observers: Vec::new(),
             })))
         }
 
@@ -250,7 +352,53 @@ pub mod __tsr_async {
 
         /// Settles a pending promise and queues its reactions (FulfillPromise, RejectPromise).
         fn settle(&self, outcome: Result<T, Error>) {
-            let (reactions, track) = {
+            let (reactions, observers) = self.transition(&outcome);
+            for reaction in reactions {
+                let outcome = outcome.clone();
+                enqueue(Box::new(move || reaction(outcome)));
+            }
+            for observer in observers {
+                observer(outcome.clone());
+            }
+        }
+
+        /// Settles a pending promise from inside the job that settled the promise it stands
+        /// for (a promise of another engine): its reactions run at once, in order, as the jobs
+        /// that promise's settling queued would have.
+        fn settle_inline(&self, outcome: Result<T, Error>) {
+            if !self.first_resolution() {
+                return;
+            }
+            let (reactions, observers) = self.transition(&outcome);
+            for observer in observers {
+                observer(outcome.clone());
+            }
+            for reaction in reactions {
+                reaction(outcome.clone());
+            }
+        }
+
+        /// Calls `observer` with the outcome as soon as the promise settles (at once when it
+        /// has), not in a job: another engine's promise that stands for this one settles at the
+        /// same moment. The promise counts as handled.
+        pub fn observe(&self, observer: impl FnOnce(Result<T, Error>) + Send + 'static) {
+            let ready = {
+                let mut inner = lock(&self.0);
+                inner.handled = true;
+                match &inner.state {
+                    State::Pending(_) => {
+                        inner.observers.push(Box::new(observer));
+                        return;
+                    }
+                    State::Fulfilled(value) => Ok(value.clone()),
+                    State::Rejected(error) => Err(error.clone()),
+                }
+            };
+            observer(ready);
+        }
+
+        fn transition(&self, outcome: &Result<T, Error>) -> (Vec<Reaction<T>>, Vec<Reaction<T>>) {
+            let (reactions, observers, track) = {
                 let mut inner = lock(&self.0);
                 let state = match &outcome {
                     Ok(value) => State::Fulfilled(value.clone()),
@@ -259,16 +407,14 @@ pub mod __tsr_async {
                 let State::Pending(reactions) = ::core::mem::replace(&mut inner.state, state) else {
                     ::core::unreachable!("a promise settles once");
                 };
-                (reactions, outcome.is_err() && !inner.handled)
+                let observers = ::core::mem::take(&mut inner.observers);
+                (reactions, observers, outcome.is_err() && !inner.handled)
             };
             if track {
                 let tracked: Arc<dyn Tracked> = self.0.clone();
                 with_loop(|state| state.rejected.push(tracked));
             }
-            for reaction in reactions {
-                let outcome = outcome.clone();
-                enqueue(Box::new(move || reaction(outcome)));
-            }
+            (reactions, observers)
         }
 
         /// Uses the resolving functions once: later calls do nothing.
@@ -479,6 +625,12 @@ pub mod __tsr_async {
         /// `reject(error)`.
         pub fn reject(&self, error: Error) {
             self.0.reject(error);
+        }
+
+        /// Settles the promise from inside the job that settled the promise of another engine
+        /// it stands for: its reactions run at once (see `Promise::settle_inline`).
+        pub fn settle_inline(&self, outcome: Result<T, Error>) {
+            self.0.settle_inline(outcome);
         }
     }
 
@@ -857,8 +1009,19 @@ pub mod __tsr_async {
     /// Runs every queued microtask, then ends the program if a promise rejected meanwhile is
     /// still unhandled (Node.js's default `--unhandled-rejections=throw`).
     fn run_microtasks() {
-        while let Some(job) = next_microtask() {
-            job();
+        loop {
+            while let Some(job) = next_microtask() {
+                job();
+            }
+            let external = with_loop(|state| state.external.clone());
+            if let Some(external) = external
+                && let Err(error) = external.drain()
+            {
+                uncaught(&error);
+            }
+            if with_loop(|state| state.microtasks.is_empty()) {
+                break;
+            }
         }
         let rejected = with_loop(|state| ::core::mem::take(&mut state.rejected));
         for promise in rejected {
@@ -930,10 +1093,28 @@ pub mod __tsr_async {
             run_microtasks();
             // Timers already due run first (Node.js's timers phase), then host tasks in the
             // order their operations started (its poll phase); only then does the clock move.
-            let Some(job) = next_timer(false)
-                .or_else(next_host_task)
-                .or_else(|| next_timer(true))
-            else {
+            if let Some(job) = next_timer(false).or_else(next_host_task) {
+                job();
+                continue;
+            }
+            // Node.js's check phase: the immediates set so far, each followed by the
+            // microtasks it queued.
+            let immediates: Vec<u64> =
+                with_loop(|state| state.immediates.iter().map(|(id, _)| *id).collect());
+            if !immediates.is_empty() {
+                for id in immediates {
+                    let job = with_loop(|state| {
+                        let index = state.immediates.iter().position(|(other, _)| *other == id)?;
+                        state.immediates.remove(index).map(|(_, job)| job)
+                    });
+                    if let Some(job) = job {
+                        job();
+                        run_microtasks();
+                    }
+                }
+                continue;
+            }
+            let Some(job) = next_timer(true) else {
                 break;
             };
             job();
