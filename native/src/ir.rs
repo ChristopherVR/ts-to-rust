@@ -1309,6 +1309,11 @@ pub(crate) enum Expr {
     BigIntNumber {
         value: Box<Expr>,
     },
+    /// A `bigint` operation of the embedded runtime (`native/src/bigint.rs`).
+    BigIntCall {
+        op: BigIntOp,
+        args: Vec<Expr>,
+    },
     // Promises and async functions (see native/src/emitter/promises.rs).
     /// An async function's body: runs at once up to its first `await`; a `promise<result>`.
     /// With `adopt`, its returns are promises (a value is a `PromiseValue`); with `owns`, it is
@@ -1851,6 +1856,9 @@ printable!(Math {
     Cbrt => "cbrt", Clz32 => "clz32", Fround => "fround",
 });
 printable!(MathCall { Atan2 => "atan2", Hypot => "hypot", Random => "random", Imul => "imul" });
+printable!(BigIntOp {
+    Text => "text", AsUintN => "asuintn", AsIntN => "asintn",
+});
 
 impl Math {
     /// The helper fragments (`native/src/math_ops.rs`) of a function computed as V8 does, or

@@ -1,4 +1,5 @@
 mod appends;
+mod bigints;
 mod classes;
 mod dynamic;
 mod errors;
@@ -589,6 +590,16 @@ impl<'m> Emitter<'m> {
                 .borrow_mut()
                 .push_str(include_str!("date.rs"));
         }
+        if emitter.output.borrow().contains("self::__tsr_bigint::") {
+            if emitter.uses_global_name("__tsr_bigint") {
+                return invalid("module binding conflicts with the bigint runtime");
+            }
+            emitter.output.borrow_mut().push('\n');
+            emitter
+                .output
+                .borrow_mut()
+                .push_str(include_str!("bigint.rs"));
+        }
         if emitter.output.borrow().contains("self::__tsr_map::") {
             if emitter.uses_global_name("__tsr_map") {
                 return invalid("module binding conflicts with the Map and Set helper");
@@ -865,7 +876,7 @@ impl<'m> Emitter<'m> {
                     self.export_alias(name, *exported);
                     return Ok(());
                 }
-                if !matches!(*ty, Scalar::F64 | Scalar::Bool) && *ty != Scalar::bigint() {
+                if !matches!(*ty, Scalar::F64 | Scalar::Bool) {
                     return invalid("constant must be a number, boolean, or UTF-16 text literal");
                 }
                 if !matches!(value, Expr::Literal { .. } | Expr::NonFinite { .. }) {
@@ -2200,7 +2211,7 @@ impl<'m> Emitter<'m> {
                 let helper = self.data_view_module().to_owned();
                 self.require_helpers(&["data_view_write"]);
                 let bits = if *bigint {
-                    format!("{value} as u64")
+                    format!("self::__tsr_bigint::to_u64(&{value})")
                 } else if *float {
                     self.require_helpers(&["data_view_float_bits"]);
                     format!("self::{helper}::float_bits::<{width}>({value})")
@@ -6292,15 +6303,20 @@ impl<'m> Emitter<'m> {
                 )
             }
             Expr::BigIntFrom { value } => {
-                let value = self
-                    .expression(value, scope)?
-                    .expect(Scalar::F64, "BigInt argument")?;
-                self.require_helpers(&["bigint_from"]);
-                (
-                    Scalar::bigint(),
-                    format!("self::{}::bigint({value})", self.typed_module()),
-                )
+                let value = self.expression(value, scope)?;
+                let rust = match value.ty {
+                    Scalar::F64 => format!("self::__tsr_bigint::from_number({})", value.rust),
+                    Scalar::Bool => format!(
+                        "self::__tsr_bigint::BigInt::from_u64(u64::from({}))",
+                        value.rust
+                    ),
+                    Scalar::Text => format!("self::__tsr_bigint::from_text(&{})", value.rust),
+                    ty if ty == Scalar::bigint() => value.rust,
+                    ty => return invalid(format!("BigInt of {ty}")),
+                };
+                (Scalar::bigint(), rust)
             }
+            Expr::BigIntCall { op, args } => self.bigint_call(*op, args, scope)?,
             Expr::Js {
                 function,
                 receiver,
@@ -6311,10 +6327,11 @@ impl<'m> Emitter<'m> {
                 (ty, wrap(rust))
             }
             Expr::BigIntNumber { value } => {
-                let value = self
-                    .render_expression(value, scope, true)?
-                    .expect(Scalar::bigint(), "Number argument")?;
-                (Scalar::F64, wrap(format!("{value} as f64")))
+                let value = self.bigint_operand(value, scope)?;
+                (
+                    Scalar::F64,
+                    format!("self::__tsr_bigint::to_number({value})"),
+                )
             }
             Expr::Caught { .. } | Expr::CaughtIs { .. } | Expr::CaughtObject { .. } => {
                 let (ty, rust) = self.caught_expression(expr, scope)?;
@@ -6712,6 +6729,13 @@ impl<'m> Emitter<'m> {
                     ),
                 )
             }
+            Expr::Truthy { value } if self.expression_type(value, scope)? == Scalar::bigint() => {
+                let value = self.bigint_operand(value, scope)?;
+                (
+                    Scalar::Bool,
+                    wrap(format!("!self::__tsr_bigint::BigInt::is_zero({value})")),
+                )
+            }
             Expr::Truthy { value } if self.expression_type(value, scope)? == Scalar::Text => {
                 let text = self.text_view(value, scope)?;
                 (Scalar::Bool, wrap(format!("!{text}.is_empty()")))
@@ -6763,6 +6787,17 @@ impl<'m> Emitter<'m> {
                 };
                 (Scalar::Bool, rust)
             }
+            Expr::Unary { op, value }
+                if matches!(op, Unary::Neg | Unary::BitNot)
+                    && self.expression_type(value, scope)? == Scalar::bigint() =>
+            {
+                let value = self.bigint_operand(value, scope)?;
+                let function = if *op == Unary::Neg { "neg" } else { "bit_not" };
+                (
+                    Scalar::bigint(),
+                    format!("self::__tsr_bigint::{function}({value})"),
+                )
+            }
             Expr::Unary {
                 op: Unary::BitNot,
                 value,
@@ -6791,6 +6826,12 @@ impl<'m> Emitter<'m> {
                     "!"
                 };
                 (ty, wrap(format!("{operator}{value}")))
+            }
+            Expr::Binary { op, left, right }
+                if self.expression_type(left, scope)? == Scalar::bigint()
+                    || self.expression_type(right, scope)? == Scalar::bigint() =>
+            {
+                self.bigint_binary(*op, left, right, scope)?
             }
             Expr::Binary { op, left, right } if op.is_bitwise() => {
                 let left = self
@@ -6843,48 +6884,6 @@ impl<'m> Emitter<'m> {
             {
                 let negate = matches!(op, Binary::Ne | Binary::RustNe);
                 (Scalar::Bool, self.identity(left, right, negate, scope)?)
-            }
-            Expr::Binary { op, left, right }
-                if self.expression_type(left, scope)? == Scalar::bigint() =>
-            {
-                let left = self
-                    .render_expression(left, scope, true)?
-                    .expect(Scalar::bigint(), "bigint operand")?;
-                let right = self
-                    .render_expression(right, scope, true)?
-                    .expect(Scalar::bigint(), "bigint operand")?;
-                let method = match op {
-                    Binary::Add => "add",
-                    Binary::Sub => "sub",
-                    Binary::Mul => "mul",
-                    Binary::Div => "div",
-                    Binary::Rem => "rem",
-                    Binary::Lt
-                    | Binary::Le
-                    | Binary::Gt
-                    | Binary::Ge
-                    | Binary::Eq
-                    | Binary::Ne
-                    | Binary::RustEq
-                    | Binary::RustNe => {
-                        return Ok(Rendered {
-                            ty: Scalar::Bool,
-                            rust: binary_source(left, *op, right),
-                        });
-                    }
-                    _ => return invalid(format!("unsupported bigint operator {op}")),
-                };
-                self.require_helpers(&[match method {
-                    "add" => "bigint_add",
-                    "sub" => "bigint_sub",
-                    "mul" => "bigint_mul",
-                    "div" => "bigint_div",
-                    _ => "bigint_rem",
-                }]);
-                (
-                    Scalar::bigint(),
-                    format!("self::{}::{method}({left}, {right})", self.typed_module()),
-                )
             }
             Expr::Binary { op, left, right } => {
                 let left = self.render_expression(left, scope, true)?;
@@ -7586,6 +7585,14 @@ impl<'m> Emitter<'m> {
                     )
                 }
             }
+            Expr::Pow { left, right } if self.expression_type(left, scope)? == Scalar::bigint() => {
+                let base = self.bigint_operand(left, scope)?;
+                let exponent = self.bigint_operand(right, scope)?;
+                (
+                    Scalar::bigint(),
+                    format!("self::__tsr_bigint::pow({base}, {exponent})"),
+                )
+            }
             Expr::Pow { left, right } => {
                 let base = self
                     .expression(left, scope)?
@@ -7660,7 +7667,7 @@ impl<'m> Emitter<'m> {
 
 /// Module constants that are built once into a shared static rather than a Rust `const`.
 fn is_data(ty: Scalar) -> bool {
-    ty.is_composite() || ty.defined().is_some() || ty == Scalar::symbol() || ty == Scalar::regexp()
+    ty.is_composite() || ty.defined().is_some() || ty == Scalar::symbol() || ty == Scalar::regexp() || ty == Scalar::bigint()
 }
 
 /// Owned function values: a shared closure, compared by identity (JavaScript's `===`).
@@ -7883,7 +7890,8 @@ fn independent(expr: &Expr, name: &str) -> bool {
         }
         Expr::RecordLiteral { fields: items, .. }
         | Expr::ArrayLiteral { items, .. }
-        | Expr::MathCall { args: items, .. } => items.iter().all(|item| independent(item, name)),
+        | Expr::MathCall { args: items, .. }
+        | Expr::BigIntCall { args: items, .. } => items.iter().all(|item| independent(item, name)),
         _ => false,
     }
 }
@@ -8335,8 +8343,18 @@ fn literal(ty: Scalar, value: &str) -> Result<String> {
             Ok(named_constant(value).unwrap_or_else(|| format!("{value}_f64")))
         }
         _ if ty == Scalar::unit() && value == "undefined" => Ok("()".to_owned()),
-        _ if ty == Scalar::bigint() && !value.starts_with('+') && value.parse::<i128>().is_ok() => {
-            Ok(format!("{value}_i128"))
+        _ if ty == Scalar::bigint()
+            && !value.is_empty()
+            && value
+                .strip_prefix('-')
+                .unwrap_or(value)
+                .bytes()
+                .all(|byte| byte.is_ascii_digit()) =>
+        {
+            Ok(match value.parse::<i64>() {
+                Ok(small) => format!("self::__tsr_bigint::BigInt::from_i64({small})"),
+                Err(_) => format!("self::__tsr_bigint::BigInt::literal({value:?})"),
+            })
         }
         _ => invalid(format!("invalid {ty} literal: {value:?}")),
     }

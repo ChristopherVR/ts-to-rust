@@ -60,7 +60,7 @@ TypeScript types decide the Rust representation. The rule throughout: JavaScript
 | `number` | `f64` | Signed zero, NaN and infinities behave as in JavaScript. |
 | `boolean` | `bool` | No coercion into numbers. |
 | `string` | `Vec<u16>` | UTF-16 code units, lone surrogates included. |
-| `bigint` | `i128` | Overflow beyond `i128` panics. |
+| `bigint` | an arbitrary-precision integer (a sign and 32-bit limbs) | Exact at any size. |
 | `T \| undefined`, `T \| null` | `Option<T>` | The checked type says which empty value `None` is. |
 | `T \| null \| undefined` | `Option<Option<T>>` | `None` is `undefined`, `Some(None)` is `null`. |
 | `number \| string` (and other primitive unions) | A generated enum | `typeof` narrows exactly. |

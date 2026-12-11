@@ -101,7 +101,16 @@ Numbers compare as in JavaScript (NaN compares false). Strings compare with `<`,
 
 ## `bigint`
 
-`bigint` values are `i128`: `BigInt(n)` (a RangeError panic for non-integers), literals, `+ - * / %` (exact; overflow beyond `i128` and division by zero panic), comparisons and `Number(b)`. `bigint` module data within `i128` can be computed at compile time. `DataView` 64-bit writes are covered under [Bytes](bytes.md#dataview).
+`bigint` values are exact integers of any size (a runtime of their own, std-only, embedded in the output when used):
+
+- literals (decimal, hex, octal, binary, with `_` separators) and `bigint` module data, computed at compile time;
+- `+ - * / % **`, `& | ^ ~ << >>` and unary `-`, with JavaScript's results: truncating division, a remainder with the sign of the dividend, two's complement bitwise operators and flooring right shifts; the compound forms (`+=`, `>>=`, ...) and `++`/`--` statements on `bigint` locals;
+- comparisons of two `bigint`s, and `<`, `<=`, `>`, `>=`, `==`, `!=` between a `bigint` and a `number` by exact mathematical value (`NaN` compares false); `===` between a `bigint` and a `number` is false;
+- truthiness (`0n` is falsy), `typeof`, `String(b)`, template literals, `b.toString(radix)`;
+- `BigInt(number)` (a RangeError panic for non-integers), `BigInt(string)` (StringToBigInt: trimmed decimal or `0x`/`0o`/`0b`, empty is `0n`; otherwise a SyntaxError panic), `BigInt(boolean)`, `Number(b)` (rounded to nearest, ties to even);
+- `BigInt.asUintN(bits, b)` and `BigInt.asIntN(bits, b)`.
+
+Division or remainder by zero and a negative exponent are RangeErrors (panics); inside a `try` block with a `catch` clause they, `BigInt` of a number or string and a computed `toString` radix fail at conversion unless the divisor is a non-zero literal, so a `catch` cannot observe the difference. Mixing a `bigint` and a `number` in arithmetic is a TypeScript error, and `>>>` (a TypeError for `bigint`s) fails at conversion. `DataView` 64-bit writes are covered under [Bytes](bytes.md#dataview).
 
 Operations that panic on a RangeError fail at conversion inside a `try` block with a `catch` clause.
 

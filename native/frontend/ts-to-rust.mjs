@@ -11634,9 +11634,9 @@ function analyzeSource(source, program, project, { allowPackages = [], compilePa
   }
   function validateData(node) {
     node = stripAssertions(node);
-    if (typescript_default.isNumericLiteral(node) || typescript_default.isStringLiteral(node) || typescript_default.isNoSubstitutionTemplateLiteral(node) || node.kind === K10.TrueKeyword || node.kind === K10.FalseKeyword || typescript_default.isIdentifier(node) || isRegexLiteral(node)) return;
+    if (typescript_default.isNumericLiteral(node) || typescript_default.isBigIntLiteral(node) || typescript_default.isStringLiteral(node) || typescript_default.isNoSubstitutionTemplateLiteral(node) || node.kind === K10.TrueKeyword || node.kind === K10.FalseKeyword || typescript_default.isIdentifier(node) || isRegexLiteral(node)) return;
     if (typescript_default.isPrefixUnaryExpression(node) && node.operator === K10.MinusToken) return validateData(node.operand);
-    if (typescript_default.isBinaryExpression(node) && (arithmetic.has(node.operatorToken.kind) || bitwise.has(node.operatorToken.kind))) {
+    if (typescript_default.isBinaryExpression(node) && (arithmetic.has(node.operatorToken.kind) || bitwise.has(node.operatorToken.kind) || node.operatorToken.kind === K10.AsteriskAsteriskToken)) {
       validateData(node.left);
       return validateData(node.right);
     }
@@ -11729,8 +11729,8 @@ function analyzeSource(source, program, project, { allowPackages = [], compilePa
     if (signature2.typeParameters?.length) return " (generic)";
     for (const param of signature2.parameters) {
       const declaration = param.valueDeclaration;
-      if (declaration && typescript_default.isParameter(declaration) && (declaration.dotDotDotToken || declaration.questionToken || declaration.initializer)) {
-        return ` (parameter ${param.name}: optional, defaulted and rest parameters of function values are unsupported)`;
+      if (declaration && typescript_default.isParameter(declaration) && declaration.dotDotDotToken) {
+        return ` (parameter ${param.name}: rest parameters of function values are unsupported)`;
       }
       const paramType = checker.getTypeOfSymbol(param);
       const value = valueType(paramType);
@@ -12247,7 +12247,7 @@ function analyzeSource(source, program, project, { allowPackages = [], compilePa
         literal = textUnits(value);
       } else if (typeof value === "boolean") {
         literal = { type: "bool", value: String(value) };
-      } else if (typeof value === "bigint" && value >= -(2n ** 127n) && value < 2n ** 127n) {
+      } else if (typeof value === "bigint") {
         literal = { type: "bigint", value: String(value) };
       } else {
         throw error;
@@ -12831,6 +12831,9 @@ function analyzeSource(source, program, project, { allowPackages = [], compilePa
       if (node.operator === K10.MinusToken && arg.type === "f64") return { type: arg.type, ir: { kind: "unary", op: "-", value: arg.ir } };
       if (node.operator === K10.ExclamationToken) return condition(node, locals);
       if (node.operator === K10.TildeToken && arg.type === "f64") return { type: arg.type, ir: { kind: "unary", op: "~", value: arg.ir } };
+      if ((node.operator === K10.MinusToken || node.operator === K10.TildeToken) && arg.type === "bigint") {
+        return { type: "bigint", ir: { kind: "unary", op: node.operator === K10.MinusToken ? "-" : "~", value: arg.ir } };
+      }
       fail2(node, "unsupported unary operator or coercion");
     }
     const loose = (node2) => typescript_default.isBinaryExpression(node2) && (node2.operatorToken.kind === K10.EqualsEqualsToken || node2.operatorToken.kind === K10.ExclamationEqualsToken);
@@ -12913,8 +12916,35 @@ function analyzeSource(source, program, project, { allowPackages = [], compilePa
       if (operator === K10.PlusToken && (left.type === "text" || right.type === "text")) {
         return { type: "text", ir: { kind: "textconcat", left: toText(left, node.left), right: toText(right, node.right) } };
       }
-      if (arithmetic.has(operator) && left.type === "bigint") return pair(left, right, "bigint", arithmetic.get(operator));
-      if (comparison.has(operator) && left.type === "bigint") return pair(left, right, "bigint", comparison.get(operator), "bool");
+      if (left.type === "bigint" || right.type === "bigint") {
+        const literalRight = stripParens2(node.right);
+        const safe = typescript_default.isBigIntLiteral(literalRight) && !/^0+n$|^0[xob]0+n$/iu.test(literalRight.text);
+        if ([K10.SlashToken, K10.PercentToken, K10.AsteriskAsteriskToken].includes(operator) && !safe && insideCaughtBlock(node)) {
+          fail2(node, "bigint division, remainder or exponentiation by a computed value inside a try block with a catch clause is unsupported");
+        }
+        if (arithmetic.has(operator)) return pair(left, right, "bigint", arithmetic.get(operator));
+        if (operator === K10.AsteriskAsteriskToken) {
+          pair(left, right, "bigint", "**");
+          return { type: "bigint", ir: { kind: "pow", left: left.ir, right: right.ir } };
+        }
+        if (bitwise.has(operator) && operator !== K10.GreaterThanGreaterThanGreaterThanToken) {
+          return pair(left, right, "bigint", bitwise.get(operator));
+        }
+        const mixed = [left.type, right.type].every((type) => type === "bigint" || type === "f64");
+        if (comparison.has(operator) && mixed) {
+          return { type: "bool", ir: { kind: "binary", op: comparison.get(operator), left: left.ir, right: right.ir } };
+        }
+        if (strictEquality.has(operator) && left.type === "bigint" && right.type === "bigint") {
+          return { type: "bool", ir: { kind: "binary", op: strictEquality.get(operator), left: left.ir, right: right.ir } };
+        }
+        if (strictEquality.has(operator) && mixed) {
+          return { type: "bool", ir: operator === K10.EqualsEqualsEqualsToken ? FALSE : TRUE };
+        }
+        if ((operator === K10.EqualsEqualsToken || operator === K10.ExclamationEqualsToken) && mixed) {
+          return { type: "bool", ir: { kind: "binary", op: operator === K10.EqualsEqualsToken ? "===" : "!==", left: left.ir, right: right.ir } };
+        }
+        fail2(node, "unsupported bigint operator " + typescript_default.tokenToString(operator));
+      }
       if (arithmetic.has(operator)) return pair(left, right, "f64", arithmetic.get(operator));
       if (operator === K10.AsteriskAsteriskToken) {
         if (left.type !== "f64" || right.type !== "f64") fail2(node, "unsupported operand types for **");
@@ -13090,8 +13120,8 @@ function analyzeSource(source, program, project, { allowPackages = [], compilePa
       }
       if (typescript_default.isIdentifier(target) && (target.text === "BigInt" || target.text === "Number") && builtin(target) && node.arguments.length === 1) {
         const value = expression(node.arguments[0], locals);
-        if (target.text === "BigInt" && value.type === "f64") {
-          if (insideCaughtBlock(node)) fail2(node, "BigInt(number) inside a try block with a catch clause is unsupported");
+        if (target.text === "BigInt" && ["f64", "text", "bool"].includes(value.type)) {
+          if (value.type !== "bool" && insideCaughtBlock(node)) fail2(node, "BigInt of a number or string inside a try block with a catch clause is unsupported");
           return { type: "bigint", ir: { kind: "bigintfrom", value: value.ir } };
         }
         if (value.type === "bigint") {
@@ -14871,6 +14901,23 @@ function analyzeSource(source, program, project, { allowPackages = [], compilePa
     if (!typescript_default.isPropertyAccessExpression(target) || q(target)) return void 0;
     const name = target.name.text;
     const receiverType = valueType(typeAt(target.expression));
+    if (receiverType === "bigint" && (name === "toString" || name === "toLocaleString" && !node.arguments.length)) {
+      if (node.arguments.length > 1 || name === "toLocaleString") fail2(node, "bigint toString takes one radix");
+      const radix = node.arguments[0] ? expression(node.arguments[0], locals) : { type: "f64", ir: numberIr("f64", "10") };
+      if (radix.type !== "f64") fail2(node, "toString radix must be a number");
+      const literal = node.arguments[0] && typescript_default.isNumericLiteral(node.arguments[0]) && Number(node.arguments[0].text);
+      if (node.arguments[0] && !(literal >= 2 && literal <= 36) && insideCaughtBlock(node)) {
+        fail2(node, "toString with a computed radix inside a try block with a catch clause is unsupported");
+      }
+      return { type: "text", ir: { kind: "bigintcall", op: "text", args: [expression(target.expression, locals).ir, radix.ir] } };
+    }
+    if (typescript_default.isIdentifier(target.expression) && target.expression.text === "BigInt" && builtin(target.expression) && (name === "asUintN" || name === "asIntN")) {
+      if (node.arguments.length !== 2) fail2(node, `BigInt.${name} takes a bit count and a bigint`);
+      const bits = expression(node.arguments[0], locals);
+      const value = expression(node.arguments[1], locals);
+      if (bits.type !== "f64" || value.type !== "bigint") fail2(node, `BigInt.${name} takes a bit count and a bigint`);
+      return { type: "bigint", ir: { kind: "bigintcall", op: name.toLowerCase(), args: [bits.ir, value.ir] } };
+    }
     if (receiverType === "f64" && name === "toString") {
       const value = expression(target.expression, locals);
       const radix = node.arguments[0];
@@ -15228,6 +15275,7 @@ function analyzeSource(source, program, project, { allowPackages = [], compilePa
       return { kind: "caught", name: value.ir.name, part: "text" };
     }
     if (value.type === "f64") return { kind: "numbertext", value: value.ir };
+    if (value.type === "bigint") return { kind: "bigintcall", op: "text", args: [value.ir, numberIr("f64", "10")] };
     if (value.type === "bool") {
       const text = (word) => ({ kind: "textliteral", units: Array.from(word, (char) => char.charCodeAt(0)) });
       return { kind: "conditional", test: value.ir, yes: text("true"), no: text("false") };
@@ -15372,10 +15420,19 @@ function analyzeSource(source, program, project, { allowPackages = [], compilePa
       }, right: FALSE } };
     }
     if (nullishOf(value.type)) return { type: "bool", ir: nullishTest(value, (inner) => ({ kind: "truthy", value: inner.ir })) };
-    if (value.type === "f64" || value.type === "text" || definedOf(value.type)) {
+    if (definedOf(value.type) === "bigint") {
+      const name = "__tsr_chain" + chainCount++;
+      return { type: "bool", ir: { kind: "bytefallback", left: {
+        kind: "optionalchain",
+        input: value.ir,
+        name,
+        then: { kind: "truthy", value: { kind: "variable", name } }
+      }, right: FALSE } };
+    }
+    if (value.type === "f64" || value.type === "text" || value.type === "bigint" || definedOf(value.type)) {
       return { type: "bool", ir: { kind: "truthy", value: value.ir } };
     }
-    fail2(node, "condition requires a boolean, number or string");
+    fail2(node, "condition requires a boolean, number, bigint or string");
   }
   function builtin(identifier) {
     const declarations2 = checker.getSymbolAtLocation(identifier)?.declarations;
@@ -15992,6 +16049,17 @@ function analyzeSource(source, program, project, { allowPackages = [], compilePa
     if (promised) return promised;
     const yielded = generators.statement(update, locals);
     if (yielded) return yielded;
+    if ((typescript_default.isPostfixUnaryExpression(update) || typescript_default.isPrefixUnaryExpression(update)) && (update.operator === K10.PlusPlusToken || update.operator === K10.MinusMinusToken) && typescript_default.isIdentifier(update.operand)) {
+      const local2 = locals.get(checker.getSymbolAtLocation(update.operand));
+      if (local2?.type === "bigint" && local2.mutable && !local2.cell) {
+        return [{ kind: "assign", name: local2.name, op: "=", value: {
+          kind: "binary",
+          op: update.operator === K10.PlusPlusToken ? "+" : "-",
+          left: { kind: "variable", name: local2.name },
+          right: { kind: "literal", type: "bigint", value: "1" }
+        } }];
+      }
+    }
     if (typescript_default.isBinaryExpression(update) && update.operatorToken.kind === K10.EqualsToken && !chainValues.has(update.right) && typescript_default.isBinaryExpression(stripParens2(update.right)) && stripParens2(update.right).operatorToken.kind === K10.EqualsToken) {
       const chain = [update];
       for (let next = stripParens2(update.right); typescript_default.isBinaryExpression(next) && next.operatorToken.kind === K10.EqualsToken; next = stripParens2(next.right)) chain.push(next);
@@ -16131,6 +16199,18 @@ function analyzeSource(source, program, project, { allowPackages = [], compilePa
     if (!op || !local?.mutable) fail2(left, "assignment requires a mutable scalar let binding in this function");
     const expr = expression(right, locals);
     if (op === "=") return [{ kind: "assign", name: local.name, op, value: coerce(expr, local.type, right) }];
+    if (local.type === "bigint" && expr.type === "bigint" && op !== ">>>=") {
+      const literalRight = stripParens2(right);
+      if ((op === "/=" || op === "%=") && insideCaughtBlock(update) && !(typescript_default.isBigIntLiteral(literalRight) && !/^0+n$|^0[xob]0+n$/iu.test(literalRight.text))) {
+        fail2(update, "bigint division or remainder by a computed value inside a try block with a catch clause is unsupported");
+      }
+      return [{ kind: "assign", name: local.name, op: "=", value: {
+        kind: "binary",
+        op: op.slice(0, -1),
+        left: { kind: "variable", name: local.name },
+        right: expr.ir
+      } }];
+    }
     if (expr.type !== local.type || local.type !== "f64" && !(op === "+=" && local.type === "text")) {
       fail2(right, "assignment requires a matching scalar type; arithmetic assignment requires numbers");
     }
@@ -18617,6 +18697,7 @@ function analyzeSource(source, program, project, { allowPackages = [], compilePa
       return Object.is(value, -0) ? { kind: "literal", type: "f64", value: "-0" } : { kind: "literal", type: "f64", value: String(value).replace("e+", "e") };
     }
     if (type === "bool") return typeof value === "boolean" ? { kind: "literal", type: "bool", value: String(value) } : void 0;
+    if (type === "bigint") return typeof value === "bigint" ? { kind: "literal", type: "bigint", value: String(value) } : void 0;
     if (type === "text") {
       return typeof value === "string" ? { kind: "textliteral", units: Array.from({ length: value.length }, (_, i) => value.charCodeAt(i)) } : void 0;
     }

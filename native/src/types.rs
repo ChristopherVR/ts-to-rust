@@ -7,7 +7,7 @@
 //! function types `fn<R;P1;P2>` (result first, then the parameters), and `class<Root>`: a
 //! shared handle to an object of any class in the hierarchy rooted at `Root`; `typed<K>` (an
 //! owned `Uint8Array`, `Uint32Array` or `Int32Array` for `K` = `u8`, `u32`, `i32`, or the bytes
-//! of an owned `DataView` for `view`), `bigint` (`i128`) and `union<A;B>` (a union of two or
+//! of an owned `DataView` for `view`), `bigint` (an arbitrary-precision integer) and `union<A;B>` (a union of two or
 //! three of `f64`, `bool` and `text`, a Rust enum), and `host<K>` (a value of the host platform
 //! layer: `crypto`, `subtle` or `cryptokey`). Equal spellings and shorthands
 //! intern to the same id.
@@ -42,7 +42,7 @@ enum Def {
     /// An owned typed array (`Uint8Array`, `Uint32Array`, `Int32Array`), or the owned bytes
     /// of a `DataView` over its own whole buffer.
     Typed(Typed),
-    /// A JavaScript `bigint` within the range of `i128`.
+    /// A JavaScript `bigint`: an exact integer of any size (`native/src/bigint.rs`).
     BigInt,
     /// A JavaScript `symbol`: a unique id compared by identity.
     Symbol,
@@ -807,7 +807,6 @@ impl Scalar {
                 | Def::DataView
                 | Def::Void
                 | Def::Fn(..)
-                | Def::BigInt
                 | Def::Unit
                 | Def::Symbol
                 | Def::Mut(_)
@@ -993,7 +992,7 @@ impl fmt::Display for Scalar {
             Def::Void | Def::Unit => f.write_str("()"),
             Def::Fn(..) => write!(f, "fn{}", self.callable(None).expect("function type")),
             Def::Typed(kind) => write!(f, "::std::vec::Vec<{}>", kind.rust()),
-            Def::BigInt => f.write_str("i128"),
+            Def::BigInt => f.write_str("self::__tsr_bigint::BigInt"),
             Def::Symbol => f.write_str("self::__tsr_symbol::Symbol"),
             Def::Mut(inner) => write!(f, "&mut {inner}"),
             Def::Never => f.write_str("::core::convert::Infallible"),

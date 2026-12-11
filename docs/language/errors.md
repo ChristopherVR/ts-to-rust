@@ -53,7 +53,7 @@ Operations that still panic on a RangeError (for example `String.fromCodePoint` 
 
 ## Panics versus errors
 
-A few JavaScript failures are panics in the compiled code: a failed non-null assertion (where JavaScript would have continued with `undefined`, or thrown a `TypeError`) and the built-in RangeErrors listed above in a module without a `try` statement. A non-null assertion, or an operation that panics on a RangeError, inside a `try` block with a `catch` clause fails at conversion, so a `catch` can never observe the difference. Other panics (for example `bigint` overflow beyond `i128`, or an array write that would leave a hole) end the program, like an uncaught error.
+A few JavaScript failures are panics in the compiled code: a failed non-null assertion (where JavaScript would have continued with `undefined`, or thrown a `TypeError`) and the built-in RangeErrors listed above in a module without a `try` statement. A non-null assertion, or an operation that panics on a RangeError, inside a `try` block with a `catch` clause fails at conversion, so a `catch` can never observe the difference. Other panics (for example an array write that would leave a hole) end the program, like an uncaught error.
 
 ## Not supported
 

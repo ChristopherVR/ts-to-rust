@@ -146,7 +146,7 @@ test('native finance calculations and decision rules agree with the JavaScript r
 test('rejects byte-view truthiness and module mutations', t => {
   const dir = scratch(t);
   for (const [typeScript, diagnostic] of [
-    ['export function f(b: Uint8Array): number { while (b) { break; } return 0; }', /condition requires a boolean, number or string/],
+    ['export function f(b: Uint8Array): number { while (b) { break; } return 0; }', /condition requires a boolean, number, bigint or string/],
     ['export let global = 1;', /exporting mutable module state/],
   ]) {
     writeFileSync(join(dir, 'source.ts'), typeScript);

@@ -1344,6 +1344,10 @@ impl Emitter<'_> {
                 rust
             }
         };
+        // Bigint operators are exact integers of their own (native/src/emitter/bigints.rs).
+        if self.involves_bigint(expr, scope)? {
+            return Ok(None);
+        }
         match expr {
             Expr::Binary { op, left, right }
                 if matches!(
