@@ -34,7 +34,7 @@ A constructor whose `this` escapes before every field is assigned (xmldom's `Doc
 
 ## Collections in fields
 
-Reading an array, dictionary, Map or Set held in a field copies it, so a read that the surrounding statement (a whole `for...of`, or a callback) may change in place, and storing or returning such a read (JavaScript would share it), fail at conversion. A read consumed at once by an element read or by `join`, `slice`, `indexOf`, `lastIndexOf`, `includes` or `at` only needs its index or arguments not to change the field.
+Reading an array, dictionary, Map or Set held in a field copies it, so a read that the surrounding statement (a whole `for...of`, or a callback) may change in place, and storing or returning such a read (JavaScript would share it), fail at conversion. A read consumed at once by an element read or by `join`, `slice`, `indexOf`, `lastIndexOf`, `includes` or `at` only needs its index or arguments not to change the field. `size`, `length`, and a Map's or Set's `get` and `has` copy nothing: the key is evaluated first, then the lookup runs on the stored collection under the object's lock (no program code runs while it is held), so `this.counts.get(word)` in a hot loop costs a hash lookup, not a copy of the map.
 
 A method returning an array field (`guides(): string[] { return this.lines; }`) returns a copy when the sharing cannot be observed: the class is not exported and has no base or subclass, its instances are only receivers, arguments of compiled functions and `const` locals holding a `new` object (never stored, returned or aliased), and every call is the last use of such a local in its function, outside closures and outside any loop that does not also create it.
 

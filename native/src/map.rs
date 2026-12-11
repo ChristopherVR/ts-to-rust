@@ -10,6 +10,8 @@ pub mod __tsr_map {
         /// The hashed form, equal exactly when the keys are SameValueZero-equal.
         type Slot: Clone + Eq + Hash;
         fn slot(&self) -> Self::Slot;
+        /// The key as a lookup takes it, without copying it.
+        fn query(&self) -> &Self::Query;
         fn find(index: &HashMap<Self::Slot, usize>, key: &Self::Query) -> Option<usize>;
         fn take(index: &mut HashMap<Self::Slot, usize>, key: &Self::Query) -> Option<usize>;
         /// The key as a Map stores it: negative zero becomes positive zero.
@@ -33,6 +35,9 @@ pub mod __tsr_map {
         fn slot(&self) -> u64 {
             number_slot(*self)
         }
+        fn query(&self) -> &f64 {
+            self
+        }
         fn find(index: &HashMap<u64, usize>, key: &f64) -> Option<usize> {
             index.get(&number_slot(*key)).copied()
         }
@@ -50,6 +55,9 @@ pub mod __tsr_map {
         fn slot(&self) -> bool {
             *self
         }
+        fn query(&self) -> &bool {
+            self
+        }
         fn find(index: &HashMap<bool, usize>, key: &bool) -> Option<usize> {
             index.get(key).copied()
         }
@@ -66,6 +74,9 @@ pub mod __tsr_map {
         type Slot = Vec<u16>;
         fn slot(&self) -> Vec<u16> {
             self.clone()
+        }
+        fn query(&self) -> &[u16] {
+            self
         }
         fn find(index: &HashMap<Vec<u16>, usize>, key: &[u16]) -> Option<usize> {
             index.get(key).copied()
@@ -128,8 +139,8 @@ pub mod __tsr_map {
 
         pub fn set(&mut self, key: K, value: V) -> &mut Self {
             let key = key.normalized();
-            match self.index.get(&key.slot()) {
-                Some(&position) => {
+            match K::find(&self.index, key.query()) {
+                Some(position) => {
                     if let Some(entry) = self.entries[position].as_mut() {
                         entry.1 = value;
                     }

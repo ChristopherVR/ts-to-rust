@@ -2236,6 +2236,26 @@ impl<'m> Emitter<'m> {
         ))
     }
 
+    /// A Map key for a lookup done under a field's lock: the operands to evaluate before the
+    /// lock is taken, and the query that reads them.
+    fn locked_key(
+        &self,
+        key_ty: Scalar,
+        key: &Expr,
+        scope: &Scopes,
+    ) -> Result<(Vec<(String, String)>, String)> {
+        let ty = self.expression_type(key, scope)?;
+        if ty != key_ty {
+            return invalid(format!("Map key requires {key_ty}, got {ty}"));
+        }
+        if key_ty == Scalar::Text {
+            return self.locked_text(key, "__tsr_key", scope);
+        }
+        let value = self.render_expression(key, scope, true)?.rust;
+        let temp = self.fresh_local_name("__tsr_key", scope);
+        Ok((vec![(temp.clone(), format!("&{value}"))], temp))
+    }
+
     /// `items.map(callback)` and the other callback methods, as a block expression.
     #[inline(never)]
     fn array_callback(
@@ -4838,6 +4858,49 @@ impl<'m> Emitter<'m> {
                 match self.place(input, scope)? {
                     Some((place, _)) => (ty, format!("{place}.clone()")),
                     None => (ty, self.expression(input, scope)?.rust),
+                }
+            }
+            Expr::MapGet { input, key } | Expr::MapHas { input, key }
+                if matches!(&**input, Expr::Load { .. }) =>
+            {
+                // A Map or Set in a field is looked up under its lock instead of being copied
+                // out: the key is evaluated first, so no program code runs under the lock.
+                let Expr::Load { target } = &**input else {
+                    unreachable!("matched a field read")
+                };
+                let ty = self.expression_type(input, scope)?;
+                let Some(key_ty) = ty.map_key() else {
+                    return invalid("get and has require a Map or a Set");
+                };
+                let (operands, query) = self.locked_key(key_ty, key, scope)?;
+                let has = matches!(expr, Expr::MapHas { .. });
+                let (_, rust) = self.load_view(
+                    target,
+                    operands,
+                    |map| {
+                        if has {
+                            format!("{map}.has({query})")
+                        } else {
+                            format!("{map}.get({query})")
+                        }
+                    },
+                    scope,
+                )?;
+                if has {
+                    (Scalar::Bool, rust)
+                } else {
+                    let Some(value) = ty.map_value() else {
+                        return invalid("get requires a Map");
+                    };
+                    // A missing key and a stored `undefined` read the same in JavaScript.
+                    if value.defined().is_some() {
+                        (value, format!("{rust}.flatten()"))
+                    } else {
+                        let Some(optional) = Scalar::optional(value) else {
+                            return invalid(format!("{value} cannot be optional"));
+                        };
+                        (optional, rust)
+                    }
                 }
             }
             Expr::MapGet { input, key } => {

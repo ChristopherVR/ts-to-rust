@@ -7822,6 +7822,10 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
     const parent = read.parent;
     if (ts.isPropertyAccessExpression(parent) && parent.expression === read && !q(parent)
         && ['length', 'size'].includes(parent.name.text)) return;
+    // A Map or Set lookup reads the field in place, after its key is evaluated: nothing is copied.
+    if (keyOf(member.type) && ts.isPropertyAccessExpression(parent) && parent.expression === read && !q(parent)
+        && ['get', 'has'].includes(parent.name.text)
+        && ts.isCallExpression(parent.parent) && parent.parent.expression === parent) return;
     // A copy consumed at once by a reading method or an element read: only that method's
     // arguments (or the index) run while it is in use.
     const consumer = ts.isPropertyAccessExpression(parent) && parent.expression === read && !q(parent)

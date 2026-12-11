@@ -47,11 +47,16 @@ const PATTERNS = [
   ['[\\s,]+', ''], ['(?<![\\p{L}\\p{N}_/])\\/[a-z]\\d?(?![\\p{L}\\p{N}_/])', 'gu'], ['é', 'gi'], ['Σ', 'gi'],
   ['[.*+?^${}()|[\\]\\\\]', 'g'], ['(\\d+)(?:px)?', 'y'], ['&', 'g'], ['\\$', 'g'], ['(a)|(b)', 'g'],
   ['(?<=\\$)\\d+(\\.\\d+)?', 'g'], ['(?<!a(b))c', 'g'], ['^.*:', 'u'],
+  // Searches skip positions whose character cannot start a match: optional prefixes, empty
+  // alternatives, assertions before the first character, astral sets and case folding.
+  ['\\r?\\n', 'g'], ['[a-z]+(?:\'[a-z]+)*', 'g'], ['(?:x|)y', 'g'], ['b*c', 'g'], ['(?:a{0}|b?)?c', 'g'],
+  ['\\b[a-c]{2}', 'gi'], ['(?=\\w)\\d', 'g'], ['[\\u{1F600}-\\u{1F64F}]+x?', 'gu'], ['K', 'gi'],
 ];
 const INPUTS = ['', ' ', 'a', 'abc  def\tghi ', '  lead', 'trail  ', '#A0b1C2', '#a0b1c', '123', '12a', 'aaaab',
   'aaaaaaaaaaaaaaaaaaaaaaaaac', 'hello hello world', 'foo Foo fOo food', 'line1\nline2\r\nline3\u2028x', 'x😀y\uD83D',
   'ſtraße KELVIN \u212A sigma ΣσςÉé', '2024-05-17 and 1999-12-31', 'zaacbbbcac', 'a.b*c+d?$e^f{g}h(i)j|k[l]m\\n',
-  'abcd abc ac', '$12.50 and $3 and 7', 'abc bc c', 'ns:tag', '12px 3 4px', 'a&b&&c', 'cost $5 $$', 'ab', 'ba'];
+  'abcd abc ac', '$12.50 and $3 and 7', 'abc bc c', 'ns:tag', '12px 3 4px', 'a&b&&c', 'cost $5 $$', 'ab', 'ba',
+  "don't stop\r\nthe ab'c' x\ny bbc ac 7c \u{1F600}\u{1F601}x \u212A"];
 
 test('regular expressions match JavaScript across operations, flags and Unicode', async t => {
   const { root, run, write, compile } = workspace(t);

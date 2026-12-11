@@ -304,7 +304,7 @@ pub fn inventory_new() -> Inventory {
 }
 
 pub fn inventory_add(this: &Inventory, item: &Item, at: self::__tsr_date::Date) -> ::core::result::Result<(), self::__tsr_error::Error> {
-    if this.with(|o| o.ref_items().clone()).has((item.with(|o| o.ref_sku().clone())).as_slice()) {
+    if self::__tsr_object::operand((item.with(|o| o.ref_sku().clone())).as_slice(), |__tsr_key| this.with(|o| o.ref_items().has(__tsr_key))) {
         return ::core::result::Result::Err({ let __tsr_thrown = inventory_error_new(self::__tsr_text_ops::concat(::std::vec![100, 117, 112, 108, 105, 99, 97, 116, 101, 32, 83, 75, 85, 32], (item.with(|o| o.ref_sku().clone())).as_slice())); self::__tsr_error::Error::object(__tsr_thrown.with(|o| o.ref_name().clone()), __tsr_thrown.with(|o| o.ref_message().clone()), __tsr_thrown) });
     }
     { let __tsr_arg0 = item.with(|o| o.ref_sku().clone()); let __tsr_arg1 = item.clone(); this.with_mut(|o| { o.mut_items().set(__tsr_arg0, __tsr_arg1); }) };
@@ -314,7 +314,7 @@ pub fn inventory_add(this: &Inventory, item: &Item, at: self::__tsr_date::Date) 
 
 #[allow(clippy::unnecessary_unwrap)]
 pub fn inventory_take(this: &Inventory, sku: ::std::vec::Vec<::core::primitive::u16>, count: f64, at: self::__tsr_date::Date) -> ::core::result::Result<(), self::__tsr_error::Error> {
-    let item: ::core::option::Option<Item> = this.with(|o| o.ref_items().clone()).get(sku.as_slice());
+    let item: ::core::option::Option<Item> = this.with(|o| o.ref_items().get(sku.as_slice()));
     if item.is_none() {
         return ::core::result::Result::Err({ let __tsr_thrown = inventory_error_new(self::__tsr_text_ops::concat(::std::vec![117, 110, 107, 110, 111, 119, 110, 32, 83, 75, 85, 32], sku.as_slice())); self::__tsr_error::Error::object(__tsr_thrown.with(|o| o.ref_name().clone()), __tsr_thrown.with(|o| o.ref_message().clone()), __tsr_thrown) });
     }
@@ -1150,6 +1150,8 @@ pub mod __tsr_map {
         /// The hashed form, equal exactly when the keys are SameValueZero-equal.
         type Slot: Clone + Eq + Hash;
         fn slot(&self) -> Self::Slot;
+        /// The key as a lookup takes it, without copying it.
+        fn query(&self) -> &Self::Query;
         fn find(index: &HashMap<Self::Slot, usize>, key: &Self::Query) -> Option<usize>;
         fn take(index: &mut HashMap<Self::Slot, usize>, key: &Self::Query) -> Option<usize>;
         /// The key as a Map stores it: negative zero becomes positive zero.
@@ -1173,6 +1175,9 @@ pub mod __tsr_map {
         fn slot(&self) -> u64 {
             number_slot(*self)
         }
+        fn query(&self) -> &f64 {
+            self
+        }
         fn find(index: &HashMap<u64, usize>, key: &f64) -> Option<usize> {
             index.get(&number_slot(*key)).copied()
         }
@@ -1190,6 +1195,9 @@ pub mod __tsr_map {
         fn slot(&self) -> bool {
             *self
         }
+        fn query(&self) -> &bool {
+            self
+        }
         fn find(index: &HashMap<bool, usize>, key: &bool) -> Option<usize> {
             index.get(key).copied()
         }
@@ -1206,6 +1214,9 @@ pub mod __tsr_map {
         type Slot = Vec<u16>;
         fn slot(&self) -> Vec<u16> {
             self.clone()
+        }
+        fn query(&self) -> &[u16] {
+            self
         }
         fn find(index: &HashMap<Vec<u16>, usize>, key: &[u16]) -> Option<usize> {
             index.get(key).copied()
@@ -1268,8 +1279,8 @@ pub mod __tsr_map {
 
         pub fn set(&mut self, key: K, value: V) -> &mut Self {
             let key = key.normalized();
-            match self.index.get(&key.slot()) {
-                Some(&position) => {
+            match K::find(&self.index, key.query()) {
+                Some(position) => {
                     if let Some(entry) = self.entries[position].as_mut() {
                         entry.1 = value;
                     }

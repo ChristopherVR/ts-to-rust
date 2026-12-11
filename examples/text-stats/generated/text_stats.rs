@@ -119,7 +119,7 @@ pub fn text_stats_add_line(this: &TextStats, line: ::std::vec::Vec<::core::primi
     for match_ in self::__tsr_regex::match_all(&__TSR_REGEX_0, (self::__tsr_text_ops::change_case(line.as_slice(), false)).as_slice()).as_slice().iter() {
         let word: ::std::vec::Vec<::core::primitive::u16> = match_.get(0).expect("value is not undefined");
         { let __tsr_value = this.with(|o| *o.ref_words()) + 1_f64; this.with_mut(|o| *o.mut_words() = __tsr_value); }
-        { let __tsr_arg0 = word.clone(); let __tsr_arg1 = (this.with(|o| o.ref_counts().clone()).get(word.as_slice())).unwrap_or(0_f64) + 1_f64; this.with_mut(|o| { o.mut_counts().set(__tsr_arg0, __tsr_arg1); }) };
+        { let __tsr_arg0 = word.clone(); let __tsr_arg1 = (this.with(|o| o.ref_counts().get(word.as_slice()))).unwrap_or(0_f64) + 1_f64; this.with_mut(|o| { o.mut_counts().set(__tsr_arg0, __tsr_arg1); }) };
     }
 }
 
@@ -476,6 +476,17 @@ pub mod __tsr_regex {
                 }
                 _ => None,
             };
+            if greedy && !self.re.unicode {
+                // Every character is one code unit wide: the run's ends are `pos ± count`.
+                let mut run = 0;
+                while run < max && next(self, if forward { pos + run } else { pos - run }).is_some() {
+                    run += 1;
+                }
+                if run < min {
+                    return false;
+                }
+                return (min..=run).rev().any(|count| k(self, if forward { pos + count } else { pos - count }, caps));
+            }
             if greedy {
                 let mut ends = vec![pos];
                 while ends.len() - 1 < max {
@@ -590,17 +601,87 @@ pub mod __tsr_regex {
 
     /// Match exactly at `start`.
     fn match_at(re: &'static Regex, input: &[u16], start: usize) -> Option<Captures> {
-        let mut matcher = Matcher { re, input };
         let mut caps: Captures = vec![None; re.groups + 1];
+        match_into(re, input, start, &mut caps).then_some(caps)
+    }
+
+    /// Match exactly at `start` into `caps`, a buffer reused between attempts.
+    fn match_into(re: &'static Regex, input: &[u16], start: usize, caps: &mut Captures) -> bool {
+        caps.fill(None);
+        let mut matcher = Matcher { re, input };
         let mut end = None;
-        if matcher.node(&re.node, start, true, &mut caps, &mut |_, pos, _| {
+        if matcher.node(&re.node, start, true, caps, &mut |_, pos, _| {
             end = Some(pos);
             true
         }) {
             caps[0] = Some((start, end.expect("a successful match records its end")));
-            Some(caps)
+            true
         } else {
-            None
+            false
+        }
+    }
+
+    /// The character sets the first character of every match belongs to, when no match can
+    /// be empty: a position whose character is in none of them cannot start a match, so a
+    /// search skips it without running the matcher.
+    struct First {
+        sets: Vec<&'static [(u32, u32)]>,
+    }
+
+    impl First {
+        /// None when a match can be empty or its first character cannot be known.
+        fn of(re: &'static Regex) -> Option<First> {
+            let mut sets = Vec::new();
+            match first_sets(&re.node, &mut sets) {
+                Some(false) => Some(First { sets }),
+                _ => None,
+            }
+        }
+
+        /// Whether a match can start at `index`.
+        fn admits(&self, re: &'static Regex, input: &[u16], index: usize) -> bool {
+            let matcher = Matcher { re, input };
+            match matcher.read(index, true) {
+                Some((value, _)) => self.sets.iter().any(|set| contains(set, value)),
+                None => false,
+            }
+        }
+    }
+
+    /// Adds to `sets` the sets holding the first character `node` consumes. Returns whether
+    /// `node` can also consume nothing (then what follows it supplies the first character), or
+    /// None when the first character cannot be known (a back reference).
+    fn first_sets(node: &'static Node, sets: &mut Vec<&'static [(u32, u32)]>) -> Option<bool> {
+        match node {
+            Node::Set(set) => {
+                sets.push(set);
+                Some(false)
+            }
+            Node::Seq(items) => {
+                for item in items.iter() {
+                    if !first_sets(item, sets)? {
+                        return Some(false);
+                    }
+                }
+                Some(true)
+            }
+            Node::Alt(items) => {
+                let mut empty = false;
+                for item in items.iter() {
+                    empty |= first_sets(item, sets)?;
+                }
+                Some(empty)
+            }
+            Node::Group(_, body) => first_sets(body, sets),
+            Node::Repeat { min, max, body, .. } => {
+                if *max == 0 {
+                    return Some(true);
+                }
+                Some(first_sets(body, sets)? || *min == 0)
+            }
+            // Assertions consume nothing.
+            Node::LineStart | Node::LineEnd | Node::WordBoundary(_) | Node::Look { .. } => Some(true),
+            Node::BackReference(_) => None,
         }
     }
 
@@ -619,9 +700,14 @@ pub mod __tsr_regex {
     /// RegExpBuiltinExec from `last_index`: the first match at or after it (only at it when
     /// sticky).
     pub fn exec_from(re: &'static Regex, input: &[u16], last_index: usize) -> Option<Captures> {
+        exec_with(re, First::of(re).as_ref(), input, last_index)
+    }
+
+    fn exec_with(re: &'static Regex, first: Option<&First>, input: &[u16], last_index: usize) -> Option<Captures> {
+        let mut caps: Captures = vec![None; re.groups + 1];
         let mut index = last_index;
         while index <= input.len() {
-            if let Some(caps) = match_at(re, input, index) {
+            if first.is_none_or(|first| first.admits(re, input, index)) && match_into(re, input, index, &mut caps) {
                 return Some(caps);
             }
             if re.sticky {
@@ -705,10 +791,11 @@ pub mod __tsr_regex {
 
     /// Every match of a global regex, as String.prototype.match / matchAll walk them.
     pub fn all(re: &'static Regex, input: &[u16]) -> Vec<Captures> {
+        let first = First::of(re);
         let mut found = Vec::new();
         let mut last_index = 0;
         while last_index <= input.len() {
-            let Some(caps) = exec_from(re, input, last_index) else {
+            let Some(caps) = exec_with(re, first.as_ref(), input, last_index) else {
                 break;
             };
             let (start, end) = caps[0].expect("a match has a range");
@@ -855,13 +942,15 @@ pub mod __tsr_regex {
             }
             return output;
         }
+        let first = First::of(re);
+        let mut caps: Captures = vec![None; re.groups + 1];
         let mut p = 0;
         let mut q = p;
         while q < size {
-            let Some(caps) = match_at(re, input, q) else {
+            if !first.as_ref().is_none_or(|first| first.admits(re, input, q)) || !match_into(re, input, q, &mut caps) {
                 q = advance(re, input, q);
                 continue;
-            };
+            }
             let e = caps[0].expect("a match has a range").1.min(size);
             if e == p {
                 q = advance(re, input, q);
@@ -960,6 +1049,8 @@ pub mod __tsr_map {
         /// The hashed form, equal exactly when the keys are SameValueZero-equal.
         type Slot: Clone + Eq + Hash;
         fn slot(&self) -> Self::Slot;
+        /// The key as a lookup takes it, without copying it.
+        fn query(&self) -> &Self::Query;
         fn find(index: &HashMap<Self::Slot, usize>, key: &Self::Query) -> Option<usize>;
         fn take(index: &mut HashMap<Self::Slot, usize>, key: &Self::Query) -> Option<usize>;
         /// The key as a Map stores it: negative zero becomes positive zero.
@@ -983,6 +1074,9 @@ pub mod __tsr_map {
         fn slot(&self) -> u64 {
             number_slot(*self)
         }
+        fn query(&self) -> &f64 {
+            self
+        }
         fn find(index: &HashMap<u64, usize>, key: &f64) -> Option<usize> {
             index.get(&number_slot(*key)).copied()
         }
@@ -1000,6 +1094,9 @@ pub mod __tsr_map {
         fn slot(&self) -> bool {
             *self
         }
+        fn query(&self) -> &bool {
+            self
+        }
         fn find(index: &HashMap<bool, usize>, key: &bool) -> Option<usize> {
             index.get(key).copied()
         }
@@ -1016,6 +1113,9 @@ pub mod __tsr_map {
         type Slot = Vec<u16>;
         fn slot(&self) -> Vec<u16> {
             self.clone()
+        }
+        fn query(&self) -> &[u16] {
+            self
         }
         fn find(index: &HashMap<Vec<u16>, usize>, key: &[u16]) -> Option<usize> {
             index.get(key).copied()
@@ -1078,8 +1178,8 @@ pub mod __tsr_map {
 
         pub fn set(&mut self, key: K, value: V) -> &mut Self {
             let key = key.normalized();
-            match self.index.get(&key.slot()) {
-                Some(&position) => {
+            match K::find(&self.index, key.query()) {
+                Some(position) => {
                     if let Some(entry) = self.entries[position].as_mut() {
                         entry.1 = value;
                     }
