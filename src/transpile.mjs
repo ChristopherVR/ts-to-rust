@@ -7,7 +7,7 @@ import { discoverModules, typeOnlyStatement } from './modules.mjs';
 import { createHost, hostRoots, isHostModule } from './host.mjs';
 import { checkInteropPackages, createInterop } from './interop.mjs';
 import { loadUnits, packageSourceFiles, unitContext, UnitMap, unitNotes, unitOptions } from './package-units.mjs';
-import { createModuleEvaluator } from './const-eval.mjs';
+import { createModuleEvaluator, PRIVATE_STATIC_READER } from './const-eval.mjs';
 import { createPromiseLowering, promisedOf } from './promises.mjs';
 import { createGeneratorLowering, generatorParts, stepOf, yieldedOf } from './generators.mjs';
 import { createDynamic, DYN } from './dynamic.mjs';
@@ -380,7 +380,10 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
   // Classes by the constructors the module evaluator made, and the evaluated objects rebuilt
   // as module data (see `materialize`).
   let classByConstructor;
-  const materializedObjects = new Set();
+  // Objects made while the modules load (see `materialize`): object -> its hidden static, and
+  // the objects being rebuilt (one reached again from inside itself is a cycle).
+  const materializedObjects = new Map();
+  const materializing = new Set();
   // Module-level `let` declarations, by whether code assigns them again (see `moduleLetReassigned`).
   const reassignedLets = new Map();
   const genericTemplates = [];
@@ -1457,21 +1460,23 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
   // held across a call or across another access to the same state.
   function stateBinding(declaration, module, index, publicBinding) {
     if (!ts.isIdentifier(declaration.name)) fail(declaration, 'module-level let requires a simple name');
-    if (publicBinding) fail(declaration, 'exporting mutable module state (a live binding) is unsupported');
+    const constant = (declaration.parent.flags & ts.NodeFlags.BlockScoped) === ts.NodeFlags.Const;
+    // An exported `const` holding an object exports the object (its handle never changes).
+    const exportedObject = publicBinding && constant && handleOf(ownedType(checker.getTypeAtLocation(declaration.name)) ?? '');
+    if (publicBinding && !exportedObject) fail(declaration, 'exporting mutable module state (a live binding) is unsupported');
     const initializer = declaration.initializer && stripAssertions(declaration.initializer);
     if (initializer && (isFunctionValue(initializer)
         || isEncoder(initializer) || isDecoder(initializer))) {
       fail(declaration, 'module state holding a function, TextEncoder or TextDecoder is unsupported');
     }
     const type = ownedType(checker.getTypeAtLocation(declaration.name));
-    const constant = (declaration.parent.flags & ts.NodeFlags.BlockScoped) === ts.NodeFlags.Const;
     if (!type || ['bytes', 'dataview'].includes(type) || hasFn(type) || typedOf(type) === 'view'
         || isCollection(definedOf(type) ?? type) && !numericTyped(type) && !(constant && stateCollection(declaration))) {
       fail(declaration, 'unsupported module state type: ' + typeName(checker.getTypeAtLocation(declaration.name)));
     }
     if (!initializer && !definedOf(type)) fail(declaration, 'module state without an initializer must admit undefined');
     const name = moduleBindingName(declaration.name);
-    return { declaration, name, module, exported: false, data: true, state: true, type, key: name,
+    return { declaration, name, module, exported: Boolean(exportedObject && module === source), data: true, state: true, type, key: name,
       irName: module === source ? name : joinName('__tsr_m' + index, name) };
   }
 
@@ -2127,7 +2132,11 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
         if (found) return;
         if (ts.isIdentifier(node)) {
           const symbol = canonical(checker.getSymbolAtLocation(node));
-          if (symbols.get(symbol)?.state) found = true;
+          const binding = symbols.get(symbol);
+          // A `const` holding an object, used as a value (not read into): its handle never changes.
+          const handle = binding?.state && handleOf(binding.type) && binding.declaration.parent.flags & ts.NodeFlags.Const
+            && !((ts.isPropertyAccessExpression(node.parent) || ts.isElementAccessExpression(node.parent)) && node.parent.expression === node);
+          if (binding?.state && !handle) found = true;
           for (const declaration of symbol?.declarations ?? []) {
             if (found || seen.has(declaration) || !modules.has(declaration.getSourceFile())) continue;
             const body = ts.isFunctionLike(declaration) ? declaration
@@ -11243,12 +11252,12 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
     let value;
     const [block] = field.class.staticBlocks ?? [];
     if (block) {
-      // The value the class's static blocks leave once the modules have loaded.
-      if (ts.isPrivateIdentifier(field.decl.name)) {
-        fail(field.decl, 'a #private static field of a class with a static block cannot be read at compile time');
-      }
+      // The value the class's static blocks leave once the modules have loaded (a `static #x`
+      // through the reader the evaluator adds to the class).
       evaluateModules ??= createModuleEvaluator(program, checker, source, new Set(modules.keys()));
-      const result = evaluateModules(field.class.node.getSourceFile(), `${field.class.tsName}.${field.key}`);
+      const result = evaluateModules(field.class.node.getSourceFile(), ts.isPrivateIdentifier(field.decl.name)
+        ? `${field.class.tsName}.${PRIVATE_STATIC_READER}(${JSON.stringify(field.decl.name.text)})`
+        : `${field.class.tsName}.${field.key}`);
       // A static field's `Map` or `Set` is rebuilt from its entries (module data keeps its own rules).
       staticCollections = true;
       try {
@@ -11648,7 +11657,13 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
     }
   }
 
+  // Whether an initializer makes objects, or reads a module constant holding one (so the value
+  // it leaves is found by evaluating the modules, which keeps the objects shared).
   function containsClassConstructor(node) {
+    if (ts.isIdentifier(node)) {
+      const binding = symbols.get(checker.getSymbolAtLocation(node));
+      if (binding?.state && handleOf(binding.type) && (binding.declaration.parent.flags & ts.NodeFlags.Const)) return true;
+    }
     return isClassConstructor(stripAssertions(node)) || Boolean(ts.forEachChild(node, child => containsClassConstructor(child) || undefined));
   }
   // The compiled class of an object the module evaluator made (by its constructor).
@@ -11673,6 +11688,25 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
   // The IR literal of a value computed at compile time, or undefined when it is not plain data
   // of `type` (functions, shared typed array views and other objects are not). An object of a
   // compiled class is rebuilt from its fields' values when no other value shares it.
+  // The fields of an object made while the modules load, from its class's root down.
+  function materializeObject(value, info, node, depth) {
+    const chain = [];
+    for (let current = info; current; current = current.base) chain.unshift(current);
+    const fields = [];
+    for (const owner of chain) {
+      if (owner.index) return undefined;
+      for (const field of owner.fields) {
+        if (field.key.startsWith('#')) return undefined;
+        const item = field === owner.items
+          ? materialize(Array.from(value), field.type, node, depth + 1)
+          : materialize(value[field.key], field.type, node, depth + 1);
+        if (!item) return undefined;
+        fields.push(item);
+      }
+    }
+    return { kind: 'objnew', class: info.name, fields };
+  }
+
   function materialize(value, type, node, depth = 0) {
     if (depth > 64) return undefined;
     const handle = objectOf(type) === classOf(type) && classOf(type);
@@ -11680,25 +11714,24 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
       if (value === null || typeof value !== 'object') return undefined;
       const info = classOfEvaluated(value, type);
       if (!info || classType(info) !== type || info.root === errorRoot || info.abstract) return undefined;
-      if (materializedObjects.has(value)) {
-        fail(node, `an object made while the modules load is shared by two values (or by itself); module data and static fields holding one object in two places are unsupported`);
+      // Each object is rebuilt once, as a hidden static every value holding it reads: values
+      // holding one object share it, as in JavaScript.
+      const known = materializedObjects.get(value);
+      if (known) return { kind: 'load', target: { kind: 'static', name: known.name } };
+      if (materializing.has(value)) {
+        fail(node, 'an object made while the modules load that reaches itself (a cycle of objects) is unsupported');
       }
-      materializedObjects.add(value);
-      const chain = [];
-      for (let current = info; current; current = current.base) chain.unshift(current);
-      const fields = [];
-      for (const owner of chain) {
-        if (owner.index) return undefined;
-        for (const field of owner.fields) {
-          if (field.key.startsWith('#')) return undefined;
-          const item = field === owner.items
-            ? materialize(Array.from(value), field.type, node, depth + 1)
-            : materialize(value[field.key], field.type, node, depth + 1);
-          if (!item) return undefined;
-          fields.push(item);
-        }
+      materializing.add(value);
+      let made;
+      try {
+        made = materializeObject(value, info, node, depth);
+      } finally {
+        materializing.delete(value);
       }
-      return { kind: 'objnew', class: info.name, fields };
+      if (!made) return undefined;
+      const name = `__tsr_module_object_${materializedObjects.size}`;
+      materializedObjects.set(value, { name, type, value: made });
+      return { kind: 'load', target: { kind: 'static', name } };
     }
     const inner = definedOf(type);
     if (inner) {
@@ -11808,7 +11841,8 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
       if (binding.state) {
         const value = binding.declaration.initializer || topLevelCode.length ? dataValue(binding)
           : { kind: 'undefined', type: binding.type };
-        emitted.push({ kind: 'static', name: binding.irName, type: binding.type, exported: false, value });
+        if (binding.exported) exposed.add(binding.irName);
+        emitted.push({ kind: 'static', name: binding.irName, type: binding.type, exported: Boolean(binding.exported), value });
         continue;
       }
       const value = dataValue(binding);
@@ -11863,6 +11897,16 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
   }
   const records = recordList.filter(record => reachable.has(record.name) && !sharedRecords.has(record.name))
     .map(({ name, fields }) => ({ name, fields }));
+  // The hidden statics of objects made while the modules load that emitted code reads.
+  for (let added = true; added;) {
+    added = false;
+    const text = JSON.stringify(emitted);
+    for (const object of materializedObjects.values()) {
+      if (object.emitted || !text.includes(`"name":"${object.name}"`)) continue;
+      object.emitted = added = true;
+      emitted.push({ kind: 'static', name: object.name, type: object.type, exported: false, value: object.value });
+    }
+  }
   const ir = { version: 1, records, regexes: regexPrograms, classes: [...classIr, ...sharedClassIr()], items: emitted,
     ...(jsonTable.length ? { json: jsonTable } : {}),
     ...(interopIr ? { interop: interopIr } : {}), ...(!exposed.size ? { typeonly: true } : {}) };

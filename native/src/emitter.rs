@@ -529,7 +529,8 @@ impl<'m> Emitter<'m> {
             if emitter.uses_global_name("__tsr_union") {
                 return invalid("module binding conflicts with the union helper");
             }
-            emitter.output.borrow_mut().push_str(&union_module());
+            let module = union_module(&emitter.output.borrow());
+            emitter.output.borrow_mut().push_str(&module);
         }
         if emitter.output.borrow().contains("self::__tsr_object::") {
             if emitter.uses_global_name("__tsr_object") {
@@ -7801,7 +7802,9 @@ fn union_path(union: Scalar) -> String {
     }
 }
 
-fn union_module() -> String {
+/// `output` is the program's code: an enum with an object member is emitted only when it
+/// names one.
+fn union_module(output: &str) -> String {
     let mut module = UNION_MODULE.trim_end().trim_end_matches('}').to_owned();
     let primitives = [
         ("Number", "f64"),
@@ -7836,6 +7839,15 @@ fn union_module() -> String {
         ));
         // With an object member instead (`string | Element`): a handle, compared by identity.
         let name = name.replace("Array", "Object");
+        let used = output
+            .match_indices(&format!("__tsr_union::{name}"))
+            .any(|(index, found)| {
+                !output[index + found.len()..]
+                    .starts_with(|next: char| next.is_ascii_alphanumeric() || next == '_')
+            });
+        if !used {
+            continue;
+        }
         module.push_str(&format!(
             "\n    #[derive(Clone, Debug)]\n    pub enum {name}<O> {{\n{variants}        Object(O),\n    }}\n\n    impl<O: PartialEq> PartialEq for {name}<O> {{\n        fn eq(&self, other: &Self) -> bool {{\n            #[allow(unreachable_patterns)]\n            match (self, other) {{\n{equal}                (Self::Object(a), Self::Object(b)) => a == b,\n                _ => false,\n            }}\n        }}\n    }}\n"
         ));

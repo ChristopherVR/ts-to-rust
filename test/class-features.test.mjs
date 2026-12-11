@@ -405,6 +405,34 @@ export function classStringUnions(): string {
   if (typeof n !== 'string') out += n.tag + (n.parent === root);
   return out;
 }
+
+// Objects made while the modules load, held in two places, keep one identity; an exported
+// constant holds its object; a static block fills #private statics.
+class Pin { n = 0; constructor(readonly name: string) {} }
+class Pins { static a = new Pin('a'); static b: Pin[] = [Pins.a, new Pin('b')]; }
+const sharedPin = new Pin('s');
+class Holders { static x: Pin = sharedPin; static y: Pin[] = [sharedPin]; }
+export const exportedPin = new Pin('e');
+export function sharedModuleObjects(): string {
+  const a = Pins.a;
+  a.n++;
+  const s = sharedPin;
+  s.n += 2;
+  exportedPin.n = 5;
+  return Pins.a.n + ',' + (Pins.b[0]?.n ?? -1) + ',' + (Pins.b[0] === Pins.a) + ',' + exportedPin.n + ','
+    + (Holders.x === sharedPin) + ',' + (Holders.y[0] === Holders.x) + ',' + Holders.x.n + ',' + exportedPin.name;
+}
+class Squares {
+  static #codes: number[] = [];
+  static #count = 0;
+  static {
+    for (let i = 0; i < 5; i++) Squares.#codes.push(i * i);
+    Squares.#count = Squares.#codes.length;
+  }
+  static code(i: number): number { return Squares.#codes[i] ?? -1; }
+  static get count(): number { return Squares.#count; }
+}
+export function privateStaticBlock(): string { return Squares.code(3) + ',' + Squares.count + ',' + Squares.code(9); }
 `;
 
 test('generic classes, private members, super accessors, static blocks and class expressions match JavaScript', async t => {
@@ -413,7 +441,7 @@ test('generic classes, private members, super accessors, static blocks and class
   await build({ absWorkingDir: root, entryPoints: ['entry.ts'], outfile: 'bundle.cjs',
     bundle: true, platform: 'node', format: 'cjs', logLevel: 'silent' });
   const js = require(join(root, 'bundle.cjs'));
-  const names = Object.keys(js);
+  const names = Object.keys(js).filter(name => typeof js[name] === 'function');
   const lines = names.map(name => String(js[name]()));
   success(compile());
   write('main.rs', [
@@ -445,13 +473,12 @@ test('class features fail closed where they would differ from JavaScript', t => 
     ['class L extends Array<number> { constructor() { super(2); } }\nexport function f(): number { return new L().length; }', /super\(...\) of a class extending Array with arguments is unsupported/u],
     ['class L extends Array<number> {}\nclass M extends L {}\nexport function f(): number { return new M().length; }', /extending a class that extends Array is unsupported/u],
     ['class L extends Array<number> {}\nfunction total(xs: number[]): number { return xs.length; }\nexport function f(): number { return total(new L()); }', /expected array<f64>, got class<L>/u],
-    ['class P { n = 0; }\nclass R { static a = new P(); static b: P[] = [R.a, new P()]; }\nexport function f(): number { return R.a.n + (R.b[0]?.n ?? 0); }', /shared by two values/u],
+    ['class P { next: P | undefined = undefined; static root: P | undefined; static { const p = new P(); p.next = p; P.root = p; } }\nexport function f(): boolean { return P.root?.next === P.root; }', /reaches itself/u],
     ['class A { m<T>(x: T): T { return x; } }\nclass B extends A { override m<T>(x: T): T { return x; } }\nexport function f(): number { return new B().m(1); }', /a generic method cannot override a method/u],
     ['class Base { k = 1; }\nclass G<T> extends Base { constructor(readonly v: T) { super(); } }\nfunction make<T>(v: T): G<T> { return new G(v); }\nexport function f(): number { return make(1).k; }', /must be instantiated with concrete types outside generic code/u],
     ['class A { n = 0; set v(x: number) { this.n = x; } }\nclass B extends A { y(): number { return super.v; } }\nexport function f(): number { return new B().y(); }', /the base class defines no getter v/u],
     ['class A { m(): number { return 1; } }\nclass B extends A { y(): number { const g = super.m; return g(); } }\nexport function f(): number { return new B().y(); }', /a method cannot be used as a value/u],
     ['let counter = 0;\nclass A { static n = 0; static { counter++; A.n = counter; } }\nexport function f(): number { return A.n; }', /a static initialization block may only use its class/u],
-    ['class A { static #n = 0; static { A.#n = 2; } static get(): number { return A.#n; } }\nexport function f(): number { return A.get(); }', /#private static field of a class with a static block/u],
     ['export function f(): number { const C = class { x = 1; }; return new C().x; }', /class expressions are unsupported/u],
     ['let C = class { x = 1; };\nexport function f(): number { C = class { x = 2; }; return new C().x; }', /unsupported module state type/u],
     ['class C { static #v = 1; static get n(): number { return C.#v; } static set n(x: number) { C.#v = x; } }\nexport function f(): number { C.n += 2; return C.n; }', /compound assignment through an accessor is unsupported/u],

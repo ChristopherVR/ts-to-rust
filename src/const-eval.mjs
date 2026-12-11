@@ -65,6 +65,32 @@ const LOADER = `
 `;
 
 // Evaluates the modules reachable from `source` (all in `modules`) once, on first use.
+// The reader of a class's `static #x` the compiler asks for (`C.#x` cannot be named outside the
+// class): each class with private static fields gains a static method `__tsr_private`, taking a
+// field's name (`'#x'`) and returning its value, used only by this evaluator.
+export const PRIVATE_STATIC_READER = '__tsr_private';
+function privateStaticReaders(context) {
+  const f = context.factory;
+  const visit = node => {
+    node = ts.visitEachChild(node, visit, context);
+    if (!ts.isClassDeclaration(node) && !ts.isClassExpression(node)) return node;
+    const fields = node.members.filter(member => ts.isPropertyDeclaration(member) && ts.isPrivateIdentifier(member.name)
+      && member.modifiers?.some(modifier => modifier.kind === ts.SyntaxKind.StaticKeyword));
+    if (!fields.length) return node;
+    const name = f.createIdentifier('__tsr_field');
+    const cases = fields.map(field => f.createCaseClause(f.createStringLiteral(field.name.text),
+      [f.createReturnStatement(f.createPropertyAccessExpression(f.createThis(), f.createPrivateIdentifier(field.name.text)))]));
+    const reader = f.createMethodDeclaration([f.createModifier(ts.SyntaxKind.StaticKeyword)], undefined, PRIVATE_STATIC_READER,
+      undefined, undefined, [f.createParameterDeclaration(undefined, undefined, name)], undefined,
+      f.createBlock([f.createSwitchStatement(name, f.createCaseBlock(cases))], true));
+    const members = [...node.members, reader];
+    return ts.isClassDeclaration(node)
+      ? f.updateClassDeclaration(node, node.modifiers, node.name, node.typeParameters, node.heritageClauses, members)
+      : f.updateClassExpression(node, node.modifiers, node.name, node.typeParameters, node.heritageClauses, members);
+  };
+  return file => ts.visitNode(file, visit);
+}
+
 export function createModuleEvaluator(program, checker, source, modules) {
   let loaded;
   function loadAll() {
@@ -79,6 +105,7 @@ export function createModuleEvaluator(program, checker, source, modules) {
         compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022, esModuleInterop: false,
           importsNotUsedAsValues: undefined, verbatimModuleSyntax: false, isolatedModules: false, sourceMap: false },
         reportDiagnostics: false,
+        transformers: { before: [privateStaticReaders] },
       }).outputText;
       links[file] = Object.create(null);
       for (const statement of module.statements) {
