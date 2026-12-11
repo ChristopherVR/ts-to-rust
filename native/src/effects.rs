@@ -294,15 +294,17 @@ impl<'a> Effects<'a> {
                         self.statements(no);
                     }
                 }
-                Stmt::While { test, body } => {
+                Stmt::While { test, body, .. } => {
                     self.expression(test);
                     self.statements(body);
                 }
+                Stmt::Labeled { body, .. } => self.statements(body),
                 Stmt::For {
                     init,
                     test,
                     update,
                     body,
+                    ..
                 } => {
                     self.statements(init);
                     if let Some(test) = test {
@@ -335,7 +337,12 @@ impl<'a> Effects<'a> {
                     self.expression(input);
                     self.callback(callback);
                 }
-                Stmt::Break | Stmt::Continue | Stmt::Declare { .. } | Stmt::Unreachable => {}
+                Stmt::Break
+                | Stmt::Continue
+                | Stmt::BreakTo { .. }
+                | Stmt::ContinueTo { .. }
+                | Stmt::Declare { .. }
+                | Stmt::Unreachable => {}
                 Stmt::Yield { value } => {
                     self.fatal = true;
                     self.throws = true;

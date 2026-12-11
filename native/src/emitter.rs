@@ -196,6 +196,9 @@ pub(crate) struct Emitter<'m> {
     frames: RefCell<Vec<errors::Frame>>,
     /// Numbers for `try` statements and loop names.
     try_labels: std::cell::Cell<usize>,
+    /// The labelled jumps (`break label`, `continue label`) leaving each `try` statement with
+    /// a `finally` block, by its number: replayed after the `finally` block.
+    labeled_jumps: RefCell<HashMap<usize, Vec<(String, bool)>>>,
     /// Catch bindings in scope, by emitted name.
     caught: RefCell<HashSet<String>>,
     /// Closure environments (see `classes::Environments`).
@@ -382,6 +385,7 @@ impl<'m> Emitter<'m> {
             catches: failing.catches,
             frames: RefCell::default(),
             try_labels: std::cell::Cell::new(0),
+            labeled_jumps: RefCell::default(),
             caught: RefCell::default(),
             environments: classes::Environments::default(),
             promises: promise_state,
@@ -1774,6 +1778,7 @@ impl<'m> Emitter<'m> {
                     callback.result,
                     depth,
                     Some(label),
+                    &[],
                 )?;
             }
             Stmt::ForEach { input, callback } => {
@@ -1814,13 +1819,13 @@ impl<'m> Emitter<'m> {
                 }
                 self.line(depth, "}");
             }
-            Stmt::While { test, body } => {
+            Stmt::While { test, body, labels } => {
                 let condition = self
                     .expression(test, scope)?
                     .expect(Scalar::Bool, "while condition")?;
                 let header = self.output.borrow().len();
                 self.line(depth, &format!("while {condition} {{"));
-                self.loop_body(header, depth, || {
+                self.loop_body(header, depth, Loop::Plain, labels, || {
                     self.block(body, scope, result, depth, Loop::Plain)
                 })?;
                 self.line(depth, "}");
@@ -1830,7 +1835,20 @@ impl<'m> Emitter<'m> {
                 test,
                 update,
                 body,
-            } => self.for_loop(init, test.as_ref(), update, body, scope, result, depth)?,
+                labels,
+            } => self.for_loop(
+                init,
+                test.as_ref(),
+                update,
+                body,
+                labels,
+                scope,
+                result,
+                depth,
+            )?,
+            Stmt::Labeled { label, body } => {
+                self.labeled_block(label, body, scope, result, depth, in_loop)?;
+            }
             Stmt::DictSet { name, key, value } => {
                 let Some(binding) = scope.get(name) else {
                     return invalid(format!("unknown dictionary local {name:?}"));
@@ -1883,6 +1901,7 @@ impl<'m> Emitter<'m> {
                 mutable,
                 input,
                 body,
+                labels,
             } => {
                 let (element, items) = match self.expression_type(input, scope)? {
                     Scalar::Bytes => (
@@ -1939,7 +1958,7 @@ impl<'m> Emitter<'m> {
                     let name = self.emitted_name(name, scope).to_owned();
                     let header = self.output.borrow().len();
                     self.line(depth, &format!("for {qualifier}{name} in {items} {{"));
-                    self.loop_body(header, depth, || {
+                    self.loop_body(header, depth, Loop::Plain, labels, || {
                         self.block(body, scope, result, depth, Loop::Plain)
                     })?;
                     self.line(depth, "}");
@@ -1953,6 +1972,7 @@ impl<'m> Emitter<'m> {
                 value,
                 input,
                 body,
+                labels,
             } => self.map_loop(
                 input,
                 key.as_ref(),
@@ -1962,6 +1982,7 @@ impl<'m> Emitter<'m> {
                 result,
                 depth,
                 None,
+                labels,
             )?,
             Stmt::Throw { name, message } => {
                 let error = self.thrown(name, message, scope)?;
@@ -2255,6 +2276,14 @@ impl<'m> Emitter<'m> {
                 );
             }
             Stmt::Unreachable => self.line(depth, UNREACHABLE),
+            Stmt::BreakTo { label } => {
+                let statement = self.labeled_jump(label, true)?;
+                self.line(depth, &statement);
+            }
+            Stmt::ContinueTo { label } => {
+                let statement = self.labeled_jump(label, false)?;
+                self.line(depth, &statement);
+            }
             Stmt::Break | Stmt::Continue => {
                 let is_break = matches!(node, Stmt::Break);
                 let statement = match self.loop_jump(is_break) {
@@ -2276,10 +2305,12 @@ impl<'m> Emitter<'m> {
         test: Option<&Expr>,
         update: &[Stmt],
         body: &[Stmt],
+        labels: &[String],
         scope: &mut Scopes,
         result: Scalar,
         depth: usize,
     ) -> Result<()> {
+        let targeted = |is_break: bool| labels.iter().any(|label| jumps_to(body, label, is_break));
         if init
             .iter()
             .any(|statement| !matches!(statement, Stmt::Let { .. } | Stmt::Assign { .. }))
@@ -2308,23 +2339,23 @@ impl<'m> Emitter<'m> {
             } else {
                 "loop {".to_owned()
             };
-            if update.is_empty() || !continues(body) {
+            if update.is_empty() || !(continues(body) || targeted(false)) {
                 let start = self.output.borrow().len();
                 self.line(depth + 1, &header);
-                self.loop_body(start, depth + 1, || {
+                self.loop_body(start, depth + 1, Loop::Plain, labels, || {
                     self.block(body, scope, result, depth + 1, Loop::Plain)
                 })?;
             } else {
                 let label = self.loop_labels.get();
                 self.loop_labels.set(label + 1);
-                let outer = if breaks(body) {
+                let outer = if breaks(body) || targeted(true) {
                     format!("'__tsr_for_{label}: ")
                 } else {
                     String::new()
                 };
                 self.line(depth + 1, &format!("{outer}{header}"));
                 self.line(depth + 2, &format!("'__tsr_next_{label}: {{"));
-                self.loop_body(0, 0, || {
+                self.loop_body(0, 0, Loop::Labeled(label), labels, || {
                     self.block(body, scope, result, depth + 2, Loop::Labeled(label))
                 })?;
                 self.line(depth + 2, "}");
@@ -2352,6 +2383,7 @@ impl<'m> Emitter<'m> {
         result: Scalar,
         depth: usize,
         callback: Option<usize>,
+        labels: &[String],
     ) -> Result<()> {
         let ty = self.expression_type(input, scope)?;
         let Some(key_ty) = ty.map_key() else {
@@ -2410,7 +2442,7 @@ impl<'m> Emitter<'m> {
             let start = self.output.borrow().len();
             self.line(depth, &header);
             match callback {
-                None => self.loop_body(start, depth, || {
+                None => self.loop_body(start, depth, Loop::Plain, labels, || {
                     self.statements(body, scope, result, depth + 1, Loop::Plain)
                 })?,
                 Some(label) => {
@@ -8098,9 +8130,10 @@ fn pushes(body: &[Stmt], name: &str) -> bool {
         Stmt::If { yes, no, .. } => {
             pushes(yes, name) || no.as_deref().is_some_and(|no| pushes(no, name))
         }
-        Stmt::While { body, .. } | Stmt::ForOf { body, .. } | Stmt::ForOfMap { body, .. } => {
-            pushes(body, name)
-        }
+        Stmt::While { body, .. }
+        | Stmt::ForOf { body, .. }
+        | Stmt::ForOfMap { body, .. }
+        | Stmt::Labeled { body, .. } => pushes(body, name),
         Stmt::For {
             init, update, body, ..
         } => pushes(init, name) || pushes(update, name) || pushes(body, name),
@@ -8460,6 +8493,7 @@ fn loop_control(body: &[Stmt], target: fn(&Stmt) -> bool) -> bool {
                     .as_deref()
                     .is_some_and(|finally| loop_control(finally, target))
         }
+        Stmt::Labeled { body, .. } => loop_control(body, target),
         other => target(other),
     })
 }
@@ -8478,6 +8512,42 @@ fn plain_update(statement: &Stmt) -> bool {
 
 fn continues(body: &[Stmt]) -> bool {
     loop_control(body, |statement| matches!(statement, Stmt::Continue))
+}
+
+/// Whether `body` holds `break label` (or `continue label`) at any depth, nested loops and
+/// labelled blocks included.
+fn jumps_to(body: &[Stmt], label: &str, is_break: bool) -> bool {
+    body.iter().any(|statement| match statement {
+        Stmt::BreakTo { label: target } => is_break && target == label,
+        Stmt::ContinueTo { label: target } => !is_break && target == label,
+        Stmt::If { yes, no, .. } => {
+            jumps_to(yes, label, is_break)
+                || no
+                    .as_deref()
+                    .is_some_and(|no| jumps_to(no, label, is_break))
+        }
+        Stmt::Try {
+            body,
+            handler,
+            finally,
+        } => {
+            jumps_to(body, label, is_break)
+                || handler
+                    .as_ref()
+                    .is_some_and(|handler| jumps_to(&handler.body, label, is_break))
+                || finally
+                    .as_deref()
+                    .is_some_and(|finally| jumps_to(finally, label, is_break))
+        }
+        Stmt::While { body, .. }
+        | Stmt::ForOf { body, .. }
+        | Stmt::ForOfMap { body, .. }
+        | Stmt::Labeled { body, .. } => jumps_to(body, label, is_break),
+        Stmt::For { init, body, .. } => {
+            jumps_to(init, label, is_break) || jumps_to(body, label, is_break)
+        }
+        _ => false,
+    })
 }
 
 fn breaks(body: &[Stmt]) -> bool {

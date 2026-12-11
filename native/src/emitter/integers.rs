@@ -465,7 +465,7 @@ impl<'a> Collected<'a> {
                     self.statements(no);
                 }
             }
-            Stmt::While { test, body } => {
+            Stmt::While { test, body, .. } => {
                 self.expression(test);
                 self.statements(body);
             }
@@ -474,6 +474,7 @@ impl<'a> Collected<'a> {
                 test,
                 update,
                 body,
+                ..
             } => {
                 self.statements(init);
                 if let Some(test) = test {
@@ -504,6 +505,7 @@ impl<'a> Collected<'a> {
                 value,
                 input,
                 body,
+                ..
             } => {
                 for name in [key, value].into_iter().flatten() {
                     self.bind(name, false);
@@ -529,7 +531,12 @@ impl<'a> Collected<'a> {
                 }
             }
             Stmt::Return { value } | Stmt::Expr { value } => self.expression(value),
-            Stmt::Break | Stmt::Continue | Stmt::Unreachable => {}
+            Stmt::Labeled { body, .. } => self.statements(body),
+            Stmt::Break
+            | Stmt::Continue
+            | Stmt::BreakTo { .. }
+            | Stmt::ContinueTo { .. }
+            | Stmt::Unreachable => {}
             other => {
                 self.opaque
                     .extend(crate::effects::assigned_names(std::slice::from_ref(other)));

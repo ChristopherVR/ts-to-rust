@@ -24700,7 +24700,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       if (body.length === 1 && typescript_default.isBlock(body[0])) body = [...body[0].statements];
       const last = body.at(-1);
       if (last && typescript_default.isBreakStatement(last) && !last.label) body = body.slice(0, -1);
-      else if (index !== clauses.length - 1 && !(last && (typescript_default.isReturnStatement(last) || typescript_default.isThrowStatement(last) || typescript_default.isContinueStatement(last)))) {
+      else if (index !== clauses.length - 1 && !(last && (typescript_default.isReturnStatement(last) || typescript_default.isThrowStatement(last) || typescript_default.isContinueStatement(last) || typescript_default.isBreakStatement(last)))) {
         fail2(clause, "switch fall-through into another case is unsupported");
       }
       if (!typescript_default.isDefaultClause(clause)) groups.push({ tests, body });
@@ -24790,6 +24790,33 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     }
     return { type: "caught", ir: { kind: "caughtvalue", name: local.name }, caught: local };
   }
+  const LOOP_KINDS = /* @__PURE__ */ new Set(["while", "for", "forof", "forofmap"]);
+  function labeledIr(node, locals, result, inLoop) {
+    const labels = [];
+    let inner = node;
+    while (typescript_default.isLabeledStatement(inner)) {
+      labels.push(inner.label.text);
+      inner = inner.statement;
+    }
+    const lowered = typescript_default.isBlock(inner) ? lowerList(inner.statements, new Map(locals), result, inLoop) : statementsIr(inner, locals, result, inLoop);
+    if (!typescript_default.isIterationStatement(inner, false)) {
+      return labels.reduceRight((body, label) => [{ kind: "labeled", label, body }], lowered);
+    }
+    const find = (list) => {
+      for (const item of list) {
+        if (LOOP_KINDS.has(item.kind)) return item;
+        if (item.kind === "try") {
+          const found = find(item.body);
+          if (found) return found;
+        }
+      }
+      return void 0;
+    };
+    const loop = find(lowered);
+    if (!loop) fail2(node, "this labelled loop is unsupported");
+    loop.labels = [...loop.labels ?? [], ...labels];
+    return lowered;
+  }
   const usedEarlier = /* @__PURE__ */ new Map();
   const movedAfter = /* @__PURE__ */ new Map();
   function hoistDeclarations(statements) {
@@ -24843,7 +24870,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       const ir2 = window ? openWindow(window, locals) : statementsIr(statement, locals, result, inLoop);
       if (window) windows.push(window);
       lowered.push(...ir2);
-      const exits = ir2.some((item) => ["return", "throw", "throwobject", "rethrow", "break", "continue"].includes(item.kind));
+      const exits = ir2.some((item) => ["return", "throw", "throwobject", "rethrow", "break", "continue", "breakto", "continueto"].includes(item.kind));
       if (exits) break;
       for (const open of windows.filter((item) => item.last === index)) lowered.push(closeWindow(open, locals));
     }
@@ -25264,6 +25291,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       }
       const test = condition(node.expression, locals);
       if (test.type !== "bool") fail2(node.expression, "while requires a boolean condition");
+      if (constantOf(test.ir) === true) return [{ kind: "for", init: [], update: [], body: block(node.statement, true) }];
       return [{ kind: "while", test: test.ir, body: block(node.statement, true) }];
     }
     if (typescript_default.isSwitchStatement(node)) return switchIr(node, locals, result, inLoop);
@@ -25290,6 +25318,10 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       if (message.type !== "text") fail2(args[0], "error message must be a string");
       return [{ kind: "throw", name: thrown.expression.text, message: message.ir }];
     }
+    if ((typescript_default.isBreakStatement(node) || typescript_default.isContinueStatement(node)) && node.label) {
+      return [{ kind: typescript_default.isBreakStatement(node) ? "breakto" : "continueto", label: node.label.text }];
+    }
+    if (typescript_default.isLabeledStatement(node)) return labeledIr(node, locals, result, inLoop);
     if (typescript_default.isBreakStatement(node) || typescript_default.isContinueStatement(node)) {
       const target = typescript_default.isBreakStatement(node) ? inLoop === true : inLoop === true || inLoop === "switch-in-loop";
       if (!target || node.label) fail2(node, "only unlabelled break/continue inside a supported loop are allowed");

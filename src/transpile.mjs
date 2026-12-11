@@ -8984,7 +8984,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       const last = body.at(-1);
       if (last && ts.isBreakStatement(last) && !last.label) body = body.slice(0, -1);
       else if (index !== clauses.length - 1 && !(last && (ts.isReturnStatement(last) || ts.isThrowStatement(last)
-          || ts.isContinueStatement(last)))) {
+          || ts.isContinueStatement(last) || ts.isBreakStatement(last)))) {
         fail(clause, 'switch fall-through into another case is unsupported');
       }
       if (!ts.isDefaultClause(clause)) groups.push({ tests, body });
@@ -9090,6 +9090,40 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     return { type: 'caught', ir: { kind: 'caughtvalue', name: local.name }, caught: local };
   }
 
+  // `label: statement`. A loop carries its labels (`break label` leaves it, `continue label`
+  // starts its next iteration, from any depth of nested loops); any other statement becomes a
+  // labelled block that `break label` leaves.
+  const LOOP_KINDS = new Set(['while', 'for', 'forof', 'forofmap']);
+  function labeledIr(node, locals, result, inLoop) {
+    const labels = [];
+    let inner = node;
+    while (ts.isLabeledStatement(inner)) {
+      labels.push(inner.label.text);
+      inner = inner.statement;
+    }
+    const lowered = ts.isBlock(inner) ? lowerList(inner.statements, new Map(locals), result, inLoop)
+      : statementsIr(inner, locals, result, inLoop);
+    if (!ts.isIterationStatement(inner, false)) {
+      return labels.reduceRight((body, label) => [{ kind: 'labeled', label, body }], lowered);
+    }
+    // The loop is the lowered statement list's loop, or the loop inside the `try` statement
+    // that closes an iterator (see generators.forOf).
+    const find = list => {
+      for (const item of list) {
+        if (LOOP_KINDS.has(item.kind)) return item;
+        if (item.kind === 'try') {
+          const found = find(item.body);
+          if (found) return found;
+        }
+      }
+      return undefined;
+    };
+    const loop = find(lowered);
+    if (!loop) fail(node, 'this labelled loop is unsupported');
+    loop.labels = [...(loop.labels ?? []), ...labels];
+    return lowered;
+  }
+
   // Lower a statement list, stopping after a statement that always leaves it: what follows
   // is unreachable (a decided typeof test can make it so) and may be mistyped for this instance.
   // A nested function declaration used before it is declared only inside earlier function
@@ -9155,7 +9189,8 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       const ir = window ? openWindow(window, locals) : statementsIr(statement, locals, result, inLoop);
       if (window) windows.push(window);
       lowered.push(...ir);
-      const exits = ir.some(item => ['return', 'throw', 'throwobject', 'rethrow', 'break', 'continue'].includes(item.kind));
+      const exits = ir.some(item => ['return', 'throw', 'throwobject', 'rethrow', 'break', 'continue', 'breakto', 'continueto']
+        .includes(item.kind));
       if (exits) break;
       for (const open of windows.filter(item => item.last === index)) lowered.push(closeWindow(open, locals));
     }
@@ -9612,6 +9647,8 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       }
       const test = condition(node.expression, locals);
       if (test.type !== 'bool') fail(node.expression, 'while requires a boolean condition');
+      // `while (true)` is `for (;;)`: a loop that only a jump leaves.
+      if (constantOf(test.ir) === true) return [{ kind: 'for', init: [], update: [], body: block(node.statement, true) }];
       return [{ kind: 'while', test: test.ir, body: block(node.statement, true) }];
     }
     if (ts.isSwitchStatement(node)) return switchIr(node, locals, result, inLoop);
@@ -9641,6 +9678,11 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       if (message.type !== 'text') fail(args[0], 'error message must be a string');
       return [{ kind: 'throw', name: thrown.expression.text, message: message.ir }];
     }
+    if ((ts.isBreakStatement(node) || ts.isContinueStatement(node)) && node.label) {
+      // The checker resolved the label to an enclosing statement of this function.
+      return [{ kind: ts.isBreakStatement(node) ? 'breakto' : 'continueto', label: node.label.text }];
+    }
+    if (ts.isLabeledStatement(node)) return labeledIr(node, locals, result, inLoop);
     if (ts.isBreakStatement(node) || ts.isContinueStatement(node)) {
       // Inside a switch, `break` targets the switch: only a case's final `break` is lowered.
       const target = ts.isBreakStatement(node) ? inLoop === true : inLoop === true || inLoop === 'switch-in-loop';

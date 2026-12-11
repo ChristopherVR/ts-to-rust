@@ -7,14 +7,21 @@
 //! returned value waits in `__tsr_return_N`), the `finally` block runs, and the completion is
 //! replayed after it, unless the `finally` block itself leaves, which overrides it.
 
-use super::{Emitter, Local, Loop, Result, Scopes, breaks, invalid};
+use super::{Emitter, Local, Loop, Result, Scopes, breaks, invalid, jumps_to};
 use crate::ir::{Catch, CaughtPart, Expr, Scalar, Stmt};
 
 /// What an enclosing construct does with control leaving the statement being emitted.
 pub(super) enum Frame {
-    /// A loop body: `break` and `continue` target it. When they cross a `try` block to reach
-    /// it, the loop is named `'__tsr_loop_{id}`.
-    Loop(usize),
+    /// A loop body: `break` and `continue` target it. When they cross a `try` block or a
+    /// labelled block to reach it, or name one of its `labels`, the loop is named
+    /// `'__tsr_loop_{id}` (or by its `kind`'s own labels).
+    Loop {
+        id: usize,
+        kind: Loop,
+        labels: Vec<String>,
+    },
+    /// A labelled statement that is not a loop: `break label` leaves the Rust block `rust`.
+    Block { label: String, rust: String },
     /// A callback body: `return` ends the current call.
     Callback,
     /// A `try` block, or a `catch` clause followed by `finally`: the Rust block `label`.
@@ -35,6 +42,10 @@ const ERROR: u8 = 1;
 const RETURN: u8 = 2;
 const BREAK: u8 = 4;
 const CONTINUE: u8 = 8;
+/// A `break label` or `continue label` left the block; its codes are in `labeled_jumps`.
+const LABELED: u8 = 16;
+/// The completion code of the first labelled jump out of a `try` block followed by `finally`.
+const FIRST_LABELED: usize = 4;
 
 /// Where `break` or `continue` goes.
 pub(super) enum Jump {
@@ -179,12 +190,85 @@ impl Emitter<'_> {
                         region.label
                     ));
                 }
-                Frame::Region(_) => crossed = true,
-                Frame::Loop(id) => return Jump::Loop(crossed.then_some(*id)),
+                Frame::Region(_) | Frame::Block { .. } => crossed = true,
+                Frame::Loop { id, .. } => return Jump::Loop(crossed.then_some(*id)),
                 Frame::Callback => break,
             }
         }
         Jump::Loop(None)
+    }
+
+    /// `break label` (or `continue label`) from here: straight to the labelled loop or block,
+    /// or, out of a `try` block followed by `finally`, a completion code replayed after it.
+    pub(super) fn labeled_jump(&self, label: &str, is_break: bool) -> Result<String> {
+        for frame in self.frames.borrow_mut().iter_mut().rev() {
+            match frame {
+                Frame::Region(region) if region.completions => {
+                    region.used |= LABELED;
+                    let mut jumps = self.labeled_jumps.borrow_mut();
+                    let list = jumps.entry(region.id).or_default();
+                    let jump = (label.to_owned(), is_break);
+                    let index = list
+                        .iter()
+                        .position(|item| *item == jump)
+                        .unwrap_or_else(|| {
+                            list.push(jump);
+                            list.len() - 1
+                        });
+                    return Ok(format!(
+                        "break {} ::core::result::Result::Ok({});",
+                        region.label,
+                        FIRST_LABELED + index
+                    ));
+                }
+                Frame::Block { label: name, rust } if name == label => {
+                    if !is_break {
+                        return invalid(format!(
+                            "continue {label} names a statement that is not a loop"
+                        ));
+                    }
+                    return Ok(format!("break {rust};"));
+                }
+                Frame::Loop { id, kind, labels } if labels.iter().any(|name| name == label) => {
+                    return loop_statement(*kind, is_break, Some(*id));
+                }
+                Frame::Callback => break,
+                _ => {}
+            }
+        }
+        invalid(format!("unknown label {label:?}"))
+    }
+
+    /// Emits the statement `label: { body }` that is not a loop: a Rust labelled block, named
+    /// only when a `break label` leaves it.
+    pub(super) fn labeled_block(
+        &self,
+        label: &str,
+        body: &[Stmt],
+        scope: &mut Scopes,
+        result: Scalar,
+        depth: usize,
+        in_loop: Loop,
+    ) -> Result<()> {
+        let rust = format!("'__tsr_block_{}", self.next_label());
+        let header = self.output.borrow().len();
+        self.line(depth, "{");
+        self.frames.borrow_mut().push(Frame::Block {
+            label: label.to_owned(),
+            rust: rust.clone(),
+        });
+        scope.enter();
+        let outcome = self.statements(body, scope, result, depth + 1, in_loop);
+        scope.exit();
+        self.frames.borrow_mut().pop();
+        outcome?;
+        self.line(depth, "}");
+        if self.output.borrow()[header..].contains(&format!("{rust};")) {
+            self.output
+                .borrow_mut()
+                .insert_str(header + 4 * depth, &format!("{rust}: "));
+        }
+        Ok(())
     }
 
     /// Emits a loop body with `emit`, naming the loop whose header line starts at `header`
@@ -193,19 +277,35 @@ impl Emitter<'_> {
         &self,
         header: usize,
         depth: usize,
+        kind: Loop,
+        labels: &[String],
         emit: impl FnOnce() -> Result<()>,
     ) -> Result<()> {
         let id = self.next_label();
-        self.frames.borrow_mut().push(Frame::Loop(id));
+        self.frames.borrow_mut().push(Frame::Loop {
+            id,
+            kind,
+            labels: labels.to_vec(),
+        });
         let outcome = emit();
         self.frames.borrow_mut().pop();
         outcome?;
         let label = format!("'__tsr_loop_{id}");
         let named = self.output.borrow()[header..].contains(&format!("{label};"));
         if named {
+            // After an attribute on the loop (`#[allow(..)] loop {`).
+            let start = header + 4 * depth;
+            let at = {
+                let output = self.output.borrow();
+                let line = &output[start..];
+                match line.strip_prefix("#[").and_then(|rest| rest.find("] ")) {
+                    Some(end) if line.starts_with("#[") => start + 2 + end + 2,
+                    _ => start,
+                }
+            };
             self.output
                 .borrow_mut()
-                .insert_str(header + 4 * depth, &format!("{label}: "));
+                .insert_str(at, &format!("{label}: "));
         }
         Ok(())
     }
@@ -250,6 +350,8 @@ impl Emitter<'_> {
             | Stmt::Rethrow { .. }
             | Stmt::Break
             | Stmt::Continue
+            | Stmt::BreakTo { .. }
+            | Stmt::ContinueTo { .. }
             | Stmt::Unreachable
             | Stmt::Expr {
                 value: Expr::Diverge { .. },
@@ -259,8 +361,12 @@ impl Emitter<'_> {
             } => self.leaves(yes) && self.leaves(no),
             // `loop` without a `break` never ends.
             Stmt::For {
-                test: None, body, ..
-            } => !breaks(body),
+                test: None,
+                body,
+                labels,
+                ..
+            } => !breaks(body) && !labels.iter().any(|label| jumps_to(body, label, true)),
+            Stmt::Labeled { label, body } => self.leaves(body) && !jumps_to(body, label, true),
             Stmt::Try {
                 body,
                 handler,
@@ -465,6 +571,7 @@ impl Emitter<'_> {
         self.finally_block(finally, scope, result, depth, in_loop)?;
         if self.leaves(finally) {
             // The finally block's own completion overrides the recorded one.
+            self.labeled_jumps.borrow_mut().remove(&id);
             return Ok(());
         }
         let mut arms = Vec::new();
@@ -482,6 +589,20 @@ impl Emitter<'_> {
                     Jump::Loop(crossed) => loop_statement(in_loop, is_break, crossed)?,
                 };
                 arms.push((format!("::core::result::Result::Ok({code})"), jump));
+            }
+        }
+        if used & LABELED != 0 {
+            let jumps = self
+                .labeled_jumps
+                .borrow_mut()
+                .remove(&id)
+                .unwrap_or_default();
+            for (index, (label, is_break)) in jumps.iter().enumerate() {
+                let jump = self.labeled_jump(label, *is_break)?;
+                arms.push((
+                    format!("::core::result::Result::Ok({})", FIRST_LABELED + index),
+                    jump,
+                ));
             }
         }
         if used & ERROR != 0 {

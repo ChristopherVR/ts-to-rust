@@ -41,14 +41,15 @@ export function success({ status, stdout, stderr }) {
 // Each name is an exported `(): string` function. Results must match Node's exactly, and the
 // generated Rust must build warning-free under strict Clippy.
 // `modules` maps further file names to their source, for programs of several modules.
-export async function compareStrings(t, source, names, modules = {}) {
+export async function compareStrings(t, source, names, modules = {}, awaited = false) {
   const { root, run, write, compile } = workspace(t);
   write('entry.ts', source);
   for (const [path, text] of Object.entries(modules)) write(path, text);
   await build({ absWorkingDir: root, entryPoints: ['entry.ts'], outfile: 'bundle.cjs',
     bundle: true, platform: 'node', format: 'cjs', logLevel: 'silent' });
   const js = require(join(root, 'bundle.cjs'));
-  const expected = names.map(name => JSON.stringify(js[name]()));
+  const expected = [];
+  for (const name of names) expected.push(JSON.stringify(awaited ? await js[name]() : js[name]()));
   success(compile());
   write('main.rs', [
     '#[allow(dead_code, unused_imports)]',
@@ -65,6 +66,12 @@ export async function compareStrings(t, source, names, modules = {}) {
   const executable = join(root, process.platform === 'win32' ? 'main.exe' : 'main');
   success(run('clippy-driver', ['--edition=2024', '-Dwarnings', 'main.rs', '-o', executable]));
   assert.deepEqual(success(run(executable, [])).split(/\r?\n/u), expected);
+}
+
+// As `compareStrings`, where exports may also be async functions resolving to a string: Node
+// awaits each in turn; the compiled export runs the event loop until its promise settles.
+export function compareAwaited(t, source, names, modules = {}) {
+  return compareStrings(t, source, names, modules, true);
 }
 
 // Each case must fail to compile with the given message and leave earlier output in place.

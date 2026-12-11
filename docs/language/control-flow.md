@@ -6,7 +6,7 @@ title: Values and control flow
 
 ## Locals and statements
 
-- Local scalar constants and mutable bindings, assignment, standalone prefix and postfix numeric increments and decrements, conditional branches, `while` loops, `do...while` (also with an assignment in the condition), C-style `for` loops, unlabelled `break`/`continue`, explicit returns, scalar operators, and calls to the module's functions.
+- Local scalar constants and mutable bindings, assignment, standalone prefix and postfix numeric increments and decrements, conditional branches, `while` loops, `do...while` (also with an assignment in the condition), C-style `for` loops, `break`/`continue`, explicit returns, scalar operators, and calls to the module's functions.
 - An increment or decrement must update a mutable numeric local and cannot supply a value to another expression (class fields are the exception: `object.n++` of a number field works as a value, see [Classes](classes.md)).
 - A `for` initializer declares locals or assigns existing ones, and its update is a comma list of such standalone updates; `continue` still runs the update, as in JavaScript.
 - Generated loops use labels only when the body needs them, so they build with warnings denied.
@@ -16,7 +16,18 @@ title: Values and control flow
 - Discriminated unions (told apart by a string, number or boolean literal property, such as `ok: true` / `ok: false`) and `switch` statements (without fall-through), including `switch` over an optional number; a discriminant other than a local or field read is evaluated once, before the cases.
 - `for (const key in dict)` visits the keys present when the loop starts, in JavaScript's order, skipping a key deleted before the loop reaches it. `index in list` of an array-like class tests its index storage.
 
-Labelled loop control (`break label`, `continue label`) is not supported.
+## Labels
+
+Labelled statements work as in JavaScript:
+
+- `break label` leaves the labelled loop from any depth of nested loops; `continue label` starts the labelled loop's next iteration (a `for` loop's update runs first; a `do...while` loop tests its condition). Every loop kind takes labels: `while`, `do...while`, `for`, `for...of` over arrays, strings, typed arrays, `Map`s, `Set`s and iterators, and `for...in`.
+- A labelled statement that is not a loop (`check: { ... }`, `found: if (...) { ... }`, a labelled `switch`) is a Rust labelled block: `break label` leaves it.
+- A statement may carry several labels (`a: b: for (...)`).
+- A labelled jump out of a `try` block runs its `finally` block first, as does an unlabelled one; a `finally` block that itself leaves overrides the jump.
+- `switch` cases may end in `break label` or `continue label` as well as in an unlabelled `break`.
+- `while (true)` is an endless Rust `loop` that only a jump leaves.
+
+The checker rejects a jump to a label that does not enclose it (and one that crosses a function boundary), so labelled loop control has no failure cases of its own.
 
 ## Conditions and truthiness
 

@@ -53,7 +53,6 @@ Unsupported TypeScript fails at conversion; an unsupported type names the part t
 
 - `WeakMap`/`WeakSet`.
 - Async generators and `for await`; `Promise.allSettled`; `process.nextTick`.
-- Labelled loop control.
 - Module namespace objects as values, namespace re-exports, `import()` of a computed specifier or with its promise used other than by `await`, `import.meta`, other top-level `await`, anonymous default-exported classes, and cycles of modules that read each other while loading.
 - Class decorators returning a class not written in the decorator, decorators on classes in functions, mixins applied other than in an `extends` clause or a module-level `const` (inside functions, or as values), classes in functions used as values, capturing variables that change, or with static state, subclassing built-ins other than `Error` and `Array` (see [Classes](language/classes.md#decorators)).
 - `Date` local time and string conversions.

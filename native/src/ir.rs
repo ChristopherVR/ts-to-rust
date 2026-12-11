@@ -1712,6 +1712,9 @@ pub(crate) enum Stmt {
     While {
         test: Expr,
         body: Vec<Stmt>,
+        /// The labels naming the loop (`outer: while (..)`), for `break outer` / `continue outer`.
+        #[serde(default)]
+        labels: Vec<String>,
     },
     /// A C-style loop. `init` runs once in a new scope, `test` (when present) runs before each
     /// iteration, and `update` runs after the body and after every `continue`.
@@ -1720,6 +1723,8 @@ pub(crate) enum Stmt {
         test: Option<Expr>,
         update: Vec<Stmt>,
         body: Vec<Stmt>,
+        #[serde(default)]
+        labels: Vec<String>,
     },
     /// `dict[key] = value` on an owned local dictionary, as a statement.
     DictSet {
@@ -1747,6 +1752,8 @@ pub(crate) enum Stmt {
         value: Option<String>,
         input: Expr,
         body: Vec<Stmt>,
+        #[serde(default)]
+        labels: Vec<String>,
     },
     /// `for (const name of input)` over an array or byte view. The body cannot change `input`.
     ForOf {
@@ -1754,9 +1761,24 @@ pub(crate) enum Stmt {
         mutable: bool,
         input: Expr,
         body: Vec<Stmt>,
+        #[serde(default)]
+        labels: Vec<String>,
     },
     Break,
     Continue,
+    /// `break label`: leaves the labelled loop or statement `label`.
+    BreakTo {
+        label: String,
+    },
+    /// `continue label`: the next iteration of the labelled loop `label`.
+    ContinueTo {
+        label: String,
+    },
+    /// A labelled statement that is not a loop (`label: { .. }`): `break label` leaves it.
+    Labeled {
+        label: String,
+        body: Vec<Stmt>,
+    },
     /// `yield value` in a generator body, as a statement. Resumed by `return()`, the body
     /// returns from here.
     Yield {
