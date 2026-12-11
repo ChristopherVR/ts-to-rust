@@ -2255,11 +2255,81 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
     let value = lowerExpression(node, locals);
     // An optional dynamic value (an optional property) reads as the value, `undefined` when unset.
     if (value?.type === optionalOf(DYN)) value = { type: DYN, ir: dynamic.fromOptional(value.ir) };
+    // The elements of a dynamic array an array method reads.
+    if (value?.type === DYN && dynamic.snapshot(node, locals)) return { type: arrayOf(DYN), ir: { kind: 'dyn', op: 'snapshot', args: [value.ir] } };
     return value?.type === DYN ? dynamic.narrow(value, node) : value;
+  }
+
+  // `const items: T[] = new Array(n);` followed at once by a loop that writes every element in
+  // order (`for (let i = 0; i < n; i++) { ...; items[i] = value; }`, with nothing else using
+  // `items`, `i` or what `n` reads): no hole is ever seen, so the array starts empty and each
+  // write appends. Undefined for other uses of `new Array(n)`.
+  function filledArray(node) {
+    const isArray = callee => ts.isIdentifier(callee) && callee.text === 'Array' && builtin(callee);
+    if (!(ts.isNewExpression(node) || ts.isCallExpression(node)) || !isArray(node.expression) || node.arguments?.length !== 1
+        || ts.isSpreadElement(node.arguments[0])) return undefined;
+    const declaration = node.parent;
+    if (!ts.isVariableDeclaration(declaration) || declaration.initializer !== node || !ts.isIdentifier(declaration.name)) return undefined;
+    const statement = declaration.parent?.parent;
+    if (!statement || !ts.isVariableStatement(statement) || declaration.parent.declarations.length !== 1) return undefined;
+    const siblings = statement.parent?.statements;
+    const loop = siblings?.[siblings.indexOf(statement) + 1];
+    const items = checker.getSymbolAtLocation(declaration.name);
+    const length = stripParens(node.arguments[0]);
+    if (!loop || !ts.isForStatement(loop) || !loop.initializer || !ts.isVariableDeclarationList(loop.initializer)
+        || loop.initializer.declarations.length !== 1) return undefined;
+    const counter = loop.initializer.declarations[0];
+    if (!ts.isIdentifier(counter.name) || !counter.initializer || !ts.isNumericLiteral(counter.initializer)
+        || counter.initializer.text !== '0') return undefined;
+    const index = checker.getSymbolAtLocation(counter.name);
+    const isIndex = child => ts.isIdentifier(child) && checker.getSymbolAtLocation(child) === index;
+    const condition = loop.condition && stripParens(loop.condition);
+    if (!condition || !ts.isBinaryExpression(condition) || condition.operatorToken.kind !== K.LessThanToken || !isIndex(stripParens(condition.left))
+        || stripParens(condition.right).getText() !== length.getText()) return undefined;
+    const step = loop.incrementor && stripParens(loop.incrementor);
+    const steps = step && ((ts.isPostfixUnaryExpression(step) || ts.isPrefixUnaryExpression(step)) && step.operator === K.PlusPlusToken
+      && isIndex(stripParens(step.operand))
+      || ts.isBinaryExpression(step) && step.operatorToken.kind === K.PlusEqualsToken && isIndex(stripParens(step.left))
+        && ts.isNumericLiteral(step.right) && step.right.text === '1');
+    if (!steps || !ts.isBlock(loop.statement) || !loop.statement.statements.length) return undefined;
+    const last = loop.statement.statements.at(-1);
+    const write = ts.isExpressionStatement(last) && stripParens(last.expression);
+    if (!write || !ts.isBinaryExpression(write) || write.operatorToken.kind !== K.EqualsToken || !ts.isElementAccessExpression(write.left)
+        || !ts.isIdentifier(write.left.expression) || checker.getSymbolAtLocation(write.left.expression) !== items
+        || !isIndex(stripParens(write.left.argumentExpression))) return undefined;
+    // The length is a name, or the `length` of a name, that nothing in the loop can change.
+    const root = ts.isPropertyAccessExpression(length) && length.name.text === 'length' ? stripParens(length.expression) : length;
+    if (!ts.isIdentifier(root) && !ts.isNumericLiteral(root)) return undefined;
+    const rootSymbol = ts.isIdentifier(root) ? checker.getSymbolAtLocation(root) : undefined;
+    if (ts.isIdentifier(root) && !rootSymbol) return undefined;
+    let plain = true;
+    (function scan(child) {
+      if (ts.isBreakStatement(child) || ts.isContinueStatement(child) || ts.isLabeledStatement(child)
+          || ts.isFunctionLike(child) || ts.isYieldExpression(child) || ts.isAwaitExpression(child)) plain = false;
+      if (ts.isIdentifier(child)) {
+        const symbol = checker.getSymbolAtLocation(child);
+        if (symbol === items && child !== write.left.expression) plain = false;
+        const parent = child.parent;
+        if (symbol === index && (ts.isBinaryExpression(parent) && parent.left === child && ts.isAssignmentOperator(parent.operatorToken.kind)
+            || (ts.isPrefixUnaryExpression(parent) || ts.isPostfixUnaryExpression(parent))
+              && (parent.operator === K.PlusPlusToken || parent.operator === K.MinusMinusToken))) plain = false;
+        // The length's array may only be read by index or `length` in the loop.
+        if (rootSymbol && symbol === rootSymbol && root !== length && !(ts.isElementAccessExpression(child.parent) && child.parent.expression === child
+            && !ts.isBinaryExpression(child.parent.parent)) && !(ts.isPropertyAccessExpression(child.parent) && child.parent.name.text === 'length')) plain = false;
+        if (rootSymbol && symbol === rootSymbol && root === length) plain = false;
+      }
+      ts.forEachChild(child, scan);
+    })(loop.statement);
+    if (!plain) return undefined;
+    const type = valueType(checker.getTypeAtLocation(declaration.name));
+    if (!elementOf(type)) return undefined;
+    return { type, ir: { kind: 'arrayliteral', type, items: [] } };
   }
 
   function lowerExpression(node, locals) {
     if (chainValues.has(node)) return chainValues.get(node);
+    const filled = filledArray(node);
+    if (filled) return filled;
     if (isFunctionValue(node)) return closureExpression(node, locals);
     if (node.kind === K.ThisKeyword) return thisValue(node);
     if (node.kind === K.SuperKeyword) fail(node, '`super` is only supported in super(...) and super.method() calls');
@@ -3047,6 +3117,15 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
         // `n || 0`, `s || 'default'`: the right side runs only when the left does not decide.
         return { type: left.type, ir: { kind: 'choose', and: operator === K.AmpersandAmpersandToken, left: left.ir, right: right.ir } };
       }
+      // `a || b` of a number, string or boolean that may be `undefined` (any expression, read
+      // once), with a right side of that type or optional.
+      if (operator === K.BarBarToken && !nullishOf(left.type) && ['f64', 'text', 'bool'].includes(definedOf(left.type) ?? left.type)) {
+        const inner = definedOf(left.type) ?? left.type;
+        const type = valueType(checker.getTypeAtLocation(node));
+        if ((type === inner || type === optionalOf(inner)) && (right.type === inner || right.type === optionalOf(inner) || right.type === 'undefined')) {
+          return { type, ir: { kind: 'choose', and: false, left: left.ir, right: coerce(right, type, node.right) } };
+        }
+      }
       // `a || b` of a pure, possibly empty `a`: `a` when it is truthy (then defined), else `b`.
       if (operator === K.BarBarToken && isPure(node.left) && (definedOf(left.type) || nullishOf(left.type))) {
         let type = valueType(checker.getTypeAtLocation(node));
@@ -3287,6 +3366,19 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
           && ['keys', 'values'].includes(target.name.text) && args.length === 1 && dictOf(args[0].type)) {
         const kind = target.name.text === 'keys' ? 'dictkeys' : 'dictvalues';
         return { type: kind === 'dictkeys' ? arrayOf('text') : arrayOf(dictOf(args[0].type)), ir: { kind, input: args[0].ir } };
+      }
+      if (ts.isPropertyAccessExpression(target) && !q(target) && ts.isIdentifier(target.expression)
+          && target.expression.text === 'Object' && builtin(target.expression) && target.name.text === 'entries'
+          && args.length === 1 && dictOf(args[0].type)) {
+        // `[key, value]` pairs in property order.
+        const type = valueType(checker.getTypeAtLocation(node));
+        const pair = tupleOf(elementOf(type) ?? '');
+        // (Pairs of strings are arrays of two strings.)
+        const strings = dictOf(args[0].type) === 'text' && elementOf(elementOf(type) ?? '') === 'text';
+        if (!strings && (pair?.length !== 2 || pair[0].type !== 'text' || pair[1].type !== dictOf(args[0].type))) {
+          fail(node, 'Object.entries of a dictionary needs [string, value] pairs of its value type');
+        }
+        return { type, ir: { kind: 'dictentries', input: args[0].ir, type } };
       }
       if (ts.isPropertyAccessExpression(target) && !q(target)
           && ts.isIdentifier(target.expression) && target.expression.text === 'Math') {
@@ -4416,7 +4508,14 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
     if (node.arguments.length !== (reduce ? 2 : 1)) {
       fail(node, reduce ? 'reduce requires a callback and an initial value' : 'callback methods take one callback (no thisArg)');
     }
-    const callType = op === 'foreach' ? undefined : valueType(checker.getTypeAtLocation(node));
+    let callType = op === 'foreach' ? undefined : valueType(checker.getTypeAtLocation(node));
+    // Methods of a dynamic array (`any[]`): what they return of its elements is dynamic.
+    if (element === DYN && (op === 'filter' || op === 'find')) {
+      // A type guard narrows what TypeScript says they return, but they return the elements.
+      if (callType && callType !== DYN) fail(node, `${target.name.text} with a type guard over a dynamically typed array is unsupported; narrow each element instead`);
+      callType = op === 'find' ? optionalOf(DYN) : arrayOf(DYN);
+    }
+    if (!callType && element === DYN) callType = { map: arrayOf(DYN), reduce: DYN }[op];
     if (op !== 'foreach' && !callType) fail(node, 'unsupported result type: ' + typeName(checker.getTypeAtLocation(node)));
     const result = op === 'map' ? elementOf(callType) : op === 'flatmap' ? callType : op === 'reduce' ? callType
       : op === 'foreach' ? 'optionalnumber' : 'bool';
@@ -4505,7 +4604,9 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
         return;
       }
       const type = role === 'accumulator' ? result : role === 'index' ? indexType : element;
-      const declared = valueType(checker.getTypeAtLocation(param.name));
+      const paramType = checker.getTypeAtLocation(param.name);
+      // The `any` element of a dynamic array (`any[]`) is a dynamic value.
+      const declared = type === DYN && paramType.flags & ts.TypeFlags.Any ? DYN : valueType(paramType);
       // A Uint8Array parameter spells a borrowed view; the element of an array of owned bytes is one.
       const borrows = declared === 'bytes' && type === 'typed<u8>' || declared === 'dataview' && type === 'typed<view>';
       if (declared !== type && !borrows) fail(param, `callback parameter has type ${declared ?? 'unsupported'}, expected ${type}`);
@@ -4944,7 +5045,7 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
       const grand = parent.parent;
       if (ts.isBinaryExpression(grand) && ts.isAssignmentOperator(grand.operatorToken.kind) && grand.left === parent) return true;
       if (ts.isPropertyAccessExpression(parent) && ts.isCallExpression(grand) && grand.expression === parent
-          && ['push', 'set', 'add', 'delete', 'clear', 'sort', 'reverse', 'pop'].includes(parent.name.text)) return true;
+          && ['push', 'set', 'add', 'delete', 'clear', 'sort', 'reverse', 'pop', 'splice'].includes(parent.name.text)) return true;
     }
     const callable = fnOf(definedOf(local.type) ?? local.type);
     if (ts.isCallExpression(parent) && parent.arguments.includes(node)) {
@@ -5306,6 +5407,31 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
       }
       if (iterating.has(symbol)) fail(node, 'an array cannot change while for...of iterates it');
       return { type: elementRead(local.type), ir: { kind: 'arraypop', name: local.name } };
+    }
+    if (elementOf(receiverType) && name === 'splice') {
+      // `items.splice(start?, deleteCount?, ...items)`: changes the array in place and returns
+      // the removed elements.
+      if (checker.isTupleType(checker.getNonNullableType(typeAt(target.expression)))) fail(node, 'splice of a tuple is unsupported');
+      const receiver = stripParens(target.expression);
+      const symbol = ts.isIdentifier(receiver) && checker.getSymbolAtLocation(receiver);
+      const local = symbol && locals.get(symbol);
+      if (!local || !elementOf(local.type) || local.loopBorrow || (local.parameter && !local.changes)) {
+        fail(node, 'splice requires a local array or an array parameter the function changes');
+      }
+      if (iterating.has(symbol)) fail(node, 'an array cannot change while for...of iterates it');
+      if (node.arguments.some(arg => ts.isSpreadElement(arg))) fail(node, 'spread arguments of splice are unsupported');
+      const position = (arg, what) => {
+        const value = expression(arg, locals);
+        if (value.type === 'undefined') return { kind: 'nonfinite', value: 'nan' };
+        if (value.type !== 'f64') fail(arg, `the ${what} of splice must be a number`);
+        return value.ir;
+      };
+      const [start, count, ...inserted] = node.arguments;
+      const ir = { kind: 'arraysplice', name: local.name,
+        items: inserted.map(item => coerce(owned(expression(item, locals), item), elementOf(local.type), item)) };
+      if (start) ir.start = position(start, 'start');
+      if (count) ir.count = position(count, 'delete count');
+      return { type: local.type, ir };
     }
     if (name === 'slice' && ts.isPropertyAccessExpression(stripParens(target.expression)) && !q(stripParens(target.expression))
         && stripParens(target.expression).name.text === 'buffer' && ts.isIdentifier(stripParens(target.expression).expression)
@@ -5976,7 +6102,7 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
   function changedLocals(node) {
     const found = [];
     if (ts.isCallExpression(node) && ts.isPropertyAccessExpression(node.expression)
-        && ['push', 'sort', 'reverse', 'pop'].includes(node.expression.name.text) && ts.isIdentifier(node.expression.expression)) {
+        && ['push', 'sort', 'reverse', 'pop', 'splice'].includes(node.expression.name.text) && ts.isIdentifier(node.expression.expression)) {
       found.push(node.expression.expression);
     }
     if (ts.isBinaryExpression(node) && ts.isAssignmentOperator(node.operatorToken.kind)
@@ -6704,7 +6830,7 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
       // A call for its effect: a function returning nothing, or a result left unused.
       const call = expression(update, locals);
       if (call.ir.kind !== 'call' && call.ir.kind !== 'invoke' && call.ir.kind !== 'callfunc' && call.ir.kind !== 'mutate'
-          && call.ir.kind !== 'arraypop' && call.ir.kind !== 'host' && !(call.ir.kind === 'datecall' && call.ir.op.startsWith('set'))
+          && call.ir.kind !== 'arraypop' && call.ir.kind !== 'arraysplice' && call.ir.kind !== 'host' && !(call.ir.kind === 'datecall' && call.ir.op.startsWith('set'))
           && !(call.ir.kind === 'dyn' && ['push', 'parse'].includes(call.ir.op))) {
         fail(update, 'only calls to module functions can be statements');
       }
@@ -7574,7 +7700,7 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
         };
         (function scan(node) {
           if (ts.isCallExpression(node) && ts.isPropertyAccessExpression(node.expression)
-              && (node.expression.name.text === 'push' || node.expression.name.text === 'pop' && !node.arguments.length
+              && (node.expression.name.text === 'push' || node.expression.name.text === 'splice' || node.expression.name.text === 'pop' && !node.arguments.length
                 && elementOf(valueType(checker.getTypeAtLocation(node.expression.expression)) ?? ''))) {
             mark(paramIndex(implementation, node.expression.expression));
           }
@@ -9532,7 +9658,7 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
     const windows = [];
     (function scan(node) {
       if (ts.isCallExpression(node) && ts.isPropertyAccessExpression(node.expression)
-          && ['push', 'sort', 'reverse', 'pop'].includes(node.expression.name.text) && ts.isIdentifier(node.expression.expression)) {
+          && ['push', 'sort', 'reverse', 'pop', 'splice'].includes(node.expression.name.text) && ts.isIdentifier(node.expression.expression)) {
         const symbol = checker.getSymbolAtLocation(node.expression.expression);
         if (symbol) pushedArrays.add(symbol);
       }

@@ -1598,6 +1598,7 @@ impl<'m> Emitter<'m> {
                         | Expr::CellSet { .. }
                         | Expr::Mutate { .. }
                         | Expr::ArrayPop { .. }
+                        | Expr::ArraySplice { .. }
                         | Expr::Diverge { .. }
                         | Expr::Js { .. }
                         | Expr::Host { .. }
@@ -3836,6 +3837,9 @@ impl<'m> Emitter<'m> {
             Expr::Dyn {
                 op: DynOp::Parse, ..
             } => true,
+            Expr::Dyn { op, null, .. } => {
+                self.catches && !*null && crate::emitter::dynamic::throws(*op)
+            }
             _ => false,
         };
         // Inside a `try` block the failure is caught, so the value cannot be returned as is.
@@ -5013,6 +5017,42 @@ impl<'m> Emitter<'m> {
                     (array, rust)
                 }
             }
+            Expr::DictEntries { input, ty } => {
+                let Some(element) = ty.element() else {
+                    return invalid("Object.entries needs an array of pairs");
+                };
+                // A pair record, or (pairs of strings) an array of two strings.
+                let pair = if element == Scalar::TextArray {
+                    "::std::vec![__tsr_key, __tsr_value]".to_owned()
+                } else {
+                    let Some(name) = element.record_name() else {
+                        return invalid("Object.entries needs an array of pair records");
+                    };
+                    let Some(fields) = self.records.get(name.as_str()) else {
+                        return invalid(format!("unknown record {name}"));
+                    };
+                    let [(_, key), (_, value)] = fields.as_slice() else {
+                        return invalid("Object.entries needs pair records");
+                    };
+                    format!("{name} {{ {key}: __tsr_key, {value}: __tsr_value }}")
+                };
+                self.require_helpers(&["dict_order", "dict_keys", "dict_values"]);
+                let pairs = |dict: &str| {
+                    format!(
+                        "{{ let __tsr_dict = &{dict}; ::std::iter::Iterator::collect::<::std::vec::Vec<_>>(::std::iter::Iterator::map(::std::iter::IntoIterator::into_iter(__tsr_dict.keys()).zip(__tsr_dict.values()), |(__tsr_key, __tsr_value)| {pair})) }}"
+                    )
+                };
+                if let Expr::Load { target } = &**input {
+                    let (_, rust) = self.load_view(target, Vec::new(), pairs, scope)?;
+                    (*ty, rust)
+                } else {
+                    let (dict, dict_ty) = self.receiver(input, scope)?;
+                    if dict_ty.dict_value().is_none() {
+                        return invalid("Object.entries requires a dictionary");
+                    }
+                    (*ty, pairs(&dict))
+                }
+            }
             Expr::DictKeys { input } | Expr::DictValues { input } => {
                 let (dict, ty) = self.receiver(input, scope)?;
                 let Some(value) = ty.dict_value() else {
@@ -5429,6 +5469,49 @@ impl<'m> Emitter<'m> {
                 (
                     optional,
                     format!("{}.pop(){flatten}", self.emitted_name(name, scope)),
+                )
+            }
+            Expr::ArraySplice {
+                name,
+                start,
+                count,
+                items,
+            } => {
+                let Some(local) = scope.get(name).filter(|local| local.mutable) else {
+                    return invalid(format!("splice requires a mutable array: {name}"));
+                };
+                let Some(element) = local.ty.element() else {
+                    return invalid("splice requires an array");
+                };
+                let position = |value: &Option<Box<Expr>>| -> Result<String> {
+                    Ok(match value {
+                        Some(value) => format!(
+                            "::core::option::Option::Some({})",
+                            self.expression(value, scope)?
+                                .expect(Scalar::F64, "splice position")?
+                        ),
+                        None => "::core::option::Option::None".to_owned(),
+                    })
+                };
+                let items = items
+                    .iter()
+                    .map(|item| {
+                        self.owned_value(item, scope)?
+                            .expect(element, "spliced element")
+                    })
+                    .collect::<Result<Vec<_>>>()?;
+                self.require_helpers(&["array_splice"]);
+                let module = self.array_module();
+                (
+                    local.ty,
+                    format!(
+                        "self::{module}::splice({}{}, {}, {}, ::std::vec![{}])",
+                        if local.borrowed { "" } else { "&mut " },
+                        self.emitted_name(name, scope),
+                        position(start)?,
+                        position(count)?,
+                        items.join(", ")
+                    ),
                 )
             }
             Expr::DictHas {
@@ -6998,27 +7081,54 @@ impl<'m> Emitter<'m> {
             }
             Expr::Choose { and, left, right } => {
                 let first = self.expression(left, scope)?;
-                let other = self
-                    .expression(right, scope)?
-                    .expect(first.ty, "logical operand")?;
+                // `left || right` may also take an optional left side (`undefined` is falsy)
+                // and an optional right side (then the value is optional).
+                let optional_left = first.ty.defined();
+                let inner = optional_left.unwrap_or(first.ty);
+                let second = self.expression(right, scope)?;
+                let result = if second.ty == inner || Scalar::optional(inner) == Some(second.ty) {
+                    second.ty
+                } else {
+                    return invalid(format!("logical operands {} and {}", first.ty, second.ty));
+                };
+                if *and && (optional_left.is_some() || result != inner) {
+                    return invalid("&& values need two numbers or two strings");
+                }
+                let other = second.rust;
                 let value = self.fresh_pattern_name("__tsr_choice");
-                let truthy = match first.ty {
+                let truthy = match inner {
                     Scalar::F64 => format!("{value} != 0.0 && !{value}.is_nan()"),
                     Scalar::Text => format!("!{value}.is_empty()"),
-                    _ => return invalid("|| and && values need numbers or strings"),
+                    Scalar::Bool => value.clone(),
+                    _ => return invalid("|| and && values need numbers, strings or booleans"),
                 };
-                let (yes, no) = if *and {
-                    (other, value.clone())
+                let kept = if result == inner {
+                    value.clone()
                 } else {
-                    (value.clone(), other)
+                    format!("::core::option::Option::Some({value})")
                 };
-                (
-                    first.ty,
-                    format!(
-                        "{{ let {value} = {}; if {truthy} {{ {yes} }} else {{ {no} }} }}",
-                        first.rust
-                    ),
-                )
+                if optional_left.is_some() {
+                    (
+                        result,
+                        format!(
+                            "match {} {{ ::core::option::Option::Some({value}) if {truthy} => {kept}, _ => {other} }}",
+                            first.rust
+                        ),
+                    )
+                } else {
+                    let (yes, no) = if *and {
+                        (other, value.clone())
+                    } else {
+                        (kept, other)
+                    };
+                    (
+                        result,
+                        format!(
+                            "{{ let {value} = {}; if {truthy} {{ {yes} }} else {{ {no} }} }}",
+                            first.rust
+                        ),
+                    )
+                }
             }
             Expr::Pow { left, right } => {
                 let base = self
@@ -7514,6 +7624,8 @@ fn is_fresh(value: &Expr) -> bool {
             | Expr::DictLiteral { .. }
             | Expr::DictKeys { .. }
             | Expr::DictValues { .. }
+            | Expr::DictEntries { .. }
+            | Expr::ArraySplice { .. }
             | Expr::MapLiteral { .. }
             | Expr::SetFrom { .. }
             | Expr::MapCopy { .. }

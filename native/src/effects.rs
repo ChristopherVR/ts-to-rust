@@ -521,6 +521,19 @@ impl<'a> Effects<'a> {
                 self.names.insert(name);
                 self.assigned.insert(name);
             }
+            Expr::ArraySplice {
+                name,
+                start,
+                count,
+                items,
+            } => {
+                self.names.insert(name);
+                self.assigned.insert(name);
+                for value in [start, count].into_iter().flatten() {
+                    self.expression(value);
+                }
+                self.expressions(items);
+            }
             Expr::DictHas { input, key, .. } => {
                 self.expression(input);
                 self.expression(key);
@@ -727,6 +740,7 @@ impl<'a> Effects<'a> {
             | Expr::MatchLength { input: value }
             | Expr::MatchGroup { input: value, .. }
             | Expr::DictValues { input: value }
+            | Expr::DictEntries { input: value, .. }
             | Expr::ByteLength { input: value }
             | Expr::ByteView { input: value }
             | Expr::BufferView { input: value }
@@ -743,9 +757,32 @@ impl<'a> Effects<'a> {
                 self.expression(index);
             }
             Expr::Dyn { op, args, .. } => {
-                if *op == crate::ir::DynOp::Parse {
+                use crate::ir::DynOp as D;
+                if *op == D::Parse {
                     self.fatal = true;
                     self.throws = true;
+                }
+                // A `TypeError` (a property of `undefined`, `in` on a primitive, ...) is caught
+                // where the program catches; elsewhere it ends the program.
+                if self.range_errors
+                    && matches!(
+                        op,
+                        D::Get
+                            | D::GetAt
+                            | D::Set
+                            | D::SetAt
+                            | D::Delete
+                            | D::Has
+                            | D::HasOwn
+                            | D::HasOwnProperty
+                            | D::CallToString
+                            | D::ConstructorIs
+                            | D::Keys
+                            | D::Values
+                            | D::Entries
+                    )
+                {
+                    self.fatal = true;
                 }
                 self.expressions(args);
             }

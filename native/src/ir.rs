@@ -333,6 +333,24 @@ pub(crate) enum DynOp {
     Entries,
     /// `array.push(item)`.
     Push,
+    /// `value.hasOwnProperty(key)`, `value.toString()`, and `value.constructor === name` (the
+    /// name of a built-in constructor).
+    HasOwnProperty,
+    CallToString,
+    ConstructorIs,
+    /// The elements of a `dyn` array as an array of `dyn` values, for the array methods that
+    /// read it.
+    Snapshot,
+    /// Array methods of a `dyn` array: `[array, separator?]`, `[array, value, from?]`,
+    /// `[array, start?, end?]`, `[array, index]`, `[array, ...items]`. A `dyn` `undefined`
+    /// operand stands for an omitted argument.
+    Join,
+    IndexOf,
+    LastIndexOf,
+    Includes,
+    Slice,
+    At,
+    Concat,
     /// `String(value)` and `Number(value)`.
     Text,
     Number,
@@ -855,6 +873,12 @@ pub(crate) enum Expr {
     DictValues {
         input: Box<Expr>,
     },
+    /// `Object.entries(dict)`: `type` is the array of `[key, value]` tuple records.
+    DictEntries {
+        input: Box<Expr>,
+        #[serde(rename = "type")]
+        ty: Scalar,
+    },
     /// `new Map()` or `new Map([[key, value], ...])`: later duplicates replace in place.
     MapLiteral {
         #[serde(rename = "type")]
@@ -972,6 +996,17 @@ pub(crate) enum Expr {
     /// `items.pop()` on an owned local or a parameter the function changes.
     ArrayPop {
         name: String,
+    },
+    /// `items.splice(start?, count?, ...items)` on an owned local or a parameter the function
+    /// changes: the removed elements.
+    ArraySplice {
+        name: String,
+        #[serde(default)]
+        start: Option<Box<Expr>>,
+        #[serde(default)]
+        count: Option<Box<Expr>>,
+        #[serde(default)]
+        items: Vec<Expr>,
     },
     /// `Object.hasOwn(dict, key)`, or `key in dict` (`inherited`: Object.prototype names too).
     DictHas {

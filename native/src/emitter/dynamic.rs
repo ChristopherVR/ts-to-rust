@@ -6,6 +6,25 @@ use super::{Emitter, Result, Scopes, invalid};
 use crate::ir::{DynOp, Expr};
 use crate::types::Scalar;
 
+/// Whether an operation returns the `TypeError` JavaScript throws (see `dyn_throwing`).
+pub(super) fn throws(op: DynOp) -> bool {
+    use DynOp as D;
+    matches!(
+        op,
+        D::Get
+            | D::GetAt
+            | D::Set
+            | D::SetAt
+            | D::Delete
+            | D::Has
+            | D::HasOwn
+            | D::HasOwnProperty
+            | D::CallToString
+            | D::ConstructorIs
+            | D::Keys
+    )
+}
+
 /// The runtime module.
 pub(super) const MODULE: &str = "self::__tsr_dyn";
 
@@ -24,6 +43,43 @@ impl Emitter<'_> {
         include_str!("../dyn_value.rs")
             .replace("__TSR_INT__", self.int_module())
             .replace("__TSR_TEXT__", self.text_module())
+    }
+
+    /// A runtime call returning `Result<T, Error>`: its `TypeError` propagates where a
+    /// `catch` could see it, and otherwise ends the program as an uncaught error does.
+    fn dyn_throwing(&self, call: String, propagate: bool) -> String {
+        if self.catches && !propagate {
+            return call;
+        }
+        if self.catches
+            && let Some(propagated) = self.propagated(&call)
+        {
+            return propagated;
+        }
+        format!("{MODULE}::uncaught({call})")
+    }
+
+    /// An omitted argument of an array method: `undefined`.
+    fn omitted(arg: &Expr) -> bool {
+        matches!(
+            arg,
+            Expr::Dyn {
+                op: DynOp::Undefined,
+                ..
+            }
+        )
+    }
+
+    /// An optional number operand of an array method (omitted: `undefined`).
+    fn dyn_position(&self, arg: Option<&Expr>, scope: &Scopes) -> Result<String> {
+        Ok(match arg {
+            Some(arg) if !Self::omitted(arg) => format!(
+                "::core::option::Option::Some({})",
+                self.expression(arg, scope)?
+                    .expect(Scalar::F64, "array index")?
+            ),
+            _ => "::core::option::Option::None".to_owned(),
+        })
     }
 
     /// A `dyn` operand, as an owned value.
@@ -58,11 +114,17 @@ impl Emitter<'_> {
         let arity = match op {
             D::Undefined | D::Null => 0..=0,
             D::Array | D::Object => 0..=usize::MAX,
+            D::Concat => 1..=usize::MAX,
+            D::Join => 1..=2,
+            D::IndexOf | D::LastIndexOf | D::Includes => 2..=3,
+            D::Slice => 1..=3,
+            D::At => 2..=2,
             D::Get
             | D::GetAt
             | D::Delete
             | D::Has
             | D::HasOwn
+            | D::HasOwnProperty
             | D::Push
             | D::Equals
             | D::Coalesce
@@ -128,11 +190,18 @@ impl Emitter<'_> {
                     (
                         value,
                         format!(
-                            "{{ let __tsr_dyn_receiver = &{target}; if __tsr_dyn_receiver.is_nullish() {{ {module}::Value::Undefined }} else {{ __tsr_dyn_receiver.{method}({key}) }} }}"
+                            "{{ let __tsr_dyn_receiver = &{target}; if __tsr_dyn_receiver.is_nullish() {{ {module}::Value::Undefined }} else {{ {} }} }}",
+                            self.dyn_throwing(
+                                format!("__tsr_dyn_receiver.{method}({key})"),
+                                propagate
+                            )
                         ),
                     )
                 } else {
-                    (value, format!("{target}.{method}({key})"))
+                    (
+                        value,
+                        self.dyn_throwing(format!("{target}.{method}({key})"), propagate),
+                    )
                 }
             }
             D::Set | D::SetAt => {
@@ -140,29 +209,103 @@ impl Emitter<'_> {
                 let key = if op == D::Set { text(1)? } else { number(1)? };
                 let item = self.dyn_value(&args[2], scope)?;
                 let method = if op == D::Set { "set" } else { "set_at" };
-                (Scalar::Void, format!("{target}.{method}({key}, {item})"))
+                (
+                    Scalar::Void,
+                    self.dyn_throwing(format!("{target}.{method}({key}, {item})"), propagate),
+                )
             }
-            D::Delete => (
-                Scalar::Bool,
-                format!("{}.delete({})", receiver()?, text(1)?),
+            D::Delete | D::Has | D::HasOwn | D::HasOwnProperty => {
+                let method = match op {
+                    D::Delete => "delete",
+                    D::Has => "has",
+                    D::HasOwn => "has_own",
+                    _ => "has_own_property",
+                };
+                let call = format!("{}.{method}({})", receiver()?, text(1)?);
+                (Scalar::Bool, self.dyn_throwing(call, propagate))
+            }
+            D::CallToString => (
+                Scalar::Text,
+                self.dyn_throwing(format!("{}.call_to_string()", receiver()?), propagate),
             ),
-            D::Has => (Scalar::Bool, format!("{}.has({})", receiver()?, text(1)?)),
-            D::HasOwn => (
-                Scalar::Bool,
-                format!("{}.has_own({})", receiver()?, text(1)?),
+            D::ConstructorIs => {
+                let Some(name) = name else {
+                    return invalid("constructoris needs a name");
+                };
+                (
+                    Scalar::Bool,
+                    self.dyn_throwing(
+                        format!("{}.constructor_is({name:?})", receiver()?),
+                        propagate,
+                    ),
+                )
+            }
+            D::Join => {
+                let target = receiver()?;
+                let separator = match args.get(1) {
+                    Some(separator) if !Self::omitted(separator) => {
+                        format!("::core::option::Option::Some({})", text(1)?)
+                    }
+                    _ => "::core::option::Option::None".to_owned(),
+                };
+                (Scalar::Text, format!("{target}.join({separator})"))
+            }
+            D::IndexOf | D::LastIndexOf | D::Includes => {
+                let target = receiver()?;
+                let needle = self.dyn_receiver(&args[1], scope)?;
+                let from = self.dyn_position(args.get(2), scope)?;
+                let (method, ty) = match op {
+                    D::IndexOf => ("index_of", Scalar::F64),
+                    D::LastIndexOf => ("last_index_of", Scalar::F64),
+                    _ => ("includes", Scalar::Bool),
+                };
+                (ty, format!("{target}.{method}(&{needle}, {from})"))
+            }
+            D::Slice => {
+                let target = receiver()?;
+                let start = self.dyn_position(args.get(1), scope)?;
+                let end = self.dyn_position(args.get(2), scope)?;
+                (value, format!("{target}.slice({start}, {end})"))
+            }
+            D::At => {
+                let target = receiver()?;
+                (value, format!("{target}.at({})", number(1)?))
+            }
+            D::Concat => {
+                let target = receiver()?;
+                let items = args[1..]
+                    .iter()
+                    .map(|arg| self.dyn_value(arg, scope))
+                    .collect::<Result<Vec<_>>>()?;
+                (
+                    value,
+                    format!("{target}.concat(::std::vec![{}])", items.join(", ")),
+                )
+            }
+            D::Snapshot => {
+                let target = receiver()?;
+                let Some(array) = Scalar::array(value) else {
+                    return invalid("no array of dynamic values");
+                };
+                (array, format!("{target}.snapshot()"))
+            }
+            D::Keys => (
+                Scalar::TextArray,
+                self.dyn_throwing(format!("{}.keys()", receiver()?), propagate),
             ),
-            D::Keys => (Scalar::TextArray, format!("{}.keys()", receiver()?)),
-            D::Values => (
-                value,
-                format!("{module}::Value::array({}.values())", receiver()?),
-            ),
-            D::Entries => (
-                value,
-                format!(
-                    "{module}::Value::array({}.entries().into_iter().map(|(__tsr_key, __tsr_value)| {module}::Value::array(::std::vec![{module}::Value::Text(__tsr_key), __tsr_value])).collect())",
-                    receiver()?
-                ),
-            ),
+            D::Values => {
+                let values = self.dyn_throwing(format!("{}.values()", receiver()?), true);
+                (value, format!("{module}::Value::array({values})"))
+            }
+            D::Entries => {
+                let entries = self.dyn_throwing(format!("{}.entries()", receiver()?), true);
+                (
+                    value,
+                    format!(
+                        "{module}::Value::array({entries}.into_iter().map(|(__tsr_key, __tsr_value)| {module}::Value::array(::std::vec![{module}::Value::Text(__tsr_key), __tsr_value])).collect())"
+                    ),
+                )
+            }
             D::Push => {
                 let target = receiver()?;
                 let item = self.dyn_value(&args[1], scope)?;
@@ -300,6 +443,11 @@ impl Emitter<'_> {
                     }
                     format!("match {value} {{ {} }}", arms.join(", "))
                 } else if let Some(element) = ty.element() {
+                    if element == Scalar::dynamic() {
+                        return Ok(format!(
+                            "{module}::Value::array(::std::iter::IntoIterator::into_iter({value}).collect())"
+                        ));
+                    }
                     let map = match element {
                         Scalar::F64 => format!("{module}::Value::Number"),
                         Scalar::Bool => format!("{module}::Value::Bool"),

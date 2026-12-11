@@ -50,6 +50,7 @@ Spreading such an object copies its fields when every field is required and none
 - `Object.create(null)` typed as a dictionary is an empty one.
 - `Record<K, V>` (also `Readonly<...>`) keyed by a union of string literals whose keys or values a struct cannot hold (`'SHA-1'`, function values) is a dictionary in which every key of the union is present: reading it by a key of the union gives the value itself, and module data can hold such tables of `fn` pointers (`TABLE[name](data)`).
 - Module data may spread dictionaries (`{ ...CORE, ...EXTENDED }`); it is computed at compile time.
+- `Object.keys`, `Object.values` and `Object.entries` (`[key, value]` pairs) of a dictionary list its properties in that order.
 - `Object.hasOwn(dict, key)` tests for an own key; `key in dict` also finds the names every object inherits from `Object.prototype`.
 - `Object.prototype.hasOwnProperty.call(x, k)` works on dictionaries, array-like indexes and records.
 - `delete dict[k]` on a dictionary local or field removes the key, so a later write re-adds it last, as JavaScript orders it.

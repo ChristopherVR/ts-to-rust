@@ -24,13 +24,14 @@ JavaScript reference identity must never become observable, so aliasing a local 
 
 - Array literals and spreads (`[a, ...xs]`), `.length`, destructuring.
 - Element writes `xs[i] = value` (inside the array or just past its end; other indexes would leave holes or set properties, and panic).
-- `push`, `pop` (on a local, or a parameter the function then changes), `slice`.
+- `push`, `pop` and `splice(start?, deleteCount?, ...items)` (on a local, or a parameter the function then changes; `splice` takes relative and clamped positions and returns the removed elements, as in JavaScript), `slice`.
 - `join` of string, number and boolean arrays.
 - `at(index)`: an integer index (truncated; NaN is 0) counted from the end when negative, `undefined` outside the array.
 - `includes(x)` (SameValueZero: NaN is found, `-0` equals `0`), `indexOf(x)` and `lastIndexOf(x)` (`===`) over arrays of numbers, strings and booleans (without a start index).
 - `for (const x of xs)` (also over a `Uint8Array`, and over a string by code point, as are `[...text]` and `Array.from(text)`: a surrogate pair is one element, a lone surrogate its own).
 - The callback methods `map`, `filter`, `some`, `every`, `find`, `findIndex`, `reduce`, `flatMap` and `forEach`. A callback parameter (other than `reduce`'s accumulator) may be a destructuring pattern, unpacked at the start of the body as a `const` declaration would be: `forEach(([key, value], i) => ...)` over tuples or arrays, `map(({ x, y: why }) => ...)` over records; the same holds for `sort` comparators. Nested patterns and defaults fail at conversion, as in declarations, and so do patterns in async callbacks.
 - `Array.from({ length }, (_, index) => ...)` (the element parameter must go unused) and `new Array(length).fill(value)` of numbers, booleans or strings build arrays, also in module data; invalid lengths panic with JavaScript's RangeError.
+- `const items: T[] = new Array(n)` (or `Array(n)`) directly followed by `for (let i = 0; i < n; i++) { ...; items[i] = value; }`, where `n` is a number literal, a name or `name.length`, the write is the last statement of the loop, nothing else in the loop uses `items` or changes `i` or the array behind `n`, and there is no `break` or `continue`: the array is never seen with holes, so it is built element by element. Other uses of `new Array(n)` fail at conversion (holes are not modelled).
 - `[...x]` and `Array.from(x)` of arrays, Sets, Map keys or values, and typed arrays.
 - `Array.from(x, (value, index) => ...)` of an array, a string (by code point), a Set, Map keys or values, or a typed array, as `map` over the iterated values. A mapping function that changes the array it reads, or that names a Set, Map or typed array it reads (those are read from a copy), fails at conversion, as does one over an iterator (whose steps would interleave with it) or a `thisArg`.
 

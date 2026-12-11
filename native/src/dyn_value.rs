@@ -8,8 +8,8 @@ pub mod __tsr_dyn {
     //! aliases them, `===` compares identity, and a change through one alias is seen by all.
     //! Objects keep JavaScript's own-property order: integer keys ascending, then the other
     //! keys in insertion order. Prototypes, getters and symbols are not modelled: reading a
-    //! name an object would inherit (`toString`, `constructor`, ...) panics instead of
-    //! guessing.
+    //! name an object would inherit (`toString`, `constructor`, ...) as a value panics instead
+    //! of guessing. Operations JavaScript throws a `TypeError` from return it as an `Err`.
 
     use ::std::sync::{Arc, PoisonError, RwLock};
     use ::std::vec::Vec;
@@ -165,7 +165,7 @@ pub mod __tsr_dyn {
         "findLastIndex", "lastIndexOf", "pop", "push", "reverse", "shift", "unshift", "slice",
         "sort", "splice", "includes", "indexOf", "join", "keys", "entries", "values",
         "forEach", "filter", "flat", "flatMap", "map", "every", "some", "reduce",
-        "reduceRight", "toReversed", "toSorted", "toSpliced", "with", "group", "groupToMap",
+        "reduceRight", "toReversed", "toSorted", "toSpliced", "with",
         "toLocaleString",
     ];
     const STRING_PROTOTYPE: &[&str] = & [
@@ -180,8 +180,9 @@ pub mod __tsr_dyn {
     ];
     const NUMBER_PROTOTYPE: &[&str] = & ["toExponential", "toFixed", "toPrecision"];
 
-    /// Whether objects of this kind could inherit `key` (from their prototype chain, in any
-    /// Node version this was checked against): such a read is not modelled.
+    /// Whether values of this kind inherit `key` from their prototype (the built-in
+    /// prototypes of the Node version this was checked against): `in` finds it, and reading
+    /// it as a value (a function) is not modelled.
     fn inherited(value: &Value, key: &[u16]) -> bool {
         let named = |list: &[&str]| list.iter().any(|name| name.encode_utf16().eq(key.iter().copied()));
         named(OBJECT_PROTOTYPE)
@@ -200,14 +201,33 @@ pub mod __tsr_dyn {
         )
     }
 
-    /// `TypeError: Cannot read properties of undefined (reading 'key')`, which compiled code
-    /// does not throw: it panics.
-    fn empty_read(value: &Value, key: &[u16]) -> ! {
-        panic!(
-            "TypeError: Cannot read properties of {} (reading '{}')",
-            if matches!(value, Value::Null) { "null" } else { "undefined" },
-            lossy(key)
-        )
+    type Thrown = super::__tsr_error::Error;
+
+    /// A `TypeError` with V8's message.
+    fn type_error(message: Vec<u16>) -> Thrown {
+        super::__tsr_error::Error::new("TypeError", message)
+    }
+
+    fn joined(parts: &[&[u16]]) -> Vec<u16> {
+        parts.concat()
+    }
+
+    /// `undefined` or `null`, as V8 names them in messages.
+    fn empty_name(value: &Value) -> &'static str {
+        if matches!(value, Value::Null) { "null" } else { "undefined" }
+    }
+
+    fn not_object() -> Thrown {
+        type_error(units("Cannot convert undefined or null to object"))
+    }
+
+    /// An error a program without a `catch` cannot handle: it ends the program as an uncaught
+    /// exception does.
+    pub fn uncaught<T>(result: Result<T, Thrown>) -> T {
+        match result {
+            Ok(value) => value,
+            Err(error) => panic!("Uncaught {error}"),
+        }
     }
 
     impl Value {
@@ -308,31 +328,39 @@ pub mod __tsr_dyn {
         }
 
         /// `value[key]` / `value.key`.
-        pub fn get(&self, key: &[u16]) -> Value {
+        pub fn get(&self, key: &[u16]) -> Result<Value, Thrown> {
             match self {
-                Self::Undefined | Self::Null => empty_read(self, key),
+                Self::Undefined | Self::Null => {
+                    return Err(type_error(joined(&[
+                        &units("Cannot read properties of "),
+                        &units(empty_name(self)),
+                        &units(" (reading '"),
+                        key,
+                        &units("')"),
+                    ])));
+                }
                 Self::Object(object) => {
                     if let Some(value) = read(object).get(key) {
-                        return value.clone();
+                        return Ok(value.clone());
                     }
                 }
                 Self::Array(items) => {
                     let items = read(items);
                     if let Some(index) = array_index(key) {
-                        return items.get(index as usize).cloned().unwrap_or(Value::Undefined);
+                        return Ok(items.get(index as usize).cloned().unwrap_or(Value::Undefined));
                     }
                     if key == units("length").as_slice() {
-                        return Value::Number(items.len() as f64);
+                        return Ok(Value::Number(items.len() as f64));
                     }
                 }
                 Self::Text(text) => {
                     if let Some(index) = array_index(key) {
-                        return text
+                        return Ok(text
                             .get(index as usize)
-                            .map_or(Value::Undefined, |&unit| Value::Text(::std::vec![unit]));
+                            .map_or(Value::Undefined, |&unit| Value::Text(::std::vec![unit])));
                     }
                     if key == units("length").as_slice() {
-                        return Value::Number(text.len() as f64);
+                        return Ok(Value::Number(text.len() as f64));
                     }
                 }
                 Self::Bool(_) | Self::Number(_) => {}
@@ -340,16 +368,16 @@ pub mod __tsr_dyn {
             if inherited(self, key) {
                 unsupported_inherited(key);
             }
-            Value::Undefined
+            Ok(Value::Undefined)
         }
 
         /// `value[number]`.
-        pub fn get_at(&self, key: f64) -> Value {
+        pub fn get_at(&self, key: f64) -> Result<Value, Thrown> {
             self.get(&number_text(key))
         }
 
         /// `value[key] = item` (strict mode).
-        pub fn set(&self, key: &[u16], item: Value) {
+        pub fn set(&self, key: &[u16], item: Value) -> Result<(), Thrown> {
             match self {
                 Self::Object(object) => {
                     let mut object = write(object);
@@ -369,82 +397,162 @@ pub mod __tsr_dyn {
                         ),
                     }
                 }
-                Self::Undefined | Self::Null => panic!(
-                    "TypeError: Cannot set properties of {} (setting '{}')",
-                    if self.is_null() { "null" } else { "undefined" },
-                    lossy(key)
-                ),
-                _ => panic!(
-                    "TypeError: Cannot create property '{}' on {}",
-                    lossy(key),
-                    self.type_of()
-                ),
+                Self::Undefined | Self::Null => {
+                    return Err(type_error(joined(&[
+                        &units("Cannot set properties of "),
+                        &units(empty_name(self)),
+                        &units(" (setting '"),
+                        key,
+                        &units("')"),
+                    ])));
+                }
+                Self::Text(text) if self.text_own(text, key) => {
+                    return Err(type_error(joined(&[
+                        &units("Cannot assign to read only property '"),
+                        key,
+                        &units("' of string '"),
+                        text,
+                        &units("'"),
+                    ])));
+                }
+                _ => {
+                    return Err(type_error(joined(&[
+                        &units("Cannot create property '"),
+                        key,
+                        &units("' on "),
+                        &units(self.type_of()),
+                        &units(" '"),
+                        &self.to_text(),
+                        &units("'"),
+                    ])));
+                }
             }
+            Ok(())
         }
 
-        pub fn set_at(&self, key: f64, item: Value) {
-            self.set(&number_text(key), item);
+        pub fn set_at(&self, key: f64, item: Value) -> Result<(), Thrown> {
+            self.set(&number_text(key), item)
         }
 
-        /// `delete value[key]`.
-        pub fn delete(&self, key: &[u16]) -> bool {
+        /// Whether `key` is an own property of a string (an index or `length`).
+        fn text_own(&self, text: &[u16], key: &[u16]) -> bool {
+            array_index(key).is_some_and(|index| (index as usize) < text.len())
+                || key == units("length").as_slice()
+        }
+
+        /// `delete value[key]` (strict mode).
+        pub fn delete(&self, key: &[u16]) -> Result<bool, Thrown> {
             match self {
                 Self::Object(object) => {
                     write(object).remove(key);
-                    true
+                    Ok(true)
                 }
-                Self::Undefined | Self::Null => panic!(
-                    "TypeError: Cannot convert undefined or null to object"
-                ),
-                _ => panic!("deleting {:?} of a dynamically typed {} is unsupported", lossy(key), self.type_of()),
+                Self::Undefined | Self::Null => Err(not_object()),
+                Self::Text(text) if self.text_own(text, key) => Err(type_error(joined(&[
+                    &units("Cannot delete property '"),
+                    key,
+                    &units("' of [object String]"),
+                ]))),
+                Self::Array(items)
+                    if array_index(key).is_some_and(|index| (index as usize) < read(items).len())
+                        || key == units("length").as_slice() =>
+                {
+                    panic!(
+                        "deleting {:?} of a dynamically typed array (a hole or its length) is unsupported",
+                        lossy(key)
+                    )
+                }
+                _ => Ok(true),
             }
         }
 
         /// `key in value`.
-        pub fn has(&self, key: &[u16]) -> bool {
+        pub fn has(&self, key: &[u16]) -> Result<bool, Thrown> {
             let own = match self {
                 Self::Object(object) => read(object).get(key).is_some(),
                 Self::Array(items) => {
                     array_index(key).is_some_and(|index| (index as usize) < read(items).len())
                         || key == units("length").as_slice()
                 }
-                _ => panic!(
-                    "TypeError: Cannot use 'in' operator to search for '{}' in {}",
-                    lossy(key),
-                    self.type_of()
-                ),
+                _ => {
+                    return Err(type_error(joined(&[
+                        &units("Cannot use 'in' operator to search for '"),
+                        key,
+                        &units("' in "),
+                        &self.to_text(),
+                    ])));
+                }
             };
-            if !own && inherited(self, key) {
-                unsupported_inherited(key);
-            }
-            own
+            // An inherited name (`'toString' in value`) is found on the prototype.
+            Ok(own || inherited(self, key))
         }
 
-        /// `Object.hasOwn(value, key)`.
-        pub fn has_own(&self, key: &[u16]) -> bool {
-            match self {
-                Self::Undefined | Self::Null => {
-                    panic!("TypeError: Cannot convert undefined or null to object")
-                }
+        /// `Object.hasOwn(value, key)` and `value.hasOwnProperty(key)`.
+        pub fn has_own(&self, key: &[u16]) -> Result<bool, Thrown> {
+            Ok(match self {
+                Self::Undefined | Self::Null => return Err(not_object()),
                 Self::Object(object) => read(object).get(key).is_some(),
                 Self::Array(items) => {
                     array_index(key).is_some_and(|index| (index as usize) < read(items).len())
                         || key == units("length").as_slice()
                 }
-                Self::Text(text) => {
-                    array_index(key).is_some_and(|index| (index as usize) < text.len())
-                        || key == units("length").as_slice()
-                }
+                Self::Text(text) => self.text_own(text, key),
                 Self::Bool(_) | Self::Number(_) => false,
+            })
+        }
+
+        /// `value.hasOwnProperty(key)`: an own `hasOwnProperty` would be called instead.
+        pub fn has_own_property(&self, key: &[u16]) -> Result<bool, Thrown> {
+            let method = units("hasOwnProperty");
+            if self.is_nullish() {
+                return self.get(&method).map(|_| false);
             }
+            if self.has_own(&method)? {
+                panic!("calling an own hasOwnProperty property of a dynamically typed value is unsupported");
+            }
+            self.has_own(key)
+        }
+
+        /// `value.toString()`: `String(value)` for plain data, which has no own `toString`.
+        pub fn call_to_string(&self) -> Result<Vec<u16>, Thrown> {
+            let method = units("toString");
+            if self.is_nullish() {
+                return self.get(&method).map(|_| Vec::new());
+            }
+            if let Self::Object(object) = self
+                && read(object).get(&method).is_some()
+            {
+                panic!("calling an own toString property of a dynamically typed value is unsupported");
+            }
+            Ok(self.to_text())
+        }
+
+        /// `value.constructor === Object` (`Array`, `String`, `Number`, `Boolean`): the built-in
+        /// constructor a plain value inherits.
+        pub fn constructor_is(&self, name: &str) -> Result<bool, Thrown> {
+            let method = units("constructor");
+            if self.is_nullish() {
+                return self.get(&method).map(|_| false);
+            }
+            if let Self::Object(object) = self
+                && read(object).get(&method).is_some()
+            {
+                panic!("comparing an own constructor property of a dynamically typed value is unsupported");
+            }
+            Ok(name
+                == match self {
+                    Self::Object(_) => "Object",
+                    Self::Array(_) => "Array",
+                    Self::Text(_) => "String",
+                    Self::Number(_) => "Number",
+                    _ => "Boolean",
+                })
         }
 
         /// `Object.keys(value)`.
-        pub fn keys(&self) -> Vec<Vec<u16>> {
-            match self {
-                Self::Undefined | Self::Null => {
-                    panic!("TypeError: Cannot convert undefined or null to object")
-                }
+        pub fn keys(&self) -> Result<Vec<Vec<u16>>, Thrown> {
+            Ok(match self {
+                Self::Undefined | Self::Null => return Err(not_object()),
                 Self::Object(object) => {
                     let object = read(object);
                     object.order().into_iter().map(|at| object.keys[at].clone()).collect()
@@ -452,17 +560,17 @@ pub mod __tsr_dyn {
                 Self::Array(items) => (0..read(items).len()).map(|index| number_text(index as f64)).collect(),
                 Self::Text(text) => (0..text.len()).map(|index| number_text(index as f64)).collect(),
                 Self::Bool(_) | Self::Number(_) => Vec::new(),
-            }
+            })
         }
 
         /// `Object.values(value)`.
-        pub fn values(&self) -> Vec<Value> {
-            self.entries().into_iter().map(|(_, value)| value).collect()
+        pub fn values(&self) -> Result<Vec<Value>, Thrown> {
+            Ok(self.entries()?.into_iter().map(|(_, value)| value).collect())
         }
 
         /// `Object.entries(value)`.
-        pub fn entries(&self) -> Vec<(Vec<u16>, Value)> {
-            match self {
+        pub fn entries(&self) -> Result<Vec<(Vec<u16>, Value)>, Thrown> {
+            Ok(match self {
                 Self::Object(object) => {
                     let object = read(object);
                     object
@@ -481,8 +589,9 @@ pub mod __tsr_dyn {
                     .enumerate()
                     .map(|(index, &unit)| (number_text(index as f64), Value::Text(::std::vec![unit])))
                     .collect(),
-                _ => self.keys().into_iter().map(|key| (key, Value::Undefined)).collect(),
-            }
+                Self::Undefined | Self::Null => return Err(not_object()),
+                Self::Bool(_) | Self::Number(_) => Vec::new(),
+            })
         }
 
         /// `array.push(item)`: the new length.
@@ -495,6 +604,130 @@ pub mod __tsr_dyn {
                 }
                 other => panic!("push of a dynamically typed {} is unsupported", other.type_of()),
             }
+        }
+
+        /// The elements of an array, for the array methods that read it (TypeScript proved it
+        /// an array).
+        pub fn snapshot(&self) -> Vec<Value> {
+            match self {
+                Self::Array(items) => read(items).clone(),
+                other => panic!("expected an array, got {}", other.type_of()),
+            }
+        }
+
+        /// A relative index (`slice`, `at`, `indexOf`'s start): negative counts from `length`.
+        fn relative(position: f64, length: usize) -> usize {
+            let position = if position.is_nan() { 0.0 } else { position.trunc() };
+            if position < 0.0 {
+                length.saturating_sub((-position).min(usize::MAX as f64) as usize)
+            } else {
+                (position.min(usize::MAX as f64) as usize).min(length)
+            }
+        }
+
+        /// `array.join(separator)` (`,` when `separator` is `None`).
+        pub fn join(&self, separator: Option<&[u16]>) -> Vec<u16> {
+            let items = self.snapshot();
+            let mut out = Vec::new();
+            let mut open = ::std::vec![self.identity()];
+            for (index, item) in items.iter().enumerate() {
+                if index > 0 {
+                    match separator {
+                        Some(separator) => out.extend_from_slice(separator),
+                        None => out.push(44),
+                    }
+                }
+                if !item.is_nullish() {
+                    item.write_text(&mut out, &mut open);
+                }
+            }
+            out
+        }
+
+        fn identity(&self) -> *const () {
+            match self {
+                Self::Array(items) => Arc::as_ptr(items).cast::<()>(),
+                Self::Object(object) => Arc::as_ptr(object).cast::<()>(),
+                _ => ::core::ptr::null(),
+            }
+        }
+
+        /// `array.indexOf(value, from)` (strict equality).
+        pub fn index_of(&self, value: &Value, from: Option<f64>) -> f64 {
+            let items = self.snapshot();
+            let start = from.map_or(0, |from| Self::relative(from, items.len()));
+            items[start..]
+                .iter()
+                .position(|item| item.strict_equals(value))
+                .map_or(-1.0, |at| (start + at) as f64)
+        }
+
+        /// `array.lastIndexOf(value, from)` (strict equality).
+        pub fn last_index_of(&self, value: &Value, from: Option<f64>) -> f64 {
+            let items = self.snapshot();
+            let length = items.len();
+            let end = match from {
+                None => length,
+                Some(from) => {
+                    let from = if from.is_nan() { 0.0 } else { from.trunc() };
+                    if from < 0.0 {
+                        let back = (-from).min(usize::MAX as f64) as usize;
+                        if back > length {
+                            return -1.0;
+                        }
+                        length - back + 1
+                    } else {
+                        (from.min(usize::MAX as f64) as usize).saturating_add(1).min(length)
+                    }
+                }
+            };
+            items[..end]
+                .iter()
+                .rposition(|item| item.strict_equals(value))
+                .map_or(-1.0, |at| at as f64)
+        }
+
+        /// `array.includes(value, from)` (SameValueZero: `NaN` finds `NaN`).
+        pub fn includes(&self, value: &Value, from: Option<f64>) -> bool {
+            let items = self.snapshot();
+            let start = from.map_or(0, |from| Self::relative(from, items.len()));
+            items[start..].iter().any(|item| match (item, value) {
+                (Self::Number(a), Self::Number(b)) => a == b || a.is_nan() && b.is_nan(),
+                _ => item.strict_equals(value),
+            })
+        }
+
+        /// `array.slice(start, end)`: a new array.
+        pub fn slice(&self, start: Option<f64>, end: Option<f64>) -> Value {
+            let items = self.snapshot();
+            let length = items.len();
+            let start = start.map_or(0, |start| Self::relative(start, length));
+            let end = end.map_or(length, |end| Self::relative(end, length)).max(start);
+            Value::array(items[start..end].to_vec())
+        }
+
+        /// `array.at(index)`.
+        pub fn at(&self, index: f64) -> Value {
+            let items = self.snapshot();
+            let index = if index.is_nan() { 0.0 } else { index.trunc() };
+            let at = if index < 0.0 { items.len() as f64 + index } else { index };
+            if at < 0.0 || at >= items.len() as f64 {
+                Value::Undefined
+            } else {
+                items[at as usize].clone()
+            }
+        }
+
+        /// `array.concat(...items)`: a new array; array arguments are spread one level.
+        pub fn concat(&self, others: Vec<Value>) -> Value {
+            let mut items = self.snapshot();
+            for other in others {
+                match &other {
+                    Self::Array(more) => items.extend(read(more).iter().cloned()),
+                    _ => items.push(other),
+                }
+            }
+            Value::array(items)
         }
 
         /// The element at `index` of an array a `for...of` loop walks, or `None` past its
@@ -524,7 +757,13 @@ pub mod __tsr_dyn {
                 Self::Bool(value) => out.extend(units(if *value { "true" } else { "false" })),
                 Self::Number(value) => out.extend(number_text(*value)),
                 Self::Text(value) => out.extend_from_slice(value),
-                Self::Object(_) => out.extend(units("[object Object]")),
+                Self::Object(object) => {
+                    let object = read(object);
+                    if object.get(&units("toString")).is_some() || object.get(&units("valueOf")).is_some() {
+                        panic!("converting a dynamically typed object with its own toString or valueOf to a primitive is unsupported");
+                    }
+                    out.extend(units("[object Object]"));
+                }
                 Self::Array(items) => {
                     // Array.prototype.join: a cycle is joined as the empty string.
                     let id = Arc::as_ptr(items).cast::<()>();
@@ -624,7 +863,7 @@ pub mod __tsr_dyn {
                         panic!("TypeError: Converting circular structure to JSON");
                     }
                     open.push(id);
-                    let entries = self.entries();
+                    let entries = self.entries().unwrap_or_default();
                     out.push(123);
                     let mut first = true;
                     for (key, value) in entries {

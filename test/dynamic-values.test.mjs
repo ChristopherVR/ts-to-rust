@@ -251,6 +251,82 @@ export function fields(): string {
 }
 `;
 
+const METHODS = `function attempt(run: () => string): string {
+  try {
+    return run();
+  } catch (error) {
+    return error instanceof TypeError ? 'TypeError: ' + error.message : 'other';
+  }
+}
+
+export function errors(): string {
+  const data: unknown = JSON.parse('{"a":null,"s":"abc","n":5,"list":[1,2]}');
+  const record = data as Record<string, unknown>;
+  const out: string[] = [];
+  out.push(attempt(() => String((record['a'] as Record<string, unknown>)['x'])));
+  out.push(attempt(() => String((record['missing'] as Record<string, unknown>).y)));
+  out.push(attempt(() => String((record['a'] as unknown[])[0])));
+  out.push(attempt(() => { (record['a'] as Record<string, unknown>)['x'] = 1; return 'set'; }));
+  out.push(attempt(() => { (record['nope'] as Record<string, unknown>)[3] = 1; return 'set'; }));
+  out.push(attempt(() => { (record['s'] as unknown as Record<string, unknown>)['x'] = 1; return 'set'; }));
+  out.push(attempt(() => { (record['s'] as unknown as Record<string, unknown>)['0'] = 1; return 'set'; }));
+  out.push(attempt(() => { (record['n'] as unknown as Record<string, unknown>)['x'] = 1; return 'set'; }));
+  out.push(attempt(() => { delete (record['a'] as Record<string, unknown>)['x']; return 'deleted'; }));
+  out.push(attempt(() => { delete (record['s'] as unknown as Record<string, unknown>)['length']; return 'deleted'; }));
+  out.push(attempt(() => { delete (record['s'] as unknown as Record<string, unknown>)['zz']; return 'deleted'; }));
+  out.push(attempt(() => String('k' in (record['s'] as unknown as Record<string, unknown>))));
+  out.push(attempt(() => String('k' in (record['n'] as unknown as Record<string, unknown>))));
+  out.push(attempt(() => String('k' in (record['a'] as unknown as Record<string, unknown>))));
+  out.push(attempt(() => Object.keys(record['a'] as Record<string, unknown>).join()));
+  out.push(attempt(() => String(Object.hasOwn(record['missing'] as Record<string, unknown>, 'k'))));
+  out.push(attempt(() => String(Object.entries(record['a'] as Record<string, unknown>).length)));
+  out.push(attempt(() => (record['a'] as object).toString()));
+  return out.join('\\n');
+}
+
+export function inherited(): string {
+  const data: unknown = JSON.parse('{"a":{"b":1},"list":[1,"x",null,[2,3]],"s":"str","n":-0,"t":true}');
+  const record = data as Record<string, unknown>;
+  const out: string[] = [];
+  for (const key of ['a', 'list', 's', 'n', 't']) {
+    const value = record[key];
+    if (value === undefined || value === null) continue;
+    out.push(key + ':' + value.toString() + ':' + String(value.constructor === Object) + String(value.constructor === Array)
+      + String(value.constructor === String) + String(value.constructor === Number) + String(value.constructor === Boolean));
+  }
+  out.push(String(record.hasOwnProperty('a')), String(record.hasOwnProperty('toString')), String('toString' in record),
+    String('hasOwnProperty' in record), String('map' in record), String('zzz' in record), String(record.constructor !== Object));
+  const list = record['list'];
+  if (Array.isArray(list)) out.push(String('map' in list), String('length' in list), String(list.hasOwnProperty(0)), String(list.hasOwnProperty('3')),
+    String(list.hasOwnProperty(4)), list.toString());
+  return out.join('|');
+}
+
+export function arrays(): string {
+  const data: unknown = JSON.parse('[3,"x",null,[2,3],{"k":1},true,-0,NaN]'.replace('NaN', '"nan"'));
+  const out: string[] = [];
+  if (Array.isArray(data)) {
+    out.push(data.join('-'), data.join(), String(data.indexOf('x')), String(data.includes(null)), String(data.indexOf(0)),
+      String(data.lastIndexOf(3)), String(data.includes('nope')), JSON.stringify(data.slice(1, 3)), JSON.stringify(data.at(-1)),
+      JSON.stringify(data.concat([1, 2])));
+    out.push(data.map(item => typeof item).join(','));
+    out.push(JSON.stringify(data.filter(item => typeof item === 'number' || item === null)));
+    out.push(String(data.some(item => item === null)), String(data.every(item => item !== undefined)));
+    out.push(JSON.stringify(data.find(item => Array.isArray(item) || item === 0)), String(data.findIndex(item => typeof item === 'boolean')));
+    let count = 0;
+    data.forEach(item => { if (typeof item === 'string') count += 1; });
+    out.push(String(count), String(data.reduce((total: number, item) => total + (typeof item === 'number' ? item : 0), 0)));
+    const nested = data[3];
+    if (Array.isArray(nested)) out.push(String(nested.map(item => Number(item) * 2).join('+')));
+  }
+  return out.join('|');
+}
+`;
+
+test('TypeErrors, inherited properties and array methods of dynamic values match JavaScript', async t => {
+  await compareStrings(t, METHODS, ['errors', 'inherited', 'arrays']);
+});
+
 test('JSON.parse into a dynamic value matches JavaScript', async t => {
   await compareStrings(t, PARSED, ['parsed']);
 });
@@ -265,12 +341,14 @@ test('JSON.parse errors and dynamic fields match JavaScript', async t => {
 
 test('dynamic values outside the exact forms fail at conversion', async t => {
   await rejects(t, [
-    ['method call', "export function f(x: unknown): string { return (x as Record<string, unknown>).toString(); }\nexport function g(): string { return f(1); }\n", /unsupported/u],
+    ['method call', "export function f(x: unknown): string { return String((x as Record<string, unknown>).valueOf()); }\nexport function g(): string { return f(1); }\n", /unsupported/u],
     ['loose equality', "export function f(): boolean { const x: unknown = JSON.parse('1'); return x == 1; }\n", /loose equality/u],
     ['compound assignment', "export function f(): void { const x: Record<string, unknown> = {}; x['a'] ??= 1; }\n", /unsupported|assignment/u],
     ['proto literal', "export function f(): unknown[] { const x: Record<string, unknown> = { __proto__: null }; return [x]; }\n", /__proto__/u],
     ['spread literal', "export function f(): string { const a: Record<string, unknown> = {}; const b: Record<string, unknown> = { ...a }; return JSON.stringify(b); }\n", /plain properties/u],
     ['reviver', "export function f(): string { const x: unknown = JSON.parse('1', (k, v) => v); return String(x); }\n", /reviver|unsupported/u],
+    ['type guard filter', "export function f(): number { const x: unknown = JSON.parse('[1]'); if (Array.isArray(x)) return x.filter((v): v is number => typeof v === 'number').length; return 0; }\n", /type guard/u],
+    ['callback changing the array', "export function f(): number { const x: unknown = JSON.parse('[1]'); if (Array.isArray(x)) return x.map(v => { x[0] = 2; return 1; }).length; return 0; }\n", /cannot change/u],
     ['record to dynamic', "interface P { a: number }\nexport function f(p: P): string { const x: Record<string, unknown> = { p }; return JSON.stringify(x); }\n", /unsupported|cannot/u],
   ]);
 });

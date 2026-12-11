@@ -49,6 +49,40 @@ mod __tsr_array_ops {
     }
 
     // @end-helper
+    // @helper array_splice
+    /// `items.splice(start, count, ...inserted)`: removes `count` elements at the relative index
+    /// `start` (all from `start` when `count` is absent, none when `start` is), inserts the new
+    /// elements there and returns the removed ones.
+    pub(super) fn splice<T>(
+        items: &mut ::std::vec::Vec<T>,
+        start: ::core::option::Option<f64>,
+        count: ::core::option::Option<f64>,
+        inserted: ::std::vec::Vec<T>,
+    ) -> ::std::vec::Vec<T> {
+        let integer = |value: f64| if value.is_nan() { 0.0 } else { value.trunc() };
+        let length = items.len();
+        let at = match start {
+            ::core::option::Option::None => 0,
+            ::core::option::Option::Some(start) => {
+                let start = integer(start);
+                if start < 0.0 {
+                    length.saturating_sub((-start).min(usize::MAX as f64) as usize)
+                } else {
+                    (start.min(usize::MAX as f64) as usize).min(length)
+                }
+            }
+        };
+        let removed = match (start, count) {
+            (::core::option::Option::None, _) => 0,
+            (::core::option::Option::Some(_), ::core::option::Option::None) => length - at,
+            (::core::option::Option::Some(_), ::core::option::Option::Some(count)) => {
+                integer(count).clamp(0.0, (length - at) as f64) as usize
+            }
+        };
+        items.splice(at..at + removed, inserted).collect()
+    }
+
+    // @end-helper
     // @helper array_search
     /// `items.includes(needle)` (SameValueZero: NaN finds NaN; `same_nan` is false for
     /// values that are never NaN) and `items.indexOf(needle)` / `lastIndexOf` (strict

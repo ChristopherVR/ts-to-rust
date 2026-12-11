@@ -22,6 +22,7 @@ Labelled loop control (`break label`, `continue label`) is not supported.
 
 - `if`, `while`, `for` and `?:` conditions and the operands of `!`, plus `&&` and `||` when their result is only tested, accept numbers, strings and optional numbers and strings using ECMAScript ToBoolean (zero, negative zero, NaN, the empty string and a missing element are false).
 - As values, `a || b` and `a && b` of two numbers or two strings give the deciding operand (the right side runs only when needed), as in JavaScript.
+- `a || b` where `a` is a number, string or boolean that may be `undefined` (any expression, evaluated once, such as `ref.method?.toLowerCase() || ''`) and `b` has its type (or may be `undefined` too) gives `a` when it is truthy, else `b`.
 - `a || b` where `a` is a pure read that may be empty (`T | undefined`, `T | null | undefined`) gives `a` when it is truthy, else `b`, converted to the expression's checked type (`options || {}`); `a && b` of a pure optional object read gives `b` when `a` is set, else `a`'s empty value.
 - `a && f();` and `a || f();` as statements are `if`s.
 - `(test && 'text') || ... || fallback` chains of non-empty string literals choose between the literals. `(test && a) || b` and `a && b` of possibly empty objects are supported.
