@@ -4373,6 +4373,7 @@ impl<'m> Emitter<'m> {
             | Expr::GenResume { .. }
             | Expr::StepDone { .. }
             | Expr::StepValue { .. }
+            | Expr::StepNew { .. }
             | Expr::GenErase { .. } => {
                 unreachable!("generator expressions are rendered above")
             }

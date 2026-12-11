@@ -37,7 +37,15 @@ The generator's body is a Rust `async` block, whose state machine is the generat
 - an error thrown by `return()` replaces a `break` or `return`, but a throw from the body wins over one from `return()`;
 - an error from `next()` itself does not call `return()`.
 
-A class whose `[Symbol.iterator]()` method returns an iterator (typically a generator method) can be iterated, spread and passed where an `Iterable` is expected.
+A class whose `[Symbol.iterator]()` method returns an iterator can be iterated, spread and passed where an `Iterable` is expected. The iterator is a generator (typically a generator method), or an object written by hand: an instance of a class with its own `next()` method, often the instance itself (`[Symbol.iterator]() { return this; }`).
+
+## Iterators written by hand
+
+An instance of a class with a `next()` method returning an `IteratorResult` is an iterator: for...of, spread, `Array.from` and `Iterable` parameters use it through an adapter generator that calls its `next()` until a result is done, and its `return()` method, if the class has one, when the loop leaves early (as IteratorClose does: not when `next()` throws or the iterator is done).
+
+- `next()` and `return()` must be instance methods without parameters (the loop calls them without arguments).
+- `next()` returns object literals `{ value, done }` (or `{ done: true }`, `{ value: undefined, done: true }`). A `done` that is not a literal (`{ value, done: this.at >= this.end }`) needs a value that is a name or a literal, which can be read whatever `done` is.
+- Calling `next()` directly is a method call like any other, and its result reads as in [The iteration protocol](#the-iteration-protocol).
 
 ## Other uses of iterators
 
@@ -58,4 +66,4 @@ A generator's body runs later, from `next()`, so it owns copies of what it captu
 
 ## Not supported
 
-Failing at conversion: async generators and `for await`; `yield` used as a value, and `next(value)`, where the generator type sends nothing (`TNext` is `undefined`, `unknown` or `any`: declare `Generator<T, TReturn, TNext>`); `result.value` of a result that may be either a yielded or a returned value of different types; `yield*` of an iterator returning or sent other types than the delegating generator; a generator function called where it is written that is named or takes arguments; generator functions capturing function values or borrowed bytes; iterator objects written by hand (a class with its own `next()` method used as an iterator); `entries()`, `keys()` and `values()` iterator objects outside `for...of`, other than reading a Map's or Set's first entry; and the copies described above when the original could change.
+Failing at conversion: async generators and `for await`; `yield` used as a value, and `next(value)`, where the generator type sends nothing (`TNext` is `undefined`, `unknown` or `any`: declare `Generator<T, TReturn, TNext>`); `result.value` of a result that may be either a yielded or a returned value of different types; `yield*` of an iterator returning or sent other types than the delegating generator; a generator function called where it is written that is named or takes arguments; generator functions capturing function values or borrowed bytes; iterator objects written by hand that are not class instances, and `next()` or `return()` methods taking parameters; `entries()`, `keys()` and `values()` iterator objects outside `for...of`, other than reading a Map's or Set's first entry; and the copies described above when the original could change.

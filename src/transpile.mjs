@@ -952,7 +952,7 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
     const iterated = generators.fromArray(value, target, node);
     if (iterated) return iterated;
     if (yieldedOf(target) && classOf(value.type)) {
-      const iterator = classIterator(value, node);
+      const iterator = classIterator(value, node, true);
       if (iterator.type === target) return iterator.ir;
     }
     const union = unionAt(target);
@@ -7710,18 +7710,51 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
   }
 
   // A class instance iterated (for...of, spread, an iterable argument): a call of its
-  // `[Symbol.iterator]()` method, which must return an iterator. Undefined for other values.
-  function classIterator(value, node) {
+  // `[Symbol.iterator]()` method, which must return an iterator: a generator, or an object
+  // with its own `next()` method (often the instance itself). With `asIterator`, the instance
+  // is used as an iterator itself (as `[Symbol.iterator]() { return this; }` returns it).
+  // Undefined for other values.
+  function classIterator(value, node, asIterator = false) {
     let type = checker.getNonNullableType(typeAt(node));
     if (type.flags & ts.TypeFlags.TypeParameter && type.isThisType) type = checker.getBaseConstraintOfType(type) ?? type;
     const info = classInstance(type);
     if (!info || !classOf(value.type)) return undefined;
-    let member;
-    for (let current = info; current && !member; current = current.base) member = current.members.get(ITERATOR_KEY);
+    const find = (start, key) => {
+      for (let current = start; current; current = current.base) if (current.members.has(key)) return current.members.get(key);
+      return undefined;
+    };
+    const member = find(info, ITERATOR_KEY);
+    const next = find(info, 'next');
+    const returnsThis = member && member.decl.body?.statements.length === 1 && ts.isReturnStatement(member.decl.body.statements[0])
+      && member.decl.body.statements[0].expression?.kind === K.ThisKeyword;
+    if (asIterator && next && (!member || returnsThis)) return handWritten(value, info, find, node);
     if (!member) fail(node, 'iterating an object needs a [Symbol.iterator]() method');
+    if (returnsThis && next) return handWritten(value, info, find, node);
     const fn = dispatch(member, 'method');
-    if (!yieldedOf(fn.result)) fail(member.decl, '[Symbol.iterator]() must return an iterator (for example, be a generator method)');
-    return { type: fn.result, ir: { kind: 'call', name: fn.name, args: [value.ir] } };
+    const iterator = { type: fn.result, ir: { kind: 'call', name: fn.name, args: [value.ir] } };
+    if (yieldedOf(fn.result)) return iterator;
+    const returned = classOf(fn.result) && classInstance(checker.getReturnTypeOfSignature(checker.getSignatureFromDeclaration(member.decl)));
+    if (returned && find(returned, 'next')) return handWritten(iterator, returned, find, member.decl);
+    fail(member.decl, '[Symbol.iterator]() must return an iterator (a generator, or an object with a next() method)');
+  }
+
+  // An instance of a class with its own `next()` method (and `return()`, if any) as an
+  // iterator: an adapter generator calling them (see generators.adapter).
+  function handWritten(value, info, find, node) {
+    const method = key => {
+      const member = find(info, key);
+      if (!member) return undefined;
+      if (!ts.isMethodDeclaration(member.decl) || member.decl.modifiers?.some(modifier => modifier.kind === K.StaticKeyword)) {
+        fail(member.decl, `an iterator's ${key} must be an instance method`);
+      }
+      if (member.decl.parameters.length) fail(member.decl, `an iterator's ${key}() is called without arguments: it cannot take parameters`);
+      return dispatch(member, 'method');
+    };
+    const next = method('next');
+    if (!next.result || !(definedOf(next.result) || /^step</u.test(next.result))) {
+      fail(find(info, 'next').decl, 'an iterator\'s next() must return an IteratorResult');
+    }
+    return generators.adapter(value, next, method('return'), node);
   }
 
   function collectMembers(info) {

@@ -64,7 +64,7 @@ impl Emitter<'_> {
                     let value = self
                         .owned_value(&bound.value, scope)?
                         .expect(bound.ty, "bound value")?;
-                    let name = format!("__tsr_bound_{}", bound.name);
+                    let name = bound.name.clone();
                     prelude.push(format!("let {name} = {value};"));
                     inner.bind(
                         &bound.name,
@@ -161,6 +161,20 @@ impl Emitter<'_> {
                     return invalid("the value of yield* of an iterator returning nothing");
                 }
                 (returned, text)
+            }
+            Expr::StepNew { ty, done, value } => {
+                let Some((yields, returns)) = ty.step_parts() else {
+                    return invalid(format!("an iterator result of {ty}"));
+                };
+                let target = if *done { returns } else { yields };
+                let value = match value {
+                    Some(value) => self
+                        .owned_value(value, scope)?
+                        .expect(target, "iterator result value")?,
+                    None => undefined(target),
+                };
+                let variant = if *done { "Done" } else { "Yield" };
+                (*ty, format!("{GEN}::Step::{variant}({value})"))
             }
             Expr::StepDone { input } => {
                 let (receiver, ty) = self.receiver(input, scope)?;

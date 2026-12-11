@@ -450,6 +450,11 @@ impl<'a> Effects<'a> {
                 self.throws = true;
                 self.expression(input);
             }
+            Expr::StepNew { value, .. } => {
+                if let Some(value) = value {
+                    self.expression(value);
+                }
+            }
             Expr::GenFromArray { input }
             | Expr::StepDone { input }
             | Expr::StepValue { input, .. }
@@ -1090,6 +1095,7 @@ pub(crate) fn is_generator_expression(expr: &Expr) -> bool {
             | Expr::GenResume { .. }
             | Expr::StepDone { .. }
             | Expr::StepValue { .. }
+            | Expr::StepNew { .. }
             | Expr::GenErase { .. }
     )
 }

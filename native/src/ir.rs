@@ -1174,6 +1174,15 @@ pub(crate) enum Expr {
         input: Box<Expr>,
         part: String,
     },
+    /// An iterator result of `type` (`step<T;R>`): `{ value, done }`, with a literal `done`
+    /// (no value: `undefined`).
+    StepNew {
+        #[serde(rename = "type")]
+        ty: Scalar,
+        done: bool,
+        #[serde(default)]
+        value: Option<Box<Expr>>,
+    },
     /// A generator object as an iterator returning and sent nothing (`gen<T>`): an adapter
     /// that forwards `next()`, `return()` and `throw()` to it.
     GenErase {

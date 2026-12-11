@@ -395,6 +395,7 @@ export function createGeneratorLowering(ctx) {
   // for anything else.
   function expression(node, locals) {
     if (ts.isYieldExpression(node)) return yieldValue(node, locals);
+    if (ts.isObjectLiteralExpression(node)) return resultLiteral(node, locals);
     if (ts.isCallExpression(node)) {
       const callee = node.expression;
       const called = ctx.stripParens(callee);
@@ -427,6 +428,95 @@ export function createGeneratorLowering(ctx) {
       return step;
     }
     return undefined;
+  }
+
+  // `{ value, done }` where an iterator result is expected (the `next()` of an iterator written
+  // by hand): undefined for other object literals. A `done` that is not a literal needs a
+  // value that reading twice (or not at all) cannot tell apart: a name or a literal.
+  function resultLiteral(node, locals) {
+    const contextual = checker.getContextualType(node);
+    if (!contextual || !resultOf(contextual)) return undefined;
+    const type = valueType(contextual);
+    if (!type) fail(node, 'unsupported iterator result type: ' + checker.typeToString(contextual));
+    const parts = { done: undefined, value: undefined };
+    for (const property of node.properties) {
+      const name = (ts.isPropertyAssignment(property) || ts.isShorthandPropertyAssignment(property)) && ts.isIdentifier(property.name)
+        ? property.name.text : undefined;
+      if (!name || !(name in parts) || parts[name]) fail(property, 'an iterator result literal takes `value` and `done` properties only');
+      parts[name] = property;
+    }
+    const read = property => {
+      if (ts.isShorthandPropertyAssignment(property)) {
+        const local = locals.get(checker.getShorthandAssignmentValueSymbol(property));
+        if (!local) fail(property, 'a shorthand property must name a local');
+        return ctx.owned({ type: local.type, ir: { kind: 'variable', name: local.name } }, property.name);
+      }
+      return ctx.owned(ctx.expression(property.initializer, locals), property.initializer);
+    };
+    const valueNode = parts.value && (ts.isShorthandPropertyAssignment(parts.value) ? parts.value.name : ctx.stripParens(parts.value.initializer));
+    const isUndefined = !valueNode || ts.isIdentifier(valueNode) && valueNode.text === 'undefined' && !locals.get(checker.getSymbolAtLocation(valueNode));
+    const pure = isUndefined || ts.isIdentifier(valueNode) || ts.isLiteralExpression(valueNode)
+      || [K.TrueKeyword, K.FalseKeyword, K.NullKeyword].includes(valueNode.kind);
+    const doneNode = parts.done && (ts.isShorthandPropertyAssignment(parts.done) ? parts.done.name : ctx.stripParens(parts.done.initializer));
+    const done = !doneNode || doneNode.kind === K.FalseKeyword ? false : doneNode.kind === K.TrueKeyword ? true : undefined;
+    const step = stepOf(type);
+    const yields = step ? step.yields : ctx.definedOf(type);
+    const returns = step ? step.returns : 'void';
+    const yielded = () => {
+      if (isUndefined && !ctx.definedOf(yields) && !yields.startsWith('nullish<')) fail(node, 'an iterator result that is not done needs a value');
+      return isUndefined ? ctx.coerce({ type: 'undefined', ir: null }, yields, node) : ctx.coerce(read(parts.value), yields, parts.value);
+    };
+    const returned = () => {
+      if (returns === 'void') {
+        if (!pure) fail(parts.value, 'the value of a done iterator result whose type returns nothing is dropped: it must be a name or a literal');
+        return null;
+      }
+      return isUndefined ? null : ctx.coerce(read(parts.value), returns, parts.value);
+    };
+    const make = isDone => {
+      if (step) return { kind: 'stepnew', type, done: isDone, value: isDone ? returned() : yielded() };
+      if (isDone) {
+        returned();
+        return { kind: 'undefined', type };
+      }
+      return { kind: 'some', value: yielded() };
+    };
+    if (done !== undefined) return { type, ir: make(done) };
+    if (!pure) fail(parts.value, 'with a `done` that is not a literal, an iterator result value must be a name or a literal');
+    const test = read(parts.done);
+    if (test.type !== 'bool') fail(parts.done, 'done must be a boolean');
+    return { type, ir: { kind: 'conditional', test: test.ir, yes: make(true), no: make(false) } };
+  }
+
+  // An object written by hand used as an iterator: an adapter generator calling its `next()`
+  // (a method whose result `next` types) until it is done, and its `return()` method (`close`,
+  // if it has one) when the adapter is closed early, as IteratorClose does.
+  let adapters = 0;
+  function adapter(source, next, close, node) {
+    const id = adapters++;
+    const object = `__tsr_object${id}`;
+    const stepName = `__tsr_result${id}`;
+    const open = `__tsr_opened${id}`;
+    const step = stepOf(next.result);
+    const yields = step ? step.yields : ctx.definedOf(next.result);
+    if (!yields) fail(node, 'unsupported iterator result type');
+    const type = generatorType({ yields });
+    const result = { kind: 'variable', name: stepName };
+    const call = fn => ({ kind: 'call', name: fn.name, args: [{ kind: 'variable', name: object }] });
+    const flag = value => ({ kind: 'assign', name: open, op: '=', value: { kind: 'literal', type: 'bool', value: String(value) } });
+    const loop = { kind: 'for', init: [], update: [], body: [
+      ...close ? [flag(false)] : [],
+      { kind: 'let', name: stepName, type: next.result, mutable: false, value: call(next) },
+      { kind: 'if', test: step ? { kind: 'stepdone', input: result } : { kind: 'isundefined', value: result, negate: false },
+        yes: [{ kind: 'break' }] },
+      ...close ? [flag(true)] : [],
+      { kind: 'yield', value: step ? { kind: 'stepvalue', input: result, part: 'yield' } : { kind: 'unwrap', value: result } },
+    ] };
+    const body = close
+      ? [{ kind: 'let', name: open, type: 'bool', mutable: true, value: { kind: 'literal', type: 'bool', value: 'false' } },
+        { kind: 'try', body: [loop], finally: [{ kind: 'if', test: { kind: 'variable', name: open }, yes: [{ kind: 'expr', value: call(close) }] }] }]
+      : [loop];
+    return { type, ir: { kind: 'generator', type, body, owns: false, bind: { name: object, type: source.type, value: source.ir } } };
   }
 
   // `result.done` and `result.value` of an iterator result (`step<T;R>`). TypeScript narrows
@@ -518,6 +608,6 @@ export function createGeneratorLowering(ctx) {
     ];
   }
 
-  return { valueType, body, statement, expression, fromArray, forOf, checkArguments, checkCaptures, isGenerator, resultOf, containsIterator,
+  return { valueType, body, statement, expression, fromArray, forOf, adapter, checkArguments, checkCaptures, isGenerator, resultOf, containsIterator,
     checkSuspendedLoop };
 }
