@@ -26,6 +26,7 @@ JavaScript reference identity must never become observable, so aliasing a local 
 - Element writes `xs[i] = value` (inside the array or just past its end; other indexes would leave holes or set properties, and panic).
 - `push`, `pop` (on a local, or a parameter the function then changes), `slice`.
 - `join` of string, number and boolean arrays.
+- `at(index)`: an integer index (truncated; NaN is 0) counted from the end when negative, `undefined` outside the array.
 - `includes(x)` (SameValueZero: NaN is found, `-0` equals `0`), `indexOf(x)` and `lastIndexOf(x)` (`===`) over arrays of numbers, strings and booleans (without a start index).
 - `for (const x of xs)` (also over a `Uint8Array`, and over a string by code point, as are `[...text]` and `Array.from(text)`: a surrogate pair is one element, a lone surrogate its own).
 - The callback methods `map`, `filter`, `some`, `every`, `find`, `findIndex`, `reduce`, `flatMap` and `forEach`. A callback parameter (other than `reduce`'s accumulator) may be a destructuring pattern, unpacked at the start of the body as a `const` declaration would be: `forEach(([key, value], i) => ...)` over tuples or arrays, `map(({ x, y: why }) => ...)` over records; the same holds for `sort` comparators. Nested patterns and defaults fail at conversion, as in declarations, and so do patterns in async callbacks.

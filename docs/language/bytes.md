@@ -25,6 +25,8 @@ Required parameters typed as the built-in `Uint8Array` (also `Uint8Array | Uint8
 - `.set(source, offset?)` (a RangeError panic when the source does not fit), `.fill(value, start?, end?)`, `.slice` (a copy), `.subarray` (a borrowed window), `for...of` and returning.
 - `.join(separator?)`, `.indexOf(x)`, `.lastIndexOf(x)` and `.includes(x)`, as on a number array of the elements (also on borrowed `Uint8Array`s).
 - `.reverse()` and `.sort()` (numeric order) as statements on a local or a parameter the function changes; their result (the receiver itself) cannot be used, and `sort` with a comparator fails at conversion.
+- `new Int32Array(n).fill(value)` (any integer typed array) as a value: a new array of the value converted to the element type.
+- `some`, `every`, `find`, `findIndex`, `reduce` and `forEach` over a typed array (or its `subarray`) held by a name, as over a number array; the callback may not use that array.
 - `[...bytes]` and `Array.from(bytes)` of a `Uint8Array`, `Uint32Array` or `Int32Array` give a number array.
 
 ### Ownership rules

@@ -11,6 +11,19 @@ mod __tsr_array_ops {
     }
 
     // @end-helper
+    // @helper array_at_relative
+    /// `items.at(index)`: ToIntegerOrInfinity of the index, counted from the end when negative.
+    pub(super) fn at_relative<T: ::core::clone::Clone>(items: &[T], index: f64) -> Option<T> {
+        let index = if index.is_nan() { 0.0 } else { index.trunc() };
+        let index = if index < 0.0 { index + items.len() as f64 } else { index };
+        if index >= 0.0 && index < items.len() as f64 {
+            items.get(index as usize).cloned()
+        } else {
+            None
+        }
+    }
+
+    // @end-helper
     // @helper array_slice
     /// `items.slice(start, end)`: relative indices (negative counts from the end), clamped.
     pub(super) fn slice<T: ::core::clone::Clone>(

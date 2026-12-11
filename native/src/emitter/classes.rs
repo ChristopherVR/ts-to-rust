@@ -450,6 +450,7 @@ impl<'m> Emitter<'m> {
         target: &Target,
         index: &Expr,
         module: &str,
+        function: &str,
         convert: &str,
         scope: &Scopes,
     ) -> Result<String> {
@@ -461,11 +462,11 @@ impl<'m> Emitter<'m> {
         place.prelude.push(format!("let {temp} = {index};"));
         let read = match &place.accessor {
             Some(field) => format!(
-                "{}.with(|o| self::{module}::at(o.ref_{field}().as_slice(), {temp}){convert})",
+                "{}.with(|o| self::{module}::{function}(o.ref_{field}().as_slice(), {temp}){convert})",
                 place.receiver
             ),
             None => format!(
-                "{}.with(|v| self::{module}::at(v.as_slice(), {temp}){convert})",
+                "{}.with(|v| self::{module}::{function}(v.as_slice(), {temp}){convert})",
                 place.receiver
             ),
         };

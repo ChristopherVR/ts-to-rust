@@ -525,6 +525,7 @@ impl<'a> Effects<'a> {
             }
             Expr::Binary { left, right, .. }
             | Expr::Pow { left, right }
+            | Expr::SameValue { left, right }
             | Expr::Choose { left, right, .. }
             | Expr::TextConcat { left, right }
             | Expr::ByteCompare { left, right, .. }
@@ -536,6 +537,7 @@ impl<'a> Effects<'a> {
             | Expr::ArrayAt {
                 input: left,
                 index: right,
+                ..
             }
             | Expr::DictGet {
                 input: left,
@@ -754,8 +756,13 @@ impl<'a> Effects<'a> {
                 self.expression(value);
             }
             Expr::ArrayRange { length } => self.expression(length),
-            Expr::TypedNew { length, source, .. } => {
-                for value in [length, source].into_iter().flatten() {
+            Expr::TypedNew {
+                length,
+                source,
+                fill,
+                ..
+            } => {
+                for value in [length, source, fill].into_iter().flatten() {
                     self.expression(value);
                 }
             }

@@ -97,7 +97,7 @@ A `Math` function of one number can also be a function-typed parameter's default
 
 ## Comparisons
 
-Numbers compare as in JavaScript (NaN compares false). Strings compare with `<`, `<=`, `>` and `>=` by UTF-16 code units.
+Numbers compare as in JavaScript (NaN compares false). Strings compare with `<`, `<=`, `>` and `>=` by UTF-16 code units. `Object.is(a, b)` of two numbers is SameValue (NaN is itself, `0` is not `-0`); of two strings or booleans it is `===`; other operands fail at conversion.
 
 ## `bigint`
 

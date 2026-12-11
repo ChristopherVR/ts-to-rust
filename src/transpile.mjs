@@ -3040,6 +3040,18 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
           const value = coerce(expression(node.arguments[0], locals), element, node.arguments[0]);
           return { type, ir: { kind: 'arrayfill', type, length: length.ir, value } };
         }
+        if (ts.isNewExpression(made) && ts.isIdentifier(made.expression) && TYPED_ARRAYS.has(made.expression.text)
+            && builtin(made.expression) && made.arguments?.length === 1) {
+          // `new Int32Array(n).fill(v)`: a fresh typed array of the value, converted to the
+          // element type (`-1` in a Uint8Array is 255).
+          const created = expression(made, locals);
+          if (created.ir.kind !== 'typednew' || !created.ir.length || created.ir.buffer || !numericTyped(created.type)) {
+            fail(made, 'fill of a new typed array needs a length');
+          }
+          const value = expression(node.arguments[0], locals);
+          if (value.type !== 'f64') fail(node.arguments[0], 'fill takes a number');
+          return { type: created.type, ir: { ...created.ir, fill: value.ir } };
+        }
       }
       if (ts.isIdentifier(target) && (target.text === 'BigInt' || target.text === 'Number') && builtin(target)
           && node.arguments.length === 1) {
@@ -4205,9 +4217,28 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
     if (!ts.isPropertyAccessExpression(target) || q(target)
         || !Object.hasOwn(CALLBACK_OPS, target.name.text)) return undefined;
     const receiverType = typeAt(target.expression);
-    if (!checker.isArrayType(receiverType) && !checker.isTupleType(receiverType)) return undefined;
     const op = CALLBACK_OPS[target.name.text];
-    const input = expression(target.expression, locals);
+    let input;
+    if (!checker.isArrayType(receiverType) && !checker.isTupleType(receiverType)) {
+      // A typed array's elements as numbers, for the methods that only read them: the callback
+      // reads a copy, which it cannot tell apart while nothing changes the typed array.
+      const typed = ['some', 'every', 'find', 'findindex', 'foreach', 'reduce'].includes(op)
+        && safeValueType(receiverType);
+      if (typed !== 'bytes' && !numericTyped(typed)) return undefined;
+      let root = stripParens(target.expression);
+      while (ts.isCallExpression(root) && ts.isPropertyAccessExpression(root.expression)) root = stripParens(root.expression.expression);
+      const symbol = ts.isIdentifier(root) && checker.getSymbolAtLocation(root);
+      if (!symbol) fail(target.expression, 'a typed array callback method needs the array held by a name');
+      for (const arg of node.arguments) {
+        (function scan(child) {
+          if (ts.isIdentifier(child) && checker.getSymbolAtLocation(child) === symbol) {
+            fail(child, 'a typed array callback cannot use the array it iterates');
+          }
+          ts.forEachChild(child, scan);
+        })(arg);
+      }
+      input = { type: arrayOf('f64'), ir: { kind: 'typedtoarray', input: expression(target.expression, locals).ir } };
+    } else input = expression(target.expression, locals);
     const element = elementOf(input.type);
     if (!element) fail(target.expression, 'array callback methods require an array of supported values');
     const reduce = op === 'reduce';
@@ -4996,6 +5027,18 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
     const global = ts.isIdentifier(target) && builtin(target) ? target.text
       : ts.isPropertyAccessExpression(target) && ts.isIdentifier(target.expression) && target.expression.text === 'Number'
         && builtin(target.expression) ? 'Number.' + target.name.text : undefined;
+    if (ts.isPropertyAccessExpression(target) && ts.isIdentifier(target.expression) && target.expression.text === 'Object'
+        && builtin(target.expression) && target.name.text === 'is') {
+      // SameValue: numbers tell NaN and -0 apart; strings and booleans compare as `===`.
+      const values = args();
+      if (values.length !== 2 || values[0].type !== values[1].type) fail(node, 'Object.is requires two values of one type');
+      const [left, right] = values;
+      if (left.type === 'f64') return { type: 'bool', ir: { kind: 'samevalue', left: left.ir, right: right.ir } };
+      if (left.type === 'text' || left.type === 'bool') {
+        return { type: 'bool', ir: { kind: 'binary', op: '===', left: left.ir, right: right.ir } };
+      }
+      fail(node, 'Object.is requires numbers, strings or booleans');
+    }
     switch (global) {
       case 'parseInt': case 'Number.parseInt': {
         const [input, ...rest] = args();
@@ -5120,6 +5163,12 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
       return { type: name === 'includes' ? 'bool' : 'f64',
         ir: { kind: 'arraysearch', op: name.toLowerCase(), input: input.ir, needle: needle.ir } };
     }
+    if (elementOf(receiverType) && name === 'at' && node.arguments.length === 1) {
+      // `items.at(i)`: an element counted from the end when `i` is negative, else `undefined`.
+      const input = expression(target.expression, locals);
+      const [index] = expectTypes(args(), ['f64']);
+      return { type: elementRead(input.type), ir: { kind: 'arrayat', input: input.ir, index, relative: true } };
+    }
     if (elementOf(receiverType) && name === 'slice' && node.arguments.length <= 2) {
       const input = expression(target.expression, locals);
       const [start, end] = expectTypes(args(), ['f64', 'f64']);
@@ -5128,6 +5177,25 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
       return { type: input.type, ir };
     }
     if (receiverType !== 'text') return undefined;
+    if (name === 'toLocaleLowerCase' || name === 'toLocaleUpperCase') {
+      // Locales map case alike except Turkish, Azerbaijani and Lithuanian. A literal locale of
+      // another language is the plain mapping; without one, the host's default locale decides,
+      // so text with a character those locales map differently panics (see `locale_case`).
+      const upper = name === 'toLocaleUpperCase';
+      const input = expression(target.expression, locals);
+      if (node.arguments.length > 1) fail(node, name + ' takes at most a locale');
+      const locale = node.arguments[0] && stripParens(node.arguments[0]);
+      if (locale) {
+        if (!ts.isStringLiteralLike(locale)) fail(locale, name + ' needs a string literal locale');
+        const language = locale.text.split(/[-_]/u)[0].toLowerCase();
+        if (!/^[a-z]{2,8}$/u.test(language) || ['tr', 'az', 'lt'].includes(language)) {
+          fail(locale, name + ' with the ' + JSON.stringify(locale.text) + ' locale is unsupported');
+        }
+        return { type: 'text', ir: { kind: 'textop', op: upper ? 'upper' : 'lower', input: input.ir, args: [] } };
+      }
+      if (insideCaughtBlock(node)) fail(node, name + ' without a locale (which panics on locale-dependent text) inside a try block with a catch clause is unsupported');
+      return { type: 'text', ir: { kind: 'textop', op: upper ? 'localeupper' : 'localelower', input: input.ir, args: [] } };
+    }
     const search = { includes: 'includes', startsWith: 'startswith', endsWith: 'endswith', indexOf: 'indexof' };
     const ops = { trim: ['trim', []], trimStart: ['trimstart', []], trimEnd: ['trimend', []],
       toUpperCase: ['upper', []], toLowerCase: ['lower', []], substring: ['substring', ['f64', 'f64']],
@@ -5272,10 +5340,12 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
       }
       return { type: optionalOf('match'), ir: call('exec', receiverRegex, input) };
     }
-    // `text.replace('literal', fn)`: the literal string is matched as an escaped pattern (global
-    // for replaceAll), which finds the same occurrences, including an empty pattern's.
+    // `text.replace('literal', replacement)`: the literal string is matched as an escaped pattern
+    // (global for replaceAll), which finds the same occurrences, including an empty pattern's;
+    // a replacement string's `$` patterns mean the same for both (a pattern has no groups).
     const replacer = node.arguments.length === 2 && isFunctionNode(node.arguments[1]);
-    const literalPattern = replacer && ['replace', 'replaceAll'].includes(name)
+    const literalPattern = node.arguments.length === 2 && ['replace', 'replaceAll'].includes(name)
+      && valueType(typeAt(target.expression)) === 'text'
       && (ts.isStringLiteral(stripParens(node.arguments[0])) || ts.isNoSubstitutionTemplateLiteral(stripParens(node.arguments[0])));
     const regex = literalPattern ? patternOfText(stripParens(node.arguments[0]).text, name === 'replaceAll')
       : node.arguments.length ? regexOf(node.arguments[0]) : undefined;

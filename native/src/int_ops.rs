@@ -171,6 +171,17 @@ mod __tsr_int_ops {
     }
 
     // @end-helper
+    // @helper same_value
+    /// `Object.is` of numbers (SameValue): NaN is itself, and +0 is not -0.
+    pub(super) fn same_value(left: f64, right: f64) -> bool {
+        if left.is_nan() {
+            right.is_nan()
+        } else {
+            left == right && left.is_sign_negative() == right.is_sign_negative()
+        }
+    }
+
+    // @end-helper
     // @helper increment
     /// `i++` / `i--` (the old value) and `++i` / `--i` (the new value) as expressions.
     pub(super) fn increment(place: &mut f64, delta: f64, prefix: bool) -> f64 {

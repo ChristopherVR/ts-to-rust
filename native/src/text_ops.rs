@@ -357,6 +357,29 @@ mod __tsr_text_ops {
     }
 
     // @end-helper
+    // @helper locale_case
+    /// `toLocaleUpperCase()` / `toLocaleLowerCase()` with the host's default locale, which
+    /// compiled code does not know. Every locale maps case as `toUpperCase` / `toLowerCase`
+    /// do except Turkish, Azerbaijani and Lithuanian, which differ only for the characters
+    /// below; text holding one of them panics instead of guessing the locale.
+    pub(super) fn locale_case(text: &[u16], upper: bool) -> Vec<u16> {
+        // I, J, Ì, Í, Ĩ, Į, İ and the combining dot above (lower); i and the dot (upper).
+        let sensitive: &[u16] = if upper {
+            &[0x69, 0x307]
+        } else {
+            &[0x49, 0x4a, 0xcc, 0xcd, 0x128, 0x12e, 0x130, 0x307]
+        };
+        if text.iter().any(|unit| sensitive.contains(unit)) {
+            ::core::panic!(
+                "toLocale{}Case depends on the host locale for this text; use to{}Case or pass a locale",
+                if upper { "Upper" } else { "Lower" },
+                if upper { "Upper" } else { "Lower" }
+            );
+        }
+        change_case(text, upper)
+    }
+
+    // @end-helper
     // @helper substring
     pub(super) fn substring(text: &[u16], start: f64, end: f64) -> Vec<u16> {
         let a = clamped(text, start.max(0.0));

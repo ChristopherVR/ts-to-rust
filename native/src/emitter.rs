@@ -4514,6 +4514,8 @@ impl<'m> Emitter<'m> {
                     | T::TrimEnd
                     | T::Upper
                     | T::Lower
+                    | T::LocaleUpper
+                    | T::LocaleLower
                     | T::ParseFloat
                     | T::ToNumber
                     | T::CodePoints => 0,
@@ -4538,6 +4540,7 @@ impl<'m> Emitter<'m> {
                 let helpers: &[&'static str] = match op {
                     T::Trim | T::TrimStart | T::TrimEnd => &["trim", "text_space", "text_vec"],
                     T::Upper | T::Lower => &["change_case", "text_vec"],
+                    T::LocaleUpper | T::LocaleLower => &["locale_case", "change_case", "text_vec"],
                     T::Substring => &["substring", "text_clamped", "text_integer", "text_vec"],
                     T::PadStart | T::PadEnd => &["pad", "text_integer", "text_vec"],
                     T::Repeat => &["repeat", "text_integer", "text_vec"],
@@ -4593,6 +4596,8 @@ impl<'m> Emitter<'m> {
                     T::TrimEnd => (Scalar::Text, format!("trim({view}, false, true)")),
                     T::Upper => (Scalar::Text, format!("change_case({view}, true)")),
                     T::Lower => (Scalar::Text, format!("change_case({view}, false)")),
+                    T::LocaleUpper => (Scalar::Text, format!("locale_case({view}, true)")),
+                    T::LocaleLower => (Scalar::Text, format!("locale_case({view}, false)")),
                     T::Substring => (
                         Scalar::Text,
                         format!(
@@ -5600,10 +5605,16 @@ impl<'m> Emitter<'m> {
                 length,
                 source,
                 buffer,
+                fill,
             } => {
                 let Some(kind) = ty.typed() else {
                     return invalid("typed array construction requires a typed array type");
                 };
+                if fill.is_some()
+                    && (length.is_none() || *buffer || kind == crate::types::Typed::View)
+                {
+                    return invalid("fill of a new typed array requires a length");
+                }
                 let element = kind.rust();
                 let module = self.typed_module().to_owned();
                 match (length, source) {
@@ -5612,14 +5623,29 @@ impl<'m> Emitter<'m> {
                             .expression(length, scope)?
                             .expect(Scalar::F64, "typed array length")?;
                         self.require_helpers(&["typed_new"]);
-                        (
-                            *ty,
-                            if *buffer {
-                                format!("self::{module}::zeroed_as::<{element}>({length}, true)")
-                            } else {
-                                format!("self::{module}::zeroed::<{element}>({length})")
-                            },
-                        )
+                        let made = if *buffer {
+                            format!("self::{module}::zeroed_as::<{element}>({length}, true)")
+                        } else {
+                            format!("self::{module}::zeroed::<{element}>({length})")
+                        };
+                        match fill {
+                            Some(value) => {
+                                let value = self
+                                    .expression(value, scope)?
+                                    .expect(Scalar::F64, "fill value")?;
+                                let array = self.fresh_pattern_name("__tsr_filled");
+                                let number = self.fresh_pattern_name("__tsr_fill_value");
+                                let converted = self.typed_conversion(kind, &number);
+                                (
+                                    *ty,
+                                    format!(
+                                        "{{ let mut {array}: ::std::vec::Vec<{element}> = {made}; \
+                                         let {number}: f64 = {value}; {array}.fill({converted}); {array} }}"
+                                    ),
+                                )
+                            }
+                            None => (*ty, made),
+                        }
                     }
                     (None, Some(source)) => {
                         let source_ty = self.expression_type(source, scope)?;
@@ -5674,6 +5700,7 @@ impl<'m> Emitter<'m> {
                         target,
                         index,
                         &module,
+                        "at",
                         ".map(::core::primitive::f64::from)",
                         scope,
                     )?,
@@ -5912,7 +5939,11 @@ impl<'m> Emitter<'m> {
                 let input = self.array_view(input, scope)?;
                 (Scalar::F64, wrap(format!("{input}.len() as f64")))
             }
-            Expr::ArrayAt { input, index } if matches!(&**input, Expr::Load { .. }) => {
+            Expr::ArrayAt {
+                input,
+                index,
+                relative,
+            } if matches!(&**input, Expr::Load { .. }) => {
                 let ty = self.expression_type(input, scope)?;
                 let Some(optional) = ty.optional_element() else {
                     return invalid(format!("index reads are unsupported for {ty}"));
@@ -5920,7 +5951,12 @@ impl<'m> Emitter<'m> {
                 let Expr::Load { target } = &**input else {
                     unreachable!("matched a field read")
                 };
-                self.require_helpers(&["array_at"]);
+                let (helper, function) = if *relative {
+                    ("array_at_relative", "at_relative")
+                } else {
+                    ("array_at", "at")
+                };
+                self.require_helpers(&[helper]);
                 let module = self.array_module().to_owned();
                 let flatten = if ty.flattens_element() {
                     ".flatten()"
@@ -5929,10 +5965,14 @@ impl<'m> Emitter<'m> {
                 };
                 (
                     optional,
-                    self.load_at(target, index, &module, flatten, scope)?,
+                    self.load_at(target, index, &module, function, flatten, scope)?,
                 )
             }
-            Expr::ArrayAt { input, index } => {
+            Expr::ArrayAt {
+                input,
+                index,
+                relative,
+            } => {
                 let ty = self.expression_type(input, scope)?;
                 let Some(optional) = ty.optional_element() else {
                     return invalid(format!("index reads are unsupported for {ty}"));
@@ -5941,7 +5981,12 @@ impl<'m> Emitter<'m> {
                 let index = self
                     .expression(index, scope)?
                     .expect(Scalar::F64, "array index")?;
-                self.require_helpers(&["array_at"]);
+                let (helper, function) = if *relative {
+                    ("array_at_relative", "at_relative")
+                } else {
+                    ("array_at", "at")
+                };
+                self.require_helpers(&[helper]);
                 let module = self.array_module();
                 let flatten = if ty.flattens_element() {
                     ".flatten()"
@@ -5950,7 +5995,7 @@ impl<'m> Emitter<'m> {
                 };
                 (
                     optional,
-                    format!("self::{module}::at({input}, {index}){flatten}"),
+                    format!("self::{module}::{function}({input}, {index}){flatten}"),
                 )
             }
             Expr::Increment {
@@ -6281,10 +6326,17 @@ impl<'m> Emitter<'m> {
                 let no = self
                     .expression(no, scope)?
                     .expect(yes.ty, "conditional branch")?;
-                (
-                    yes.ty,
-                    wrap(format!("if {test} {{ {} }} else {{ {no} }}", yes.rust)),
-                )
+                // A test that is itself a block is bound first (Clippy's blocks_in_conditions).
+                let rust = if test.starts_with('{') {
+                    let name = self.fresh_pattern_name("__tsr_test");
+                    format!(
+                        "{{ let {name}: bool = {test}; if {name} {{ {} }} else {{ {no} }} }}",
+                        yes.rust
+                    )
+                } else {
+                    wrap(format!("if {test} {{ {} }} else {{ {no} }}", yes.rust))
+                };
+                (yes.ty, rust)
             }
             Expr::Call { name, args } => {
                 if scope.get(name).is_some() {
@@ -6915,6 +6967,19 @@ impl<'m> Emitter<'m> {
                     ),
                 )
             }
+            Expr::SameValue { left, right } => {
+                let left = self
+                    .expression(left, scope)?
+                    .expect(Scalar::F64, "Object.is operand")?;
+                let right = self
+                    .expression(right, scope)?
+                    .expect(Scalar::F64, "Object.is operand")?;
+                self.require_helpers(&["same_value"]);
+                (
+                    Scalar::Bool,
+                    format!("self::{}::same_value({left}, {right})", self.int_module()),
+                )
+            }
             Expr::Extremum { op, args } => {
                 let args = args
                     .iter()
@@ -7140,6 +7205,7 @@ fn independent(expr: &Expr, name: &str) -> bool {
         | Expr::Field { input: value, .. } => independent(value, name),
         Expr::Binary { left, right, .. }
         | Expr::Pow { left, right }
+        | Expr::SameValue { left, right }
         | Expr::Choose { left, right, .. } => independent(left, name) && independent(right, name),
         Expr::Conditional { test, yes, no } => {
             independent(test, name) && independent(yes, name) && independent(no, name)

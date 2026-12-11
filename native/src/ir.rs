@@ -187,6 +187,11 @@ pub(crate) enum TextOp {
     TrimEnd,
     Upper,
     Lower,
+    /// `toLocaleUpperCase()` / `toLocaleLowerCase()` in the host's default locale: the plain
+    /// mapping, which every locale shares unless the text has a character that Turkish,
+    /// Azerbaijani or Lithuanian map differently (then it panics).
+    LocaleUpper,
+    LocaleLower,
     Substring,
     PadStart,
     PadEnd,
@@ -612,6 +617,11 @@ pub(crate) enum Expr {
         left: Box<Expr>,
         right: Box<Expr>,
     },
+    /// `Object.is(left, right)` of numbers: SameValue (NaN is itself, +0 is not -0).
+    SameValue {
+        left: Box<Expr>,
+        right: Box<Expr>,
+    },
     /// ECMAScript ToBoolean of a number, string or optional byte, used only where the
     /// source tests the value as a condition.
     Truthy {
@@ -630,6 +640,9 @@ pub(crate) enum Expr {
     ArrayAt {
         input: Box<Expr>,
         index: Box<Expr>,
+        /// `items.at(index)`: an integer index (truncated, NaN is 0), negative from the end.
+        #[serde(default)]
+        relative: bool,
     },
     /// `value === undefined` (or `!==` when `negate`).
     IsUndefined {
@@ -978,6 +991,10 @@ pub(crate) enum Expr {
         /// `new ArrayBuffer(length)`: the bytes of a buffer (its RangeError differs).
         #[serde(default)]
         buffer: bool,
+        /// `new T(length).fill(value)`: every element set to the value, converted to the
+        /// element type, after the array is made.
+        #[serde(default)]
+        fill: Option<Box<Expr>>,
     },
     /// A typed array index read: a number, or `undefined` outside the array.
     TypedAt {
