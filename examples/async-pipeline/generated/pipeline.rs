@@ -1434,6 +1434,19 @@ mod __tsr_int_ops {
         }
     }
 
+    /// The shortest round-tripping decimal digits of a finite nonzero `|value|` and the decimal
+    /// exponent of the first digit.
+    fn shortest(value: f64) -> (::std::string::String, i32) {
+        let scientific = ::std::format!("{:e}", value.abs());
+        let (mantissa, exponent) = scientific
+            .split_once('e')
+            .expect("LowerExp always writes an exponent");
+        let mut digits: ::std::string::String = mantissa.chars().filter(|c| *c != '.').collect();
+        let exponent: i32 = exponent.parse().expect("LowerExp writes a decimal exponent");
+        even_tie(value.abs(), &mut digits, exponent);
+        (digits, exponent)
+    }
+
     pub(super) fn number_text(value: f64) -> ::std::vec::Vec<u16> {
         let text = if value.is_nan() {
             ::std::string::String::from("NaN")
@@ -1442,14 +1455,7 @@ mod __tsr_int_ops {
         } else if value.is_infinite() {
             ::std::string::String::from(if value > 0.0 { "Infinity" } else { "-Infinity" })
         } else {
-            let scientific = ::std::format!("{:e}", value.abs());
-            let (mantissa, exponent) = scientific
-                .split_once('e')
-                .expect("LowerExp always writes an exponent");
-            let mut digits: ::std::string::String =
-                mantissa.chars().filter(|c| *c != '.').collect();
-            let exponent: i32 = exponent.parse().expect("LowerExp writes a decimal exponent");
-            even_tie(value.abs(), &mut digits, exponent);
+            let (digits, exponent) = shortest(value);
             let k = digits.len() as i32;
             let n = exponent + 1;
             let body = if k <= n && n <= 21 {

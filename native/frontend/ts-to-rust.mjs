@@ -6,7 +6,7 @@ import { spawnSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { existsSync as existsSync5, readFileSync as readFileSync6, renameSync, unlinkSync, writeFileSync } from "node:fs";
 import { basename as basename2, dirname as dirname10, resolve as resolve9 } from "node:path";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath as fileURLToPath2 } from "node:url";
 import { parseArgs } from "node:util";
 
 // src/js-lane.mjs
@@ -7078,7 +7078,7 @@ function matchesAlias(path, pattern) {
   const star = pattern.indexOf("*");
   return star < 0 ? path === pattern : path.startsWith(pattern.slice(0, star)) && path.endsWith(pattern.slice(star + 1)) && path.length >= pattern.length - 1;
 }
-function discoverModules(source, program, project, allowPackages, fail3, compilePackages = [], units, interop) {
+function discoverModules(source, program, project, allowPackages, fail3, compilePackages = [], units, interop, isHostModule2) {
   const checker = units ? units.checker : program.getTypeChecker();
   const { paths } = program.getCompilerOptions();
   const packages = allowlistedPackages(program, project, allowPackages);
@@ -7224,6 +7224,12 @@ function discoverModules(source, program, project, allowPackages, fail3, compile
         if (!symbol) fail3(statement, "unresolved CommonJS import");
         visitDependency(reference.expression, statement, true);
         namespaceImports.add(symbol);
+      } else if (typescript_default.isImportDeclaration(statement) && typescript_default.isStringLiteral(statement.moduleSpecifier) && isHostModule2?.(statement.moduleSpecifier.text)) {
+        const clause = statement.importClause;
+        if (!clause?.isTypeOnly && (!clause?.namedBindings || clause.name || !typescript_default.isNamedImports(clause.namedBindings) || statement.attributes)) {
+          fail3(statement, `import named functions of ${statement.moduleSpecifier.text} (import { readFileSync } from 'node:fs')`);
+        }
+        continue;
       } else if ((typescript_default.isImportDeclaration(statement) || typescript_default.isExportDeclaration(statement)) && interop?.importStatement(statement, fail3)) {
         continue;
       } else if (typescript_default.isImportDeclaration(statement)) {
@@ -7270,6 +7276,287 @@ function typeOnlyStatement(node) {
 }
 
 // src/host.mjs
+import { fileURLToPath } from "node:url";
+
+// src/host-encoding.mjs
+var ENCODINGS = [
+  "big5",
+  "euc-jp",
+  "euc-kr",
+  "gb18030",
+  "gbk",
+  "iso-2022-jp",
+  "replacement",
+  "shift_jis",
+  "utf-16be",
+  "utf-16le",
+  "utf-8",
+  "ibm866",
+  "iso-8859-10",
+  "iso-8859-13",
+  "iso-8859-14",
+  "iso-8859-15",
+  "iso-8859-16",
+  "iso-8859-2",
+  "iso-8859-3",
+  "iso-8859-4",
+  "iso-8859-5",
+  "iso-8859-6",
+  "iso-8859-7",
+  "iso-8859-8",
+  "iso-8859-8-i",
+  "koi8-r",
+  "koi8-u",
+  "macintosh",
+  "windows-1250",
+  "windows-1251",
+  "windows-1252",
+  "windows-1253",
+  "windows-1254",
+  "windows-1255",
+  "windows-1256",
+  "windows-1257",
+  "windows-1258",
+  "windows-874",
+  "x-mac-cyrillic",
+  "x-user-defined"
+];
+var FIRST_SINGLE_BYTE = 11;
+var LABELS = /* @__PURE__ */ new Map([
+  ["866", "ibm866"],
+  ["ansi_x3.4-1968", "windows-1252"],
+  ["arabic", "iso-8859-6"],
+  ["ascii", "windows-1252"],
+  ["asmo-708", "iso-8859-6"],
+  ["big5", "big5"],
+  ["big5-hkscs", "big5"],
+  ["chinese", "gbk"],
+  ["cn-big5", "big5"],
+  ["cp1250", "windows-1250"],
+  ["cp1251", "windows-1251"],
+  ["cp1252", "windows-1252"],
+  ["cp1253", "windows-1253"],
+  ["cp1254", "windows-1254"],
+  ["cp1255", "windows-1255"],
+  ["cp1256", "windows-1256"],
+  ["cp1257", "windows-1257"],
+  ["cp1258", "windows-1258"],
+  ["cp819", "windows-1252"],
+  ["cp866", "ibm866"],
+  ["csbig5", "big5"],
+  ["cseuckr", "euc-kr"],
+  ["cseucpkdfmtjapanese", "euc-jp"],
+  ["csgb2312", "gbk"],
+  ["csibm866", "ibm866"],
+  ["csiso2022jp", "iso-2022-jp"],
+  ["csiso2022kr", "replacement"],
+  ["csiso58gb231280", "gbk"],
+  ["csiso88596e", "iso-8859-6"],
+  ["csiso88596i", "iso-8859-6"],
+  ["csiso88598e", "iso-8859-8"],
+  ["csiso88598i", "iso-8859-8-i"],
+  ["csisolatin1", "windows-1252"],
+  ["csisolatin2", "iso-8859-2"],
+  ["csisolatin3", "iso-8859-3"],
+  ["csisolatin4", "iso-8859-4"],
+  ["csisolatin5", "windows-1254"],
+  ["csisolatin6", "iso-8859-10"],
+  ["csisolatin9", "iso-8859-15"],
+  ["csisolatinarabic", "iso-8859-6"],
+  ["csisolatincyrillic", "iso-8859-5"],
+  ["csisolatingreek", "iso-8859-7"],
+  ["csisolatinhebrew", "iso-8859-8"],
+  ["cskoi8r", "koi8-r"],
+  ["csksc56011987", "euc-kr"],
+  ["csmacintosh", "macintosh"],
+  ["csshiftjis", "shift_jis"],
+  ["csunicode", "utf-16le"],
+  ["cyrillic", "iso-8859-5"],
+  ["dos-874", "windows-874"],
+  ["ecma-114", "iso-8859-6"],
+  ["ecma-118", "iso-8859-7"],
+  ["elot_928", "iso-8859-7"],
+  ["euc-jp", "euc-jp"],
+  ["euc-kr", "euc-kr"],
+  ["gb18030", "gb18030"],
+  ["gb2312", "gbk"],
+  ["gb_2312", "gbk"],
+  ["gb_2312-80", "gbk"],
+  ["gbk", "gbk"],
+  ["greek", "iso-8859-7"],
+  ["greek8", "iso-8859-7"],
+  ["hebrew", "iso-8859-8"],
+  ["hz-gb-2312", "replacement"],
+  ["ibm819", "windows-1252"],
+  ["ibm866", "ibm866"],
+  ["iso-10646-ucs-2", "utf-16le"],
+  ["iso-2022-cn", "replacement"],
+  ["iso-2022-cn-ext", "replacement"],
+  ["iso-2022-jp", "iso-2022-jp"],
+  ["iso-2022-kr", "replacement"],
+  ["iso-8859-1", "windows-1252"],
+  ["iso-8859-10", "iso-8859-10"],
+  ["iso-8859-11", "windows-874"],
+  ["iso-8859-13", "iso-8859-13"],
+  ["iso-8859-14", "iso-8859-14"],
+  ["iso-8859-15", "iso-8859-15"],
+  ["iso-8859-16", "iso-8859-16"],
+  ["iso-8859-2", "iso-8859-2"],
+  ["iso-8859-3", "iso-8859-3"],
+  ["iso-8859-4", "iso-8859-4"],
+  ["iso-8859-5", "iso-8859-5"],
+  ["iso-8859-6", "iso-8859-6"],
+  ["iso-8859-6-e", "iso-8859-6"],
+  ["iso-8859-6-i", "iso-8859-6"],
+  ["iso-8859-7", "iso-8859-7"],
+  ["iso-8859-8", "iso-8859-8"],
+  ["iso-8859-8-e", "iso-8859-8"],
+  ["iso-8859-8-i", "iso-8859-8-i"],
+  ["iso-8859-9", "windows-1254"],
+  ["iso-ir-100", "windows-1252"],
+  ["iso-ir-101", "iso-8859-2"],
+  ["iso-ir-109", "iso-8859-3"],
+  ["iso-ir-110", "iso-8859-4"],
+  ["iso-ir-126", "iso-8859-7"],
+  ["iso-ir-127", "iso-8859-6"],
+  ["iso-ir-138", "iso-8859-8"],
+  ["iso-ir-144", "iso-8859-5"],
+  ["iso-ir-148", "windows-1254"],
+  ["iso-ir-149", "euc-kr"],
+  ["iso-ir-157", "iso-8859-10"],
+  ["iso-ir-58", "gbk"],
+  ["iso8859-1", "windows-1252"],
+  ["iso8859-10", "iso-8859-10"],
+  ["iso8859-11", "windows-874"],
+  ["iso8859-13", "iso-8859-13"],
+  ["iso8859-14", "iso-8859-14"],
+  ["iso8859-15", "iso-8859-15"],
+  ["iso8859-2", "iso-8859-2"],
+  ["iso8859-3", "iso-8859-3"],
+  ["iso8859-4", "iso-8859-4"],
+  ["iso8859-5", "iso-8859-5"],
+  ["iso8859-6", "iso-8859-6"],
+  ["iso8859-7", "iso-8859-7"],
+  ["iso8859-8", "iso-8859-8"],
+  ["iso8859-9", "windows-1254"],
+  ["iso88591", "windows-1252"],
+  ["iso885910", "iso-8859-10"],
+  ["iso885911", "windows-874"],
+  ["iso885913", "iso-8859-13"],
+  ["iso885914", "iso-8859-14"],
+  ["iso885915", "iso-8859-15"],
+  ["iso88592", "iso-8859-2"],
+  ["iso88593", "iso-8859-3"],
+  ["iso88594", "iso-8859-4"],
+  ["iso88595", "iso-8859-5"],
+  ["iso88596", "iso-8859-6"],
+  ["iso88597", "iso-8859-7"],
+  ["iso88598", "iso-8859-8"],
+  ["iso88599", "windows-1254"],
+  ["iso_8859-1", "windows-1252"],
+  ["iso_8859-15", "iso-8859-15"],
+  ["iso_8859-1:1987", "windows-1252"],
+  ["iso_8859-2", "iso-8859-2"],
+  ["iso_8859-2:1987", "iso-8859-2"],
+  ["iso_8859-3", "iso-8859-3"],
+  ["iso_8859-3:1988", "iso-8859-3"],
+  ["iso_8859-4", "iso-8859-4"],
+  ["iso_8859-4:1988", "iso-8859-4"],
+  ["iso_8859-5", "iso-8859-5"],
+  ["iso_8859-5:1988", "iso-8859-5"],
+  ["iso_8859-6", "iso-8859-6"],
+  ["iso_8859-6:1987", "iso-8859-6"],
+  ["iso_8859-7", "iso-8859-7"],
+  ["iso_8859-7:1987", "iso-8859-7"],
+  ["iso_8859-8", "iso-8859-8"],
+  ["iso_8859-8:1988", "iso-8859-8"],
+  ["iso_8859-9", "windows-1254"],
+  ["iso_8859-9:1989", "windows-1254"],
+  ["koi", "koi8-r"],
+  ["koi8", "koi8-r"],
+  ["koi8-r", "koi8-r"],
+  ["koi8-ru", "koi8-u"],
+  ["koi8-u", "koi8-u"],
+  ["koi8_r", "koi8-r"],
+  ["korean", "euc-kr"],
+  ["ks_c_5601-1987", "euc-kr"],
+  ["ks_c_5601-1989", "euc-kr"],
+  ["ksc5601", "euc-kr"],
+  ["ksc_5601", "euc-kr"],
+  ["l1", "windows-1252"],
+  ["l2", "iso-8859-2"],
+  ["l3", "iso-8859-3"],
+  ["l4", "iso-8859-4"],
+  ["l5", "windows-1254"],
+  ["l6", "iso-8859-10"],
+  ["l9", "iso-8859-15"],
+  ["latin1", "windows-1252"],
+  ["latin2", "iso-8859-2"],
+  ["latin3", "iso-8859-3"],
+  ["latin4", "iso-8859-4"],
+  ["latin5", "windows-1254"],
+  ["latin6", "iso-8859-10"],
+  ["logical", "iso-8859-8-i"],
+  ["mac", "macintosh"],
+  ["macintosh", "macintosh"],
+  ["ms932", "shift_jis"],
+  ["ms_kanji", "shift_jis"],
+  ["replacement", "replacement"],
+  ["shift-jis", "shift_jis"],
+  ["shift_jis", "shift_jis"],
+  ["sjis", "shift_jis"],
+  ["sun_eu_greek", "iso-8859-7"],
+  ["tis-620", "windows-874"],
+  ["ucs-2", "utf-16le"],
+  ["unicode", "utf-16le"],
+  ["unicode-1-1-utf-8", "utf-8"],
+  ["unicode11utf8", "utf-8"],
+  ["unicode20utf8", "utf-8"],
+  ["unicodefeff", "utf-16le"],
+  ["unicodefffe", "utf-16be"],
+  ["us-ascii", "windows-1252"],
+  ["utf-16", "utf-16le"],
+  ["utf-16be", "utf-16be"],
+  ["utf-16le", "utf-16le"],
+  ["utf-8", "utf-8"],
+  ["utf8", "utf-8"],
+  ["visual", "iso-8859-8"],
+  ["windows-1250", "windows-1250"],
+  ["windows-1251", "windows-1251"],
+  ["windows-1252", "windows-1252"],
+  ["windows-1253", "windows-1253"],
+  ["windows-1254", "windows-1254"],
+  ["windows-1255", "windows-1255"],
+  ["windows-1256", "windows-1256"],
+  ["windows-1257", "windows-1257"],
+  ["windows-1258", "windows-1258"],
+  ["windows-31j", "shift_jis"],
+  ["windows-874", "windows-874"],
+  ["windows-949", "euc-kr"],
+  ["x-cp1250", "windows-1250"],
+  ["x-cp1251", "windows-1251"],
+  ["x-cp1252", "windows-1252"],
+  ["x-cp1253", "windows-1253"],
+  ["x-cp1254", "windows-1254"],
+  ["x-cp1255", "windows-1255"],
+  ["x-cp1256", "windows-1256"],
+  ["x-cp1257", "windows-1257"],
+  ["x-cp1258", "windows-1258"],
+  ["x-euc-jp", "euc-jp"],
+  ["x-gbk", "gbk"],
+  ["x-mac-cyrillic", "x-mac-cyrillic"],
+  ["x-mac-roman", "macintosh"],
+  ["x-mac-ukrainian", "x-mac-cyrillic"],
+  ["x-sjis", "shift_jis"],
+  ["x-unicode20utf8", "utf-8"],
+  ["x-user-defined", "x-user-defined"],
+  ["x-x-big5", "big5"]
+]);
+function encodingOfLabel(label) {
+  return LABELS.get(label) ?? LABELS.get(label.toLowerCase().replace(/^[\t\n\f\r ]+|[\t\n\f\r ]+$/gu, ""));
+}
+
+// src/host.mjs
 var K6 = typescript_default.SyntaxKind;
 var HOST_TYPES = /* @__PURE__ */ new Map([
   ["Crypto", { type: "host<crypto>", members: { subtle: "object", getRandomValues: "function", randomUUID: "function" } }],
@@ -7281,16 +7568,39 @@ var HOST_TYPES = /* @__PURE__ */ new Map([
     sign: "function",
     verify: "function"
   } }],
-  ["CryptoKey", { type: "host<cryptokey>", members: {} }]
+  ["CryptoKey", { type: "host<cryptokey>", members: {} }],
+  ["AbortController", { type: "host<abortcontroller>", members: { signal: "object", abort: "function" } }],
+  ["AbortSignal", { type: "host<abortsignal>", members: { aborted: "boolean", throwIfAborted: "function" } }],
+  // Only `performance.now()` (see `expression`); the object is not a value.
+  ["Performance", { members: { now: "function" } }],
+  ["TextDecoder", { type: "host<textdecoder>", members: { decode: "function", encoding: "string", fatal: "boolean", ignoreBOM: "boolean" } }]
 ]);
 var HOST_GLOBALS = /* @__PURE__ */ new Map([
   ["crypto", { typeof: "object", interface: "Crypto" }],
   ["atob", { typeof: "function" }],
   ["btoa", { typeof: "function" }],
-  ["structuredClone", { typeof: "function" }]
+  ["structuredClone", { typeof: "function" }],
+  ["encodeURIComponent", { typeof: "function" }],
+  ["encodeURI", { typeof: "function" }],
+  ["decodeURIComponent", { typeof: "function" }],
+  ["decodeURI", { typeof: "function" }],
+  ["performance", { typeof: "object", interface: "Performance" }],
+  ["AbortController", { typeof: "function" }],
+  ["AbortSignal", { typeof: "function" }]
 ]);
+var TEXT_FUNCTIONS = /* @__PURE__ */ new Set(["atob", "btoa", "encodeURIComponent", "encodeURI", "decodeURIComponent", "decodeURI"]);
 var USAGES = { encrypt: 1, decrypt: 2, sign: 4, verify: 8, deriveKey: 16, deriveBits: 32, wrapKey: 64, unwrapKey: 128 };
 var TYPED = /* @__PURE__ */ new Map([["Uint8Array", "typed<u8>"], ["Uint32Array", "typed<u32>"], ["Int32Array", "typed<i32>"]]);
+var HOST_MODULES = /* @__PURE__ */ new Set(["node:fs", "fs", "node:fs/promises", "fs/promises"]);
+var NODE_DECLARATIONS = fileURLToPath(new URL("./host-node.d.ts", import.meta.url));
+var isHostModule = (specifier) => HOST_MODULES.has(specifier);
+function hostRoots(input, options) {
+  const types = typescript_default.resolveTypeReferenceDirective("node", input, options, typescript_default.sys).resolvedTypeReferenceDirective;
+  return types ? [input] : [input, NODE_DECLARATIONS];
+}
+var normalized = (path) => path.replace(/\\/gu, "/");
+var isNodeDeclarationFile = (file) => normalized(file.fileName) === normalized(NODE_DECLARATIONS) || normalized(file.fileName).includes("/node_modules/@types/node/");
+var TEXT_ENCODINGS = /* @__PURE__ */ new Map([["utf8", false], ["utf-8", false], ["latin1", true]]);
 function createHost(ctx) {
   const { checker, fail: fail3, isDefaultLibrary } = ctx;
   const strip3 = (node) => ctx.stripAssertions(node);
@@ -7511,8 +7821,163 @@ function createHost(ctx) {
     if (!typescript_default.isCallExpression(node) || !typescript_default.isPropertyAccessExpression(node.expression) || node.expression.name.text !== "getRandomValues" || node.arguments.length !== 1) return void 0;
     return interfaceAt(node.expression.expression) === "Crypto" ? strip3(node.arguments[0]) : void 0;
   }
+  function literalEncoding(node, label) {
+    const encoding = encodingOfLabel(label);
+    if (!encoding || encoding === "replacement") fail3(node, `TextDecoder: the "${label}" encoding is not supported (a RangeError)`);
+    const index = ENCODINGS.indexOf(encoding);
+    if (index >= FIRST_SINGLE_BYTE) return { single: index, name: encoding };
+    if (!encoding.startsWith("utf-")) fail3(node, `TextDecoder: the ${encoding} encoding is not supported by the host layer`);
+    return { utf: encoding };
+  }
+  function decodeSingleByte(index, fatal, input) {
+    return host("decodeSingleByte", [
+      { kind: "literal", type: "f64", value: String(index) },
+      { kind: "literal", type: "bool", value: String(fatal) },
+      input
+    ], "text");
+  }
+  function newDecoder(node, locals) {
+    const args = node.arguments ?? [];
+    if (args.length > 2 || args.some(typescript_default.isSpreadElement)) fail3(node, "TextDecoder takes a label and options");
+    const given = args[0] && !(typescript_default.isIdentifier(strip3(args[0])) && strip3(args[0]).text === "undefined") ? strip3(args[0]) : void 0;
+    if (given && typescript_default.isStringLiteralLike(given)) literalEncoding(given, given.text);
+    const label = given ? lower(given, locals, "text", "the TextDecoder label") : { kind: "literal", type: "text", value: "utf-8" };
+    const flags = { fatal: { kind: "literal", type: "bool", value: "false" }, ignoreBOM: { kind: "literal", type: "bool", value: "false" } };
+    if (args[1]) {
+      const properties2 = literalProperties(args[1], "TextDecoder options", ["fatal", "ignoreBOM"]);
+      if (!properties2) fail3(args[1], "TextDecoder options must be an object literal");
+      for (const [key, value] of properties2) flags[key] = lower(value, locals, "bool", `the ${key} option`);
+    }
+    return host("textDecoder", [label, flags.fatal, flags.ignoreBOM], "host<textdecoder>");
+  }
+  function decoderCall(node, method, receiver, locals) {
+    const args = node.arguments;
+    if (method === "decode") {
+      if (args.length !== 1 || typescript_default.isSpreadElement(args[0])) fail3(node, "only one-shot TextDecoder.decode of one Uint8Array is supported");
+      return host("textDecode", [receiver, lower(args[0], locals, "bytes", "TextDecoder input")], "text");
+    }
+    fail3(node, `TextDecoder.${method} is not supported`);
+  }
+  function nodeFunction(callee) {
+    callee = strip3(callee);
+    if (!typescript_default.isIdentifier(callee)) return void 0;
+    let symbol = checker.getSymbolAtLocation(callee);
+    if (symbol && symbol.flags & typescript_default.SymbolFlags.Alias) symbol = checker.getAliasedSymbol(symbol);
+    const declaration = symbol?.declarations?.[0];
+    if (!declaration || !isNodeDeclarationFile(declaration.getSourceFile())) return void 0;
+    let module = declaration.parent;
+    while (module && !typescript_default.isModuleDeclaration(module)) module = module.parent;
+    if (!module || !typescript_default.isStringLiteral(module.name)) return void 0;
+    return { module: module.name.text.replace(/^node:/u, ""), name: symbol.name };
+  }
+  function textEncoding(node) {
+    let literal = strip3(node);
+    const properties2 = literalProperties(literal, "readFile options", ["encoding"]);
+    if (properties2) literal = properties2.get("encoding") && strip3(properties2.get("encoding"));
+    if (!literal || !typescript_default.isStringLiteralLike(literal) || !TEXT_ENCODINGS.has(literal.text)) {
+      fail3(node, "readFile: the encoding must be the literal 'utf8', 'utf-8' or 'latin1'");
+    }
+    return { kind: "literal", type: "bool", value: String(TEXT_ENCODINGS.get(literal.text)) };
+  }
+  function recursiveOption(node, locals) {
+    if (!node) return { kind: "literal", type: "bool", value: "false" };
+    const properties2 = literalProperties(node, "mkdir options", ["recursive"]);
+    if (!properties2) fail3(node, "mkdir options must be an object literal");
+    const recursive = properties2.get("recursive");
+    return recursive ? lower(recursive, locals, "bool", "the recursive option") : { kind: "literal", type: "bool", value: "false" };
+  }
+  function nodeCall(node, { module, name }, locals) {
+    const args = node.arguments;
+    if (args.some(typescript_default.isSpreadElement)) fail3(node, "spread arguments are unsupported");
+    const promised = module === "fs/promises";
+    if (module !== "fs" && !promised) fail3(node, `${module}.${name} is not supported by the host layer`);
+    const base = promised ? { readFile: "readFile", writeFile: "writeFile", readdir: "readdir", mkdir: "mkdir" }[name] : { readFileSync: "readFile", writeFileSync: "writeFile", existsSync: "exists", readdirSync: "readdir", mkdirSync: "mkdir" }[name];
+    if (!base) fail3(node, `${name} of ${module} is not supported by the host layer`);
+    const op = (suffix) => `fs.${suffix}${promised ? "" : "Sync"}`;
+    const path = () => lower(args[0], locals, "text", "the path");
+    const promise = (inner) => promised ? `promise<${inner}>` : inner;
+    const expect = (count, usage2) => {
+      if (!count.includes(args.length)) fail3(node, `${name} takes ${usage2}`);
+    };
+    if (base === "readFile") {
+      expect([1, 2], "a path and an optional encoding");
+      if (args.length === 1) return host(op("readFile"), [path()], promise("typed<u8>"));
+      return host(op("readFileText"), [path(), textEncoding(args[1])], promise("text"));
+    }
+    if (base === "writeFile") {
+      expect([2], "a path and a string or Uint8Array");
+      const data = ctx.expression(strip3(args[1]), locals);
+      if (data.type === "text") return host(op("writeFileText"), [path(), data.ir], promise("void"));
+      if (data.type !== "typed<u8>" && data.type !== "bytes") fail3(args[1], `${name}: the data must be a string or a Uint8Array`);
+      const bytes = data.type === "bytes" ? data.ir : ctx.coerce(data, "bytes", args[1]);
+      return host(op("writeFileBytes"), [path(), bytes], promise("void"));
+    }
+    if (base === "exists") {
+      expect([1], "a path");
+      return host("fs.existsSync", [path()], "bool");
+    }
+    if (base === "readdir") {
+      expect([1], "a path (options are unsupported)");
+      return host(op("readdir"), [path()], promise("array<text>"));
+    }
+    expect([1, 2], "a path and optional { recursive }");
+    return host(op("mkdir"), [path(), recursiveOption(args[1], locals)], promise("void"));
+  }
+  function maybeSignal(node, locals) {
+    const value = ctx.expression(strip3(node), locals);
+    if (value.type === "host<abortsignal>") return { optional: false, ir: value.ir };
+    if (value.type === "optional<host<abortsignal>>") return { optional: true, ir: value.ir };
+    fail3(node, `expected an AbortSignal, got ${value.type}`);
+  }
+  function optionalCall(node, locals) {
+    if (!typescript_default.isCallExpression(node) || node.questionDotToken || !typescript_default.isPropertyAccessExpression(node.expression)) return void 0;
+    const target = node.expression;
+    if (!target.questionDotToken || target.name.text !== "throwIfAborted" || node.arguments.length || interfaceAt(target.expression) !== "AbortSignal") return void 0;
+    const signal = maybeSignal(target.expression, locals);
+    return host(signal.optional ? "throwIfAbortedOptional" : "throwIfAborted", [signal.ir], "void");
+  }
   function expression(node, locals) {
+    if (typescript_default.isCallExpression(node)) {
+      const imported = nodeFunction(node.expression);
+      if (imported) return nodeCall(node, imported, locals);
+    }
+    if (typescript_default.isNewExpression(node) && typescript_default.isIdentifier(node.expression) && node.expression.text === "TextDecoder" && libraryDeclared(checker.getSymbolAtLocation(node.expression))) {
+      return newDecoder(node, locals);
+    }
+    if (typescript_default.isNewExpression(node) && typescript_default.isIdentifier(node.expression) && node.expression.text === "AbortController" && libraryDeclared(checker.getSymbolAtLocation(node.expression))) {
+      if (node.arguments?.length) fail3(node, "AbortController takes no arguments");
+      return host("abortController", [], "host<abortcontroller>");
+    }
+    if (typescript_default.isPropertyAccessExpression(node) && !(typescript_default.isCallExpression(node.parent) && node.parent.expression === node)) {
+      const owner2 = interfaceAt(node.expression);
+      if (owner2 === "AbortController" && node.name.text === "signal") {
+        return host("abortSignal", [lower(node.expression, locals, "host<abortcontroller>", "the controller")], "host<abortsignal>");
+      }
+      if (owner2 === "AbortSignal" && node.name.text === "aborted") {
+        return host("aborted", [lower(node.expression, locals, "host<abortsignal>", "the signal")], "bool");
+      }
+      if (owner2 === "AbortSignal" || owner2 === "AbortController") fail3(node, `${owner2}.${node.name.text} is not supported by the host layer`);
+    }
+    if (typescript_default.isCallExpression(node) && typescript_default.isPropertyAccessExpression(node.expression) && typescript_default.isIdentifier(node.expression.expression) && node.expression.expression.text === "AbortSignal" && libraryDeclared(checker.getSymbolAtLocation(node.expression.expression))) {
+      const method2 = node.expression.name.text;
+      if (method2 === "abort" && !node.arguments.length) return host("abortedSignal", [], "host<abortsignal>");
+      if (method2 === "timeout" && node.arguments.length === 1) {
+        const delay = strip3(node.arguments[0]);
+        if (typescript_default.isNumericLiteral(delay) && !(Number.isInteger(Number(delay.text)) && Number(delay.text) <= 4294967295)) {
+          fail3(delay, "AbortSignal.timeout takes an integer delay from 0 to 2^32 - 1");
+        }
+        return host("abortTimeout", [lower(delay, locals, "f64", "the delay")], "host<abortsignal>");
+      }
+      fail3(node, `AbortSignal.${method2} is not supported by the host layer`);
+    }
+    if (typescript_default.isPropertyAccessExpression(node) && interfaceAt(node.expression) === "TextDecoder" && ["encoding", "fatal", "ignoreBOM"].includes(node.name.text) && !ctx.staticDecoder(node.expression)) {
+      const op = { encoding: "textDecoderEncoding", fatal: "textDecoderFatal", ignoreBOM: "textDecoderIgnoreBom" }[node.name.text];
+      return host(op, [lower(node.expression, locals, "host<textdecoder>", "the decoder")], node.name.text === "encoding" ? "text" : "bool");
+    }
     const name = globalName(node);
+    if (typescript_default.isCallExpression(node) && typescript_default.isPropertyAccessExpression(node.expression) && node.expression.name.text === "now" && globalName(node.expression.expression) === "performance" && !node.arguments.length) {
+      return host("performanceNow", [], "f64");
+    }
     if (name === "crypto") return host("crypto", [], "host<crypto>");
     if (typescript_default.isPropertyAccessExpression(node) && node.name.text === "subtle" && interfaceAt(node.expression) === "Crypto") {
       return host("subtle", [lower(node.expression, locals, "host<crypto>", "the crypto object")], "host<subtle>");
@@ -7522,7 +7987,7 @@ function createHost(ctx) {
     }
     if (!typescript_default.isCallExpression(node)) return void 0;
     const callee = globalName(node.expression);
-    if (callee === "atob" || callee === "btoa") {
+    if (TEXT_FUNCTIONS.has(callee)) {
       if (node.arguments.length !== 1) fail3(node, `${callee} takes one string`);
       return host(callee, [lower(node.arguments[0], locals, "text", `the ${callee} argument`)], "text");
     }
@@ -7535,8 +8000,8 @@ function createHost(ctx) {
     if (!typescript_default.isPropertyAccessExpression(target)) return void 0;
     const owner = interfaceAt(target.expression);
     if (!owner) return void 0;
-    if (node.questionDotToken || target.questionDotToken) fail3(node, "optional calls of host methods are unsupported");
     const method = target.name.text;
+    if (node.questionDotToken || target.questionDotToken) fail3(node, "optional calls of host methods are unsupported");
     if (owner === "Crypto") {
       const crypto = lower(target.expression, locals, "host<crypto>", "the crypto object");
       if (method === "randomUUID" && !node.arguments.length) return host("randomUUID", [crypto], "text");
@@ -7549,6 +8014,17 @@ function createHost(ctx) {
         return host("getRandomValues", [crypto, value.ir], value.type);
       }
       fail3(node, `crypto.${method} is not supported by the host layer`);
+    }
+    if (owner === "AbortController" && method === "abort") {
+      if (node.arguments.length) fail3(node, "abort(reason) is not supported by the host layer; abort() uses the default AbortError");
+      return host("abort", [lower(target.expression, locals, "host<abortcontroller>", "the controller")], "void");
+    }
+    if (owner === "AbortSignal" && method === "throwIfAborted" && !node.arguments.length) {
+      return host("throwIfAborted", [lower(target.expression, locals, "host<abortsignal>", "the signal")], "void");
+    }
+    if (owner === "TextDecoder") {
+      if (ctx.staticDecoder(target.expression)) return void 0;
+      return decoderCall(node, method, lower(target.expression, locals, "host<textdecoder>", "the decoder"), locals);
     }
     if (owner === "SubtleCrypto") {
       return subtleCall(node, method, lower(target.expression, locals, "host<subtle>", "crypto.subtle"), locals);
@@ -7565,7 +8041,17 @@ function createHost(ctx) {
     const crypto = lower(node.expression.expression, locals, "host<crypto>", "the crypto object");
     return [{ kind: "hostupdate", op: "getRandomValues", name: target.local.name, args: [crypto] }];
   }
-  return { typeofPath, memberTypeof, truthy, valueType, expression, update, randomFillTarget };
+  function domException(node, locals) {
+    node = strip3(node);
+    if (!typescript_default.isNewExpression(node) || !typescript_default.isIdentifier(node.expression) || node.expression.text !== "DOMException" || !libraryDeclared(checker.getSymbolAtLocation(node.expression))) return void 0;
+    const args = node.arguments ?? [];
+    if (args.length > 2 || args.some(typescript_default.isSpreadElement)) fail3(node, "DOMException takes a message and a name");
+    const name = args[1] && strip3(args[1]);
+    if (name && !typescript_default.isStringLiteralLike(name)) fail3(name, "the DOMException name must be a string literal");
+    const message = args[0] ? lower(args[0], locals, "text", "the DOMException message") : { kind: "textliteral", units: [] };
+    return { name: "DOMException:" + (name ? name.text : "Error"), message };
+  }
+  return { domException, optionalCall, typeofPath, memberTypeof, truthy, valueType, expression, update, randomFillTarget, literalEncoding, decodeSingleByte };
 }
 
 // src/interop.mjs
@@ -8752,14 +9238,8 @@ var HOST_GLOBALS2 = /* @__PURE__ */ new Set([
   "BroadcastChannel",
   "MessageChannel"
 ]);
-var UNSUPPORTED_SCHEDULING = /* @__PURE__ */ new Set([
-  "setInterval",
-  "clearInterval",
-  "clearTimeout",
-  "setImmediate",
-  "clearImmediate",
-  "requestIdleCallback"
-]);
+var UNSUPPORTED_SCHEDULING = /* @__PURE__ */ new Set(["setImmediate", "clearImmediate", "requestIdleCallback"]);
+var TIMERS = /* @__PURE__ */ new Set(["setTimeout", "setInterval"]);
 function createPromiseLowering(ctx) {
   const { checker, fail: fail3, isDefaultLibrary } = ctx;
   const isAsync = (node) => Boolean(node?.modifiers?.some((modifier) => modifier.kind === K8.AsyncKeyword));
@@ -8901,6 +9381,8 @@ function createPromiseLowering(ctx) {
       const local = locals.get(checker.getSymbolAtLocation(bare));
       if (local?.caught) return { kind: "caughterror", name: local.name };
     }
+    const dom = ctx.domException?.(bare, locals);
+    if (dom) return { kind: "newerror", name: dom.name, message: dom.message };
     if (typescript_default.isNewExpression(bare) && typescript_default.isIdentifier(bare.expression) && ERRORS.includes(bare.expression.text) && ctx.builtin(bare.expression)) {
       const args = bare.arguments ?? [];
       if (args.length > 1) fail3(bare, "error options such as `cause` are unsupported");
@@ -9143,14 +9625,31 @@ function createPromiseLowering(ctx) {
       return { kind: "queuemicrotask", callback: detached(node.arguments[0], locals, [], "void", "a queueMicrotask callback") };
     }
     const [callback, delay, ...rest] = node.arguments;
-    if (!callback || rest.length) fail3(node, "setTimeout takes a callback and a delay (extra arguments are unsupported)");
+    const name = callee.text;
+    if (!callback || rest.length) fail3(node, `${name} takes a callback and a delay (extra arguments are unsupported)`);
     let delayIr = { kind: "literal", type: "f64", value: "0" };
     if (delay) {
       const value = ctx.expression(delay, locals);
       if (value.type !== "f64") fail3(delay, "a timer delay must be a number");
       delayIr = value.ir;
     }
-    return { kind: "settimeout", callback: detached(callback, locals, [], "void", "a setTimeout callback"), delay: delayIr };
+    return {
+      kind: "settimeout",
+      callback: detached(callback, locals, [], "void", `a ${name} callback`),
+      delay: delayIr,
+      repeat: name === "setInterval"
+    };
+  }
+  function clearTimer(node, locals) {
+    const name = node.expression.text;
+    if (node.arguments.length > 1 || node.arguments.some(typescript_default.isSpreadElement)) fail3(node, `${name} takes one timer`);
+    const handle = node.arguments[0];
+    const nothing = { type: "void", ir: { kind: "host", op: "clearOptionalTimer", args: [{ kind: "undefined", type: "optionalnumber" }] } };
+    if (!handle || typescript_default.isIdentifier(handle) && handle.text === "undefined" || handle.kind === K8.NullKeyword) return nothing;
+    const value = ctx.expression(handle, locals);
+    if (value.type === "f64") return { type: "void", ir: { kind: "host", op: "clearTimer", args: [value.ir] } };
+    if (value.type === "optionalnumber") return { type: "void", ir: { kind: "host", op: "clearOptionalTimer", args: [value.ir] } };
+    fail3(handle, `${name} takes a timer handle (or undefined), got ${value.type}`);
   }
   function isGlobalCall(node, name) {
     return typescript_default.isCallExpression(node) && typescript_default.isIdentifier(node.expression) && node.expression.text === name && ctx.builtin(node.expression);
@@ -9184,9 +9683,9 @@ function createPromiseLowering(ctx) {
     if (typescript_default.isIdentifier(callee)) {
       const local = locals.get(checker.getSymbolAtLocation(callee));
       if (local?.resolver) return settle(node, local, locals);
-      if ((callee.text === "queueMicrotask" || callee.text === "setTimeout") && ctx.builtin(callee)) {
-        fail3(node, `${callee.text} can only be called as a statement`);
-      }
+      if (callee.text === "queueMicrotask" && ctx.builtin(callee)) fail3(node, "queueMicrotask can only be called as a statement");
+      if (TIMERS.has(callee.text) && ctx.builtin(callee)) return { type: "f64", ir: scheduling(node, locals) };
+      if ((callee.text === "clearTimeout" || callee.text === "clearInterval") && ctx.builtin(callee)) return clearTimer(node, locals);
     }
     if (typescript_default.isPropertyAccessExpression(callee) && isPromiseGlobal(callee.expression)) return promiseStatic(node, locals);
     if (typescript_default.isPropertyAccessExpression(callee) && ["then", "catch", "finally"].includes(callee.name.text) && !callee.questionDotToken) {
@@ -9207,7 +9706,7 @@ function createPromiseLowering(ctx) {
       }
       return [{ kind: "expr", value: value.ir }];
     }
-    if (isGlobalCall(node, "queueMicrotask") || isGlobalCall(node, "setTimeout")) {
+    if (isGlobalCall(node, "queueMicrotask") || isGlobalCall(node, "setTimeout") || isGlobalCall(node, "setInterval")) {
       return [{ kind: "expr", value: scheduling(node, locals) }];
     }
     if (typescript_default.isAwaitExpression(node) || typescript_default.isCallExpression(node) || typescript_default.isNewExpression(node)) {
@@ -10153,7 +10652,7 @@ function analyzeFile(input, project, { allowPackages = [], compilePackages = [],
   if (compilePackages.length) {
     let lowered;
     try {
-      const sources = [.../* @__PURE__ */ new Set([...typescript_default.createProgram({ rootNames: [input], options }).getSourceFiles().filter((file) => !file.isDeclarationFile && !file.fileName.split(/[\\/]/u).includes("node_modules")).map((file) => resolve7(file.fileName)), ...packageSourceFiles(packageSources).map((file) => resolve7(file))])];
+      const sources = [.../* @__PURE__ */ new Set([...typescript_default.createProgram({ rootNames: hostRoots(input, options), options }).getSourceFiles().filter((file) => !file.isDeclarationFile && !file.fileName.split(/[\\/]/u).includes("node_modules")).map((file) => resolve7(file.fileName)), ...packageSourceFiles(packageSources).map((file) => resolve7(file))])];
       lowered = lowerPackages(input, project && dirname8(project), compilePackages, sources);
     } catch (error) {
       if (error instanceof JsError) throw new Error(error.message);
@@ -10164,7 +10663,7 @@ function analyzeFile(input, project, { allowPackages = [], compilePackages = [],
   const units = packageSources.length ? loadUnits(packageSources, baseHost) : void 0;
   if (units?.owner(resolve7(input))) throw new Error("Input belongs to a package compiled from source: " + input);
   const host = units ? units.wrapHost(baseHost(options), options) : baseHost(options);
-  const program = typescript_default.createProgram({ rootNames: [input], options, host });
+  const program = typescript_default.createProgram({ rootNames: hostRoots(input, options), options, host });
   const source = program.getSourceFile(input);
   if (!source) throw new Error("Input TypeScript file could not be loaded: " + input);
   const diagnostics = typescript_default.getPreEmitDiagnostics(program).filter((d) => d.category === typescript_default.DiagnosticCategory.Error);
@@ -10211,6 +10710,7 @@ function analyzeSource(source, program, project, { allowPackages = [], compilePa
     stripAssertions: (node) => stripAssertions(node),
     isPure: (node) => isPure(node),
     insideCaughtBlock: (node) => insideCaughtBlock(node),
+    staticDecoder: (node) => staticDecoder(node),
     shorthandValue: (property2, locals) => {
       const local = locals.get(checker.getShorthandAssignmentValueSymbol(property2));
       if (!local) fail2(property2, "a shorthand property of a host API argument must name a local");
@@ -10225,7 +10725,8 @@ function analyzeSource(source, program, project, { allowPackages = [], compilePa
     fail2,
     compilePackages,
     units,
-    interop
+    interop,
+    isHostModule
   );
   const symbols = keyed();
   const funcs = keyed();
@@ -10256,6 +10757,7 @@ function analyzeSource(source, program, project, { allowPackages = [], compilePa
     isDefaultLibrary,
     hasFn,
     elementOf,
+    domException: (node, locals) => host.domException(node, locals),
     isComposite: (type) => isCollection(type) || Boolean(recordOf(type)),
     valueType: (type) => valueType(type),
     coerce: (value, target, node) => coerce(value, target, node),
@@ -11570,7 +12072,7 @@ function analyzeSource(source, program, project, { allowPackages = [], compilePa
             encoders.add(checker.getSymbolAtLocation(declaration.name));
             continue;
           }
-          if (isDecoder(declaration.initializer)) {
+          if (isDecoder(declaration.initializer) && decoderConfig(declaration.initializer)) {
             if (hasExport || exportedBinding === checker.getSymbolAtLocation(declaration.name)) {
               fail2(declaration, "TextDecoder objects must remain private");
             }
@@ -11780,6 +12282,8 @@ function analyzeSource(source, program, project, { allowPackages = [], compilePa
   };
   const typeAt = (node) => chainValues.size && inChain(node) ? checker.getNonNullableType(checker.getTypeAtLocation(node)) : checker.getTypeAtLocation(node);
   function optionalChain(node, locals) {
+    const hosted = host.optionalCall(node, locals);
+    if (hosted) return hosted;
     let link;
     for (let current = node; typescript_default.isPropertyAccessExpression(current) || typescript_default.isElementAccessExpression(current) || typescript_default.isCallExpression(current) || typescript_default.isNonNullExpression(current); current = current.expression) {
       if (q(current)) link = current;
@@ -12600,6 +13104,7 @@ function analyzeSource(source, program, project, { allowPackages = [], compilePa
           let input = expression(node.arguments[0], locals);
           if (input.type === "typed<u8>") input = { type: "bytes", ir: coerce(input, "bytes", node.arguments[0]) };
           if (input.type !== "bytes") fail2(node, "TextDecoder input must be a Uint8Array");
+          if (decoder.single !== void 0) return host.decodeSingleByte(decoder.single, decoder.fatal, input.ir);
           return { type: "text", ir: { kind: "decodetext", ...decoder, input: input.ir } };
         }
       }
@@ -14935,6 +15440,11 @@ function analyzeSource(source, program, project, { allowPackages = [], compilePa
     })(currentFunction);
     return found;
   }
+  function staticDecoder(node) {
+    node = stripParens2(node);
+    if (isDecoder(node)) return decoderConfig(node);
+    return typescript_default.isIdentifier(node) ? decoders.get(checker.getSymbolAtLocation(node)) : void 0;
+  }
   function isDecoder(node) {
     return node && typescript_default.isNewExpression(node) && typescript_default.isIdentifier(node.expression) && node.expression.text === "TextDecoder";
   }
@@ -14946,17 +15456,18 @@ function analyzeSource(source, program, project, { allowPackages = [], compilePa
     const args = ctor.arguments ?? [];
     if (ctor.typeArguments || args.length > 2) fail2(ctor, "unsupported TextDecoder constructor arguments");
     const label = args[0];
-    const encoding = label === void 0 ? "utf8" : typescript_default.isStringLiteral(label) ? decoderLabels.get(label.text) : void 0;
-    if (!encoding) fail2(label, "TextDecoder requires a supported literal encoding");
+    if (label !== void 0 && !typescript_default.isStringLiteral(label)) return void 0;
+    const resolved = label === void 0 ? { utf: "utf-8" } : host.literalEncoding(label, label.text);
+    const encoding = resolved.utf ? decoderLabels.get(resolved.utf) : "single";
     const options = args[1];
     let keepBom = false;
     let fatal = false;
     if (options) {
-      if (!typescript_default.isObjectLiteralExpression(options)) fail2(options, "TextDecoder options must be a literal object");
+      if (!typescript_default.isObjectLiteralExpression(options)) return void 0;
       const seen = /* @__PURE__ */ new Set();
       for (const option2 of options.properties) {
         if (!typescript_default.isPropertyAssignment(option2) || !(typescript_default.isIdentifier(option2.name) || typescript_default.isStringLiteral(option2.name)) || ![K10.TrueKeyword, K10.FalseKeyword].includes(option2.initializer.kind)) {
-          fail2(option2, "TextDecoder options must be literal boolean properties");
+          return void 0;
         }
         const key = option2.name.text;
         if (!["fatal", "ignoreBOM"].includes(key) || seen.has(key)) fail2(option2, "unsupported or repeated TextDecoder option");
@@ -14966,6 +15477,7 @@ function analyzeSource(source, program, project, { allowPackages = [], compilePa
         if (key === "ignoreBOM") keepBom = enabled;
       }
     }
+    if (encoding === "single") return { single: resolved.single, fatal };
     return { encoding, keep_bom: keepBom, fatal };
   }
   function tuplePattern(pattern, expr, mutable, locals) {
@@ -15470,7 +15982,7 @@ function analyzeSource(source, program, project, { allowPackages = [], compilePa
     }
     if (typescript_default.isCallExpression(update)) {
       const call = expression(update, locals);
-      if (call.ir.kind !== "call" && call.ir.kind !== "invoke" && call.ir.kind !== "callfunc" && call.ir.kind !== "mutate" && call.ir.kind !== "arraypop" && !(call.ir.kind === "datecall" && call.ir.op.startsWith("set"))) {
+      if (call.ir.kind !== "call" && call.ir.kind !== "invoke" && call.ir.kind !== "callfunc" && call.ir.kind !== "mutate" && call.ir.kind !== "arraypop" && call.ir.kind !== "host" && !(call.ir.kind === "datecall" && call.ir.op.startsWith("set"))) {
         fail2(update, "only calls to module functions can be statements");
       }
       if (call.type === "never") return [{ kind: "expr", value: { kind: "diverge", value: call.ir, type: "void" } }];
@@ -16030,6 +16542,8 @@ function analyzeSource(source, program, project, { allowPackages = [], compilePa
         if (!errorRoot || classOf(value.type) !== errorRoot.name) fail2(node, "only objects of classes extending Error can be thrown");
         return [{ kind: "throwobject", value: value.ir }];
       }
+      const dom = thrown && host.domException(thrown, locals);
+      if (dom) return [{ kind: "throw", name: dom.name, message: dom.message }];
       const errors = ["Error", "TypeError", "RangeError", "SyntaxError", "ReferenceError", "EvalError", "URIError"];
       if (!thrown || !typescript_default.isNewExpression(thrown) || !typescript_default.isIdentifier(thrown.expression) || !errors.includes(thrown.expression.text) || !builtin(thrown.expression)) {
         fail2(node, "only `throw new Error(message)` (or another built-in error) is supported");
@@ -18350,7 +18864,7 @@ function auditProjects(configPaths, emit, { allowPackages = [], root: root2, inv
 }
 
 // bin/ts-to-rust.mjs
-var root = fileURLToPath(new URL("..", import.meta.url));
+var root = fileURLToPath2(new URL("..", import.meta.url));
 var projectUsage = "Usage: ts-to-rust project --project tsconfig.json [--project ...] --report report.json [--root dir --inventory sources.json] [--emitter path] [--allow-package name]...";
 var usage = "Usage: ts-to-rust [--project tsconfig.json] [--emitter path] [--allow-package name]... [--compile-package name]... [--package-source name=dir]... [--interop-package name]... --input file.ts|file.mts|file.cts --output file.rs";
 var inferUsage = "Usage: ts-to-rust infer --package name [--from dir] [--report report.json]";
