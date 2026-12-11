@@ -1,4 +1,4 @@
-// Async functions and promises (see "Async functions and promises" in README.md).
+// Async functions and promises (see docs/language/async.md).
 //
 // An async function becomes a function returning `promise<T>` whose body is one `async` IR
 // expression: the emitter runs it as a Rust `async` block on the embedded event loop, eagerly up
