@@ -671,7 +671,7 @@ impl<'m> Emitter<'m> {
             arms.push("            _ => {}".to_owned());
         }
         format!(
-            "\nimpl self::__tsr_object::Object for {object} {{\n    const CYCLIC: bool = true;\n\n    fn trace(&self, __tsr_tracer: &mut self::__tsr_object::Tracer) {{\n        match self {{\n{}\n        }}\n    }}\n}}\n",
+            "\nimpl self::__tsr_object::Object for {object} {{\n    const CYCLIC: bool = true;\n\n    #[allow(clippy::single_match)]\n    fn trace(&self, __tsr_tracer: &mut self::__tsr_object::Tracer) {{\n        match self {{\n{}\n        }}\n    }}\n}}\n",
             arms.join("\n")
         )
     }
