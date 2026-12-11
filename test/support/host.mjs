@@ -1,6 +1,7 @@
 // Harness for the host platform layer: generated Rust that uses host APIs needs the crates its
-// header lists, so it builds with Cargo in one shared crate (target/host-tests) whose
-// dependencies build once, and its output is compared with Node running the same program.
+// header lists, so it builds with Cargo in a crate per test process (target/host-tests/app-<pid>)
+// sharing one target directory, so the dependencies build once and test files can run in
+// parallel; its output is compared with Node running the same program.
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
@@ -12,7 +13,8 @@ import { build } from 'esbuild';
 
 const repository = fileURLToPath(new URL('../../', import.meta.url));
 const cli = join(repository, 'bin', 'ts-to-rust.mjs');
-const crate = join(repository, 'target', 'host-tests', 'app');
+const appName = `host-app-${process.pid}`;
+const crate = join(repository, 'target', 'host-tests', appName);
 const targetDir = join(repository, 'target', 'host-tests', 'target');
 const TSCONFIG = JSON.stringify({ compilerOptions: { strict: true, noUncheckedIndexedAccess: true,
   exactOptionalPropertyTypes: true, target: 'ES2022', module: 'ESNext', moduleResolution: 'Bundler', lib: ['ES2022', 'DOM'] },
@@ -92,7 +94,7 @@ export function dependencies(space) {
 export function runRust(rust, deps, names, cwd = undefined, envs = undefined) {
   mkdirSync(join(crate, 'src'), { recursive: true });
   const manifest = join(crate, 'Cargo.toml');
-  const toml = `[package]\nname = "host-app"\nversion = "0.0.0"\nedition = "2024"\npublish = false\n\n[dependencies]\n${deps.join('\n')}\n\n[workspace]\n`;
+  const toml = `[package]\nname = "${appName}"\nversion = "0.0.0"\nedition = "2024"\npublish = false\n\n[dependencies]\n${deps.join('\n')}\n\n[workspace]\n`;
   if (!existsSync(manifest) || readFileSync(manifest, 'utf8') !== toml) writeFileSync(manifest, toml);
   writeFileSync(join(crate, 'src', 'generated.rs'), rust);
   writeFileSync(join(crate, 'src', 'main.rs'), mainRust(names));
@@ -100,7 +102,7 @@ export function runRust(rust, deps, names, cwd = undefined, envs = undefined) {
     '--target-dir', targetDir, ...rest]));
   cargo('clippy', '--', '-D', 'warnings');
   cargo('build');
-  const executable = join(targetDir, 'debug', process.platform === 'win32' ? 'host-app.exe' : 'host-app');
+  const executable = join(targetDir, 'debug', process.platform === 'win32' ? `${appName}.exe` : appName);
   if (envs) return envs.map(env => run(executable, [], { cwd, env: withEnv(env) }));
   return run(executable, [], { cwd });
 }
