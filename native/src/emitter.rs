@@ -412,6 +412,7 @@ impl<'m> Emitter<'m> {
         }
         if emitter.throws
             || uses_agen
+            || emitter.interop.is_some()
             || host_runtimes.contains("super::__tsr_error::")
             || emitter.output.borrow().contains("self::__tsr_async::")
             || emitter.output.borrow().contains("self::__tsr_func::")
@@ -495,9 +496,11 @@ impl<'m> Emitter<'m> {
             }
             emitter.output.borrow_mut().push_str(classes::OBJECT_MODULE);
         }
+        // The interop runtime shares the event loop's job queue (and runs timers on it).
         if emitter.output.borrow().contains("self::__tsr_async::")
             || host_runtimes.contains("super::__tsr_async::")
             || uses_agen
+            || emitter.interop.is_some()
         {
             if emitter.uses_global_name("__tsr_async") {
                 return invalid("module binding conflicts with the promise runtime");

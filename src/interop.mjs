@@ -311,7 +311,8 @@ export function createInterop(names, env) {
     if (symbol.flags & ts.SymbolFlags.Class) return true;
     return checker.getPropertiesOfType(type).some(property => property.flags & (ts.SymbolFlags.Method | ts.SymbolFlags.Accessor))
       || type.getCallSignatures().length > 0 || type.getConstructSignatures().length > 0
-      || checker.getIndexInfosOfType(type).length > 0;
+      // An object of only an index signature is a dictionary (copied), one with members too a handle.
+      || checker.getIndexInfosOfType(type).length > 0 && checker.getPropertiesOfType(type).length > 0;
   }
 
   // The compiler type of a type made of interop handles (`Document`, `Element | null`).
@@ -348,11 +349,96 @@ export function createInterop(names, env) {
     return undefined;
   }
 
+  const TYPED = new Map([['Uint8Array', 'u8'], ['Int8Array', 'i8'], ['Uint16Array', 'u16'], ['Int16Array', 'i16'],
+    ['Uint32Array', 'u32'], ['Int32Array', 'i32']]);
+
+  // `a;b<c;d>;e` split at the semicolons outside angle brackets.
+  function splitTop(text) {
+    const parts = [];
+    let depth = 0;
+    let start = 0;
+    for (let index = 0; index < text.length; index++) {
+      if (text[index] === '<') depth++;
+      else if (text[index] === '>') depth--;
+      else if (text[index] === ';' && !depth) {
+        parts.push(text.slice(start, index));
+        start = index + 1;
+      }
+    }
+    parts.push(text.slice(start));
+    return parts;
+  }
+
+  // The boundary type of a compiler type: how a value whose declared type is `any`, `unknown`
+  // or a union the boundary cannot tell apart crosses, as the type it has in the program.
+  function describeScalar(scalar, node, where) {
+    const shorthand = { optionalnumber: 'optional<f64>', optionaltext: 'optional<text>', 'array:f64': 'array<f64>',
+      'array:bool': 'array<bool>', 'array:text': 'array<text>' };
+    const type = shorthand[scalar] ?? scalar;
+    const inner = prefix => type.startsWith(prefix + '<') && type.endsWith('>') ? type.slice(prefix.length + 1, -1) : undefined;
+    if (type === 'f64') return addType({ t: 'number' }, 'f64');
+    if (type === 'text') return addType({ t: 'string' }, 'text');
+    if (type === 'bool') return addType({ t: 'boolean' }, 'bool');
+    if (type === 'bigint') return addType({ t: 'bigint' }, 'bigint');
+    if (type === 'jsobject') return addType({ t: 'any' }, 'jsobject');
+    const typed = /^typed<(u8|i8|u16|i16|u32|i32)>$/u.exec(type);
+    if (typed) return addType({ t: 'typed', kind: typed[1] }, type);
+    if (inner('array') !== undefined) {
+      const element = describeScalar(inner('array'), node, `an element of ${where}`);
+      return addType({ t: 'array', of: element.index }, `array<${element.scalar}>`);
+    }
+    if (inner('optional') !== undefined) {
+      const value = describeScalar(inner('optional'), node, where);
+      return addType({ t: 'optional', of: value.index, null: false }, opt(value.scalar));
+    }
+    if (inner('nullish') !== undefined) {
+      const value = describeScalar(inner('nullish'), node, where);
+      return addType({ t: 'nullish', of: value.index }, `nullish<${value.scalar}>`);
+    }
+    if (inner('dict') !== undefined) {
+      const value = describeScalar(inner('dict'), node, `a value of ${where}`);
+      return addType({ t: 'dict', of: value.index }, `dict<${value.scalar}>`);
+    }
+    if (inner('promise') !== undefined) {
+      const value = inner('promise') === 'void' ? addType({ t: 'void' }, 'void') : describeScalar(inner('promise'), node, where);
+      return addType({ t: 'promise', of: value.index }, `promise<${value.scalar}>`);
+    }
+    if (inner('union') !== undefined) {
+      const members = splitTop(inner('union')).map(member => describeScalar(member, node, where));
+      return addType({ t: 'union', members: members.map(member => member.index) }, type);
+    }
+    const name = inner('record');
+    if (name !== undefined) {
+      const fields = env.recordFields(name);
+      if (/^Tuple\d/u.test(name) && fields.every((field, index) => field.name === '_' + index)) {
+        const elements = fields.map((field, index) => describeScalar(field.type, node, `element ${index} of ${where}`));
+        return addType({ t: 'tuple', name, elements: elements.map(element => element.index) }, type);
+      }
+      const described = fields.map(field => {
+        const value = describeScalar(field.type, node, `field ${field.name} of ${where}`);
+        return { name: field.name, optional: /^optional|^nullish/u.test(shorthand[field.type] ?? field.type), of: value.index };
+      });
+      return addType({ t: 'record', name, fields: described }, type);
+    }
+    return fail(node, `${where} is a value of type ${scalar} in the program, which cannot cross the interop boundary`);
+  }
+
+  // A boundary type, or undefined when the type cannot cross (`describe` without failing).
+  function attempt(describeIt) {
+    try {
+      return describeIt();
+    } catch (error) {
+      if (error instanceof Error && !(error instanceof TypeError) && !(error instanceof RangeError)) return undefined;
+      throw error;
+    }
+  }
+
   // The boundary type of a declared type: its descriptor index and compiler type.
   function describe(type, node, where, callback = false) {
     const text = () => checker.typeToString(type);
     if (type.flags & (F.Any | F.Unknown)) {
-      fail(node, `${where} is typed ${text()}, which cannot cross the interop boundary; declare a concrete type`);
+      // A value of any type: Rust holds it as a handle.
+      return addType({ t: 'any' }, 'jsobject');
     }
     if (type.flags & F.Void) return addType({ t: 'void' }, 'void');
     if (type.flags & F.Never) fail(node, `${where} is typed never; it cannot cross the interop boundary`);
@@ -368,7 +454,7 @@ export function createInterop(names, env) {
       else if (rest.every(part => part.flags & F.BooleanLike)) inner = addType({ t: 'boolean' }, 'bool');
       else if (rest.every(isHandleType)) inner = handle(rest, node);
       else if (rest.length === 1) inner = describe(rest[0], node, where, callback);
-      else fail(node, `${where} is typed ${text()}: a union the interop boundary cannot tell apart at run time`);
+      else inner = union(rest, node, where, text);
       if (inner.scalar === 'void' || inner.scalar.startsWith('optional') || inner.scalar.startsWith('nullish')) {
         fail(node, `${where} is typed ${text()}, which cannot cross the interop boundary`);
       }
@@ -376,24 +462,59 @@ export function createInterop(names, env) {
       if (nulls || undef) return addType({ t: 'optional', of: inner.index, null: nulls }, opt(inner.scalar));
       return inner;
     }
-    if (type.flags & F.EnumLike) fail(node, `${where} is an enum (${text()}); enums cannot cross the interop boundary`);
+    if (type.flags & F.EnumLike) {
+      // A string enum is its strings; the program has no numeric enums.
+      if (env.valueType(type) === 'text') return addType({ t: 'string' }, 'text');
+      fail(node, `${where} is a numeric enum (${text()}), which the program cannot hold`);
+    }
     if (type.flags & F.StringLike) return addType({ t: 'string' }, 'text');
     if (type.flags & F.NumberLike) return addType({ t: 'number' }, 'f64');
     if (type.flags & F.BooleanLike) return addType({ t: 'boolean' }, 'bool');
     if (type.flags & (F.Null | F.Undefined)) fail(node, `${where} is typed ${text()} alone; it cannot cross the interop boundary`);
-    if (type.flags & (F.BigIntLike | F.ESSymbolLike)) fail(node, `${where} is typed ${text()}; bigint and symbol values cannot cross the interop boundary`);
+    if (type.flags & F.BigIntLike) return addType({ t: 'bigint' }, 'bigint');
+    if (type.flags & F.ESSymbolLike) fail(node, `${where} is typed ${text()}; symbols cannot cross the interop boundary`);
     if (type.flags & F.TypeParameter) fail(node, `${where} is generic (${text()}); give it a concrete type at the call`);
     const symbolName = type.symbol?.name ?? type.aliasSymbol?.name;
-    if ((symbolName === 'Promise' || symbolName === 'PromiseLike') || checker.getPropertyOfType(type, 'then')
-        && !isHandleType(type)) {
-      fail(node, `${where} is a Promise (${text()}): async results across the interop boundary are not supported yet`);
+    const library = type.symbol?.declarations?.length
+      && type.symbol.declarations.every(declaration => env.isDefaultLibrary(declaration.getSourceFile()));
+    if (symbolName === 'Promise' && library) {
+      const awaited = checker.getAwaitedType(type) ?? checker.getTypeArguments(type)[0];
+      const value = awaited.flags & (F.Void | F.Undefined) ? addType({ t: 'void' }, 'void')
+        : describe(awaited, node, `the value of ${where}`, false);
+      return addType({ t: 'promise', of: value.index }, `promise<${value.scalar}>`);
+    }
+    if (symbolName === 'PromiseLike' || checker.getPropertyOfType(type, 'then') && !isHandleType(type)) {
+      fail(node, `${where} is a thenable (${text()}); only native promises cross the interop boundary`);
+    }
+    const nodeBuffer = symbolName === 'Buffer' && type.symbol.declarations?.every(declaration =>
+      /[\\/]@types[\\/]node[\\/]/u.test(declaration.getSourceFile().fileName));
+    if (TYPED.has(symbolName) && library || nodeBuffer) {
+      const kind = TYPED.get(symbolName) ?? 'u8';
+      return addType({ t: 'typed', kind }, `typed<${kind}>`);
     }
     if (checker.isArrayType(type)) {
       const element = describe(checker.getTypeArguments(type)[0], node, `an element of ${where}`, false);
       if (element.scalar === 'void') fail(node, `${where} is typed ${text()}, which cannot cross the interop boundary`);
       return addType({ t: 'array', of: element.index }, `array<${element.scalar}>`);
     }
-    if (checker.isTupleType(type)) fail(node, `${where} is a tuple (${text()}); tuples cannot cross the interop boundary`);
+    if (checker.isTupleType(type)) {
+      const compiled = env.valueType(type);
+      const elements = checker.getTypeArguments(type);
+      if (compiled?.startsWith('array<') || compiled?.startsWith('array:')) {
+        const element = describe(checker.getUnionType(elements), node, `an element of ${where}`, false);
+        return addType({ t: 'array', of: element.index }, `array<${element.scalar}>`);
+      }
+      const name = /^record<(.*)>$/u.exec(compiled ?? '')?.[1];
+      if (!name || type.target?.hasRestElement) fail(node, `${where} is a tuple (${text()}) the program cannot hold`);
+      const described = elements.map((element, index) => describe(element, node, `element ${index} of ${where}`, false));
+      const fields = env.recordFields(name);
+      described.forEach((element, index) => {
+        if (fields[index]?.type !== element.scalar) {
+          fail(node, `${where}: element ${index} is ${element.scalar} at the boundary but ${fields[index]?.type} in the program`);
+        }
+      });
+      return addType({ t: 'tuple', name, elements: described.map(element => element.index) }, compiled);
+    }
     if (type.flags & F.Object && type.getCallSignatures().length && !type.getConstructSignatures().length
         && !checker.getPropertiesOfType(type).length) {
       if (!callback) fail(node, `${where} is a function (${text()}); only Rust functions passed as arguments can cross the interop boundary`);
@@ -404,8 +525,8 @@ export function createInterop(names, env) {
       const [signature] = signatures;
       const params = signature.parameters.map((param, position) => {
         const declaration = param.valueDeclaration;
-        if (declaration && ts.isParameter(declaration) && (declaration.dotDotDotToken || declaration.questionToken)) {
-          fail(node, `${where} has an optional or rest parameter; callbacks need plain parameters`);
+        if (declaration && ts.isParameter(declaration) && declaration.dotDotDotToken) {
+          fail(node, `${where} has a rest parameter; callbacks need plain or optional parameters`);
         }
         const described = describe(checker.getTypeOfSymbol(param), node, `parameter ${position + 1} of ${where}`, false);
         if (described.scalar === 'void') fail(node, `${where} has a void parameter`);
@@ -417,10 +538,17 @@ export function createInterop(names, env) {
         `fn<${[result.scalar, ...params.map(param => param.scalar)].join(';')}>`);
     }
     if (isHandleType(type)) return handle([type], node);
+    const record = env.valueType(type);
+    const dict = /^dict<(.*)>$/u.exec(record ?? '');
+    if (dict) {
+      const [info] = checker.getIndexInfosOfType(type);
+      const value = info ? describe(info.type, node, `a value of ${where}`, false) : describeScalar(dict[1], node, where);
+      if (value.scalar !== dict[1]) fail(node, `${where}: its values are ${value.scalar} at the boundary but ${dict[1]} in the program`);
+      return addType({ t: 'dict', of: value.index }, record);
+    }
     if (type.flags & F.Object && type.symbol?.declarations?.some(declaration => env.isDefaultLibrary(declaration.getSourceFile()))) {
       fail(node, `${where} is typed ${text()}, a built-in object that cannot cross the interop boundary`);
     }
-    const record = env.valueType(type);
     const name = /^record<(.*)>$/u.exec(record ?? '')?.[1];
     if (!name) fail(node, `${where} is typed ${text()}, which cannot cross the interop boundary (only numbers, strings, booleans, null, undefined, arrays, plain records and objects of the package can)`);
     const fields = env.recordFields(name).map(field => {
@@ -435,6 +563,24 @@ export function createInterop(names, env) {
     return addType({ t: 'record', name, fields }, record);
   }
 
+  // A union of types the boundary tells apart by their JavaScript types: primitives and one
+  // array type, as the program's unions are.
+  function union(parts, node, where, text) {
+    const compiled = env.valueType(checker.getUnionType(parts));
+    const members = /^union<(.*)>$/u.exec(compiled ?? '')?.[1];
+    if (!members) fail(node, `${where} is typed ${text()}: a union the interop boundary cannot tell apart at run time`);
+    const order = splitTop(members);
+    const described = new Map();
+    for (const part of parts) {
+      const value = describe(part, node, where, false);
+      described.set(value.scalar, value);
+    }
+    if (order.some(member => !described.has(member)) || described.size !== order.length) {
+      fail(node, `${where} is typed ${text()}: a union the interop boundary cannot tell apart at run time`);
+    }
+    return addType({ t: 'union', members: order.map(member => described.get(member).index) }, compiled);
+  }
+
   function handle(parts, node) {
     const names = [...new Set(parts.map(part => checker.typeToString(part)))];
     const symbols = new Set(parts.map(part => part.symbol));
@@ -447,12 +593,12 @@ export function createInterop(names, env) {
     return text.replace(/([a-z0-9])([A-Z])/gu, '$1_$2').replace(/[^A-Za-z0-9]+/gu, '_').toLowerCase().replace(/^_+|_+$/gu, '');
   }
 
-  function operation({ entry, kind, path, member = '', receiver, params, result, label }) {
-    const key = JSON.stringify([entry, kind, path, member, receiver, params, result]);
+  function operation({ entry, kind, path, member = '', receiver, params, result, label, spread }) {
+    const key = JSON.stringify([entry, kind, path, member, receiver, params, result, spread]);
     if (functionIndex.has(key)) return functionIndex.get(key);
     const base = snake([kind, ...path, member].filter(Boolean).join('_')).slice(0, 40);
     const name = `op${functions.length}_${base}`.replace(/_+$/u, '');
-    functions.push({ name, entry, kind, path, member, receiver, params, result, label });
+    functions.push({ name, entry, kind, path, member, receiver, params, result, label, ...(spread === undefined ? {} : { spread }) });
     functionIndex.set(key, name);
     return name;
   }
@@ -461,34 +607,98 @@ export function createInterop(names, env) {
   // checker resolved.
   function callArguments(node, signature, locals, label) {
     const args = node.arguments ?? [];
-    if (args.some(ts.isSpreadElement)) fail(node, 'spread arguments to an interop function are unsupported');
     const declarations = signature.declaration?.parameters ?? [];
-    if (declarations.some(param => param.dotDotDotToken) && args.length >= declarations.length) {
-      fail(node, 'rest parameters across the interop boundary are unsupported');
+    const restAt = declarations.findIndex(param => param.dotDotDotToken);
+    const spreads = args.filter(ts.isSpreadElement);
+    if (spreads.length > 1 || spreads.length && (!ts.isSpreadElement(args.at(-1)) || restAt < 0 || args.length - 1 < restAt)) {
+      fail(spreads[0] ?? node, 'only one spread argument, last and for the rest parameter, can be passed to an interop function');
     }
     const params = [];
     const values = [];
+    let spread;
     for (const [position, arg] of args.entries()) {
-      const param = signature.parameters[position];
+      const where = `parameter ${position + 1} of ${label}`;
+      if (ts.isSpreadElement(arg)) {
+        // `f(...items)` for a rest parameter: JavaScript spreads the array.
+        const declared = checker.getTypeOfSymbol(signature.parameters[restAt]);
+        const value = env.expression(arg.expression, locals);
+        const described = boundaryOf(declared, checker.getTypeAtLocation(arg.expression), value, arg, where);
+        if (!described.scalar.startsWith('array<')) fail(arg, `the spread argument of ${label} must be an array`);
+        spread = position;
+        params.push(described.index);
+        values.push(env.coerce(value, described.scalar, arg));
+        continue;
+      }
+      // Arguments for a rest parameter cross one by one, as its element type.
+      const rest = restAt >= 0 && position >= restAt;
+      const param = signature.parameters[rest ? restAt : position];
       if (!param) fail(arg, 'too many arguments for the interop function');
       let declared = checker.getTypeOfSymbol(param);
+      if (rest) {
+        declared = checker.isArrayType(declared) ? checker.getTypeArguments(declared)[0]
+          : checker.getIndexTypeOfType(declared, ts.IndexKind.Number) ?? fail(arg, `the rest parameter of ${label} is not an array`);
+      }
       const actual = checker.getTypeAtLocation(arg);
       // A defined argument is passed as the defined part of an optional parameter.
-      if (!(actual.flags & (F.Null | F.Undefined | F.Void | F.Any | F.Unknown))
+      if (!(actual.flags & (F.Null | F.Undefined | F.Void | F.Any | F.Unknown)) && !isDynamic(declared)
           && !(actual.isUnion() && actual.types.some(part => part.flags & (F.Null | F.Undefined)))) {
         declared = checker.getNonNullableType(declared);
       }
-      const described = describe(declared, arg, `parameter ${position + 1} of ${label}`, true);
+      // An async arrow is lowered for the declared callback type (async closures are function
+      // values only here).
+      const bare = env.stripParens(arg);
+      const asyncArrow = (ts.isArrowFunction(bare) || ts.isFunctionExpression(bare))
+        && bare.modifiers?.some(modifier => modifier.kind === K.AsyncKeyword);
+      const declaredCallback = asyncArrow && describe(declared, arg, where, true);
+      const value = asyncArrow ? env.asyncClosure(bare, locals, declaredCallback.scalar) : env.expression(arg, locals);
+      const described = declaredCallback || boundaryOf(declared, actual, value, arg, where);
       if (described.scalar === 'void') fail(arg, `parameter ${position + 1} of ${label} is void`);
-      const value = env.expression(arg, locals);
-      if (described.scalar.startsWith('fn<') && value.type !== described.scalar) {
-        fail(arg, `this function does not match the callback type of ${label} (${value.type} given, ${described.scalar} declared)`);
+      if (described.scalar.startsWith('fn<')) {
+        if (value.type !== described.scalar) {
+          fail(arg, `this function does not match the callback type of ${label} (${value.type} given, ${described.scalar} declared)`);
+        }
+        // A function that can own what it captures (it changes no local it captures) is an
+        // owned function JavaScript may keep; another is borrowed for the call.
+        const type = 'func<' + described.scalar.slice(3);
+        const owned = attempt(() => env.ownedFunction(value, type, arg));
+        if (owned) {
+          const { params: inner, result } = types[described.index];
+          params.push(addType({ t: 'func', params: inner, result }, type).index);
+          values.push(owned);
+          continue;
+        }
       }
       params.push(described.index);
       values.push(env.coerce(value, described.scalar, arg));
     }
     env.checkClosureArguments(node, values.map(ir => ({ ir })), locals);
-    return { params, values };
+    return { params, values, spread };
+  }
+
+  // `any`, `unknown`, `object` and `{}`: types that say nothing of a value's shape.
+  function isDynamic(type) {
+    if (type.flags & (F.Any | F.Unknown | F.NonPrimitive)) return true;
+    const parts = type.isUnion() ? type.types.filter(part => !(part.flags & (F.Null | F.Undefined))) : [type];
+    return parts.length === 1 && parts[0] !== type ? isDynamic(parts[0])
+      : Boolean(type.flags & F.Object) && !checker.getPropertiesOfType(type).length && !type.getCallSignatures().length
+        && !type.getConstructSignatures().length && !checker.getIndexInfosOfType(type).length;
+  }
+
+  // The boundary type an argument crosses as: its declared type, or, when that is `any`,
+  // `unknown` or a union the boundary cannot tell apart, the type the argument has.
+  function boundaryOf(declared, actual, value, node, where) {
+    if (!isDynamic(declared)) {
+      const described = declared.isUnion() ? attempt(() => describe(declared, node, where, true)) : describe(declared, node, where, true);
+      // A program record passed for an options interface of the package (one with optional
+      // methods, so a handle type) crosses as the plain object it is.
+      const record = described?.scalar === 'jsobject' && value.type.startsWith('record<')
+        && !(declared.symbol?.flags & ts.SymbolFlags.Class);
+      if (described && !record) return described;
+    }
+    if (value.type.startsWith('fn<') || value.type.startsWith('func<')) {
+      fail(node, `${where} is typed ${checker.typeToString(declared)}; a function passed for it needs a declared function type`);
+    }
+    return attempt(() => describe(actual, node, where, false)) ?? describeScalar(value.type, node, where);
   }
 
   function resolvedSignature(node, label) {
@@ -545,9 +755,9 @@ export function createInterop(names, env) {
       if (!target) return undefined;
       const label = `new ${target.label}.${target.path.join('.')}`;
       const signature = resolvedSignature(node, label);
-      const { params, values } = callArguments(node, signature, locals, label);
+      const { params, values, spread } = callArguments(node, signature, locals, label);
       const result = describe(checker.getTypeAtLocation(node), node, `the result of ${label}`);
-      const name = operation({ entry: target.entry, kind: 'new', path: target.path, receiver: false, params, result: result.index, label });
+      const name = operation({ entry: target.entry, kind: 'new', path: target.path, receiver: false, params, result: result.index, label, spread });
       return { type: result.scalar, ir: js(name, null, values) };
     }
     if (ts.isCallExpression(node) && !env.q(node)) {
@@ -557,9 +767,9 @@ export function createInterop(names, env) {
         if (target.namespace) fail(node, 'a namespace import is not callable');
         const label = `${target.label}.${target.path.join('.')}`;
         const signature = resolvedSignature(node, label);
-        const { params, values } = callArguments(node, signature, locals, label);
+        const { params, values, spread } = callArguments(node, signature, locals, label);
         const result = describe(checker.getReturnTypeOfSignature(signature), node, `the result of ${label}`);
-        const name = operation({ entry: target.entry, kind: 'call', path: target.path, receiver: false, params, result: result.index, label });
+        const name = operation({ entry: target.entry, kind: 'call', path: target.path, receiver: false, params, result: result.index, label, spread });
         return { type: result.scalar, ir: js(name, null, values) };
       }
       if (ts.isPropertyAccessExpression(callee) && !env.q(callee)) {
@@ -570,10 +780,10 @@ export function createInterop(names, env) {
         const label = receiver.entity ? `${receiver.entity.label}.${[...receiver.entity.path, member].join('.')}` : memberLabel(type, member);
         const signature = resolvedSignature(node, label);
         const lowered = lowerReceiver(receiver, callee.expression, locals);
-        const { params, values } = callArguments(node, signature, locals, label);
+        const { params, values, spread } = callArguments(node, signature, locals, label);
         const result = describe(checker.getReturnTypeOfSignature(signature), node, `the result of ${label}`);
         const name = operation({ entry: receiver.entity?.entry ?? entryOfType(type), kind: 'method', path: lowered.path, member,
-          receiver: lowered.receiver, params, result: result.index, label });
+          receiver: lowered.receiver, params, result: result.index, label, spread });
         return { type: result.scalar, ir: js(name, lowered.value, values) };
       }
       return undefined;

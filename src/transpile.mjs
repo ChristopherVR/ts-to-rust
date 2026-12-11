@@ -305,7 +305,9 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
     expression: (node, locals) => expression(node, locals), coerce: (value, target, node) => coerce(value, target, node),
     valueType: type => valueType(type), typeAt: node => typeAt(node), stripParens: node => stripParens(node),
     q: node => q(node), checkClosureArguments: (node, args, locals) => checkClosureArguments(node, args, locals),
-    recordFields: name => recordList.find(record => record.name === name).fields });
+    recordFields: name => recordList.find(record => record.name === name).fields,
+    ownedFunction: (value, type, node) => ownedFunction(value, type, node),
+    asyncClosure: (node, locals, type) => closureExpression(node, locals, type, true) });
   // Host APIs that are not ECMAScript (src/host.mjs).
   const host = createHost({ checker, fail, isDefaultLibrary, expression: (node, locals) => expression(node, locals),
     coerce: (value, target, node) => coerce(value, target, node), stripAssertions: node => stripAssertions(node),
@@ -4885,7 +4887,7 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
     if (thisParameter) fail(thisParameter, '`this` is unsupported');
   }
 
-  function closureExpression(fnNode, locals, expected) {
+  function closureExpression(fnNode, locals, expected, allowAsync = false) {
     rejectThis(fnNode);
     let type = expected;
     if (!type) {
@@ -4896,7 +4898,8 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
     }
     const signature = fnOf(type);
     if (!signature) fail(fnNode, 'unsupported function type: ' + typeName(checker.getTypeAtLocation(fnNode)));
-    if (fnNode.modifiers?.some(modifier => modifier.kind === K.AsyncKeyword) && !fnNode.asteriskToken) {
+    const async = promises.isAsync(fnNode);
+    if (async && !fnNode.asteriskToken && !(allowAsync && promisedOf(signature.result))) {
       fail(fnNode, 'async function values are unsupported (async arrows are supported as callbacks)');
     }
     if (fnNode.typeParameters?.length) fail(fnNode, 'generic closures are unsupported');
@@ -4933,6 +4936,10 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
         // A generator function: each call makes a generator owning copies of what it captures.
         generators.checkCaptures(fnNode, locals);
         body = [{ kind: 'return', value: { ...generators.body(fnNode, scope, result), owns: false } }];
+      } else if (async) {
+        // An async function passed to a package: its body is a detached async block (it owns
+        // copies of what it captures).
+        body = promises.asyncCallback(fnNode, scope, locals, result);
       } else if (ts.isBlock(fnNode.body)) {
         body = lowerList(fnNode.body.statements, scope, result);
         if (result === 'void' && body.at(-1)?.kind === 'return') body.pop();
@@ -9900,7 +9907,8 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
     fields: info.fields.map(field => ({ name: field.ir, type: field.type })) }));
   const interopIr = interop.ir();
   const reachable = new Set(named(JSON.stringify(emitted) + JSON.stringify(classIr)
-    + (interopIr ? interopIr.types.filter(type => type.t === 'record').map(type => `record<${type.name}>`).join() : '')));
+    + (interopIr ? interopIr.types.filter(type => type.t === 'record' || type.t === 'tuple')
+      .map(type => `record<${type.name}>`).join() : '')));
   for (const name of reachable) {
     for (const field of recordList.find(record => record.name === name).fields) {
       for (const inner of named(field.type)) reachable.add(inner);

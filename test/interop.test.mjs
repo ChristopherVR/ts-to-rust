@@ -265,27 +265,40 @@ export function mismatch(): number {
   return lie() + 1;
 }
 
+// A callback that changes a local it captures is borrowed for the call only.
 export function late(): number {
-  hold(() => 7);
+  let calls = 0;
+  hold(() => {
+    calls += 1;
+    return calls;
+  });
+  return callHeld();
+}
+
+// One that changes none is an owned function the package may keep and call later.
+export function kept(): number {
+  const base = 6;
+  hold(() => base + 1);
   return callHeld();
 }
 `);
   success(space.compile(['counter-kit']));
-  const output = success(runRust(space.read('generated.rs'), ['builtin', 'mismatch', 'late'])).replace(/\r\n/gu, '\n');
+  const output = success(runRust(space.read('generated.rs'), ['builtin', 'mismatch', 'late', 'kept'])).replace(/\r\n/gu, '\n');
   assert.equal(output, [
     "builtin: <Error: Node.js built-in module 'fs' is not available in interop mode (fs.readFileSync)>",
     'mismatch: <TypeError: interop boundary: the result of counter-kit.lie must be a number, got a string>',
     'late: <TypeError: a Rust callback passed to counter-kit.hold was called after that call returned>',
+    'kept: 7',
     '',
   ].join('\n'));
 });
 
-test('fails closed at compile time: any, Promises, functions as values, unselected packages', async t => {
+test('fails closed at compile time: thenables, functions as values, unselected packages', async t => {
   const cases = [
-    ['any', `import { loose } from 'counter-kit';\nexport function f(): number { return loose(1); }\n`,
-      /parameter 1 of counter-kit\.loose is typed any, which cannot cross the interop boundary/u],
-    ['promise', `import { later } from 'counter-kit';\nexport function f(): number { later(); return 1; }\n`,
-      /the result of counter-kit\.later is a Promise .*not supported yet/u],
+    ['thenable', `import { thenable } from 'counter-kit';\nexport function f(): number { thenable(); return 1; }\n`,
+      /the result of counter-kit\.thenable is a thenable \(PromiseLike<number>\); only native promises cross the interop boundary/u],
+    ['rest callback', `import { restCallback } from 'counter-kit';\nexport function f(): number { return restCallback((x: number) => x); }\n`,
+      /has a rest parameter; callbacks need plain or optional parameters/u],
     ['function value', `import { add } from 'counter-kit';\nexport function f(): number { const g = add; return g(1, 2); }\n`,
       /counter-kit\.add can only be called or constructed/u],
     ['class value', `import { Counter } from 'counter-kit';\nexport function f(): boolean { const C = Counter; return C === Counter; }\n`,

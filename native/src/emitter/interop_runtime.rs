@@ -1,19 +1,31 @@
 /// The interop runtime: JavaScript packages kept as JavaScript run in an embedded QuickJS
 /// engine (`rquickjs`) on a dedicated thread. Every call is a message to that thread; the
-/// calling thread waits for the reply and meanwhile runs the Rust callbacks the JavaScript code
-/// calls, so Rust -> JavaScript -> Rust -> JavaScript re-entrancy never deadlocks. Objects stay
-/// in the engine: Rust holds `Object` handles (ids into a table on the JavaScript thread, released
-/// when the last Rust copy is dropped). Values are converted at the boundary against the types the
-/// package declares; a value that does not match is an error, never coerced.
+/// calling thread waits for the reply and meanwhile runs what JavaScript asks of it (the Rust
+/// callbacks it calls, the promise jobs of the Rust event loop, timers to set), so Rust ->
+/// JavaScript -> Rust -> JavaScript re-entrancy never deadlocks. Objects stay in the engine:
+/// Rust holds `Object` handles (ids into a table on the JavaScript thread, released when the last
+/// Rust copy is dropped). Values are converted at the boundary against the types the package
+/// declares; a value that does not match is an error, never coerced.
+///
+/// While the program runs its event loop (`__tsr_async::run`), the loop shares one job queue
+/// with the engine: Rust promise jobs are queued in QuickJS's job queue as tokens, so the jobs of
+/// both run in one order, the one Node.js gives them. JavaScript timers, immediates and
+/// `process.nextTick` callbacks run on the same loop.
 pub mod __tsr_js {
     #![allow(dead_code, clippy::all)]
 
-    use ::std::cell::Cell;
+    use ::std::boxed::Box;
+    use ::std::cell::{Cell, RefCell};
+    use ::std::collections::HashMap;
     use ::std::rc::Rc;
     use ::std::string::String;
+    use ::std::sync::atomic::{AtomicU64, Ordering};
     use ::std::sync::mpsc;
-    use ::std::sync::{Arc, OnceLock};
+    use ::std::sync::{Arc, Mutex, OnceLock};
     use ::std::vec::Vec;
+
+    use super::__tsr_async;
+    use super::__tsr_error::Error;
 
     /// One embedded JavaScript file: its module id (a path relative to the project), its source,
     /// how it loads (CommonJS, ES module or JSON data), and where each of its imports leads.
@@ -35,8 +47,7 @@ pub mod __tsr_js {
     pub enum Link {
         /// Another embedded file, by id.
         File(&'static str),
-        /// A Node.js built-in module (not available: touching it throws), with the names an ES
-        /// module imports from it.
+        /// A Node.js built-in module, with the names an ES module imports from it.
         Builtin(&'static str, &'static [&'static str]),
     }
 
@@ -49,6 +60,30 @@ pub mod __tsr_js {
     pub struct Bundle {
         pub files: &'static [File],
         pub entries: &'static [Entry],
+    }
+
+    /// The element type of a typed array crossing the boundary.
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    pub enum Typed {
+        U8,
+        I8,
+        U16,
+        I16,
+        U32,
+        I32,
+    }
+
+    impl Typed {
+        fn name(self) -> &'static str {
+            match self {
+                Typed::U8 => "Uint8Array",
+                Typed::I8 => "Int8Array",
+                Typed::U16 => "Uint16Array",
+                Typed::I16 => "Int16Array",
+                Typed::U32 => "Uint32Array",
+                Typed::I32 => "Int32Array",
+            }
+        }
     }
 
     /// The declared type a value crossing the boundary must have.
@@ -70,6 +105,20 @@ pub mod __tsr_js {
         Handle(Option<(usize, &'static [&'static str])>, &'static str),
         /// A Rust function passed to JavaScript: parameter types and result.
         Function(&'static [&'static Ty], &'static Ty),
+        /// A promise of a value of the type.
+        Promise(&'static Ty),
+        /// A typed array, copied.
+        Typed(Typed),
+        BigInt,
+        /// `any` or `unknown`: any value, held by Rust as a handle.
+        Any,
+        /// A string-keyed object used as a dictionary (`Record<string, T>`), copied.
+        Dict(&'static Ty),
+        /// A tuple: an array of the element types, in order.
+        Tuple(&'static [&'static Ty]),
+        /// A union whose members JavaScript's types tell apart: the first member a value has
+        /// the type of is its type.
+        Union(&'static [&'static Ty]),
     }
 
     /// A value in transit between Rust and JavaScript.
@@ -86,6 +135,20 @@ pub mod __tsr_js {
         Object(Object),
         /// The `index`-th callback of the current call, of the given function type.
         Callback(usize, &'static Ty),
+        /// An owned Rust function (see `register`), of the given function type.
+        Function(u64, &'static Ty),
+        /// A promise: from JavaScript, the id its settlement arrives with (see `on_settle`); to
+        /// JavaScript, the id of a promise `resolve` settles.
+        Promise(u64),
+        /// A `Uint8Array`'s bytes.
+        Bytes(Vec<u8>),
+        /// Another typed array's elements.
+        Numbers(Typed, Vec<f64>),
+        BigInt(i128),
+        /// A dictionary's entries in property order.
+        Dict(Vec<(Vec<u16>, Value)>),
+        /// A union's value: the index of its member type, and the value.
+        Variant(usize, Box<Value>),
     }
 
     /// A JavaScript error: its `name` and `message` (UTF-16).
@@ -100,6 +163,24 @@ pub mod __tsr_js {
             Self {
                 name: name.encode_utf16().collect(),
                 message: message.encode_utf16().collect(),
+            }
+        }
+
+        fn error(self) -> Error {
+            Error {
+                name: self.name,
+                message: self.message,
+                value: ::core::option::Option::None,
+            }
+        }
+
+        fn text(&self) -> String {
+            let name = String::from_utf16_lossy(&self.name);
+            let message = String::from_utf16_lossy(&self.message);
+            if message.is_empty() {
+                name
+            } else {
+                ::std::format!("{name}: {message}")
             }
         }
     }
@@ -131,9 +212,11 @@ pub mod __tsr_js {
         pub result: &'static Ty,
         /// How messages name the operation (`pkg.fn`).
         pub label: &'static str,
+        /// The arguments from this position on are spread (a rest parameter).
+        pub spread: Option<usize>,
     }
 
-    /// A JavaScript object held by Rust. Copies share it; equality is JavaScript identity.
+    /// A JavaScript value held by Rust. Copies share it; equality is JavaScript identity.
     #[derive(Clone)]
     pub struct Object(Arc<Held>);
 
@@ -142,7 +225,7 @@ pub mod __tsr_js {
     impl Drop for Held {
         fn drop(&mut self) {
             if let Some(engine) = ENGINE.get() {
-                let _ = engine.send(Msg::Release(self.0));
+                let _ = lock(engine).send(Msg::Release(self.0));
             }
         }
     }
@@ -167,6 +250,38 @@ pub mod __tsr_js {
 
     pub type Callback<'a> = &'a mut dyn FnMut(Vec<Value>) -> Result<Value, Thrown>;
 
+    /// An owned Rust function JavaScript can keep and call at any time.
+    pub type Function = Arc<dyn Fn(Vec<Value>) -> Result<Value, Thrown> + Send + Sync>;
+
+    fn functions() -> &'static Mutex<HashMap<u64, Function>> {
+        static FUNCTIONS: OnceLock<Mutex<HashMap<u64, Function>>> = OnceLock::new();
+        FUNCTIONS.get_or_init(|| Mutex::new(HashMap::new()))
+    }
+
+    /// Gives an owned function an id for JavaScript; JavaScript releases it once its function
+    /// is collected.
+    pub fn register(function: Function) -> u64 {
+        static NEXT: AtomicU64 = AtomicU64::new(1);
+        let id = NEXT.fetch_add(1, Ordering::Relaxed);
+        lock(functions()).insert(id, function);
+        id
+    }
+
+    /// What the waiting Rust thread does for JavaScript besides running callbacks.
+    enum Request {
+        /// Arm a timer running JavaScript task `task`; replies with the timer's id.
+        Timer {
+            task: u64,
+            delay: f64,
+            background: bool,
+        },
+        ClearTimer(u64),
+        TimerRef(u64, bool),
+        /// Queue an immediate running JavaScript task `task`; replies with its id.
+        Immediate(u64),
+        ClearImmediate(u64),
+    }
+
     enum Msg {
         Call {
             op: Op,
@@ -178,6 +293,22 @@ pub mod __tsr_js {
             token: u64,
             result: Result<Value, Thrown>,
         },
+        /// Queue the Rust event loop's parked job `id` on the engine's job queue.
+        Enqueue(u64),
+        /// A microtask checkpoint: run next-tick callbacks and jobs until none is left.
+        Drain {
+            reply: mpsc::Sender<Reply>,
+        },
+        /// Run JavaScript task `id` (a timer's or an immediate's callback).
+        Task {
+            id: u64,
+            reply: mpsc::Sender<Reply>,
+        },
+        /// Settle JavaScript promise `id`, which stands for a Rust promise.
+        Resolve {
+            id: u64,
+            result: Result<Value, Thrown>,
+        },
     }
 
     enum Reply {
@@ -187,11 +318,44 @@ pub mod __tsr_js {
             index: usize,
             args: Vec<Value>,
         },
+        /// Run the parked job `id` of this thread's event loop.
+        Job {
+            token: u64,
+            id: u64,
+        },
+        /// Call the owned function `id`.
+        Invoke {
+            token: u64,
+            id: u64,
+            args: Vec<Value>,
+        },
+        /// JavaScript promise `id` settled.
+        Settle {
+            token: u64,
+            id: u64,
+            result: Result<Value, Thrown>,
+        },
+        Host {
+            token: u64,
+            request: Request,
+        },
     }
 
-    static ENGINE: OnceLock<mpsc::Sender<Msg>> = OnceLock::new();
+    static ENGINE: OnceLock<Mutex<mpsc::Sender<Msg>>> = OnceLock::new();
 
-    fn engine(bundle: &'static Bundle) -> &'static mpsc::Sender<Msg> {
+    fn lock<T>(mutex: &Mutex<T>) -> ::std::sync::MutexGuard<'_, T> {
+        mutex
+            .lock()
+            .unwrap_or_else(::std::sync::PoisonError::into_inner)
+    }
+
+    fn send(message: Msg) -> Result<(), Thrown> {
+        let engine = ENGINE.get().ok_or_else(stopped)?;
+        lock(engine).send(message).map_err(|_| stopped())
+    }
+
+    /// Starts the JavaScript thread on first use.
+    pub fn start(bundle: &'static Bundle) {
         ENGINE.get_or_init(|| {
             let (sender, receiver) = mpsc::channel();
             ::std::thread::Builder::new()
@@ -199,12 +363,33 @@ pub mod __tsr_js {
                 .stack_size(64 * 1024 * 1024)
                 .spawn(move || run(bundle, receiver))
                 .expect("the JavaScript engine thread could not start");
-            sender
-        })
+            Mutex::new(sender)
+        });
     }
 
     fn stopped() -> Thrown {
         Thrown::new("Error", "the JavaScript engine thread stopped")
+    }
+
+    /// The job queue of the engine, shared with this thread's event loop.
+    struct Shared;
+
+    impl __tsr_async::External for Shared {
+        fn enqueue(&self, id: u64) {
+            let _ = send(Msg::Enqueue(id));
+        }
+
+        fn drain(&self) -> Result<(), Error> {
+            exchange(|reply| Msg::Drain { reply }, &mut [])
+                .map(|_| ())
+                .map_err(Thrown::error)
+        }
+    }
+
+    fn share_jobs() {
+        if __tsr_async::running() && !__tsr_async::attached() {
+            __tsr_async::attach(Arc::new(Shared));
+        }
     }
 
     /// Runs one operation on the JavaScript thread and waits for its result, running the
@@ -215,42 +400,163 @@ pub mod __tsr_js {
         args: Vec<Value>,
         callbacks: &mut [Callback<'_>],
     ) -> Result<Value, Thrown> {
-        let engine = engine(bundle);
+        start(bundle);
+        share_jobs();
+        exchange(|reply| Msg::Call { op, args, reply }, callbacks)
+    }
+
+    /// Sends a message and serves the JavaScript thread until it returns.
+    fn exchange(
+        message: impl FnOnce(mpsc::Sender<Reply>) -> Msg,
+        callbacks: &mut [Callback<'_>],
+    ) -> Result<Value, Thrown> {
         let (reply, replies) = mpsc::channel();
-        engine
-            .send(Msg::Call { op, args, reply })
-            .map_err(|_| stopped())?;
+        send(message(reply))?;
         loop {
             match replies.recv() {
                 Ok(Reply::Return(result)) => return result,
-                Ok(Reply::Callback { token, index, args }) => {
-                    let Some(callback) = callbacks.get_mut(index) else {
-                        let result = Err(Thrown::new("Error", "unknown interop callback"));
-                        engine
-                            .send(Msg::Done { token, result })
-                            .map_err(|_| stopped())?;
-                        continue;
-                    };
-                    // A panicking callback still releases the JavaScript thread (with an error)
-                    // before the panic continues on this thread.
-                    let outcome =
-                        ::std::panic::catch_unwind(::std::panic::AssertUnwindSafe(|| {
-                            callback(args)
-                        }));
-                    match outcome {
-                        Ok(result) => engine
-                            .send(Msg::Done { token, result })
-                            .map_err(|_| stopped())?,
-                        Err(panic) => {
-                            let result = Err(Thrown::new("Error", "a Rust callback panicked"));
-                            let _ = engine.send(Msg::Done { token, result });
-                            ::std::panic::resume_unwind(panic);
-                        }
+                Ok(Reply::Callback { token, index, args }) => match callbacks.get_mut(index) {
+                    Some(callback) => serve(token, || callback(args))?,
+                    None => send(Msg::Done {
+                        token,
+                        result: Err(Thrown::new("Error", "unknown interop callback")),
+                    })?,
+                },
+                Ok(Reply::Job { token, id }) => serve(token, || {
+                    __tsr_async::run_parked(id);
+                    Ok(Value::Undefined)
+                })?,
+                Ok(Reply::Settle { token, id, result }) => serve(token, || {
+                    settle(id, result);
+                    Ok(Value::Undefined)
+                })?,
+                Ok(Reply::Host { token, request }) => serve(token, || host(request))?,
+                Ok(Reply::Invoke { token, id, args }) => serve(token, || {
+                    let function = lock(functions()).get(&id).cloned();
+                    match function {
+                        Some(function) => function(args),
+                        None => Err(Thrown::new("Error", "the Rust function was released")),
                     }
-                }
+                })?,
                 Err(_) => return Err(stopped()),
             }
         }
+    }
+
+    /// Runs what JavaScript asked for and sends the result back. A panic still releases the
+    /// JavaScript thread (with an error) before it continues on this thread.
+    fn serve(token: u64, work: impl FnOnce() -> Result<Value, Thrown>) -> Result<(), Thrown> {
+        match ::std::panic::catch_unwind(::std::panic::AssertUnwindSafe(work)) {
+            Ok(result) => send(Msg::Done { token, result }),
+            Err(panic) => {
+                let result = Err(Thrown::new("Error", "Rust code called from JavaScript panicked"));
+                let _ = send(Msg::Done { token, result });
+                ::std::panic::resume_unwind(panic);
+            }
+        }
+    }
+
+    fn host(request: Request) -> Result<Value, Thrown> {
+        if !__tsr_async::running() {
+            return Err(Thrown::new(
+                "Error",
+                "timers of an interop package need the program's event loop (call the package from an async function)",
+            ));
+        }
+        Ok(match request {
+            Request::Timer {
+                task,
+                delay,
+                background,
+            } => {
+                let id = __tsr_async::set_host_timer(delay, background, Box::new(move || run_task(task)));
+                Value::Number(id as f64)
+            }
+            Request::ClearTimer(id) => {
+                __tsr_async::clear_timer(id as f64);
+                Value::Undefined
+            }
+            Request::TimerRef(id, keep) => {
+                __tsr_async::set_timer_background(id, !keep);
+                Value::Undefined
+            }
+            Request::Immediate(task) => {
+                Value::Number(__tsr_async::set_immediate(Box::new(move || run_task(task))) as f64)
+            }
+            Request::ClearImmediate(id) => {
+                __tsr_async::clear_immediate(id);
+                Value::Undefined
+            }
+        })
+    }
+
+    /// A timer's or an immediate's JavaScript callback, as a task of the event loop. A throw
+    /// ends the program, as an uncaught exception does in Node.js.
+    fn run_task(id: u64) {
+        if let Err(thrown) = exchange(|reply| Msg::Task { id, reply }, &mut []) {
+            ::std::panic!("Uncaught {}", thrown.text());
+        }
+    }
+
+    type Settler = Box<dyn FnOnce(Result<Value, Thrown>) + Send>;
+
+    enum Settling {
+        Waiting(Settler),
+        Early(Result<Value, Thrown>),
+    }
+
+    fn settlers() -> &'static Mutex<HashMap<u64, Settling>> {
+        static SETTLERS: OnceLock<Mutex<HashMap<u64, Settling>>> = OnceLock::new();
+        SETTLERS.get_or_init(|| Mutex::new(HashMap::new()))
+    }
+
+    /// Calls `settler` when JavaScript promise `id` (a result converted to a Rust promise)
+    /// settles, inside the job of that promise's reaction.
+    pub fn on_settle(id: u64, settler: Settler) {
+        let early = {
+            let mut map = lock(settlers());
+            match map.remove(&id) {
+                Some(Settling::Early(result)) => Some(result),
+                _ => {
+                    map.insert(id, Settling::Waiting(settler));
+                    return;
+                }
+            }
+        };
+        if let Some(result) = early {
+            settler(result);
+        }
+    }
+
+    fn settle(id: u64, result: Result<Value, Thrown>) {
+        let waiting = {
+            let mut map = lock(settlers());
+            match map.remove(&id) {
+                Some(Settling::Waiting(settler)) => Some((settler, result)),
+                _ => {
+                    map.insert(id, Settling::Early(result));
+                    None
+                }
+            }
+        };
+        if let Some((settler, result)) = waiting {
+            settler(result);
+        }
+    }
+
+    /// The id of a new JavaScript promise that stands for a Rust promise.
+    pub fn promise_id() -> u64 {
+        static NEXT: AtomicU64 = AtomicU64::new(1);
+        NEXT.fetch_add(1, Ordering::Relaxed)
+    }
+
+    /// Settles JavaScript promise `id` (made for a Rust promise when it crossed).
+    pub fn resolve(id: u64, result: Result<Value, Error>) {
+        let result = result.map_err(|error| Thrown {
+            name: error.name,
+            message: error.message,
+        });
+        let _ = send(Msg::Resolve { id, result });
     }
 
     /// A value of the wrong shape after the boundary checked it (an internal error).
@@ -274,6 +580,8 @@ pub mod __tsr_js {
     throw new Error("Node.js built-in module '" + name + "' is not available in interop mode (" + what + ')');
   };
   function builtin(name) {
+    const shim = host.nodeModule(name);
+    if (shim !== undefined) return shim;
     if (builtins.has(name)) return builtins.get(name);
     const touch = what => () => unavailable(name, what);
     const proxy = new Proxy(function () {}, {
@@ -292,6 +600,8 @@ pub mod __tsr_js {
     return proxy;
   }
   function member(name, key) {
+    const shim = host.nodeModule(name);
+    if (shim !== undefined) return shim[key];
     return function () { unavailable(name, name + '.' + key + '()'); };
   }
   function load(id) {
@@ -333,16 +643,11 @@ pub mod __tsr_js {
     }
     return value;
   }
-  function format(args) {
-    return args.map(value => {
-      if (typeof value === 'string') return value;
-      if (Object.is(value, -0)) return '-0';
-      if (value === null || ['number', 'boolean', 'undefined', 'bigint'].includes(typeof value)) {
-        return String(value) + (typeof value === 'bigint' ? 'n' : '');
-      }
-      throw new TypeError('console output of ' + typeof value + ' values is not available in interop mode');
-    }).join(' ');
-  }
+  // Rust promises crossing into JavaScript, by id: their resolving functions, or how they
+  // settled before JavaScript saw them.
+  const waiting = new Map();
+  const early = new Map();
+  const rejections = new Map();
   const host = {
     addFile(id, source, format, links) {
       const map = new Map();
@@ -362,9 +667,9 @@ pub mod __tsr_js {
     member,
     hold(value) {
       let id = ids.get(value);
-      if (id === undefined) {
+      if (id === undefined || Number.isNaN(value)) {
         id = next++;
-        ids.set(value, id);
+        if (!Number.isNaN(value)) ids.set(value, id);
         handles.set(id, { value, count: 0 });
       }
       handles.get(id).count++;
@@ -374,7 +679,7 @@ pub mod __tsr_js {
       const held = handles.get(id);
       if (held && --held.count === 0) {
         handles.delete(id);
-        ids.delete(held.value);
+        if (ids.get(held.value) === id) ids.delete(held.value);
       }
     },
     get(id) {
@@ -382,7 +687,12 @@ pub mod __tsr_js {
       if (!held) throw new Error('interop object was released');
       return held.value;
     },
-    invoke(kind, entry, path, member, receiver, args) {
+    invoke(kind, entry, path, member, receiver, args, spread) {
+      if (spread >= 0) {
+        const rest = args[spread];
+        if (!Array.isArray(rest)) throw new TypeError('interop rest arguments must be an array');
+        args = args.slice(0, spread).concat(rest);
+      }
       let target;
       switch (kind) {
         case 0: return resolve(entry, path);
@@ -428,33 +738,122 @@ pub mod __tsr_js {
       return units;
     },
     text: units => String.fromCharCode.apply(undefined, units),
-    isPromise: value => value instanceof Promise,
+    latin1(bytes) {
+      let out = '';
+      for (let i = 0; i < bytes.length; i += 8192) out += String.fromCharCode.apply(undefined, bytes.subarray(i, i + 8192));
+      return out;
+    },
+    numbers: typed => Array.from(typed),
+    typed: (name, numbers) => new globalThis[name](numbers),
+    isTyped: (value, name) => value instanceof globalThis[name],
+    bigintText: value => value.toString(),
+    bigint: text => BigInt(text),
+    isPlain: value => isObject(value) && typeof value !== 'function' && !Array.isArray(value) && !(value instanceof Promise),
+    entries(object) {
+      const out = [];
+      for (const key of Object.keys(object)) out.push(key, object[key]);
+      return out;
+    },
+    dict(keys, values) {
+      const object = {};
+      for (let i = 0; i < keys.length; i++) {
+        Object.defineProperty(object, keys[i], { value: values[i], writable: true, enumerable: true, configurable: true });
+      }
+      return object;
+    },
+    watch(promise, id, settle) {
+      promise.then(value => settle(id, true, value), error => settle(id, false, error));
+    },
+    promiseFor(id) {
+      let resolve;
+      let reject;
+      const promise = new Promise((fulfil, fail) => {
+        resolve = fulfil;
+        reject = fail;
+      });
+      const settled = early.get(id);
+      if (settled) {
+        early.delete(id);
+        (settled.ok ? resolve : reject)(settled.value);
+      } else {
+        waiting.set(id, { resolve, reject });
+      }
+      return promise;
+    },
+    resolveRust(id, ok, value) {
+      const found = waiting.get(id);
+      if (found) {
+        waiting.delete(id);
+        (ok ? found.resolve : found.reject)(value);
+      } else {
+        early.set(id, { ok, value });
+      }
+    },
+    enqueue(run, id) {
+      queueMicrotask(() => run(id));
+    },
+    keep(fn, id, release) {
+      host.registry ??= new FinalizationRegistry(release);
+      host.registry.register(fn, id);
+      return fn;
+    },
+    track(promise, reason, handled) {
+      if (handled) rejections.delete(promise);
+      else rejections.set(promise, reason);
+    },
+    unhandled() {
+      for (const [promise, reason] of rejections) {
+        rejections.delete(promise);
+        return [reason];
+      }
+      return undefined;
+    },
     kindOf(value) {
       if (value === null) return 'null';
       if (Array.isArray(value)) return 'an array';
-      if (value instanceof Promise) return 'a Promise (async results are not supported across the interop boundary yet)';
+      if (value instanceof Promise) return 'a Promise';
       if (typeof value === 'object') return 'an object';
       if (typeof value === 'function') return 'a function';
       return typeof value === 'undefined' ? 'undefined' : 'a ' + typeof value;
     },
-    format,
   };
   return host;
 })()"#;
 
-    /// The state of the JavaScript thread, shared with the callbacks it creates.
+    /// Node.js built-in modules and globals (`interop_node.js`).
+    const NODE: &str = "__TSR_NODE_SHIMS__";
+
+    /// The state of the JavaScript thread, shared with the functions it gives JavaScript.
     struct Engine<'js> {
         ctx: q::Ctx<'js>,
         host: q::Object<'js>,
         bundle: &'static Bundle,
         messages: mpsc::Receiver<Msg>,
         tokens: Cell<u64>,
+        /// The threads waiting for the JavaScript thread, innermost last.
+        waiting: RefCell<Vec<mpsc::Sender<Reply>>>,
+        /// The JavaScript promises Rust waits for, by id: the type of their value and the
+        /// operation that made them.
+        promises: RefCell<HashMap<u64, (&'static Ty, &'static str)>>,
+        next_promise: Cell<u64>,
+        /// `settle(id, fulfilled, value)` and `job(id)`, given to JavaScript.
+        settle: RefCell<Option<q::Function<'js>>>,
+        job: RefCell<Option<q::Function<'js>>>,
     }
 
     fn run(bundle: &'static Bundle, messages: mpsc::Receiver<Msg>) {
         let runtime = q::Runtime::new().expect("the JavaScript runtime could not start");
         runtime.set_max_stack_size(48 * 1024 * 1024);
         runtime.set_loader(Modules(bundle), Modules(bundle));
+        runtime.set_host_promise_rejection_tracker(Some(Box::new(
+            |ctx: q::Ctx<'_>, promise: q::Value<'_>, reason: q::Value<'_>, handled: bool| {
+                if let Ok(host) = ctx.globals().get::<_, q::Object>("__tsr_host")
+                    && let Ok(track) = host.get::<_, q::Function>("track")
+                {
+                    let _ = track.call::<_, ()>((promise, reason, handled));
+                }
+            },
+        )));
         let context = q::Context::full(&runtime).expect("the JavaScript context could not start");
         context.with(|ctx| {
             let host: q::Object = match ctx.eval(HOST) {
@@ -470,8 +869,16 @@ pub mod __tsr_js {
                 bundle,
                 messages,
                 tokens: Cell::new(0),
+                waiting: RefCell::new(Vec::new()),
+                promises: RefCell::new(HashMap::new()),
+                next_promise: Cell::new(1),
+                settle: RefCell::new(None),
+                job: RefCell::new(None),
             });
-            engine.install().expect("the interop host could not start");
+            if engine.install().is_err() {
+                let error = ctx.catch();
+                ::core::panic!("the interop host could not start: {error:?}");
+            }
             while let Ok(message) = engine.messages.recv() {
                 engine.handle(message);
             }
@@ -600,6 +1007,25 @@ pub mod __tsr_js {
         out
     }
 
+    /// The Node.js names of this platform and architecture.
+    fn node_platform() -> &'static str {
+        match ::std::env::consts::OS {
+            "windows" => "win32",
+            "macos" => "darwin",
+            other => other,
+        }
+    }
+
+    fn node_arch() -> &'static str {
+        match ::std::env::consts::ARCH {
+            "x86_64" => "x64",
+            "x86" => "ia32",
+            "aarch64" => "arm64",
+            "powerpc64" => "ppc64",
+            other => other,
+        }
+    }
+
     impl<'js> Engine<'js> {
         fn install(self: &Rc<Self>) -> q::Result<()> {
             let globals = self.ctx.globals();
@@ -628,7 +1054,106 @@ pub mod __tsr_js {
                 };
                 self.method::<()>("addFile", (file.id, file.source, format, links))?;
             }
-            // `console` for strings, numbers, booleans, `null` and `undefined`.
+            // The functions JavaScript calls to reach the waiting Rust thread.
+            let engine = self.clone();
+            let settle = q::Function::new(
+                self.ctx.clone(),
+                move |id: f64, fulfilled: bool, value: q::Value<'js>| -> q::Result<()> {
+                    engine.settled(id as u64, fulfilled, value)
+                },
+            )?;
+            *self.settle.borrow_mut() = Some(settle);
+            let engine = self.clone();
+            let job = q::Function::new(self.ctx.clone(), move |id: f64| -> q::Result<()> {
+                engine.request(|token| Reply::Job { token, id: id as u64 }).map(|_| ())
+            })?;
+            *self.job.borrow_mut() = Some(job);
+            let native = q::Object::new(self.ctx.clone())?;
+            native.set("platform", node_platform())?;
+            native.set("arch", node_arch())?;
+            native.set("pid", f64::from(::std::process::id()))?;
+            let ctx = self.ctx.clone();
+            native.set(
+                "env",
+                q::Function::new(self.ctx.clone(), move || -> q::Result<q::Object<'js>> {
+                    let env = q::Object::new(ctx.clone())?;
+                    for (key, value) in ::std::env::vars_os() {
+                        env.set(
+                            key.to_string_lossy().into_owned(),
+                            value.to_string_lossy().into_owned(),
+                        )?;
+                    }
+                    Ok(env)
+                })?,
+            )?;
+            native.set(
+                "cwd",
+                q::Function::new(self.ctx.clone(), || -> String {
+                    ::std::env::current_dir()
+                        .map(|path| path.to_string_lossy().into_owned())
+                        .unwrap_or_default()
+                })?,
+            )?;
+            native.set(
+                "write",
+                q::Function::new(self.ctx.clone(), |fd: i32, text: String| {
+                    use ::std::io::Write as _;
+                    if fd == 2 {
+                        let _ = ::std::io::stderr().write_all(text.as_bytes());
+                    } else {
+                        let _ = ::std::io::stdout().write_all(text.as_bytes());
+                    }
+                })?,
+            )?;
+            let engine = self.clone();
+            native.set(
+                "timer",
+                q::Function::new(
+                    self.ctx.clone(),
+                    move |task: f64, delay: f64, background: bool| -> q::Result<f64> {
+                        engine.host_request(Request::Timer {
+                            task: task as u64,
+                            delay,
+                            background,
+                        })
+                    },
+                )?,
+            )?;
+            let engine = self.clone();
+            native.set(
+                "clearTimer",
+                q::Function::new(self.ctx.clone(), move |id: q::Value<'js>| -> q::Result<()> {
+                    match id.as_number() {
+                        Some(id) => engine.host_request(Request::ClearTimer(id as u64)).map(|_| ()),
+                        None => Ok(()),
+                    }
+                })?,
+            )?;
+            let engine = self.clone();
+            native.set(
+                "timerRef",
+                q::Function::new(self.ctx.clone(), move |id: f64, keep: bool| -> q::Result<()> {
+                    engine.host_request(Request::TimerRef(id as u64, keep)).map(|_| ())
+                })?,
+            )?;
+            let engine = self.clone();
+            native.set(
+                "immediate",
+                q::Function::new(self.ctx.clone(), move |task: f64| -> q::Result<f64> {
+                    engine.host_request(Request::Immediate(task as u64))
+                })?,
+            )?;
+            let engine = self.clone();
+            native.set(
+                "clearImmediate",
+                q::Function::new(self.ctx.clone(), move |id: f64| -> q::Result<()> {
+                    engine.host_request(Request::ClearImmediate(id as u64)).map(|_| ())
+                })?,
+            )?;
+            let shims: q::Function = self.ctx.eval(NODE)?;
+            shims.call::<_, ()>((self.host.clone(), native))?;
+            // `console`: Node.js's formatting of strings, numbers, booleans, `null`, `undefined`
+            // and bigints, with its format specifiers.
             let console = q::Object::new(self.ctx.clone())?;
             for (name, error) in [
                 ("log", false),
@@ -641,8 +1166,8 @@ pub mod __tsr_js {
                 let print = q::Function::new(
                     self.ctx.clone(),
                     move |args: q::function::Rest<q::Value<'js>>| -> q::Result<()> {
-                        let format: q::Function = host.get("format")?;
-                        let line: String = format.call((args.0,))?;
+                        let format: q::Function = host.get("formatArgs")?;
+                        let line: String = format.call((q::function::Rest(args.0),))?;
                         if error {
                             ::std::eprintln!("{line}");
                         } else {
@@ -666,17 +1191,148 @@ pub mod __tsr_js {
             function.call(args)
         }
 
+        /// A JavaScript exception for a Rust error.
+        fn throw(&self, thrown: Thrown) -> q::Error {
+            let name = String::from_utf16_lossy(&thrown.name);
+            let message = String::from_utf16_lossy(&thrown.message);
+            match self.method::<q::Value>("error", (name, message)) {
+                Ok(error) => self.ctx.throw(error),
+                Err(error) => error,
+            }
+        }
+
+        fn error_value(&self, thrown: Thrown) -> q::Value<'js> {
+            let name = String::from_utf16_lossy(&thrown.name);
+            let message = String::from_utf16_lossy(&thrown.message);
+            self.method::<q::Value>("error", (name, message))
+                .unwrap_or_else(|_| q::Value::new_undefined(self.ctx.clone()))
+        }
+
+        /// Asks the innermost waiting Rust thread to do something and waits for its answer,
+        /// serving other messages meanwhile.
+        fn request(self: &Rc<Self>, make: impl FnOnce(u64) -> Reply) -> q::Result<Value> {
+            let token = self.tokens.get() + 1;
+            self.tokens.set(token);
+            let reply = self.waiting.borrow().last().cloned();
+            let Some(reply) = reply else {
+                return Err(self.throw(Thrown::new("Error", "no Rust thread waits for JavaScript")));
+            };
+            if reply.send(make(token)).is_err() {
+                return Err(self.throw(Thrown::new("Error", "the Rust caller is gone")));
+            }
+            self.wait(token).map_err(|thrown| self.throw(thrown))
+        }
+
+        fn host_request(self: &Rc<Self>, request: Request) -> q::Result<f64> {
+            match self.request(|token| Reply::Host { token, request })? {
+                Value::Number(id) => Ok(id),
+                _ => Ok(0.0),
+            }
+        }
+
+        /// Serves calls (from the Rust thread, or other threads) until the result of `token`
+        /// arrives.
+        fn wait(self: &Rc<Self>, token: u64) -> Result<Value, Thrown> {
+            loop {
+                match self.messages.recv() {
+                    Ok(Msg::Done {
+                        token: done,
+                        result,
+                    }) if done == token => return result,
+                    Ok(Msg::Done { .. }) => {}
+                    Ok(message) => self.handle(message),
+                    Err(_) => return Err(stopped()),
+                }
+            }
+        }
+
         fn handle(self: &Rc<Self>, message: Msg) {
             match message {
                 Msg::Call { op, args, reply } => {
+                    self.waiting.borrow_mut().push(reply.clone());
                     let result = self.serve(op, args, &reply);
+                    self.waiting.borrow_mut().pop();
                     let _ = reply.send(Reply::Return(result));
                 }
                 Msg::Release(id) => {
                     let _ = self.method::<()>("release", (id as f64,));
                 }
-                // A callback's result arrives while that callback waits for it.
+                // A result arrives while its request waits for it.
                 Msg::Done { .. } => {}
+                Msg::Enqueue(id) => {
+                    let job = self.job.borrow().clone();
+                    if let Some(job) = job {
+                        let _ = self.method::<()>("enqueue", (job, id as f64));
+                    }
+                }
+                Msg::Drain { reply } => {
+                    self.waiting.borrow_mut().push(reply.clone());
+                    let result = self.drain();
+                    self.waiting.borrow_mut().pop();
+                    let _ = reply.send(Reply::Return(result));
+                }
+                Msg::Task { id, reply } => {
+                    self.waiting.borrow_mut().push(reply.clone());
+                    let result = self
+                        .method::<()>("runTask", (id as f64,))
+                        .map(|()| Value::Undefined)
+                        .map_err(|e| self.thrown(e));
+                    self.waiting.borrow_mut().pop();
+                    let _ = reply.send(Reply::Return(result));
+                }
+                Msg::Resolve { id, result } => {
+                    let (ok, value) = match result {
+                        Ok(value) => (true, self.to_js(value, None, "a promise").unwrap_or_else(|thrown| {
+                            self.error_value(thrown)
+                        })),
+                        Err(thrown) => (false, self.error_value(thrown)),
+                    };
+                    let _ = self.method::<()>("resolveRust", (id as f64, ok, value));
+                }
+            }
+        }
+
+        /// A microtask checkpoint, as Node.js's: next-tick callbacks, then promise jobs (of
+        /// JavaScript and of Rust, in one queue) until neither is left; then an unhandled
+        /// rejection is an uncaught error.
+        fn drain(self: &Rc<Self>) -> Result<Value, Thrown> {
+            loop {
+                self.method::<()>("runTicks", ()).map_err(|e| self.thrown(e))?;
+                if let Err(error) = self.ctx.drain_jobs() {
+                    let value = error.into_value(&self.ctx).map_err(|e| self.thrown(e))?;
+                    return Err(self.describe(value));
+                }
+                let more: bool = self.method("hasTicks", ()).map_err(|e| self.thrown(e))?;
+                if !more {
+                    break;
+                }
+            }
+            let unhandled: Option<Vec<q::Value>> =
+                self.method("unhandled", ()).map_err(|e| self.thrown(e))?;
+            if let Some(reason) = unhandled.and_then(|mut reason| reason.pop()) {
+                return Err(self.describe(reason));
+            }
+            Ok(Value::Undefined)
+        }
+
+        /// A JavaScript promise Rust waits for settled (in a job of its `then` reaction).
+        fn settled(self: &Rc<Self>, id: u64, fulfilled: bool, value: q::Value<'js>) -> q::Result<()> {
+            let Some((ty, label)) = self.promises.borrow_mut().remove(&id) else {
+                return Ok(());
+            };
+            let result = if fulfilled {
+                self.from_js(ty, value, label, "the value of the promise")
+            } else {
+                Err(self.describe(value))
+            };
+            self.request(|token| Reply::Settle { token, id, result })
+                .map(|_| ())
+        }
+
+        fn describe(&self, value: q::Value<'js>) -> Thrown {
+            match self.method::<Vec<String>>("describe", (value,)) {
+                Ok(parts) if parts.len() == 2 => Thrown::new(&parts[0], &parts[1]),
+                _ => Thrown::new("Error", "an error was thrown across the interop boundary"),
             }
         }
 
@@ -686,10 +1342,7 @@ pub mod __tsr_js {
                 return Thrown::new("Error", &::std::format!("{error}"));
             }
             let value = self.ctx.catch();
-            match self.method::<Vec<String>>("describe", (value,)) {
-                Ok(parts) if parts.len() == 2 => Thrown::new(&parts[0], &parts[1]),
-                _ => Thrown::new("Error", "an error was thrown across the interop boundary"),
-            }
+            self.describe(value)
         }
 
         fn mismatch(&self, ty: &Ty, value: &q::Value<'js>, label: &str, what: &str) -> Thrown {
@@ -745,7 +1398,7 @@ pub mod __tsr_js {
             let result = (|| {
                 let values = q::Array::new(self.ctx.clone()).map_err(|e| self.thrown(e))?;
                 for (index, arg) in args.into_iter().enumerate() {
-                    let value = self.to_js(arg, reply, &alive, op.label)?;
+                    let value = self.to_js(arg, Some((reply, &alive)), op.label)?;
                     values.set(index, value).map_err(|e| self.thrown(e))?;
                 }
                 let path = q::Array::new(self.ctx.clone()).map_err(|e| self.thrown(e))?;
@@ -759,10 +1412,11 @@ pub mod __tsr_js {
                     None => q::Value::new_undefined(self.ctx.clone()),
                 };
                 let kind = op.kind as u8 as i32;
+                let spread = op.spread.map_or(-1.0, |index| index as f64);
                 let value: q::Value = self
                     .method(
                         "invoke",
-                        (kind, op.entry as f64, path, op.member, receiver, values),
+                        (kind, op.entry as f64, path, op.member, receiver, values, spread),
                     )
                     .map_err(|e| self.thrown(e))?;
                 self.from_js(op.result, value, op.label, "the result")
@@ -781,13 +1435,22 @@ pub mod __tsr_js {
             }
         }
 
+        fn units(&self, value: &q::Value<'js>) -> Result<Vec<u16>, Thrown> {
+            let text = value.as_string().ok_or_else(unexpected)?;
+            match text.to_string() {
+                Ok(text) => Ok(text.encode_utf16().collect()),
+                Err(_) => self
+                    .method("units", (value.clone(),))
+                    .map_err(|e| self.thrown(e)),
+            }
+        }
+
         /// A Rust value as a JavaScript value; callbacks become JavaScript functions that call
         /// back into the thread waiting for `reply`, while `alive` (the call has not returned).
         fn to_js(
             self: &Rc<Self>,
             value: Value,
-            reply: &mpsc::Sender<Reply>,
-            alive: &Rc<Cell<bool>>,
+            call: Option<(&mpsc::Sender<Reply>, &Rc<Cell<bool>>)>,
             label: &'static str,
         ) -> Result<q::Value<'js>, Thrown> {
             let ctx = self.ctx.clone();
@@ -800,7 +1463,7 @@ pub mod __tsr_js {
                 Value::Array(items) => {
                     let array = q::Array::new(ctx).map_err(|e| self.thrown(e))?;
                     for (index, item) in items.into_iter().enumerate() {
-                        let item = self.to_js(item, reply, alive, label)?;
+                        let item = self.to_js(item, call, label)?;
                         array.set(index, item).map_err(|e| self.thrown(e))?;
                     }
                     array.into_value()
@@ -811,7 +1474,7 @@ pub mod __tsr_js {
                         if matches!(field, Value::Absent) {
                             continue;
                         }
-                        let field = self.to_js(field, reply, alive, label)?;
+                        let field = self.to_js(field, call, label)?;
                         object.set(name, field).map_err(|e| self.thrown(e))?;
                     }
                     object.into_value()
@@ -821,6 +1484,9 @@ pub mod __tsr_js {
                     .map_err(|e| self.thrown(e))?,
                 Value::Callback(index, ty) => {
                     let Ty::Function(params, result) = ty else {
+                        return Err(unexpected());
+                    };
+                    let Some((reply, alive)) = call else {
                         return Err(unexpected());
                     };
                     let engine = self.clone();
@@ -835,6 +1501,50 @@ pub mod __tsr_js {
                     .map_err(|e| self.thrown(e))?;
                     function.into_value()
                 }
+                Value::Function(id, ty) => {
+                    let Ty::Function(params, result) = ty else {
+                        return Err(unexpected());
+                    };
+                    let engine = self.clone();
+                    let function = q::Function::new(
+                        self.ctx.clone(),
+                        move |args: q::function::Rest<q::Value<'js>>| -> q::Result<q::Value<'js>> {
+                            engine.invoke(id, params, result, args.0, label)
+                        },
+                    )
+                    .map_err(|e| self.thrown(e))?;
+                    let release = q::Function::new(self.ctx.clone(), |id: f64| {
+                        lock(functions()).remove(&(id as u64));
+                    })
+                    .map_err(|e| self.thrown(e))?;
+                    self.method::<q::Value>("keep", (function, id as f64, release))
+                        .map_err(|e| self.thrown(e))?
+                }
+                Value::Promise(id) => self
+                    .method::<q::Value>("promiseFor", (id as f64,))
+                    .map_err(|e| self.thrown(e))?,
+                Value::Bytes(bytes) => q::TypedArray::<u8>::new(ctx, bytes)
+                    .map_err(|e| self.thrown(e))?
+                    .into_value(),
+                Value::Numbers(kind, numbers) => self
+                    .method::<q::Value>("typed", (kind.name(), numbers))
+                    .map_err(|e| self.thrown(e))?,
+                Value::BigInt(value) => self
+                    .method::<q::Value>("bigint", (value.to_string(),))
+                    .map_err(|e| self.thrown(e))?,
+                Value::Dict(entries) => {
+                    let keys = q::Array::new(ctx.clone()).map_err(|e| self.thrown(e))?;
+                    let values = q::Array::new(ctx).map_err(|e| self.thrown(e))?;
+                    for (index, (key, value)) in entries.into_iter().enumerate() {
+                        keys.set(index, self.string(key).map_err(|e| self.thrown(e))?)
+                            .map_err(|e| self.thrown(e))?;
+                        let value = self.to_js(value, call, label)?;
+                        values.set(index, value).map_err(|e| self.thrown(e))?;
+                    }
+                    self.method::<q::Value>("dict", (keys, values))
+                        .map_err(|e| self.thrown(e))?
+                }
+                Value::Variant(_, value) => self.to_js(*value, call, label)?,
             };
             Ok(converted)
         }
@@ -852,16 +1562,8 @@ pub mod __tsr_js {
             args: Vec<q::Value<'js>>,
             label: &'static str,
         ) -> q::Result<q::Value<'js>> {
-            let fail = |thrown: Thrown| -> q::Error {
-                let name = String::from_utf16_lossy(&thrown.name);
-                let message = String::from_utf16_lossy(&thrown.message);
-                match self.method::<q::Value>("error", (name, message)) {
-                    Ok(error) => self.ctx.throw(error),
-                    Err(error) => error,
-                }
-            };
             if !alive.get() {
-                return Err(fail(Thrown::new(
+                return Err(self.throw(Thrown::new(
                     "TypeError",
                     &::std::format!(
                         "a Rust callback passed to {label} was called after that call returned"
@@ -875,7 +1577,10 @@ pub mod __tsr_js {
                     .next()
                     .unwrap_or_else(|| q::Value::new_undefined(self.ctx.clone()));
                 let what = ::std::format!("callback argument {}", position + 1);
-                converted.push(self.from_js(param, arg, label, &what).map_err(fail)?);
+                converted.push(
+                    self.from_js(param, arg, label, &what)
+                        .map_err(|thrown| self.throw(thrown))?,
+                );
             }
             let token = self.tokens.get() + 1;
             self.tokens.set(token);
@@ -885,24 +1590,76 @@ pub mod __tsr_js {
                     index,
                     args: converted,
                 })
-                .map_err(|_| fail(Thrown::new("Error", "the Rust caller is gone")))?;
-            // Serve calls (from the callback, or other threads) until its result arrives.
-            let outcome = loop {
-                match self.messages.recv() {
-                    Ok(Msg::Done {
-                        token: done,
-                        result,
-                    }) if done == token => break result,
-                    Ok(Msg::Done { .. }) => {}
-                    Ok(message) => self.handle(message),
-                    Err(_) => break Err(stopped()),
-                }
-            };
-            let value = outcome.map_err(fail)?;
+                .map_err(|_| self.throw(Thrown::new("Error", "the Rust caller is gone")))?;
+            let value = self.wait(token).map_err(|thrown| self.throw(thrown))?;
             if matches!(result, Ty::Void) {
                 return Ok(q::Value::new_undefined(self.ctx.clone()));
             }
-            self.to_js(value, reply, alive, label).map_err(fail)
+            self.to_js(value, Some((reply, alive)), label)
+                .map_err(|thrown| self.throw(thrown))
+        }
+
+        /// An owned Rust function called from JavaScript: as a callback, but run by whichever
+        /// Rust thread waits for JavaScript.
+        fn invoke(
+            self: &Rc<Self>,
+            id: u64,
+            params: &'static [&'static Ty],
+            result: &'static Ty,
+            args: Vec<q::Value<'js>>,
+            label: &'static str,
+        ) -> q::Result<q::Value<'js>> {
+            let mut converted = Vec::with_capacity(params.len());
+            let mut args = args.into_iter();
+            for (position, param) in params.iter().enumerate() {
+                let arg = args
+                    .next()
+                    .unwrap_or_else(|| q::Value::new_undefined(self.ctx.clone()));
+                let what = ::std::format!("callback argument {}", position + 1);
+                converted.push(
+                    self.from_js(param, arg, label, &what)
+                        .map_err(|thrown| self.throw(thrown))?,
+                );
+            }
+            let value = self.request(|token| Reply::Invoke {
+                token,
+                id,
+                args: converted,
+            })?;
+            if matches!(result, Ty::Void) {
+                return Ok(q::Value::new_undefined(self.ctx.clone()));
+            }
+            self.to_js(value, None, label)
+                .map_err(|thrown| self.throw(thrown))
+        }
+
+        /// Whether a value has the type at its top level (how a union picks its member).
+        fn has_type(&self, ty: &Ty, value: &q::Value<'js>) -> bool {
+            match ty {
+                Ty::Void | Ty::Any => true,
+                Ty::Number => value.is_number(),
+                Ty::String => value.is_string(),
+                Ty::Boolean => value.is_bool(),
+                Ty::BigInt => value.is_big_int(),
+                Ty::Optional(inner, null) => {
+                    (if *null { value.is_null() } else { value.is_undefined() })
+                        || self.has_type(inner, value)
+                }
+                Ty::Nullish(inner) => {
+                    value.is_null() || value.is_undefined() || self.has_type(inner, value)
+                }
+                Ty::Array(_) | Ty::Tuple(_) => value.is_array(),
+                Ty::Record(_) | Ty::Dict(_) => self
+                    .method::<bool>("isPlain", (value.clone(),))
+                    .unwrap_or(false),
+                Ty::Handle(..) => (value.is_object() || value.is_function()) && !value.is_promise(),
+                Ty::Function(..) => value.is_function(),
+                Ty::Promise(_) => value.is_promise(),
+                Ty::Typed(kind) => self
+                    .method::<bool>("isTyped", (value.clone(), kind.name()))
+                    .unwrap_or(false),
+                Ty::Union(members) => members.iter().any(|member| self.has_type(member, value)),
+            }
         }
 
         /// A JavaScript value checked against its declared type.
@@ -910,7 +1667,7 @@ pub mod __tsr_js {
             &self,
             ty: &'static Ty,
             value: q::Value<'js>,
-            label: &str,
+            label: &'static str,
             what: &str,
         ) -> Result<Value, Thrown> {
             let mismatch = || self.mismatch(ty, &value, label, what);
@@ -919,16 +1676,10 @@ pub mod __tsr_js {
                 Ty::Number => Value::Number(value.as_number().ok_or_else(mismatch)?),
                 Ty::Boolean => Value::Bool(value.as_bool().ok_or_else(mismatch)?),
                 Ty::String => {
-                    let text = value.as_string().ok_or_else(mismatch)?;
-                    match text.to_string() {
-                        Ok(text) => Value::String(text.encode_utf16().collect()),
-                        Err(_) => {
-                            let units: Vec<u16> = self
-                                .method("units", (value.clone(),))
-                                .map_err(|e| self.thrown(e))?;
-                            Value::String(units)
-                        }
+                    if !value.is_string() {
+                        return Err(mismatch());
                     }
+                    Value::String(self.units(&value)?)
                 }
                 Ty::Optional(inner, null) => {
                     if value.is_undefined() && !null {
@@ -959,12 +1710,21 @@ pub mod __tsr_js {
                     }
                     Value::Array(items)
                 }
+                Ty::Tuple(elements) => {
+                    let array = value.as_array().ok_or_else(mismatch)?;
+                    let mut items = Vec::with_capacity(elements.len());
+                    for (index, element) in elements.iter().enumerate() {
+                        let item: q::Value = array.get(index).map_err(|e| self.thrown(e))?;
+                        let what = ::std::format!("element {index} of {what}");
+                        items.push(self.from_js(element, item, label, &what)?);
+                    }
+                    Value::Array(items)
+                }
                 Ty::Record(fields) => {
-                    let object = value
-                        .as_object()
-                        .filter(|_| !value.is_array() && !value.is_function())
-                        .filter(|_| !value.is_promise())
-                        .ok_or_else(mismatch)?;
+                    if !self.has_type(ty, &value) {
+                        return Err(mismatch());
+                    }
+                    let object = value.as_object().ok_or_else(mismatch)?;
                     let mut items = Vec::with_capacity(fields.len());
                     for (name, _, field) in *fields {
                         let item: q::Value = object.get(*name).map_err(|e| self.thrown(e))?;
@@ -973,8 +1733,24 @@ pub mod __tsr_js {
                     }
                     Value::Record(items)
                 }
+                Ty::Dict(inner) => {
+                    if !self.has_type(ty, &value) {
+                        return Err(mismatch());
+                    }
+                    let flat: Vec<q::Value> = self
+                        .method("entries", (value.clone(),))
+                        .map_err(|e| self.thrown(e))?;
+                    let mut entries = Vec::with_capacity(flat.len() / 2);
+                    let mut flat = flat.into_iter();
+                    while let (Some(key), Some(item)) = (flat.next(), flat.next()) {
+                        let key = self.units(&key)?;
+                        let what = ::std::format!("a value of {what}");
+                        entries.push((key, self.from_js(inner, item, label, &what)?));
+                    }
+                    Value::Dict(entries)
+                }
                 Ty::Handle(class, _) => {
-                    if !(value.is_object() || value.is_function()) || value.is_promise() {
+                    if !self.has_type(ty, &value) {
                         return Err(mismatch());
                     }
                     if let Some((entry, path)) = class {
@@ -990,11 +1766,72 @@ pub mod __tsr_js {
                             return Err(mismatch());
                         }
                     }
-                    let id: f64 = self.method("hold", (value,)).map_err(|e| self.thrown(e))?;
-                    Value::Object(Object(Arc::new(Held(id as u64))))
+                    self.hold(value)?
                 }
+                Ty::Any => self.hold(value)?,
                 Ty::Function(..) => return Err(mismatch()),
+                Ty::Promise(inner) => {
+                    if !value.is_promise() {
+                        return Err(mismatch());
+                    }
+                    let id = self.next_promise.get();
+                    self.next_promise.set(id + 1);
+                    self.promises.borrow_mut().insert(id, (inner, label));
+                    let settle = self.settle.borrow().clone();
+                    self.method::<()>("watch", (value, id as f64, settle))
+                        .map_err(|e| self.thrown(e))?;
+                    Value::Promise(id)
+                }
+                Ty::Typed(kind) => {
+                    if !self.has_type(ty, &value) {
+                        return Err(mismatch());
+                    }
+                    if *kind == Typed::U8 {
+                        let text: q::Value = self
+                            .method("latin1", (value,))
+                            .map_err(|e| self.thrown(e))?;
+                        let text: String = text
+                            .as_string()
+                            .ok_or_else(unexpected)?
+                            .to_string()
+                            .map_err(|e| self.thrown(e))?;
+                        Value::Bytes(text.chars().map(|c| c as u32 as u8).collect())
+                    } else {
+                        let numbers: Vec<f64> = self
+                            .method("numbers", (value,))
+                            .map_err(|e| self.thrown(e))?;
+                        Value::Numbers(*kind, numbers)
+                    }
+                }
+                Ty::BigInt => {
+                    if !value.is_big_int() {
+                        return Err(mismatch());
+                    }
+                    let text: String = self
+                        .method("bigintText", (value.clone(),))
+                        .map_err(|e| self.thrown(e))?;
+                    Value::BigInt(text.parse().map_err(|_| {
+                        Thrown::new(
+                            "RangeError",
+                            &::std::format!(
+                                "interop boundary: {what} of {label} ({text}n) is outside the bigint range Rust holds"
+                            ),
+                        )
+                    })?)
+                }
+                Ty::Union(members) => {
+                    let Some(index) = members.iter().position(|member| self.has_type(member, &value))
+                    else {
+                        return Err(mismatch());
+                    };
+                    Value::Variant(index, Box::new(self.from_js(members[index], value, label, what)?))
+                }
             })
+        }
+
+        fn hold(&self, value: q::Value<'js>) -> Result<Value, Thrown> {
+            let id: f64 = self.method("hold", (value,)).map_err(|e| self.thrown(e))?;
+            Ok(Value::Object(Object(Arc::new(Held(id as u64)))))
         }
     }
 
@@ -1009,9 +1846,20 @@ pub mod __tsr_js {
             Ty::Optional(inner, false) => ::std::format!("{} or undefined", describe(inner)),
             Ty::Nullish(inner) => ::std::format!("{}, null or undefined", describe(inner)),
             Ty::Array(_) => "an array".into(),
+            Ty::Tuple(elements) => ::std::format!("an array of {} elements", elements.len()),
             Ty::Record(_) => "an object".into(),
+            Ty::Dict(_) => "an object".into(),
             Ty::Handle(_, name) => ::std::format!("an object ({name})"),
             Ty::Function(..) => "a function".into(),
+            Ty::Promise(_) => "a Promise".into(),
+            Ty::Typed(kind) => ::std::format!("a {}", kind.name()),
+            Ty::BigInt => "a bigint".into(),
+            Ty::Any => "any value".into(),
+            Ty::Union(members) => members
+                .iter()
+                .map(|member| describe(member))
+                .collect::<Vec<_>>()
+                .join(" or "),
         }
     }
 }

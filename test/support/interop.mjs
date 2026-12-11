@@ -53,14 +53,32 @@ export function workspace(t, packages) {
   return { root, write, compile, read: path => readFileSync(join(root, path), 'utf8') };
 }
 
-// The printed results of each named zero-argument export: a string, number or boolean result,
-// or the error it throws.
+// The printed results of each named zero-argument export: a string, number or boolean result
+// (of its promise, for an async export), or the error it throws.
+// An export returning a promise is awaited (the Rust export runs the event loop until it is
+// done). Each export is called from a macrotask of its own, as the Rust program starts each run.
 const SHOW_JS = names => `const app = require('./bundle.cjs');
-for (const name of ${JSON.stringify(names)}) {
-  let line;
-  try { line = String(app[name]()); } catch (error) { line = '<' + error.name + ': ' + error.message + '>'; }
-  console.log(name + ': ' + line);
+const names = ${JSON.stringify(names)};
+let index = 0;
+function next() {
+  if (index === names.length) return;
+  const name = names[index++];
+  const print = line => {
+    console.log(name + ': ' + line);
+    setImmediate(next);
+  };
+  const fail = error => print('<' + error.name + ': ' + error.message + '>');
+  let result;
+  try {
+    result = app[name]();
+  } catch (error) {
+    fail(error);
+    return;
+  }
+  if (result instanceof Promise) result.then(value => print(String(value)), fail);
+  else print(String(result));
 }
+next();
 `;
 
 function mainRust(names) {

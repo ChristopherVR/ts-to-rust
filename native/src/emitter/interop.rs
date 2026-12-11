@@ -91,6 +91,33 @@ pub(crate) enum JsType {
         params: Vec<usize>,
         result: usize,
     },
+    /// An owned function (`func<..>`): JavaScript may keep it and call it later.
+    Func {
+        params: Vec<usize>,
+        result: usize,
+    },
+    Promise {
+        of: usize,
+    },
+    /// A typed array: `u8`, `i8`, `u16`, `i16`, `u32` or `i32`.
+    Typed {
+        kind: String,
+    },
+    BigInt,
+    /// `any` or `unknown`: a handle to any value.
+    Any,
+    Dict {
+        of: usize,
+    },
+    /// A tuple, compiled as the record `name` (fields `_0`, `_1`, ...).
+    Tuple {
+        name: String,
+        elements: Vec<usize>,
+    },
+    /// A union of primitives and one array type, members in the compiler's order.
+    Union {
+        members: Vec<usize>,
+    },
 }
 
 #[derive(Debug, Deserialize)]
@@ -132,6 +159,9 @@ pub(crate) struct JsFunction {
     pub params: Vec<usize>,
     pub result: usize,
     pub label: String,
+    /// The position of a rest parameter, whose array argument is spread.
+    #[serde(default)]
+    pub spread: Option<usize>,
 }
 
 const VALUE: &str = "self::__tsr_js::Value";
@@ -203,6 +233,45 @@ impl Emitter<'_> {
                     .collect::<Result<Vec<_>>>()?;
                 Scalar::function(params, self.js_scalar_at(*result, depth + 1)?)
             }
+            JsType::Func { params, result } => {
+                let params = params
+                    .iter()
+                    .map(|param| self.js_scalar_at(*param, depth + 1))
+                    .collect::<Result<Vec<_>>>()?;
+                Scalar::func(params, self.js_scalar_at(*result, depth + 1)?)
+            }
+            JsType::Promise { of } => Scalar::promise(self.js_scalar_at(*of, depth + 1)?),
+            JsType::Typed { kind } => Scalar::parse(&format!("typed<{kind}>"))
+                .filter(|_| ["u8", "i8", "u16", "i16", "u32", "i32"].contains(&kind.as_str())),
+            JsType::BigInt => Some(Scalar::bigint()),
+            JsType::Any => Some(Scalar::js_object()),
+            JsType::Dict { of } => Scalar::dict(self.js_scalar_at(*of, depth + 1)?),
+            JsType::Tuple { name, elements } => {
+                let Some(record) = self.records.get(name.as_str()) else {
+                    return invalid(format!("unknown interop tuple {name}"));
+                };
+                if record.len() != elements.len()
+                    || record.iter().zip(elements).enumerate().any(
+                        |(index, ((field, _), element))| {
+                            field.name != format!("_{index}")
+                                || self
+                                    .js_scalar_at(*element, depth + 1)
+                                    .map_or(true, |ty| ty != field.ty)
+                        },
+                    )
+                {
+                    return invalid(format!("interop tuple {name} does not match its fields"));
+                }
+                Some(Scalar::record(name))
+            }
+            JsType::Union { members } => {
+                let members = members
+                    .iter()
+                    .map(|member| self.js_scalar_at(*member, depth + 1))
+                    .collect::<Result<Vec<_>>>()?;
+                Scalar::union(&members)
+                    .filter(|union| union.union_members().as_deref() == Some(members.as_slice()))
+            }
         };
         scalar.ok_or_else(|| {
             crate::CompileError::InvalidIr(format!("interop type {index} has no compiler type"))
@@ -261,6 +330,8 @@ impl Emitter<'_> {
                 rendered.push(format!(
                     "&mut |__tsr_values: ::std::vec::Vec<{VALUE}>| __tsr_js_{adapter}_{param}(__tsr_values, {function})"
                 ));
+            } else if ty.typed().is_some() {
+                rendered.push(self.array_view(arg, scope)?);
             } else {
                 rendered.push(self.value_argument(arg, ty, scope)?);
             }
@@ -282,7 +353,10 @@ impl Emitter<'_> {
         let interop = self.interop()?;
         let mut out = String::new();
         out.push('\n');
-        out.push_str(include_str!("interop_runtime.rs"));
+        out.push_str(&include_str!("interop_runtime.rs").replace(
+            "\"__TSR_NODE_SHIMS__\"",
+            &raw_string(include_str!("interop_node.js")),
+        ));
         out.push_str(&self.bundle(interop)?);
         for index in 0..interop.types.len() {
             self.js_scalar(index)?;
@@ -390,14 +464,19 @@ impl Emitter<'_> {
                 ),
                 None => format!("Handle(::core::option::Option::None, {name:?})"),
             },
-            JsType::Function { params, result } => format!(
-                "Function(&[{}], &__TSR_JS_TY_{result})",
-                params
-                    .iter()
-                    .map(|param| format!("&__TSR_JS_TY_{param}"))
-                    .collect::<Vec<_>>()
-                    .join(", ")
+            JsType::Function { params, result } | JsType::Func { params, result } => {
+                format!("Function(&[{}], &__TSR_JS_TY_{result})", type_refs(params))
+            }
+            JsType::Promise { of } => format!("Promise(&__TSR_JS_TY_{of})"),
+            JsType::Typed { .. } => format!(
+                "Typed(self::__tsr_js::Typed::{})",
+                typed_variant(ty.typed().expect("typed array"))
             ),
+            JsType::BigInt => "BigInt".to_owned(),
+            JsType::Any => "Any".to_owned(),
+            JsType::Dict { of } => format!("Dict(&__TSR_JS_TY_{of})"),
+            JsType::Tuple { elements, .. } => format!("Tuple(&[{}])", type_refs(elements)),
+            JsType::Union { members } => format!("Union(&[{}])", type_refs(members)),
         };
         writeln!(
             out,
@@ -449,6 +528,42 @@ impl Emitter<'_> {
                 )
                 .expect("writing to a String");
             }
+            return Ok(out);
+        }
+        if let JsType::Func { params, result } = self.js_type(index)? {
+            let (param_types, _) = ty.func_signature().expect("owned function type");
+            let result_ty = self.js_scalar(*result)?;
+            let mut convert = String::new();
+            let mut pass = Vec::new();
+            for (position, (param, param_ty)) in params.iter().zip(&param_types).enumerate() {
+                writeln!(
+                    convert,
+                    "    let a{position} = __tsr_js_from_{param}(values.next().unwrap_or({VALUE}::Undefined))?;"
+                )
+                .expect("writing to a String");
+                pass.push(if param_ty.parameter().starts_with('&') {
+                    format!("&a{position}")
+                } else {
+                    format!("a{position}")
+                });
+            }
+            let call = format!(
+                "(function.0)({}).map_err(__tsr_js_thrown)?",
+                pass.join(", ")
+            );
+            let (bind, back) = if result_ty == Scalar::Void {
+                (format!("{call};"), format!("{VALUE}::Undefined"))
+            } else {
+                (
+                    format!("let result = {call};"),
+                    format!("__tsr_js_to_{result}(&result)"),
+                )
+            };
+            writeln!(
+                out,
+                "\n#[allow(unused_mut, unused_variables)]\nfn __tsr_js_fc_{index}(values: ::std::vec::Vec<{VALUE}>, function: &{ty}) -> ::core::result::Result<{VALUE}, {THROWN}> {{\n    let mut values = values.into_iter();\n{convert}    {bind}\n    ::core::result::Result::Ok({back})\n}}\n\n#[allow(dead_code)]\nfn __tsr_js_to_{index}(value: &{ty}) -> {VALUE} {{\n    let function = value.clone();\n    {VALUE}::Function(self::__tsr_js::register(::std::sync::Arc::new(move |values| __tsr_js_fc_{index}(values, &function))), &__TSR_JS_TY_{index})\n}}"
+            )
+            .expect("writing to a String");
             return Ok(out);
         }
         if matches!(self.js_type(index)?, JsType::Void) {
@@ -505,8 +620,80 @@ impl Emitter<'_> {
                     format!("{VALUE}::Record(::std::vec![{}])", parts.join(", ")),
                 )
             }
-            JsType::Handle { .. } => (ty.to_string(), format!("{VALUE}::Object(value.clone())")),
-            JsType::Void | JsType::Function { .. } => unreachable!("handled above"),
+            JsType::Handle { .. } | JsType::Any => {
+                (ty.to_string(), format!("{VALUE}::Object(value.clone())"))
+            }
+            JsType::Promise { of } => {
+                let back = if self.js_scalar(*of)? == Scalar::Void {
+                    format!("{VALUE}::Undefined")
+                } else {
+                    format!("__tsr_js_to_{of}(&value)")
+                };
+                (
+                    ty.to_string(),
+                    format!(
+                        "let id = self::__tsr_js::promise_id();\n    value.observe(move |outcome| self::__tsr_js::resolve(id, outcome.map(|value| {{ let _ = &value; {back} }})));\n    {VALUE}::Promise(id)"
+                    ),
+                )
+            }
+            JsType::Typed { .. } => {
+                let kind = ty.typed().expect("typed array");
+                let to = if kind == crate::types::Typed::U8 {
+                    format!("{VALUE}::Bytes(value.to_vec())")
+                } else {
+                    format!(
+                        "{VALUE}::Numbers(self::__tsr_js::Typed::{}, value.iter().map(|&item| f64::from(item)).collect())",
+                        typed_variant(kind)
+                    )
+                };
+                (format!("[{}]", kind.rust()), to)
+            }
+            JsType::BigInt => ("i128".to_owned(), format!("{VALUE}::BigInt(*value)")),
+            JsType::Dict { of } => {
+                self.require_helpers(&["dict_order", "dict_keys", "dict_values"]);
+                (
+                    ty.to_string(),
+                    format!(
+                        "{VALUE}::Dict(value.keys().into_iter().zip(value.values()).map(|(key, item)| (key, __tsr_js_to_{of}(&item))).collect())"
+                    ),
+                )
+            }
+            JsType::Tuple { name, elements } => {
+                let record = &self.records[name.as_str()];
+                let items = elements
+                    .iter()
+                    .zip(record)
+                    .map(|(element, (_, emitted))| {
+                        format!("__tsr_js_to_{element}(&value.{emitted})")
+                    })
+                    .collect::<Vec<_>>();
+                (
+                    ty.to_string(),
+                    format!("{VALUE}::Array(::std::vec![{}])", items.join(", ")),
+                )
+            }
+            JsType::Union { members } => {
+                let path = union_path(ty);
+                let arms = members
+                    .iter()
+                    .map(|member| {
+                        let variant =
+                            Scalar::union_variant(self.js_scalar(*member)?).ok_or_else(|| {
+                                crate::CompileError::InvalidIr("interop union member".into())
+                            })?;
+                        Ok(format!(
+                            "{path}::{variant}(value) => __tsr_js_to_{member}(value)"
+                        ))
+                    })
+                    .collect::<Result<Vec<_>>>()?;
+                (
+                    ty.to_string(),
+                    format!("match value {{ {} }}", arms.join(", ")),
+                )
+            }
+            JsType::Void | JsType::Function { .. } | JsType::Func { .. } => {
+                unreachable!("handled above")
+            }
         };
         writeln!(
             out,
@@ -550,10 +737,74 @@ impl Emitter<'_> {
                     parts.join(", ")
                 )
             }
-            JsType::Handle { .. } => format!(
+            JsType::Handle { .. } | JsType::Any => format!(
                 "match value {{ {VALUE}::Object(value) => ::core::result::Result::Ok(value), _ => ::core::result::Result::Err(self::__tsr_js::unexpected()) }}"
             ),
-            JsType::Void | JsType::Function { .. } => unreachable!("handled above"),
+            JsType::Promise { of } => {
+                let value = if self.js_scalar(*of)? == Scalar::Void {
+                    "{ let _ = value; ::core::result::Result::Ok(()) }".to_owned()
+                } else {
+                    format!("__tsr_js_from_{of}(value).map_err(__tsr_js_error)")
+                };
+                format!(
+                    "match value {{ {VALUE}::Promise(id) => {{ let (promise, resolver) = self::__tsr_async::Promise::with_resolvers(); self::__tsr_js::on_settle(id, ::std::boxed::Box::new(move |outcome| resolver.settle_inline(match outcome {{ ::core::result::Result::Ok(value) => {value}, ::core::result::Result::Err(thrown) => ::core::result::Result::Err(__tsr_js_error(thrown)) }}))); ::core::result::Result::Ok(promise) }} _ => ::core::result::Result::Err(self::__tsr_js::unexpected()) }}"
+                )
+            }
+            JsType::Typed { .. } => {
+                let kind = ty.typed().expect("typed array");
+                if kind == crate::types::Typed::U8 {
+                    format!(
+                        "match value {{ {VALUE}::Bytes(bytes) => ::core::result::Result::Ok(bytes), _ => ::core::result::Result::Err(self::__tsr_js::unexpected()) }}"
+                    )
+                } else {
+                    format!(
+                        "match value {{ {VALUE}::Numbers(_, items) => ::core::result::Result::Ok(items.into_iter().map(|item| item as {}).collect()), _ => ::core::result::Result::Err(self::__tsr_js::unexpected()) }}",
+                        kind.rust()
+                    )
+                }
+            }
+            JsType::BigInt => format!(
+                "match value {{ {VALUE}::BigInt(value) => ::core::result::Result::Ok(value), _ => ::core::result::Result::Err(self::__tsr_js::unexpected()) }}"
+            ),
+            JsType::Dict { of } => format!(
+                "match value {{ {VALUE}::Dict(entries) => ::core::result::Result::Ok(self::__tsr_dict::Dict::from_entries(entries.into_iter().map(|(key, item)| __tsr_js_from_{of}(item).map(|item| (key, item))).collect::<::core::result::Result<::std::vec::Vec<_>, _>>()?)), _ => ::core::result::Result::Err(self::__tsr_js::unexpected()) }}"
+            ),
+            JsType::Tuple { name, elements } => {
+                let record = &self.records[name.as_str()];
+                let parts = elements
+                    .iter()
+                    .zip(record)
+                    .map(|(element, (_, emitted))| {
+                        format!(
+                            "{emitted}: __tsr_js_from_{element}(items.next().unwrap_or({VALUE}::Undefined))?"
+                        )
+                    })
+                    .collect::<Vec<_>>();
+                format!(
+                    "match value {{ {VALUE}::Array(items) => {{ let mut items = items.into_iter(); ::core::result::Result::Ok({name} {{ {} }}) }} _ => ::core::result::Result::Err(self::__tsr_js::unexpected()) }}",
+                    parts.join(", ")
+                )
+            }
+            JsType::Union { members } => {
+                let path = union_path(ty);
+                let mut arms = Vec::new();
+                for (index, member) in members.iter().enumerate() {
+                    let variant =
+                        Scalar::union_variant(self.js_scalar(*member)?).ok_or_else(|| {
+                            crate::CompileError::InvalidIr("interop union member".into())
+                        })?;
+                    arms.push(format!(
+                        "{index} => __tsr_js_from_{member}(*value).map({path}::{variant})"
+                    ));
+                }
+                format!(
+                    "match value {{ {VALUE}::Variant(index, value) => match index {{ {}, _ => ::core::result::Result::Err(self::__tsr_js::unexpected()) }}, _ => ::core::result::Result::Err(self::__tsr_js::unexpected()) }}",
+                    arms.join(", ")
+                )
+            }
+            JsType::Void | JsType::Function { .. } | JsType::Func { .. } => {
+                unreachable!("handled above")
+            }
         };
         writeln!(
             out,
@@ -588,7 +839,7 @@ impl Emitter<'_> {
                 return invalid("an interop parameter cannot be void");
             } else {
                 params.push(format!("a{position}: {}", ty.parameter()));
-                let borrowed = ty.element().is_some() || ty.record_name().is_some();
+                let borrowed = ty.parameter().starts_with('&');
                 values.push(if borrowed {
                     format!("__tsr_js_to_{param}(a{position})")
                 } else {
@@ -619,7 +870,7 @@ impl Emitter<'_> {
             result.to_string()
         };
         Ok(format!(
-            "\n/// {label}\nfn __tsr_js_{name}({params}) -> ::core::result::Result<{result_type}, self::__tsr_error::Error> {{\n    let op = self::__tsr_js::Op {{ entry: {entry}, kind: self::__tsr_js::Kind::{kind}, path: &[{path}], member: {member:?}, receiver: {receiver}, result: &__TSR_JS_TY_{result_index}, label: {label:?} }};\n    let value = self::__tsr_js::call(&__TSR_JS_BUNDLE, op, ::std::vec![{values}], &mut [{callbacks}]).map_err(__tsr_js_error)?;\n    {convert}\n}}\n",
+            "\n/// {label}\nfn __tsr_js_{name}({params}) -> ::core::result::Result<{result_type}, self::__tsr_error::Error> {{\n    self::__tsr_js::start(&__TSR_JS_BUNDLE);\n    let op = self::__tsr_js::Op {{ entry: {entry}, kind: self::__tsr_js::Kind::{kind}, path: &[{path}], member: {member:?}, receiver: {receiver}, result: &__TSR_JS_TY_{result_index}, label: {label:?}, spread: {spread} }};\n    let value = self::__tsr_js::call(&__TSR_JS_BUNDLE, op, ::std::vec![{values}], &mut [{callbacks}]).map_err(__tsr_js_error)?;\n    {convert}\n}}\n",
             label = function.label,
             name = function.name,
             params = params.join(", "),
@@ -637,10 +888,39 @@ impl Emitter<'_> {
                 "::core::option::Option::None"
             },
             result_index = function.result,
+            spread = match function.spread {
+                Some(index) => format!("::core::option::Option::Some({index})"),
+                None => "::core::option::Option::None".to_owned(),
+            },
             values = values.join(", "),
             callbacks = callbacks.join(", "),
         ))
     }
+}
+
+fn type_refs(indices: &[usize]) -> String {
+    indices
+        .iter()
+        .map(|index| format!("&__TSR_JS_TY_{index}"))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+fn typed_variant(kind: crate::types::Typed) -> &'static str {
+    match kind.rust() {
+        "i8" => "I8",
+        "u16" => "U16",
+        "i16" => "I16",
+        "u32" => "U32",
+        "i32" => "I32",
+        _ => "U8",
+    }
+}
+
+/// The path of a union's enum, without its type argument (for patterns and constructors).
+fn union_path(ty: Scalar) -> String {
+    let text = ty.to_string();
+    text.split('<').next().unwrap_or(&text).to_owned()
 }
 
 /// A Rust raw string literal of `text`, with enough `#`s.

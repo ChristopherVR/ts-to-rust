@@ -1,0 +1,26 @@
+'use strict';
+exports.show = value => typeof value + ':' + JSON.stringify(value);
+exports.anything = kind => kind === 'object' ? { kind } : kind === 'number' ? 7 : kind === 'null' ? null : [kind];
+exports.same = (a, b) => a === b;
+exports.big = n => n * 3n + 1n;
+exports.Mode = { Fast: 'fast', Slow: 'slow' };
+exports.mode = fast => fast ? 'fast' : 'slow';
+exports.describeMode = mode => 'mode ' + mode;
+exports.pair = name => [name, name.length];
+exports.swap = ([a, b]) => [b, a];
+exports.counts = words => {
+  const table = {};
+  for (const word of words) table[word] = (table[word] || 0) + 1;
+  return table;
+};
+exports.keys = table => Object.keys(table);
+exports.either = kind => kind === 'n' ? 1.5 : kind === 'b' ? true : 'text';
+exports.textOrList = n => n > 0 ? [n, n * 2] : 'none';
+exports.measure = value => typeof value === 'string' ? value.length : value.reduce((a, b) => a + b, 0);
+exports.join = (separator, ...parts) => parts.join(separator);
+exports.optional = function (a, b, c) { return [a, b, c].map(String).join(',') + ' ' + arguments.length; };
+exports.overloaded = value => typeof value === 'string' ? value + '!' : value * 2;
+exports.call = f => f(1) + ' ' + f(1, 2);
+exports.words = () => new TextEncoder().encode('héllo wörld');
+exports.sumBytes = bytes => bytes.reduce((a, b) => a + b, 0) + bytes.length * 1000;
+exports.ints = n => Int32Array.from({ length: n }, (_, i) => (i - 1) * 1000000);
