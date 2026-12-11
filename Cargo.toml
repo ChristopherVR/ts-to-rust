@@ -21,6 +21,7 @@ include = [
     "/CHANGELOG.md",
     "/LICENSE",
     "/LICENSE-EXCEPTION.md",
+    "/THIRD_PARTY_NOTICES.md",
     "/package.json",
     "/native/src/**/*.rs",
     "/native/src/**/*.js",

@@ -16,6 +16,7 @@ identical to Node running the real packages. See [interop mode](../../docs/modul
 | [`generated/docx_summary.rs`](generated/docx_summary.rs) | What ts-to-rust generated (committed; the packages' JavaScript is inside it) |
 | [`rust/src/main.rs`](rust/src/main.rs) | Rust host crate (depends on `rquickjs`) |
 | [`chart.docx`](chart.docx) | The input: `e2e/docx/support/chart.docx` of ooxml-core (Apache-2.0), unchanged |
+| [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md) | The licenses of the npm packages in the generated module |
 
 Converted with:
 

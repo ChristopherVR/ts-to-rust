@@ -19,4 +19,8 @@ Compiling your code with ts-to-rust does not place your code, or the code genera
 
 Third-party crates the generated code depends on keep their own licenses (in interop mode, `rquickjs` and the QuickJS engine it builds).
 
+## Third-party code in the output
+
+In [interop mode](modules/interop.md) the generated module embeds third-party JavaScript under the MIT license: parts of Node.js 24 (`util.inspect` and its primordials, unmodified) and the `readable-stream`, `string_decoder`, `abort-controller`, `event-target-shim` and `safe-buffer` packages, besides the packages you select. The output exception covers ts-to-rust's own code only; this code keeps its license, whose copyright and permission notice must go with copies of a program built from the output. The texts are in [`THIRD_PARTY_NOTICES.md`](https://github.com/ChristopherVR/ts-to-rust/blob/main/THIRD_PARTY_NOTICES.md), which the crate ships, and in the license headers kept in the generated module. Packages you compile or bundle from npm keep their own licenses as well.
+
 This page is a summary; the license texts are authoritative.

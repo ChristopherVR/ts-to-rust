@@ -24,6 +24,13 @@ proprietary terms, without any obligation under this license.
 Your input stays yours: compiling your TypeScript or JavaScript with ts-to-rust does not
 place your code, or the code generated from it, under the GNU General Public License.
 
+## Third-party code
+
+This permission concerns ts-to-rust's own code. Third-party code that ts-to-rust embeds
+into its output (in interop mode, parts of Node.js and some npm packages under the MIT
+license), and packages you compile or bundle into it, keep their own licenses; see
+[THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
+
 ## What remains under the GPL
 
 This permission does not cover ts-to-rust itself. The compiler, its frontends,

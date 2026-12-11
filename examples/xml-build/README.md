@@ -13,6 +13,7 @@ the same Rust module; the output is byte-identical to Node running the real pack
 | [`package.json`](package.json) | Installs `@xmldom/xmldom` 0.9.12 into this example |
 | [`generated/package_parts.rs`](generated/package_parts.rs) | What ts-to-rust generated (committed; about 4,300 lines, most of it xmldom) |
 | [`rust/src/main.rs`](rust/src/main.rs) | Rust host crate |
+| [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md) | The licenses of the npm packages in the generated module |
 
 ## TypeScript
 
