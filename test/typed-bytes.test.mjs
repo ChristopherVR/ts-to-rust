@@ -253,12 +253,12 @@ test('DataView integer reads preserve the typed-array window, signedness and byt
   assert.deepEqual(success(run(executable, [])).split(/\r?\n/u), results);
 });
 
-test('DataView fails closed on arbitrary backing buffers, view identity, or writing', async t => {
+test('DataView fails closed on arbitrary backing buffers, view identity, or unsupported reads', async t => {
   for (const body of [
     'return new DataView(bytes.buffer).getUint32(0);',
     'return new DataView(bytes.buffer, other.byteOffset, other.byteLength).getUint32(0);',
     'const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength); return view === view ? 1 : 0;',
-    'const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength); view.setFloat32(0, 1); return 0;',
+    'const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength); return Number(view.getBigUint64(0));',
   ]) await t.test(body, child => {
     const { root, write, compile } = workspace(child);
     write('entry.ts', 'export function f(bytes: Uint8Array, other: Uint8Array): number { ' + body + ' }');

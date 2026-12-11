@@ -2774,18 +2774,19 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
       if (ts.isPropertyAccessExpression(target) && !q(target)) {
         const name = target.name.text;
         const receiver = target.expression;
-        const getter = /^get(Uint|Int)(8|16|32)$/u.exec(name);
+        const getter = /^get(?:(Uint|Int)(8|16|32)|(Float)(32|64))$/u.exec(name);
         if (getter) {
           let input = expression(receiver, locals);
           if (input.type === 'typed<view>') input = { type: 'dataview', ir: coerce(input, 'dataview', receiver) };
-          const width = Number(getter[2]) / 8;
+          const float = Boolean(getter[3]);
+          const width = Number(getter[2] ?? getter[4]) / 8;
           if (input.type !== 'dataview' || args.length > (width === 1 ? 1 : 2) ||
               (args[0] && args[0].type !== 'f64') || (args[1] && args[1].type !== 'bool'))
-            fail(node, 'DataView integer reads require a numeric offset and optional boolean endianness');
+            fail(node, 'DataView number reads require a numeric offset and optional boolean endianness');
           return { type: 'f64', ir: { kind: 'dataviewread', input: input.ir,
             index: args[0]?.ir ?? { kind: 'literal', type: 'f64', value: '0' },
             little: args[1]?.ir ?? { kind: 'literal', type: 'bool', value: 'false' },
-            width, signed: getter[1] === 'Int' } };
+            width, signed: getter[1] === 'Int', ...(float ? { float } : {}) } };
         }
         if ((name === 'fromCharCode' || name === 'fromCodePoint') && ts.isIdentifier(receiver) && receiver.text === 'String'
             && builtin(receiver) && args.every(arg => arg.type === 'f64')) {
@@ -5670,10 +5671,11 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
         if (!target || !['typed<u8>', 'typed<view>'].includes(target.local.type)) {
           fail(view, 'DataView writes need a DataView over the whole buffer of a local Uint8Array');
         }
-        const setter = /^set(Big)?(Uint|Int)(8|16|32|64)$/u.exec(method);
-        if (!setter) fail(update, 'floating-point DataView writes are unsupported');
+        const setter = /^set(?:(Big)?(Uint|Int)(8|16|32|64)|(Float)(32|64))$/u.exec(method);
+        if (!setter) fail(update, `DataView.${method} is unsupported`);
         const bigint = Boolean(setter[1]);
-        const width = Number(setter[3]) / 8;
+        const float = Boolean(setter[4]);
+        const width = Number(setter[3] ?? setter[5]) / 8;
         if (args.length < 2 || args.length > (width === 1 ? 2 : 3)) fail(update, `${method} takes an offset, a value and an optional endianness`);
         const index = expression(args[0], locals);
         const value = expression(args[1], locals);
@@ -5681,7 +5683,8 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
         if (index.type !== 'f64' || value.type !== (bigint ? 'bigint' : 'f64') || little.type !== 'bool') {
           fail(update, `${method} takes a numeric offset, a ${bigint ? 'bigint' : 'number'} value and a boolean endianness`);
         }
-        return [{ kind: 'dataviewwrite', name: target.local.name, index: index.ir, value: value.ir, little: little.ir, width, bigint }];
+        return [{ kind: 'dataviewwrite', name: target.local.name, index: index.ir, value: value.ir, little: little.ir, width, bigint,
+          ...(float ? { float } : {}) }];
       }
       target = changeableLocal(receiver, method, locals);
     }

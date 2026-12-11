@@ -482,6 +482,9 @@ pub(crate) enum Expr {
         little: Box<Expr>,
         width: usize,
         signed: bool,
+        /// `getFloat32` / `getFloat64`.
+        #[serde(default)]
+        float: bool,
     },
     ByteSubarray {
         input: Box<Expr>,
@@ -1248,6 +1251,9 @@ pub(crate) enum Stmt {
         width: usize,
         #[serde(default)]
         bigint: bool,
+        /// `setFloat32` / `setFloat64`.
+        #[serde(default)]
+        float: bool,
     },
 }
 

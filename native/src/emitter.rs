@@ -1915,10 +1915,13 @@ impl<'m> Emitter<'m> {
                 little,
                 width,
                 bigint,
+                float,
             } => {
-                if !matches!(width, 1 | 2 | 4 | 8) || (*width == 8) != *bigint {
+                if *float && (*bigint || !matches!(width, 4 | 8))
+                    || !*float && (!matches!(width, 1 | 2 | 4 | 8) || (*width == 8) != *bigint)
+                {
                     return invalid(
-                        "DataView writes are 8-, 16- or 32-bit numbers or 64-bit bigints",
+                        "DataView writes are 8-, 16- or 32-bit numbers, 64-bit bigints or 32- or 64-bit floats",
                     );
                 }
                 let (emitted, ty) = self.mutable_sequence(name, scope, "DataView write")?;
@@ -1937,7 +1940,7 @@ impl<'m> Emitter<'m> {
                     Scalar::F64
                 };
                 let value = self
-                    .render_expression(value, scope, true)?
+                    .render_expression(value, scope, *bigint)?
                     .expect(value_ty, "DataView value")?;
                 let little = self
                     .expression(little, scope)?
@@ -1946,6 +1949,9 @@ impl<'m> Emitter<'m> {
                 self.require_helpers(&["data_view_write"]);
                 let bits = if *bigint {
                     format!("{value} as u64")
+                } else if *float {
+                    self.require_helpers(&["data_view_float_bits"]);
+                    format!("self::{helper}::float_bits::<{width}>({value})")
                 } else {
                     self.require_helpers(&["data_view_bits"]);
                     format!("self::{helper}::bits({value})")
@@ -6124,9 +6130,12 @@ impl<'m> Emitter<'m> {
                 little,
                 width,
                 signed,
+                float,
             } => {
-                if !matches!(width, 1 | 2 | 4) {
-                    return invalid("DataView integer read width must be 1, 2 or 4");
+                if *float && !matches!(width, 4 | 8) || !*float && !matches!(width, 1 | 2 | 4) {
+                    return invalid(
+                        "DataView reads are 8-, 16- or 32-bit integers or 32- or 64-bit floats",
+                    );
                 }
                 let input = self
                     .expression(input, scope)?
@@ -6137,11 +6146,14 @@ impl<'m> Emitter<'m> {
                 let little = self
                     .expression(little, scope)?
                     .expect(Scalar::Bool, "DataView endianness")?;
-                self.require_helpers(&["data_view_read"]);
-                let helper = self.data_view_module();
-                let call = format!(
-                    "self::{helper}::read::<{width}>({input}, {index}, {little}, {signed})"
-                );
+                let helper = self.data_view_module().to_owned();
+                let call = if *float {
+                    self.require_helpers(&["data_view_read_float"]);
+                    format!("self::{helper}::read_float::<{width}>({input}, {index}, {little})")
+                } else {
+                    self.require_helpers(&["data_view_read"]);
+                    format!("self::{helper}::read::<{width}>({input}, {index}, {little}, {signed})")
+                };
                 (
                     Scalar::F64,
                     if propagate {
