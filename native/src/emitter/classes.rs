@@ -695,7 +695,13 @@ impl<'m> Emitter<'m> {
         let emitted = &self.emitted_globals[name];
         writeln!(
             self.output.borrow_mut(),
-            "\n#[allow(clippy::type_complexity)]\n{}static {emitted}: ::std::sync::LazyLock<self::__tsr_object::Static<{ty}>> = ::std::sync::LazyLock::new(|| self::__tsr_object::Static::new({value}));",
+            "\n{}{}static {emitted}: ::std::sync::LazyLock<self::__tsr_object::Static<{ty}>> = ::std::sync::LazyLock::new(|| self::__tsr_object::Static::new({value}));",
+            // A nested type (an optional map of strings) is one Clippy calls complex.
+            if ty.to_string().matches('<').count() > 1 {
+                "#[allow(clippy::type_complexity)]\n"
+            } else {
+                ""
+            },
             super::visibility(exported)
         )
         .expect("writing to a String cannot fail");
