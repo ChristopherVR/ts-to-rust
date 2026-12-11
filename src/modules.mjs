@@ -277,6 +277,9 @@ export function discoverModules(source, program, project, allowPackages, fail, c
     while (ts.isParenthesizedExpression(awaited.parent)) awaited = awaited.parent;
     const parent = awaited.parent;
     const moduleSymbol = checker.getSymbolAtLocation(call.arguments[0]);
+    if (moduleSymbol?.exports?.has('export=')) {
+      fail(call, 'import() of a CommonJS module (export =) is unsupported: Node loads CommonJS on its own schedule');
+    }
     const exports = moduleSymbol ? checker.getExportsOfModule(moduleSymbol) : [];
     const exported = name => exports.find(symbol => symbol.name === name);
     if (exported('then')) {
