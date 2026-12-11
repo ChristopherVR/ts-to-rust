@@ -216,7 +216,9 @@ export function set(): string {
 }
 `;
   await matchesNodeIn(t, source, ['UTC', 'America/New_York', 'Australia/Lord_Howe', 'Asia/Kolkata', 'Pacific/Chatham',
-    'Europe/Dublin', 'EST5EDT', 'PST', 'GMT+05:30', 'GMT-0130', 'JST-9', 'america/new_york', 'Factory', 'Asia/Calcutta']
+    'Europe/Dublin', 'EST5EDT', 'PST', 'GMT+05:30', 'GMT-0130', 'JST-9', 'america/new_york', 'Factory', 'Asia/Calcutta',
+    // ICU reads TZ differently on Unix (an abbreviation glibc doesn't know is UTC, a POSIX string its offset)
+    'GMT+05', 'UTC+5', 'CST', 'EST', 'HST', ':America/New_York', 'posix/America/New_York']
     .map(TZ => ({ TZ })).concat([{ TZ: undefined }]));
 });
 

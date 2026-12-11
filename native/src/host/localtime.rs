@@ -2,15 +2,16 @@
 /// constructor computed from them as V8 does, embedded in generated code that uses them (see
 /// docs/language/dates.md).
 ///
-/// The time zone is read once, when first needed, as Node.js reads it: a non-empty `TZ`
-/// environment variable names an ICU time zone (an IANA name, matched exactly, one of ICU's
-/// three-letter aliases such as `PST`, or a custom `GMT+hh:mm` zone), and any other value is
-/// ICU's `Etc/Unknown`, which is UTC. Without `TZ` it is the system's zone (`/etc/localtime`
-/// on Unix, the Windows time zone mapped to its IANA zone). Offsets come from the `jiff`
-/// crate with its bundled copy of the IANA time zone database, pinned to the release Node.js 24
-/// bundles (2025c). A UTC time converts to local time with the zone's offset at that instant;
-/// a local time converts back with the offset in effect before a transition, as V8 asks ICU for
-/// (a skipped local time moves forward, a repeated one is the first of the two).
+/// The time zone is read once, when first needed, as Node.js reads it. On Windows Node.js hands a
+/// non-empty `TZ` to ICU: an IANA name (matched exactly), one of ICU's three-letter aliases such
+/// as `PST`, or a custom `GMT+hh:mm` zone, and anything else is ICU's `Etc/Unknown`, which is
+/// UTC; without `TZ` it is the Windows time zone mapped to its IANA zone. On Unix ICU's host
+/// detection reads `TZ` itself, checking short names against the C library (see `host`).
+/// Offsets come from the `jiff` crate with its bundled copy of the IANA time zone database,
+/// pinned to the release Node.js 24 bundles (2025c). A UTC time converts to local time with the
+/// zone's offset at that instant; a local time converts back with the offset in effect before a
+/// transition, as V8 asks ICU for (a skipped local time moves forward, a repeated one is the
+/// first of the two).
 pub mod __tsr_host_localtime {
     #![allow(dead_code)]
 
@@ -114,11 +115,9 @@ pub mod __tsr_host_localtime {
         Some(sign * ((hours * 60 + minutes) * 60 + seconds) * 1000)
     }
 
-    /// The zone a `TZ` value names, as ICU resolves it.
-    fn named(id: &str) -> Zone {
-        if let Some(offset) = custom(id) {
-            return Zone::Fixed(offset);
-        }
+    /// The ICU zone with this ID, as `TimeZone::createSystemTimeZone` finds it: an IANA name or
+    /// link, matched exactly, or one of ICU's aliases.
+    fn system_zone(id: &str) -> Option<::jiff::tz::TimeZone> {
         if id.starts_with("SystemV/") {
             ::std::panic!(
                 "the time zone {id:?} is not supported by compiled code (ICU's SystemV zones)"
@@ -130,14 +129,30 @@ pub mod __tsr_host_localtime {
             .map_or(id, |(_, name)| name);
         match ::jiff::tz::TimeZone::get(name) {
             // ICU matches names exactly, the database ignoring case.
-            Ok(zone) if zone.iana_name() == Some(name) && name != "Factory" => Zone::Named(zone),
-            _ => Zone::Fixed(0),
+            Ok(zone) if zone.iana_name() == Some(name) && name != "Factory" => Some(zone),
+            _ => None,
         }
+    }
+
+    /// The zone of an ID given to ICU's `TimeZone::createTimeZone`: a system zone or a custom
+    /// `GMT` zone, and otherwise `Etc/Unknown`, which is UTC.
+    fn named(id: &str) -> Zone {
+        if let Some(offset) = custom(id) {
+            return Zone::Fixed(offset);
+        }
+        system_zone(id).map_or(Zone::Fixed(0), Zone::Named)
     }
 
     fn zone() -> &'static Zone {
         static ZONE: OnceLock<Zone> = OnceLock::new();
-        ZONE.get_or_init(|| match ::std::env::var_os("TZ") {
+        ZONE.get_or_init(host)
+    }
+
+    /// Node.js on Windows sets ICU's default zone from a non-empty `TZ` when it starts
+    /// (`node.cc`); without one, ICU maps the Windows time zone.
+    #[cfg(not(unix))]
+    fn host() -> Zone {
+        match ::std::env::var_os("TZ") {
             Some(id) if id.is_empty() => ::std::panic!(
                 "an empty TZ environment variable is not supported by compiled code; unset it"
             ),
@@ -146,7 +161,337 @@ pub mod __tsr_host_localtime {
                 Ok(zone) => Zone::Named(zone),
                 Err(error) => ::std::panic!("cannot read the system time zone: {error}"),
             },
-        })
+        }
+    }
+
+    /// On Unix, Node.js leaves `TZ` to ICU's host detection (`TimeZone::detectHostTimeZone`):
+    /// the ID is `TZ` if it may be an Olson ID, else the name `/etc/localtime` links to. ICU
+    /// takes the system zone with that ID, unless the ID has 3 or 4 characters and the zone's
+    /// standard offset is not the C library's (`timezone` after `tzset`), as for `TZ=PST`,
+    /// which the C library reads as UTC. Without a zone it is a fixed zone at the C library's
+    /// standard offset.
+    #[cfg(unix)]
+    fn host() -> Zone {
+        use ::std::os::unix::ffi::OsStrExt;
+        let tz = ::std::env::var_os("TZ");
+        let tz = tz.as_ref().map(|tz| tz.as_bytes());
+        let id = match tz {
+            Some(tz) if olson_like(tz) => skip_zone_prefix(tz.strip_prefix(b":").unwrap_or(tz)),
+            _ => match localtime_link() {
+                Link::Named(id) => id,
+                // glibc reads a missing /etc/localtime as UTC, its name ICU's ID.
+                Link::Missing if tz.is_none() => b"UTC".to_vec(),
+                _ => ::std::panic!(
+                    "the time zone for {} depends on how ICU searches the time zone files, which \
+                     compiled code does not follow: set TZ to an IANA name, or link \
+                     /etc/localtime to a file in a zoneinfo directory",
+                    tz.map_or(String::from("an unset TZ"), |tz| ::std::format!(
+                        "TZ={:?}",
+                        String::from_utf8_lossy(tz)
+                    ))
+                ),
+            },
+        };
+        if id.is_empty() {
+            // ICU's Etc/Unknown.
+            return Zone::Fixed(0);
+        }
+        let zone = ::std::str::from_utf8(&id).ok().and_then(system_zone);
+        match zone {
+            Some(zone) if !(3..=4).contains(&id.len()) => Zone::Named(zone),
+            Some(zone) => {
+                let raw = libc_standard_offset(tz);
+                if raw == icu_raw_offset(&id, &zone) {
+                    Zone::Named(zone)
+                } else {
+                    Zone::Fixed(raw)
+                }
+            }
+            None => Zone::Fixed(libc_standard_offset(tz)),
+        }
+    }
+
+    /// ICU's `isValidOlsonID`: no digit or comma, but for up to two digits at the end, or one
+    /// of four POSIX-style names that are also IANA names.
+    #[cfg(unix)]
+    fn olson_like(id: &[u8]) -> bool {
+        let mut index = id
+            .iter()
+            .take_while(|byte| !byte.is_ascii_digit() && **byte != b',')
+            .count();
+        index += id[index..]
+            .iter()
+            .take(2)
+            .take_while(|byte| byte.is_ascii_digit())
+            .count();
+        index == id.len() || matches!(id, b"PST8PDT" | b"MST7MDT" | b"CST6CDT" | b"EST5EDT")
+    }
+
+    /// ICU's `skipZoneIDPrefix`: zoneinfo's `posix/` and `right/` copies name the same zones.
+    #[cfg(unix)]
+    fn skip_zone_prefix(id: &[u8]) -> Vec<u8> {
+        id.strip_prefix(b"posix/")
+            .or_else(|| id.strip_prefix(b"right/"))
+            .unwrap_or(id)
+            .to_vec()
+    }
+
+    #[cfg(unix)]
+    enum Link {
+        Named(Vec<u8>),
+        Missing,
+        Other,
+    }
+
+    /// The ID ICU reads from where `/etc/localtime` links: the path after `/zoneinfo/` in its
+    /// real path, or in the link itself when the real path has none or is `posixrules`.
+    #[cfg(unix)]
+    fn localtime_link() -> Link {
+        use ::std::os::unix::ffi::OsStrExt;
+        const TZDEFAULT: &str = "/etc/localtime";
+        let real = match ::std::fs::canonicalize(TZDEFAULT) {
+            Ok(real) => real.as_os_str().as_bytes().to_vec(),
+            Err(error) if error.kind() == ::std::io::ErrorKind::NotFound => return Link::Missing,
+            Err(_) => return Link::Other,
+        };
+        if real == TZDEFAULT.as_bytes() {
+            return Link::Other;
+        }
+        let tail = |path: &[u8]| {
+            path.windows(10)
+                .position(|window| window == b"/zoneinfo/")
+                .map(|at| path[at + 10..].to_vec())
+        };
+        let mut found = tail(&real);
+        if found.as_deref().is_none_or(|id| id == b"posixrules") {
+            if let Ok(link) = ::std::fs::read_link(TZDEFAULT) {
+                let link = link.as_os_str().as_bytes();
+                if !link.is_empty() {
+                    found = tail(link);
+                }
+            }
+        }
+        match found.map(|id| skip_zone_prefix(&id)) {
+            Some(id) if olson_like(&id) => Link::Named(id),
+            _ => Link::Other,
+        }
+    }
+
+    /// A zone's standard offset (ms) now, ICU's `getRawOffset`.
+    #[cfg(unix)]
+    fn icu_raw_offset(id: &[u8], zone: &::jiff::tz::TimeZone) -> i64 {
+        // ICU's data is the IANA data's rearguard form, where Ireland's winter time is standard.
+        if id == b"Eire" {
+            return 0;
+        }
+        let now = ::jiff::Timestamp::now();
+        let info = zone.to_offset_info(now);
+        let offset = if info.dst().is_dst() {
+            let Some(transition) = zone
+                .following(now)
+                .find(|transition| !transition.dst().is_dst())
+            else {
+                ::std::panic!("the time zone has no standard time")
+            };
+            transition.offset()
+        } else {
+            info.offset()
+        };
+        i64::from(offset.seconds()) * 1000
+    }
+
+    /// The standard offset (ms) glibc's `tzset` reads from `TZ` (`-timezone`): the zone file the
+    /// value names, else a POSIX TZ string's standard offset, else UTC.
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    fn libc_standard_offset(tz: Option<&[u8]>) -> i64 {
+        let tz: &[u8] = match tz {
+            None => b"/etc/localtime",
+            Some(b"") => b"Universal",
+            Some(tz) => tz,
+        };
+        let tz = tz.strip_prefix(b":").unwrap_or(tz);
+        if let Some(offset) = tzfile_standard_offset(tz) {
+            return offset;
+        }
+        if tz.is_empty() || tz == b"/etc/localtime" {
+            return 0;
+        }
+        posix_standard_offset(tz)
+    }
+
+    #[cfg(all(unix, not(all(target_os = "linux", target_env = "gnu"))))]
+    fn libc_standard_offset(tz: Option<&[u8]>) -> i64 {
+        ::std::panic!(
+            "the time zone for TZ={:?} depends on the C library's reading of it, which compiled \
+             code follows only for glibc on Linux; set TZ to an IANA name",
+            tz.map(String::from_utf8_lossy)
+        )
+    }
+
+    /// The standard offset (ms) glibc reads from a zone file: the offset of the last transition
+    /// to standard time, or of the only type.
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    fn tzfile_standard_offset(tz: &[u8]) -> Option<i64> {
+        use ::std::os::unix::ffi::{OsStrExt, OsStringExt};
+        if tz.is_empty() {
+            return None;
+        }
+        let mut path = Vec::new();
+        if tz[0] != b'/' {
+            match ::std::env::var_os("TZDIR").filter(|dir| !dir.is_empty()) {
+                Some(dir) => path.extend(dir.into_vec()),
+                None => path.extend_from_slice(b"/usr/share/zoneinfo"),
+            }
+            path.push(b'/');
+        }
+        path.extend_from_slice(tz);
+        let data = ::std::fs::read(::std::ffi::OsStr::from_bytes(&path)).ok()?;
+        let count = |at: usize| -> Option<usize> {
+            let bytes: [u8; 4] = data.get(at..at + 4)?.try_into().ok()?;
+            Some(u32::from_be_bytes(bytes) as usize)
+        };
+        let counts = |at: usize| -> Option<[usize; 6]> {
+            if data.get(at..at + 4)? != b"TZif" {
+                return None;
+            }
+            Some([
+                count(at + 20)?,
+                count(at + 24)?,
+                count(at + 28)?,
+                count(at + 32)?,
+                count(at + 36)?,
+                count(at + 40)?,
+            ])
+        };
+        let [utc, std, leap, times, types, chars] = counts(0)?;
+        // glibc reads the 64-bit data that follows the 32-bit data in version 2 and later.
+        let (start, width) = if *data.get(4)? == 0 {
+            (0, 4)
+        } else {
+            (44 + times * 5 + types * 6 + chars + leap * 8 + std + utc, 8)
+        };
+        let [utc, std, leap, times, types, chars] = counts(start)?;
+        let indexes = start + 44 + times * width;
+        let infos = indexes + times;
+        let info = |index: usize| -> Option<(i64, bool)> {
+            if index >= types {
+                return None;
+            }
+            let at = infos + index * 6;
+            let bytes: [u8; 4] = data.get(at..at + 4)?.try_into().ok()?;
+            let dst = *data.get(at + 4)?;
+            (dst <= 1).then_some((i64::from(i32::from_be_bytes(bytes)), dst == 1))
+        };
+        let offset = if times == 0 {
+            info(0)?.0
+        } else {
+            let mut offset = 0;
+            for index in (0..times).rev() {
+                let (utc_offset, dst) = info(usize::from(*data.get(indexes + index)?))?;
+                if !dst {
+                    offset = utc_offset;
+                    break;
+                }
+            }
+            offset
+        };
+        // Once glibc computes a local time past the last transition it takes the standard offset
+        // from the file's TZ string instead, so the two must agree.
+        if width == 8 {
+            let footer = infos + types * 6 + chars + leap * 12 + std + utc;
+            let footer = data.get(footer + 1..)?;
+            let footer = &footer[..footer.iter().position(|byte| *byte == b'\n')?];
+            if !footer.is_empty() && posix_standard_offset(footer) != offset * 1000 {
+                ::std::panic!(
+                    "the time zone file for TZ={:?} has two standard offsets, which compiled \
+                     code does not choose between; set TZ to an IANA name",
+                    String::from_utf8_lossy(tz)
+                );
+            }
+        }
+        Some(offset * 1000)
+    }
+
+    /// The standard offset (ms) of a POSIX TZ string as glibc parses it: a name of three or more
+    /// letters (or `<...>`), then `[+-]hh[:mm[:ss]]` west of UTC; without one, UTC.
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    fn posix_standard_offset(tz: &[u8]) -> i64 {
+        let mut at = tz
+            .iter()
+            .take_while(|byte| byte.is_ascii_alphabetic())
+            .count();
+        if at < 3 {
+            if tz.first() != Some(&b'<') {
+                return 0;
+            }
+            let length = tz[1..]
+                .iter()
+                .take_while(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'+' | b'-'))
+                .count();
+            if tz.get(length + 1) != Some(&b'>') || length < 3 {
+                return 0;
+            }
+            at = length + 2;
+        }
+        let mut rest = &tz[at..];
+        let sign = match rest.first() {
+            Some(b'-') => 1,
+            Some(b'+') => -1,
+            Some(byte) if byte.is_ascii_digit() => -1,
+            _ => return 0,
+        };
+        if matches!(rest[0], b'+' | b'-') {
+            rest = &rest[1..];
+        }
+        // sscanf("%hu%n:%hu%n:%hu%n")
+        let Some(hours) = scan_unsigned_short(&mut rest) else {
+            return 0;
+        };
+        let mut minutes = 0;
+        let mut seconds = 0;
+        if let Some(mut after) = rest.strip_prefix(b":") {
+            if let Some(value) = scan_unsigned_short(&mut after) {
+                minutes = value;
+                if let Some(mut after) = after.strip_prefix(b":") {
+                    if let Some(value) = scan_unsigned_short(&mut after) {
+                        seconds = value;
+                    }
+                }
+            }
+        }
+        sign * (seconds.min(59) + minutes.min(59) * 60 + hours.min(24) * 3600) * 1000
+    }
+
+    /// C's `%hu`: optional white space and sign, then digits, as `strtoul` reads them, kept to
+    /// 16 bits.
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    fn scan_unsigned_short(text: &mut &[u8]) -> Option<i64> {
+        let mut rest = *text;
+        while let [b' ' | b'\t' | b'\n' | 0x0b | 0x0c | b'\r', tail @ ..] = rest {
+            rest = tail;
+        }
+        let negative = rest.first() == Some(&b'-');
+        if matches!(rest.first(), Some(b'+' | b'-')) {
+            rest = &rest[1..];
+        }
+        let digits = rest.iter().take_while(|byte| byte.is_ascii_digit()).count();
+        if digits == 0 {
+            return None;
+        }
+        let value = rest[..digits]
+            .iter()
+            .try_fold(0u64, |value, byte| {
+                value.checked_mul(10)?.checked_add(u64::from(byte - b'0'))
+            })
+            .map_or(u64::MAX, |value| {
+                if negative {
+                    value.wrapping_neg()
+                } else {
+                    value
+                }
+            });
+        *text = &rest[digits..];
+        Some(i64::from(value as u16))
     }
 
     /// A time moved by whole 400-year cycles into the years the time zone database covers.
