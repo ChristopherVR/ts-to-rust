@@ -2918,7 +2918,7 @@ impl<'m> Emitter<'m> {
     }
 
     /// `let f = |..| ..;` for a closure, or `let f: fn(..) -> R = ..;` for a function read out
-    /// of module data. `mutable` when the closure changes what it captures or is passed on.
+    /// of module data. `mutable` when the closure changes what it captures.
     fn function_let(
         &self,
         name: &str,
@@ -2957,12 +2957,13 @@ impl<'m> Emitter<'m> {
                 },
             ),
         };
+        // A closure bound without `mut` changes nothing it captures: it is lent shared.
         self.bind_local(
             scope,
             name,
             Local {
                 ty,
-                mutable: false,
+                mutable,
                 borrowed: false,
             },
         )?;
