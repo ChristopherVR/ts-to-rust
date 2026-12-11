@@ -297,6 +297,14 @@ Class discriminants and calls (the DOM's `nodeType`):
   declaration only by earlier nested function declarations is lowered before them (JavaScript
   hoists function declarations). A closure assigning its parameter works on a copy, and a local
   whose name another binding has takes a numbered Rust name.
+- A nested function calling another uses what that one captures: a local the callee changes is
+  shared (a cell) when the callee is also called directly while the caller can be (`appendText`
+  and `position`). A closure that changes nothing it captures is lent to calls shared, so
+  another closure can use it meanwhile (`entityReplacer`).
+- `x!.f` of a value that may be `undefined` (or `null`) inside a `try` block with a `catch`
+  clause throws JavaScript's `TypeError: Cannot read properties of undefined (reading 'f')` for
+  the clause to see; an assertion the package lowering adds is a fact inference proved.
+- `switch` on an expression with effects (`source.charAt(tagStart + 1)`) evaluates it once.
 
 The first remaining blocker is in the SAX parser (`sax.js:107`): `position` runs
 `linePattern.exec(source)` on a global regular expression, whose results depend on its

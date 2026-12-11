@@ -129,12 +129,12 @@ test('discriminated unions and switch statements match JavaScript', async t => {
   assert.deepEqual(success(run(executable, [])).split(/\r?\n/u), lines);
 });
 
-test('switch fails closed on fall-through, inner break and impure discriminants', t => {
+// A discriminant with side effects is evaluated once (see test/js-packages.test.mjs).
+test('switch fails closed on fall-through and inner break', t => {
   const { write, compile } = workspace(t);
   for (const [source, message] of [
     ['export function f(n: number): number { let r = 0; switch (n) { case 1: r = 1; case 2: r += 2; break; } return r; }', /fall-through/u],
     ['export function f(n: number): number { let r = 0; switch (n) { case 1: if (r === 0) break; r = 1; break; } return r; }', /break/u],
-    ['function g(): number { return 1; }\nexport function f(): number { switch (g()) { case 1: return 1; } return 0; }', /discriminant/u],
     ['export type U = { kind: "a"; v: number } | { kind: "b"; v: string };\nexport function f(u: U): number { return u.kind.length; }', /unsupported parameter type/u],
   ]) {
     write('entry.ts', source);
