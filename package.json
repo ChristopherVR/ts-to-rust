@@ -11,6 +11,7 @@
     "ts-to-rust": "bin/ts-to-rust.mjs"
   },
   "scripts": {
+    "bundle": "node scripts/bundle-frontend.mjs",
     "test": "node --test --test-concurrency=1 \"test/*.test.mjs\""
   },
   "dependencies": {

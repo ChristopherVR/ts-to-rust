@@ -15,14 +15,17 @@ const usage = 'Usage: ts-to-rust [--project tsconfig.json] [--emitter path] [--a
 const inferUsage = 'Usage: ts-to-rust infer --package name [--from dir] [--report report.json]';
 const maximumBytes = 16 * 1024 * 1024;
 
+// The emitter: --emitter, else the installed `ts-to-rust` binary that runs this front end
+// (TS_TO_RUST_EMITTER, its `emit` command), else `cargo run` in this repository.
 function emitNative(ir, explicit) {
   const input = JSON.stringify(ir);
   if (Buffer.byteLength(input) > maximumBytes) throw new Error('Compiler input exceeds the intermediate representation limit.');
   const target = resolve(root, 'target');
-  const executable = explicit && resolve(explicit);
+  const host = !explicit && process.env.TS_TO_RUST_EMITTER;
+  const executable = explicit ? resolve(explicit) : host;
   const options = { encoding: 'utf8', timeout: 120000, maxBuffer: maximumBytes, windowsHide: true };
   const result = executable
-    ? spawnSync(executable, [], { ...options, input })
+    ? spawnSync(executable, host ? ['emit'] : [], { ...options, input })
     : spawnSync('cargo', ['run', '--quiet', '--locked', '--manifest-path', resolve(root, 'Cargo.toml'),
         '--target-dir', target, '--bin', 'ts-to-rust-emit'], { ...options, input, cwd: root });
   if (result.error) throw result.error;
@@ -73,6 +76,7 @@ try {
     }
   } else {
     const { values } = parseArgs({
+      args: process.argv.slice(2),
       options: { input: { type: 'string' }, output: { type: 'string' }, project: { type: 'string' },
         emitter: { type: 'string' }, 'allow-package': { type: 'string', multiple: true },
         'compile-package': { type: 'string', multiple: true }, 'package-source': { type: 'string', multiple: true },

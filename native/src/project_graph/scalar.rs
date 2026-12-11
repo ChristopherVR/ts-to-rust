@@ -135,9 +135,9 @@ pub fn compile(root: &Path, project: &Path, entry: &Path) -> Result<String> {
 }
 
 fn emit(items: &[Value]) -> Result<String> {
-    let module = json!({"version": ts_to_rust_emit::IR_VERSION, "items": items});
+    let module = json!({"version": ts_to_rust::IR_VERSION, "items": items});
     let input = serde_json::to_vec(&module).map_err(|error| error.to_string())?;
-    ts_to_rust_emit::compile(&input).map_err(|error| error.to_string())
+    ts_to_rust::compile(&input).map_err(|error| error.to_string())
 }
 
 fn references(items: &[Value]) -> BTreeSet<&str> {

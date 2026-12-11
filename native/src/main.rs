@@ -1,6 +1,6 @@
 use std::io::{self, Read, Write};
 use std::process::ExitCode;
-use ts_to_rust_emit::{MAX_INPUT_BYTES, compile};
+use ts_to_rust::{MAX_INPUT_BYTES, compile};
 
 fn run() -> Result<(), Box<dyn std::error::Error>> {
     let mut message = Vec::new();

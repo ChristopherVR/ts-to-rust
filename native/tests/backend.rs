@@ -3,7 +3,7 @@ use std::io::Write;
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::{fs, path::PathBuf};
-use ts_to_rust_emit::compile;
+use ts_to_rust::compile;
 
 #[path = "backend/async_runtime.rs"]
 mod async_runtime;
@@ -12,7 +12,7 @@ mod boundary;
 #[path = "backend/runtime.rs"]
 mod runtime;
 
-fn compile_json(value: &Value) -> Result<String, ts_to_rust_emit::CompileError> {
+fn compile_json(value: &Value) -> Result<String, ts_to_rust::CompileError> {
     compile(value.to_string().as_bytes())
 }
 

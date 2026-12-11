@@ -1,6 +1,6 @@
 use super::{boolean, compile_json, module, number, return_value, run_backend, run_backend_bytes};
 use serde_json::{Value, json};
-use ts_to_rust_emit::{CompileError, MAX_INPUT_BYTES, compile};
+use ts_to_rust::{CompileError, MAX_INPUT_BYTES, compile};
 
 fn rejects(value: &Value, diagnostic: &str) {
     match compile_json(value) {

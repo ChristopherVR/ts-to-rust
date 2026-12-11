@@ -1,12 +1,38 @@
 [package]
-name = "ts-to-rust-emit"
+name = "ts-to-rust"
 version = "0.1.0"
 edition = "2024"
-publish = false
+rust-version = "1.99.0"
+description = "Compiles a typed subset of TypeScript to dependency-free, safe Rust source"
 license = "GPL-3.0-only"
+repository = "https://github.com/ChristopherVR/ts-to-rust"
+homepage = "https://christophervr.github.io/ts-to-rust/"
+documentation = "https://docs.rs/ts-to-rust"
+readme = "README.md"
+keywords = ["typescript", "transpiler", "compiler", "codegen"]
+categories = ["compilers", "development-tools", "command-line-utilities"]
+default-run = "ts-to-rust"
+# The crate ships the emitter, the runtimes it embeds into generated code, the bundled
+# JavaScript front end, and the licence texts (the output exception must travel with the code).
+include = [
+    "/Cargo.toml",
+    "/Cargo.lock",
+    "/README.md",
+    "/CHANGELOG.md",
+    "/LICENSE",
+    "/LICENSE-EXCEPTION.md",
+    "/package.json",
+    "/native/src/**/*.rs",
+    "/native/frontend/ts-to-rust.mjs",
+]
 
 [lib]
+name = "ts_to_rust"
 path = "native/src/lib.rs"
+
+[[bin]]
+name = "ts-to-rust"
+path = "native/src/cli.rs"
 
 [[bin]]
 name = "ts-to-rust-emit"
@@ -21,7 +47,7 @@ globset = { version = "=0.4.22", default-features = false }
 jsonc-parser = { version = "=0.34.2", features = ["serde"] }
 tree-sitter = "=0.25.10"
 tree-sitter-typescript = "=0.23.2"
-serde = { version = "=1.0.229", features = ["derive"] }
+serde = { version = "=1.0.230", features = ["derive"] }
 serde_json = { version = "=1.0.157", features = ["preserve_order"] }
 
 [lints.rust]

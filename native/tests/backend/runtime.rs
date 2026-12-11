@@ -219,10 +219,7 @@ fn emission_is_byte_identical_for_separate_processes_and_json_field_orders() {
     let input = json!({"version":1,"items":items});
     let reordered = format!("{{\n\"version\":1, \"items\":{}\n}}", json!(items));
     let expected = compile_json(&input).unwrap();
-    assert_eq!(
-        ts_to_rust_emit::compile(reordered.as_bytes()).unwrap(),
-        expected
-    );
+    assert_eq!(ts_to_rust::compile(reordered.as_bytes()).unwrap(), expected);
     let (first, first_stderr, ok) = run_backend(&input);
     assert!(ok);
     assert!(first_stderr.is_empty());
