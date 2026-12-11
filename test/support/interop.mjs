@@ -1,5 +1,5 @@
 // Harness for interop mode (--interop-package): the generated Rust needs the `rquickjs` crate, so
-// it builds with Cargo in one shared crate (target/interop-tests) whose dependencies build once.
+// it builds with Cargo in target/interop-tests, whose dependencies build once.
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
@@ -11,8 +11,12 @@ import { build } from 'esbuild';
 const repository = fileURLToPath(new URL('../../', import.meta.url));
 const cli = join(repository, 'bin', 'ts-to-rust.mjs');
 const fixtures = join(repository, 'test', 'fixtures', 'interop');
-const crate = join(repository, 'target', 'interop-tests', 'app');
+// One crate per test process (test files may run at once); the target directory, and so the
+// built dependencies, are shared (Cargo locks it).
+const app = `interop-app-${process.pid}`;
+const crate = join(repository, 'target', 'interop-tests', app);
 const targetDir = join(repository, 'target', 'interop-tests', 'target');
+process.on('exit', () => rmSync(crate, { recursive: true, force: true }));
 const TSCONFIG = JSON.stringify({ compilerOptions: { strict: true, noUncheckedIndexedAccess: true,
   exactOptionalPropertyTypes: true, target: 'ES2022', module: 'ESNext', moduleResolution: 'Bundler' }, include: ['*.ts'] });
 
@@ -104,7 +108,7 @@ export function runRust(rust, names) {
   const manifest = join(crate, 'Cargo.toml');
   const dependency = /^\/\/ Cargo dependency: (.*)$/mu.exec(rust)?.[1];
   assert.ok(dependency, 'interop output names its Cargo dependency');
-  const toml = `[package]\nname = "interop-app"\nversion = "0.0.0"\nedition = "2024"\npublish = false\n\n[dependencies]\n${dependency}\n\n[workspace]\n`;
+  const toml = `[package]\nname = "${app}"\nversion = "0.0.0"\nedition = "2024"\npublish = false\n\n[dependencies]\n${dependency}\n\n[workspace]\n`;
   if (!existsSync(manifest) || readFileSync(manifest, 'utf8') !== toml) writeFileSync(manifest, toml);
   writeFileSync(join(crate, 'src', 'generated.rs'), rust);
   writeFileSync(join(crate, 'src', 'main.rs'), mainRust(names));
@@ -112,7 +116,7 @@ export function runRust(rust, names) {
     '--target-dir', targetDir, ...rest]));
   cargo('clippy', '--', '-D', 'warnings');
   cargo('build');
-  const executable = join(targetDir, 'debug', process.platform === 'win32' ? 'interop-app.exe' : 'interop-app');
+  const executable = join(targetDir, 'debug', process.platform === 'win32' ? `${app}.exe` : app);
   return run(executable, []);
 }
 
