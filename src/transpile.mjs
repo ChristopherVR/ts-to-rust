@@ -12232,7 +12232,8 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
       }
       const variable = symbols.get(actual);
       const fn = funcs.get(actual);
-      if (variable?.state) {
+      // An exported `const` holding an object exports the object (see `stateBinding`).
+      if (variable?.state && !variable.exported) {
         fail(element.declarations?.[0] ?? source, 'exporting mutable module state (a live binding) is unsupported: ' + name);
       } else if (variable?.regex) {
         // Re-exported regex constants have no Rust value to export.

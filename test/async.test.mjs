@@ -476,6 +476,7 @@ export async function views(): Promise<string> {
   }
   return out.join('|');
 }`, /a view of a typed array that changes later/u);
+});
 
 // `return await f()` returns the awaited outcome as it is; Clippy (needless_question_mark)
 // rejects rewrapping it as `Ok(wait(..).await?)`.
