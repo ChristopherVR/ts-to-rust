@@ -435,6 +435,12 @@ pub mod __tsr_js {
         Drain {
             reply: mpsc::Sender<Reply>,
         },
+        /// Emit `process` event `event` ('beforeExit' or 'exit'), then (for 'beforeExit')
+        /// run a microtask checkpoint.
+        Lifecycle {
+            event: &'static str,
+            reply: mpsc::Sender<Reply>,
+        },
         /// Run JavaScript task `id` (a timer's or an immediate's callback).
         Task {
             id: u64,
@@ -517,6 +523,18 @@ pub mod __tsr_js {
 
         fn drain(&self) -> Result<(), Error> {
             exchange(|reply| Msg::Drain { reply }, &mut [])
+                .map(|_| ())
+                .map_err(Thrown::error)
+        }
+
+        fn before_exit(&self) -> Result<(), Error> {
+            exchange(|reply| Msg::Lifecycle { event: "beforeExit", reply }, &mut [])
+                .map(|_| ())
+                .map_err(Thrown::error)
+        }
+
+        fn exit(&self) -> Result<(), Error> {
+            exchange(|reply| Msg::Lifecycle { event: "exit", reply }, &mut [])
                 .map(|_| ())
                 .map_err(Thrown::error)
         }
@@ -1405,6 +1423,8 @@ pub mod __tsr_js {
       return target;
     },
   }, new Set(['types']));
+  let utilTypesMemo;
+  Object.defineProperty(util, 'types', { get: () => utilTypesMemo ??= utilTypes(), enumerable: true, configurable: true });
   Object.defineProperty(util, 'inspect', { get: () => inspector().inspect, enumerable: true, configurable: true });
 
   // ---- buffer -------------------------------------------------------------------------------
@@ -2230,65 +2250,160 @@ pub mod __tsr_js {
     }
     native.write(2, text + '\n');
   });
+  // The program's end ('beforeExit' and 'exit', with process.exitCode). The engine serves the
+  // program's later calls, so process._exiting is cleared again after 'exit'.
+  host.lifecycle = event => {
+    const code = process.exitCode ?? 0;
+    if (event === 'exit') {
+      process._exiting = true;
+      try {
+        process.emit('exit', code);
+      } finally {
+        process._exiting = false;
+      }
+    } else {
+      process.emit(event, code);
+    }
+  };
   host.uncaught = (error, origin) => process.emit('uncaughtException', error, origin);
   host.unhandledRejection = (reason, promise) => process.emit('unhandledRejection', reason, promise);
   Object.defineProperty(process, Symbol.toStringTag, { value: 'process', writable: false, enumerable: false, configurable: true });
 
-  // ---- stream and string_decoder: the readable-stream and string_decoder packages ----------
+  // ---- string_decoder: Node.js 24's (lib/string_decoder.js and src/string_decoder.cc, the
+  // native decoder written in JavaScript on Buffer#toString; MIT, see THIRD_PARTY_NOTICES.md) ---
+  const stringDecoder = (() => {
+  const kSize = 7; // 4 incomplete bytes, missing, buffered, encoding
+  const kMissing = 4, kBuffered = 5;
+  const state = Symbol('kNativeDecoder');
+  const make = (bytes, encoding) => Buffer.from(bytes.buffer, bytes.byteOffset, bytes.length).toString(encoding);
+  function StringDecoder(encoding) {
+    this.encoding = normalizeEncoding(encoding);
+    if (this.encoding === undefined) throw codeError(TypeError, 'ERR_UNKNOWN_ENCODING', 'Unknown encoding: ' + encoding);
+    this[state] = Buffer.alloc(kSize);
+  }
+  function decode(self, data) {
+    const s = self[state];
+    const enc = self.encoding;
+    if (enc !== 'utf8' && enc !== 'utf16le' && enc !== 'base64' && enc !== 'base64url') return make(data, enc);
+    let prepend;
+    let body;
+    let nread = data.length;
+    if (s[kMissing] > 0) {
+      if (enc === 'utf8') {
+        for (let i = 0; i < nread && i < s[kMissing]; ++i) {
+          if ((data[i] & 0xc0) !== 0x80) {
+            s[kMissing] = 0;
+            s.set(data.subarray(0, i), s[kBuffered]);
+            s[kBuffered] += i;
+            data = data.subarray(i);
+            nread -= i;
+            break;
+          }
+        }
+      }
+      const found = Math.min(nread, s[kMissing]);
+      s.set(data.subarray(0, found), s[kBuffered]);
+      data = data.subarray(found);
+      nread -= found;
+      s[kMissing] -= found;
+      s[kBuffered] += found;
+      if (s[kMissing] === 0) {
+        prepend = make(s.subarray(0, s[kBuffered]), enc);
+        s[kBuffered] = 0;
+      }
+    }
+    if (nread === 0) {
+      body = prepend ?? '';
+      prepend = undefined;
+    } else {
+      if (enc === 'utf8' && data[nread - 1] & 0x80) {
+        for (let i = nread - 1; ; --i) {
+          s[kBuffered]++;
+          if ((data[i] & 0xc0) === 0x80) {
+            if (s[kBuffered] >= 4 || i === 0) {
+              s[kBuffered] = 0;
+              break;
+            }
+          } else {
+            if ((data[i] & 0xe0) === 0xc0) s[kMissing] = 2;
+            else if ((data[i] & 0xf0) === 0xe0) s[kMissing] = 3;
+            else if ((data[i] & 0xf8) === 0xf0) s[kMissing] = 4;
+            else {
+              s[kBuffered] = 0;
+              break;
+            }
+            if (s[kBuffered] >= s[kMissing]) {
+              s[kMissing] = 0;
+              s[kBuffered] = 0;
+            }
+            s[kMissing] -= s[kBuffered];
+            break;
+          }
+        }
+      } else if (enc === 'utf16le') {
+        if (nread % 2 === 1) {
+          s[kBuffered] = 1;
+          s[kMissing] = 1;
+        } else if ((data[nread - 1] & 0xfc) === 0xd8) {
+          s[kBuffered] = 2;
+          s[kMissing] = 2;
+        }
+      } else if (enc === 'base64' || enc === 'base64url') {
+        s[kBuffered] = nread % 3;
+        if (s[kBuffered] > 0) s[kMissing] = 3 - s[kBuffered];
+      }
+      if (s[kBuffered] > 0) {
+        nread -= s[kBuffered];
+        s.set(data.subarray(nread, nread + s[kBuffered]), 0);
+      }
+      body = nread > 0 ? make(data.subarray(0, nread), enc) : '';
+    }
+    return prepend === undefined ? body : prepend + body;
+  }
+  function flush(self) {
+    const s = self[state];
+    const enc = self.encoding;
+    if (enc === 'utf16le' && s[kBuffered] % 2 === 1) {
+      s[kMissing]--;
+      s[kBuffered]--;
+    }
+    if (s[kBuffered] === 0) return '';
+    const ret = make(s.subarray(0, s[kBuffered]), enc);
+    s[kMissing] = 0;
+    s[kBuffered] = 0;
+    return ret;
+  }
+  StringDecoder.prototype.write = function write(buf) {
+    if (typeof buf === 'string') return buf;
+    if (!ArrayBuffer.isView(buf)) throw argType('buf', 'an instance of Buffer, TypedArray, or DataView', buf);
+    if (!this[state]) throw codeError(TypeError, 'ERR_INVALID_THIS', 'Value of "this" must be of type StringDecoder');
+    return decode(this, new Uint8Array(buf.buffer, buf.byteOffset, buf.byteLength));
+  };
+  StringDecoder.prototype.end = function end(buf) {
+    const ret = buf === undefined ? '' : this.write(buf);
+    if (this[state][kBuffered] > 0) return ret + flush(this);
+    return ret;
+  };
+  StringDecoder.prototype.text = function text(buf, offset) {
+    this[state][kMissing] = 0;
+    this[state][kBuffered] = 0;
+    return this.write(buf.slice(offset));
+  };
+  Object.defineProperties(StringDecoder.prototype, {
+    lastChar: { configurable: true, enumerable: true, get() { return this[state].subarray(0, 4); } },
+    lastNeed: { configurable: true, enumerable: true, get() { return this[state][kMissing]; } },
+    lastTotal: { configurable: true, enumerable: true, get() { return this[state][kBuffered] + this[state][kMissing]; } },
+  });
+    return { StringDecoder };
+  })();
+
+  // ---- stream: the readable-stream package ---------------------------------------------------
   // (Node.js's own stream code, published for use outside Node.js; node/streams.js is built by
   // scripts/bundle-node-streams.mjs), loaded on first use.
   function loadStreamPackages(require, module, exports) {
-// Generated by scripts/bundle-node-streams.mjs from readable-stream@4.8.0, string_decoder@1.3.0, abort-controller@3.0.0. Do not edit.
+// Generated by scripts/bundle-node-streams.mjs from readable-stream@4.8.0, abort-controller@3.0.0. Do not edit.
 // The bundled packages are licensed as follows:
 // ---- readable-stream ----
-// Node.js is licensed for use as follows:
-//
-// """
-// Copyright Node.js contributors. All rights reserved.
-//
-// Permission is hereby granted, free of charge, to any person obtaining a copy
-// of this software and associated documentation files (the "Software"), to
-// deal in the Software without restriction, including without limitation the
-// rights to use, copy, modify, merge, publish, distribute, sublicense, and/or
-// sell copies of the Software, and to permit persons to whom the Software is
-// furnished to do so, subject to the following conditions:
-//
-// The above copyright notice and this permission notice shall be included in
-// all copies or substantial portions of the Software.
-//
-// THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
-// IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
-// FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
-// AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
-// LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING
-// FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS
-// IN THE SOFTWARE.
-// """
-//
-// This license applies to parts of Node.js originating from the
-// https://github.com/joyent/node repository:
-//
-// """
-// Copyright Joyent, Inc. and other Node contributors. All rights reserved.
-// Permission is hereby granted, free of charge, to any person obtaining a copy
-// of this software and associated documentation files (the "Software"), to
-// deal in the Software without restriction, including without limitation the
-// rights to use, copy, modify, merge, publish, distribute, sublicense, and/or
-// sell copies of the Software, and to permit persons to whom the Software is
-// furnished to do so, subject to the following conditions:
-//
-// The above copyright notice and this permission notice shall be included in
-// all copies or substantial portions of the Software.
-//
-// THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
-// IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
-// FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
-// AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
-// LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING
-// FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS
-// IN THE SOFTWARE.
-// """
-// ---- string_decoder ----
 // Node.js is licensed for use as follows:
 //
 // """
@@ -2380,28 +2495,6 @@ pub mod __tsr_js {
 // LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 // OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 // SOFTWARE.
-// ---- safe-buffer ----
-// The MIT License (MIT)
-//
-// Copyright (c) Feross Aboukhadijeh
-//
-// Permission is hereby granted, free of charge, to any person obtaining a copy
-// of this software and associated documentation files (the "Software"), to deal
-// in the Software without restriction, including without limitation the rights
-// to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
-// copies of the Software, and to permit persons to whom the Software is
-// furnished to do so, subject to the following conditions:
-//
-// The above copyright notice and this permission notice shall be included in
-// all copies or substantial portions of the Software.
-//
-// THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
-// IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
-// FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
-// AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
-// LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
-// OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
-// THE SOFTWARE.
 
 var __getOwnPropNames = Object.getOwnPropertyNames;
 var __commonJS = (cb, mod) => function __require() {
@@ -5049,303 +5142,6 @@ var require_state = __commonJS({
   }
 });
 
-// node_modules/safe-buffer/index.js
-var require_safe_buffer = __commonJS({
-  "node_modules/safe-buffer/index.js"(exports2, module2) {
-    /*! safe-buffer. MIT License. Feross Aboukhadijeh <https://feross.org/opensource> */
-    var buffer = require("buffer");
-    var Buffer2 = buffer.Buffer;
-    function copyProps(src, dst) {
-      for (var key in src) {
-        dst[key] = src[key];
-      }
-    }
-    if (Buffer2.from && Buffer2.alloc && Buffer2.allocUnsafe && Buffer2.allocUnsafeSlow) {
-      module2.exports = buffer;
-    } else {
-      copyProps(buffer, exports2);
-      exports2.Buffer = SafeBuffer;
-    }
-    function SafeBuffer(arg, encodingOrOffset, length) {
-      return Buffer2(arg, encodingOrOffset, length);
-    }
-    SafeBuffer.prototype = Object.create(Buffer2.prototype);
-    copyProps(Buffer2, SafeBuffer);
-    SafeBuffer.from = function(arg, encodingOrOffset, length) {
-      if (typeof arg === "number") {
-        throw new TypeError("Argument must not be a number");
-      }
-      return Buffer2(arg, encodingOrOffset, length);
-    };
-    SafeBuffer.alloc = function(size, fill, encoding) {
-      if (typeof size !== "number") {
-        throw new TypeError("Argument must be a number");
-      }
-      var buf = Buffer2(size);
-      if (fill !== void 0) {
-        if (typeof encoding === "string") {
-          buf.fill(fill, encoding);
-        } else {
-          buf.fill(fill);
-        }
-      } else {
-        buf.fill(0);
-      }
-      return buf;
-    };
-    SafeBuffer.allocUnsafe = function(size) {
-      if (typeof size !== "number") {
-        throw new TypeError("Argument must be a number");
-      }
-      return Buffer2(size);
-    };
-    SafeBuffer.allocUnsafeSlow = function(size) {
-      if (typeof size !== "number") {
-        throw new TypeError("Argument must be a number");
-      }
-      return buffer.SlowBuffer(size);
-    };
-  }
-});
-
-// node_modules/string_decoder/lib/string_decoder.js
-var require_string_decoder = __commonJS({
-  "node_modules/string_decoder/lib/string_decoder.js"(exports2) {
-    "use strict";
-    var Buffer2 = require_safe_buffer().Buffer;
-    var isEncoding = Buffer2.isEncoding || function(encoding) {
-      encoding = "" + encoding;
-      switch (encoding && encoding.toLowerCase()) {
-        case "hex":
-        case "utf8":
-        case "utf-8":
-        case "ascii":
-        case "binary":
-        case "base64":
-        case "ucs2":
-        case "ucs-2":
-        case "utf16le":
-        case "utf-16le":
-        case "raw":
-          return true;
-        default:
-          return false;
-      }
-    };
-    function _normalizeEncoding(enc) {
-      if (!enc) return "utf8";
-      var retried;
-      while (true) {
-        switch (enc) {
-          case "utf8":
-          case "utf-8":
-            return "utf8";
-          case "ucs2":
-          case "ucs-2":
-          case "utf16le":
-          case "utf-16le":
-            return "utf16le";
-          case "latin1":
-          case "binary":
-            return "latin1";
-          case "base64":
-          case "ascii":
-          case "hex":
-            return enc;
-          default:
-            if (retried) return;
-            enc = ("" + enc).toLowerCase();
-            retried = true;
-        }
-      }
-    }
-    function normalizeEncoding(enc) {
-      var nenc = _normalizeEncoding(enc);
-      if (typeof nenc !== "string" && (Buffer2.isEncoding === isEncoding || !isEncoding(enc))) throw new Error("Unknown encoding: " + enc);
-      return nenc || enc;
-    }
-    exports2.StringDecoder = StringDecoder;
-    function StringDecoder(encoding) {
-      this.encoding = normalizeEncoding(encoding);
-      var nb;
-      switch (this.encoding) {
-        case "utf16le":
-          this.text = utf16Text;
-          this.end = utf16End;
-          nb = 4;
-          break;
-        case "utf8":
-          this.fillLast = utf8FillLast;
-          nb = 4;
-          break;
-        case "base64":
-          this.text = base64Text;
-          this.end = base64End;
-          nb = 3;
-          break;
-        default:
-          this.write = simpleWrite;
-          this.end = simpleEnd;
-          return;
-      }
-      this.lastNeed = 0;
-      this.lastTotal = 0;
-      this.lastChar = Buffer2.allocUnsafe(nb);
-    }
-    StringDecoder.prototype.write = function(buf) {
-      if (buf.length === 0) return "";
-      var r;
-      var i;
-      if (this.lastNeed) {
-        r = this.fillLast(buf);
-        if (r === void 0) return "";
-        i = this.lastNeed;
-        this.lastNeed = 0;
-      } else {
-        i = 0;
-      }
-      if (i < buf.length) return r ? r + this.text(buf, i) : this.text(buf, i);
-      return r || "";
-    };
-    StringDecoder.prototype.end = utf8End;
-    StringDecoder.prototype.text = utf8Text;
-    StringDecoder.prototype.fillLast = function(buf) {
-      if (this.lastNeed <= buf.length) {
-        buf.copy(this.lastChar, this.lastTotal - this.lastNeed, 0, this.lastNeed);
-        return this.lastChar.toString(this.encoding, 0, this.lastTotal);
-      }
-      buf.copy(this.lastChar, this.lastTotal - this.lastNeed, 0, buf.length);
-      this.lastNeed -= buf.length;
-    };
-    function utf8CheckByte(byte) {
-      if (byte <= 127) return 0;
-      else if (byte >> 5 === 6) return 2;
-      else if (byte >> 4 === 14) return 3;
-      else if (byte >> 3 === 30) return 4;
-      return byte >> 6 === 2 ? -1 : -2;
-    }
-    function utf8CheckIncomplete(self, buf, i) {
-      var j = buf.length - 1;
-      if (j < i) return 0;
-      var nb = utf8CheckByte(buf[j]);
-      if (nb >= 0) {
-        if (nb > 0) self.lastNeed = nb - 1;
-        return nb;
-      }
-      if (--j < i || nb === -2) return 0;
-      nb = utf8CheckByte(buf[j]);
-      if (nb >= 0) {
-        if (nb > 0) self.lastNeed = nb - 2;
-        return nb;
-      }
-      if (--j < i || nb === -2) return 0;
-      nb = utf8CheckByte(buf[j]);
-      if (nb >= 0) {
-        if (nb > 0) {
-          if (nb === 2) nb = 0;
-          else self.lastNeed = nb - 3;
-        }
-        return nb;
-      }
-      return 0;
-    }
-    function utf8CheckExtraBytes(self, buf, p) {
-      if ((buf[0] & 192) !== 128) {
-        self.lastNeed = 0;
-        return "\uFFFD";
-      }
-      if (self.lastNeed > 1 && buf.length > 1) {
-        if ((buf[1] & 192) !== 128) {
-          self.lastNeed = 1;
-          return "\uFFFD";
-        }
-        if (self.lastNeed > 2 && buf.length > 2) {
-          if ((buf[2] & 192) !== 128) {
-            self.lastNeed = 2;
-            return "\uFFFD";
-          }
-        }
-      }
-    }
-    function utf8FillLast(buf) {
-      var p = this.lastTotal - this.lastNeed;
-      var r = utf8CheckExtraBytes(this, buf, p);
-      if (r !== void 0) return r;
-      if (this.lastNeed <= buf.length) {
-        buf.copy(this.lastChar, p, 0, this.lastNeed);
-        return this.lastChar.toString(this.encoding, 0, this.lastTotal);
-      }
-      buf.copy(this.lastChar, p, 0, buf.length);
-      this.lastNeed -= buf.length;
-    }
-    function utf8Text(buf, i) {
-      var total = utf8CheckIncomplete(this, buf, i);
-      if (!this.lastNeed) return buf.toString("utf8", i);
-      this.lastTotal = total;
-      var end = buf.length - (total - this.lastNeed);
-      buf.copy(this.lastChar, 0, end);
-      return buf.toString("utf8", i, end);
-    }
-    function utf8End(buf) {
-      var r = buf && buf.length ? this.write(buf) : "";
-      if (this.lastNeed) return r + "\uFFFD";
-      return r;
-    }
-    function utf16Text(buf, i) {
-      if ((buf.length - i) % 2 === 0) {
-        var r = buf.toString("utf16le", i);
-        if (r) {
-          var c = r.charCodeAt(r.length - 1);
-          if (c >= 55296 && c <= 56319) {
-            this.lastNeed = 2;
-            this.lastTotal = 4;
-            this.lastChar[0] = buf[buf.length - 2];
-            this.lastChar[1] = buf[buf.length - 1];
-            return r.slice(0, -1);
-          }
-        }
-        return r;
-      }
-      this.lastNeed = 1;
-      this.lastTotal = 2;
-      this.lastChar[0] = buf[buf.length - 1];
-      return buf.toString("utf16le", i, buf.length - 1);
-    }
-    function utf16End(buf) {
-      var r = buf && buf.length ? this.write(buf) : "";
-      if (this.lastNeed) {
-        var end = this.lastTotal - this.lastNeed;
-        return r + this.lastChar.toString("utf16le", 0, end);
-      }
-      return r;
-    }
-    function base64Text(buf, i) {
-      var n = (buf.length - i) % 3;
-      if (n === 0) return buf.toString("base64", i);
-      this.lastNeed = 3 - n;
-      this.lastTotal = 3;
-      if (n === 1) {
-        this.lastChar[0] = buf[buf.length - 1];
-      } else {
-        this.lastChar[0] = buf[buf.length - 2];
-        this.lastChar[1] = buf[buf.length - 1];
-      }
-      return buf.toString("base64", i, buf.length - n);
-    }
-    function base64End(buf) {
-      var r = buf && buf.length ? this.write(buf) : "";
-      if (this.lastNeed) return r + this.lastChar.toString("base64", 0, 3 - this.lastNeed);
-      return r;
-    }
-    function simpleWrite(buf) {
-      return buf.toString(this.encoding);
-    }
-    function simpleEnd(buf) {
-      return buf && buf.length ? this.write(buf) : "";
-    }
-  }
-});
-
 // node_modules/readable-stream/lib/internal/streams/from.js
 var require_from = __commonJS({
   "node_modules/readable-stream/lib/internal/streams/from.js"(exports2, module2) {
@@ -5486,7 +5282,7 @@ var require_readable = __commonJS({
     } = require_errors();
     var { validateObject } = require_validators();
     var kPaused = Symbol2("kPaused");
-    var { StringDecoder } = require_string_decoder();
+    var { StringDecoder } = require("string_decoder/");
     var from = require_from();
     ObjectSetPrototypeOf(Readable.prototype, Stream.prototype);
     ObjectSetPrototypeOf(Readable, Stream);
@@ -8801,17 +8597,15 @@ var require_stream = __commonJS({
 });
 
 // <stdin>
-module.exports = {
-  stream: require_stream(),
-  string_decoder: require_string_decoder()
-};
+module.exports = { stream: require_stream() };
 
   }
   let streamPackages;
   const streams = () => {
     if (streamPackages === undefined) {
       const module = { exports: {} };
-      const shimmed = new Map([['buffer', bufferModule], ['events', EventEmitter], ['process', process], ['process/', process]]);
+      const shimmed = new Map([['buffer', bufferModule], ['events', EventEmitter], ['process', process], ['process/', process],
+        ['string_decoder/', stringDecoder]]);
       loadStreamPackages(name => shimmed.get(name), module, module.exports);
       streamPackages = module.exports;
     }
@@ -8821,7 +8615,7 @@ module.exports = {
   const modules = new Map([
     ['events', () => EventEmitter], ['util', () => util], ['buffer', () => bufferModule], ['timers', () => timers],
     ['process', () => process], ['stream', () => streams().stream], ['stream/promises', () => streams().stream.promises],
-    ['string_decoder', () => streams().string_decoder],
+    ['string_decoder', () => stringDecoder],
   ]);
   host.nodeModule = name => modules.get(name)?.();
 
@@ -9093,6 +8887,90 @@ module.exports = {
       }
       return text;
     }
+  }
+
+  // util.types (and inspect.js's internal/util/types): V8's checks, made with brand checks.
+  let typesMemo;
+  function nodeTypes() {
+    if (typesMemo) return typesMemo;
+    const toTag = value => Object.prototype.toString.call(value);
+    const brand = (getter, value) => {
+      try {
+        getter.call(value);
+        return true;
+      } catch {
+        return false;
+      }
+    };
+    const getterOf = (prototype, key) => Object.getOwnPropertyDescriptor(prototype, key).get;
+    const AsyncFunction = Object.getPrototypeOf(async function () {});
+    const GeneratorFunction = Object.getPrototypeOf(function* () {});
+    const AsyncGeneratorFunction = Object.getPrototypeOf(async function* () {});
+    const typedArrayTag = getterOf(Object.getPrototypeOf(Uint8Array.prototype), Symbol.toStringTag);
+    const isNumberObject = value => typeof value === 'object' && value !== null && brand(Number.prototype.valueOf, value);
+    const isStringObject = value => typeof value === 'object' && value !== null && brand(String.prototype.valueOf, value);
+    const isBooleanObject = value => typeof value === 'object' && value !== null && brand(Boolean.prototype.valueOf, value);
+    const isBigIntObject = value => typeof value === 'object' && value !== null && brand(BigInt.prototype.valueOf, value);
+    const isSymbolObject = value => typeof value === 'object' && value !== null && brand(Symbol.prototype.valueOf, value);
+    const types = typesMemo = {
+      isExternal: () => false,
+      isDate: value => typeof value === 'object' && value !== null && brand(Date.prototype.getTime, value),
+      isArgumentsObject: value => toTag(value) === '[object Arguments]' && !Array.isArray(value),
+      isBigIntObject,
+      isBooleanObject,
+      isNumberObject,
+      isStringObject,
+      isSymbolObject,
+      isBoxedPrimitive: value => isNumberObject(value) || isStringObject(value) || isBooleanObject(value)
+        || isBigIntObject(value) || isSymbolObject(value),
+      isNativeError: value => value instanceof Error,
+      isAsyncFunction: value => typeof value === 'function'
+        && (Object.getPrototypeOf(value) === AsyncFunction || Object.getPrototypeOf(value) === AsyncGeneratorFunction),
+      isGeneratorFunction: value => typeof value === 'function'
+        && (Object.getPrototypeOf(value) === GeneratorFunction || Object.getPrototypeOf(value) === AsyncGeneratorFunction),
+      isGeneratorObject: value => toTag(value) === '[object Generator]',
+      isPromise: value => value instanceof Promise,
+      isMap: value => typeof value === 'object' && value !== null && brand(getterOf(Map.prototype, 'size'), value),
+      isSet: value => typeof value === 'object' && value !== null && brand(getterOf(Set.prototype, 'size'), value),
+      isMapIterator: value => toTag(value) === '[object Map Iterator]',
+      isSetIterator: value => toTag(value) === '[object Set Iterator]',
+      isWeakMap: value => typeof value === 'object' && value !== null && brand(WeakMap.prototype.has, value),
+      isWeakSet: value => typeof value === 'object' && value !== null && brand(WeakSet.prototype.has, value),
+      isArrayBuffer: value => typeof value === 'object' && value !== null && brand(getterOf(ArrayBuffer.prototype, 'byteLength'), value),
+      isDataView: value => typeof value === 'object' && value !== null && brand(getterOf(DataView.prototype, 'byteLength'), value),
+      isSharedArrayBuffer: value => typeof SharedArrayBuffer === 'function' && typeof value === 'object' && value !== null
+        && brand(getterOf(SharedArrayBuffer.prototype, 'byteLength'), value),
+      isProxy: value => native.proxy(value) !== undefined,
+      isModuleNamespaceObject: value => toTag(value) === '[object Module]' && Object.getPrototypeOf(value) === null,
+      isArrayBufferView: ArrayBuffer.isView,
+      isTypedArray: value => typedArrayTag.call(value) !== undefined,
+    };
+    // RegExp.prototype's source getter accepts RegExp.prototype itself, which is no RegExp.
+    types.isRegExp = value => typeof value === 'object' && value !== null && value !== RegExp.prototype
+      && brand(Object.getOwnPropertyDescriptor(RegExp.prototype, 'source').get, value);
+    types.isAnyArrayBuffer = value => types.isArrayBuffer(value) || types.isSharedArrayBuffer(value);
+    for (const name of ['Uint8Array', 'Uint8ClampedArray', 'Uint16Array', 'Uint32Array', 'Int8Array', 'Int16Array',
+      'Int32Array', 'Float16Array', 'Float32Array', 'Float64Array', 'BigInt64Array', 'BigUint64Array']) {
+      types['is' + name] = value => typedArrayTag.call(value) === name;
+    }
+    return types;
+  }
+  // util.types in Node.js's key order (no KeyObject or CryptoKey can exist in interop mode).
+  function utilTypes() {
+    const types = nodeTypes();
+    const out = {};
+    for (const name of ['isArgumentsObject', 'isArrayBuffer', 'isAsyncFunction', 'isBigIntObject', 'isBooleanObject',
+      'isDataView', 'isDate', 'isExternal', 'isGeneratorFunction', 'isGeneratorObject', 'isMap', 'isMapIterator',
+      'isModuleNamespaceObject', 'isNativeError', 'isNumberObject', 'isPromise', 'isProxy', 'isRegExp', 'isSet',
+      'isSetIterator', 'isSharedArrayBuffer', 'isStringObject', 'isSymbolObject', 'isWeakMap', 'isWeakSet',
+      'isAnyArrayBuffer', 'isBoxedPrimitive', 'isArrayBufferView', 'isTypedArray', 'isUint8Array',
+      'isUint8ClampedArray', 'isUint16Array', 'isUint32Array', 'isInt8Array', 'isInt16Array', 'isInt32Array',
+      'isFloat16Array', 'isFloat32Array', 'isFloat64Array', 'isBigInt64Array', 'isBigUint64Array']) {
+      out[name] = types[name];
+    }
+    out.isKeyObject = () => false;
+    out.isCryptoKey = () => false;
+    return out;
   }
 
   // ---- util.inspect: Node.js's lib/internal/util/inspect.js on Node.js's primordials --------
@@ -12678,66 +12556,7 @@ module.exports = {
     const globals = Object.create(globalThis);
     if (globalThis.Atomics === undefined) globals.Atomics = {};
     loadPrimordials(primordials, globals);
-    const toTag = value => Object.prototype.toString.call(value);
-    const brand = (getter, value) => {
-      try {
-        getter.call(value);
-        return true;
-      } catch {
-        return false;
-      }
-    };
-    const getterOf = (prototype, key) => Object.getOwnPropertyDescriptor(prototype, key).get;
-    const AsyncFunction = Object.getPrototypeOf(async function () {});
-    const GeneratorFunction = Object.getPrototypeOf(function* () {});
-    const AsyncGeneratorFunction = Object.getPrototypeOf(async function* () {});
-    const typedArrayTag = getterOf(Object.getPrototypeOf(Uint8Array.prototype), Symbol.toStringTag);
-    const isNumberObject = value => typeof value === 'object' && value !== null && brand(Number.prototype.valueOf, value);
-    const isStringObject = value => typeof value === 'object' && value !== null && brand(String.prototype.valueOf, value);
-    const isBooleanObject = value => typeof value === 'object' && value !== null && brand(Boolean.prototype.valueOf, value);
-    const isBigIntObject = value => typeof value === 'object' && value !== null && brand(BigInt.prototype.valueOf, value);
-    const isSymbolObject = value => typeof value === 'object' && value !== null && brand(Symbol.prototype.valueOf, value);
-    const types = {
-      isExternal: () => false,
-      isDate: value => typeof value === 'object' && value !== null && brand(Date.prototype.getTime, value),
-      isArgumentsObject: value => toTag(value) === '[object Arguments]' && !Array.isArray(value),
-      isBigIntObject,
-      isBooleanObject,
-      isNumberObject,
-      isStringObject,
-      isSymbolObject,
-      isBoxedPrimitive: value => isNumberObject(value) || isStringObject(value) || isBooleanObject(value)
-        || isBigIntObject(value) || isSymbolObject(value),
-      isNativeError: value => value instanceof Error,
-      isAsyncFunction: value => typeof value === 'function'
-        && (Object.getPrototypeOf(value) === AsyncFunction || Object.getPrototypeOf(value) === AsyncGeneratorFunction),
-      isGeneratorFunction: value => typeof value === 'function'
-        && (Object.getPrototypeOf(value) === GeneratorFunction || Object.getPrototypeOf(value) === AsyncGeneratorFunction),
-      isGeneratorObject: value => toTag(value) === '[object Generator]',
-      isPromise: value => value instanceof Promise,
-      isMap: value => typeof value === 'object' && value !== null && brand(getterOf(Map.prototype, 'size'), value),
-      isSet: value => typeof value === 'object' && value !== null && brand(getterOf(Set.prototype, 'size'), value),
-      isMapIterator: value => toTag(value) === '[object Map Iterator]',
-      isSetIterator: value => toTag(value) === '[object Set Iterator]',
-      isWeakMap: value => typeof value === 'object' && value !== null && brand(WeakMap.prototype.has, value),
-      isWeakSet: value => typeof value === 'object' && value !== null && brand(WeakSet.prototype.has, value),
-      isArrayBuffer: value => typeof value === 'object' && value !== null && brand(getterOf(ArrayBuffer.prototype, 'byteLength'), value),
-      isDataView: value => typeof value === 'object' && value !== null && brand(getterOf(DataView.prototype, 'byteLength'), value),
-      isSharedArrayBuffer: value => typeof SharedArrayBuffer === 'function' && typeof value === 'object' && value !== null
-        && brand(getterOf(SharedArrayBuffer.prototype, 'byteLength'), value),
-      isProxy: () => false,
-      isModuleNamespaceObject: value => toTag(value) === '[object Module]' && Object.getPrototypeOf(value) === null,
-      isArrayBufferView: ArrayBuffer.isView,
-      isTypedArray: value => typedArrayTag.call(value) !== undefined,
-    };
-    // RegExp.prototype's source getter accepts RegExp.prototype itself, which is no RegExp.
-    types.isRegExp = value => typeof value === 'object' && value !== null && value !== RegExp.prototype
-      && brand(Object.getOwnPropertyDescriptor(RegExp.prototype, 'source').get, value);
-    types.isAnyArrayBuffer = value => types.isArrayBuffer(value) || types.isSharedArrayBuffer(value);
-    for (const name of ['Uint8Array', 'Uint8ClampedArray', 'Uint16Array', 'Uint32Array', 'Int8Array', 'Int16Array',
-      'Int32Array', 'Float16Array', 'Float32Array', 'Float64Array', 'BigInt64Array', 'BigUint64Array']) {
-      types['is' + name] = value => typedArrayTag.call(value) === name;
-    }
+    const types = nodeTypes();
     const isIndex = key => typeof key === 'string' && /^(?:0|[1-9][0-9]*)$/.test(key) && Number(key) < 4294967295;
     const utilBinding = {
       constants: { ALL_PROPERTIES: 0, ONLY_ENUMERABLE: 2, kPending: 0, kFulfilled: 1, kRejected: 2 },
@@ -12746,7 +12565,11 @@ module.exports = {
           && (!(filter & 2) || Object.prototype.propertyIsEnumerable.call(object, key)));
       },
       getPromiseDetails: () => unavailable('util', 'util.inspect of a Promise'),
-      getProxyDetails: () => undefined,
+      // As V8's: undefined for a non-proxy, else [target, handler] (or the target alone).
+      getProxyDetails(value, full = true) {
+        const pair = native.proxy(value);
+        return pair === undefined || full ? pair : pair[0];
+      },
       previewEntries: () => unavailable('util', 'util.inspect of an iterator, WeakMap or WeakSet'),
       getConstructorName(object) {
         for (let current = object; current !== null; current = Object.getPrototypeOf(current)) {
@@ -13152,6 +12975,33 @@ module.exports = {
                     engine.host_request(Request::ClearImmediate(id as u64)).map(|_| ())
                 })?,
             )?;
+            // A proxy's target and handler (both null once revoked), for util.inspect.
+            let ctx = self.ctx.clone();
+            native.set(
+                "proxy",
+                q::Function::new(
+                    self.ctx.clone(),
+                    move |value: q::Value<'js>| -> q::Result<q::Value<'js>> {
+                        let Some(proxy) = value.into_proxy() else {
+                            return Ok(q::Value::new_undefined(ctx.clone()));
+                        };
+                        let pair = q::Array::new(ctx.clone())?;
+                        match (proxy.target(), proxy.handler()) {
+                            (Ok(target), Ok(handler)) => {
+                                pair.set(0, target)?;
+                                pair.set(1, handler)?;
+                            }
+                            _ => {
+                                // A revoked proxy: the engine threw; that is the answer.
+                                let _ = ctx.catch();
+                                pair.set(0, q::Value::new_null(ctx.clone()))?;
+                                pair.set(1, q::Value::new_null(ctx.clone()))?;
+                            }
+                        }
+                        Ok(pair.into_value())
+                    },
+                )?,
+            )?;
             let shims: q::Function = self.ctx.eval(NODE)?;
             shims.call::<_, ()>((self.host.clone(), native))?;
             // `console`: Node.js's formatting of strings, numbers, booleans, `null`, `undefined`
@@ -13270,6 +13120,18 @@ module.exports = {
                 Msg::Drain { reply } => {
                     self.waiting.borrow_mut().push(reply.clone());
                     let result = self.drain();
+                    self.waiting.borrow_mut().pop();
+                    let _ = reply.send(Reply::Return(result));
+                }
+                Msg::Lifecycle { event, reply } => {
+                    self.waiting.borrow_mut().push(reply.clone());
+                    let mut result = self
+                        .method::<()>("lifecycle", (event,))
+                        .map(|()| Value::Undefined)
+                        .map_err(|e| self.thrown(e));
+                    if result.is_ok() && event == "beforeExit" {
+                        result = self.drain();
+                    }
                     self.waiting.borrow_mut().pop();
                     let _ = reply.send(Reply::Return(result));
                 }
@@ -37965,9 +37827,18 @@ pub mod __tsr_async {
     /// once attached, every job of this loop is queued there, so the jobs of both run in one
     /// order. `enqueue` queues the parked job `id` (the engine runs it with `run_parked`);
     /// `drain` runs that queue until it is empty (a microtask checkpoint).
+    /// `before_exit` and `exit` are Node.js's `process` events of a program's end: the loop
+    /// calls `before_exit` (then runs a microtask checkpoint) whenever it runs out of work,
+    /// and goes on if that queued more; else it calls `exit` and ends.
     pub trait External: Send + Sync {
         fn enqueue(&self, id: u64);
         fn drain(&self) -> Result<(), Error>;
+        fn before_exit(&self) -> Result<(), Error> {
+            Ok(())
+        }
+        fn exit(&self) -> Result<(), Error> {
+            Ok(())
+        }
     }
 
     /// Where a host operation leaves the job that completes it.
@@ -39003,10 +38874,33 @@ pub mod __tsr_async {
                 continue;
             }
             let Some(job) = next_timer(true) else {
+                // Out of work: Node.js's 'beforeExit', which may queue more, then 'exit'.
+                let Some(external) = with_loop(|state| state.external.clone()) else {
+                    break;
+                };
+                if let Err(error) = external.before_exit() {
+                    uncaught(&error);
+                }
+                run_microtasks();
+                if alive() {
+                    continue;
+                }
+                if let Err(error) = external.exit() {
+                    uncaught(&error);
+                }
                 break;
             };
             job();
         }
+    }
+
+    /// Whether the loop has work that keeps it running (Node.js's `uv_loop_alive`).
+    fn alive() -> bool {
+        with_loop(|state| {
+            !state.host.is_empty()
+                || !state.immediates.is_empty()
+                || state.timers.iter().any(|timer| !timer.background)
+        })
     }
 
     /// Runs a synchronous export (in a program that keeps packages as JavaScript): when no
