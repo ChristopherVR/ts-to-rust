@@ -11,7 +11,7 @@ import { readFileSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
 import ts from 'typescript';
 import { loadPackage } from './js-packages.mjs';
-import { buildModel } from './js-model.mjs';
+import { buildModel, jsFail } from './js-model.mjs';
 import { coverage, inferTypes } from './infer.mjs';
 import { emitPackage, mapPosition, virtualPath } from './js-emit.mjs';
 
@@ -102,6 +102,16 @@ function analyzePackage(pkg, errors, imported) {
     if (model.functions.has(symbol)) return { kind: 'function', decl: model.functions.get(symbol).decl };
     return undefined;
   };
+  // An export the program imports that cannot be lowered (a function value computed at load
+  // time) fails before inference, which it would not change.
+  if (!errors) {
+    const entry = model.modules.get(pkg.entry);
+    for (const exported of entry?.exports.values() ?? []) {
+      if (imported && !imported.has(exported.name)) continue;
+      const failure = exported.constant && model.variables.get(exported.constant.symbol)?.failure;
+      if (failure) jsFail(exported.node, failure);
+    }
+  }
   const declarations = pkg.types && program.getSourceFile(pkg.types);
   const types = inferTypes(model, { seeds: { declarations, exports: runtimeExports, packageName: pkg.name }, imported });
   return { model, types };

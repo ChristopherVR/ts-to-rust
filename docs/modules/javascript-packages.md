@@ -21,7 +21,7 @@ Nothing in the package is run or ported. The compiler loads the package entry (`
 - The target is Node.js, not a browser: an `exports` map's `node` branch is chosen over the default (fflate's `lib/node.cjs` rather than `lib/browser.cjs`), and a legacy `browser` field, which only bundlers apply, is ignored as Node ignores it. The declarations of the chosen branch (its `types` condition) seed inference.
 - A Node.js built-in module (`require('worker_threads')`, `node:` names included) is not compiled. At load time its exports object exists, with what the Node.js running the compiler has, so feature tests evaluate as on Node: a function member is truthy and `typeof` gives `'function'`, a missing member reads `undefined`. Calling a member or reading a non-function member at load time fails closed. A module variable that ends up holding a built-in (`Worker = require('worker_threads').Worker` inside a `try`) is fine as long as the program does not reach code using it; when it does, conversion fails with `Worker holds the Node.js built-in worker_threads.Worker, which compiled code does not provide`. So a package's synchronous API compiles while its worker-based API fails closed.
 
-Dynamic `require`, ESM packages and JSON modules fail closed. It then
+Dynamic `require`, ESM packages and JSON modules fail closed. An export the program imports whose value cannot be lowered (a function value assigned at load time, such as `exports.select = function () {...}`) fails right after the object model is read, before inference. It then
 
 The lane runs in four steps (`src/js-lane.mjs`), described below. Nothing in it is a hand-written port: the package's own source is the input.
 
