@@ -92,9 +92,10 @@ export function requireCalls(source) {
 // A package's manifest, found from `fromDirectory` as Node does (`node_modules` of each
 // ancestor directory), without leaving `projectRoot`: { folder, data }.
 function locatePackage(name, fromDirectory, projectRoot, describe) {
-  let directory = resolve(fromDirectory);
-  // Compare normalized paths: a project given with `/` separators on Windows is the same root.
-  if (projectRoot) projectRoot = resolve(projectRoot);
+  // Package files already use canonical paths. Normalize the search paths the
+  // same way so Windows short names and directory aliases share one boundary.
+  let directory = realpathSync.native(fromDirectory);
+  if (projectRoot) projectRoot = realpathSync.native(projectRoot);
   let manifest;
   for (;;) {
     const candidate = basename(directory) === 'node_modules' ? undefined : join(directory, 'node_modules', ...name.split('/'), 'package.json');
