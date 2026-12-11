@@ -904,27 +904,37 @@ pub mod __tsr_object {
 }
 
 /// JavaScript promises, async functions and the event loop, embedded in generated code that
-/// uses them (see the README, "Async functions and promises").
+/// uses them (see docs/language/async.md).
 ///
 /// One event loop per thread, driven by `run`: a microtask queue (promise reaction jobs and
-/// `queueMicrotask`), timers (`setTimeout`) on a virtual clock and host tasks (the completions of
-/// host operations such as `crypto.subtle.digest`, possibly from other threads). Promise jobs are queued and
-/// run exactly as ECMAScript specifies them, so the order of `await`, `.then` callbacks,
+/// `queueMicrotask`), timers (`setTimeout`, `setInterval`) on the wall clock, or on a virtual
+/// clock when the program was compiled with `--virtual-clock`, and host tasks (the completions
+/// of host operations such as `crypto.subtle.digest`, possibly from other threads). Promise
+/// jobs are queued and run exactly as ECMAScript specifies them, and timers are kept in
+/// Node.js's lists (lib/internal/timers.js), so the order of `await`, `.then` callbacks,
 /// `queueMicrotask` and timers is the one Node.js produces. Promises are `Send + Sync` handles
 /// (`Arc<Mutex<..>>`), like class instances.
 pub mod __tsr_async {
     #![allow(dead_code)]
 
     use super::__tsr_error::Error;
+    use ::core::cell::Cell;
     use ::core::future::Future;
     use ::core::pin::Pin;
+    use ::core::sync::atomic::{AtomicBool, Ordering};
     use ::core::task::{Context, Poll, Waker};
     use ::std::boxed::Box;
     use ::std::cell::RefCell;
     use ::std::collections::VecDeque;
+    use ::std::string::String;
     use ::std::sync::{Arc, Condvar, Mutex, MutexGuard};
     use ::std::task::Wake;
+    use ::std::time::{Duration, Instant};
     use ::std::vec::Vec;
+
+    /// Whether timers run on a virtual clock (`--virtual-clock`): when only timers are left,
+    /// the clock jumps to the next one instead of waiting for it.
+    const VIRTUAL_CLOCK: bool = false;
 
     /// A queued job: a promise reaction, a microtask or a timer callback.
     type Job = Box<dyn FnOnce() + Send>;
@@ -936,29 +946,51 @@ pub mod __tsr_async {
         fn unhandled(&self) -> Option<Error>;
     }
 
+    /// A `setTimeout` or `setInterval` timer in its list.
     struct Timer {
-        due: f64,
-        order: u64,
         /// The id `setTimeout` returned (`clearTimeout` removes the timer).
         id: u64,
+        /// The delay after its coercion to 1..2^31 - 1, before truncation (`_idleTimeout`).
+        timeout: f64,
+        /// The loop time it was set at (`_idleStart`).
+        start: f64,
         /// The timer does not keep the loop running (an unref'd timer in Node.js).
         background: bool,
         job: Job,
+    }
+
+    /// Node.js's `TimersList`: the timers of one whole-millisecond duration, in the order they
+    /// were set (so also in due order).
+    struct TimerList {
+        msecs: f64,
+        /// When the list's first timer is due.
+        expiry: f64,
+        /// Orders lists of the same expiry; renewed each time the list waits again.
+        id: u64,
+        /// Tells a list from a later one of the same duration.
+        instance: u64,
+        timers: VecDeque<Timer>,
     }
 
     #[derive(Default)]
     struct EventLoop {
         running: bool,
         microtasks: VecDeque<Job>,
-        timers: Vec<Timer>,
-        /// The virtual clock, in milliseconds.
-        now: f64,
-        order: u64,
+        /// The timer lists (Node.js's `timerListMap` and `timerListQueue`).
+        lists: Vec<TimerList>,
+        /// The last list id and list instance handed out.
+        list_id: u64,
+        list_instance: u64,
+        /// The loop's time origin (wall clock) and the virtual clock, in milliseconds.
+        origin: Option<Instant>,
+        virtual_now: f64,
         /// The last timer id handed out.
         last_id: u64,
         /// The intervals not cleared yet (one may be running).
         intervals: Vec<u64>,
         rejected: Vec<Arc<dyn Tracked>>,
+        /// Timer warnings, written on the next tick as Node.js's `process.emitWarning` does.
+        warnings: Vec<String>,
         /// Host operations in the order they started, each completed by a job that settles its
         /// promise (see `host_ready` and `host_thread`).
         host: VecDeque<Arc<HostSlot>>,
@@ -1000,6 +1032,36 @@ pub mod __tsr_async {
         fn fill(&self, job: Job) {
             *lock(&self.job) = Some(job);
             self.done.notify_all();
+        }
+
+        /// Waits until the operation has finished or `deadline` passes.
+        fn wait_until(&self, deadline: Instant) {
+            let mut job = lock(&self.job);
+            while job.is_none() {
+                let Some(left) = deadline.checked_duration_since(Instant::now()) else {
+                    return;
+                };
+                job = self
+                    .done
+                    .wait_timeout(job, left)
+                    .unwrap_or_else(::std::sync::PoisonError::into_inner)
+                    .0;
+            }
+        }
+
+        fn finished(&self) -> bool {
+            lock(&self.job).is_some()
+        }
+
+        /// Waits until the operation has finished.
+        fn take_wait(&self) {
+            let mut job = lock(&self.job);
+            while job.is_none() {
+                job = self
+                    .done
+                    .wait(job)
+                    .unwrap_or_else(::std::sync::PoisonError::into_inner);
+            }
         }
 
         /// Waits until the operation has finished, and takes its job.
@@ -1159,19 +1221,20 @@ pub mod __tsr_async {
         }
     }
 
-    /// A timer for another engine's callback: `job` runs after `delay` (already coerced as
-    /// Node.js does) virtual milliseconds; a `background` timer does not keep the loop
-    /// running. Returns its id (`clear_timer` removes it).
+    /// A timer for another engine's callback (an interop package's `setTimeout`): `job` runs
+    /// after `delay` milliseconds, coerced as Node.js does, in the same timer lists as the
+    /// program's timers; a `background` timer does not keep the loop running. Returns its id
+    /// (`clear_timer` removes it).
     pub fn set_host_timer(delay: f64, background: bool, job: Box<dyn FnOnce() + Send>) -> u64 {
         let id = next_id();
-        arm_timer(id, coerce_delay(delay), background, job);
+        arm(id, coerce_delay(delay), background, job);
         id
     }
 
     /// Makes a pending timer keep the loop running or not (`timeout.ref()`, `unref()`).
     pub fn set_timer_background(id: u64, background: bool) {
         with_loop(|state| {
-            for timer in &mut state.timers {
+            for timer in state.lists.iter_mut().flat_map(|list| list.timers.iter_mut()) {
                 if timer.id == id {
                     timer.background = background;
                 }
@@ -1179,9 +1242,24 @@ pub mod __tsr_async {
         });
     }
 
-    /// An uncaught exception from a microtask or timer callback ends the program, as in Node.js.
+    /// An uncaught exception from a microtask or timer callback, or an unhandled rejection,
+    /// ends the program as Node.js's default does: the error goes to stderr and the process
+    /// exits with code 1. Node.js prints the error's `stack` between the throw site and its
+    /// version; compiled code has no stack, so it prints the stack's first line, the error's
+    /// `name: message` (ending with CRLF on Windows, as Node.js's does). In a test build
+    /// (`cfg(test)`) it panics with that line instead, so a test harness reports it rather
+    /// than exiting.
     fn uncaught(error: &Error) -> ! {
-        ::std::panic!("Uncaught {error}")
+        #[cfg(test)]
+        ::std::panic!("{error}");
+        #[cfg(not(test))]
+        {
+            flush_warnings();
+            // Node.js ends the lines of a fatal error with CRLF on Windows.
+            let end = if ::core::cfg!(windows) { "\r\n" } else { "\n" };
+            ::std::eprint!("{error}{end}");
+            ::std::process::exit(1)
+        }
     }
 
     fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -1737,47 +1815,161 @@ pub mod __tsr_async {
         }));
     }
 
+    ::std::thread_local! {
+        /// The virtual clock is on for this thread's event loops (see `VIRTUAL_CLOCK`).
+        static VIRTUAL: Cell<bool> = const { Cell::new(VIRTUAL_CLOCK) };
+    }
+
+    /// Runs this thread's later event loops on the virtual clock (as `--virtual-clock` does
+    /// for a whole program), or on the wall clock.
+    pub fn use_virtual_clock(on: bool) {
+        VIRTUAL.with(|cell| cell.set(on));
+    }
+
+    fn virtual_clock() -> bool {
+        VIRTUAL.with(Cell::get)
+    }
+
     /// The virtual time all event loops have skipped, in milliseconds (see `skipped_time`).
     static SKIPPED: Mutex<f64> = Mutex::new(0.0);
 
     /// The milliseconds the virtual clock has jumped ahead over the program's lifetime, which
-    /// `performance.now()` adds to the real time that passed.
+    /// `performance.now()` and `Date.now()` add to the real time that passed (always 0 on the
+    /// wall clock).
     pub fn skipped_time() -> f64 {
         *lock(&SKIPPED)
     }
 
-    fn skip(delta: f64) {
-        *lock(&SKIPPED) += delta;
+    /// The loop's time in whole milliseconds, as libuv's `uv_now` after `uv_update_time`
+    /// (Node.js's `getLibuvNow`): the wall clock since the loop started, or the virtual clock.
+    fn loop_now(state: &EventLoop) -> f64 {
+        if virtual_clock() {
+            return state.virtual_now;
+        }
+        state
+            .origin
+            .map_or(0.0, |origin| origin.elapsed().as_millis() as f64)
     }
 
-    /// A timer delay: like Node.js, a delay that is not a number from 1 to 2^31 - 1
-    /// milliseconds is 1.
+    fn now() -> f64 {
+        with_loop(|state| loop_now(state))
+    }
+
+    /// `TIMEOUT_MAX` in Node.js: 2^31 - 1 milliseconds.
+    const TIMEOUT_MAX: f64 = 2_147_483_647.0;
+
+    static WARNED_NEGATIVE: AtomicBool = AtomicBool::new(false);
+    static WARNED_NAN: AtomicBool = AtomicBool::new(false);
+
+    /// A timer delay as Node.js's `Timeout` coerces it: a number that is not from 1 to
+    /// 2^31 - 1 milliseconds is 1, with the warning Node.js emits (a negative number and NaN
+    /// warn once per process, an overflow every time).
     fn coerce_delay(delay: f64) -> f64 {
-        if (1.0..=2_147_483_647.0).contains(&delay) {
-            delay
+        if (1.0..=TIMEOUT_MAX).contains(&delay) {
+            return delay;
+        }
+        let warning = if delay > TIMEOUT_MAX {
+            Some(("TimeoutOverflowWarning", "does not fit into a 32-bit signed integer."))
+        } else if delay < 0.0 && !WARNED_NEGATIVE.swap(true, Ordering::Relaxed) {
+            Some(("TimeoutNegativeWarning", "is a negative number."))
+        } else if delay.is_nan() && !WARNED_NAN.swap(true, Ordering::Relaxed) {
+            Some(("TimeoutNaNWarning", "is not a number."))
         } else {
-            1.0
+            None
+        };
+        if let Some((kind, text)) = warning {
+            let message = ::std::format!(
+                "{kind}: {} {text}\nTimeout duration was set to 1.",
+                number_text(delay)
+            );
+            with_loop(|state| state.warnings.push(message));
+        }
+        1.0
+    }
+
+    /// ECMAScript Number::toString of a delay, for a warning.
+    fn number_text(value: f64) -> String {
+        if value.is_nan() {
+            return "NaN".into();
+        }
+        if value == 0.0 {
+            return "0".into();
+        }
+        let sign = if value < 0.0 { "-" } else { "" };
+        if value.is_infinite() {
+            return ::std::format!("{sign}Infinity");
+        }
+        // Rust's shortest round-trip digits are the ones ECMAScript chooses.
+        let scientific = ::std::format!("{:e}", value.abs());
+        let (mantissa, exponent) = scientific.split_once('e').unwrap_or((&scientific, "0"));
+        let digits: String = mantissa.chars().filter(|c| *c != '.').collect();
+        let k = digits.len() as i32;
+        let n = exponent.parse::<i32>().unwrap_or(0) + 1;
+        let body = if k <= n && n <= 21 {
+            digits + &"0".repeat((n - k) as usize)
+        } else if 0 < n && n <= 21 {
+            ::std::format!("{}.{}", &digits[..n as usize], &digits[n as usize..])
+        } else if -6 < n && n <= 0 {
+            ::std::format!("0.{}{digits}", "0".repeat((-n) as usize))
+        } else {
+            let e = n - 1;
+            let e_sign = if e < 0 { '-' } else { '+' };
+            let fraction = if k == 1 { String::new() } else { ::std::format!(".{}", &digits[1..]) };
+            ::std::format!("{}{fraction}e{e_sign}{}", &digits[..1], e.abs())
+        };
+        ::std::format!("{sign}{body}")
+    }
+
+    /// Writes the pending timer warnings to stderr as `(program:pid) Kind: message` (Node.js
+    /// writes `(node:pid)` and, after the first, a hint about its `--trace-warnings` flag).
+    fn flush_warnings() {
+        let warnings = with_loop(|state| ::core::mem::take(&mut state.warnings));
+        if warnings.is_empty() {
+            return;
+        }
+        let program = ::std::env::current_exe()
+            .ok()
+            .and_then(|path| path.file_stem().map(|stem| stem.to_string_lossy().into_owned()))
+            .unwrap_or_else(|| "program".into());
+        let pid = ::std::process::id();
+        for warning in warnings {
+            ::std::eprintln!("({program}:{pid}) {warning}");
         }
     }
 
-    /// Adds a timer running `job` after `delay` virtual milliseconds.
-    fn arm(id: u64, delay: f64, job: Job) {
-        arm_timer(id, delay, false, job);
-    }
-
-    fn arm_timer(id: u64, delay: f64, background: bool, job: Job) {
+    /// Node.js's `insert`: appends a timer to the list of its whole-millisecond duration,
+    /// making the list if there is none.
+    fn insert(id: u64, timeout: f64, start: f64, background: bool, job: Job) {
         with_loop(|state| {
             assert!(state.running, "a timer was set outside __tsr_async::run");
-            let order = state.order;
-            state.order += 1;
-            state.timers.push(Timer {
-                due: state.now + delay,
-                order,
+            let msecs = timeout.trunc();
+            let timer = Timer {
                 id,
+                timeout,
+                start,
                 background,
                 job,
+            };
+            if let Some(list) = state.lists.iter_mut().find(|list| list.msecs == msecs) {
+                list.timers.push_back(timer);
+                return;
+            }
+            state.list_id += 1;
+            state.list_instance += 1;
+            state.lists.push(TimerList {
+                msecs,
+                expiry: start + msecs,
+                id: state.list_id,
+                instance: state.list_instance,
+                timers: VecDeque::from([timer]),
             });
         });
+    }
+
+    /// Sets a timer running `job` after `delay` (coerced) milliseconds from now.
+    fn arm(id: u64, delay: f64, background: bool, job: Job) {
+        let start = now();
+        insert(id, delay, start, background, job);
     }
 
     fn next_id() -> u64 {
@@ -1787,7 +1979,7 @@ pub mod __tsr_async {
         })
     }
 
-    /// `setTimeout(callback, delay)`: a timer on the virtual clock; returns its id.
+    /// `setTimeout(callback, delay)`: returns the timer's id.
     pub fn set_timeout(
         delay: f64,
         callback: impl FnOnce() -> Result<(), Error> + Send + 'static,
@@ -1796,6 +1988,7 @@ pub mod __tsr_async {
         arm(
             id,
             coerce_delay(delay),
+            false,
             Box::new(move || {
                 if let Err(error) = callback() {
                     uncaught(&error);
@@ -1812,7 +2005,7 @@ pub mod __tsr_async {
         callback: impl FnOnce() -> Result<(), Error> + Send + 'static,
     ) {
         let id = next_id();
-        arm_timer(
+        arm(
             id,
             coerce_delay(delay),
             true,
@@ -1825,42 +2018,53 @@ pub mod __tsr_async {
     }
 
     /// `setInterval(callback, delay)`: a timer that runs a copy of `callback` every `delay`
-    /// virtual milliseconds until it is cleared; returns its id. As in Node.js, the next run is
-    /// scheduled after the callback returns, unless the callback cleared the interval.
+    /// milliseconds until it is cleared; returns its id. As in Node.js, the next run is
+    /// counted from the loop time before the callback ran and scheduled after it returns,
+    /// unless the callback cleared the interval.
     pub fn set_interval<F>(delay: f64, callback: F) -> f64
     where
         F: FnOnce() -> Result<(), Error> + Clone + Send + 'static,
     {
         let id = next_id();
         with_loop(|state| state.intervals.push(id));
-        repeat(id, coerce_delay(delay), callback);
+        let delay = coerce_delay(delay);
+        insert(id, delay, now(), false, repeat(id, delay, callback));
         id as f64
     }
 
-    fn repeat<F>(id: u64, delay: f64, callback: F)
+    fn repeat<F>(id: u64, delay: f64, callback: F) -> Job
     where
         F: FnOnce() -> Result<(), Error> + Clone + Send + 'static,
     {
-        arm(
-            id,
-            delay,
-            Box::new(move || {
-                if let Err(error) = callback.clone()() {
-                    uncaught(&error);
-                }
-                if with_loop(|state| state.intervals.contains(&id)) {
-                    repeat(id, delay, callback);
-                }
-            }),
-        );
+        Box::new(move || {
+            let start = now();
+            if let Err(error) = callback.clone()() {
+                uncaught(&error);
+            }
+            if with_loop(|state| state.intervals.contains(&id)) {
+                insert(id, delay, start, false, repeat(id, delay, callback));
+            }
+        })
     }
 
-    /// `clearTimeout(id)` and `clearInterval(id)` (which clear either kind): removes the timer;
-    /// an id of no pending timer does nothing.
+    /// `clearTimeout(id)` and `clearInterval(id)` (which clear either kind): removes the timer,
+    /// and its list once empty (Node.js's `unenroll`, which finds the list by the timer's
+    /// untruncated delay, so a list of a fractional delay stays until it is due); an id of no
+    /// pending timer does nothing.
     pub fn clear_timer(id: f64) {
         with_loop(|state| {
-            state.timers.retain(|timer| timer.id as f64 != id);
             state.intervals.retain(|&interval| interval as f64 != id);
+            let found = state.lists.iter_mut().enumerate().find_map(|(index, list)| {
+                let position = list.timers.iter().position(|timer| timer.id as f64 == id)?;
+                let timer = list.timers.remove(position)?;
+                Some((index, timer.timeout))
+            });
+            if let Some((index, timeout)) = found
+                && state.lists[index].timers.is_empty()
+                && timeout.fract() == 0.0
+            {
+                state.lists.remove(index);
+            }
         });
     }
 
@@ -1974,9 +2178,13 @@ pub mod __tsr_async {
         with_loop(|state| state.microtasks.pop_front())
     }
 
-    /// Runs every queued microtask, then ends the program if a promise rejected meanwhile is
+    /// Node.js's `processTicksAndRejections`: writes pending warnings (its next-tick queue),
+    /// runs every queued microtask, then ends the program if a promise rejected meanwhile is
     /// still unhandled (Node.js's default `--unhandled-rejections=throw`).
+    /// With a shared job queue attached, that queue (another engine's next ticks and jobs) is
+    /// drained too, until both are empty.
     fn run_microtasks() {
+        flush_warnings();
         loop {
             while let Some(job) = next_microtask() {
                 job();
@@ -1994,39 +2202,127 @@ pub mod __tsr_async {
         let rejected = with_loop(|state| ::core::mem::take(&mut state.rejected));
         for promise in rejected {
             if let Some(error) = promise.unhandled() {
-                ::std::panic!("Uncaught (in promise) {error}");
+                uncaught(&error);
             }
         }
     }
 
-    /// The next timer to run, advancing the virtual clock to its due time. With `advance`
-    /// false, only a timer already due runs (host operations finish before the clock moves).
-    fn next_timer(advance: bool) -> Option<Job> {
-        with_loop(|state| {
-            let index = (0..state.timers.len()).min_by(|&a, &b| {
-                let (a, b) = (&state.timers[a], &state.timers[b]);
-                a.due.total_cmp(&b.due).then(a.order.cmp(&b.order))
-            })?;
-            if !advance && state.timers[index].due > state.now {
-                return None;
-            }
-            // Only timers that keep the loop running move the clock.
-            if advance && state.timers.iter().all(|timer| timer.background) {
-                return None;
-            }
-            let timer = state.timers.swap_remove(index);
-            if timer.due > state.now {
-                skip(timer.due - state.now);
-                state.now = timer.due;
-            }
-            Some(timer.job)
+    /// The list due first: the least expiry, then the least list id.
+    fn first_list(state: &EventLoop) -> Option<usize> {
+        (0..state.lists.len()).min_by(|&a, &b| {
+            let (a, b) = (&state.lists[a], &state.lists[b]);
+            a.expiry.total_cmp(&b.expiry).then(a.id.cmp(&b.id))
         })
+    }
+
+    /// When the next list is due, if any.
+    fn next_expiry() -> Option<f64> {
+        with_loop(|state| first_list(state).map(|index| state.lists[index].expiry))
+    }
+
+    /// Node.js's `processTimers(now)`: runs the lists due at `now`, in expiry order, with the
+    /// microtasks between them.
+    fn process_timers(now: f64) {
+        let mut ran_list = false;
+        loop {
+            let due = with_loop(|state| {
+                let index = first_list(state)?;
+                let list = &state.lists[index];
+                (list.expiry <= now).then_some((list.instance, list.msecs))
+            });
+            let Some((instance, msecs)) = due else {
+                return;
+            };
+            if ran_list {
+                run_microtasks();
+            } else {
+                ran_list = true;
+            }
+            list_on_timeout(instance, msecs, now);
+        }
+    }
+
+    enum Next {
+        Run(Job),
+        Wait,
+        Done,
+    }
+
+    /// Node.js's `listOnTimeout(list, now)`: runs the list's timers that are due at `now`, in
+    /// the order they were set, with the microtasks between them; a list with later timers
+    /// waits again (with a new id), an empty one goes.
+    fn list_on_timeout(instance: u64, msecs: f64, now: f64) {
+        let mut ran_timer = false;
+        loop {
+            let next = with_loop(|state| {
+                let Some(index) = state.lists.iter().position(|list| list.instance == instance)
+                else {
+                    return Next::Done;
+                };
+                let Some(timer) = state.lists[index].timers.front() else {
+                    state.lists.remove(index);
+                    return Next::Done;
+                };
+                let start = timer.start;
+                if now - start < msecs {
+                    state.list_id += 1;
+                    let list = &mut state.lists[index];
+                    list.expiry = (start + msecs).max(now + 1.0);
+                    list.id = state.list_id;
+                    return Next::Wait;
+                }
+                let timer = state.lists[index].timers.pop_front().expect("a due timer");
+                Next::Run(timer.job)
+            });
+            let Next::Run(job) = next else {
+                return;
+            };
+            if ran_timer {
+                run_microtasks();
+            } else {
+                ran_timer = true;
+            }
+            job();
+        }
     }
 
     /// The job completing the oldest host operation, once it has finished.
     fn next_host_task() -> Option<Job> {
         let slot = with_loop(|state| state.host.pop_front())?;
         Some(slot.take())
+    }
+
+    /// The oldest host operation that has not completed yet.
+    fn oldest_host() -> Option<Arc<HostSlot>> {
+        with_loop(|state| state.host.front().cloned())
+    }
+
+    /// Whether a timer that keeps the loop running is left (Node.js's timer reference count).
+    fn refed_timers() -> bool {
+        with_loop(|state| {
+            state
+                .lists
+                .iter()
+                .any(|list| list.timers.iter().any(|timer| !timer.background))
+        })
+    }
+
+    /// Node.js's check phase: runs the immediates set so far, in order, with the microtasks
+    /// after each. Returns whether any ran.
+    fn run_immediates() -> bool {
+        let immediates: Vec<u64> =
+            with_loop(|state| state.immediates.iter().map(|(id, _)| *id).collect());
+        for &id in &immediates {
+            let job = with_loop(|state| {
+                let index = state.immediates.iter().position(|(other, _)| *other == id)?;
+                state.immediates.remove(index).map(|(_, job)| job)
+            });
+            if let Some(job) = job {
+                job();
+                run_microtasks();
+            }
+        }
+        !immediates.is_empty()
     }
 
     struct Running;
@@ -2043,39 +2339,43 @@ pub mod __tsr_async {
             assert!(!state.running, "__tsr_async::run cannot be nested");
             *state = EventLoop {
                 running: true,
+                origin: Some(Instant::now()),
                 ..EventLoop::default()
             };
         });
     }
 
-    /// Runs every microtask, timer, host task and immediate until none is left.
+    /// Runs every microtask, timer, host task and immediate until nothing that keeps the loop
+    /// running is left.
+    ///
+    /// Each turn runs the timers due (Node.js's timers phase), then the host tasks whose
+    /// operations have finished, in the order they started (its poll phase), then the
+    /// immediates (its check phase, after which the turn starts again), then waits for the
+    /// next timer or host completion: on the wall clock it sleeps, on the virtual clock it
+    /// waits only for host operations and then moves the clock to the next timer. Out of
+    /// work, an attached engine gets Node.js's 'beforeExit' (which may queue more) and 'exit'.
     fn drive() {
+        run_microtasks();
         loop {
-            run_microtasks();
-            // Timers already due run first (Node.js's timers phase), then host tasks in the
-            // order their operations started (its poll phase); only then does the clock move.
-            if let Some(job) = next_timer(false).or_else(next_host_task) {
-                job();
-                continue;
+            // Timers phase.
+            let now = now();
+            if next_expiry().is_some_and(|expiry| expiry <= now) {
+                process_timers(now);
+                run_microtasks();
             }
-            // Node.js's check phase: the immediates set so far, each followed by the
-            // microtasks it queued.
-            let immediates: Vec<u64> =
-                with_loop(|state| state.immediates.iter().map(|(id, _)| *id).collect());
-            if !immediates.is_empty() {
-                for id in immediates {
-                    let job = with_loop(|state| {
-                        let index = state.immediates.iter().position(|(other, _)| *other == id)?;
-                        state.immediates.remove(index).map(|(_, job)| job)
-                    });
-                    if let Some(job) = job {
-                        job();
-                        run_microtasks();
-                    }
+            // Poll phase: host operations that have finished, in the order they started.
+            while oldest_host().is_some_and(|slot| slot.finished()) {
+                if let Some(job) = next_host_task() {
+                    job();
+                    run_microtasks();
                 }
+            }
+            // Check phase: the immediates set so far, each followed by the microtasks it
+            // queued; then the loop goes round again without waiting.
+            if run_immediates() {
                 continue;
             }
-            let Some(job) = next_timer(true) else {
+            if !alive() {
                 // Out of work: Node.js's 'beforeExit', which may queue more, then 'exit'.
                 let Some(external) = with_loop(|state| state.external.clone()) else {
                     break;
@@ -2091,18 +2391,44 @@ pub mod __tsr_async {
                     uncaught(&error);
                 }
                 break;
-            };
-            job();
+            }
+            // Wait for the next timer or host completion.
+            let host = oldest_host();
+            let expiry = next_expiry();
+            if virtual_clock() {
+                if let Some(slot) = host {
+                    slot.take_wait();
+                } else if let Some(expiry) = expiry {
+                    with_loop(|state| {
+                        if expiry > state.virtual_now {
+                            *lock(&SKIPPED) += expiry - state.virtual_now;
+                            state.virtual_now = expiry;
+                        }
+                    });
+                }
+                continue;
+            }
+            let deadline = expiry.map(|expiry| {
+                let origin = with_loop(|state| state.origin).unwrap_or_else(Instant::now);
+                origin + Duration::from_millis(expiry.max(0.0) as u64)
+            });
+            match (host, deadline) {
+                (Some(slot), Some(deadline)) => slot.wait_until(deadline),
+                (Some(slot), None) => slot.take_wait(),
+                (None, Some(deadline)) => {
+                    if let Some(left) = deadline.checked_duration_since(Instant::now()) {
+                        ::std::thread::sleep(left);
+                    }
+                }
+                (None, None) => {}
+            }
         }
     }
 
-    /// Whether the loop has work that keeps it running (Node.js's `uv_loop_alive`).
+    /// Whether the loop has work that keeps it running (Node.js's `uv_loop_alive`): a host
+    /// operation, an immediate or a timer that is not unref'd.
     fn alive() -> bool {
-        with_loop(|state| {
-            !state.host.is_empty()
-                || !state.immediates.is_empty()
-                || state.timers.iter().any(|timer| !timer.background)
-        })
+        with_loop(|state| !state.host.is_empty() || !state.immediates.is_empty()) || refed_timers()
     }
 
     /// Runs a synchronous export (in a program that keeps packages as JavaScript): when no
@@ -2125,14 +2451,15 @@ pub mod __tsr_async {
     }
 
     /// Runs a program to completion: `start` (which calls an async function), then every
-    /// microtask and timer until none is left, as Node.js does before it exits. Returns how
-    /// the promise `start` made settled; a rejection is the host's to handle.
+    /// microtask, timer, host task and immediate (see `drive`), as Node.js does before it
+    /// exits. Returns how the promise `start` made settled; a rejection is the host's to
+    /// handle.
     ///
     /// # Panics
     ///
-    /// When called while a run is in progress on this thread, on an unhandled rejection or
-    /// an uncaught exception in a callback (as Node.js exits with them), and when the promise
-    /// never settles.
+    /// When called while a run is in progress on this thread, and when the promise never
+    /// settles. An unhandled rejection or an uncaught exception in a callback ends the
+    /// process (see `uncaught`).
     pub fn run<T: Clone + Send + 'static>(start: impl FnOnce() -> Promise<T>) -> Result<T, Error> {
         begin();
         let _running = Running;

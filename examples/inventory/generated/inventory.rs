@@ -1410,16 +1410,20 @@ pub mod __tsr_date {
         (year, month - 1, day)
     }
 
-    /// `Date.now()`: milliseconds since the epoch by the host clock.
+    /// `Date.now()`: milliseconds since the epoch by the host clock (plus the time timers
+    /// skipped, for a program compiled with `--virtual-clock`).
     pub fn now() -> f64 {
+        let skipped = 0.0;
         let now = ::std::time::SystemTime::now();
-        match now.duration_since(::std::time::UNIX_EPOCH) {
-            Ok(since) => since.as_millis() as f64,
-            Err(before) => {
-                let before = before.duration();
-                -(before.as_millis() as f64) - f64::from(before.subsec_nanos() % 1_000_000 != 0)
+        skipped
+            + match now.duration_since(::std::time::UNIX_EPOCH) {
+                Ok(since) => since.as_millis() as f64,
+                Err(before) => {
+                    let before = before.duration();
+                    -(before.as_millis() as f64)
+                        - f64::from(before.subsec_nanos() % 1_000_000 != 0)
+                }
             }
-        }
     }
 
     /// `Date.UTC(year, month = 0, date = 1, hours = 0, minutes = 0, seconds = 0, ms = 0)`;
