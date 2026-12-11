@@ -23,6 +23,8 @@ interface NodeProcess {
   getBuiltinModule(id: 'node:path/win32' | 'path/win32'): typeof import('node:path').win32;
   getBuiltinModule(id: 'node:url' | 'url'): typeof import('node:url');
   getBuiltinModule(id: string): unknown;
+  /** Runs the callback when the current job ends, before promise jobs (see docs/language/async.md). */
+  nextTick(callback: () => void): void;
 }
 declare var process: NodeProcess;
 

@@ -8,7 +8,7 @@ Async functions, async methods and async arrows passed as callbacks compile to R
 
 ## Event loop
 
-A thread-local loop with a microtask queue (promise jobs, `queueMicrotask`), a timer queue (`setTimeout`, `setInterval`) and a queue of [host tasks](#host-tasks) (completions of host operations such as `crypto.subtle.digest`). It runs every microtask before the next timer or host task, as Node.js does.
+A thread-local loop with a microtask queue (promise jobs, `queueMicrotask`), a timer queue (`setTimeout`, `setInterval`) and a queue of [host tasks](#host-tasks) (completions of host operations such as `crypto.subtle.digest`). It runs every microtask before the next timer or host task, as Node.js does; `process.nextTick` callbacks run before the microtasks.
 
 ## Promises
 
@@ -67,6 +67,7 @@ A panic in async code (a failed non-null assertion and the like) also ends the p
 - `new Promise((resolve, reject) => ..)`: the executor runs at once; a throw in it rejects. `resolve` and `reject` are called, or `resolve` is passed as the callback of `setTimeout` or `queueMicrotask` (`new Promise<void>(resolve => setTimeout(resolve, ms))`). JavaScript then calls it without an argument, so this needs a `Promise<void>`; `reject` passed that way (a rejection with `undefined`) fails at conversion. `await new Promise(resolve => setTimeout(resolve, ms));` as a statement, which the checker types `Promise<unknown>`, is a `Promise<void>` when the executor never passes `resolve` a value.
 - `Promise.resolve`/`Promise.reject`, `.then`/`.catch`/`.finally`.
 - `Promise.all` (over arrays, `map` results and tuples of different types), `Promise.race`, `Promise.any` (rejecting with `AggregateError: All promises were rejected`, an `Error` by `instanceof`; its `errors` list is not readable). Each subscribes to its inputs in order and settles in the same job as in Node, empty inputs included (`Promise.all([])` fulfills, `Promise.any([])` rejects, `Promise.race([])` stays pending); test/promise-combinators.test.mjs checks the interleaving with `then` chains and microtasks.
+- `process.nextTick(callback)` as a statement, with one callback (extra arguments fail): Node.js's next-tick queue. When a job ends (the program's start, a timer callback, a host task), queued ticks run first, then every microtask, and again while those queued more ticks (Node.js's `processTicksAndRejections`). This is Node.js's order for a program run as CommonJS: in an ES module's top-level code, Node.js runs the module's promise jobs before its ticks.
 - `queueMicrotask(callback)` as a statement; `setTimeout(callback, delay)`, `setInterval(callback, delay)` and `setImmediate(callback)`, which return the timer's id, and `clearTimeout`/`clearInterval`/`clearImmediate` (see [Timers](host-apis.md#timers-and-performance-now)).
 - `await import('./module.js')` of a literal specifier, settling after as many jobs as in Node 24 ([Dynamic import()](../modules/resolution.md#dynamic-import)).
 

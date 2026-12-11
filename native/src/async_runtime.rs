@@ -79,6 +79,8 @@ pub mod __tsr_async {
         /// The loop's time origin (wall clock) and the virtual clock, in milliseconds.
         origin: Option<Instant>,
         virtual_now: f64,
+        /// `process.nextTick` callbacks, which run before the microtask queue.
+        ticks: VecDeque<Job>,
         /// The last timer id handed out.
         last_id: u64,
         /// The intervals not cleared yet (one may be running).
@@ -925,6 +927,17 @@ pub mod __tsr_async {
         VIRTUAL.with(Cell::get)
     }
 
+    /// `process.nextTick(callback)`: runs once the current job ends, before any microtask.
+    pub fn next_tick(callback: impl FnOnce() -> Result<(), Error> + Send + 'static) {
+        with_loop(|state| {
+            state.ticks.push_back(Box::new(move || {
+                if let Err(error) = callback() {
+                    uncaught(&error);
+                }
+            }));
+        });
+    }
+
     /// The virtual time all event loops have skipped, in milliseconds (see `skipped_time`).
     static SKIPPED: Mutex<f64> = Mutex::new(0.0);
 
@@ -1273,14 +1286,18 @@ pub mod __tsr_async {
         with_loop(|state| state.microtasks.pop_front())
     }
 
-    /// Node.js's `processTicksAndRejections`: writes pending warnings (its next-tick queue),
-    /// runs every queued microtask, then ends the program if a promise rejected meanwhile is
-    /// still unhandled (Node.js's default `--unhandled-rejections=throw`).
+    /// Node.js's `processTicksAndRejections`: writes pending warnings and runs the queued
+    /// `process.nextTick` callbacks (its next-tick queue), then every queued microtask, and
+    /// again while those queued more ticks; then ends the program if a promise rejected
+    /// meanwhile is still unhandled (Node.js's default `--unhandled-rejections=throw`).
     /// With a shared job queue attached, that queue (another engine's next ticks and jobs) is
-    /// drained too, until both are empty.
+    /// drained too, until all are empty.
     fn run_microtasks() {
-        flush_warnings();
         loop {
+            flush_warnings();
+            while let Some(job) = with_loop(|state| state.ticks.pop_front()) {
+                job();
+            }
             while let Some(job) = next_microtask() {
                 job();
             }
@@ -1290,7 +1307,7 @@ pub mod __tsr_async {
             {
                 uncaught(&error);
             }
-            if with_loop(|state| state.microtasks.is_empty()) {
+            if with_loop(|state| state.microtasks.is_empty() && state.ticks.is_empty()) {
                 break;
             }
         }

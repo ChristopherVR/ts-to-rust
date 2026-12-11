@@ -554,6 +554,12 @@ export function createPromiseLowering(ctx) {
     return Boolean(declarations?.length) && declarations.every(decl => isNodeDeclarationFile(decl.getSourceFile()));
   }
 
+  // `process.nextTick` of Node.js's `process` (from @types/node or the compiler's declarations).
+  function isNextTick(node) {
+    return ts.isPropertyAccessExpression(node) && node.name.text === 'nextTick' && ts.isIdentifier(node.expression)
+      && node.expression.text === 'process' && scheduler(node.expression);
+  }
+
   function isGlobalCall(node, name) {
     return ts.isCallExpression(node) && ts.isIdentifier(node.expression) && node.expression.text === name
       && scheduler(node.expression);
@@ -589,10 +595,7 @@ export function createPromiseLowering(ctx) {
       if (HOST_GLOBALS.has(head.text)) fail(head, `${head.text} is not provided by the host platform layer yet`);
       fail(head, `${head.text} is unsupported`);
     }
-    if (ts.isPropertyAccessExpression(node) && node.name.text === 'nextTick' && ts.isIdentifier(node.expression)
-        && node.expression.text === 'process') {
-      fail(node, 'process.nextTick is unsupported');
-    }
+    if (isNextTick(node)) fail(node, 'process.nextTick can only be called as a statement, with one callback');
     if (ts.isNewExpression(node) && isPromiseGlobal(node.expression)) return newPromise(node, locals);
     if (!ts.isCallExpression(node)) return undefined;
     const callee = node.expression;
@@ -630,6 +633,13 @@ export function createPromiseLowering(ctx) {
     if (isGlobalCall(node, 'queueMicrotask') || isGlobalCall(node, 'setTimeout') || isGlobalCall(node, 'setInterval')
         || isGlobalCall(node, 'setImmediate')) {
       return [{ kind: 'expr', value: scheduling(node, locals) }];
+    }
+    // `process.nextTick(callback)`: Node.js runs it when the current job ends, before promise
+    // jobs. Extra arguments for the callback are not supported.
+    if (ts.isCallExpression(node) && isNextTick(node.expression)) {
+      if (node.arguments.length !== 1) fail(node, 'process.nextTick takes one callback here (pass extra values through a closure)');
+      return [{ kind: 'expr', value: { kind: 'queuemicrotask', tick: true,
+        callback: detached(node.arguments[0], locals, [], 'void', 'a process.nextTick callback') } }];
     }
     if (ts.isAwaitExpression(node) || ts.isCallExpression(node) || ts.isNewExpression(node)) {
       const value = expression(node, locals);

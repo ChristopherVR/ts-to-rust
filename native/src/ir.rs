@@ -1538,9 +1538,11 @@ pub(crate) enum Expr {
         result: Scalar,
         body: Vec<Stmt>,
     },
-    /// `queueMicrotask(callback)`.
+    /// `queueMicrotask(callback)`, or with `tick` `process.nextTick(callback)`.
     QueueMicrotask {
         callback: Box<Expr>,
+        #[serde(default)]
+        tick: bool,
     },
     /// `setTimeout(callback, delay)`, or with `repeat` `setInterval(callback, delay)`: the
     /// timer's id.

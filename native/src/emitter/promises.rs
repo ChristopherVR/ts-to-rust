@@ -420,12 +420,14 @@ impl Emitter<'_> {
             }
             Expr::PromiseAllTuple { ty, items } => (*ty, self.all_tuple(*ty, items, scope)?),
             Expr::Detached { .. } => return invalid("a callback outside a promise operation"),
-            Expr::QueueMicrotask { callback } => {
+            Expr::QueueMicrotask { callback, tick } => {
                 let callback = self.detached(callback, scope, &[], Scalar::Void)?;
-                (
-                    Scalar::Void,
-                    format!("{ASYNC}::queue_microtask({callback})"),
-                )
+                let name = if *tick {
+                    "next_tick"
+                } else {
+                    "queue_microtask"
+                };
+                (Scalar::Void, format!("{ASYNC}::{name}({callback})"))
             }
             Expr::SetTimeout {
                 callback,

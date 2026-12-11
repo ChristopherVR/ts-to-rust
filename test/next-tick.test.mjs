@@ -1,0 +1,94 @@
+// process.nextTick: its callbacks run when the current job ends, before promise jobs, and again
+// whenever promise jobs queue more (Node.js's processTicksAndRejections).
+import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { test } from 'node:test';
+import { build } from 'esbuild';
+
+const cli = fileURLToPath(new URL('../bin/ts-to-rust.mjs', import.meta.url));
+
+function workspace(t) {
+  const root = mkdtempSync(join(tmpdir(), 'ts-rust-tick-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  writeFileSync(join(root, 'tsconfig.json'), JSON.stringify({ compilerOptions: { strict: true, target: 'ES2022', module: 'ESNext',
+    moduleResolution: 'Bundler' }, include: ['*.ts'] }));
+  const run = (command, args) => spawnSync(command, args, { cwd: root, encoding: 'utf8', timeout: 120_000, windowsHide: true });
+  const compile = () => {
+    const emitter = process.env.TS_TO_RUST_TEST_EMITTER;
+    return run(process.execPath, [cli, '--project', 'tsconfig.json', '--input', 'entry.ts', '--output', 'generated.rs',
+      ...(emitter ? ['--emitter', emitter] : [])]);
+  };
+  return { root, run, compile };
+}
+
+const SOURCE = `
+class Log {
+  text = '';
+  put(entry: string): void { this.text += entry + ' '; }
+}
+export async function ticks(): Promise<string> {
+  const log = new Log();
+  Promise.resolve().then(() => {
+    log.put('p1');
+    process.nextTick(() => log.put('tick-in-p1'));
+    Promise.resolve().then(() => log.put('p2'));
+  });
+  process.nextTick(() => {
+    log.put('tick1');
+    process.nextTick(() => log.put('tick-nested'));
+    Promise.resolve().then(() => log.put('p-in-tick'));
+  });
+  queueMicrotask(() => log.put('micro'));
+  process.nextTick(() => log.put('tick2'));
+  setTimeout(() => {
+    log.put('t1');
+    Promise.resolve().then(() => log.put('p-in-t1'));
+    process.nextTick(() => log.put('tick-in-t1'));
+  }, 0);
+  setTimeout(() => log.put('t2'), 0);
+  log.put('sync');
+  await new Promise<void>(resolve => setTimeout(resolve, 5));
+  log.put('resumed');
+  process.nextTick(() => log.put('tick-after-await'));
+  await 0;
+  log.put('end');
+  return log.text;
+}
+`;
+
+test('process.nextTick callbacks run before promise jobs, as in Node', async t => {
+  const { root, run, compile } = workspace(t);
+  writeFileSync(join(root, 'entry.ts'), SOURCE);
+  await build({ absWorkingDir: root, entryPoints: ['entry.ts'], outfile: 'bundle.cjs', bundle: true, platform: 'node', format: 'cjs', logLevel: 'silent' });
+  // Called from the top level of a CommonJS main module, as compiled code's event loop starts it.
+  writeFileSync(join(root, 'main.cjs'), "require('./bundle.cjs').ticks().then(text => console.log(text.trim()));\n");
+  const node = run(process.execPath, ['main.cjs']);
+  assert.equal(node.status, 0, node.stderr);
+  const expected = node.stdout.trim();
+  const compiled = compile();
+  assert.equal(compiled.status, 0, compiled.stderr);
+  writeFileSync(join(root, 'main.rs'), '#[allow(dead_code)]\nmod generated;\n'
+    + 'fn main() { println!("{}", String::from_utf16(&generated::ticks().unwrap()).unwrap().trim()); }\n');
+  const executable = join(root, process.platform === 'win32' ? 'main.exe' : 'main');
+  const built = run('clippy-driver', ['--edition=2024', '-Dwarnings', 'main.rs', '-o', executable]);
+  assert.equal(built.status, 0, built.stderr);
+  assert.equal(run(executable, []).stdout.trim(), expected);
+  assert.match(expected, /^sync tick1 tick2 tick-nested p1 micro p-in-tick p2 tick-in-p1 /u);
+});
+
+test('process.nextTick outside its supported form fails closed', t => {
+  const { root, compile } = workspace(t);
+  for (const [source, message] of [
+    ['export function f(): void { process.nextTick((a: number) => { void a; }, 1); }', /TS2554: Expected 1 arguments, but got 2/u],
+    ['export function f(): void { const g = process.nextTick; void g; }', /process\.nextTick can only be called as a statement/u],
+  ]) {
+    writeFileSync(join(root, 'entry.ts'), source);
+    const result = compile();
+    assert.notEqual(result.status, 0, source);
+    assert.match(result.stderr, message, source);
+  }
+});
