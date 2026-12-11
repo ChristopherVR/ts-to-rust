@@ -492,9 +492,11 @@ export function analyzeSource(source, program, project, { allowPackages = [], co
     const key = union.aliasSymbol ?? union;
     if (recordsByType.has(key)) return recordsByType.get(key);
     recordsByType.set(key, undefined);
+    // A property every member has with a literal type: a string, number or boolean (`ok: true`).
     const discriminant = checker.getPropertiesOfType(members[0]).find(property => members.every(member => {
       const own = checker.getPropertyOfType(member, property.name);
-      return own && checker.getTypeOfSymbol(own).flags & ts.TypeFlags.StringLiteral;
+      return own && checker.getTypeOfSymbol(own).flags & (ts.TypeFlags.StringLiteral | ts.TypeFlags.NumberLiteral
+        | ts.TypeFlags.BooleanLiteral) && !(own.flags & ts.SymbolFlags.Optional);
     }));
     if (!discriminant) return undefined;
     const fields = new Map();
