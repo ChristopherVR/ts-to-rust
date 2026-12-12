@@ -304,6 +304,83 @@ test('absent browser globals throw at the first read and respect typeof and shad
   ['--compile-package', 'browser']);
 });
 
+test('compiled packages retain installed Node declarations after replacing their public types', async t => {
+  await matchesNode(t, [{
+    '@types/node': {
+      'package.json': JSON.stringify({ name: '@types/node', types: 'index.d.ts' }),
+      'index.d.ts': `
+        interface Buffer extends Uint8Array { toString(encoding?: string): string; }
+        declare const Buffer: { from(text: string): Buffer; };
+      `,
+    },
+    encode: {
+      'package.json': JSON.stringify({ name: 'encode', main: 'index.js', types: 'index.d.ts' }),
+      'index.d.ts': '/// <reference types="node" />\nexport function encode(text: string): Buffer;',
+      'index.js': 'function encode(text) { return Buffer.from(text); } exports.encode = encode;',
+    },
+  }], `
+    import { encode } from 'encode';
+    export function main(): string { return encode('café').toString('hex'); }
+  `, ['--compile-package', 'encode']);
+});
+
+test('nested private factory methods receive declared inputs through recursive interfaces', async t => {
+  await matchesNode(t, [{ tree: {
+    'package.json': JSON.stringify({ name: 'tree', main: 'index.js', types: 'index.d.ts' }),
+    'index.d.ts': `
+      interface Leaf { label(prefix: string, suffix?: string): string; }
+      interface Branch { step(delta: number): Branch; leaf(): Leaf; }
+      export function tree(): Branch;
+    `,
+    'index.js': `
+      function Label(value) { this.value = value; }
+      Label.prototype.label = function(prefix, suffix) { return prefix + this.value + (suffix || ""); };
+      function Node() { this.n = 0; }
+      Node.prototype.step = function(delta) { this.n += delta; return this; };
+      Node.prototype.leaf = function() { return new Label(this.n); };
+      function tree() { return new Node(); }
+      exports.tree = tree;
+    `,
+  } }], `
+    import { tree } from 'tree';
+    export function main(): string {
+      const root = tree();
+      const a = root.step(3).leaf().label('a');
+      return a + root.step(4).leaf().label('b', '!');
+    }
+  `, ['--compile-package', 'tree']);
+});
+
+test('returned interfaces seed optional callback omissions and constrained arguments on private classes', async t => {
+  await matchesNode(t, [{ archive: {
+    'package.json': JSON.stringify({ name: 'archive', main: 'index.js', types: 'index.d.ts' }),
+    'index.d.ts': `
+      interface Entry { read<T extends 'text' | 'bytes'>(format: T, progress?: (n: number) => void): string; }
+      export class Archive { file(found: boolean): Entry | null; }
+    `,
+    'index.js': `
+      function EntryImpl() {}
+      EntryImpl.prototype.read = function(format, progress) {
+        if (progress) progress(1);
+        return format === "text" ? "plain" : "binary";
+      };
+      function Archive() {}
+      Archive.prototype.file = function(found) {
+        if (found) return new EntryImpl();
+        return null;
+      };
+      exports.Archive = Archive;
+    `,
+  } }], `
+    import { Archive } from 'archive';
+    export function main(): string {
+      const archive = new Archive();
+      const entry = archive.file(true)!;
+      return entry.read('text') + '/' + entry.read('bytes', undefined) + '/' + String(archive.file(false) === null);
+    }
+  `, ['--compile-package', 'archive']);
+});
+
 test('declared dictionary interfaces can hold instances of a private class', async t => {
   await matchesNode(t, [{ store: {
     'package.json': JSON.stringify({ name: 'store', version: '1.0.0', main: 'index.js', types: 'index.d.ts' }),

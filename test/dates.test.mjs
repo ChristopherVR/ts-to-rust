@@ -138,7 +138,7 @@ export function calendar(): string {
 `, [{ TZ: 'America/New_York' }, { TZ: 'Asia/Kolkata' }, { TZ: 'UTC' }]);
 });
 
-test('Date offset literals normalize signs and minutes without host dependencies', async t => {
+test('Date offset literals and labels match Node without host dependencies', async t => {
   await compareStrings(t, `
 export function offsets(): string {
   const out: string[] = [];
@@ -150,6 +150,12 @@ export function offsets(): string {
       d.toLocaleString('en-US', { timeZone: '-00:00' }),
       d.toLocaleString('en-GB', { timeZone: 'Etc/GMT+5' }),
       d.toLocaleString('en-GB', { timeZone: 'Etc/GMT-14' }),
+      d.toLocaleTimeString('fr', { timeZone: '-03:30', timeStyle: 'full' }),
+      d.toLocaleString('de', { timeZone: 'Etc/GMT+5', dateStyle: 'short', timeStyle: 'long' }),
+      d.toLocaleTimeString('ja', { timeZone: '+0545', timeZoneName: 'longGeneric' }),
+      d.toLocaleTimeString('en', { timeZone: '+09', timeZoneName: 'shortGeneric' }),
+      d.toLocaleDateString('sv', { timeZone: '-00:30', timeZoneName: 'shortOffset' }),
+      d.toLocaleString('en', { timeZone: '+00:00', timeZoneName: 'longOffset' }),
       d.toLocaleString('en-GB', { timeZone: 'GMT' }),
       d.toLocaleString('en-US', { timeZone: '-23:59' }),
       d.toLocaleString('en-US', { timeZone: '+23:59' }));
@@ -158,7 +164,7 @@ export function offsets(): string {
 }`, ['offsets']);
 });
 
-test('explicit Date zones match Node through DST gaps and folds independently of host TZ', async t => {
+test('Date zone offsets and labels match Node through DST gaps, folds and historical second offsets', async t => {
   await matchesNodeIn(t, `
 export function zoned(): string {
   const out: string[] = [];
@@ -171,6 +177,10 @@ export function zoned(): string {
     out.push(d.toLocaleString('en-GB', { timeZone: 'america/new_york', dateStyle: 'full', timeStyle: 'medium' }),
       d.toLocaleTimeString('en-US', { timeZone: 'US/Eastern', hour: 'numeric', minute: 'numeric', fractionalSecondDigits: 3 }),
       d.toLocaleString('en-GB', { timeZone: 'Australia/Lord_Howe' }),
+      d.toLocaleTimeString('fr-FR', { timeZone: 'US/Eastern', timeZoneName: 'longOffset' }),
+      d.toLocaleString('en', { timeZone: 'Australia/Lord_Howe', timeZoneName: 'shortOffset' }),
+      d.toLocaleDateString('de', { timeZone: 'Europe/Paris', timeZoneName: 'shortOffset' }),
+      d.toLocaleTimeString('es', { timeZoneName: 'longOffset' }),
       d.toLocaleString('en-GB', { timeZone: 'Asia/Kathmandu' }),
       d.toLocaleString('en-US', { timeZone: 'Asia/Kolkata' }),
       d.toLocaleDateString('en-US', { timeZone: 'Pacific/Apia', dateStyle: 'long' }),
@@ -234,7 +244,7 @@ test('Date operations requiring other locales or options fail at conversion', as
     ['invalid offset', 'export function f(d: Date): string { return d.toLocaleString("en-GB", { timeZone: "+24:00" }); }', /Invalid Date locale options/u],
     ['SystemV zone', 'export function f(d: Date): string { return d.toLocaleString("en-GB", { timeZone: "SystemV/PST8" }); }', /SystemV|Invalid Date locale options/u],
     ['regional name', 'export function f(d: Date): string { return d.toLocaleString("en-GB", { timeZone: "Asia/Tokyo", timeZoneName: "long" }); }', /time zone names require/u],
-    ['fixed name', 'export function f(d: Date): string { return d.toLocaleString("en-GB", { timeZone: "+00:00", timeStyle: "full" }); }', /time zone names require/u],
+    ['numeric zero name', 'export function f(d: Date): string { return d.toLocaleString("en-GB", { timeZone: "+00:00", timeStyle: "full" }); }', /time zone names require/u],
     ['dynamic hour', 'export function f(d: Date, b: boolean): string { return d.toLocaleString("en-GB", { hour12: b }); }', /literal values/u],
     ['local zone name', 'export function f(d: Date): string { return d.toLocaleTimeString("en-US", { timeStyle: "long" }); }', /time zone names require/u],
     ['invalid month', 'export function f(d: Date): string { return d.toLocaleString("en-US", { month: "bad" as "long" }); }', /Invalid Date locale options/u],

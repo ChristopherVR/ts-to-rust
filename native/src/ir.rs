@@ -541,6 +541,7 @@ pub(crate) enum DatePart {
     Era { names: [String; 2] },
     Period { names: [String; 2] },
     Flexible { names: Box<[[String; 4]; 24]> },
+    Offset { labels: [String; 3], long: bool },
 }
 
 #[derive(Debug, Deserialize)]

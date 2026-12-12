@@ -545,22 +545,29 @@ export function createGeneratorLowering(ctx) {
   // The iterator context still specifies the representation its result needs.
   const methodResults = new WeakMap();
 
+  // Promise.resolve({ done, value }) can infer an anonymous record even if
+  // the enclosing next/return method promises an IteratorResult.
+  function resolvedResult(call, locals) {
+    return resultLiteral(ctx.stripParens(call.arguments[0]), locals, call);
+  }
+
   // `{ value, done }` where an iterator result is expected (the `next()` of an iterator written
   // by hand): undefined for other object literals. Evaluate the properties in source order
   // even when a computed done flag means the value will be discarded.
-  function resultLiteral(node, locals) {
+  function resultLiteral(node, locals, resolveCall) {
     let contextual = checker.getContextualType(node);
     // Returned from an async function (`async next()`): its promise's result type.
-    let parent = node.parent;
+    let parent = (resolveCall ?? node).parent;
     while (ts.isParenthesizedExpression(parent)) parent = parent.parent;
     let fn = ts.isReturnStatement(parent) || ts.isArrowFunction(parent) ? parent : undefined;
     while (fn && !ts.isFunctionLike(fn)) fn = fn.parent;
+    const expected = methodResults.get(fn);
+    if (resolveCall && !expected) return undefined;
     if (fn?.modifiers?.some(modifier => modifier.kind === K.AsyncKeyword) && !fn.asteriskToken) {
       const signature = checker.getSignatureFromDeclaration(fn);
       const awaited = signature && checker.getAwaitedType(checker.getReturnTypeOfSignature(signature));
       if (awaited && resultOf(awaited)) contextual = awaited;
     }
-    const expected = methodResults.get(fn);
     if (!expected && (!contextual || !resultOf(contextual))) return undefined;
     const type = expected ?? valueType(contextual);
     if (!type) fail(node, 'unsupported iterator result type: ' + checker.typeToString(contextual));
@@ -779,9 +786,6 @@ export function createGeneratorLowering(ctx) {
       if (!fnNode) return undefined;
       if (fnNode.parameters.length) fail(fnNode.parameters[0], `an object literal iterator's ${name}() cannot take parameters`);
       if (!parts.async) return ctx.ownedClosure(fnNode, locals, fnType);
-      if (!fnNode.modifiers?.some(modifier => modifier.kind === K.AsyncKeyword)) {
-        fail(fnNode, `an async iterator object literal's ${name}() must be async`);
-      }
       methodResults.set(fnNode, result);
       try {
         return ctx.ownedClosure(fnNode, locals, fnType, true);
@@ -914,6 +918,6 @@ export function createGeneratorLowering(ctx) {
   }
 
   return { valueType, body, statement, expression, fromArray, forOf, adapter, asyncReturn, asyncIterable, entries, objectIterator, forAwaitMethods, checkArguments, checkCaptures,
-    isGenerator, resultOf, containsIterator,
+    isGenerator, resultOf, resolvedResult, containsIterator,
     checkSuspendedLoop };
 }

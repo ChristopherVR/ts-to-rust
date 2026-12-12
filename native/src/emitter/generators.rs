@@ -114,11 +114,12 @@ impl Emitter<'_> {
                 let (receiver, ty) = self.receiver(input, scope)?;
                 if let Some((_, _, _, true)) = ty.generator_parts() {
                     // AsyncIteratorClose: awaits the result.
+                    let close = self.must_propagate(&format!("{receiver}.close()"))?;
                     let call = self.must_propagate(&format!("{ASYNC}::wait(__tsr_close).await"))?;
                     return Ok(Rendered {
                         ty: Scalar::Void,
                         rust: format!(
-                            "if let ::core::option::Option::Some(__tsr_close) = {receiver}.close() {{ {call}; }}"
+                            "if let ::core::option::Option::Some(__tsr_close) = {close} {{ {call}; }}"
                         ),
                     });
                 }
@@ -405,10 +406,13 @@ impl Emitter<'_> {
             } else {
                 "self::__tsr_gen::Step::into_option"
             };
-            return Ok(Rendered {
-                ty,
-                rust: format!("{receiver}.request({how}, {map})"),
-            });
+            let call = format!("{receiver}.request({how}, {map})");
+            let rust = if propagate {
+                self.must_propagate(&call)?
+            } else {
+                call
+            };
+            return Ok(Rendered { ty, rust });
         }
         let call = match method {
             "next" => format!("{receiver}.step({})", argument(sent)?),
@@ -646,9 +650,10 @@ impl Emitter<'_> {
             return invalid(format!("yield* of {input_ty} in a generator of {yields}"));
         }
         let request = |how: String| {
-            self.must_propagate(&format!(
-                "{ASYNC}::wait(__tsr_inner.request({GEN}::Resume::{how}, ::core::convert::identity)).await"
-            ))
+            let promise = self.must_propagate(&format!(
+                "__tsr_inner.request({GEN}::Resume::{how}, ::core::convert::identity)"
+            ))?;
+            self.must_propagate(&format!("{ASYNC}::wait({promise}).await"))
         };
         let first = request(format!(
             "Next({})",
@@ -784,9 +789,10 @@ impl Emitter<'_> {
                 let iter = self.emitted_name(iter, scope).to_owned();
                 let next = if is_async {
                     // `for await`: awaits each result.
+                    let promise = self.must_propagate(&format!("{iter}.next()"))?;
                     format!(
                         "{}.into_option()",
-                        self.must_propagate(&format!("{ASYNC}::wait({iter}.next()).await"))?
+                        self.must_propagate(&format!("{ASYNC}::wait({promise}).await"))?
                     )
                 } else {
                     self.must_propagate(&format!("{iter}.next()"))?

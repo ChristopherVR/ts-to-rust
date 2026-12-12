@@ -1289,16 +1289,56 @@ test('async generators and for await match Node', async t => {
     'forAwaitReturningGenerator', 'handWrittenAsync', 'literalAsync', 'forAwaitStrings', 'forAwaitEntries', 'delegateVoid']);
 });
 
+test('async iterator literal methods can throw before returning a promise', async t => {
+  await compare(t, LOG + `
+function feed(log: Log, mode: number): AsyncIterableIterator<number> {
+  let n = 0;
+  return {
+    next(): Promise<IteratorResult<number>> {
+      log.put('next');
+      queueMicrotask(() => log.put('tick'));
+      if (mode === 1) throw new Error('sync next');
+      if (mode === 2) return Promise.reject(new Error('async next'));
+      return Promise.resolve({ done: false, value: ++n });
+    },
+    return: (): Promise<IteratorResult<number>> => {
+      log.put('close');
+      queueMicrotask(() => log.put('tick close'));
+      if (mode === 3) throw new Error('sync close');
+      if (mode === 4) return Promise.reject(new Error('async close'));
+      return Promise.resolve({ done: true, value: undefined });
+    },
+    [Symbol.asyncIterator]() { return this; }
+  };
+}
+async function* delegate(log: Log): AsyncGenerator<number, void> {
+  try { yield* feed(log, 1); } catch (e) { log.put('delegate ' + String(e)); }
+}
+export async function trace(): Promise<string> {
+  const log = new Log();
+  for (let i = 0; i < 5; i++) {
+    try {
+      for await (const x of feed(log, i)) { log.put('value' + x); break; }
+    } catch (e) { log.put(String(e)); }
+    log.put('after');
+    await 0;
+  }
+  try {
+    for await (const x of feed(log, 3)) throw new Error('body' + x);
+  } catch (e) { log.put(String(e)); }
+  try { feed(log, 1).next(); } catch (e) { log.put('direct ' + String(e)); }
+  await delegate(log).next();
+  return log.text;
+}
+`, ['trace']);
+});
+
 test('unsupported async forms fail closed', t => {
   rejects(t, `function feed(): AsyncIterableIterator<number> {
   return { async next(): Promise<IteratorResult<number>> { return { value: 1, done: false }; },
     [Symbol.asyncIterator]() { console.log('side effect'); return this; } };
 }
 export async function f(): Promise<number> { let t = 0; for await (const x of feed()) t += x; return t; }`, /asyncIterator.*must return this/u);
-  rejects(t, `export function feed(): AsyncIterableIterator<number> {
-  return { next(): Promise<IteratorResult<number>> { throw new Error('synchronous'); },
-    [Symbol.asyncIterator]() { return this; } };
-}`, /next\(\) must be async/u);
   rejects(t, `export async function f(): Promise<number> {
   const xs = [1];
   let total = 0;

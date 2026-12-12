@@ -706,6 +706,10 @@ export function createPromiseLowering(ctx) {
       const [arg, ...rest] = node.arguments;
       if (rest.length) fail(node, 'Promise.resolve takes one value');
       if (!arg) return { type: 'promise<void>', ir: { kind: 'promiseof', value: { kind: 'void' } } };
+      if (ts.isObjectLiteralExpression(ctx.stripParens(arg))) {
+        const result = ctx.resolvedResult(node, locals);
+        if (result) return { type: `promise<${result.type}>`, ir: { kind: 'promiseof', value: result.ir } };
+      }
       const value = isThenable(ctx.typeAt(arg)) ? assimilate(arg, locals) : ctx.expression(arg, locals);
       if (!value) fail(arg, 'Promise.resolve of an unsupported thenable');
       if (promisedOf(value.type)) return value;

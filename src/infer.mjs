@@ -1101,8 +1101,10 @@ export function inferTypes(model, { seeds, imported, recordClasses = new Map(), 
   // ---- Seeds from the package's declaration file, by export name ----
   // A declared class, or an interface with a same-named constructor variable (`interface Node`
   // plus `var Node: { new(): Node }`), describes the runtime export of that name.
+  let seedReturnedMethods;
   if (seeds) {
     const { declarations, exports: runtimeExports, packageName } = seeds;
+    const returnedInterfaces = [];
     let moduleSymbol = declarations && checker.getSymbolAtLocation(declarations);
     if (!moduleSymbol && packageName) {
       moduleSymbol = checker.getAmbientModules().find(symbol => symbol.name === JSON.stringify(packageName));
@@ -1127,6 +1129,15 @@ export function inferTypes(model, { seeds, imported, recordClasses = new Map(), 
         if (!js || index >= count) return;
         const declared = checker.getTypeOfSymbol(parameter);
         let facts = declaredPromise(declared, paramSlot(js, suffix), info) ?? fromType(declared, info);
+        // A constrained generic such as T extends 'text' | 'bytes' still
+        // identifies one runtime primitive kind.
+        if (!facts.length && declared.flags & F.TypeParameter) {
+          const bound = checker.getBaseConstraintOfType(declared);
+          const parts = bound?.isUnion() ? bound.types : bound ? [bound] : [];
+          for (const [flag, kind] of [[F.StringLike, 'string'], [F.NumberLike, 'number'], [F.BooleanLike, 'boolean']]) {
+            if (parts.length && parts.every(p => p.flags & flag)) facts = [kind];
+          }
+        }
         const actual = signature.declaration && seeds.argumentsAt?.get(signatureKey(signature.declaration))?.params.get(index);
         // Only specialize mixed declarations that conflict in this lane.
         // Package-internal calls still contribute their own argument facts,
@@ -1155,7 +1166,14 @@ export function inferTypes(model, { seeds, imported, recordClasses = new Map(), 
           continue;
         }
         if (part.flags & F.Object && !dtsClasses.has(part.symbol) && !checker.isArrayType(part)
-            && !libraryName(part) && checker.getPropertiesOfType(part).some(prop => prop.flags & ts.SymbolFlags.Method)) continue;
+            && !libraryName(part) && checker.getPropertiesOfType(part).some(prop => prop.flags & ts.SymbolFlags.Method)) {
+          const methods = checker.getPropertiesOfType(part).filter(prop => prop.flags & ts.SymbolFlags.Method);
+          const called = methods.flatMap(prop => checker.getTypeOfSymbol(prop).getCallSignatures()
+            .filter(sig => sig.declaration && seeds.argumentsAt?.get(signatureKey(sig.declaration))?.sites.length)
+            .map(signature => ({ key: prop.name, signature })));
+          if (called.length) returnedInterfaces.push({ slot: returnSlot(fn, suffix), methods, called, seen: new Set() });
+          continue;
+        }
         add(returnSlot(fn, suffix), fromType(part, info));
       }
     };
@@ -1202,6 +1220,28 @@ export function inferTypes(model, { seeds, imported, recordClasses = new Map(), 
         seedSignature(signature, fn, info);
         for (const parameter of fn.parameters.slice(signature.getParameters().length)) add(paramSlot(parameter), ['undefined']);
         if (!constructor) seedResult(signature, fn, info);
+      }
+    };
+    // A factory can return a private implementation through a public
+    // interface. Follow the actual return slot, including its arity copy,
+    // without assigning one global implementation to the interface.
+    const seeded = new Map();
+    seedReturnedMethods = () => {
+      for (const { slot, methods, called, seen } of returnedInterfaces) {
+        for (const info of classesOf(read(slot))) {
+          if (seen.has(info)) continue;
+          seen.add(info);
+          if (!methods.every(prop => model.findMember(info, prop.name)?.kind === 'method')) continue;
+          for (const { key, signature } of called) {
+            const { fn } = model.findMember(info, key);
+            // A method may return its own interface or another factory.
+            if (!seeded.has(fn)) seeded.set(fn, new Set());
+            const done = seeded.get(fn);
+            if (done.has(signature)) continue;
+            done.add(signature);
+            seedOverloads([signature], fn, info);
+          }
+        }
       }
     };
     for (const { runtime, target } of pairs) {
@@ -4774,6 +4814,7 @@ export function inferTypes(model, { seeds, imported, recordClasses = new Map(), 
         walkFunction(root, shared.get(root) ?? kind);
       }
     }
+    seedReturnedMethods?.();
     // An accessor overriding a base class's field (`Object.defineProperty(Sub.prototype, 'data',
     // { get, set })` under a field of the base) reads and writes the same property.
     for (const info of classes.values()) {

@@ -191,6 +191,38 @@ export function membership(): string {
 }`, ['membership'], { 'keys.ts': "export const EDGE = Symbol('edge');" });
 });
 
+test('runtime choices among declared symbol fields preserve identity and evaluation order', async t => {
+  await compareStrings(t, `
+import { LEFT } from './keys';
+const RIGHT = Symbol('edge');
+const SHARED = Symbol.for('edge');
+type Key = typeof LEFT | typeof RIGHT | typeof SHARED;
+type Item = { label: string, [LEFT]: number, [RIGHT]: number, [SHARED]: number };
+let trace = '';
+function pick(n: number): Key { trace += 'K'; return n === 0 ? LEFT : n === 1 ? RIGHT : SHARED; }
+function single(): typeof LEFT { trace += 'S'; return LEFT; }
+function visit(item: Item): Item { trace += 'O'; return item; }
+function change(item: Item): number { trace += 'V'; item[RIGHT] = 99; return 4; }
+function bump(item: Item, key: Key): void { item[key]++; }
+function read(item: Item, key: Key): number { return item[key]; }
+type PartialItem = { label: string, [LEFT]?: string, [RIGHT]: string };
+function optional(item: PartialItem, key: typeof LEFT | typeof RIGHT): string {
+  return item[key] ?? '-';
+}
+export function selected(): string {
+  const item: Item = { label: 'mixed', [LEFT]: 1, [RIGHT]: 2, [SHARED]: 3 };
+  const alias = item;
+  const first = visit(item)[pick(2)];
+  visit(alias)[pick(1)] += change(item);
+  bump(alias, LEFT);
+  item[pick(2)] = read(item, RIGHT) + 5;
+  item[single()]++;
+  const other: PartialItem = { label: 'label', [RIGHT]: 'R' };
+  return [item.label, String(first), String(alias[single()]), String(read(item, RIGHT)), String(read(alias, SHARED)),
+    optional(other, LEFT), optional(other, RIGHT), trace].join('|');
+}`, ['selected'], { 'keys.ts': "export const LEFT = Symbol('edge');" });
+});
+
 test('unique symbol properties match JavaScript', async t => {
   await compareStrings(t, KEYS, ['records', 'updates', 'classes', 'registered', 'fresh'], {
     'keys.ts': "export const EDGE = Symbol('edge'); export const SHARED = Symbol.for('edge');",

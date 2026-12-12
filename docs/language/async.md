@@ -160,7 +160,7 @@ function count(limit: number): AsyncIterableIterator<number> {
 }
 ```
 
-The literal supports only these methods and an optional `async return()`. The async methods can also be arrow properties. They take no parameters and cannot use `this`.
+The literal supports these methods and an optional `return()`. Both `next()` and `return()` can be async methods, ordinary methods returning promises, or arrow properties. They take no parameters and cannot use `this`. An ordinary method can return `Promise.resolve({ done: false, value: n++ })`. If it throws before returning a promise, the caller catches the error synchronously. If it returns a rejected promise, the caller resumes after a promise job.
 
 `for await` can also destructure array entries (`for await (const [i, value] of xs.entries())`). Both `for await` and `yield*` iterate strings by Unicode code point, so a surrogate pair stays together.
 

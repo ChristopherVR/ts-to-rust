@@ -520,6 +520,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
   // Async functions and promises (see src/promises.mjs).
   const implicitReasons = [];
   const promises = createPromiseLowering({
+    resolvedResult: (node, locals) => generators.resolvedResult(node, locals),
     unionAt, fnOf, funcOf, fnFromFunc,
     thenBinding(node, element) {
       const owner = element ? classOfType(element, node) : classAtValue(node);
@@ -3964,7 +3965,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
           test: { kind: 'union', op: 'is', value: held, type: member }, yes: read(member), no }), read(members.at(-1)));
         return { type: 'optionalnumber', ir: held === input.ir ? result : { kind: 'bind', name, value: input.ir, then: result } };
       }
-      const keyed = recordOf(input.type) && index.type === 'text' && recordKeyRead(node, input, index);
+      const keyed = recordOf(input.type) && ['text', 'symbol'].includes(index.type) && recordKeyRead(node, input, index, locals);
       if (keyed) return keyed;
       if (input.type !== 'bytes' || index.type !== 'f64') fail(node, 'expected a Uint8Array and a numeric index');
       return { type: 'optionalnumber', ir: { kind: 'byteat', input: input.ir, index: index.ir } };
@@ -5320,18 +5321,12 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     fail(node, 'unsupported expression: ' + K[node.kind]);
   }
 
-  // Whether `items[n]` reads a required element of a tuple type by a literal index in range.
-  // `Object.prototype.hasOwnProperty.call(object, key)`: whether a dictionary has the key, an
-  // array-like object the index, or a record the field (a record's own properties are its
-  // fields, all present unless optional, which fails closed).
-  // `record[key]` with a key typed as a union of the record's field names (`TABLE[name]` of an
-  // `as const` object): the field the key names, tested in turn. Both sides are pure reads, so
-  // reading them again for each test is unobservable.
-  function recordKeyRead(node, input, index) {
-    if (!isPure(node.expression) || !isPure(node.argumentExpression)) return undefined;
-    const keyType = checker.getTypeAtLocation(node.argumentExpression);
-    const names = (keyType.isUnion() ? keyType.types : [keyType])
-      .map(part => part.flags & ts.TypeFlags.StringLiteral ? part.value : undefined);
+  // The key type bounds the choice of fields, even when a call selects a symbol at runtime.
+  function recordKeyRead(node, input, index, locals) {
+    const symbol = index.type === 'symbol';
+    if (!symbol && (!isPure(node.expression) || !isPure(node.argumentExpression))) return undefined;
+    const names = fieldKeys(node);
+    if (!names) return undefined;
     const fields = recordFields(input.type);
     const chosen = names.map(name => name !== undefined && fields.find(field => field.name === name));
     const type = valueType(checker.getTypeAtLocation(node));
@@ -5339,15 +5334,19 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     // A field of an object whose fields change is read under its lock (see `findSharedRecords`).
     const shared = sharedRecordOf(input.type) && sharedRecords.get(sharedRecordOf(input.type));
     if (shared && definedOf(input.type)) return undefined;
+    const name = symbol && '__tsr_lookup' + chainCount++;
+    const object = symbol ? { kind: 'variable', name } : input.ir;
+    const key = symbol ? { kind: 'variable', name: name + '_key' } : index.ir;
     const read = field => coerce({ type: field.type, ir: shared
-      ? { kind: 'load', target: { kind: 'field', object: input.ir, field: shared.members.get(field.name).ir } }
-      : recordRead(field, input.ir) }, type, node);
+      ? { kind: 'load', target: { kind: 'field', object, field: shared.members.get(field.name).ir } }
+      : recordRead(field, object) }, type, node);
     let ir = read(chosen.at(-1));
     for (const field of chosen.slice(0, -1).reverse()) {
-      const test = { kind: 'binary', op: '===', left: index.ir,
-        right: { kind: 'textliteral', units: Array.from(field.name, char => char.charCodeAt(0)) } };
+      const test = { kind: 'binary', op: '===', left: key, right: recordKeyIr(field.name, locals) };
       ir = { kind: 'conditional', test, yes: read(field), no: ir };
     }
+    if (symbol) ir = { kind: 'bind', name, value: input.ir,
+      then: { kind: 'bind', name: key.name, value: index.ir, then: ir } };
     return { type, ir };
   }
 
@@ -5761,22 +5760,24 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     unsupported(irType);
   }
 
+  function recordKeyIr(field, locals) {
+    // A registered key may have been declared in another function. Look it
+    // up by its fixed registry name. Fresh keys need the original binding.
+    const identity = symbolNames.get(field);
+    const literal = text => ({ kind: 'textliteral', units: text.split('').map(char => char.charCodeAt(0)) });
+    if (identity === undefined) return literal(field);
+    return typeof identity === 'string' ? { kind: 'symbolcall', op: 'for', args: [literal(identity)] }
+      : expression(identity.valueDeclaration.name, locals).ir;
+  }
+
   function recordHasOwn(node, object, key, locals, inherited = false) {
     const name = '__tsr_own' + chainCount++;
     const keyName = name + '_key';
     const source = checker.getNonNullableType(typeAt(inherited ? node.right : node.arguments[0]));
     const symbol = key.type === 'symbol';
     const fields = recordFields(object.type).filter(field => symbolNames.has(field.name) === symbol);
-    const literal = text => ({ kind: 'textliteral', units: text.split('').map(char => char.charCodeAt(0)) });
-    const matchesKey = field => {
-      // A registered key may have been declared in another function. Look it
-      // up by its fixed registry name. Fresh keys need the original binding.
-      const identity = symbolNames.get(field);
-      const right = !symbol ? literal(field) : typeof identity === 'string'
-        ? { kind: 'symbolcall', op: 'for', args: [literal(identity)] }
-        : expression(identity.valueDeclaration.name, locals).ir;
-      return { kind: 'binary', op: '===', left: { kind: 'variable', name: keyName }, right };
-    };
+    const matchesKey = field => ({ kind: 'binary', op: '===', left: { kind: 'variable', name: keyName },
+      right: recordKeyIr(field, locals) });
     const tests = fields.map(field => {
       const matches = matchesKey(field.name);
       if (!(recordProperty(source, field.name)?.flags & ts.SymbolFlags.Optional)) return matches;
@@ -8537,7 +8538,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     if (id.startsWith('SystemV/')) fail(options, 'Date locale options do not support SystemV time zones');
     return { kind: 'named', id };
   }
-  // Resolve a literal English format once with the compiler's ICU. The runtime supplies
+  // Resolve a literal format once with the compiler's ICU. The runtime supplies
   // calendar fields in the requested zone, so always probe component widths in UTC.
   function dateLocale(node, method) {
     const [locales, options, ...more] = node.arguments;
@@ -8584,8 +8585,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       }
     }
     const zone = dateZone(options, config.timeZone);
-    // Even aliases resolving to UTC can have different display names at historical instants.
-    const utc = /^UTC$/iu.test(config.timeZone);
+    const requestedZone = config.timeZone;
     config.timeZone = 'UTC';
     // The single-digit fields distinguish padded output. September distinguishes Sep and Sept.
     const sample = Date.UTC(2024, 8, 3, 3, 4, 5, 678);
@@ -8608,8 +8608,28 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     if (format.format(sample) !== expected) fail(node, 'Unsupported Date locale options');
     const parts = format.formatToParts(sample).map(({ type, value }) => {
       const name = t => format.formatToParts(t).find(part => part.type === type).value;
-      if (type === 'timeZoneName' && !utc) fail(node, 'Date locale options with time zone names require timeZone: "UTC"');
-      if (type === 'literal' || type === 'timeZoneName') {
+      if (type === 'timeZoneName') {
+        const label = timeZone => new Intl.DateTimeFormat(tags, { ...config, timeZone })
+          .formatToParts(sample).find(part => part.type === type).value.replaceAll('\u202f', ' ');
+        const numeric = config.timeZoneName === 'shortOffset' || config.timeZoneName === 'longOffset';
+        // Numeric zero can display as Greenwich Mean Time only during certain years.
+        if (zone.kind === 'fixed' && (zone.minutes !== 0 || numeric || /^UTC$/iu.test(requestedZone))) {
+          return { kind: 'literal', value: label(requestedZone) };
+        }
+        if (!numeric) {
+          fail(node, 'Date time zone names require UTC or a nonzero fixed offset; use shortOffset or longOffset for other zones');
+        }
+        // UTC supplies the zero form. Probe both signs (French uses UTC and a Unicode minus).
+        const long = config.timeZoneName === 'longOffset';
+        const suffix = long ? '01:23' : '1:23';
+        const signs = ['+01:23', '-01:23'].map(offset => {
+          const text = label(offset);
+          if (!text.endsWith(suffix)) fail(node, 'Unsupported Date offset format');
+          return text.slice(0, -suffix.length);
+        });
+        return { kind: 'offset', labels: [value, ...signs], long };
+      }
+      if (type === 'literal') {
         // V8 normalizes ICU's narrow no-break space before AM/PM for format(), unlike formatToParts().
         return { kind: 'literal', value: value.replaceAll('\u202f', ' ') };
       }
@@ -12625,8 +12645,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     }
   }
 
-  // The field names an element access `o[key]` of a record names: a string literal key, or a key
-  // typed as a union of string literals; undefined for any other access.
+  // The possible record keys are either string literals or unique symbols.
   function fieldKeys(access) {
     const key = stripParens(access.argumentExpression);
     const record = safeValueType(checker.getNonNullableType(checker.getTypeAtLocation(access.expression)));
@@ -12636,7 +12655,13 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     if (symbol) return [symbol];
     const type = checker.getTypeAtLocation(key);
     const parts = type.isUnion() ? type.types : [type];
-    return parts.every(part => part.isStringLiteral()) ? parts.map(part => part.value) : undefined;
+    if (parts.every(part => part.isStringLiteral())) return parts.map(part => part.value);
+    if (!parts.every(part => part.flags & ts.TypeFlags.UniqueESSymbol)) return undefined;
+    const names = parts.map(part => {
+      const decl = part.symbol?.valueDeclaration;
+      return decl && ts.isVariableDeclaration(decl) && symbolField(decl.name);
+    });
+    return names.every(Boolean) ? names : undefined;
   }
 
   // `o['f'] op= v`, `o[key] op= v` (a key typed as a union of field names), `o[key]++`, of an
@@ -12706,11 +12731,11 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       objectIr = { kind: 'variable', name: temp };
     }
     let keyIr;
-    if (names.length > 1) {
+    if (names.length > 1 || symbolNames.has(names[0]) && !isPure(left.argumentExpression)) {
       const key = expression(left.argumentExpression, locals);
-      if (key.type !== 'text') fail(left.argumentExpression, 'a record key must be a string');
+      if (!['text', 'symbol'].includes(key.type)) fail(left.argumentExpression, 'a record key must be a string or symbol');
       const keyName = '__tsr_key_' + (++assignedCount);
-      statements.push({ kind: 'let', name: keyName, type: 'text', mutable: false, value: key.ir });
+      statements.push({ kind: 'let', name: keyName, type: key.type, mutable: false, value: key.ir });
       keyIr = { kind: 'variable', name: keyName };
     }
     const valueNode = right.ir ? left : right;
@@ -12719,7 +12744,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     else if (!(type === 'f64' && value.type === 'f64') && !(op === '+=' && type === 'text')) {
       fail(valueNode, 'arithmetic assignment requires numbers (or += on a string)');
     }
-    if (names.length > 1) {
+    if (names.length > 1 && op === '=') {
       const valueName = '__tsr_value_' + (++assignedCount);
       statements.push({ kind: 'let', name: valueName, type: value.type, mutable: false, value: value.ir });
       value = { type: value.type, ir: { kind: 'variable', name: valueName } };
@@ -12734,8 +12759,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     };
     if (names.length === 1) return [...statements, ...store(members[0])];
     const chain = names.reduceRight((rest, field, index) => [{ kind: 'if',
-      test: { kind: 'binary', op: '===', left: keyIr,
-        right: { kind: 'textliteral', units: Array.from(field, char => char.charCodeAt(0)) } },
+      test: { kind: 'binary', op: '===', left: keyIr, right: recordKeyIr(field, locals) },
       yes: store(members[index]),
       ...(rest.length ? { no: rest } : {}) }], []);
     return [...statements, ...chain];

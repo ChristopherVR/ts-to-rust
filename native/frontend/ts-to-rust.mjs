@@ -4520,7 +4520,7 @@ var namedImportsOnly = (specifier) => !PATH_MODULES.has(specifier);
 function hostRoots(input, options) {
   const types = typescript_default.resolveTypeReferenceDirective("node", input, options, typescript_default.sys).resolvedTypeReferenceDirective;
   const roots = [input, DATE_DECLARATIONS];
-  if (types) return roots;
+  if (types?.resolvedFileName) return [...roots, types.resolvedFileName];
   const dom = !options.noLib && (!options.lib || options.lib.some((lib) => /(^|[\\/])lib\.dom\.d\.ts$/iu.test(lib)));
   return dom ? [...roots, NODE_DECLARATIONS] : [...roots, NODE_DECLARATIONS, URL_DECLARATIONS];
 }
@@ -6438,8 +6438,10 @@ function inferTypes(model, { seeds, imported, recordClasses = /* @__PURE__ */ ne
     methodCalls.set(id, copy.key);
     return copy.suffix;
   }
+  let seedReturnedMethods;
   if (seeds) {
     const { declarations: declarations2, exports: runtimeExports, packageName: packageName5 } = seeds;
+    const returnedInterfaces = [];
     let moduleSymbol = declarations2 && checker.getSymbolAtLocation(declarations2);
     if (!moduleSymbol && packageName5) {
       moduleSymbol = checker.getAmbientModules().find((symbol) => symbol.name === JSON.stringify(packageName5));
@@ -6463,6 +6465,13 @@ function inferTypes(model, { seeds, imported, recordClasses = /* @__PURE__ */ ne
         if (!js || index >= count) return;
         const declared2 = checker.getTypeOfSymbol(parameter);
         let facts2 = declaredPromise(declared2, paramSlot(js, suffix), info) ?? fromType(declared2, info);
+        if (!facts2.length && declared2.flags & F.TypeParameter) {
+          const bound = checker.getBaseConstraintOfType(declared2);
+          const parts = bound?.isUnion() ? bound.types : bound ? [bound] : [];
+          for (const [flag, kind] of [[F.StringLike, "string"], [F.NumberLike, "number"], [F.BooleanLike, "boolean"]]) {
+            if (parts.length && parts.every((p) => p.flags & flag)) facts2 = [kind];
+          }
+        }
         const actual = signature2.declaration && seeds.argumentsAt?.get(signatureKey(signature2.declaration))?.params.get(index);
         if (actual && declared2.isUnion() && (facts2.some((f) => /^(?:record|array):/u.test(f)) || new Set(facts2.filter((f) => f.startsWith("lib:"))).size > 1)) {
           const selected = facts2.filter((f) => actual === "array" ? f.startsWith("array:") : f === actual);
@@ -6483,7 +6492,12 @@ function inferTypes(model, { seeds, imported, recordClasses = /* @__PURE__ */ ne
           add(returnSlot(fn, suffix), promise);
           continue;
         }
-        if (part.flags & F.Object && !dtsClasses.has(part.symbol) && !checker.isArrayType(part) && !libraryName(part) && checker.getPropertiesOfType(part).some((prop) => prop.flags & typescript_default.SymbolFlags.Method)) continue;
+        if (part.flags & F.Object && !dtsClasses.has(part.symbol) && !checker.isArrayType(part) && !libraryName(part) && checker.getPropertiesOfType(part).some((prop) => prop.flags & typescript_default.SymbolFlags.Method)) {
+          const methods = checker.getPropertiesOfType(part).filter((prop) => prop.flags & typescript_default.SymbolFlags.Method);
+          const called = methods.flatMap((prop) => checker.getTypeOfSymbol(prop).getCallSignatures().filter((sig) => sig.declaration && seeds.argumentsAt?.get(signatureKey(sig.declaration))?.sites.length).map((signature3) => ({ key: prop.name, signature: signature3 })));
+          if (called.length) returnedInterfaces.push({ slot: returnSlot(fn, suffix), methods, called, seen: /* @__PURE__ */ new Set() });
+          continue;
+        }
         add(returnSlot(fn, suffix), fromType(part, info));
       }
     };
@@ -6521,6 +6535,24 @@ function inferTypes(model, { seeds, imported, recordClasses = /* @__PURE__ */ ne
         seedSignature(signature2, fn, info);
         for (const parameter of fn.parameters.slice(signature2.getParameters().length)) add(paramSlot(parameter), ["undefined"]);
         if (!constructor) seedResult(signature2, fn, info);
+      }
+    };
+    const seeded = /* @__PURE__ */ new Map();
+    seedReturnedMethods = () => {
+      for (const { slot: slot2, methods, called, seen } of returnedInterfaces) {
+        for (const info of classesOf(read(slot2))) {
+          if (seen.has(info)) continue;
+          seen.add(info);
+          if (!methods.every((prop) => model.findMember(info, prop.name)?.kind === "method")) continue;
+          for (const { key, signature: signature2 } of called) {
+            const { fn } = model.findMember(info, key);
+            if (!seeded.has(fn)) seeded.set(fn, /* @__PURE__ */ new Set());
+            const done = seeded.get(fn);
+            if (done.has(signature2)) continue;
+            done.add(signature2);
+            seedOverloads([signature2], fn, info);
+          }
+        }
       }
     };
     for (const { runtime, target } of pairs) {
@@ -9591,6 +9623,7 @@ function inferTypes(model, { seeds, imported, recordClasses = /* @__PURE__ */ ne
         walkFunction(root2, shared.get(root2) ?? kind);
       }
     }
+    seedReturnedMethods?.();
     for (const info of classes.values()) {
       for (const [key, member] of info.members) {
         if (member.kind !== "accessor") continue;
@@ -18685,6 +18718,10 @@ function createPromiseLowering(ctx) {
       const [arg, ...rest] = node.arguments;
       if (rest.length) fail3(node, "Promise.resolve takes one value");
       if (!arg) return { type: "promise<void>", ir: { kind: "promiseof", value: { kind: "void" } } };
+      if (typescript_default.isObjectLiteralExpression(ctx.stripParens(arg))) {
+        const result = ctx.resolvedResult(node, locals);
+        if (result) return { type: `promise<${result.type}>`, ir: { kind: "promiseof", value: result.ir } };
+      }
       const value = isThenable(ctx.typeAt(arg)) ? assimilate(arg, locals) : ctx.expression(arg, locals);
       if (!value) fail3(arg, "Promise.resolve of an unsupported thenable");
       if (promisedOf(value.type)) return value;
@@ -19411,18 +19448,22 @@ function createGeneratorLowering(ctx) {
     return void 0;
   }
   const methodResults = /* @__PURE__ */ new WeakMap();
-  function resultLiteral(node, locals) {
+  function resolvedResult(call, locals) {
+    return resultLiteral(ctx.stripParens(call.arguments[0]), locals, call);
+  }
+  function resultLiteral(node, locals, resolveCall) {
     let contextual = checker.getContextualType(node);
-    let parent = node.parent;
+    let parent = (resolveCall ?? node).parent;
     while (typescript_default.isParenthesizedExpression(parent)) parent = parent.parent;
     let fn = typescript_default.isReturnStatement(parent) || typescript_default.isArrowFunction(parent) ? parent : void 0;
     while (fn && !typescript_default.isFunctionLike(fn)) fn = fn.parent;
+    const expected = methodResults.get(fn);
+    if (resolveCall && !expected) return void 0;
     if (fn?.modifiers?.some((modifier) => modifier.kind === K13.AsyncKeyword) && !fn.asteriskToken) {
       const signature2 = checker.getSignatureFromDeclaration(fn);
       const awaited = signature2 && checker.getAwaitedType(checker.getReturnTypeOfSignature(signature2));
       if (awaited && resultOf(awaited)) contextual = awaited;
     }
-    const expected = methodResults.get(fn);
     if (!expected && (!contextual || !resultOf(contextual))) return void 0;
     const type = expected ?? valueType(contextual);
     if (!type) fail3(node, "unsupported iterator result type: " + checker.typeToString(contextual));
@@ -19618,9 +19659,6 @@ function createGeneratorLowering(ctx) {
       if (!fnNode) return void 0;
       if (fnNode.parameters.length) fail3(fnNode.parameters[0], `an object literal iterator's ${name}() cannot take parameters`);
       if (!parts.async) return ctx.ownedClosure(fnNode, locals, fnType);
-      if (!fnNode.modifiers?.some((modifier) => modifier.kind === K13.AsyncKeyword)) {
-        fail3(fnNode, `an async iterator object literal's ${name}() must be async`);
-      }
       methodResults.set(fnNode, result);
       try {
         return ctx.ownedClosure(fnNode, locals, fnType, true);
@@ -19766,6 +19804,7 @@ function createGeneratorLowering(ctx) {
     checkCaptures,
     isGenerator,
     resultOf,
+    resolvedResult,
     containsIterator,
     checkSuspendedLoop
   };
@@ -21994,6 +22033,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
   let currentThis;
   const implicitReasons = [];
   const promises = createPromiseLowering({
+    resolvedResult: (node, locals) => generators.resolvedResult(node, locals),
     unionAt,
     fnOf,
     funcOf,
@@ -24960,7 +25000,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
         }), read(members.at(-1)));
         return { type: "optionalnumber", ir: held === input.ir ? result : { kind: "bind", name, value: input.ir, then: result } };
       }
-      const keyed2 = recordOf(input.type) && index.type === "text" && recordKeyRead(node, input, index);
+      const keyed2 = recordOf(input.type) && ["text", "symbol"].includes(index.type) && recordKeyRead(node, input, index, locals);
       if (keyed2) return keyed2;
       if (input.type !== "bytes" || index.type !== "f64") fail2(node, "expected a Uint8Array and a numeric index");
       return { type: "optionalnumber", ir: { kind: "byteat", input: input.ir, index: index.ir } };
@@ -26167,27 +26207,32 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     }
     fail2(node, "unsupported expression: " + K16[node.kind]);
   }
-  function recordKeyRead(node, input, index) {
-    if (!isPure(node.expression) || !isPure(node.argumentExpression)) return void 0;
-    const keyType = checker.getTypeAtLocation(node.argumentExpression);
-    const names = (keyType.isUnion() ? keyType.types : [keyType]).map((part) => part.flags & typescript_default.TypeFlags.StringLiteral ? part.value : void 0);
+  function recordKeyRead(node, input, index, locals) {
+    const symbol = index.type === "symbol";
+    if (!symbol && (!isPure(node.expression) || !isPure(node.argumentExpression))) return void 0;
+    const names = fieldKeys(node);
+    if (!names) return void 0;
     const fields = recordFields(input.type);
-    const chosen = names.map((name) => name !== void 0 && fields.find((field) => field.name === name));
+    const chosen = names.map((name2) => name2 !== void 0 && fields.find((field) => field.name === name2));
     const type = valueType(checker.getTypeAtLocation(node));
     if (!chosen.length || chosen.some((field) => !field) || !type) return void 0;
     const shared = sharedRecordOf(input.type) && sharedRecords.get(sharedRecordOf(input.type));
     if (shared && definedOf(input.type)) return void 0;
-    const read = (field) => coerce({ type: field.type, ir: shared ? { kind: "load", target: { kind: "field", object: input.ir, field: shared.members.get(field.name).ir } } : recordRead(field, input.ir) }, type, node);
+    const name = symbol && "__tsr_lookup" + chainCount++;
+    const object = symbol ? { kind: "variable", name } : input.ir;
+    const key = symbol ? { kind: "variable", name: name + "_key" } : index.ir;
+    const read = (field) => coerce({ type: field.type, ir: shared ? { kind: "load", target: { kind: "field", object, field: shared.members.get(field.name).ir } } : recordRead(field, object) }, type, node);
     let ir2 = read(chosen.at(-1));
     for (const field of chosen.slice(0, -1).reverse()) {
-      const test = {
-        kind: "binary",
-        op: "===",
-        left: index.ir,
-        right: { kind: "textliteral", units: Array.from(field.name, (char) => char.charCodeAt(0)) }
-      };
+      const test = { kind: "binary", op: "===", left: key, right: recordKeyIr(field.name, locals) };
       ir2 = { kind: "conditional", test, yes: read(field), no: ir2 };
     }
+    if (symbol) ir2 = {
+      kind: "bind",
+      name,
+      value: input.ir,
+      then: { kind: "bind", name: key.name, value: index.ir, then: ir2 }
+    };
     return { type, ir: ir2 };
   }
   function noteLiteralOrder(type, node, fields) {
@@ -26540,18 +26585,24 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     if (classOf(irType) || sharedRecordOf(irType)) unsupported2("an object whose fields change (a class instance)");
     unsupported2(irType);
   }
+  function recordKeyIr(field, locals) {
+    const identity2 = symbolNames.get(field);
+    const literal = (text) => ({ kind: "textliteral", units: text.split("").map((char) => char.charCodeAt(0)) });
+    if (identity2 === void 0) return literal(field);
+    return typeof identity2 === "string" ? { kind: "symbolcall", op: "for", args: [literal(identity2)] } : expression(identity2.valueDeclaration.name, locals).ir;
+  }
   function recordHasOwn(node, object, key, locals, inherited = false) {
     const name = "__tsr_own" + chainCount++;
     const keyName = name + "_key";
     const source2 = checker.getNonNullableType(typeAt(inherited ? node.right : node.arguments[0]));
     const symbol = key.type === "symbol";
     const fields = recordFields(object.type).filter((field) => symbolNames.has(field.name) === symbol);
-    const literal = (text) => ({ kind: "textliteral", units: text.split("").map((char) => char.charCodeAt(0)) });
-    const matchesKey = (field) => {
-      const identity2 = symbolNames.get(field);
-      const right = !symbol ? literal(field) : typeof identity2 === "string" ? { kind: "symbolcall", op: "for", args: [literal(identity2)] } : expression(identity2.valueDeclaration.name, locals).ir;
-      return { kind: "binary", op: "===", left: { kind: "variable", name: keyName }, right };
-    };
+    const matchesKey = (field) => ({
+      kind: "binary",
+      op: "===",
+      left: { kind: "variable", name: keyName },
+      right: recordKeyIr(field, locals)
+    });
     const tests = fields.map((field) => {
       const matches = matchesKey(field.name);
       if (!(recordProperty(source2, field.name)?.flags & typescript_default.SymbolFlags.Optional)) return matches;
@@ -29119,7 +29170,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       }
     }
     const zone = dateZone(options, config.timeZone);
-    const utc = /^UTC$/iu.test(config.timeZone);
+    const requestedZone = config.timeZone;
     config.timeZone = "UTC";
     const sample = Date.UTC(2024, 8, 3, 3, 4, 5, 678);
     let expected;
@@ -29140,8 +29191,25 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     if (format.format(sample) !== expected) fail2(node, "Unsupported Date locale options");
     const parts = format.formatToParts(sample).map(({ type, value }) => {
       const name = (t) => format.formatToParts(t).find((part) => part.type === type).value;
-      if (type === "timeZoneName" && !utc) fail2(node, 'Date locale options with time zone names require timeZone: "UTC"');
-      if (type === "literal" || type === "timeZoneName") {
+      if (type === "timeZoneName") {
+        const label = (timeZone) => new Intl.DateTimeFormat(tags, { ...config, timeZone }).formatToParts(sample).find((part) => part.type === type).value.replaceAll("\u202F", " ");
+        const numeric2 = config.timeZoneName === "shortOffset" || config.timeZoneName === "longOffset";
+        if (zone.kind === "fixed" && (zone.minutes !== 0 || numeric2 || /^UTC$/iu.test(requestedZone))) {
+          return { kind: "literal", value: label(requestedZone) };
+        }
+        if (!numeric2) {
+          fail2(node, "Date time zone names require UTC or a nonzero fixed offset; use shortOffset or longOffset for other zones");
+        }
+        const long = config.timeZoneName === "longOffset";
+        const suffix = long ? "01:23" : "1:23";
+        const signs = ["+01:23", "-01:23"].map((offset) => {
+          const text = label(offset);
+          if (!text.endsWith(suffix)) fail2(node, "Unsupported Date offset format");
+          return text.slice(0, -suffix.length);
+        });
+        return { kind: "offset", labels: [value, ...signs], long };
+      }
+      if (type === "literal") {
         return { kind: "literal", value: value.replaceAll("\u202F", " ") };
       }
       if (type === "month" && !/^\d+$/u.test(value)) {
@@ -32704,7 +32772,13 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     if (symbol) return [symbol];
     const type = checker.getTypeAtLocation(key);
     const parts = type.isUnion() ? type.types : [type];
-    return parts.every((part) => part.isStringLiteral()) ? parts.map((part) => part.value) : void 0;
+    if (parts.every((part) => part.isStringLiteral())) return parts.map((part) => part.value);
+    if (!parts.every((part) => part.flags & typescript_default.TypeFlags.UniqueESSymbol)) return void 0;
+    const names = parts.map((part) => {
+      const decl = part.symbol?.valueDeclaration;
+      return decl && typescript_default.isVariableDeclaration(decl) && symbolField(decl.name);
+    });
+    return names.every(Boolean) ? names : void 0;
   }
   const settledLogical = /* @__PURE__ */ new Set();
   function logicalAssignment(node, locals) {
@@ -32759,11 +32833,11 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       objectIr = { kind: "variable", name: temp };
     }
     let keyIr;
-    if (names.length > 1) {
+    if (names.length > 1 || symbolNames.has(names[0]) && !isPure(left.argumentExpression)) {
       const key = expression(left.argumentExpression, locals);
-      if (key.type !== "text") fail2(left.argumentExpression, "a record key must be a string");
+      if (!["text", "symbol"].includes(key.type)) fail2(left.argumentExpression, "a record key must be a string or symbol");
       const keyName = "__tsr_key_" + ++assignedCount;
-      statements.push({ kind: "let", name: keyName, type: "text", mutable: false, value: key.ir });
+      statements.push({ kind: "let", name: keyName, type: key.type, mutable: false, value: key.ir });
       keyIr = { kind: "variable", name: keyName };
     }
     const valueNode = right.ir ? left : right;
@@ -32772,7 +32846,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     else if (!(type === "f64" && value.type === "f64") && !(op === "+=" && type === "text")) {
       fail2(valueNode, "arithmetic assignment requires numbers (or += on a string)");
     }
-    if (names.length > 1) {
+    if (names.length > 1 && op === "=") {
       const valueName = "__tsr_value_" + ++assignedCount;
       statements.push({ kind: "let", name: valueName, type: value.type, mutable: false, value: value.ir });
       value = { type: value.type, ir: { kind: "variable", name: valueName } };
@@ -32787,12 +32861,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     if (names.length === 1) return [...statements, ...store(members[0])];
     const chain = names.reduceRight((rest, field, index) => [{
       kind: "if",
-      test: {
-        kind: "binary",
-        op: "===",
-        left: keyIr,
-        right: { kind: "textliteral", units: Array.from(field, (char) => char.charCodeAt(0)) }
-      },
+      test: { kind: "binary", op: "===", left: keyIr, right: recordKeyIr(field, locals) },
       yes: store(members[index]),
       ...rest.length ? { no: rest } : {}
     }], []);

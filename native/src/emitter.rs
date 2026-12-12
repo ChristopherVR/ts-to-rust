@@ -4578,14 +4578,14 @@ impl<'m> Emitter<'m> {
                     return invalid("Date locale methods require format parts");
                 };
                 let time = format!("{receiver}.time()");
-                let time = match &format.zone {
-                    DateZone::Local => format!("{LOCAL}::local({time})"),
-                    DateZone::Fixed { minutes: 0 } => time,
+                let to_zone = match &format.zone {
+                    DateZone::Local => format!("{LOCAL}::local"),
+                    DateZone::Fixed { minutes: 0 } => "::core::convert::identity".to_owned(),
                     DateZone::Fixed { minutes } if (-1439..=1439).contains(minutes) => {
-                        format!("{time} + {}.0", i32::from(*minutes) * 60_000)
+                        format!("|t| t + {}.0", i32::from(*minutes) * 60_000)
                     }
                     DateZone::Fixed { .. } => return invalid("invalid Date time zone offset"),
-                    DateZone::Named { id } => format!("{LOCAL}::in_zone({time}, {id:?})"),
+                    DateZone::Named { id } => format!("|t| {LOCAL}::in_zone(t, {id:?})"),
                 };
                 let parts = format
                     .parts
@@ -4602,6 +4602,7 @@ impl<'m> Emitter<'m> {
                             P::Weekday { names } => format!("Weekday(&{names:?})"),
                             P::Period { names } => format!("Period(&{names:?})"),
                             P::Flexible { names } => format!("Flexible(&{names:?})"),
+                            P::Offset { labels, long } => format!("Offset(&{labels:?}, {long})"),
                             P::Era { names } => format!("Era(&{names:?})"),
                         };
                         Ok(format!("{module}::Part::{value}"))
@@ -4610,7 +4611,7 @@ impl<'m> Emitter<'m> {
                     .join(", ");
                 (
                     Scalar::Text,
-                    format!("{module}::format_locale({time}, &[{parts}])"),
+                    format!("{module}::format_locale({time}, {to_zone}, &[{parts}])"),
                 )
             }
             D::NewLocal => (

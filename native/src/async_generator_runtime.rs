@@ -94,7 +94,9 @@ pub mod __tsr_agen {
 
     /// An async iterator: what `next(value)`, `return(value)` and `throw(error)` do.
     trait Source<T, R, N>: Send + Sync {
-        fn resume(&self, how: Resume<N, R>, settle: Settle<T, R>);
+        // A method can throw before returning a promise. Only a returned
+        // promise goes through the caller's await and its reaction job.
+        fn resume(&self, how: Resume<N, R>, settle: Settle<T, R>) -> Result<(), Error>;
         fn forwarded_return(&self) -> bool;
 
         fn has_return(&self) -> bool {
@@ -126,13 +128,16 @@ pub mod __tsr_agen {
             self.ret.is_some()
         }
 
-        fn resume(&self, how: Resume<N, R>, settle: Settle<T, R>) {
+        fn resume(&self, how: Resume<N, R>, settle: Settle<T, R>) -> Result<(), Error> {
             let map = self.map;
             let method = match how {
                 Resume::Next(_) => &self.next,
                 Resume::Return(value) => match &self.ret {
                     Some(ret) => ret,
-                    None => return settle(Ok(Step::Done(value))),
+                    None => {
+                        settle(Ok(Step::Done(value)));
+                        return Ok(());
+                    }
                 },
                 Resume::Throw(_) => {
                     let missing = || {
@@ -143,19 +148,17 @@ pub mod __tsr_agen {
                                 .collect(),
                         )
                     };
-                    return match self.ret.as_ref().map(|ret| ret()) {
-                        None => settle(Err(missing())),
-                        Some(Err(error)) => settle(Err(error)),
-                        Some(Ok(result)) => result.observe(move |outcome| {
-                            settle(Err(outcome.err().unwrap_or_else(missing)));
-                        }),
+                    let Some(ret) = &self.ret else {
+                        return Err(missing());
                     };
+                    ret()?.observe(move |outcome| {
+                        settle(Err(outcome.err().unwrap_or_else(missing)));
+                    });
+                    return Ok(());
                 }
             };
-            match method() {
-                Ok(result) => result.observe(move |outcome| settle(outcome.map(map))),
-                Err(error) => settle(Err(error)),
-            }
+            method()?.observe(move |outcome| settle(outcome.map(map)));
+            Ok(())
         }
     }
 
@@ -216,7 +219,7 @@ pub mod __tsr_agen {
             &self,
             how: Resume<N, R>,
             map: fn(Step<T, R>) -> U,
-        ) -> Promise<U> {
+        ) -> Result<Promise<U>, Error> {
             let promise = Promise::pending();
             let target = promise.clone();
             self.0.resume(
@@ -225,12 +228,12 @@ pub mod __tsr_agen {
                     Ok(step) => target.resolve_value(map(step)),
                     Err(error) => target.reject(error),
                 }),
-            );
-            promise
+            )?;
+            Ok(promise)
         }
 
         /// `next()`: a promise of the iterator result.
-        pub fn next(&self) -> Promise<Step<T, R>> {
+        pub fn next(&self) -> Result<Promise<Step<T, R>>, Error> {
             self.request(Resume::Next(N::default()), ::core::convert::identity)
         }
 
@@ -246,13 +249,13 @@ pub mod __tsr_agen {
             self.0.forwarded_return()
         }
 
-        pub fn finish(&self) -> Promise<Step<T, R>> {
+        pub fn finish(&self) -> Result<Promise<Step<T, R>>, Error> {
             self.request(Resume::Return(R::default()), ::core::convert::identity)
         }
 
         /// AsyncIteratorClose skips the await entirely when there is no return method.
-        pub fn close(&self) -> Option<Promise<Step<T, R>>> {
-            self.0.has_return().then(|| self.finish())
+        pub fn close(&self) -> Result<Option<Promise<Step<T, R>>>, Error> {
+            self.0.has_return().then(|| self.finish()).transpose()
         }
     }
 
@@ -354,14 +357,14 @@ pub mod __tsr_agen {
             lock(&self.channel).forwarded
         }
 
-        fn resume(&self, how: Resume<N, R>, settle: Settle<T, R>) {
+        fn resume(&self, how: Resume<N, R>, settle: Settle<T, R>) -> Result<(), Error> {
             let mut machine = lock(&self.machine);
             match how {
                 Resume::Next(sent) => {
                     if matches!(machine.state, State::Completed) {
                         drop(machine);
                         settle(Ok(Step::Done(R::default())));
-                        return;
+                        return Ok(());
                     }
                     machine.queue.push_back(Request {
                         completion: Some(Resume::Next(sent)),
@@ -399,7 +402,7 @@ pub mod __tsr_agen {
                     if matches!(machine.state, State::Completed) {
                         drop(machine);
                         settle(Err(error));
-                        return;
+                        return Ok(());
                     }
                     machine.queue.push_back(Request {
                         completion: Some(Resume::Throw(error)),
@@ -411,6 +414,7 @@ pub mod __tsr_agen {
                     }
                 }
             }
+            Ok(())
         }
     }
 
@@ -613,13 +617,13 @@ pub mod __tsr_agen {
             !self.closable || self.iterator.forwarded_return()
         }
 
-        fn resume(&self, how: Resume<N, R>, settle: Settle<T, R>) {
+        fn resume(&self, how: Resume<N, R>, settle: Settle<T, R>) -> Result<(), Error> {
             let (step, close) = match how {
                 Resume::Next(sent) => (self.iterator.step(sent), true),
                 // An array iterator has no `return()`: the result is done at once.
                 Resume::Return(value) if !self.closable => {
                     settle(Ok(Step::Done(value)));
-                    return;
+                    return Ok(());
                 }
                 Resume::Return(value) => (self.iterator.ret(value), false),
                 // An array iterator has no `throw()`: TypeError (closing it does nothing).
@@ -629,6 +633,7 @@ pub mod __tsr_agen {
                 Ok(step) => self.continuation(step, close, settle),
                 Err(error) => settle(Err(error)),
             }
+            Ok(())
         }
     }
 }

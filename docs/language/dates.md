@@ -49,7 +49,8 @@ Pass an object literal with literal values to customize the output. The compiler
 - Use `dayPeriod` with `'long'`, `'short'` or `'narrow'` for a phrase such as “in the morning”. You can request it alone or with a 12-hour clock. The label depends on the displayed precision. In US English, 12:01 PM can display as “12 noon” with only the hour or “12:01 in the afternoon” with minutes.
 - For a regional zone, use an IANA name such as `'America/New_York'`. Node validates the name and normalizes aliases at conversion. The generated code looks up the offset at the date's instant using the bundled [time zone database](#local-time), including daylight saving transitions. An unavailable identifier raises a runtime error.
 - Fixed offsets include `'+09'`, `'+0545'` and `'-03:30'`. The IANA identifier `'Etc/GMT+5'` means five hours **behind** UTC.
-- Formats that include a zone name, including `timeStyle: 'long'` or `'full'`, require `timeZone: 'UTC'`.
+- Use `timeZoneName: 'shortOffset'` or `'longOffset'` with any supported zone, including the host zone. The label reflects the offset at the instant being formatted, including daylight saving changes and historical offsets with seconds. Node supplies locale-specific prefixes and signs.
+- Other zone names and `timeStyle: 'long'` or `'full'` require `timeZone: 'UTC'` or a nonzero fixed offset. For example, Node can change the name of `'+00:00'` from a numeric label to “Greenwich Mean Time” depending on the year.
 
 Invalid settings, including a preset combined with individual fields, fail at conversion. This means a runtime `try` block cannot catch these errors.
 
@@ -62,6 +63,8 @@ Invalid settings, including a preset combined with individual fields, fail at co
 | `d.toLocaleDateString('en-GB', { timeZone: 'UTC', dateStyle: 'full' })` | `Thursday, 1 January 1970` |
 | `d.toLocaleDateString('ja-JP', { timeZone: 'UTC', dateStyle: 'full' })` | `1970年1月1日木曜日` |
 | `d.toLocaleTimeString('en-US', { timeZone: '+12', dayPeriod: 'long' })` | `noon` |
+| `d.toLocaleTimeString('en-GB', { timeZone: 'America/New_York', timeZoneName: 'shortOffset' })` | `19:00:00 GMT-5` |
+| `d.toLocaleTimeString('fr-FR', { timeZone: '-03:30', timeStyle: 'full' })` | `20:30:00 UTC−03:30` |
 | `d.toLocaleTimeString('en-US', { timeZone: 'UTC', hour12: false, fractionalSecondDigits: 3, hour: 'numeric', minute: 'numeric', second: 'numeric' })` | `00:00:00.000` |
 
 ## Parsing
@@ -128,6 +131,6 @@ Scalar module constants can use `Date.UTC` with constant numbers and `Date.parse
 
 ## Not supported yet
 
-Locale methods reject omitted or dynamic locales, other locales, dynamic options and options outside the [supported set](#locale-formatting), including SystemV time zones, regional zone labels and alternate calendars. [Strings with time zone names](#strings-with-time-zone-names) require one of the supported English or C locales at run time.
+Locale methods reject omitted or dynamic locales, other locales, dynamic options and options outside the [supported set](#locale-formatting), including SystemV time zones, regional names such as “Eastern Standard Time” and alternate calendars. [Strings with time zone names](#strings-with-time-zone-names) require one of the supported English or C locales at run time.
 
 Initializers that read the current time with `new Date()` or `Date.now()` remain unsupported. The separate compile-time evaluator used for top-level statements and [JavaScript packages](../modules/javascript-packages.md#step-2-compile-time-evaluation) does not expose `Date`.

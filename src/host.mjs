@@ -116,7 +116,9 @@ export const namedImportsOnly = specifier => !PATH_MODULES.has(specifier);
 export function hostRoots(input, options) {
   const types = ts.resolveTypeReferenceDirective('node', input, options, ts.sys).resolvedTypeReferenceDirective;
   const roots = [input, DATE_DECLARATIONS];
-  if (types) return roots;
+  // unitOptions disables automatic ambient type inclusion. Keep the resolved
+  // declarations even when lowering a package removes its reference to Node.
+  if (types?.resolvedFileName) return [...roots, types.resolvedFileName];
   // The default libraries include the DOM's, which declares the URL classes.
   const dom = !options.noLib && (!options.lib || options.lib.some(lib => /(^|[\\/])lib\.dom\.d\.ts$/iu.test(lib)));
   return dom ? [...roots, NODE_DECLARATIONS] : [...roots, NODE_DECLARATIONS, URL_DECLARATIONS];

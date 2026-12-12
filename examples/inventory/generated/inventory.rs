@@ -1463,14 +1463,16 @@ pub mod __tsr_date {
         Weekday(&'static [&'static str; 7]),
         Period(&'static [&'static str; 2]),
         Flexible(&'static [[&'static str; 4]; 24]),
+        Offset(&'static [&'static str; 3], bool),
         Era(&'static [&'static str; 2]),
     }
 
-    pub fn format_locale(time: f64, parts: &[Part]) -> Vec<u16> {
+    pub fn format_locale(instant: f64, to_zone: fn(f64) -> f64, parts: &[Part]) -> Vec<u16> {
         use ::std::fmt::Write;
-        if time.is_nan() {
+        if instant.is_nan() {
             return "Invalid Date".encode_utf16().collect();
         }
+        let time = to_zone(instant);
         let [year, month, day, hour, minute, second, ms, weekday] =
             Date::fields_at(time).map(|n| n as i64);
         // ISO year 0 is 1 BC, ISO year -1 is 2 BC.
@@ -1505,6 +1507,23 @@ pub mod __tsr_date {
                 Part::Flexible(names) => {
                     let index = 2 * usize::from(minute != 0) + usize::from(second != 0);
                     out.push_str(names[hour as usize][index]);
+                }
+                Part::Offset([zero, east, west], long) => {
+                    let offset = (time - instant) as i64 / 1000;
+                    if offset == 0 {
+                        out.push_str(zero);
+                        continue;
+                    }
+                    out.push_str(if offset > 0 { east } else { west });
+                    let seconds = offset.abs();
+                    let width = if long { 2 } else { 1 };
+                    write!(out, "{:0width$}", seconds / 3600).unwrap();
+                    if long || seconds % 3600 != 0 {
+                        write!(out, ":{:02}", seconds / 60 % 60).unwrap();
+                    }
+                    if seconds % 60 != 0 {
+                        write!(out, ":{:02}", seconds % 60).unwrap();
+                    }
                 }
                 Part::Era(names) => out.push_str(names[usize::from(year > 0)]),
             }
