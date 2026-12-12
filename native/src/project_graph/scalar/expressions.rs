@@ -216,6 +216,24 @@ pub(super) fn lower(
                 let data_view_read = dataview_numeric_read(method);
                 let direct =
                     children(target) == [receiver, property] && !super::has_token(target, "?.");
+                if method == "test" && receiver.kind() == "regex" {
+                    if !direct {
+                        return fail(target, "expected a direct regular expression test call");
+                    }
+                    let regex = super::regex::literal(receiver, source)?;
+                    let input_node = single_child(args_node)?;
+                    let (ty, input) = visit(input_node)?;
+                    if ty != Ty::Text {
+                        return fail(
+                            input_node,
+                            "regular expression test requires a typed string",
+                        );
+                    }
+                    return Ok((
+                        Ty::Boolean,
+                        json!({"kind": "regexpcall", "op": "test", "args": [regex, input]}),
+                    ));
+                }
                 if method == "replace" {
                     if !direct {
                         return fail(target, "expected a direct string replace call");

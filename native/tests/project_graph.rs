@@ -4467,3 +4467,78 @@ fn native_concatenates_checked_utf16_strings_without_coercion() {
     assert!(!output.status.success());
     assert!(output.stdout.is_empty());
 }
+
+#[test]
+fn native_literal_regex_test_has_utf16_and_fresh_match_state() {
+    let fixture = Fixture::create(&[
+        ("tsconfig.json", r#"{"files":["main.ts"]}"#),
+        (
+            "main.ts",
+            r#"
+            export function testOnce(value: string): boolean { return /a/gi.test(value); }
+            export function sticky(value: string): boolean { return /a/y.test(value); }
+            export function utf16(value: string): boolean { return /^(.)$/.test(value); }
+            export function unicode(value: string): boolean { return /^(.)$/u.test(value); }
+            export function folding(value: string): boolean { return /^[ks]$/iu.test(value); }
+        "#,
+        ),
+    ]);
+    let compile = || {
+        fixture
+            .command("tsconfig.json")
+            .args(["--entry", "main.ts"])
+            .output()
+            .unwrap()
+    };
+    let output = compile();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(output.stdout, compile().stdout);
+    let mut result = String::from_utf8(output.stdout).unwrap();
+    result.push_str(
+        r#"
+        fn main() {
+            let units = |s: &str| s.encode_utf16().collect::<Vec<_>>();
+            for _ in 0..3 {
+                assert!(test_once(units("xA")));
+                assert!(sticky(units("aA")));
+                assert!(!sticky(units("xa")));
+            }
+            assert!(!utf16(vec![0xD83D, 0xDE42]));
+            assert!(unicode(vec![0xD83D, 0xDE42]));
+            assert!(utf16(vec![0xD800]));
+            assert!(unicode(vec![0xD800]));
+            assert!(folding(vec![0x212A]));
+            assert!(folding(vec![0x017F]));
+            assert!(!folding(units("KS")));
+        }
+    "#,
+    );
+    run_rust_probe(&fixture, &result);
+}
+
+#[test]
+fn native_literal_regex_test_rejects_unsupported_operands() {
+    for source in [
+        "export function f(s: string): boolean { return /x/ii.test(s); }",
+        "export function f(s: string): boolean { return /(/u.test(s); }",
+        "export function f(s: string): boolean { return /x/.test(1); }",
+        "export function f(s: string): boolean { return /x/.test(s, s); }",
+        "export function f(s: string): boolean { return /x/.test?.(s); }",
+    ] {
+        let fixture = Fixture::create(&[
+            ("tsconfig.json", r#"{"files":["main.ts"]}"#),
+            ("main.ts", source),
+        ]);
+        let output = fixture
+            .command("tsconfig.json")
+            .args(["--entry", "main.ts"])
+            .output()
+            .unwrap();
+        assert!(!output.status.success(), "{source}");
+        assert!(output.stdout.is_empty(), "{source}");
+    }
+}
