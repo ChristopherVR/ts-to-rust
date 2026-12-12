@@ -1403,6 +1403,72 @@ fn native_string_constants_preserve_utf16_across_modules_and_exports() {
 }
 
 #[test]
+fn native_type_only_default_imports_erase_modules_and_keep_value_checks() {
+    let declarations = "export default interface Options { scale: number }";
+    let main = "import type Options from './other.js'; export const count = 42;";
+    let fixture = Fixture::create(&[
+        ("tsconfig.json", r#"{"files":["main.ts"]}"#),
+        ("other.ts", declarations),
+        ("main.ts", main),
+    ]);
+    let result = fixture
+        .command("tsconfig.json")
+        .args(["--entry", "main.ts"])
+        .output()
+        .unwrap();
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    run_rust_probe(
+        &fixture,
+        &(String::from_utf8(result.stdout).unwrap() + "fn main() { assert_eq!(COUNT, 42.0); }"),
+    );
+
+    for (source, error) in [
+        (
+            "import type X from './missing.js'; export const answer = 42;",
+            "cannot resolve",
+        ),
+        (
+            "import type X from './other.js'; export function answer(): number { return X; }",
+            "not a scalar value",
+        ),
+        (
+            "import type X from './other.js'; export { X };",
+            "type-only bindings cannot be exported as values",
+        ),
+        (
+            "import type Uint8Array from './other.js'; export const answer = 42;",
+            "shadows a native scalar type",
+        ),
+        (
+            "import X from './other.js'; export const answer = 42;",
+            "only named imports are supported",
+        ),
+    ] {
+        let fixture = Fixture::create(&[
+            ("tsconfig.json", r#"{"files":["main.ts"]}"#),
+            ("other.ts", declarations),
+            ("main.ts", source),
+        ]);
+        let result = fixture
+            .command("tsconfig.json")
+            .args(["--entry", "main.ts"])
+            .output()
+            .unwrap();
+        assert!(!result.status.success(), "{source}");
+        assert!(
+            String::from_utf8_lossy(&result.stderr).contains(error),
+            "{source}: {}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        assert!(result.stdout.is_empty(), "{source}");
+    }
+}
+
+#[test]
 fn scalar_semantic_failures_do_not_create_or_overwrite_rust_output() {
     let cases = [
         (

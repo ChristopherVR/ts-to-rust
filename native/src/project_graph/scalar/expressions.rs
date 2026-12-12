@@ -27,6 +27,9 @@ pub(super) fn lower(
                 .get(name)
                 .or_else(|| globals.get(name))
                 .ok_or_else(|| located(node, &format!("unknown scalar binding: {name}")))?;
+            if matches!(symbol.shape, Shape::TypeOnly) {
+                return fail(node, "type-only binding is not a scalar value");
+            }
             let Shape::Value(Some(ty)) = symbol.shape else {
                 return fail(
                     node,

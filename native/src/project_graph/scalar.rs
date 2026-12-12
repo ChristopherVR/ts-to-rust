@@ -38,6 +38,7 @@ impl Ty {
 
 #[derive(Clone)]
 enum Shape {
+    TypeOnly,
     Value(Option<Ty>),
     Decoder(decoders::Decoder),
     Function {
@@ -344,15 +345,36 @@ impl Frontend<'_> {
                 "import_statement" => {
                     let name_node = field(item, "source")?;
                     let specifier = string_literal(name_node, source)?;
-                    let children = children(item);
-                    if children.len() != 2
-                        || children[0].kind() != "import_clause"
-                        || children[1] != name_node
-                        || has_token(item, "type")
-                    {
-                        return fail(item, "only named runtime imports are supported");
+                    let [clause, parsed_source] = children(item).try_into().map_err(|_| {
+                        located(item, "expected a scalar import with a clause and source")
+                    })?;
+                    if clause.kind() != "import_clause" || parsed_source != name_node {
+                        return fail(item, "expected a scalar import with a clause and source");
                     }
-                    let clauses = children_of_import(children[0])?;
+                    if has_token(item, "type") {
+                        let binding = single_child(clause)?;
+                        let local = identifier(binding, source)?;
+                        if matches!(local, "Uint8Array" | "DataView") {
+                            return fail(binding, "type-only import shadows a native scalar type");
+                        }
+                        // Resolve the type edge, but never compile or execute it as a value edge.
+                        self.resolver
+                            .resolve(path, specifier, Kind::Type, &self.config)
+                            .map_err(|error| {
+                                located(item, &format!("cannot resolve {specifier}: {error}"))
+                            })?;
+                        insert(
+                            &mut imported,
+                            local,
+                            Symbol {
+                                ir_name: local.to_owned(),
+                                shape: Shape::TypeOnly,
+                            },
+                            binding,
+                        )?;
+                        continue;
+                    }
+                    let clauses = children_of_import(clause)?;
                     let public = self.runtime_exports(path, specifier, Kind::Import, item)?;
                     for spec in clauses {
                         if spec.kind() != "import_specifier" || has_token(spec, "type") {
@@ -540,7 +562,7 @@ impl Frontend<'_> {
                 .ok_or("missing registered declaration")?;
             let exported = declaration.public && dependency_id.is_none();
             let ir = match &symbol.shape {
-                Shape::Decoder(_) => continue,
+                Shape::Decoder(_) | Shape::TypeOnly => continue,
                 Shape::Value(_) => {
                     let value = self
                         .constants
@@ -590,8 +612,12 @@ impl Frontend<'_> {
             forwarded.push((public.to_owned(), symbol.clone(), node));
         }
         for (public, symbol, node) in forwarded {
-            if matches!(symbol.shape, Shape::Decoder(_)) {
-                return fail(node, "decoder bindings cannot be exported");
+            match symbol.shape {
+                Shape::Decoder(_) => return fail(node, "decoder bindings cannot be exported"),
+                Shape::TypeOnly => {
+                    return fail(node, "type-only bindings cannot be exported as values");
+                }
+                _ => {}
             }
             insert(&mut exports, &public, symbol.clone(), node)?;
             if dependency_id.is_none() {
@@ -637,6 +663,7 @@ impl Frontend<'_> {
                     "body":[{"kind":"return","value":call}], "exported":true})
             }
             Shape::Decoder(_) => return Err("decoder bindings cannot be exported".into()),
+            Shape::TypeOnly => return Err("type-only bindings cannot be exported as values".into()),
         })
     }
 }
