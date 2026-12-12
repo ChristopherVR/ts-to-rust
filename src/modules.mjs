@@ -1,5 +1,5 @@
+import { spawnSync } from 'node:child_process';
 import { realpathSync } from 'node:fs';
-import { isBuiltin } from 'node:module';
 import { dirname, isAbsolute, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import ts from 'typescript';
@@ -11,6 +11,53 @@ import { allowlistedPackages, insideDirectory, splitPackage } from './package-re
 const K = ts.SyntaxKind;
 const importPath = /^#?[A-Za-z0-9_@.\/-]+$/u;
 const relativePath = /^\.\.?\//u;
+
+// The two-argument ESM resolver needs a Node startup flag. Run one fixed
+// script for all import.meta.resolve calls in a linking pass, passing only data on
+// stdin. Unlike require.resolve, this follows the import condition.
+const resolveScript = `
+  import { readFileSync } from 'node:fs';
+  const requests = JSON.parse(readFileSync(0, 'utf8'));
+  const results = requests.map(([specifier, parent]) => {
+    try { return { url: import.meta.resolve(specifier, parent) }; }
+    catch (error) { return { error: error.code || error.name }; }
+  });
+  process.stdout.write(JSON.stringify(results));
+`;
+
+function resolveSpecifiers(requests, fail) {
+  if (!requests.length) return;
+  const result = spawnSync(process.execPath, ['--experimental-import-meta-resolve', '--input-type=module', '--eval', resolveScript], {
+    input: JSON.stringify(requests.map(({ specifier, node }) => [specifier, pathToFileURL(node.getSourceFile().fileName).href])),
+    encoding: 'utf8', windowsHide: true, maxBuffer: 64 * 1024 * 1024,
+  });
+  if (result.status !== 0) {
+    fail(requests[0].node, 'cannot run the Node ESM resolver: ' + (result.error?.message ?? result.stderr.trim()));
+  }
+  const results = JSON.parse(result.stdout);
+  for (const [i, { node, edits }] of requests.entries()) {
+    const { url, error } = results[i];
+    if (error) fail(node, 'import.meta.resolve would throw for this specifier (' + error + ')');
+    edits.push({ start: node.getStart(), end: node.end, text: '(' + JSON.stringify(url) + ')' });
+  }
+}
+
+// Only erase a local binding if all uses are calls we can resolve here.
+// Track symbols so another scope can freely reuse the same name.
+function resolverBinding(statement) {
+  const list = statement.declarationList;
+  if (!(list.flags & ts.NodeFlags.Const) || list.flags & ts.NodeFlags.Using || list.declarations.length !== 1 || statement.modifiers?.length) return;
+  const { name, initializer } = list.declarations[0];
+  if (!initializer) return;
+  const value = ts.skipParentheses(initializer);
+  if (ts.isIdentifier(name) && importMetaField(value) === 'resolve') return name;
+  if (ts.isMetaProperty(value) && value.keywordToken === K.ImportKeyword
+      && ts.isObjectBindingPattern(name) && name.elements.length === 1) {
+    const [field] = name.elements;
+    if (!field.initializer && !field.dotDotDotToken && ts.isIdentifier(field.name)
+        && (field.propertyName ?? field.name).text === 'resolve') return field.name;
+  }
+}
 
 // TypeScript only links import() with a literal operand. Fold side-effect-free
 // strings before lowering so the checker also sees the target's real exports.
@@ -31,6 +78,8 @@ export function linkConstantImports(program, host, fail) {
   // New targets can themselves contain imports of local string constants.
   for (;;) {
     const before = replacements.size;
+    const pending = new Map();
+    const requests = [];
     const checker = program.getTypeChecker();
     for (const file of program.getSourceFiles()) {
       if (file.isDeclarationFile || scanned.has(file.fileName) || isCompiledPackageFile(file)
@@ -64,23 +113,45 @@ export function linkConstantImports(program, host, fail) {
           return text;
         }
       }
+      // Find aliases before rewriting calls. In particular, erasing a binding
+      // must not let an earlier reference silently select an outer binding.
+      const resolvers = new Map();
+      (function collect(node) {
+        if (ts.isVariableStatement(node)) {
+          const name = resolverBinding(node);
+          const symbol = name && checker.getSymbolAtLocation(name);
+          if (symbol) {
+            resolvers.set(symbol, node);
+            edits.push({ start: node.getStart(file), end: node.end, text: ';' });
+            return;
+          }
+        }
+        ts.forEachChild(node, collect);
+      })(file);
+      function isResolver(expression) {
+        const target = ts.skipParentheses(expression);
+        if (importMetaField(target) === 'resolve') return true;
+        if (!resolvers.size || !ts.isIdentifier(target)) return false;
+        const statement = resolvers.get(checker.getSymbolAtLocation(target));
+        if (statement && statement.end > target.pos) fail(target, 'import.meta.resolve alias used before its declaration');
+        return Boolean(statement);
+      }
       (function scan(node) {
-        if (ts.isCallExpression(node) && importMetaField(node.expression) === 'resolve') {
+        if (resolvers.size && ts.isVariableStatement(node) && resolverBinding(node)) return;
+        if (resolvers.size && ts.isIdentifier(node)) {
+          const symbol = ts.isShorthandPropertyAssignment(node.parent) ? checker.getShorthandAssignmentValueSymbol(node.parent)
+            : ts.isExportSpecifier(node.parent) ? checker.getExportSpecifierLocalTargetSymbol(node.parent)
+            : checker.getSymbolAtLocation(node);
+          if (resolvers.has(symbol)) fail(node, 'import.meta.resolve alias cannot escape its local calls');
+        }
+        if (ts.isTypeOfExpression(node) && isResolver(node.expression)) {
+          edits.push({ start: node.getStart(file), end: node.end, text: '("function")' });
+          return;
+        }
+        if (ts.isCallExpression(node) && isResolver(node.expression)) {
           const specifier = node.arguments.length === 1 && literal(node.arguments[0]);
           if (typeof specifier !== 'string') fail(node, 'import.meta.resolve needs one constant string');
-          // Resolve relative to the source, never to the compiler bundle. Let
-          // Node handle canonical paths, encoded separators and builtin names.
-          let url;
-          try {
-            if (isBuiltin(specifier)) url = import.meta.resolve(specifier);
-            else if (/^\.{1,2}(?:\/|$)/u.test(specifier)) {
-              url = import.meta.resolve(new URL(specifier, pathToFileURL(file.fileName)).href);
-            } else if (/^[a-z][a-z0-9+.\-]*:/iu.test(specifier)) url = import.meta.resolve(specifier);
-          } catch {
-            fail(node, 'import.meta.resolve would throw for this specifier');
-          }
-          if (!url) fail(node, 'import.meta.resolve supports relative paths, URLs and Node builtins');
-          edits.push({ start: node.getStart(file), end: node.end, text: '(' + JSON.stringify(url) + ')' });
+          requests.push({ node, specifier, edits });
           return;
         }
         if (ts.isCallExpression(node) && node.expression.kind === K.ImportKeyword && node.arguments.length === 1) {
@@ -92,6 +163,10 @@ export function linkConstantImports(program, host, fail) {
         }
         ts.forEachChild(node, scan);
       })(file);
+      pending.set(file, edits);
+    }
+    resolveSpecifiers(requests, fail);
+    for (const [file, edits] of pending) {
       if (edits.length) replacements.set(resolve(file.fileName), { ...applyEdits(file.text, edits), source: file, origin: file.fileName });
     }
     if (before === replacements.size) return { program, host: before ? linkedHost : host };

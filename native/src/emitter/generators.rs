@@ -627,6 +627,7 @@ impl Emitter<'_> {
             return some("__tsr_reason".to_owned());
         }
         let mut arms = Vec::new();
+        let mut objects = Vec::new();
         if nullable {
             arms.push("Some(self::__tsr_error::Primitive::Null) => Some(None)".to_owned());
         }
@@ -656,7 +657,7 @@ impl Emitter<'_> {
                     if nullable {
                         object.push_str(".map(Some)");
                     }
-                    arms.push(format!("None => {object}"));
+                    objects.push(object);
                     continue;
                 }
                 _ => continue,
@@ -665,6 +666,12 @@ impl Emitter<'_> {
                 "Some(self::__tsr_error::Primitive::{pattern}) => {}",
                 some(wrap(value))
             ));
+        }
+        if let Some(object) = objects
+            .into_iter()
+            .reduce(|left, right| format!("{left}.or_else(|| {right})"))
+        {
+            arms.push(format!("None => {object}"));
         }
         if arms.is_empty() {
             return undefined(sent);

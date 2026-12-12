@@ -3,6 +3,8 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import { test } from 'node:test';
+import { readFileSync } from 'node:fs';
+import { fileURLToPath } from 'node:url';
 import { dependencies, matchesNode, runRust, workspace } from './support/host.mjs';
 
 // A deterministic pseudo-random source for generated inputs (mulberry32).
@@ -281,6 +283,67 @@ for (const name of ['located', 'notFile']) console.log(name + ': ' + app[name]()
   const rust = runRust(space.read('generated.rs'), dependencies(space), ['located', 'notFile'], space.root);
   assert.equal(rust.status, 0, rust.stderr);
   assert.equal(rust.stdout, node.stdout);
+});
+
+test('import.meta.resolve uses the source package, import conditions and nearest installation without loading targets', async t => {
+  const space = workspace(t);
+  space.write('package.json', JSON.stringify({
+    name: 'demo', type: 'module', imports: { '#asset': './data file.txt', '#dep': '@demo/lib/asset' },
+    exports: { './self': './self.mjs' },
+  }));
+  for (const [dir, version] of [['', 'outer'], ['sub/', 'inner']]) {
+    const pkg = dir + 'node_modules/@demo/lib/';
+    space.write(pkg + 'package.json', JSON.stringify({
+      name: '@demo/lib', exports: {
+        '.': { require: './wrong.cjs', import: './' + version + '.mjs' },
+        './*': './assets/*.dat', './internal': null,
+      },
+    }));
+    space.write(pkg + version + '.mjs', 'throw new Error("resolution must not load this file");');
+  }
+  space.write('sub/nested.ts', `export function nested(): string {
+    const { resolve: find } = import.meta;
+    return find('@demo/lib');
+  }`);
+  space.write('entry.ts', `import { nested } from './sub/nested.ts';
+    const find = import.meta.resolve;
+    function shadow(find: string): string { return typeof find; }
+    export function located(): string {
+      const name = '@demo/lib';
+      return [(find)(name), import.meta['resolve'](name + '/asset'),
+        import.meta.resolve('#asset'), import.meta.resolve('#dep'), import.meta.resolve('demo/self'), nested(), typeof find, typeof (import.meta.resolve), shadow(name)].join('|');
+    }`);
+  const config = JSON.parse(space.read('tsconfig.json'));
+  Object.assign(config.compilerOptions, { allowImportingTsExtensions: true, noEmit: true });
+  space.write('tsconfig.json', JSON.stringify(config));
+  space.write('run.mjs', "import { located } from './entry.ts'; console.log('located: ' + located());");
+  const node = spawnSync(process.execPath, ['run.mjs'], { cwd: space.root, encoding: 'utf8' });
+  assert.equal(node.status, 0, node.stderr);
+  assert.match(node.stdout, /outer\.mjs.*data%20file\.txt.*self\.mjs.*inner\.mjs/u);
+  const compiled = space.compile();
+  assert.equal(compiled.status, 0, compiled.stderr);
+  const rust = runRust(space.read('generated.rs'), dependencies(space), ['located'], space.root);
+  assert.equal(rust.status, 0, rust.stderr);
+  assert.equal(rust.stdout, node.stdout);
+
+  // The Rust CLI extracts the embedded frontend and declarations together.
+  space.write('compiler/ts-to-rust.mjs', readFileSync(new URL('../native/frontend/ts-to-rust.mjs', import.meta.url)));
+  for (const file of ['host-date.d.ts', 'host-node.d.ts', 'host-url.d.ts']) {
+    space.write('compiler/' + file, readFileSync(new URL('../src/' + file, import.meta.url)));
+  }
+  const typescript = fileURLToPath(new URL('../node_modules/typescript', import.meta.url));
+  const emitter = process.env.TS_TO_RUST_TEST_EMITTER;
+  const bundled = spawnSync(process.execPath, ['compiler/ts-to-rust.mjs', '--project', 'tsconfig.json', '--input', 'entry.ts',
+    '--output', 'bundled.rs', ...(emitter ? ['--emitter', emitter] : [])], {
+    cwd: space.root, encoding: 'utf8', env: { ...process.env, TS_TO_RUST_TYPESCRIPT: typescript },
+  });
+  assert.equal(bundled.status, 0, bundled.stderr);
+  assert.equal(space.read('bundled.rs'), space.read('generated.rs'));
+
+  space.write('entry.ts', "export function denied(): string { return import.meta.resolve('@demo/lib/internal'); }");
+  const denied = space.compile();
+  assert.notEqual(denied.status, 0);
+  assert.match(denied.stderr, /ERR_PACKAGE_PATH_NOT_EXPORTED/u);
 });
 
 test('URL forms the layer cannot make exact fail at conversion', async t => {

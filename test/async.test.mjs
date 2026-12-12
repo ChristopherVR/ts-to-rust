@@ -1310,10 +1310,126 @@ export async function arrays(): Promise<string> {
 `, ['records', 'arrays']);
 });
 
+test('mixed then getters preserve distinct object alternatives across reads and jobs', async t => {
+  await compare(t, LOG + `
+type Handler = (ok: (n: number) => void) => void;
+interface State { count: number }
+class Anchor {
+  constructor(public weight: number) {}
+}
+class Box {
+  constructor(public size: number) {}
+}
+type Choice = Handler | State | number[] | Box | Anchor | string;
+class Slot {
+  constructor(public value: Anchor | Box | number[] | State | Handler | string) {}
+}
+class Source {
+  mode = 0;
+  constructor(readonly log: Log, readonly state: State, readonly list: number[], readonly box: Box) {}
+  get then(): Choice {
+    const mode = this.mode;
+    this.log.put('get' + mode);
+    if (mode === 0) return this.state;
+    if (mode === 1) return this.list;
+    if (mode === 2) return this.box;
+    if (mode === 3) return ok => {
+      this.log.put('run');
+      ok(this.state.count + this.list.length + this.box.size);
+    };
+    if (mode === 4) return 'plain';
+    if (mode === 5) return { count: 10 };
+    if (mode === 6) return [4, 5];
+    if (mode === 7) return new Anchor(20);
+    throw new Error('lookup');
+  }
+}
+function observe(item: Source, log: Log): void {
+  Promise.resolve<Source | number>(item).then(x => {
+    if (typeof x === 'number') log.put('number' + x);
+    else log.put(x === item ? 'receiver' : 'other');
+  }, e => log.put('reject ' + String(e)));
+}
+function change(value: Choice, log: Log): void {
+  if (typeof value === 'function') value(n => log.put('saved' + n));
+  else if (typeof value === 'string') log.put(value);
+  else if (Array.isArray(value)) value.push(6);
+  else if (value instanceof Box) value.size += 4;
+  else if (value instanceof Anchor) value.weight += 5;
+  else value.count += 2;
+}
+export async function run(): Promise<string> {
+  const log = new Log();
+  const state: State = { count: 1 };
+  const list: number[] = [3];
+  const box = new Box(2);
+  const item = new Source(log, state, list, box);
+  const original = item.then;
+  const slot = new Slot(original);
+  change(slot.value, log);
+  observe(item, log);
+  item.mode = 1;
+  slot.value = item.then;
+  const array = slot.value;
+  change(array, log);
+  observe(item, log);
+  item.mode = 2;
+  slot.value = item.then;
+  change(slot.value, log);
+  observe(item, log);
+  item.mode = 3;
+  const callable = item.then;
+  observe(item, log);
+  item.mode = 4;
+  change(item.then, log);
+  item.mode = -1;
+  try { slot.value = item.then; } catch (e) { log.put(String(e)); }
+  observe(item, log);
+  queueMicrotask(() => log.put('tick'));
+  state.count += 10;
+  list.push(8);
+  box.size += 20;
+  await 0;
+  log.put(original === state ? 'record' : 'other');
+  log.put(array === list ? 'list' : 'other');
+  log.put(slot.value === box ? 'box' : 'other');
+  log.put('changed' + state.count + ':' + list.join(',') + ':' + box.size);
+  change(callable, log);
+  item.mode = 5;
+  log.put(item.then === item.then ? 'same' : 'fresh');
+  item.mode = 6;
+  log.put(Array.isArray(item.then) ? 'array' : 'other');
+  item.mode = 7;
+  slot.value = item.then;
+  const anchor = slot.value;
+  change(anchor, log);
+  if (anchor instanceof Anchor) log.put('anchor' + anchor.weight);
+  await 0;
+  return log.text;
+}
+class Trouble extends Error {}
+type Input = Handler | Anchor | Trouble;
+async function* inner(e: Trouble): AsyncGenerator<number, string, Input> {
+  const sent = yield 1;
+  return sent === e ? 'same' : 'other';
+}
+async function* outer(e: Trouble): AsyncGenerator<number, string, Input> {
+  return yield* inner(e);
+}
+export async function reason(): Promise<string> {
+  const e = new Trouble('saved');
+  const it = outer(e);
+  await it.next();
+  const last = await it.return(Promise.reject(e));
+  return last.done ? last.value : 'yield';
+}
+`, ['run', 'reason']);
+});
+
 test('mixed then getters reject direct reads of unrepresentable combinations', t => {
   rejects(t, `
     class Source {
-      get then(): ((ok: (n: number) => void) => void) | number[] | { id: number } {
+      get then(): ((ok: (n: number) => void) => void) | number[] | Date {
         return [4];
       }
     }
@@ -1321,7 +1437,7 @@ test('mixed then getters reject direct reads of unrepresentable combinations', t
   `, /can only be read by promise resolution/);
   rejects(t, `
     class Source {
-      get then(): ((ok: (n: number) => void) => void) | number | { id: number } | number[] {
+      get then(): ((ok: (n: number) => void) => void) | number | { id: number } | Date {
         return { id: 4 };
       }
     }

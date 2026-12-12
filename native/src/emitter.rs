@@ -1357,7 +1357,11 @@ impl<'m> Emitter<'m> {
                         "#[allow(clippy::needless_return, clippy::collapsible_if, clippy::diverging_sub_expression)]\n",
                     );
                 }
-                if params.iter().any(|param| param.ty.has_function()) {
+                // An iterator carrying a callable union can nest several
+                // independent object type parameters inside its request type.
+                if params.iter().any(|param| param.ty.has_function())
+                    || self.output.borrow()[header..].contains("OrObjectOrObject2<")
+                {
                     self.output
                         .borrow_mut()
                         .insert_str(header + 1, "#[allow(clippy::type_complexity)]\n");
@@ -9722,38 +9726,46 @@ fn union_module(output: &str) -> String {
         // Use type parameters so the generated program only links the helpers
         // for types it actually mentions.
         if output.contains("OrFunction") || output.contains("__tsr_union::FunctionOr") {
-            for extra in 0..8_usize {
+            for extra in 0..4_usize {
                 let mut parts = members.clone();
                 let mut params = Vec::new();
-                for (bit, variant, parameter) in [
-                    (1, "BigInt", "I"),
-                    (2, "Symbol", "S"),
-                    (0, "Function", "F"),
-                    (4, "Object", "O"),
-                ] {
+                for (bit, variant, parameter) in
+                    [(1, "BigInt", "I"), (2, "Symbol", "S"), (0, "Function", "F")]
+                {
                     if bit == 0 || extra & bit != 0 {
                         parts.push((variant, parameter));
                         params.push(parameter);
                     }
                 }
-                let mixed = parts
+                let mut mixed = parts
                     .iter()
                     .map(|(name, _)| *name)
                     .collect::<Vec<_>>()
                     .join("Or");
-                if !output.contains(&format!("__tsr_union::{mixed}<"))
-                    && !output.contains(&format!("__tsr_union::{mixed}::"))
-                {
-                    continue;
-                }
-                let params = params.join(", ");
-                let fields: String = parts
+                let mut params = params.join(", ");
+                let mut fields: String = parts
                     .iter()
                     .map(|(variant, ty)| format!("        {variant}({ty}),\n"))
                     .collect();
-                module.push_str(&format!(
-                    "\n    #[derive(Clone, Debug, PartialEq)]\n    pub enum {mixed}<{params}> {{\n{fields}    }}\n"
-                ));
+                // Each distinct object handle needs its own variant and type
+                // parameter. Stop when no longer union has this prefix.
+                for index in 0.. {
+                    let prefix = format!("__tsr_union::{mixed}");
+                    if output.contains(&format!("{prefix}<"))
+                        || output.contains(&format!("{prefix}::"))
+                    {
+                        module.push_str(&format!(
+                            "\n    #[derive(Clone, Debug, PartialEq)]\n    pub enum {mixed}<{params}> {{\n{fields}    }}\n"
+                        ));
+                    }
+                    if !output.contains(&format!("{prefix}OrObject")) {
+                        break;
+                    }
+                    let variant = Scalar::object_variant(index);
+                    mixed.push_str(&format!("Or{variant}"));
+                    params.push_str(&format!(", O{index}"));
+                    fields.push_str(&format!("        {variant}(O{index}),\n"));
+                }
             }
         }
         // Buffers and class handles have identity. Owned vectors never compare by

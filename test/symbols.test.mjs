@@ -677,6 +677,78 @@ export function copies(): string {
 }
 `;
 
+test('named records with an open symbol index preserve aliasing, order and key effects', async t => {
+  await compareStrings(t, `
+type Row = { title: string; tag: string; [key: symbol]: string };
+const fixed = Symbol('same');
+let trace = '';
+function step(value: string): string { trace += value; return value; }
+function key(value: string): symbol { return Symbol.for(step(value)); }
+function set(row: Row, k: symbol): void { row[k] = 'updated'; }
+function touch(row: Row): symbol { row[fixed] = 'late'; return fixed; }
+function show(row: Row): string {
+  return Object.getOwnPropertySymbols(row).map(s => s === fixed ? 'private' : Symbol.keyFor(s) ?? String(s)).join(',');
+}
+export function main(): string {
+  const row: Row = { tag: step('a'), [key('b')]: step('c'), title: step('d'), [fixed]: step('e'), [key('b')]: step('f') };
+  const alias = row;
+  const b = Symbol.for('b');
+  const out = [trace, row[b] ?? '-', row[fixed] ?? '-', row[Symbol('same')] ?? '-', show(row), Object.keys(row).join(),
+    Object.values(row).join(), JSON.stringify(Object.entries(row)), JSON.stringify(row)];
+  set(alias, fixed);
+  alias[Symbol.iterator] = 'iterator';
+  out.push(row[fixed] ?? '-', String(b in row), String(Object.hasOwn(row, fixed)),
+    String(Object.prototype.hasOwnProperty.call(row, Symbol.iterator)), String('title' in row));
+  const copy: Row = { ...row };
+  delete row[b];
+  out.push(String(Object.hasOwn(alias, b)), show(copy), show(row));
+  row[b] = 'last';
+  delete row[fixed];
+  out.push(row[touch(row)] ?? '-', show(alias), copy[fixed] ?? '-', copy[b] ?? '-');
+  return out.join('|');
+}
+`, ['main']);
+});
+
+test('open symbol index supports shared named writes, sparse keys and optional values', async t => {
+  await compareStrings(t, `
+type Mutable = { id: number; extra?: number } & Record<symbol, number | undefined>;
+function update(item: Mutable, k: symbol): void {
+  item.id++;
+  item.extra = 3;
+  item[k] = undefined;
+}
+export function main(): string {
+  const row: Mutable = { id: 1 };
+  const alias = row;
+  const k = Symbol('name');
+  update(alias, k);
+  const out = [String(row.id), Object.keys(row).join(), String(k in row), String(row[k]),
+    String(Object.getOwnPropertySymbols(row)[0] === k)];
+  const copy: Mutable = { ...alias };
+  alias[k] = 9;
+  delete copy[k];
+  out.push(String(row[k]), String(k in copy), String(k in alias));
+  return out.join('|');
+}
+`, ['main']);
+});
+
+test('open symbol index rejects copies that would share or lose symbol entries', async t => {
+  await rejects(t, [
+    ['spread and overwrite', `export function f(): string {
+      const row: Row = { title: 'one' };
+      const other: Row = { ...row, title: 'two' };
+      return other.title;
+    }`, /single spread/u],
+    ['rest', `export function f(): string {
+      const row: Row = { title: 'one', [Symbol.for('x')]: 'value' };
+      const { title, ...other } = row;
+      return title + String(Object.getOwnPropertySymbols(other).length);
+    }`, /object rest.*open symbol index/u],
+  ], 'type Row = { title: string; [key: symbol]: string };\n');
+});
+
 test('dynamic symbol dictionaries match JavaScript', async t => {
   await compareStrings(t, DYNAMIC, ['dynamic', 'fields', 'aliases', 'inferred', 'copies']);
 });

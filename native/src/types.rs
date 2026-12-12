@@ -487,8 +487,8 @@ impl Scalar {
             .chain(typed)
             .filter(|member| members.contains(member))
             .collect();
-        // An owned closure and an optional class handle may both be held by
-        // the same union, e.g. a then getter returning a function or an object.
+        // A callable union holds distinct shared handles for its object
+        // alternatives, including shared arrays and records.
         if let Some(function) = members.iter().find(|ty| ty.func_signature().is_some()) {
             for extra in [Self::bigint(), Self::symbol()] {
                 if members.contains(&extra) {
@@ -503,12 +503,14 @@ impl Scalar {
             {
                 return None;
             }
-            let object = rest.next().copied();
-            if rest.next().is_some() || object.is_some_and(|ty| !ty.is_class()) {
-                return None;
-            }
+            let objects: Vec<_> = rest.copied().collect();
             ordered.push(*function);
-            ordered.extend(object);
+            for object in objects {
+                if !object.is_class() || ordered.contains(&object) {
+                    return None;
+                }
+                ordered.push(object);
+            }
             return (ordered.len() >= 2).then(|| Self::intern(Def::Union(ordered)));
         }
         let mut rest = members.iter().filter(|member| !ordered.contains(member));
@@ -561,7 +563,7 @@ impl Scalar {
 
     /// In a mixed union, Array holds the typed array and List the ordinary array.
     /// A lone array keeps its original Array variant.
-    pub(crate) fn union_variant(self, member: Self) -> Option<&'static str> {
+    pub(crate) fn union_variant(self, member: Self) -> Option<String> {
         let members = self.union_members()?;
         if !members.contains(&member) {
             return None;
@@ -569,7 +571,22 @@ impl Scalar {
         Self::variant_in(&members, member)
     }
 
-    fn variant_in(members: &[Self], member: Self) -> Option<&'static str> {
+    pub(crate) fn object_variant(index: usize) -> String {
+        if index == 0 {
+            "Object".to_owned()
+        } else {
+            format!("Object{}", index + 1)
+        }
+    }
+
+    fn variant_in(members: &[Self], member: Self) -> Option<String> {
+        if member.is_class() {
+            let index = members
+                .iter()
+                .filter(|ty| ty.is_class())
+                .position(|ty| *ty == member)?;
+            return Some(Self::object_variant(index));
+        }
         match member {
             Self::F64 => Some("Number"),
             Self::Bool => Some("Boolean"),
@@ -587,9 +604,9 @@ impl Scalar {
             _ if member.union_object_element().is_some() => Some("Array"),
             _ if member.promised().is_some() => Some("Promise"),
             _ if member.func_signature().is_some() => Some("Function"),
-            _ if member.is_class() => Some("Object"),
             _ => None,
         }
+        .map(str::to_owned)
     }
 
     /// A JavaScript error value.
@@ -1188,7 +1205,7 @@ impl fmt::Display for Scalar {
             Def::Resolver(value) => write!(f, "self::__tsr_async::Resolver<{value}>"),
             Def::Error => f.write_str("self::__tsr_error::Error"),
             Def::Union(members) => {
-                let names: Vec<&str> = members
+                let names: Vec<_> = members
                     .iter()
                     .filter_map(|member| Self::variant_in(&members, *member))
                     .collect();
@@ -1216,12 +1233,14 @@ impl fmt::Display for Scalar {
                     }
                     params.push(function.to_string());
                 }
-                if let Some(last) = members.last() {
-                    if last.is_class() {
-                        params.push(last.to_string());
-                    } else if let Some(element) = last.element() {
-                        params.push(element.to_string());
-                    }
+                params.extend(
+                    members
+                        .iter()
+                        .filter(|ty| ty.is_class())
+                        .map(Self::to_string),
+                );
+                if let Some(element) = members.last().and_then(|ty| ty.element()) {
+                    params.push(element.to_string());
                 }
                 if !params.is_empty() {
                     write!(f, "<{}>", params.join(", "))?;

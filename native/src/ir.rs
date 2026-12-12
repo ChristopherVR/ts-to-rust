@@ -591,6 +591,7 @@ pub(crate) enum CalendarKind {
     IslamicTbla,
     Alexandrian,
     Indian,
+    Persian,
 }
 
 #[derive(Debug, Deserialize)]

@@ -139,6 +139,43 @@ export function eras(): string {
 }`, [{ TZ: 'UTC' }]);
 });
 
+test('Persian calendar matches Node on local Nowruz, month boundaries and signed years', async t => {
+  const instants = ['0622-03-22', '2024-03-20', '2024-09-22', '2025-03-20', '2025-03-21']
+    .flatMap(date => [Date.parse(date), Date.parse(date) - 12600000]).flatMap(t => [t - 1, t]);
+  await matchesNodeIn(t, `
+export function persian(): string {
+  const out: string[] = [];
+  for (const t of [-8.64e15, -62167219200000, ${instants.join(', ')}, 0, 8.64e15, NaN]) {
+    const d = new Date(t);
+    out.push(d.toLocaleDateString('fa-IR', { timeZone: 'UTC' }),
+      d.toLocaleString('fa-IR', { timeZone: 'Asia/Tehran', dateStyle: 'full', timeStyle: 'medium' }),
+      d.toLocaleTimeString('fa-IR'),
+      d.toLocaleDateString('en-u-ca-persian', { timeZone: 'UTC', dateStyle: 'long' }),
+      d.toLocaleDateString('fa-AF', { calendar: 'persian', timeZone: '+03:30', month: 'long', day: 'numeric' }),
+      d.toLocaleDateString('fr', { timeZone: 'UTC', calendar: 'persian', year: '2-digit', month: '2-digit',
+        day: '2-digit', era: 'narrow' }));
+  }
+  return out.join('|');
+}`, [{ TZ: 'UTC' }]);
+});
+
+test('Persian leap corrections match Node on both sides of Nowruz', async t => {
+  // Probe every year around the corrected cycles. Let ICU supply the expected
+  // dates even when the nominal 33-year cycle misses the start by a day.
+  await matchesNodeIn(t, `
+export function newYears(): string {
+  const out: string[] = [];
+  for (let year = 1390; year <= 3020; year++) {
+    const start = 365 * (year - 1) + Math.floor((8 * year + 21) / 33) - 492268;
+    for (const delta of [-2, -1, 0]) {
+      const d = new Date((start + delta) * 86400000);
+      out.push(d.toLocaleDateString('en-u-ca-persian', { timeZone: 'UTC' }));
+    }
+  }
+  return out.join('|');
+}`, [{ TZ: 'UTC' }]);
+});
+
 test('Tabular Islamic, Indian, Coptic and Ethiopic calendars match Node across eras and leap days', async t => {
   const calendars = [['islamic-civil', 'ar-EG'], ['islamic-tbla', 'fr'], ['indian', 'hi-IN'],
     ['coptic', 'ar-EG'], ['ethiopic', 'am-ET'], ['ethioaa', 'am-ET']];
@@ -450,7 +487,7 @@ export function order(): string {
 test('Date operations requiring other locales or options fail at conversion', async t => {
   await rejects(t, [
     ['default locale', 'export function f(d: Date): string { return d.toLocaleDateString(); }', /literal locale/u],
-    ['default Persian calendar', 'export function f(d: Date): string { return d.toLocaleTimeString("fa-IR"); }', /Unsupported Date calendar/u],
+    ['unavailable calendar override', 'export function f(d: Date): string { return d.toLocaleTimeString("fa-IR", { calendar: "hebrew" }); }', /Unsupported Date calendar/u],
     ['unavailable calendar model', 'export function f(d: Date): string { return d.toLocaleDateString("en-u-ca-hebrew"); }', /Unsupported Date calendar/u],
     ['non-tabular Islamic calendar', 'export function f(d: Date): string { return d.toLocaleDateString("en-u-ca-islamic"); }', /Unsupported Date calendar/u],
     ['other calendar', 'export function f(d: Date): string { return d.toLocaleString("ja-JP", { calendar: "chinese" }); }', /Unsupported Date calendar/u],

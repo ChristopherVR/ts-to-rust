@@ -41,7 +41,7 @@ The numeric offset uses the actual instant. For the name only, [V8 maps instants
 
 `toLocaleString`, `toLocaleDateString` and `toLocaleTimeString` accept a literal locale or a nonempty array of literal locales. Node validates every entry and selects the first available locale. For example, `['zz-ZZ', 'fr-FR']` selects French. A list with no available locale fails at conversion.
 
-The compiler accepts locales available to its Node.js installation when the runtime can represent the resolved format. This includes regional and script variants such as `fr-CA`, `es-MX`, `sr-Cyrl-RS` and `sr-Latn-RS`. If a locale defaults to an unsupported calendar, as in `fa-IR`, request `calendar: 'gregory'` or add `-u-ca-gregory` to the locale.
+The compiler accepts locales available to its Node.js installation when the runtime can represent the resolved format. This includes regional and script variants such as `fr-CA`, `es-MX`, `sr-Cyrl-RS` and `sr-Latn-RS`. To override a locale's default calendar, request `calendar: 'gregory'` or add `-u-ca-gregory` to the locale.
 
 These methods use the host time zone by default. A literal `timeZone` selects a zone independently of the host. UTC and fixed offsets need no time zone dependencies. Invalid dates give `Invalid Date`.
 
@@ -88,6 +88,7 @@ The `calendar` option changes how the locale methods display a date. It leaves t
 - `japanese` uses the era boundaries and localized names from the compiler's ICU data. The transition follows midnight in the requested time zone. For example, Reiwa begins on May 1, 2019 in Tokyo, at 15:00 UTC on April 30. Some Japanese formats display the first year as `元`.
 - `islamic-civil` and `islamic-tbla` use a 30-year cycle with 11 leap days. The tabular `islamic-tbla` calendar starts one day earlier. For example, January 1, 1970 is Shawwal 22, 1389 AH in `islamic-civil` and Shawwal 23 in `islamic-tbla`. Other Islamic calendar variants, including `islamic` and `islamic-umalqura`, remain unsupported.
 - `indian` uses the Indian national calendar. The first month, Chaitra, starts on March 21 in Gregorian leap years and March 22 in other years.
+- `persian` is the default for `fa-IR`. The first six months have 31 days each, the next five have 30, and Esfand has 29 or 30. The runtime follows Node.js 24's ICU calendar, including 78 exceptions to the regular 33-year cycle. For example, March 20, 2025 is Esfand 30, 1403, and March 21 is Farvardin 1, 1404. The selected time zone determines when the local date changes.
 - `coptic`, `ethiopic` and `ethioaa` share twelve 30-day months and a final month of five or six days. They differ in how they count years. For example, September 12, 2023 starts year 1740 in the Coptic calendar, year 2016 in the Ethiopic calendar and year 7516 in the Ethiopic Amete Alem calendar.
 
 For Buddhist, ROC and Japanese calendar output, ICU uses Julian dates through October 4, 1582 and Gregorian dates starting October 15, 1582. The runtime applies this cutover after converting the instant to the requested zone.

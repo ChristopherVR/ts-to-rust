@@ -52,7 +52,11 @@ Top-level `await` in expressions and statements and top-level `for await` in the
 
 Bare imports such as `import './setup.js'` visit and validate the dependency and count toward loader timing. The compiler rejects observable initialization effects that cannot run as deterministic module data. Import attributes remain unsupported.
 
-`import.meta.url`, `import.meta.dirname` and `import.meta.filename` describe the source file at conversion time. String-literal indexing and `typeof import.meta` also compile. `import.meta.resolve(specifier)` accepts constant relative paths, absolute URLs and Node builtins. Node resolves them at conversion time against the source file URL, including query strings and fragments. Runtime specifiers, package lookups, detached calls, the full metadata object and `main` remain unsupported.
+`import.meta.url`, `import.meta.dirname` and `import.meta.filename` describe the source file at conversion time. String-literal indexing and `typeof import.meta` also compile.
+
+`import.meta.resolve(specifier)` accepts constant strings, including package names, subpaths, self-references, private `#` imports, relative paths, URLs and Node builtins. A local `const find = import.meta.resolve` or `const { resolve: find } = import.meta` can also make these calls. Declare the alias separately before its calls and keep it local. Both `typeof find` and `typeof import.meta.resolve` yield `"function"`.
+
+At conversion time the compiler asks Node’s ESM resolver to resolve each specifier against its source file URL. This respects the nearest installation, the package’s `imports` and `exports` maps, and the `import` condition. Resolution does not load the target or grant permission to import it. A URL can name a file that does not exist. If Node throws during resolution, conversion fails with its error code. Runtime specifiers, escaping resolver functions, the full metadata object and `main` remain unsupported.
 
 ### Import cycles
 

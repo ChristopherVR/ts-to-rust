@@ -1508,6 +1508,7 @@ pub mod __tsr_date {
         IslamicTbla,
         Alexandrian,
         Indian,
+        Persian,
     }
 
     pub struct Calendar {
@@ -1536,6 +1537,34 @@ pub mod __tsr_date {
         let day = elapsed - 354 * (year - 1) - (3 + 11 * year).div_euclid(30);
         let month = (2 * day / 59).min(11);
         (year, month, day - (59 * month + 1) / 2 + 1)
+    }
+
+    // ICU moves Nowruz a day earlier in these years. Found by comparing
+    // every 33-year-cycle year start in the Date range with Node's Intl.
+    fn persian_date(days: i64) -> (i64, i64, i64) {
+        const EARLY: &[i64] = &[
+            1503, 1602, 1635, 1668, 1701, 1734, 1767, 1800, 1833, 1866, 1899, 1932, 1965,
+            1998, 2031, 2060, 2064, 2097, 2130, 2159, 2163, 2192, 2196, 2225, 2229, 2258,
+            2262, 2291, 2295, 2324, 2328, 2357, 2361, 2390, 2394, 2423, 2427, 2456, 2460,
+            2489, 2493, 2522, 2526, 2555, 2559, 2588, 2592, 2621, 2625, 2654, 2658, 2687,
+            2691, 2720, 2724, 2749, 2753, 2757, 2782, 2786, 2790, 2819, 2823, 2848, 2852,
+            2856, 2881, 2885, 2889, 2914, 2918, 2922, 2947, 2951, 2955, 2980, 2984, 2988,
+        ];
+        // Year 1 starts on epoch day -492268. Eight leap days in 33 years
+        // give a cycle of 12053 days. Invert the uncorrected year start,
+        // then check whether today is the first day of an early year.
+        let start = |y: i64| 365 * (y - 1) + (8 * y + 21).div_euclid(33);
+        let elapsed = days + 492_268;
+        let mut year = (33 * elapsed + 12_056).div_euclid(12_053);
+        if elapsed + 1 == start(year + 1) && EARLY.binary_search(&(year + 1)).is_ok() {
+            year += 1;
+        }
+        let day = elapsed - start(year) + i64::from(EARLY.binary_search(&year).is_ok());
+        if day < 186 {
+            (year, day / 31, day % 31 + 1)
+        } else {
+            (year, 6 + (day - 186) / 30, (day - 186) % 30 + 1)
+        }
     }
 
     // Coptic and Ethiopic calendars share twelve 30-day months and a final
@@ -1579,6 +1608,7 @@ pub mod __tsr_date {
                 CalendarKind::IslamicTbla => islamic_date(days + 492_149),
                 CalendarKind::Alexandrian => alexandrian_date(days),
                 CalendarKind::Indian => indian_date(days, year),
+                CalendarKind::Persian => persian_date(days),
             };
             let index = calendar.eras.partition_point(|era| i64::from(era.0) <= days).saturating_sub(1);
             let (_, origin, reverse, name) = calendar.eras[index];

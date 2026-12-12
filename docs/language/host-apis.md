@@ -248,7 +248,7 @@ Domain names go through UTS #46 processing (the `idna` crate 1.1.0 with ICU4X 2.
 
 ### `import.meta`, `__dirname` and `__filename`
 
-`import.meta.url` is the `file:` URL of the module's source file, and `import.meta.dirname` and `import.meta.filename` its directory and path, fixed when the program is compiled (as Node.js reports the location of the module it runs). `new URL('data.json', import.meta.url)` therefore names a file next to the source. A direct [`import.meta.resolve()`](../modules/resolution.md#module-loading) call can resolve constant relative paths, URLs and Node builtins at conversion time. `__dirname` and `__filename` are the same in a CommonJS module (`.cts`) and fail at conversion in an ES module, where Node.js throws a `ReferenceError`.
+`import.meta.url` is the `file:` URL of the module's source file, and `import.meta.dirname` and `import.meta.filename` its directory and path, fixed when the program is compiled (as Node.js reports the location of the module it runs). `new URL('data.json', import.meta.url)` therefore names a file next to the source. [`import.meta.resolve()`](../modules/resolution.md#module-loading) resolves constant paths, URLs, Node builtins and package specifiers at conversion time, including calls through local constant aliases. `__dirname` and `__filename` are the same in a CommonJS module (`.cts`) and fail at conversion in an ES module, where Node.js throws a `ReferenceError`.
 
 ## `process`
 
