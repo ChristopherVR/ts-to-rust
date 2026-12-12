@@ -17,6 +17,7 @@ A thread-local loop with a microtask queue (promise jobs, `queueMicrotask`), a t
 - `await` of a native promise takes one job;
 - resolving a promise with another promise takes two more (NewPromiseResolveThenableJob, then the `then`);
 - `Promise.resolve(p)` returns `p`.
+- Resolving a promise with a `Uint8Array` retains the array. Writes through the original binding or a previous `await` are visible on the next `await`.
 
 A value of type `Item | Promise<Item>` can hold a compiled class instance or a promise. Storing or reading the value leaves the promise pending if it was pending. Use `instanceof Item` to select the direct object. `Promise.resolve(value)` preserves an existing promise's identity, and `await value` suspends even for a direct object. Narrow away null and undefined before settling a union. If the promise fulfills with a different type, narrow first before calling `Promise.resolve`.
 

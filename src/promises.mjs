@@ -213,7 +213,8 @@ export function createPromiseLowering(ctx) {
     if (!argument) return '';
     // A promise that never fulfills (`Promise<never>`, from `Promise.reject`) holds no value.
     if (argument.flags & (ts.TypeFlags.Void | ts.TypeFlags.Undefined | ts.TypeFlags.Never)) return 'promise<void>';
-    const inner = ctx.valueType(argument);
+    // A promise keeps its fulfillment after the resolving call has returned.
+    const inner = ctx.ownedType(argument);
     if (!inner || ['bytes', 'dataview', 'unit'].includes(inner) || ctx.hasFn(inner) || inner.startsWith('mut<')
         || inner.includes('promise<') || inner.includes('resolver<')) return '';
     return `promise<${inner}>`;

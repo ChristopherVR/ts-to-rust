@@ -85,11 +85,11 @@ function importedNames(input, name) {
 }
 
 // Every identifier and string literal of a TypeScript module: the member names it may use.
-function usedNames(input) {
-  const source = ts.createSourceFile(input, readFileSync(input, 'utf8'), ts.ScriptTarget.ES2022, true);
+function usedNames(input, replacements) {
+  const source = typeof input === 'string' ? ts.createSourceFile(input, readFileSync(input, 'utf8'), ts.ScriptTarget.ES2022, true) : input;
   const names = new Set();
   (function visit(node) {
-    if (ts.isIdentifier(node) || ts.isPrivateIdentifier(node) || ts.isStringLiteralLike(node)) names.add(node.text);
+    if (ts.isIdentifier(node) || ts.isPrivateIdentifier(node) || ts.isStringLiteralLike(node)) names.add(replacements?.get(node) ?? node.text);
     ts.forEachChild(node, visit);
   })(source);
   return names;
@@ -168,7 +168,8 @@ export function lowerPackages(input, projectRoot, names, sources = [input], { bu
   }
   const virtual = new Map();
   const environment = [];
-  const memberNames = new Set(sources.flatMap(file => [...usedNames(file)]));
+  const inputs = sources.map(file => callers?.getSourceFile(file) ?? file);
+  const memberNames = new Set(inputs.flatMap(input => [...usedNames(input)]));
   const argumentsAt = callers && callerArguments(callers, sources);
   const edits = new Map();
   for (const pkg of packages) {
@@ -181,7 +182,10 @@ export function lowerPackages(input, projectRoot, names, sources = [input], { bu
       edits.get(source).push({ start: name.getStart(source), end: name.end, text });
     }
     environment.push(...model.environment);
-    const files = emitPackage(model, types, names, { memberNames });
+    const used = types.consumerMethods.size
+      ? new Set(inputs.flatMap(input => [...usedNames(input, types.consumerMethods)]))
+      : memberNames;
+    const files = emitPackage(model, types, names, { memberNames: used });
     for (const file of files.values()) virtual.set(resolve(file.path), file);
     pkg.virtualEntry = resolve(virtualPath(pkg.entry));
   }

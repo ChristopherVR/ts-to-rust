@@ -1132,6 +1132,27 @@ export function inferTypes(model, { seeds, imported, recordClasses = new Map(), 
   const unsplittable = new Set();
   const methodCalls = new Map();
   const consumerMethods = new Map();
+  const consumerCopies = new Map();
+
+  function literalComparison(node, symbol) {
+    node = strip(node);
+    if (!ts.isBinaryExpression(node) || ![K.EqualsEqualsEqualsToken, K.ExclamationEqualsEqualsToken].includes(node.operatorToken.kind)) return;
+    const left = strip(node.left), right = strip(node.right);
+    if (isSymbolAt(left, symbol) && ts.isStringLiteralLike(right)) return right.text;
+    if (isSymbolAt(right, symbol) && ts.isStringLiteralLike(left)) return left.text;
+  }
+
+  function selectsLiteral(fn, tags) {
+    const symbol = checker.getSymbolAtLocation(fn.parameters[0].name);
+    const compares = node => {
+      const condition = ts.isIfStatement(node) ? node.expression : ts.isConditionalExpression(node) ? node.condition : undefined;
+      const literal = condition && literalComparison(condition, symbol);
+      return literal !== undefined && (!tags || tags.has(literal)) || !isFunctionNode(node) && ts.forEachChild(node, compares);
+    };
+    const changesTag = node => isSymbolAt(node, symbol) && (writes(node) || ts.isAssignmentTarget(node)
+      || ts.isVariableDeclaration(node.parent) && node.parent.name === node) || ts.forEachChild(node, changesTag);
+    return symbol && fn.body.statements.some(compares) && !changesTag(fn.body);
+  }
   function countRead(node, fn) {
     return ts.isPropertyAccessExpression(node) && node.name.text === 'length'
       && ts.isIdentifier(node.expression) && node.expression.text === 'arguments'
@@ -1233,7 +1254,48 @@ export function inferTypes(model, { seeds, imported, recordClasses = new Map(), 
         add(returnSlot(fn, suffix), fromType(part, info));
       }
     };
+    // A generic format parameter may select unrelated return types. Keep
+    // the original method for calls through values and nonliteral callers.
+    // For a direct literal call, infer a copy from the selected body. No
+    // assertion on its result and no extra promise reaction are needed.
+    function seedLiteralCalls(signature, fn, info, key) {
+      if (!signature.declaration?.typeParameters?.length || !ts.isFunctionExpression(fn)
+          || !fn.parameters.length || fn.parameters.some(p => !ts.isIdentifier(p.name) || p.initializer || p.dotDotDotToken)
+          || info.base || subclassesOf(info).length || owners.get(fn)?.length !== 1 || readsArguments(fn)) return;
+      const sites = seeds.argumentsAt?.get(signatureKey(signature.declaration))?.sites ?? [];
+      const groups = new Map();
+      for (const { name, count } of sites) {
+        const call = name.parent.parent;
+        if (!ts.isCallExpression(call) || name.text !== key || !count || count > fn.parameters.length) continue;
+        const arg = strip(call.arguments[0]);
+        if (!ts.isStringLiteralLike(arg)) continue;
+        if (!groups.has(arg.text)) groups.set(arg.text, new Map());
+        const counts = groups.get(arg.text);
+        if (!counts.has(count)) counts.set(count, []);
+        counts.get(count).push(name);
+      }
+      if (!groups.size || !selectsLiteral(fn)) return;
+      if (!consumerCopies.has(fn)) consumerCopies.set(fn, { key, copies: new Map() });
+      const { copies } = consumerCopies.get(fn);
+      for (const [tag, counts] of groups) {
+        for (const [count, calls] of counts) {
+          const id = JSON.stringify([tag, count]);
+          if (!copies.has(id)) {
+            const index = copies.size;
+            let name = key + 'AtTag' + index;
+            while (info.members.has(name) || info.statics.has(name) || own.get(info).has(name)) name += 'X';
+            copies.set(id, { key: name, count, suffix: '@format' + index, tag, index });
+          }
+          const copy = copies.get(id);
+          for (const name of calls) consumerMethods.set(name, copy.key);
+          seedSignature(signature, fn, info, copy.suffix, count);
+          add(paramSlot(fn.parameters[0], copy.suffix), ['string']);
+          for (const param of fn.parameters.slice(count)) add(paramSlot(param, copy.suffix), ['undefined']);
+        }
+      }
+    }
     const seedMethod = (signatures, fn, info, key) => {
+      if (signatures.length === 1) seedLiteralCalls(signatures[0], fn, info, key);
       const selectsCount = node => countRead(node, fn) || ts.forEachChild(node, selectsCount);
       if (!seeds.argumentsAt || signatures.length < 2 || !ts.isFunctionExpression(fn)
           || fn.parameters.some(p => p.initializer || p.dotDotDotToken || !ts.isIdentifier(p.name))
@@ -1296,6 +1358,7 @@ export function inferTypes(model, { seeds, imported, recordClasses = new Map(), 
             const done = seeded.get(fn);
             if (done.has(signature)) continue;
             done.add(signature);
+            seedLiteralCalls(signature, fn, info, key);
             seedOverloads([signature], fn, info);
           }
         }
@@ -1352,7 +1415,7 @@ export function inferTypes(model, { seeds, imported, recordClasses = new Map(), 
   }
   const checkerSeeds = new Map();
   function seedFunction(fn, s) {
-    if (methodCopies.has(fn)) return;
+    if (methodCopies.has(fn) || s && consumerCopies.has(fn)) return;
     const seeds = checkerSeeds.get(fn);
     if (!seeds) return;
     if (!s || !specializable(fn)) {
@@ -2084,7 +2147,9 @@ export function inferTypes(model, { seeds, imported, recordClasses = new Map(), 
   // as TypeScript narrows a declared union on assignment. Code is followed back through enclosing
   // blocks and `if` statements; loops, `catch`, `case` and function boundaries end the search.
   const assignmentFacts = new Map();
-  const isSymbolAt = (node, symbol) => ts.isIdentifier(node) && model.resolve(checker.getSymbolAtLocation(node)) === symbol;
+  function isSymbolAt(node, symbol) {
+    return ts.isIdentifier(node) && model.resolve(checker.getSymbolAtLocation(node)) === symbol;
+  }
   function writesLocal(node, symbol) {
     return writesIn(node).has(symbol);
   }
@@ -4257,9 +4322,9 @@ export function inferTypes(model, { seeds, imported, recordClasses = new Map(), 
         return { value: info.constant.value };
       }
     }
-    if (context?.spec?.tag !== undefined && ts.isBinaryExpression(node) && node.operatorToken.kind === K.EqualsEqualsEqualsToken
-        && ts.isStringLiteral(node.right) && isSymbolAt(node.left, checker.getSymbolAtLocation(context.spec.fn.parameters[0].name))) {
-      return { value: context.spec.tag === node.right.text };
+    if (context?.spec?.tag !== undefined && ts.isBinaryExpression(node)) {
+      const literal = literalComparison(node, checker.getSymbolAtLocation(context.spec.fn.parameters[0].name));
+      if (literal !== undefined) return { value: (context.spec.tag === literal) === (node.operatorToken.kind === K.EqualsEqualsEqualsToken) };
     }
     if (context?.spec?.count !== undefined) {
       if (countRead(node, context.spec.fn)) return { value: context.spec.count };
@@ -5733,6 +5798,9 @@ export function inferTypes(model, { seeds, imported, recordClasses = new Map(), 
       } else if (!specializable(root) || valueUses.has(root) || exportUses.has(root)) {
         // A top-level function runs as its copies; its shared copy only where it is a value.
         walkFunction(root, shared.get(root) ?? kind);
+        for (const copy of consumerCopies.get(root)?.copies.values() ?? []) {
+          walkFunction(root, shared.get(root) ?? kind, { fn: root, ...copy });
+        }
       }
     }
     seedReturnedMethods?.();
@@ -5844,14 +5912,7 @@ export function inferTypes(model, { seeds, imported, recordClasses = new Map(), 
       if (info.base || subclassesOf(info).length || programCallable(info.symbol)) continue;
       const key = [...info.members].find(([, member]) => member.fn === fn)?.[0];
       if (!key) continue;
-      const symbol = checker.getSymbolAtLocation(fn.parameters[0].name);
-      const compares = node => ts.isIfStatement(node) && ts.isBinaryExpression(node.expression)
-        && node.expression.operatorToken.kind === K.EqualsEqualsEqualsToken
-        && isSymbolAt(node.expression.left, symbol) && ts.isStringLiteral(node.expression.right)
-        && tags.has(node.expression.right.text);
-      const changesTag = node => isSymbolAt(node, symbol) && (writes(node) || ts.isAssignmentTarget(node)
-        || ts.isVariableDeclaration(node.parent) && node.parent.name === node) || ts.forEachChild(node, changesTag);
-      if (!symbol || !fn.body.statements.some(compares) || changesTag(fn.body)) continue;
+      if (!selectsLiteral(fn, tags)) continue;
       const copies = new Map();
       for (const tag of tags) {
         const index = copies.size;
@@ -6951,6 +7012,7 @@ export function inferTypes(model, { seeds, imported, recordClasses = new Map(), 
       return Boolean(facts?.length) && facts.every(fact => fact === 'string');
     },
     consumerMethods,
+    consumerCopies: fn => consumerCopies.get(fn),
     tableMutated,
     tableType: (table, classRef) => resultFor(tableSlots.get(table), classRef),
     constructorAliases,

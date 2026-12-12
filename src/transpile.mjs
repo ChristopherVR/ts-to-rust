@@ -552,6 +552,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
   // Async functions and promises (see src/promises.mjs).
   const implicitReasons = [];
   const promises = createPromiseLowering({
+    ownedType,
     resolvedResult: (node, locals) => generators.resolvedResult(node, locals),
     unionAt, unionType, unionPrimitives: UNION_PRIMITIVES, fnOf, funcOf, fnFromFunc, condition: (node, locals) => condition(node, locals),
     handlerClosure: (node, locals, expected) => closureExpression(node, locals, expected, false, { handler: true }),
@@ -4207,6 +4208,9 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       // SameValue compares a collection's handle, even when its contents agree.
       if (ts.isIdentifier(callee.expression) && callee.expression.text === 'Object'
           && callee.name.text === 'is' && builtin(callee.expression)) return false;
+      // Promise.resolve retains the original object, including subsequent mutations.
+      if (ts.isIdentifier(callee.expression) && callee.expression.text === 'Promise' && builtin(callee.expression)
+          && callee.name.text === 'resolve') return false;
       if (ts.isIdentifier(callee.expression) && isLibrary(checker.getSymbolAtLocation(callee.expression))
           && isLibrary(checker.getSymbolAtLocation(callee.name))) return true;
       // A built-in method that reads what it is given: `concat`, and the bytes of a typed array

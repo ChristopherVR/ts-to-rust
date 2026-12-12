@@ -7013,6 +7013,24 @@ function inferTypes(model, { seeds, imported, recordClasses = /* @__PURE__ */ ne
   const unsplittable = /* @__PURE__ */ new Set();
   const methodCalls = /* @__PURE__ */ new Map();
   const consumerMethods = /* @__PURE__ */ new Map();
+  const consumerCopies = /* @__PURE__ */ new Map();
+  function literalComparison(node, symbol) {
+    node = strip2(node);
+    if (!typescript_default.isBinaryExpression(node) || ![K4.EqualsEqualsEqualsToken, K4.ExclamationEqualsEqualsToken].includes(node.operatorToken.kind)) return;
+    const left = strip2(node.left), right = strip2(node.right);
+    if (isSymbolAt(left, symbol) && typescript_default.isStringLiteralLike(right)) return right.text;
+    if (isSymbolAt(right, symbol) && typescript_default.isStringLiteralLike(left)) return left.text;
+  }
+  function selectsLiteral(fn, tags) {
+    const symbol = checker.getSymbolAtLocation(fn.parameters[0].name);
+    const compares = (node) => {
+      const condition = typescript_default.isIfStatement(node) ? node.expression : typescript_default.isConditionalExpression(node) ? node.condition : void 0;
+      const literal = condition && literalComparison(condition, symbol);
+      return literal !== void 0 && (!tags || tags.has(literal)) || !isFunctionNode(node) && typescript_default.forEachChild(node, compares);
+    };
+    const changesTag = (node) => isSymbolAt(node, symbol) && (writes(node) || typescript_default.isAssignmentTarget(node) || typescript_default.isVariableDeclaration(node.parent) && node.parent.name === node) || typescript_default.forEachChild(node, changesTag);
+    return symbol && fn.body.statements.some(compares) && !changesTag(fn.body);
+  }
   function countRead(node, fn) {
     return typescript_default.isPropertyAccessExpression(node) && node.name.text === "length" && typescript_default.isIdentifier(node.expression) && node.expression.text === "arguments" && !checker.getSymbolAtLocation(node.expression)?.valueDeclaration && typescript_default.findAncestor(node, (n) => isFunctionNode(n) && !typescript_default.isArrowFunction(n)) === fn;
   }
@@ -7032,6 +7050,40 @@ function inferTypes(model, { seeds, imported, recordClasses = /* @__PURE__ */ ne
   }
   let seedReturnedMethods;
   if (seeds) {
+    let seedLiteralCalls = function(signature2, fn, info, key) {
+      if (!signature2.declaration?.typeParameters?.length || !typescript_default.isFunctionExpression(fn) || !fn.parameters.length || fn.parameters.some((p) => !typescript_default.isIdentifier(p.name) || p.initializer || p.dotDotDotToken) || info.base || subclassesOf(info).length || owners.get(fn)?.length !== 1 || readsArguments(fn)) return;
+      const sites = seeds.argumentsAt?.get(signatureKey(signature2.declaration))?.sites ?? [];
+      const groups = /* @__PURE__ */ new Map();
+      for (const { name, count } of sites) {
+        const call2 = name.parent.parent;
+        if (!typescript_default.isCallExpression(call2) || name.text !== key || !count || count > fn.parameters.length) continue;
+        const arg = strip2(call2.arguments[0]);
+        if (!typescript_default.isStringLiteralLike(arg)) continue;
+        if (!groups.has(arg.text)) groups.set(arg.text, /* @__PURE__ */ new Map());
+        const counts = groups.get(arg.text);
+        if (!counts.has(count)) counts.set(count, []);
+        counts.get(count).push(name);
+      }
+      if (!groups.size || !selectsLiteral(fn)) return;
+      if (!consumerCopies.has(fn)) consumerCopies.set(fn, { key, copies: /* @__PURE__ */ new Map() });
+      const { copies } = consumerCopies.get(fn);
+      for (const [tag, counts] of groups) {
+        for (const [count, calls] of counts) {
+          const id = JSON.stringify([tag, count]);
+          if (!copies.has(id)) {
+            const index = copies.size;
+            let name = key + "AtTag" + index;
+            while (info.members.has(name) || info.statics.has(name) || own.get(info).has(name)) name += "X";
+            copies.set(id, { key: name, count, suffix: "@format" + index, tag, index });
+          }
+          const copy = copies.get(id);
+          for (const name of calls) consumerMethods.set(name, copy.key);
+          seedSignature(signature2, fn, info, copy.suffix, count);
+          add(paramSlot(fn.parameters[0], copy.suffix), ["string"]);
+          for (const param of fn.parameters.slice(count)) add(paramSlot(param, copy.suffix), ["undefined"]);
+        }
+      }
+    };
     const { declarations: declarations2, exports: runtimeExports, packageName: packageName5 } = seeds;
     const returnedInterfaces = [];
     let moduleSymbol = declarations2 && checker.getSymbolAtLocation(declarations2);
@@ -7094,6 +7146,7 @@ function inferTypes(model, { seeds, imported, recordClasses = /* @__PURE__ */ ne
       }
     };
     const seedMethod = (signatures, fn, info, key) => {
+      if (signatures.length === 1) seedLiteralCalls(signatures[0], fn, info, key);
       const selectsCount = (node) => countRead(node, fn) || typescript_default.forEachChild(node, selectsCount);
       if (!seeds.argumentsAt || signatures.length < 2 || !typescript_default.isFunctionExpression(fn) || fn.parameters.some((p) => p.initializer || p.dotDotDotToken || !typescript_default.isIdentifier(p.name)) || signatures.some((sig) => !sig.declaration || sig.getParameters().length > fn.parameters.length || sig.declaration.parameters.some((p) => p.dotDotDotToken)) || info.base || [...classes.values()].some((other) => other.base === info) || !selectsCount(fn.body)) return seedOverloads(signatures, fn, info);
       const copies = /* @__PURE__ */ new Map();
@@ -7143,6 +7196,7 @@ function inferTypes(model, { seeds, imported, recordClasses = /* @__PURE__ */ ne
             const done = seeded.get(fn);
             if (done.has(signature2)) continue;
             done.add(signature2);
+            seedLiteralCalls(signature2, fn, info, key);
             seedOverloads([signature2], fn, info);
           }
         }
@@ -7194,7 +7248,7 @@ function inferTypes(model, { seeds, imported, recordClasses = /* @__PURE__ */ ne
   }
   const checkerSeeds = /* @__PURE__ */ new Map();
   function seedFunction(fn, s) {
-    if (methodCopies.has(fn)) return;
+    if (methodCopies.has(fn) || s && consumerCopies.has(fn)) return;
     const seeds2 = checkerSeeds.get(fn);
     if (!seeds2) return;
     if (!s || !specializable(fn)) {
@@ -7817,7 +7871,9 @@ function inferTypes(model, { seeds, imported, recordClasses = /* @__PURE__ */ ne
   const recordOperands = /* @__PURE__ */ new Map();
   const assertedArguments = /* @__PURE__ */ new Set();
   const assignmentFacts = /* @__PURE__ */ new Map();
-  const isSymbolAt = (node, symbol) => typescript_default.isIdentifier(node) && model.resolve(checker.getSymbolAtLocation(node)) === symbol;
+  function isSymbolAt(node, symbol) {
+    return typescript_default.isIdentifier(node) && model.resolve(checker.getSymbolAtLocation(node)) === symbol;
+  }
   function writesLocal(node, symbol) {
     return writesIn(node).has(symbol);
   }
@@ -9638,8 +9694,9 @@ function inferTypes(model, { seeds, imported, recordClasses = /* @__PURE__ */ ne
         return { value: info.constant.value };
       }
     }
-    if (context?.spec?.tag !== void 0 && typescript_default.isBinaryExpression(node) && node.operatorToken.kind === K4.EqualsEqualsEqualsToken && typescript_default.isStringLiteral(node.right) && isSymbolAt(node.left, checker.getSymbolAtLocation(context.spec.fn.parameters[0].name))) {
-      return { value: context.spec.tag === node.right.text };
+    if (context?.spec?.tag !== void 0 && typescript_default.isBinaryExpression(node)) {
+      const literal = literalComparison(node, checker.getSymbolAtLocation(context.spec.fn.parameters[0].name));
+      if (literal !== void 0) return { value: context.spec.tag === literal === (node.operatorToken.kind === K4.EqualsEqualsEqualsToken) };
     }
     if (context?.spec?.count !== void 0) {
       if (countRead(node, context.spec.fn)) return { value: context.spec.count };
@@ -10937,6 +10994,9 @@ function inferTypes(model, { seeds, imported, recordClasses = /* @__PURE__ */ ne
         for (const copy of methodCopies.get(root2).values()) walkFunction(root2, shared.get(root2) ?? kind, { fn: root2, ...copy });
       } else if (!specializable(root2) || valueUses.has(root2) || exportUses.has(root2)) {
         walkFunction(root2, shared.get(root2) ?? kind);
+        for (const copy of consumerCopies.get(root2)?.copies.values() ?? []) {
+          walkFunction(root2, shared.get(root2) ?? kind, { fn: root2, ...copy });
+        }
       }
     }
     seedReturnedMethods?.();
@@ -11042,10 +11102,7 @@ function inferTypes(model, { seeds, imported, recordClasses = /* @__PURE__ */ ne
       if (info.base || subclassesOf(info).length || programCallable(info.symbol)) continue;
       const key = [...info.members].find(([, member]) => member.fn === fn)?.[0];
       if (!key) continue;
-      const symbol = checker.getSymbolAtLocation(fn.parameters[0].name);
-      const compares = (node) => typescript_default.isIfStatement(node) && typescript_default.isBinaryExpression(node.expression) && node.expression.operatorToken.kind === K4.EqualsEqualsEqualsToken && isSymbolAt(node.expression.left, symbol) && typescript_default.isStringLiteral(node.expression.right) && tags.has(node.expression.right.text);
-      const changesTag = (node) => isSymbolAt(node, symbol) && (writes(node) || typescript_default.isAssignmentTarget(node) || typescript_default.isVariableDeclaration(node.parent) && node.parent.name === node) || typescript_default.forEachChild(node, changesTag);
-      if (!symbol || !fn.body.statements.some(compares) || changesTag(fn.body)) continue;
+      if (!selectsLiteral(fn, tags)) continue;
       const copies = /* @__PURE__ */ new Map();
       for (const tag of tags) {
         const index = copies.size;
@@ -12034,6 +12091,7 @@ function inferTypes(model, { seeds, imported, recordClasses = /* @__PURE__ */ ne
       return Boolean(facts2?.length) && facts2.every((fact) => fact === "string");
     },
     consumerMethods,
+    consumerCopies: (fn) => consumerCopies.get(fn),
     tableMutated,
     tableType: (table, classRef) => resultFor(tableSlots.get(table), classRef),
     constructorAliases,
@@ -12737,7 +12795,12 @@ function emitPackage(model, types, rootNames, { errors, memberNames, extraClasse
   const usedConstructors = /* @__PURE__ */ new Set();
   const queue = [];
   const names = memberNames === void 0 ? void 0 : new Set(memberNames);
-  const liveMember = (key) => names === void 0 || names.has(key);
+  function liveMember(key, member) {
+    if (!names || names.has(key)) return true;
+    if (!member?.fn) return false;
+    const copies2 = types.consumerCopies(member.fn)?.copies ?? types.methodCopies(member.fn);
+    return copies2 && [...copies2.values()].some((copy) => names.has(copy.key));
+  }
   const scannedMembers = /* @__PURE__ */ new Set();
   const hoistedCache2 = /* @__PURE__ */ new Map();
   const declarationOf2 = new SymbolMap();
@@ -12801,7 +12864,7 @@ function emitPackage(model, types, rootNames, { errors, memberNames, extraClasse
   }
   function scanMembers(info) {
     for (const [key, member] of [...info.members, ...info.statics]) {
-      if (!liveMember(key) || scannedMembers.has(member)) continue;
+      if (!liveMember(key, member) || scannedMembers.has(member)) continue;
       scannedMembers.add(member);
       for (const part of [member.fn, member.init, member.get, member.set]) if (part) scan(part);
     }
@@ -12950,12 +13013,13 @@ function emitPackage(model, types, rootNames, { errors, memberNames, extraClasse
       const info = declaration.info;
       scanCalls(info.decl, "");
       for (const [key, member] of [...info.members, ...info.statics]) {
-        if (!liveMember(key)) continue;
+        if (!liveMember(key, member)) continue;
         for (const part of [member.fn, member.init, member.get, member.set]) {
           if (!part) continue;
-          const copies2 = types.methodCopies(part);
+          const formats = types.consumerCopies(part);
+          const copies2 = formats?.copies ?? types.methodCopies(part);
+          if (!copies2 || formats && liveMember(key)) scanCalls(part, "");
           if (copies2) for (const copy of copies2.values()) scanCalls(part, copy.suffix);
-          else scanCalls(part, "");
         }
       }
     } else if (declaration.kind === "variable" && declaration.info.init && !declaration.info.constant) {
@@ -13072,7 +13136,7 @@ function emitPackage(model, types, rootNames, { errors, memberNames, extraClasse
     if (declaration.kind !== "class") continue;
     const info = declaration.info;
     for (const [key, member] of info.members) {
-      if (member.kind !== "method" || !liveMember(key) || member.fn.getSourceFile() === info.module.source) continue;
+      if (member.kind !== "method" || !liveMember(key, member) || member.fn.getSourceFile() === info.module.source) continue;
       const fn = member.fn;
       if (foreignMethods.has(fn)) continue;
       const module = moduleOf(fn);
@@ -13202,7 +13266,7 @@ ${fields.map((field) => `  ${field.key}: ${field.type} = undefined;
       const nodes = node && !declaration.info.constant ? [node] : [];
       if (declaration.kind === "class") {
         for (const [key, member] of [...declaration.info.members, ...declaration.info.statics]) {
-          if (!liveMember(key)) continue;
+          if (!liveMember(key, member)) continue;
           nodes.push(...[member.fn, member.init, member.get, member.set].filter(Boolean));
         }
       }
@@ -13790,7 +13854,7 @@ ${fields.map((field) => `  ${field.key}: ${field.type} = undefined;
     bodyText(ctor, out, classRef, typed2, edits);
     out.add("\n");
     for (const [key, member] of info.members) {
-      if (!liveMember(key)) continue;
+      if (!liveMember(key, member)) continue;
       if (member.kind === "method") emitMethod(key, member.fn, out, classRef, typed2, "");
       if (member.kind === "accessor") {
         const owner = info.base && types.declaringClass(info.base, key);
@@ -13801,7 +13865,7 @@ ${fields.map((field) => `  ${field.key}: ${field.type} = undefined;
       }
     }
     for (const [key, member] of info.statics) {
-      if (member.kind === "method" && liveMember(key)) emitMethod(key, member.fn, out, classRef, typed2, "static ");
+      if (member.kind === "method" && liveMember(key, member)) emitMethod(key, member.fn, out, classRef, typed2, "static ");
     }
     for (const [index2, keys2] of recordFactories(info).entries()) {
       const params2 = keys2.map((key) => {
@@ -13813,8 +13877,10 @@ ${fields.map((field) => `  ${field.key}: ${field.type} = undefined;
     out.add("}\n");
   }
   function forEachMethod(fn, emit) {
-    const copies2 = types.methodCopies(fn);
+    const formats = types.consumerCopies(fn);
+    const copies2 = formats?.copies ?? types.methodCopies(fn);
     if (!copies2) return emit();
+    if (formats && liveMember(formats.key)) emit();
     const saved = env;
     try {
       for (const copy of copies2.values()) {
@@ -16326,11 +16392,11 @@ function importedNames(input, name) {
   }
   return all ? void 0 : names;
 }
-function usedNames(input) {
-  const source = typescript_default.createSourceFile(input, readFileSync3(input, "utf8"), typescript_default.ScriptTarget.ES2022, true);
+function usedNames(input, replacements) {
+  const source = typeof input === "string" ? typescript_default.createSourceFile(input, readFileSync3(input, "utf8"), typescript_default.ScriptTarget.ES2022, true) : input;
   const names = /* @__PURE__ */ new Set();
   (function visit(node) {
-    if (typescript_default.isIdentifier(node) || typescript_default.isPrivateIdentifier(node) || typescript_default.isStringLiteralLike(node)) names.add(node.text);
+    if (typescript_default.isIdentifier(node) || typescript_default.isPrivateIdentifier(node) || typescript_default.isStringLiteralLike(node)) names.add(replacements?.get(node) ?? node.text);
     typescript_default.forEachChild(node, visit);
   })(source);
   return names;
@@ -16400,7 +16466,8 @@ function lowerPackages(input, projectRoot, names, sources = [input], { builtinPa
   }
   const virtual = /* @__PURE__ */ new Map();
   const environment = [];
-  const memberNames = new Set(sources.flatMap((file) => [...usedNames(file)]));
+  const inputs = sources.map((file) => callers?.getSourceFile(file) ?? file);
+  const memberNames = new Set(inputs.flatMap((input2) => [...usedNames(input2)]));
   const argumentsAt = callers && callerArguments(callers, sources);
   const edits = /* @__PURE__ */ new Map();
   for (const pkg of packages) {
@@ -16413,7 +16480,8 @@ function lowerPackages(input, projectRoot, names, sources = [input], { builtinPa
       edits.get(source).push({ start: name.getStart(source), end: name.end, text });
     }
     environment.push(...model.environment);
-    const files = emitPackage(model, types, names2, { memberNames });
+    const used = types.consumerMethods.size ? new Set(inputs.flatMap((input2) => [...usedNames(input2, types.consumerMethods)])) : memberNames;
+    const files = emitPackage(model, types, names2, { memberNames: used });
     for (const file of files.values()) virtual.set(resolve6(file.path), file);
     pkg.virtualEntry = resolve6(virtualPath(pkg.entry));
   }
@@ -22031,7 +22099,7 @@ function createPromiseLowering(ctx) {
     if (argument && isThenable(argument) && !optionalThen(argument)) argument = checker.getAwaitedType(argument);
     if (!argument) return "";
     if (argument.flags & (typescript_default.TypeFlags.Void | typescript_default.TypeFlags.Undefined | typescript_default.TypeFlags.Never)) return "promise<void>";
-    const inner = ctx.valueType(argument);
+    const inner = ctx.ownedType(argument);
     if (!inner || ["bytes", "dataview", "unit"].includes(inner) || ctx.hasFn(inner) || inner.startsWith("mut<") || inner.includes("promise<") || inner.includes("resolver<")) return "";
     return `promise<${inner}>`;
   }
@@ -26200,6 +26268,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
   let currentThis;
   const implicitReasons = [];
   const promises = createPromiseLowering({
+    ownedType,
     resolvedResult: (node, locals) => generators.resolvedResult(node, locals),
     unionAt,
     unionType,
@@ -29330,6 +29399,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       if (typescript_default.isIdentifier(callee)) return isLibrary(checker.getSymbolAtLocation(callee));
       if (!typescript_default.isPropertyAccessExpression(callee)) return false;
       if (typescript_default.isIdentifier(callee.expression) && callee.expression.text === "Object" && callee.name.text === "is" && builtin(callee.expression)) return false;
+      if (typescript_default.isIdentifier(callee.expression) && callee.expression.text === "Promise" && builtin(callee.expression) && callee.name.text === "resolve") return false;
       if (typescript_default.isIdentifier(callee.expression) && isLibrary(checker.getSymbolAtLocation(callee.expression)) && isLibrary(checker.getSymbolAtLocation(callee.name))) return true;
       if (!isLibrary(checker.getSymbolAtLocation(callee.name))) return false;
       if (callee.name.text === "concat") return true;

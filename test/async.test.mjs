@@ -4047,6 +4047,21 @@ export async function f(): Promise<number> { return await t; }`, /thenable|unsup
 // An async function owns a copy of a Uint8Array argument; assigning the parameter again
 // (ole2's `aesCbcDecryptRaw` padding `data = padded`) rebinds that copy, and the caller's bytes
 // stay as they were.
+test('Promise.resolve retains the byte array across mutation and repeated awaits', async t => {
+  await compare(t, `
+    export async function bytes(): Promise<string> {
+      const data = new Uint8Array([11, 22]);
+      const pending = Promise.resolve(data);
+      data[0] = 44;
+      const first = await pending;
+      const before = first.join(',');
+      first[1] = 99;
+      const second = await pending;
+      return [before, second.join(','), String(first === second), String(data === second)].join('/');
+    }
+  `, ['bytes']);
+});
+
 test('an async function assigns its Uint8Array parameter again', async t => {
   await compare(t, `
 async function pad(data: Uint8Array): Promise<Uint8Array> {

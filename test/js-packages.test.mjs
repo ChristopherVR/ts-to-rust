@@ -381,6 +381,90 @@ test('returned interfaces seed optional callback omissions and constrained argum
   `, ['--compile-package', 'archive']);
 });
 
+test('literal format arguments specialize generic package method results and keep promise order', async t => {
+  await matchesNode(t, [{ archive: {
+    'package.json': JSON.stringify({ name: 'archive', main: 'index.js', types: 'index.d.ts' }),
+    'index.d.ts': `
+      interface Formats { text: string; bytes: Uint8Array }
+      interface Entry { read<T extends keyof Formats>(format: T): Promise<Formats[T]> }
+      export class Archive { file(): Entry; }
+    `,
+    'index.js': `
+      function Entry() {}
+      Entry.prototype.read = function(format) {
+        if (format === "text") return Promise.resolve("hello");
+        return Promise.resolve(new Uint8Array([65, 66]));
+      };
+      function Archive() {}
+      Archive.prototype.file = function() { return new Entry(); };
+      exports.Archive = Archive;
+    `,
+  } }], `
+    import { Archive } from 'archive';
+    export async function main(): Promise<string> {
+      const entry = new Archive().file();
+      const log: string[] = [];
+      const text = entry.read("text").then(value => { log.push(value.toUpperCase()); });
+      const bytes = entry.read("bytes").then(value => { log.push(value.join(",")); });
+      log.push("sync");
+      await bytes;
+      await text;
+      return log.join("/");
+    }
+  `, ['--compile-package', 'archive']);
+});
+
+test('a single caller selects the other arm of a literal format comparison', async t => {
+  await matchesNode(t, [{ data: {
+    'package.json': JSON.stringify({ name: 'data', main: 'index.js', types: 'index.d.ts' }),
+    'index.d.ts': `
+      interface Result { text: string; count: number }
+      export class Reader { get<T extends keyof Result>(kind: T): Result[T] }
+    `,
+    'index.js': `
+      function Reader() {}
+      Reader.prototype.get = function(kind) { return "text" !== kind ? 41 : "x"; };
+      exports.Reader = Reader;
+    `,
+  } }], `
+    import { Reader } from 'data';
+    export function main(): string { return String(new Reader().get("count") + 1); }
+  `, ['--compile-package', 'data']);
+});
+
+test('format methods retain dynamic callers, omitted arguments and existing method names', async t => {
+  await matchesNode(t, [{ archive: {
+    'package.json': JSON.stringify({ name: 'archive', main: 'index.js', types: 'index.d.ts' }),
+    'index.d.ts': `
+      export class Archive {
+        read<T extends 'text' | 'bytes'>(format: T, suffix?: string): string;
+        readAtTag0(): string;
+        other(): string;
+      }
+    `,
+    'index.js': `
+      function Archive() {}
+      Archive.prototype.read = function(format, suffix) {
+        if (format === "text") return "t" + (suffix || "!");
+        return "b" + (suffix || "?");
+      };
+      Archive.prototype.readAtTag0 = function() { return "existing"; };
+      Archive.prototype.other = function() { return this.read("bytes", "."); };
+      exports.Archive = Archive;
+    `,
+  } }], `
+    import { Archive } from 'archive';
+    function call(archive: Archive, format: 'bytes' | 'text'): string {
+      return archive.read(format);
+    }
+    export function main(): string {
+      const archive = new Archive();
+      return [archive.read("text"), archive.read("text", "+"), archive.read("bytes"),
+        call(archive, "bytes"), call(archive, "text"), archive.other(), archive.readAtTag0()].join("/");
+    }
+  `, ['--compile-package', 'archive']);
+});
+
 test('declared dictionary interfaces can hold instances of a private class', async t => {
   await matchesNode(t, [{ store: {
     'package.json': JSON.stringify({ name: 'store', version: '1.0.0', main: 'index.js', types: 'index.d.ts' }),

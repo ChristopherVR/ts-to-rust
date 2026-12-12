@@ -399,7 +399,12 @@ export function emitPackage(model, types, rootNames, { errors, memberNames, extr
   const usedConstructors = new Set();
   const queue = [];
   const names = memberNames === undefined ? undefined : new Set(memberNames);
-  const liveMember = key => names === undefined || names.has(key);
+  function liveMember(key, member) {
+    if (!names || names.has(key)) return true;
+    if (!member?.fn) return false;
+    const copies = types.consumerCopies(member.fn)?.copies ?? types.methodCopies(member.fn);
+    return copies && [...copies.values()].some(copy => names.has(copy.key));
+  }
   const scannedMembers = new Set();
   const hoistedCache = new Map();
   const declarationOf = new SymbolMap();
@@ -470,7 +475,7 @@ export function emitPackage(model, types, rootNames, { errors, memberNames, extr
   }
   function scanMembers(info) {
     for (const [key, member] of [...info.members, ...info.statics]) {
-      if (!liveMember(key) || scannedMembers.has(member)) continue;
+      if (!liveMember(key, member) || scannedMembers.has(member)) continue;
       scannedMembers.add(member);
       for (const part of [member.fn, member.init, member.get, member.set]) if (part) scan(part);
     }
@@ -651,12 +656,13 @@ export function emitPackage(model, types, rootNames, { errors, memberNames, extr
       const info = declaration.info;
       scanCalls(info.decl, '');
       for (const [key, member] of [...info.members, ...info.statics]) {
-        if (!liveMember(key)) continue;
+        if (!liveMember(key, member)) continue;
         for (const part of [member.fn, member.init, member.get, member.set]) {
           if (!part) continue;
-          const copies = types.methodCopies(part);
+          const formats = types.consumerCopies(part);
+          const copies = formats?.copies ?? types.methodCopies(part);
+          if (!copies || formats && liveMember(key)) scanCalls(part, '');
           if (copies) for (const copy of copies.values()) scanCalls(part, copy.suffix);
-          else scanCalls(part, '');
         }
       }
     } else if (declaration.kind === 'variable' && declaration.info.init && !declaration.info.constant) {
@@ -780,7 +786,7 @@ export function emitPackage(model, types, rootNames, { errors, memberNames, extr
     if (declaration.kind !== 'class') continue;
     const info = declaration.info;
     for (const [key, member] of info.members) {
-      if (member.kind !== 'method' || !liveMember(key) || member.fn.getSourceFile() === info.module.source) continue;
+      if (member.kind !== 'method' || !liveMember(key, member) || member.fn.getSourceFile() === info.module.source) continue;
       const fn = member.fn;
       if (foreignMethods.has(fn)) continue;
       const module = moduleOf(fn);
@@ -921,7 +927,7 @@ ${fields.map(field => `  ${field.key}: ${field.type} = undefined;\n`).join('')}}
       const nodes = node && !declaration.info.constant ? [node] : [];
       if (declaration.kind === 'class') {
         for (const [key, member] of [...declaration.info.members, ...declaration.info.statics]) {
-          if (!liveMember(key)) continue;
+          if (!liveMember(key, member)) continue;
           nodes.push(...[member.fn, member.init, member.get, member.set].filter(Boolean));
         }
       }
@@ -1577,7 +1583,7 @@ ${fields.map(field => `  ${field.key}: ${field.type} = undefined;\n`).join('')}}
     bodyText(ctor, out, classRef, typed, edits);
     out.add('\n');
     for (const [key, member] of info.members) {
-      if (!liveMember(key)) continue;
+      if (!liveMember(key, member)) continue;
       if (member.kind === 'method') emitMethod(key, member.fn, out, classRef, typed, '');
       if (member.kind === 'accessor') {
         // A setter overriding a base class's property takes what the property stores; a getter
@@ -1590,7 +1596,7 @@ ${fields.map(field => `  ${field.key}: ${field.type} = undefined;\n`).join('')}}
       }
     }
     for (const [key, member] of info.statics) {
-      if (member.kind === 'method' && liveMember(key)) emitMethod(key, member.fn, out, classRef, typed, 'static ');
+      if (member.kind === 'method' && liveMember(key, member)) emitMethod(key, member.fn, out, classRef, typed, 'static ');
     }
     // Object literals that are instances of this class: a fresh instance with their fields.
     for (const [index, keys] of recordFactories(info).entries()) {
@@ -1605,8 +1611,10 @@ ${fields.map(field => `  ${field.key}: ${field.type} = undefined;\n`).join('')}}
   }
 
   function forEachMethod(fn, emit) {
-    const copies = types.methodCopies(fn);
+    const formats = types.consumerCopies(fn);
+    const copies = formats?.copies ?? types.methodCopies(fn);
     if (!copies) return emit();
+    if (formats && liveMember(formats.key)) emit();
     const saved = env;
     try {
       for (const copy of copies.values()) {
