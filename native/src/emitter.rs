@@ -9497,6 +9497,7 @@ impl<'m> Emitter<'m> {
 fn is_data(ty: Scalar) -> bool {
     ty.is_composite()
         || ty == Scalar::host(crate::types::Host::TextDecoder)
+        || ty == Scalar::host(crate::types::Host::Blob)
         || ty == Scalar::host(crate::types::Host::Buffer)
         || ty.defined().is_some()
         || ty == Scalar::symbol()

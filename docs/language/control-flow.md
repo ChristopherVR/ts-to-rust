@@ -165,10 +165,10 @@ A record type can combine declared symbol fields with one [open symbol index](re
 
 ## Host feature detection
 
-Compiled code runs without a JavaScript host, so `globalThis` holds only the ECMAScript built-ins:
+Compiled code recognizes ECMAScript built-ins and the globals supplied by the [host platform layer](host-apis.md).
 
 - `typeof globalThis` is `'object'`.
-- `typeof globalThis.crypto` (any global that is not an ECMAScript built-in, such as `process`, `window`, `document`, `fetch` or `Blob`), or an optional chain from it (`typeof globalThis.crypto?.subtle`), is `'undefined'`, so such checks fold to constants and the host branch is removed.
+- `typeof globalThis.Blob` is `'function'` and `typeof globalThis.crypto` is `'object'`. Missing globals such as `window`, `document` and `fetch` give `'undefined'` in `typeof` checks.
 - A property of an ECMAScript built-in global that TypeScript's `lib.es*` files do not declare (`Error.captureStackTrace`, a V8 extension) reads `undefined`; an `if` testing it is `if (false)`.
 
-This differs from Node and browsers, which have those globals: code that would use them takes its fallback path. A read that would throw (`globalThis.crypto.subtle` without `?.`) is not folded.
+Code testing a missing global takes its fallback path. A read that would throw is not folded.

@@ -70,6 +70,8 @@ A `require` cycle gives the requiring module the exports the required module has
 
 `Array(n)` and `new Array(n)` make `n` holes (a `RangeError` for an invalid length); `Symbol.for(key)` is the registered symbol and the well-known symbols (`Symbol.hasInstance`, `Symbol.toStringTag`, ...) are the host's; a `Symbol.hasInstance` method defined on a constructor decides `instanceof`; `Function.prototype` is readable (`Function(...)`, which compiles source text, fails closed).
 
+CommonJS modules can add primitive exports through feature checks, computed keys and `try` blocks alongside direct `exports.name` assignments. The compiler reads the final enumerable data properties after initialization. It does not invoke getters to discover these values.
+
 ### The Node.js host at load time
 
 The compiled program is a Node.js host, so load-time code sees one:
@@ -249,6 +251,8 @@ A parameter that only ever holds a record of functions (`walkDOM(node, ctx, { en
 
 ### Other values
 
+A `Blob` constructor in package code can mix strings, byte views and ordinary arrays in a parts literal. The compiler preserves the order of parts and options, then converts array parts to comma-separated text and copies the bytes of each view. The inferred results of `text()`, `arrayBuffer()` and `bytes()` can flow through `await` and promise handlers.
+
 Regular expression values are `RegExp`; `Symbol()` values are `symbol`.
 
 For primitive unions such as `string | number`, `+` evaluates both operands in order and concatenates if either one is a string. Otherwise it adds their numeric values. The same rule applies to `+=` on a local or a field of `this`. Relational operators compare two strings lexicographically and convert other primitive pairs to numbers. These operations distinguish `null` from `undefined` when both can occur.
@@ -256,6 +260,8 @@ For primitive unions such as `string | number`, `+` evaluates both operands in o
 The falsy value `a && b` keeps of a string `a` is `''`, as `false` is of a boolean: `ms = m && m.length` is `number | '' | undefined`, so `ms || 0` is a number. Values of primitive kinds with a `Date` or one typed array are a primitive union (`Date | string | number`, `Uint8Array | ''`).
 
 ### Narrowing
+
+When a local caches a tag check such as `["[object File]", "[object Blob]"].indexOf(Object.prototype.toString.call(input)) !== -1`, inference can rule out a branch if every possible primitive or byte input gives the same answer. The initializer still runs. Reassigning the flag prevents this optimization.
 
 For a constructor called only inside the package, the arguments at its call sites determine which values reach a parameter annotated with multiple primitive or library types. An optional record such as `DocumentOptions | undefined` still contributes the record’s field types. This matters when a factory converts several input formats to a promise before constructing a worker. Inferred fields such as `this.input = input` follow those assignments. Explicit field annotations still provide type evidence.
 

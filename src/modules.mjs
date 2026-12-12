@@ -200,7 +200,7 @@ export function discoverModules(source, program, project, allowPackages, fail, c
   const dynamicImports = new Map();
   const dynamicAliases = new Map();
   const storedImports = new Map();
-  const importGroups = new Set();
+  const importGroups = new Map();
   // The modules the program's static graph loads before it runs (when it has import() calls).
   let staticModules;
   const rootPath = project && realpathSync(dirname(project));
@@ -450,8 +450,9 @@ export function discoverModules(source, program, project, allowPackages, fail, c
   // (`const m = await import(...)`, then `m.name`), names it destructures, one member it reads
   // (`(await import(...)).name`) or nothing (`await import(...);`). A namespace object is a
   // live view with its own identity, so it is not a value of the compiled program.
-  function dynamicUse(call, reference = call) {
-    if (reference !== call) storedImports.set(reference, call);
+  function dynamicUse(call, reference = call, group) {
+    if (group) importGroups.set(reference, group.slots);
+    else if (reference !== call) storedImports.set(reference, call);
     const usage = 'import() is supported as `const m = await import(...)` (then m.name), '
       + '`const { a, b: c } = await import(...)`, `(await import(...)).name` or `await import(...);`';
     let operand = reference;
@@ -476,14 +477,14 @@ export function discoverModules(source, program, project, allowPackages, fail, c
       if (ts.isPropertyAccessExpression(head) && head.name.text === 'resolve' && ts.isIdentifier(head.expression)
           && head.expression.text === 'Promise' && !head.questionDotToken && !access.questionDotToken
           && checker.getSymbolAtLocation(head.expression)?.declarations?.every(d => program.isSourceFileDefaultLibrary(d.getSourceFile()))) {
-        return dynamicUse(call, access);
+        return dynamicUse(call, access, group);
       }
     }
     if (ts.isPropertyAccessExpression(access) && access.expression === operand && !access.questionDotToken
         && ts.isCallExpression(access.parent) && access.parent.expression === access && !access.parent.questionDotToken) {
       const method = access.name.text;
       const chain = access.parent;
-      if (method === 'finally' || method === 'then' && !chain.arguments.length) return dynamicUse(call, chain);
+      if (method === 'finally' || method === 'then' && !chain.arguments.length) return dynamicUse(call, chain, group);
       const [callback] = chain.arguments;
       if (method === 'catch') {
         // A recovery value could replace the namespace. Only a rejection
@@ -494,14 +495,14 @@ export function discoverModules(source, program, project, allowPackages, fail, c
             fail(callback, 'an import catch callback must throw instead of replacing the namespace');
           }
         }
-        return dynamicUse(call, chain);
+        return dynamicUse(call, chain, group);
       }
       if (method === 'then' && chain.arguments.length === 1 && ts.isArrowFunction(callback)
           && !callback.modifiers?.some(mod => mod.kind === K.AsyncKeyword) && callback.parameters.length === 1) {
         const parameter = callback.parameters[0];
         if (ts.isIdentifier(parameter.name) && !parameter.dotDotDotToken && !parameter.initializer
             && ts.isIdentifier(callback.body) && checker.getSymbolAtLocation(parameter.name) === checker.getSymbolAtLocation(callback.body)) {
-          return dynamicUse(call, chain);
+          return dynamicUse(call, chain, group);
         }
       }
     }
@@ -509,23 +510,18 @@ export function discoverModules(source, program, project, allowPackages, fail, c
     if (ts.isBinaryExpression(access) && [K.EqualsEqualsEqualsToken, K.ExclamationEqualsEqualsToken].includes(access.operatorToken.kind)) {
       return commonJs;
     }
-    if (!commonJs && ts.isArrayLiteralExpression(access) && ts.isCallExpression(access.parent)) {
-      const group = access.parent;
-      const head = group.expression;
-      const awaitNode = group.parent;
-      const decl = awaitNode.parent;
+    if (!group && !commonJs && ts.isArrayLiteralExpression(access) && ts.isCallExpression(access.parent)) {
+      const all = access.parent;
+      const head = all.expression;
       if (ts.isPropertyAccessExpression(head) && head.name.text === 'all' && ts.isIdentifier(head.expression)
-          && head.expression.text === 'Promise' && group.arguments.length === 1 && group.arguments[0] === access
-          && checker.getSymbolAtLocation(head.expression)?.declarations?.every(d => program.isSourceFileDefaultLibrary(d.getSourceFile()))
-          && ts.isAwaitExpression(awaitNode) && ts.isVariableDeclaration(decl) && decl.initializer === awaitNode
-          && ts.isArrayBindingPattern(decl.name) && decl.parent.flags & ts.NodeFlags.Const) {
-        const binding = decl.name.elements[access.elements.indexOf(operand)];
-        if (binding && !ts.isOmittedExpression(binding)) {
-          if (!ts.isIdentifier(binding.name) || binding.initializer || binding.dotDotDotToken) fail(binding, usage);
-          namespaceImports.set(checker.getSymbolAtLocation(binding.name), moduleSymbol);
-        }
-        importGroups.add(decl);
-        return false;
+          && head.expression.text === 'Promise' && all.arguments.length === 1 && all.arguments[0] === access
+          && checker.getSymbolAtLocation(head.expression)?.declarations?.every(d => program.isSourceFileDefaultLibrary(d.getSourceFile()))) {
+        // Each import visits the group independently. All aliases and consumers
+        // share the same set of namespace positions, filled before lowering.
+        const slots = importGroups.get(all) ?? new Set();
+        const index = access.elements.indexOf(operand);
+        slots.add(index);
+        return dynamicUse(call, all, { slots, index });
       }
     }
     if (ts.isVariableDeclaration(access) && access.initializer === operand
@@ -537,11 +533,46 @@ export function discoverModules(source, program, project, allowPackages, fail, c
       (function uses(node) {
         if (ts.isTypeNode(node)) return;
         if (ts.isIdentifier(node) && node !== access.name && checker.getSymbolAtLocation(node) === binding) {
-          dynamicUse(call, node);
+          dynamicUse(call, node, group);
         }
         ts.forEachChild(node, uses);
       })(access.parent.parent.parent);
       return commonJs;
+    }
+    function groupBinding(decl) {
+      if (decl.dotDotDotToken || decl.initializer && ts.isParameter(decl)) {
+        fail(decl, 'an import group callback needs one parameter without a default');
+      }
+      importGroups.set(decl, group.slots);
+      if (ts.isIdentifier(decl.name)) {
+        // Link a literal index to its actual module, even when a structural
+        // parameter annotation points at a different, compatible namespace.
+        const symbol = checker.getSymbolAtLocation(decl.name);
+        (function uses(node) {
+          if (ts.isTypeNode(node)) return;
+          if (ts.isIdentifier(node) && node !== decl.name && checker.getSymbolAtLocation(node) === symbol) {
+            let value = node;
+            while (ts.isParenthesizedExpression(value.parent)) value = value.parent;
+            const read = value.parent;
+            if (ts.isVariableDeclaration(read) && read.initializer === value && read.parent.flags & ts.NodeFlags.Const
+                && ts.isArrayBindingPattern(read.name)) return groupBinding(read);
+            if (!ts.isElementAccessExpression(read) || read.expression !== value || read.questionDotToken
+                || !ts.isNumericLiteral(read.argumentExpression) || ts.isWriteAccess(read)) {
+              fail(read, 'an import group result supports destructuring and literal index reads only');
+            }
+            if (Number(read.argumentExpression.text) === group.index) namespaceImports.set(read, moduleSymbol);
+          }
+          ts.forEachChild(node, uses);
+        })(ts.isParameter(decl) ? decl.parent.body : decl.parent.parent.parent);
+        return false;
+      }
+      if (!ts.isArrayBindingPattern(decl.name)) fail(decl, 'an import group needs a name or array binding for its result');
+      const binding = decl.name.elements[group.index];
+      if (binding && !ts.isOmittedExpression(binding)) {
+        if (!ts.isIdentifier(binding.name) || binding.initializer || binding.dotDotDotToken) fail(binding, 'an import group namespace needs a plain name');
+        namespaceImports.set(checker.getSymbolAtLocation(binding.name), moduleSymbol);
+      }
+      return false;
     }
     if (!commonJs && ts.isPropertyAccessExpression(access) && access.name.text === 'then'
         && !access.questionDotToken && ts.isCallExpression(access.parent) && access.parent.expression === access) {
@@ -549,6 +580,7 @@ export function discoverModules(source, program, project, allowPackages, fail, c
       if (!callback || !(ts.isArrowFunction(callback) || ts.isFunctionExpression(callback))) fail(access, usage);
       const parameter = callback.parameters[0];
       if (parameter) {
+        if (group) return groupBinding(parameter);
         if (!ts.isIdentifier(parameter.name) || parameter.dotDotDotToken || parameter.initializer) {
           fail(parameter, 'an import callback needs one namespace name');
         }
@@ -561,6 +593,12 @@ export function discoverModules(source, program, project, allowPackages, fail, c
     while (ts.isParenthesizedExpression(awaited.parent)) awaited = awaited.parent;
     const parent = awaited.parent;
     if (ts.isExpressionStatement(parent)) return commonJs;
+    if (group) {
+      if (ts.isVariableDeclaration(parent) && parent.initializer === awaited && parent.parent.flags & ts.NodeFlags.Const) {
+        return groupBinding(parent);
+      }
+      fail(parent, 'an awaited import group needs a const binding');
+    }
     if ((ts.isPropertyAccessExpression(parent) || ts.isElementAccessExpression(parent) && ts.isStringLiteralLike(parent.argumentExpression))
         && parent.expression === awaited && !parent.questionDotToken) {
       if (commonJs && (parent.name ?? parent.argumentExpression).text !== 'default') defaultOnly(parent);

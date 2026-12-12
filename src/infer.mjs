@@ -35,7 +35,7 @@ const INDEXED_LIBRARIES = new Set([...TYPED_ARRAY_NAMES, 'Buffer']);
 // Constructors with ordinary instanceof behavior on primitive values.
 const INSTANCE_BUILTINS = new Set([...TYPED_ARRAY_NAMES, 'Array', 'ArrayBuffer', 'DataView', 'Blob',
   'Object', 'String', 'Number', 'Boolean', 'Date', 'RegExp', 'Map', 'Set', 'WeakMap', 'WeakSet', 'Promise']);
-const LIBRARY_OBJECTS = new Set([...INDEXED_LIBRARIES, 'TextEncoder', 'TextDecoder', 'Date']);
+const LIBRARY_OBJECTS = new Set([...INDEXED_LIBRARIES, 'TextEncoder', 'TextDecoder', 'Date', 'Blob']);
 const nodeBufferDeclaration = decl => isNodeDeclarationFile(decl.getSourceFile());
 const BUFFER_RESULTS = new Map([
   ['alloc', 'lib:Buffer'], ['from', 'lib:Buffer'], ['concat', 'lib:Buffer'],
@@ -1531,7 +1531,14 @@ export function inferTypes(model, { seeds, imported, recordClasses = new Map(), 
     if (!property) return [];
     const type = checker.getTypeOfSymbol(property);
     const signature = type.getCallSignatures()[0];
-    return signature ? fromType(signature.getReturnType()) : fromType(type);
+    const result = signature ? signature.getReturnType() : type;
+    if (libraryName(base) === 'Blob' && isPromiseType(result)) {
+      const id = slot('blob-result:' + name, 'fulfillment');
+      const [inner] = checker.getTypeArguments(result);
+      add(id, name === 'arrayBuffer' ? ['lib:ArrayBuffer'] : fromType(inner));
+      return ['promise:' + find(id)];
+    }
+    return fromType(result);
   }
 
   // The element slot of an array: a use other than a positional read or `length` (`positional`)
@@ -1819,6 +1826,7 @@ export function inferTypes(model, { seeds, imported, recordClasses = new Map(), 
   const typedElements = new Map();
   const typedStores = new Map();
   const readerCalls = new Map();
+  const blobCalls = new Map();
   const isUnchecked = (node, context) => {
     node = strip(node);
     return ts.isElementAccessExpression(node) && uncheckedElements.has(nodeId(node) + sfx(node, context));
@@ -3121,6 +3129,23 @@ export function inferTypes(model, { seeds, imported, recordClasses = new Map(), 
         const exported = model.exportedGlobal(strip(node.expression));
         const target = strip(node.expression);
         const typed = exported?.name ?? (ts.isIdentifier(target) && defaultLibraryName(target) && target.text);
+        if (typed === 'Blob' || typed === 'ArrayBuffer') {
+          const args = node.arguments ?? [];
+          const parts = args.length && strip(args[0]);
+          if (typed === 'Blob' && parts && ts.isArrayLiteralExpression(parts)
+              && args.length <= 2 && !parts.elements.some(item => ts.isSpreadElement(item) || ts.isOmittedExpression(item))) {
+            // Blob parts need not have the same type. Track each expression
+            // separately so a string next to bytes does not widen the bytes.
+            const inputs = parts.elements.map(part => {
+              const facts = typeOf(part, context);
+              collectionUse(part, facts, context);
+              return facts;
+            });
+            if (args[1]) typeOf(args[1], context);
+            blobCalls.set(nodeId(node) + sfx(node, context), inputs);
+          } else for (const arg of args) typeOf(arg, context);
+          return ['lib:' + typed];
+        }
         if (TYPED_ARRAY_NAMES.includes(typed)) {
           if (exported) constructorAliases.set(target, exported);
           const args = node.arguments ?? [];
@@ -3431,17 +3456,19 @@ export function inferTypes(model, { seeds, imported, recordClasses = new Map(), 
         if (facts.length && facts.every(fact => fact === 'lib:Date')) numberOperands.add(nodeId(side) + sfx(node, context));
       }
     }
+    if (operator === K.ExclamationEqualsEqualsToken || operator === K.EqualsEqualsEqualsToken) recordTagMembership(node, context);
     if (operator === K.InKeyword) collectionUse(node.right, right, context);
     if (operator === K.InKeyword) observe(right);
     if (operator === K.InstanceOfKeyword) {
       observe(left);
       // A previous branch can leave only primitives on the right side of
-      // an OR chain of class tests. Neither identifier runs user code.
+      // an OR chain of class tests. Built-in byte views also cannot be Blobs.
       if (ts.isIdentifier(node.left) && ts.isIdentifier(node.right)
-          && left.length && left.every(fact => PRIMITIVES.includes(fact) || isEmpty(fact))
+          && left.length && left.every(fact => PRIMITIVES.includes(fact) || isEmpty(fact)
+            || node.right.text === 'Blob' && defaultLibraryName(node.right) && fact.startsWith('lib:') && INDEXED_LIBRARIES.has(fact.slice(4)))
           && (model.classOfIdentifier(node.right)
             || (INSTANCE_BUILTINS.has(node.right.text) || ERROR_CLASSES.includes(node.right.text)) && defaultLibraryName(node.right))) {
-        primitiveInstances.add(nodeId(node) + sfx(node, context));
+        impossibleInstances.add(nodeId(node) + sfx(node, context));
       }
     }
     switch (operator) {
@@ -3884,7 +3911,38 @@ export function inferTypes(model, { seeds, imported, recordClasses = new Map(), 
   const absentReads = new Set();
   // Strict comparisons whose operands never share a type (always unequal).
   const foldedComparisons = new Set();
-  const primitiveInstances = new Set();
+  const impossibleInstances = new Set();
+  // An immutable local may cache a tag test. Keep evaluating its initializer
+  // and only skip the branch if all incoming values agree on membership.
+  const fixedTags = new Map([...primitiveTags, ['null', 'Null'], ['undefined', 'Undefined'],
+    ['lib:Uint8Array', 'Uint8Array'], ['lib:Buffer', 'Uint8Array']]);
+  const tagMembership = new Map();
+  function recordTagMembership(node, context) {
+    const call = strip(node.left), minusOne = strip(node.right);
+    if (!ts.isPrefixUnaryExpression(minusOne) || minusOne.operator !== K.MinusToken
+        || !ts.isNumericLiteral(minusOne.operand) || minusOne.operand.text !== '1'
+        || !ts.isCallExpression(call) || call.arguments.length !== 1 || !ts.isPropertyAccessExpression(call.expression)
+        || call.expression.name.text !== 'indexOf' || !ts.isArrayLiteralExpression(call.expression.expression)) return;
+    const values = call.expression.expression.elements;
+    if (!values.every(v => ts.isStringLiteral(v))) return;
+    const tag = strip(call.arguments[0]);
+    if (!ts.isCallExpression(tag) || tag.arguments.length !== 1 || !ts.isIdentifier(tag.arguments[0])) return;
+    let base = tag.expression;
+    for (const key of ['call', 'toString', 'prototype']) {
+      if (!ts.isPropertyAccessExpression(base) || base.name.text !== key) return;
+      base = base.expression;
+    }
+    if (!ts.isIdentifier(base) || base.text !== 'Object' || !defaultLibraryName(base)) return;
+    const facts = typeOf(tag.arguments[0], context);
+    if (!facts.length) return;
+    const results = new Set();
+    for (const fact of facts) {
+      const name = fixedTags.get(fact);
+      if (!name) return;
+      results.add(values.some(v => v.text === '[object ' + name + ']') === (node.operatorToken.kind === K.ExclamationEqualsEqualsToken));
+    }
+    if (results.size === 1) tagMembership.set(nodeId(node) + sfx(node, context), [...results][0]);
+  }
   const textLengths = new Set();
   const mixedFields = new Map();
   function pureCondition(node) {
@@ -3909,6 +3967,11 @@ export function inferTypes(model, { seeds, imported, recordClasses = new Map(), 
     node = strip(node);
     const feature = bufferFeature(node);
     if (feature !== undefined) return { value: feature };
+    if (ts.isBinaryExpression(node)) {
+      const key = nodeId(node) + sfx(node, context);
+      if (impossibleInstances.has(key)) return { value: false };
+      if (tagMembership.has(key)) return { value: tagMembership.get(key) };
+    }
     if (ts.isPropertyAccessExpression(node) && node.name.text === 'subarray') {
       const test = viewTests.get(nodeId(node) + sfx(node, context));
       if (typeof test === 'boolean') return { value: test };
@@ -3966,7 +4029,7 @@ export function inferTypes(model, { seeds, imported, recordClasses = new Map(), 
             || (ts.isForInStatement(child) || ts.isForOfStatement(child)) && isSymbolAt(strip(child.initializer), symbol)) assigned = true;
         else ts.forEachChild(child, visit);
       })(scope ?? decl.getSourceFile());
-      if (assigned) return undefined;
+      if (assigned || usedOutsideItsBlock(symbol)) return undefined;
       seen.add(decl);
       return conditionConstant(decl.initializer, context, seen);
     }
@@ -5250,7 +5313,8 @@ export function inferTypes(model, { seeds, imported, recordClasses = new Map(), 
     methodCalls.clear();
     dictionaryWrites.clear();
     foldedComparisons.clear();
-    primitiveInstances.clear();
+    impossibleInstances.clear();
+    tagMembership.clear();
     textLengths.clear();
     mixedFields.clear();
     narrowedReads.clear();
@@ -5269,6 +5333,7 @@ export function inferTypes(model, { seeds, imported, recordClasses = new Map(), 
     typedElements.clear();
     typedStores.clear();
     readerCalls.clear();
+    blobCalls.clear();
     listArguments.clear();
     numberOperands.clear();
     recordOperands.clear();
@@ -6077,11 +6142,12 @@ export function inferTypes(model, { seeds, imported, recordClasses = new Map(), 
     // Numbers, strings and booleans together are a primitive union (`number | string`).
     // Also with a Date (`Date | string | number`, a declared option), or with one typed array
     // (`com && strToU8(com)`: `string | Uint8Array`).
-    const typedFacts = [...new Set(rest.filter(fact => INDEXED_LIBRARIES.has(fact.slice(4)) && fact.startsWith('lib:')))];
+    const typedFacts = [...new Set(rest.filter(fact => fact === 'lib:Blob' || fact === 'lib:ArrayBuffer'
+      || INDEXED_LIBRARIES.has(fact.slice(4)) && fact.startsWith('lib:')))];
     // An ordinary array, Buffer and Uint8Array are three different runtime
     // alternatives (Array.isArray and Buffer.isBuffer can distinguish them).
     const arrays = [...new Set(rest.filter(fact => fact.startsWith('array:')).map(canonicalFact))];
-    const compatibleViews = typedFacts.filter(fact => fact !== 'lib:Buffer').length <= 1;
+    const compatibleViews = typedFacts.filter(fact => TYPED_ARRAY_NAMES.includes(fact.slice(4))).length <= 1;
     // A class hierarchy has one identity-bearing handle in a value union.
     // A plain array would need the same slot, while byte views have their own.
     const handle = kinds.has('class') && !arrays.length && lowestCommonClass(classesOf(rest));
@@ -6483,7 +6549,7 @@ export function inferTypes(model, { seeds, imported, recordClasses = new Map(), 
     methodParameters,
     methodCopies: fn => methodCopies.get(fn),
     methodCall: (node, s = '') => methodCalls.get(nodeId(node) + s),
-    primitiveInstance: (node, s = '') => primitiveInstances.has(nodeId(node) + s),
+    impossibleInstance: (node, s = '') => impossibleInstances.has(nodeId(node) + s),
     textLength: (node, s = '') => textLengths.has(nodeId(node) + s),
     mixedField(node, s, classRef) {
       const facts = mixedFields.get(nodeId(node) + s)?.map(canonicalFact);
@@ -6685,6 +6751,21 @@ export function inferTypes(model, { seeds, imported, recordClasses = new Map(), 
       return { typed, set, codes, empty, text, number, boolean, views, array, convert, shared: !!wrapper, missing,
         passTarget: set && node.arguments.length === 2 && ts.isIdentifier(strip(node.expression).expression),
         offset: set && empty.length > 0 && node.arguments.length === 2, encoding: !typed && node.arguments.length === 2 };
+    },
+    blobParts(node, s, classRef) {
+      const parts = blobCalls.get(nodeId(node) + s);
+      if (!parts?.length || !parts.some(facts => facts.some(f => f.startsWith('array:') || isEmpty(f)
+          || PRIMITIVES.includes(f) && !textFact(f)) || facts.some(textFact) && librariesOf(facts).length)) return;
+      if (parts.some(facts => !facts.length || !facts.every(f => f.startsWith('array:') || isEmpty(f) || PRIMITIVES.includes(f)
+          || ['lib:Buffer', 'lib:Uint8Array', 'lib:Blob', 'lib:ArrayBuffer'].includes(f)))) return;
+      return parts.map(facts => ({
+        type: typeOfSlot(slot('blob-part'), classRef, new Set(), facts),
+        empty: [...new Set(facts.filter(isEmpty))],
+        primitives: primitiveTypes(facts.filter(f => PRIMITIVES.includes(f))),
+        views: [...new Set(librariesOf(facts))].sort(),
+        array: facts.some(f => f.startsWith('array:')),
+        shared: !!wrappers.get(sharedKindOf(facts)),
+      }));
     },
     mixedArrayAccess(node, s, classRef, assignment) {
       if (assignment) {

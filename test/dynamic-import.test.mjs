@@ -334,6 +334,106 @@ export async function errors(): Promise<string> {
   'errors: 1 2 early 3 4 5 6 7 after1 8 9 10 11 12 13 14',
 ]));
 
+test('stored import groups keep live namespaces through reactions, cleanup and repeated awaits', t => traces(t, LOG + `
+export async function run(): Promise<string> {
+  const log = new Log();
+  const clock = ticks(log, 21);
+  const pending = import('./counter.js');
+  const group = Promise.all([pending, Promise.resolve(7), import('./other.js'), pending]);
+  const alias = Promise.resolve(group);
+  log.put('same' + (group === alias));
+  const chain = alias.then(x => x).finally(() => log.put('cleanup'));
+  const result = group.then(([a, n, b, again]) => {
+    a.bump();
+    log.put('handler' + n + b.label + again.count + '/' + (again === a));
+    return n + a.count;
+  });
+  const [a, n, b, same] = await group;
+  log.put('first' + n + b.label + same.count);
+  a.bump();
+  const [later, , , repeated] = await chain;
+  log.put('later' + repeated.count + '/' + (later === a));
+  const [last] = await alias;
+  log.put('last' + last.count);
+  log.put('result' + await result);
+  await clock;
+  return log.text;
+}
+export async function errors(): Promise<string> {
+  const log = new Log();
+  const clock = ticks(log, 16);
+  const pending = import('./counter.js');
+  const group = Promise.all([pending, Promise.reject<number>('early')]);
+  const propagated = group.catch(e => { log.put('catch' + String(e)); throw e; });
+  const recovered = group.then(([a, n]) => a.count + n, e => { log.put('recover' + String(e)); return 5; });
+  try {
+    const [a] = await propagated;
+    log.put('unexpected' + a.count);
+  } catch (e) { log.put('failed' + String(e)); }
+  log.put('result' + await recovered);
+  const after = await pending;
+  log.put('after' + after.count);
+  await clock;
+  return log.text;
+}
+`, {
+  'counter.ts': 'export let count = 0; export function bump(): void { count++; }',
+  'other.ts': "export const label = 'B';",
+}, ['run', 'errors'], [
+  'run: sametrue 1 2 3 4 5 6 7 8 9 10 11 12 handler7B1/true first7B1 13 cleanup 14 15 16 later2/true 17 last2 18 result8 19 20 21',
+  'errors: 1 2 catchearly recoverearly 3 failedearly 4 result5 5 6 7 8 after2 9 10 11 12 13 14 15 16',
+]));
+
+test('named import group results support indexed namespace reads and async handlers', t => traces(t, LOG + `
+export async function run(): Promise<string> {
+  const log = new Log();
+  const clock = ticks(log, 18);
+  const group = Promise.all([import('./counter.js'), 4]);
+  const callback = group.then(async values => {
+    log.put('begin' + values[0].count);
+    await 0;
+    values[0].bump();
+    log.put('end' + values[0].count);
+    return values[1] + values[0].count;
+  });
+  const data = await group;
+  const [ns, n] = data;
+  ns.bump();
+  log.put('read' + data[0].count + '/' + (data[0] === ns) + '/' + n);
+  log.put('answer' + await callback);
+  const only = Promise.all([import('./counter.js')]);
+  const same = await only.then(([m]) => m === ns);
+  log.put('same' + same);
+  await clock;
+  return log.text;
+}
+`, {
+  'counter.ts': 'export let count = 0; export function bump(): void { count++; }',
+}, ['run'], [
+  'run: 1 2 3 4 5 6 7 8 9 10 11 12 begin0 read1/true/4 13 end2 14 15 answer6 16 17 18 sametrue',
+]));
+
+test('stored import groups evaluate defaults for undefined tuple slots on each binding', t => traces(t, LOG + `
+function choose(log: Log, label: string): number | undefined {
+  log.put(label);
+  return 7;
+}
+function skipped(log: Log): number { log.put('unexpected'); return 9; }
+export async function run(): Promise<string> {
+  const log = new Log();
+  const group = Promise.all([import('./m.js'), undefined, 4]);
+  const [m, n = 7] = await group;
+  log.put('literal' + (m.N + n));
+  const [again, a = choose(log, 'await'), b = skipped(log)] = await group;
+  log.put('repeat' + (again.N + (a ?? 0) + b));
+  const answer = await group.then(([ns, x = choose(log, 'then')]) => ns.N + (x ?? 0));
+  log.put('answer' + answer);
+  return log.text;
+}
+`, { 'm.ts': 'export const N = 1;' }, ['run'], [
+  'run: literal8 await repeat12 then answer8',
+]));
+
 test('computed constant imports link and type-check newly discovered dependencies', t => traces(t, `
 const DIR = './';
 export async function run(): Promise<string> {
@@ -367,6 +467,12 @@ test('import() that cannot settle exactly fails at conversion', t => rejects(t, 
     /import\(\) at the top level/u],
   ['spread in an import group', `${USE}const [m, n] = await Promise.all([import('./entry.js'), ...[2]]); return m.N + n!; }\nexport const N = 1;`,
     /an import group needs a fixed list of values/u],
+  ['mutating a group result', `${USE}const values = await Promise.all([import('./entry.js'), 4]); values[1] = 2; return values[1]; }\nexport const N = 1;`,
+    /import group result supports destructuring and literal index reads only/u],
+  ['computed group index', `${USE}const group = Promise.all([import('./entry.js')]); const i = 0; return group.then(values => values[i].N); }\nexport const N = 1;`,
+    /import group result supports destructuring and literal index reads only/u],
+  ['group recovery that replaces a namespace', `${USE}const group = Promise.all([import('./entry.js')]); const [m] = await group.catch(() => [{ N: 7 }] as const); return m.N; }\nexport const N = 1;`,
+    /an import catch callback must throw/u],
   ['a promise escaping', `${USE}const p = import('./entry.js'); return String(p).length; }\nexport const N = 1;`,
     /import\(\) is supported as `const m = await import\(\.\.\.\)`/u],
   ['a catch returning a substitute namespace', `${USE}const m = await import('./entry.js').catch(() => ({ N: 2 })); return m.N; }\nexport const N = 1;`,

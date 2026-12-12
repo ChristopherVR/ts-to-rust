@@ -170,7 +170,7 @@ export function buildModel(program, pkg, { errors } = {}) {
     if (ts.isPropertyAccessExpression(node) && ts.isIdentifier(node.expression)) {
       const ns = modules.get(fileOf.get(node.getSourceFile()))?.namespaces.get(checker.getSymbolAtLocation(node.expression));
       const item = modules.get(ns?.target)?.exports.get(node.name.text);
-      if (item?.derived && item.symbol && functions.has(item.symbol)) return item.symbol;
+      if (item?.derived && item.symbol && (functions.has(item.symbol) || variables.has(item.symbol))) return item.symbol;
     }
     const symbol = ts.isPropertyAccessExpression(node) ? checker.getSymbolAtLocation(node.name) : checker.getSymbolAtLocation(node);
     return resolve(symbol);
@@ -780,6 +780,17 @@ export function buildModel(program, pkg, { errors } = {}) {
           module.exports.set(key, { name: key, value: value.node, node: value.node.parent, derived: true });
           continue;
         }
+        // Feature tests and computed keys can add primitives alongside
+        // ordinary exports. Use the final own data property, never a getter.
+        if ('value' in prop && ts.isIdentifierText(key, ts.ScriptTarget.Latest)
+            && (value === null || ['boolean', 'number', 'string', 'undefined'].includes(typeof value))) {
+          // Several keys can come from one loop or feature test. Give each
+          // binding a distinct declaration for SymbolMap and inference.
+          const declaration = ts.setTextRange(ts.factory.createIdentifier(key), site);
+          declaration.parent = module.source;
+          module.exports.set(key, { name: key, value: site, node: declaration, derived: true });
+          continue;
+        }
         if (extend) continue;
         module.exports.set(key, { name: key, value: declaredFunction(value) ? value.node.name : site, node: site, derived: true });
       }
@@ -825,7 +836,13 @@ export function buildModel(program, pkg, { errors } = {}) {
           continue;
         }
         const constant = materialize(prop.value, heap);
-        const info = { name: exported.name, symbol, declaration: exported.node, init: undefined, module, synthetic: true,
+        let name = exported.name;
+        if (exported.derived && (shadowed.has(name) || checker.resolveName(name, module.source, ts.SymbolFlags.Value, false)
+            || ts.stringToToken(name) !== undefined)) {
+          name = 'tsrExport_' + name;
+          while (module.source.identifiers.has(name) || module.exports.has(name)) name += 'X';
+        }
+        const info = { name, symbol, declaration: exported.node, init: undefined, module, synthetic: true,
           ...(constant.error ? { failure: `the exported value ${exported.name} holds ${constant.error}` } : { constant: { value: prop.value, text: constant.text } }) };
         variables.set(symbol, info);
         module.declarations.push({ kind: 'variable', info, node: exported.node });

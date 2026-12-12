@@ -78,6 +78,14 @@ fn decoder() -> Scalar {
     Scalar::host(Host::TextDecoder)
 }
 
+fn blob() -> Scalar {
+    Scalar::host(Host::Blob)
+}
+
+fn blobs() -> Scalar {
+    Scalar::array(blob()).expect("an array of blobs")
+}
+
 fn buffer() -> Scalar {
     Scalar::host(Host::Buffer)
 }
@@ -162,6 +170,7 @@ fn bytes() -> Scalar {
     Scalar::typed_of(Typed::U8)
 }
 
+const BLOB: &str = "__tsr_host_blob";
 const BASE64: &str = "__tsr_host_base64";
 const CRYPTO: &str = "__tsr_host_crypto";
 const BUFFER: &str = "__tsr_host_buffer";
@@ -187,6 +196,7 @@ type FragmentCrates = (Option<&'static str>, &'static [&'static str]);
 
 /// The runtime modules: name, source and the crates of their fragments.
 const MODULES: &[(&str, &str, &[FragmentCrates])] = &[
+    (BLOB, include_str!("../host/blob.rs"), &[]),
     (BASE64, include_str!("../host/base64.rs"), &[]),
     (BUFFER, include_str!("../host/buffer.rs"), &[]),
     (NODE_BUFFER, include_str!("../host/node_buffer.rs"), &[]),
@@ -1110,6 +1120,96 @@ const OPS: &[Op] = &[
         [Text],
         Returns::Type(text),
         true
+    ),
+    op!(
+        "blob.nativeEndings",
+        BLOB,
+        "native_endings",
+        Some("host_blob_endings"),
+        [Text],
+        Returns::Type(boolean),
+        true
+    ),
+    op!(
+        "blob.fromText",
+        BLOB,
+        "from_text",
+        None,
+        [Text, Bool],
+        Returns::Type(blob),
+        false
+    ),
+    op!(
+        "blob.fromBytes",
+        BLOB,
+        "from_bytes",
+        None,
+        [Value(bytes)],
+        Returns::Type(blob),
+        false
+    ),
+    op!(
+        "blob.build",
+        BLOB,
+        "build",
+        None,
+        [Value(blobs), Text],
+        Returns::Type(blob),
+        false
+    ),
+    op!(
+        "blob.size",
+        BLOB,
+        "size",
+        None,
+        [Value(blob)],
+        Returns::Type(number),
+        false
+    ),
+    op!(
+        "blob.type",
+        BLOB,
+        "media_type",
+        None,
+        [Value(blob)],
+        Returns::Type(text),
+        false
+    ),
+    op!(
+        "blob.slice",
+        BLOB,
+        "slice",
+        None,
+        [Value(blob), Value(number), Value(number), Text],
+        Returns::Type(blob),
+        false
+    ),
+    op!(
+        "blob.arrayBuffer",
+        BLOB,
+        "array_buffer",
+        Some("host_blob_promises"),
+        [Value(blob)],
+        Returns::Type(promised_bytes),
+        false
+    ),
+    op!(
+        "blob.bytes",
+        BLOB,
+        "bytes",
+        Some("host_blob_promises"),
+        [Value(blob)],
+        Returns::Type(promised_bytes),
+        false
+    ),
+    op!(
+        "blob.text",
+        BLOB,
+        "text",
+        Some("host_blob_promises"),
+        [Value(blob)],
+        Returns::Type(promised_text),
+        false
     ),
     op!(
         "buffer.alloc",

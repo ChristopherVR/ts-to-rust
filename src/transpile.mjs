@@ -608,7 +608,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       if (!dataReasons) throw DATA_REASONS;
       return dynamic.dataReason(node, locals);
     },
-    namespaceImports, storedImports,
+    namespaceImports, storedImports, importGroups, tuplePattern,
     tupleOf: type => tupleOf(type), arrayElements, definedOf, scheduler: node => host.isGlobalFunction(node),
     settledType: type => settledTypes.get(type),
     checker, fail, isDefaultLibrary, hasFn, elementOf, domException: (node, locals) => host.domException(node, locals),
@@ -3595,6 +3595,21 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     return { type: 'promise<void>', ir };
   }
 
+  // Keep a unit slot for each namespace. Promise.all still attaches a
+  // reaction per position, including repeated references to one import.
+  function importGroup(node, locals) {
+    const fields = [];
+    const items = node.arguments[0].elements.map((item, index) => {
+      if (ts.isSpreadElement(item) || ts.isOmittedExpression(item)) fail(item, 'an import group needs a fixed list of values');
+      const value = promises.tupleItem(item, locals);
+      const type = promisedOf(value.type) ?? value.type;
+      fields.push({ name: '_' + index, type: type === 'void' ? 'unit' : type });
+      return value.ir;
+    });
+    const type = `promise<${tupleFromFields(fields)}>`;
+    return { type, ir: { kind: 'promisealltuple', type, items, settled: false } };
+  }
+
   // The `default` of a CommonJS module's namespace: its `module.exports` (`export =`).
   function commonJsDefault(call) {
     const binding = commonJsExports.get(dynamicImports.get(call).target);
@@ -3605,6 +3620,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
   // follow static names so resolving the path cannot skip a call or an await.
   function namespaceOf(node) {
     node = stripParens(node);
+    if (namespaceImports.has(node)) return namespaceImports.get(node);
     if (ts.isIdentifier(node)) {
       const symbol = checker.getSymbolAtLocation(node);
       if (namespaceAliases.has(symbol)) return namespaceAliases.get(symbol);
@@ -4081,6 +4097,9 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     if (node.kind === K.SuperKeyword) fail(node, '`super` is only supported in super(...) and super.method() calls');
     if (ts.isClassExpression(node)) fail(node, LOCAL_CLASS);
     if (ts.isCallExpression(node) && dynamicImports.has(node)) return dynamicImport(node);
+    if (ts.isCallExpression(node) && importGroups.has(node) && node.arguments.length && ts.isArrayLiteralExpression(node.arguments[0])) {
+      return importGroup(node, locals);
+    }
     const promised = promises.expression(node, locals);
     if (promised) return promised;
     const iterated = generators.expression(node, locals);
@@ -4284,6 +4303,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     const namespaceIndex = ts.isElementAccessExpression(node) && !q(node) && ts.isStringLiteralLike(node.argumentExpression)
       && (namespaceOf(node.expression) || awaitedImport(node.expression));
     if (ts.isElementAccessExpression(node) && !q(node) && !namespaceIndex) {
+      if (namespaceImports.has(node)) fail(node, 'a module namespace object used as a value is unsupported; read its members');
       const input = expression(node.expression, locals);
       const index = expression(node.argumentExpression, locals);
       const table = index.type === 'symbol' && indexedRecords.get(recordOf(input.type));
@@ -9350,15 +9370,79 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
 
   // Resolve a literal format once with the compiler's ICU. The runtime supplies
   // calendar fields in the requested zone, so always probe component widths in UTC.
-  function dateLocale(node, method) {
-    const [locales, options, ...more] = node.arguments;
+  function dateLocaleCall(node, method, receiver, locals) {
+    const [locales] = node.arguments;
     const arg = locales && stripAssertions(locales);
     const requested = arg && ts.isArrayLiteralExpression(arg) ? arg.elements.map(e => stripAssertions(e)) : [arg];
-    if (!requested.length || !requested.every(e => e && ts.isStringLiteralLike(e))) {
-      fail(node, 'Date locale formatting requires a literal locale or a nonempty list of literal locales');
+    const op = method.toLowerCase();
+    if (requested.length && requested.every(e => e && ts.isStringLiteralLike(e))) {
+      return { kind: 'datecall', op, args: [receiver.ir], format: dateLocale(node, method, requested.map(e => e.text)) };
     }
+    // Resolve a finite set of possible tags at conversion, then choose the first
+    // supported one at run time. Bind every argument before testing any tag:
+    // a later expression may mutate the Date, even after an earlier match.
+    const date = '__tsr_locale_date' + chainCount++;
+    const input = { kind: 'variable', name: date };
+    const bindings = [{ name: date, value: receiver.ir }];
+    const candidates = [];
+    const errors = [];
+    const literal = text => ({ kind: 'textliteral', units: text.split('').map(c => c.charCodeAt(0)) });
+    const invalid = () => fail(node, 'Date locale formatting requires a literal locale or a finite union of literal locales, alone or in a nonempty list');
+    if (!requested.length) invalid();
+    let fallback = false;
+    for (const item of requested) {
+      if (!item || ts.isSpreadElement(item) || ts.isOmittedExpression(item)) invalid();
+      const fixed = ts.isStringLiteralLike(item);
+      const type = checker.getTypeAtLocation(item);
+      const members = type.isUnion() ? type.types : [type];
+      if (!fixed && !members.every(t => t.isStringLiteral())) invalid();
+      const tags = fixed ? [item.text] : members.map(t => t.value);
+      const name = '__tsr_locale_tag' + chainCount++;
+      if (!fixed) {
+        const value = expression(item, locals);
+        if (value.type !== 'text') invalid();
+        bindings.push({ name, value: value.ir });
+      }
+      let available = true;
+      for (const tag of tags) {
+        const test = { kind: 'binary', op: '===', left: { kind: 'variable', name }, right: literal(tag) };
+        try {
+          if (!Intl.DateTimeFormat.supportedLocalesOf([tag]).length) available = false;
+          else if (!fallback) candidates.push({ test, tag });
+        } catch (error) {
+          if (fixed) fail(item, 'Invalid Date locale: ' + error.message);
+          errors.push({ test, message: error.message });
+        }
+      }
+      fallback ||= available;
+    }
+    if (!fallback) fail(node, 'Unsupported Date locale: include an available fallback after the locale choices');
+    const format = ({ tag }) => ({ kind: 'datecall', op, args: [input], format: dateLocale(node, method, [tag]) });
+    // An all-malformed union still evaluates its options expression. Apply
+    // the same literal-option checks even though no formatter will run.
+    if (!candidates.length) dateLocale(node, method, ['en']);
+    let result = candidates.length ? format(candidates.pop()) : literal('Invalid Date');
+    for (const candidate of candidates.reverse()) {
+      const yes = format(candidate);
+      // A tag and its fallback can select the same pattern. Keep both
+      // argument evaluations, but emit the identical formatting call once.
+      if (result.format && JSON.stringify(yes.format) === JSON.stringify(result.format)) continue;
+      result = { kind: 'conditional', test: candidate.test, yes, no: result };
+    }
+    // ICU validates every entry, including those after a match, unless the
+    // receiver is invalid, in which case Date skips locale validation entirely.
+    for (const { test, message } of errors.reverse()) {
+      const error = { kind: 'newerror', name: 'RangeError', message: literal(message) };
+      const invalidDate = { kind: 'numbertest', op: 'nan', value: { kind: 'datecall', op: 'gettime', args: [input] } };
+      result = { kind: 'conditional', test, no: result, yes: { kind: 'conditional', test: invalidDate,
+        yes: literal('Invalid Date'), no: { kind: 'expect', value: { kind: 'undefined', type: 'optionaltext', annotated: true }, error } } };
+    }
+    return bindings.reduceRight((then, binding) => ({ kind: 'bind', ...binding, then }), result);
+  }
+
+  function dateLocale(node, method, tags) {
+    const [, options, ...more] = node.arguments;
     // Let ICU negotiate the whole list, including validation of entries after the first match.
-    const tags = requested.map(e => e.text);
     let supported;
     try {
       supported = Intl.DateTimeFormat.supportedLocalesOf(tags);
@@ -9632,8 +9716,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       const name = node.expression.name.text;
       if (['toLocaleString', 'toLocaleDateString', 'toLocaleTimeString'].includes(name)) {
         const receiver = expression(node.expression.expression, locals);
-        const format = dateLocale(node, name);
-        return { type: 'text', ir: { ...dateCall(name.toLowerCase(), [receiver.ir]), format } };
+        return { type: 'text', ir: dateLocaleCall(node, name, receiver, locals) };
       }
       if (name === 'toJSON' && node.arguments.length <= 1 && !node.arguments.some(ts.isSpreadElement)) {
         const receiver = expression(node.expression.expression, locals);
@@ -10204,6 +10287,8 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     if (value.type === 'text') return value.ir;
     if (value.type === 'date') return { kind: 'datecall', op: 'tostring', args: [value.ir] };
     if (value.type === 'host<buffer>') return host.bufferText(value);
+    if (value.type === 'host<blob>') return { kind: 'bind', name: '__tsr_blob' + chainCount++, value: value.ir,
+      then: { kind: 'textliteral', units: Array.from('[object Blob]', c => c.charCodeAt(0)) } };
     if (value.type === DYN) return dynamic.text(value);
     // A URL is its `href`, search parameters their serialization (their `toString`).
     if (value.type === 'host<url>') return { kind: 'host', op: 'url.get', args: [{ kind: 'literal', type: 'f64', value: '0' }, value.ir] };
@@ -10476,7 +10561,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     const word = tag => ({ kind: 'textliteral', units: Array.from('[object ' + tag + ']', c => c.charCodeAt(0)) });
     const tags = new Map([['text', 'String'], ['bool', 'Boolean'], ['f64', 'Number'], ['symbol', 'Symbol'],
       ['bigint', 'BigInt'], ['unit', 'Undefined'], ['nullunit', 'Null'], ['date', 'Date'], ['regexp', 'RegExp'],
-      ['host<buffer>', 'Uint8Array'], ['bytes', 'Uint8Array'], ['dataview', 'DataView']]);
+      ['host<blob>', 'Blob'], ['host<buffer>', 'Uint8Array'], ['bytes', 'Uint8Array'], ['dataview', 'DataView']]);
     function tagOf(type, ir) {
       type = unshared(type);
       if (type === 'undefined') return word(value.null ? 'Null' : 'Undefined');
@@ -10624,6 +10709,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       && !checker.getSymbolAtLocation(node)?.declarations?.length;
     if (isGlobal(subject)) return 'object';
     // A host API by its own name (`typeof crypto`, `typeof atob`), or a member of a host object.
+    if (host.isBlobConstructor(subject)) return 'function';
     if (ts.isIdentifier(subject) && (builtin(subject) || host.isGlobal(subject))) return host.typeofPath([subject.text]);
     const member = host.memberTypeof(subject);
     if (member) return member;
@@ -11254,7 +11340,12 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       if (ts.isOmittedExpression(item) || skip.has(position)) return;
       if (item.dotDotDotToken || !fields[position]) fail(item, 'tuple destructuring supports names, nested patterns and defaults, without rest');
       const read = { type: fields[position].type, ir: { kind: 'field', input: source, name: fields[position].name } };
-      statements.push(...bindTarget(item.name, elementDefault(item, read, locals), mutable, locals));
+      // The tuple has already been evaluated. A unit slot always contains
+      // undefined, so evaluate its default once at this binding, even on a
+      // repeated await. Namespace slots were skipped above and null stays null.
+      const value = item.initializer && read.type === 'unit'
+        ? expression(item.initializer, locals) : elementDefault(item, read, locals);
+      statements.push(...bindTarget(item.name, value, mutable, locals));
     });
     return statements;
   }
@@ -11531,30 +11622,12 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     const mutable = scope === ts.NodeFlags.Let;
     return list.declarations.flatMap(decl => {
       if (importGroups.has(decl)) {
-        // Launch each import in source order. Promise.all registers a reaction on
-        // every input, even if several positions reference the same promise.
-        const elements = decl.initializer.expression.arguments[0].elements;
-        const imports = new Set();
-        const fields = [];
-        const items = elements.map((item, index) => {
-          const input = stripParens(item);
-          if (ts.isSpreadElement(input) || ts.isOmittedExpression(input)) fail(item, 'an import group needs a fixed list of values');
-          if (dynamicImports.has(input) || storedImports.has(input)) imports.add(index);
-          const value = promises.tupleItem(item, locals);
-          const type = promisedOf(value.type) ?? value.type;
-          fields.push({ name: '_' + index, type: type === 'void' ? 'unit' : type });
-          return value.ir;
-        });
-        if (imports.size !== elements.length) {
-          // Keep a unit slot for every import to preserve reaction order.
-          // Only ordinary results need a runtime binding after settlement.
-          const type = tupleFromFields(fields);
-          const value = { kind: 'promisealltuple', type: `promise<${type}>`, items, settled: false };
-          return tuplePattern(decl.name, { type, ir: { kind: 'await', value, fresh: true } }, false, locals, imports);
+        const value = expression(decl.initializer, locals);
+        if (ts.isIdentifier(decl.name)) {
+          const binding = bindLocal(decl.name, { type: value.type, mutable: false }, locals);
+          return [{ kind: 'let', name: binding.name, type: value.type, mutable: false, value: value.ir }];
         }
-        const input = { kind: 'arrayliteral', type: 'array<promise<void>>', items };
-        const value = { kind: 'promisecombine', op: 'all', type: 'promise<array<unit>>', input };
-        return [{ kind: 'expr', value: { kind: 'await', value, fresh: true } }];
+        return tuplePattern(decl.name, value, false, locals, importGroups.get(decl));
       }
       if (!mutable && namespaceAlias(decl)) return [];
       if (!mutable && promises.defineThenable(decl)) return [];
@@ -11792,7 +11865,8 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
           return { kind: 'let', name: local.name, type: local.type, mutable: false, value: copy };
         }
         if (ts.isAwaitExpression(init) && expr.ir.kind === 'await' && pushedArrays.has(checker.getSymbolAtLocation(decl.name))
-            && !awaitsNewPromise(init)) {
+            && !awaitsNewPromise(init)
+            && !(expr.ir.value.kind === 'host' && ['blob.bytes', 'blob.arrayBuffer'].includes(expr.ir.value.op))) {
           fail(decl, 'an awaited array, dictionary, Map or Set cannot change (every await of the promise shares it in JavaScript); copy it');
         }
         // A fresh value: a literal, `new` collection or call result, also chosen by a
@@ -11839,7 +11913,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       }
       // Namespace values are linked statically. Even an explicitly annotated
       // import promise carries only its settlement at runtime.
-      const declared = dynamicImports.has(stored) || storedImports.has(stored)
+      const declared = dynamicImports.has(stored) || storedImports.has(stored) || importGroups.has(stored)
         ? expr.type : valueType(checker.getTypeAtLocation(decl.name));
       // A `const` (or a `let` nothing assigns again) annotated optional but given a defined value
       // is that value: TypeScript narrows every read of it to the defined type, and the optional
@@ -15166,6 +15240,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       if (name === 'Set') return setOf(member);
       if (name === 'Array') return elementOf(member) || member === 'match'
         || classOf(member) && classList.some(info => info.name === classOf(member) && info.items);
+      if (member === 'host<blob>') return name === 'Blob';
       if (member === 'host<buffer>') return name === 'Uint8Array';
       if (heldMember(member) === 'typed<u8>' && isArrayBuffer(checker.getNonNullableType(typeAt(node)))) {
         return name === 'ArrayBuffer';
@@ -15227,6 +15302,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
         return afterImport(right, locals, test);
       }) };
     }
+    if (host.isBlobConstructor(right)) return builtinInstanceTest(node.left, 'Blob', locals);
     if (ts.isIdentifier(right) && (['Date', 'RegExp', 'Map', 'Set', 'Array', 'ArrayBuffer'].includes(right.text)
         || TYPED_ARRAYS.has(right.text)) && builtin(right)) return builtinInstanceTest(node.left, right.text, locals);
     let info = (ts.isIdentifier(right) || ts.isPropertyAccessExpression(right)) && classBySymbol.get(targetSymbol(right));

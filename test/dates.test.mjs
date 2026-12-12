@@ -484,6 +484,50 @@ export function order(): string {
   await matchesNodeIn(t, source, ['UTC', 'America/New_York'].map(TZ => ({ TZ, LC_ALL: 'en_US.UTF-8' })));
 });
 
+test('Date locale unions select regional patterns and fallback calendars at run time', async t => {
+  await matchesNodeIn(t, `
+function show(d: Date, locale: 'fr-CA' | 'ja-JP-u-ca-japanese' | 'fa-IR', first: 'zz-ZZ' | 'en-GB'): string {
+  return [d.toLocaleDateString(locale, { dateStyle: 'full', timeZone: 'UTC' }),
+    d.toLocaleTimeString(locale, { hour: 'numeric', minute: '2-digit', timeZone: 'UTC' }),
+    d.toLocaleString([first, locale], { dateStyle: 'long', timeStyle: 'short', timeZone: 'UTC' }),
+    d.toLocaleDateString([first, 'en-GB'], { timeZone: 'UTC' })].join('|');
+}
+export function choices(): string {
+  const out: string[] = [];
+  for (const t of [0, Date.UTC(2019, 4, 1, 23, 4), NaN]) {
+    const d = new Date(t);
+    out.push(show(d, 'fr-CA', 'zz-ZZ'), show(d, 'ja-JP-u-ca-japanese', 'zz-ZZ'), show(d, 'fa-IR', 'en-GB'),
+      d.toLocaleDateString(t === 0 ? 'de' : 'es', { timeZone: 'UTC' }));
+  }
+  return out.join('/');
+}`, [{ TZ: 'UTC' }]);
+});
+
+test('Date locale choices evaluate once in order and validate later tags after a match', async t => {
+  await matchesNodeIn(t, `
+const trace: string[] = [];
+function getDate(time: number): Date { trace.push('date'); return new Date(time); }
+function first(): 'zz' | 'de' { trace.push('first'); return 'de'; }
+function last(d: Date, invalid: boolean): 'bad_tag' | 'fr' {
+  trace.push('last');
+  if (d.getTime() === 0) d.setTime(86400000);
+  return invalid ? 'bad_tag' : 'fr';
+}
+function choose(time: number, invalid: boolean): string {
+  const d = getDate(time);
+  try {
+    return d.toLocaleDateString([first(), last(d, invalid), 'en'], { timeZone: 'UTC' });
+  } catch (e) { return String(e); }
+}
+function asMessage(tag: 'en-u' | 'en-US'): string {
+  try { return new Date(0).toLocaleTimeString(tag, { timeZone: 'UTC' }); }
+  catch (e) { return (e instanceof RangeError ? 'range:' : 'other:') + String(e); }
+}
+export function checks(): string {
+  return [choose(0, false), choose(0, true), choose(NaN, true), asMessage('en-u'), asMessage('en-US'), trace.join(',')].join('|');
+}`, [{ TZ: 'UTC' }]);
+});
+
 test('Date operations requiring other locales or options fail at conversion', async t => {
   await rejects(t, [
     ['default locale', 'export function f(d: Date): string { return d.toLocaleDateString(); }', /literal locale/u],
@@ -496,6 +540,7 @@ test('Date operations requiring other locales or options fail at conversion', as
     ['empty list', 'export function f(d: Date): string { return d.toLocaleString([]); }', /literal locale/u],
     ['invalid later tag', 'export function f(d: Date): string { return d.toLocaleString(["en", "bad_tag"]); }', /Invalid Date locale/u],
     ['dynamic list', 'export function f(d: Date, l: string): string { return d.toLocaleString(["de", l]); }', /literal locale/u],
+    ['missing fallback', 'export function f(d: Date, l: "de" | "zz-ZZ"): string { return d.toLocaleString(l); }', /available fallback/u],
     ['unknown zone', 'export function f(d: Date): string { return d.toLocaleString("en-GB", { timeZone: "Asia/Unknown" }); }', /Invalid Date locale options/u],
     ['invalid offset', 'export function f(d: Date): string { return d.toLocaleString("en-GB", { timeZone: "+24:00" }); }', /Invalid Date locale options/u],
     ['SystemV zone', 'export function f(d: Date): string { return d.toLocaleString("en-GB", { timeZone: "SystemV/PST8" }); }', /SystemV|Invalid Date locale options/u],

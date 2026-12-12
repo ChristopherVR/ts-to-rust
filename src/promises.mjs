@@ -13,7 +13,7 @@ const promisedOf = type => /^promise<(.*)>$/u.exec(type ?? '')?.[1];
 const ERRORS = ['Error', 'TypeError', 'RangeError', 'SyntaxError', 'ReferenceError', 'EvalError', 'URIError'];
 // Globals the host platform layer (src/host.mjs) does not provide yet.
 const HOST_GLOBALS = new Set(['fetch', 'Worker', 'SharedWorker', 'DecompressionStream', 'CompressionStream',
-  'XMLHttpRequest', 'WebSocket', 'OffscreenCanvas', 'createImageBitmap', 'requestAnimationFrame', 'Blob', 'FileReader',
+  'XMLHttpRequest', 'WebSocket', 'OffscreenCanvas', 'createImageBitmap', 'requestAnimationFrame', 'FileReader',
   'Response', 'Request', 'ReadableStream', 'WritableStream', 'TransformStream', 'BroadcastChannel', 'MessageChannel']);
 // Timer and job APIs whose scheduling is not modelled yet.
 const UNSUPPORTED_SCHEDULING = new Set(['requestIdleCallback']);
@@ -425,7 +425,7 @@ export function createPromiseLowering(ctx) {
       fail(fnNode, `${what} must be an arrow function or an anonymous function expression`);
     }
     if (fnNode.asteriskToken || fnNode.typeParameters?.length) fail(fnNode, `${what} cannot be a generator or generic`);
-    if (fnNode.parameters.some(param => !ts.isIdentifier(param.name) || param.initializer || param.dotDotDotToken && !allowRest
+    if (fnNode.parameters.some(param => !ts.isIdentifier(param.name) && !ctx.importGroups.has(param) || param.initializer || param.dotDotDotToken && !allowRest
         || param.questionToken)) {
       fail(fnNode, `${what} parameters must be plain names`);
     }
@@ -454,10 +454,21 @@ export function createPromiseLowering(ctx) {
     // only the time of settlement and the callback reads live module bindings.
     const declared = fnNode.parameters.filter(param => !ctx.namespaceImports.has(checker.getSymbolAtLocation(param.name))).map((param, index) => {
       const type = params[index];
+      if (ctx.importGroups.has(param)) {
+        if (ts.isIdentifier(param.name)) return { name: ctx.bindLocal(param.name, { type, mutable: false }, scope).name, type };
+        const name = ctx.receiverName();
+        wrapped.push(...ctx.tuplePattern(param.name, { type, ir: { kind: 'variable', name } }, false, scope, ctx.importGroups.get(param)));
+        return { name, type };
+      }
       if (type === 'error') {
         return { name: ctx.bindLocal(param.name, { type: 'caught', caught: true }, scope).name, type: 'error' };
       }
       const actual = ctx.valueType(checker.getTypeAtLocation(param.name));
+      // Host reads deliver owned byte vectors. Other reactions can still see
+      // the same promise result, so the callback only borrows those bytes.
+      if (actual === 'bytes' && type === 'typed<u8>') {
+        return { name: ctx.bindLocal(param.name, { type, mutable: false, parameter: true }, scope).name, type };
+      }
       if (actual !== type && actual && ctx.sharedHandle(actual) && ctx.unshared(actual) === type) {
         const name = `__tsr_plain_${index}`;
         const bound = ctx.bindLocal(param.name, { type: actual, mutable: false }, scope).name;
@@ -821,7 +832,8 @@ export function createPromiseLowering(ctx) {
     if (!value) fail(access.expression, 'expected a promise');
     // An identity arrow on an import promise returns the same namespace,
     // but still creates a new promise and consumes one reaction job.
-    if (ctx.storedImports.has(node) && (method === 'then' || !node.arguments.length)) {
+    const linked = ctx.storedImports.has(node) || ctx.importGroups.has(node);
+    if (linked && (method === 'then' || !node.arguments.length)) {
       return { type: input.type, ir: { kind: 'promisethen', type: input.type, input: input.ir } };
     }
     if (method === 'finally') {
@@ -835,7 +847,7 @@ export function createPromiseLowering(ctx) {
       const callback = detached(node.arguments[0], locals, [], result, 'a finally callback');
       return { type: input.type, ir: { kind: 'promisefinally', input: input.ir, callback } };
     }
-    const type = ctx.storedImports.has(node) ? input.type : valueType(ctx.typeAt(node));
+    const type = linked ? input.type : valueType(ctx.typeAt(node));
     if (!type) fail(node, 'unsupported promise type: ' + checker.typeToString(ctx.typeAt(node)));
     const result = promisedOf(type);
     const [first, second, ...rest] = node.arguments;

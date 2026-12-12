@@ -28,6 +28,7 @@ Packages are not part of this layer: they are compiled from source (see [Modules
 | `__tsr_async` (the event loop) | timer ids, `setInterval`, `clearTimeout`, `clearInterval` | none (std) |
 | `__tsr_host_buffer` | `new Uint8Array(buffer, offset, length)` of an `ArrayBuffer` result | none (std) |
 | `__tsr_host_node_buffer` | Node.js `Buffer` allocation, shared views, encoding and decoding | none (std) |
+| `__tsr_host_blob` | In-memory Blob construction, slicing and asynchronous reads | none (std) |
 | `__tsr_host_crypto`, random part | `crypto.getRandomValues`, `crypto.randomUUID` | `getrandom = "=0.3.4"` |
 | `__tsr_host_crypto`, subtle part | `crypto.subtle` | `sha1 = "=0.10.7"`, `sha2 = "=0.10.9"`, `hmac = "=0.12.1"`, `aes = "=0.8.4"`, `cbc = "=0.1.2"` (feature `alloc`) |
 | (inline) | `structuredClone` | none |
@@ -139,6 +140,26 @@ export function decode(text: string): string {
   }
 }
 ```
+
+## Blob
+
+Use the global `Blob` constructor or import it by name from `node:buffer` or `buffer`. An in-memory Blob snapshots its parts after all constructor arguments have been evaluated.
+
+```ts
+export async function read(): Promise<string> {
+  const bytes = new Uint8Array([65, 66]);
+  const blob = new Blob([bytes, 'C'], { type: 'Text/Plain' });
+  bytes[0] = 90;
+  return blob.type + ' ' + await blob.slice(1).text(); // text/plain BC
+}
+```
+
+- `new Blob(parts?, options?)` accepts strings, Uint8Arrays, ArrayBuffers, Buffers and other Blobs. A literal list may combine these forms. Arrays and spreads also work where the compiler can represent the element type.
+- Pass options as an object literal. Strings encode as UTF-8 with replacement for lone surrogates. The default `endings: 'transparent'` preserves line endings. `'native'` normalizes LF and CRLF to the platform convention. An invalid endings string throws a catchable TypeError.
+- `size` counts bytes. `type` lowercases printable ASCII and becomes empty for a value containing other characters. `slice(start?, end?, contentType?)` selects bytes, accepts negative offsets from the end and defaults to an empty media type.
+- `text()` decodes UTF-8 with replacement and consumes an initial UTF-8 BOM. `arrayBuffer()` and `bytes()` return promises for independent copies. A direct `await blob.bytes()` gives a mutable copy. Keep a reused promise's result read-only because multiple consumers can observe it.
+
+Blob streams, file-backed sources and arbitrary typed array or DataView parts are unsupported.
 
 ## Node.js Buffer
 
@@ -338,7 +359,7 @@ Everything not listed above fails at conversion, among them:
 - `getRandomValues` of float arrays, `BigInt64Array`s or arrays that are neither fresh nor a changeable local;
 - `structuredClone` with options, and of the values listed above;
 - `TextDecoder` for the multi-byte legacy encodings (see [`TextDecoder`](#textdecoder));
-- `fetch`, `Request`/`Response`, `Blob`, streams (`ReadableStream`, `DecompressionStream`, `CompressionStream`), workers, `OffscreenCanvas`, other `performance` members, the DOM, and Node.js built-in modules other than the `node:buffer`, `node:fs`, `node:path` and `node:url` functions above (`node:zlib`, `node:crypto`, ...).
+- `fetch`, `Request`/`Response`, streams (`ReadableStream`, `DecompressionStream`, `CompressionStream`), workers, `OffscreenCanvas`, other `performance` members, the DOM, and Node.js built-in modules other than the `node:buffer`, `node:fs`, `node:path` and `node:url` functions above (`node:zlib`, `node:crypto`, ...).
 
 ### Compression
 

@@ -1006,6 +1006,8 @@ ${fields.map(field => `  ${field.key}: ${field.type} = undefined;\n`).join('')}}
         }
       } else if (declaration.kind === 'variable') {
         const { info } = declaration;
+        // A computed export can have the same name as an unrelated local.
+        const privateName = exportsUsed.some(item => item.name === info.name && item.derived && item.symbol && item.symbol !== info.symbol);
         if (info.failure) jsFail(info.declaration, info.failure);
         if (info.builtinAlias) return; // (its uses name the global)
         if (info.constant) {
@@ -1023,7 +1025,7 @@ ${fields.map(field => `  ${field.key}: ${field.type} = undefined;\n`).join('')}}
           }
           const annotation = inferred.error && (value instanceof RegExp || typeof value === 'object' && value !== null && !Array.isArray(value))
             ? '' : ': ' + typed(inferred, info.declaration, info.name);
-          const binding = info.mutableState ? 'let' : 'export const';
+          const binding = info.mutableState ? 'let' : privateName ? 'const' : 'export const';
           const owner = arrayAliases.get(info.symbol);
           if (owner) {
             out.add(`export { ${owner.name} as ${info.name} };\n`, info.declaration.getStart(source));
@@ -1044,7 +1046,7 @@ ${fields.map(field => `  ${field.key}: ${field.type} = undefined;\n`).join('')}}
         const inferred = types.variable(info.declaration, classRef);
         const annotation = inferred.error && (ts.isObjectLiteralExpression(info.init) || ts.isRegularExpressionLiteral(info.init)) ? ''
           : ': ' + typed(inferred, info.declaration, info.name);
-        out.add(`export const ${info.name}${annotation} = `, info.declaration.getStart(source));
+        out.add(`${privateName ? '' : 'export '}const ${info.name}${annotation} = `, info.declaration.getStart(source));
         const edits = [];
         collectEdits(info.init, edits, classRef, typed);
         out.slice(info.init.getStart(source), info.init.end, edits);
@@ -1808,6 +1810,44 @@ ${fields.map(field => `  ${field.key}: ${field.type} = undefined;\n`).join('')}}
     return arrayLikeHelpers.get(key).name;
   }
 
+  // Convert non-byte parts only after all parts and the options have
+  // evaluated. An option expression can still change a shared source.
+  function blobHelper(node, parts, options, typed) {
+    const module = moduleOf(node);
+    const key = JSON.stringify([module.file, 'blob', parts, options]);
+    if (!arrayLikeHelpers.has(key)) {
+      let name = 'tsrBlob' + arrayLikeHelpers.size;
+      while (module.source.identifiers.has(name) || parts.some((_, i) => module.source.identifiers.has(name + 'Part' + i))) name += '_';
+      let code = '';
+      const params = [];
+      const values = parts.map((part, i) => {
+        const type = typed(part.type, node, 'Blob part');
+        const param = 'part' + i;
+        params.push(param + ': ' + type);
+        const helper = name + 'Part' + i;
+        const { empty, primitives, views, array, shared } = part;
+        if (!array && !empty.length && !primitives.length && views.length === 1 && ['Blob', 'ArrayBuffer'].includes(views[0])) return param;
+        const result = views.length ? 'Uint8Array<ArrayBuffer> | string' : 'string';
+        code += `function ${helper}(value: ${type}): ${result} {\n`;
+        const arms = empty.map(base => [`value === ${base}`, JSON.stringify(base)]);
+        for (const tag of primitives) arms.push([`typeof value === "${tag}"`, tag === 'string' ? 'value' : 'String(value)']);
+        for (const view of views) {
+          if (view === 'Blob' || view === 'ArrayBuffer') jsFail(node, 'a Blob or ArrayBuffer part needs a distinct type');
+          arms.push([view === 'Buffer' ? 'Buffer.isBuffer(value)' : 'value instanceof Uint8Array', 'new Uint8Array(value)']);
+        }
+        if (array) arms.push([undefined, 'value' + (shared ? '.items' : '') + '.join(",")']);
+        const [, last] = arms.pop();
+        for (const [test, value] of arms) code += `  if (${test}) return ${value};\n`;
+        code += `  return ${last};\n}\n`;
+        return helper + '(' + param + ')';
+      });
+      for (const field of options) params.push(field + ': ' + (field === 'type' ? 'string | null | undefined' : 'string | undefined'));
+      const config = options.length ? ', { ' + options.map(field => field === 'type' ? 'type: type === undefined ? "" : type === null ? "null" : type' : 'endings: (endings ?? "transparent") as "native" | "transparent"').join(', ') + ' }' : '';
+      code += `function ${name}(${params.join(', ')}): Blob {\n  return new Blob([${values.join(', ')}]${config});\n}\n`;
+      arrayLikeHelpers.set(key, { module, name, text: code });
+    }
+    return arrayLikeHelpers.get(key).name;
+  }
   // Array indexes are canonical decimal property names. Number(" ") and
   // Number("01") would otherwise incorrectly select elements zero and one.
   function mixedIndexHelper(node) {
@@ -2364,6 +2404,25 @@ ${checks}  list[index] = ${convert ? 'Number(value)' : 'value'};
         const helper = recordOperandHelper(node, operand, typed);
         edits.push({ pos: node.getStart(source), end: node.getStart(source), text: helper + '(' });
         edits.push({ pos: node.end, end: node.end, text: ')', after: true, outermost: true });
+      }
+      const parts = ts.isNewExpression(node) && types.blobParts(node, env.s, classRef);
+      if (parts) {
+        const [list, options] = node.arguments;
+        const fields = options ? strip(options).properties : [];
+        if (fields && fields.every(p => (ts.isPropertyAssignment(p) || ts.isShorthandPropertyAssignment(p)) && ts.isIdentifier(p.name)
+            && ['type', 'endings'].includes(p.name.text))) {
+          const helper = blobHelper(node, parts, fields.map(p => p.name.text), typed);
+          const inputs = [...strip(list).elements, ...fields.map(p => p.initializer ?? p.name)];
+          let pos = node.getStart(source);
+          for (const [i, input] of inputs.entries()) {
+            edits.push({ pos, end: input.getStart(source), text: i ? ', ' : helper + '(', after: i > 0 });
+            mixedReceivers.add(input);
+            visit(input);
+            pos = input.end;
+          }
+          edits.push({ pos, end: node.end, text: ')', after: true });
+          return;
+        }
       }
       const reader = ts.isCallExpression(node) && types.readerCall(node, env.s, classRef);
       if (reader) {
@@ -2982,7 +3041,7 @@ ${checks}  list[index] = ${convert ? 'Number(value)' : 'value'};
         edits.push({ pos: node.getStart(source), end: node.end, text: 'false' });
         return;
       }
-      if (ts.isBinaryExpression(node) && types.primitiveInstance(node, env.s)) {
+      if (ts.isBinaryExpression(node) && types.impossibleInstance(node, env.s)) {
         edits.push({ pos: node.getStart(source), end: node.end, text: 'false' });
         return;
       }

@@ -1,6 +1,27 @@
-// The WHATWG URL classes the host platform layer provides (see docs/language/host-apis.md), for
+// Web APIs the host platform layer provides (see docs/language/host-apis.md), for
 // a program whose libraries do not declare them (without the DOM library). Only what compiled
 // code supports is declared.
+
+type BlobPart = string | ArrayBuffer | Uint8Array<ArrayBuffer> | Blob;
+
+interface BlobPropertyBag {
+  endings?: 'native' | 'transparent';
+  type?: string;
+}
+
+interface Blob {
+  readonly size: number;
+  readonly type: string;
+  arrayBuffer(): Promise<ArrayBuffer>;
+  bytes(): Promise<Uint8Array<ArrayBuffer>>;
+  slice(start?: number, end?: number, contentType?: string): Blob;
+  text(): Promise<string>;
+}
+
+declare var Blob: {
+  prototype: Blob;
+  new (blobParts?: BlobPart[], options?: BlobPropertyBag): Blob;
+};
 
 interface URL {
   hash: string;

@@ -4076,6 +4076,125 @@ test('optional numeric indexes preserve missing reads, nested lookups and index 
   `, ['--compile-package', 'tables']);
 });
 
+test('package Blob snapshots views and exposes independent binary results', async t => {
+  await matchesNode(t, [{ chunks: {
+    'package.json': JSON.stringify({ name: 'chunks', main: 'index.js', types: 'index.d.ts' }),
+    'index.d.ts': 'export function trace(): Promise<string>;',
+    'index.js': `
+      function Source(input) { this.input = input; }
+      Source.prototype.make = function() {
+        var type = "Application/Test";
+          var endings = "transparent";
+          return new Blob([this.input, 42, true], { type, endings });
+      };
+      exports.trace = async function() {
+        var buf = Buffer.from("xyz");
+        var blob = new Source(buf).make();
+        buf[0] = 65;
+        var bytes = await blob.bytes();
+        bytes[0] = 66;
+        var copy = await blob.arrayBuffer();
+        var slice = blob.slice(1, 3);
+        var more = new Source("str").make();
+        return [blob.type, String(copy.byteLength), String(bytes[0]), await slice.text(),
+          await blob.text(), await more.text()].join("|");
+      };`,
+  } }], "import { trace } from 'chunks'; export async function main(): Promise<string> { return await trace(); }",
+  ['--compile-package', 'chunks']);
+});
+
+test('package Blob construction converts mixed inputs after options and preserves bytes', async t => {
+  await matchesNode(t, [{ data: {
+    'package.json': JSON.stringify({ name: 'data', main: 'index.js', types: 'index.d.ts' }),
+    'index.d.ts': 'export function describe(): Promise<string>;',
+    'index.js': `
+      function Source(part, data) { this.part = part; this.data = data; }
+      Source.prototype.mime = function() { this.data[0] = 7; return "TEXT/PLAIN"; };
+      Source.prototype.make = function() {
+        return new Blob(["<", this.part, ">"], { type: this.mime() });
+      };
+      exports.describe = async function() {
+        var a = [1, 2];
+        var bytes = new Uint8Array([65, 66]);
+        var first = new Source(a, a).make();
+        var second = new Source(bytes, a).make();
+        var third = new Source("hi", a).make();
+        var empty = new Source(null, a).make();
+        var last = new Source(undefined, a).make();
+        return [first.type, String(first.size), await first.text(), await second.text(),
+          await third.text(), await empty.text(), await last.text()].join("|");
+      };`,
+  } }], "import { describe } from 'data'; export async function main(): Promise<string> { return await describe(); }",
+  ['--compile-package', 'data']);
+});
+
+test('package Blob option conversion preserves null and throws for invalid endings', async t => {
+  await matchesNode(t, [{ options: {
+    'package.json': JSON.stringify({ name: 'options', main: 'index.js', types: 'index.d.ts' }),
+    'index.d.ts': 'export function describe(): string;',
+    'index.js': `
+      exports.describe = function() {
+        var blob = new Blob([42], { type: null });
+        try {
+          return new Blob([true], { endings: "invalid" }).type;
+        } catch (error) {
+          return blob.type + ":" + error.name;
+        }
+      };`,
+  } }], "import { describe } from 'options'; export function main(): string { return describe(); }",
+  ['--compile-package', 'options']);
+});
+
+test('package tag lists narrow immutable flags for primitive and byte inputs', async t => {
+  await matchesNode(t, [{ tags: {
+    'package.json': JSON.stringify({ name: 'tags', main: 'index.js', types: 'index.d.ts' }),
+    'index.d.ts': 'export function describe(): string;',
+    'index.js': `
+      function inspect(input) {
+        var binary = input instanceof Blob || ["[object File]", "[object Blob]"].indexOf(Object.prototype.toString.call(input)) !== -1;
+        if (binary) return input.type;
+        return Object.prototype.toString.call(input);
+      }
+      exports.describe = function() {
+        var text = "abc";
+        var matches = ["[object String]"].indexOf(Object.prototype.toString.call(text)) !== -1;
+        matches = false;
+        return inspect("hello") + inspect(new Uint8Array(1)) + inspect(null) + (matches ? "yes" : "no");
+      };`,
+  } }], "import { describe } from 'tags'; export function main(): string { return describe(); }",
+  ['--compile-package', 'tags']);
+});
+
+test('CommonJS initialization can add primitive exports beside static exports', async t => {
+  await matchesNode(t, [{ features: {
+    'package.json': JSON.stringify({ name: 'features', main: 'index.js', types: 'index.d.ts' }),
+    'index.d.ts': 'export function describe(): string;',
+    'support.js': `
+      exports.base = "start";
+      var count = 3;
+      if (typeof Uint8Array !== "undefined") {
+        exports.count = count + 1;
+        exports["na" + "me"] = "enabled";
+      }
+      try {
+        exports.blob = new Blob([new ArrayBuffer(0)]).size === 0;
+      } catch (error) { exports.blob = false; }
+      exports.end = count;`,
+    'extra.js': `
+      if (typeof Blob === "function") {
+        exports.first = "a";
+        exports.second = "b";
+      }`,
+    'index.js': `
+      var flags = require("./support");
+      var extra = require("./extra");
+      exports.describe = function() {
+        return extra.first + extra.second + flags.base + ":" + flags.count + ":" + flags.name + ":" + flags.blob + ":" + flags.end;
+      };`,
+  } }], "import { describe } from 'features'; export function main(): string { return describe(); }",
+  ['--compile-package', 'features']);
+});
+
 test('sloppy string writes are ignored while strict functions throw on the same input', async t => {
   await matchesNode(t, [{ writers: {
     'package.json': JSON.stringify({ name: 'writers', main: 'index.js', types: 'index.d.ts' }),

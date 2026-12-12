@@ -18,6 +18,8 @@ const K = ts.SyntaxKind;
 
 // Host objects by their standard library interface, and their members (`typeof` results).
 const HOST_TYPES = new Map([
+  ['Blob', { type: 'host<blob>', members: { size: 'number', type: 'string', slice: 'function',
+    text: 'function', bytes: 'function', arrayBuffer: 'function' } }],
   ['Buffer', { type: 'host<buffer>', members: { length: 'number', byteLength: 'number',
     slice: 'function', subarray: 'function', toString: 'function' } }],
   ['Crypto', { type: 'host<crypto>', members: { subtle: 'object', getRandomValues: 'function', randomUUID: 'function' } }],
@@ -41,6 +43,7 @@ const HOST_TYPES = new Map([
 ]);
 // Host globals and their `typeof`; objects name their interface in HOST_TYPES.
 const HOST_GLOBALS = new Map([
+  ['Blob', { typeof: 'function' }],
   ['Buffer', { typeof: 'function' }],
   ['crypto', { typeof: 'object', interface: 'Crypto' }],
   ['atob', { typeof: 'function' }],
@@ -144,6 +147,8 @@ export function createHost(ctx) {
   // The host interface a checked type is (by its standard library declaration), if any.
   function hostInterface(type) {
     const symbol = type?.aliasSymbol ?? type?.getSymbol?.() ?? type?.symbol;
+    if (symbol?.name === 'Blob' && symbol.declarations?.every(decl => isDefaultLibrary(decl.getSourceFile())
+        || isNodeDeclarationFile(decl.getSourceFile()))) return 'Blob';
     if (symbol?.name === 'Buffer' && symbol.declarations?.every(decl => isNodeDeclarationFile(decl.getSourceFile()))) return 'Buffer';
     return symbol && HOST_TYPES.has(symbol.name) && libraryDeclared(symbol) ? symbol.name : undefined;
   }
@@ -175,7 +180,8 @@ export function createHost(ctx) {
     node = strip(node);
     while (ts.isNonNullExpression(node)) node = strip(node.expression);
     if (ts.isIdentifier(node)) {
-      if (hostValue(node) === 'Buffer') return 'Buffer';
+      const hostName = hostValue(node);
+      if (hostName === 'Buffer' || hostName === 'Blob') return hostName;
       return HOST_GLOBALS.has(node.text) && libraryDeclared(checker.getSymbolAtLocation(node)) ? node.text : undefined;
     }
     if (ts.isPropertyAccessExpression(node) && isGlobalThis(strip(node.expression)) && HOST_GLOBALS.has(node.name.text)) {
@@ -214,6 +220,7 @@ export function createHost(ctx) {
     if (definedInterfaceAt(node)) return true;
     if (ts.isPropertyAccessExpression(node)) {
       const owner = definedInterfaceAt(node.expression);
+      if (owner === 'Blob' && ['type', 'size'].includes(node.name.text)) return undefined;
       if (owner && HOST_TYPES.get(owner).members[node.name.text]) return true;
     }
     return undefined;
@@ -1043,17 +1050,21 @@ export function createHost(ctx) {
   }
 
   let concatCount = 0;
-  function bufferConcat(args, locals) {
-    const buffer = 'host<buffer>';
-    const buffers = 'array<host<buffer>>';
-    const list = strip(args[0]);
+  // Buffer.concat and new Blob both take the snapshot after all arguments run.
+  function binaryParts(args, locals, options) {
+    const buffer = options ? 'host<blob>' : 'host<buffer>';
+    const buffers = 'array<' + buffer + '>';
+    const list = args[0] && !ctx.isUndefined(strip(args[0])) ? strip(args[0]) : undefined;
+    const native = options?.has('endings') ? { kind: 'variable', name: '__tsr_endings' + concatCount++ }
+      : { kind: 'literal', type: 'bool', value: 'false' };
     const bindings = [];
     const bind = value => {
       const name = '__tsr_concat' + concatCount++;
       bindings.push({ kind: 'bind', name, value });
       return { kind: 'variable', name };
     };
-    const bytes = source => host('buffer.fromBytes', [{ kind: 'typednew', type: 'typed<u8>', source }], buffer).ir;
+    const bytes = source => host(options ? 'blob.fromBytes' : 'buffer.fromBytes',
+      [{ kind: 'typednew', type: 'typed<u8>', source }], buffer).ir;
     // Keep the owner of a temporary subarray alive. Evaluate each bound now,
     // but borrow the bytes only at the point where concat copies them.
     const capture = ir => {
@@ -1067,6 +1078,14 @@ export function createHost(ctx) {
       if (item.type === buffer) return item.ir;
       if (item.type === 'typed<u8>' || item.type === 'bytes') return bytes(item.ir);
       const members = ctx.unionOf(item.type);
+      if (options) {
+        if (item.type === 'text') return host('blob.fromText', [item.ir, native], buffer).ir;
+        if (item.type === 'host<buffer>') return host('blob.fromBytes', [copyBuffer(item).ir], buffer).ir;
+        if (!members) fail(node, 'Blob parts must be strings, byte arrays, ArrayBuffers, Buffers or Blobs');
+        const variants = members.map(type => part({ type, ir: { kind: 'union', op: 'get', type, value: item.ir } }, node));
+        return variants.reduceRight((no, yes, index) => ({ kind: 'conditional', yes, no,
+          test: { kind: 'union', op: 'is', type: members[index], value: item.ir } }));
+      }
       if (!members?.includes(buffer) || members.length !== 2) fail(node, 'Buffer.concat needs Buffers or Uint8Arrays');
       const other = members.find(type => type !== buffer);
       const get = type => ({ kind: 'union', op: 'get', type, value: item.ir });
@@ -1082,7 +1101,7 @@ export function createHost(ctx) {
       const input = ctx.consumeShared(!spread && value.ir.kind !== 'variable' && args[1]
         ? { type: value.type, ir: bind(value.ir) } : value);
       const type = /^array<(.*)>$/u.exec(input.type)?.[1];
-      if (!type) fail(node, 'Buffer.concat needs an array of Buffers or Uint8Arrays');
+      if (!type) fail(node, options ? 'Blob needs an array of parts' : 'Buffer.concat needs an array of Buffers or Uint8Arrays');
       // Spread fixes the sequence now, but the referenced bytes are read later.
       const source = spread ? bind({ kind: 'arrayconcat', type: input.type, parts: [input.ir] }) : input.ir;
       if (type === buffer) return source;
@@ -1092,11 +1111,12 @@ export function createHost(ctx) {
         callback: { type: buffer, element, body: [{ kind: 'return', value: result }] } };
     };
     let values;
-    if (ts.isArrayLiteralExpression(list)) {
+    if (!list && options) values = { kind: 'arrayliteral', type: buffers, items: [] };
+    else if (ts.isArrayLiteralExpression(list)) {
       const parts = [];
       let items;
       for (const item of list.elements) {
-        if (ts.isOmittedExpression(item)) fail(item, 'Buffer.concat does not support array holes');
+        if (ts.isOmittedExpression(item)) fail(item, options ? 'Blob parts cannot contain holes' : 'Buffer.concat does not support array holes');
         if (ts.isSpreadElement(item)) {
           const source = strip(item.expression);
           if (ts.isArrayLiteralExpression(source) && !source.elements.length) continue;
@@ -1114,6 +1134,24 @@ export function createHost(ctx) {
       values = parts.length === 1 ? parts[0] : parts.length ? { kind: 'arrayconcat', type: buffers, parts }
         : { kind: 'arrayliteral', type: buffers, items: [] };
     } else values = array(list, false);
+    if (options) {
+      let mediaType = textLiteral('');
+      let endings;
+      for (const [key, arg] of options) {
+        const value = ts.isShorthandPropertyAssignment(arg) ? ctx.shorthandValue(arg, locals) : ctx.expression(strip(arg), locals);
+        const fallback = textLiteral(key === 'type' ? '' : 'transparent');
+        let input;
+        if (value.type === 'text') input = bind(value.ir);
+        else if (value.type === 'optionaltext') input = bind({ kind: 'bytefallback', left: value.ir, right: fallback });
+        else if (value.type === 'undefined' && ctx.isPure(arg)) input = fallback;
+        else fail(arg, 'Blob options require string values');
+        if (key === 'type') mediaType = input;
+        else endings = input;
+      }
+      if (endings) bindings.push({ kind: 'bind', name: native.name, value: host('blob.nativeEndings', [endings], 'bool').ir });
+      const result = host('blob.build', [values, mediaType], buffer).ir;
+      return { type: buffer, ir: bindings.reduceRight((then, binding) => ({ ...binding, then }), result) };
+    }
     let ir = host('buffer.concat', [values], buffer).ir;
     if (args[1] && !ctx.isUndefined(strip(args[1]))) {
       const length = ctx.expression(strip(args[1]), locals);
@@ -1125,6 +1163,44 @@ export function createHost(ctx) {
       else fail(args[1], 'Buffer.concat totalLength must be a number or undefined');
     }
     return { type: buffer, ir: bindings.reduceRight((then, binding) => ({ ...binding, then }), ir) };
+  }
+
+  function blobExpression(node, locals) {
+    if (ts.isNewExpression(node) && globalName(node.expression) === 'Blob') {
+      const args = node.arguments ?? [];
+      if (args.length > 2 || args.some(ts.isSpreadElement)) fail(node, 'Blob takes parts and options');
+      const options = args[1] && !ctx.isUndefined(strip(args[1]))
+        ? literalProperties(args[1], 'Blob options', ['type', 'endings']) : new Map();
+      if (!options) fail(args[1], 'Blob options must be an object literal');
+      return binaryParts(args, locals, options);
+    }
+    const call = ts.isCallExpression(node);
+    const target = call ? node.expression : node;
+    if (!ts.isPropertyAccessExpression(target) || !['size', 'type', 'slice', 'arrayBuffer', 'text', 'bytes'].includes(target.name.text)
+        || interfaceAt(target.expression) !== 'Blob') return undefined;
+    if (target.questionDotToken || node.questionDotToken) fail(node, 'optional Blob access is unsupported');
+    const method = target.name.text;
+    const blob = lower(target.expression, locals, 'host<blob>', 'the Blob');
+    if (!call && ['size', 'type'].includes(method)) return host('blob.' + method, [blob], method === 'size' ? 'f64' : 'text');
+    if (!call) fail(node, 'Blob methods must be called directly');
+    if (method === 'slice' && node.arguments.length <= 3) {
+      const optional = (index, type, fallback) => {
+        const arg = node.arguments[index];
+        if (!arg || ctx.isUndefined(strip(arg))) return fallback;
+        const value = ctx.expression(strip(arg), locals);
+        if (value.type === type) return value.ir;
+        if (value.type === (type === 'text' ? 'optionaltext' : 'optionalnumber')) {
+          return { kind: 'bytefallback', left: value.ir, right: fallback };
+        }
+        fail(arg, 'unsupported Blob slice argument');
+      };
+      return host('blob.slice', [blob, optional(0, 'f64', bits(0)), optional(1, 'f64', bits(Number.MAX_SAFE_INTEGER)),
+        optional(2, 'text', textLiteral(''))], 'host<blob>');
+    }
+    if (!node.arguments.length && ['text', 'arrayBuffer', 'bytes'].includes(method)) {
+      return host('blob.' + method, [blob], method === 'text' ? 'promise<text>' : 'promise<typed<u8>>');
+    }
+    fail(node, 'unsupported Blob arguments');
   }
 
   function bufferFactory(node) {
@@ -1208,7 +1284,7 @@ export function createHost(ctx) {
         if (input.type === type && args.length === 1) return host('buffer.length', [input.ir], 'f64');
       }
       if (method === 'concat' && args.length >= 1 && args.length <= 2) {
-        return bufferConcat(args, locals);
+        return binaryParts(args, locals);
       }
       if (method === 'isEncoding' && args.length === 1) {
         return host('buffer.validEncoding', [lower(args[0], locals, 'text', 'encoding')], 'bool');
@@ -1310,7 +1386,7 @@ export function createHost(ctx) {
   }
 
   function expression(node, locals) {
-    const buffer = bufferExpression(node, locals);
+    const buffer = bufferExpression(node, locals) ?? blobExpression(node, locals);
     if (buffer) return buffer;
     const located = moduleLocation(node);
     if (located) return located;
@@ -1545,5 +1621,5 @@ export function createHost(ctx) {
       || isDefaultLibrary(decl.getSourceFile()));
   };
 
-  return { assignment, bufferBacking, moduleBinding, isGlobal, isGlobalFunction, domException, isSignalReason, signalReason, optionalCall, typeofPath, memberTypeof, truthy, valueType, expression, update, statement, randomFillTarget, literalEncoding, decodeSingleByte, copyBuffer, bufferText };
+  return { assignment, bufferBacking, isBlobConstructor: node => globalName(node) === 'Blob', moduleBinding, isGlobal, isGlobalFunction, domException, isSignalReason, signalReason, optionalCall, typeofPath, memberTypeof, truthy, valueType, expression, update, statement, randomFillTarget, literalEncoding, decodeSingleByte, copyBuffer, bufferText };
 }

@@ -39,7 +39,15 @@ The numeric offset uses the actual instant. For the name only, [V8 maps instants
 
 ## Locale formatting
 
-`toLocaleString`, `toLocaleDateString` and `toLocaleTimeString` accept a literal locale or a nonempty array of literal locales. Node validates every entry and selects the first available locale. For example, `['zz-ZZ', 'fr-FR']` selects French. A list with no available locale fails at conversion.
+`toLocaleString`, `toLocaleDateString` and `toLocaleTimeString` accept a locale string or a nonempty array literal of locale strings. Each entry can be a literal or an expression whose TypeScript type is a finite union of string literals. Node supplies the possible formats at conversion. At run time the program evaluates all locale expressions once, in order, then selects the first available locale.
+
+```ts
+function display(d: Date, preferred: 'zz-ZZ' | 'de-DE', fallback: 'fr-CA' | 'ja-JP') {
+  return d.toLocaleDateString([preferred, fallback], { dateStyle: 'full', timeZone: 'UTC' });
+}
+```
+
+Here `'zz-ZZ'` is well-formed but unavailable, so the fallback determines the format. Every possible well-formed list must have an available locale. A malformed literal fails at conversion. A malformed tag selected at run time throws a catchable `RangeError`, even after an earlier match. An invalid Date evaluates the arguments and returns `'Invalid Date'` without validating the selected tags.
 
 The compiler accepts locales available to its Node.js installation when the runtime can represent the resolved format. This includes regional and script variants such as `fr-CA`, `es-MX`, `sr-Cyrl-RS` and `sr-Latn-RS`. To override a locale's default calendar, request `calendar: 'gregory'` or add `-u-ca-gregory` to the locale.
 
@@ -157,6 +165,6 @@ Scalar module constants can use `Date.UTC` with constant numbers and `Date.parse
 
 ## Not supported yet
 
-Locale methods reject omitted or dynamic locales, unavailable locales, dynamic options and options outside the [supported set](#locale-formatting), including SystemV time zones, regional names such as “Eastern Standard Time” and calendars outside the [supported calendars](#calendars). [Strings with time zone names](#strings-with-time-zone-names) require one of the supported English or C locales at run time.
+Locale methods reject omitted locales, unrestricted `string` inputs, lists without a guaranteed available locale, dynamic options and options outside the [supported set](#locale-formatting), including SystemV time zones, regional names such as “Eastern Standard Time” and calendars outside the [supported calendars](#calendars). [Strings with time zone names](#strings-with-time-zone-names) require one of the supported English or C locales at run time.
 
 Initializers that read the current time with `new Date()` or `Date.now()` remain unsupported. The separate compile-time evaluator used for top-level statements and [JavaScript packages](../modules/javascript-packages.md#step-2-compile-time-evaluation) does not expose `Date`.

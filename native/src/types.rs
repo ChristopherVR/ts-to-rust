@@ -119,6 +119,7 @@ pub(crate) enum Host {
     CryptoKey,
     TextDecoder,
     Buffer,
+    Blob,
     AbortController,
     AbortSignal,
     Url,
@@ -126,7 +127,7 @@ pub(crate) enum Host {
 }
 
 impl Host {
-    const ALL: [(Self, &'static str, &'static str); 9] = [
+    const ALL: [(Self, &'static str, &'static str); 10] = [
         (Self::Crypto, "crypto", "self::__tsr_host_crypto::Crypto"),
         (Self::Subtle, "subtle", "self::__tsr_host_crypto::Subtle"),
         (
@@ -139,6 +140,7 @@ impl Host {
             "textdecoder",
             "self::__tsr_host_encoding::TextDecoder",
         ),
+        (Self::Blob, "blob", "self::__tsr_host_blob::Blob"),
         (
             Self::Buffer,
             "buffer",

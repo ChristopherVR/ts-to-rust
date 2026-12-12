@@ -89,11 +89,13 @@ interface BufferConstructor {
 }
 declare var Buffer: BufferConstructor;
 declare module 'buffer' {
+  export type Blob = globalThis.Blob;
+  export const Blob: typeof globalThis.Blob;
   export type Buffer = globalThis.Buffer;
   export const Buffer: BufferConstructor;
 }
 declare module 'node:buffer' {
-  export { Buffer } from 'buffer';
+  export { Blob, Buffer } from 'buffer';
 }
 
 /** Node.js's `process`: the members compiled code provides. */
