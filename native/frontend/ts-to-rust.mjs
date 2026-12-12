@@ -7079,7 +7079,7 @@ function inferTypes(model, { seeds, imported, recordClasses = /* @__PURE__ */ ne
     if (assigned || !pure && !ref.symbol) return void 0;
     return { fn, test: statement.expression, parameter: { symbol: model.resolve(symbol) }, pure };
   }
-  let callNarrowings = 0;
+  let extraNarrowings = 0;
   function narrowByCall(call2, truth, ref, list) {
     if (bufferMethod(strip2(call2.expression)) === "isBuffer" && call2.arguments.length === 1 && sameRef(refOf(call2.arguments[0]), ref)) {
       return list.filter((fact) => fact === "lib:Uint8Array" || fact === "lib:Buffer" === truth);
@@ -7099,7 +7099,7 @@ function inferTypes(model, { seeds, imported, recordClasses = /* @__PURE__ */ ne
         return "error" in result || Boolean(result.value) === truth;
       }) ? [fact] : [];
     }))];
-    if (kept.length < list.length || kept.some((fact) => !list.includes(fact))) callNarrowings++;
+    if (kept.length < list.length || kept.some((fact) => !list.includes(fact))) extraNarrowings++;
     return kept;
   }
   function parameterEvidence(ref) {
@@ -7551,6 +7551,10 @@ function inferTypes(model, { seeds, imported, recordClasses = /* @__PURE__ */ ne
       }
       return kept;
     }
+    if (truth && ref.symbol && [K4.LessThanToken, K4.LessThanEqualsToken, K4.GreaterThanToken, K4.GreaterThanEqualsToken].includes(operator) && list.includes("undefined") && list.every((fact) => fact === "number" || fact === "undefined") && (sameRef(refOf(condition.left), ref) || sameRef(refOf(condition.right), ref)) && !assigns(condition, ref)) {
+      extraNarrowings++;
+      return list.filter((fact) => fact !== "undefined");
+    }
     const equal = operator === K4.EqualsEqualsEqualsToken || operator === K4.EqualsEqualsToken;
     const strict = operator === K4.EqualsEqualsEqualsToken || operator === K4.ExclamationEqualsEqualsToken;
     if (!equal && operator !== K4.ExclamationEqualsEqualsToken && operator !== K4.ExclamationEqualsToken) return list;
@@ -7659,7 +7663,7 @@ function inferTypes(model, { seeds, imported, recordClasses = /* @__PURE__ */ ne
   const emptyReads = /* @__PURE__ */ new Set();
   const dereferencedReads = /* @__PURE__ */ new Set();
   function narrowedRead(node, list, context) {
-    const before = callNarrowings;
+    const before = extraNarrowings;
     const dereferencedBefore = dereferenceNarrowings;
     const facts2 = narrow(node, list);
     const key = nodeId(node) + sfx(node, context);
@@ -7669,7 +7673,7 @@ function inferTypes(model, { seeds, imported, recordClasses = /* @__PURE__ */ ne
     if (facts2.some(isEmpty)) emptyReads.add(key);
     const primitives = (list2) => [...new Set(list2.filter((fact) => PRIMITIVES.includes(fact)))];
     const kept = primitives(facts2);
-    if ((primitives(list).length > 1 || callNarrowings !== before) && kept.length === 1 && facts2.every((fact) => PRIMITIVES.includes(fact) || isEmpty(fact))) {
+    if ((primitives(list).length > 1 || extraNarrowings !== before) && kept.length === 1 && facts2.every((fact) => PRIMITIVES.includes(fact) || isEmpty(fact))) {
       const empty = [...new Set(facts2.filter(isEmpty))].sort();
       const text = [kept[0], ...empty.length === 2 ? ["null", "undefined"] : empty].join(" | ");
       if (narrowedReads.has(key) && narrowedReads.get(key) !== text) narrowedReads.set(key, void 0);
@@ -9493,7 +9497,11 @@ function inferTypes(model, { seeds, imported, recordClasses = /* @__PURE__ */ ne
       } else if (kind === "export") {
         typeOf(root2.value, { fn: void 0, thisClasses: [], exported: true });
       } else if (kind === null) {
-        add(symbolSlot(root2.symbol, root2.declaration), initialFacts(root2));
+        const facts2 = initialFacts(root2);
+        add(symbolSlot(root2.symbol, root2.declaration), facts2);
+        if (Array.isArray(root2.constant?.value)) {
+          sharing.allocations.set(String(nodeId(root2.declaration)), { node: root2.declaration, facts: facts2 });
+        }
       } else if (methodCopies.has(root2)) {
         for (const copy of methodCopies.get(root2).values()) walkFunction(root2, shared.get(root2) ?? kind, { fn: root2, ...copy });
       } else if (!specializable(root2) || valueUses.has(root2) || exportUses.has(root2)) {
@@ -11021,6 +11029,7 @@ function emitPackage(model, types, rootNames, { errors, memberNames, extraClasse
   const exportNodes = new Set([...model.modules.values()].flatMap((module) => [...module.exports.values()].map((exported) => exported.node)));
   const entry = model.modules.get(model.pkg.entry);
   const reachable = /* @__PURE__ */ new Set();
+  const arrayAliases = new SymbolMap();
   const tables = /* @__PURE__ */ new Set();
   const tableHandlers = /* @__PURE__ */ new Set();
   const foldedTables = /* @__PURE__ */ new Set([...model.tables.keys(), ...model.constructorTables.keys()]);
@@ -11378,10 +11387,19 @@ function emitPackage(model, types, rootNames, { errors, memberNames, extraClasse
       foreignMethods.set(fn, { module, name });
     }
   }
+  const declaredWrappers = /* @__PURE__ */ new Set();
+  const arrayOwners = /* @__PURE__ */ new Map();
+  for (const declaration of reachable) {
+    const { info } = declaration;
+    if (declaration.kind !== "variable" || !Array.isArray(info.constant?.value) || !types.sharedAllocation(info.declaration, "")) continue;
+    const owner = arrayOwners.get(info.constant.value);
+    if (!owner) arrayOwners.set(info.constant.value, info);
+    else if (owner.module !== info.module) jsFail(info.declaration, "a shared array materialized in multiple modules is unsupported");
+    else arrayAliases.set(info.symbol, owner);
+  }
   const files = /* @__PURE__ */ new Map();
   keyedParameters();
   for (const module of model.modules.values()) files.set(module.file, emitModule(module));
-  const declaredWrappers = /* @__PURE__ */ new Set();
   for (let added = true; added; ) {
     added = false;
     for (const wrapper of [...usedWrappers]) {
@@ -11446,11 +11464,7 @@ ${fields.map((field) => `  ${field.key}: ${field.type} = undefined;
 }
 `;
       } else {
-        file.text += `export class ${wrapper.name} {
-  items: ${items.text};
-  constructor(items: ${items.text}) { this.items = items; }
-}
-`;
+        file.text += collectionWrapper(wrapper, items);
       }
     }
   }
@@ -11464,6 +11478,13 @@ ${fields.map((field) => `  ${field.key}: ${field.type} = undefined;
     return emitPackage(model, types, rootNames, { errors, memberNames, extraClasses: [...extraClasses, ...missingClasses] });
   }
   return files;
+  function collectionWrapper(wrapper, items) {
+    return `export class ${wrapper.name} {
+  items: ${items.text};
+  constructor(items: ${items.text}) { this.items = items; }
+}
+`;
+  }
   function emitModule(module) {
     const source = module.source;
     const out = new Output(source);
@@ -11579,7 +11600,21 @@ ${fields.map((field) => `  ${field.key}: ${field.type} = undefined;
           }
           const annotation2 = inferred2.error && (value instanceof RegExp || typeof value === "object" && value !== null && !Array.isArray(value)) ? "" : ": " + typed(inferred2, info.declaration, info.name);
           const binding = info.mutableState ? "let" : "export const";
-          out2.add(`${binding} ${info.name}${annotation2} = ${info.constant.text};
+          const owner = arrayAliases.get(info.symbol);
+          if (owner) {
+            out2.add(`export { ${owner.name} as ${info.name} };
+`, info.declaration.getStart(source));
+            return;
+          }
+          const wrapper = types.sharedAllocation(info.declaration, "");
+          if (wrapper && wrapper.module === module && !declaredWrappers.has(wrapper)) {
+            const items = types.wrapperItems(wrapper, classRef);
+            if (items.error) jsFail(info.declaration, "cannot infer the type of a shared array: " + items.error);
+            out2.add(collectionWrapper(wrapper, items));
+            declaredWrappers.add(wrapper);
+          }
+          const init = wrapper ? `new ${classRef(wrapper)}(${info.constant.text})` : info.constant.text;
+          out2.add(`${binding} ${info.name}${annotation2} = ${init};
 `, info.declaration.getStart(source));
           return;
         }
@@ -12494,7 +12529,11 @@ ${fields.map((field) => `  ${field.key}: ${field.type} = undefined;
       if (typescript_default.isIdentifier(node) && !(typescript_default.isPropertyAccessExpression(node.parent) && node.parent.name === node) && !(typescript_default.isPropertyAssignment(node.parent) && node.parent.name === node)) {
         const shorthand = typescript_default.isShorthandPropertyAssignment(node.parent);
         const symbol = shorthand ? checker.getShorthandAssignmentValueSymbol(node.parent) : checker.getSymbolAtLocation(node);
-        const renamed = localName(symbol);
+        const owner2 = arrayAliases.get(symbol);
+        if (owner2 && checker.resolveName(owner2.name, node, typescript_default.SymbolFlags.Value, false) !== owner2.symbol) {
+          jsFail(node, "the shared array " + owner2.name + " is shadowed where its alias is used");
+        }
+        const renamed = owner2?.name ?? localName(symbol);
         if (renamed) edits.push({ pos: node.getStart(source), end: node.end, text: shorthand ? `${node.text}: ${renamed}` : renamed });
       }
       if (typescript_default.isIdentifier(node) && !(typescript_default.isPropertyAccessExpression(node.parent) && node.parent.name === node)) {
@@ -12937,7 +12976,7 @@ ${fields.map((field) => `  ${field.key}: ${field.type} = undefined;
         const receiver = (typescript_default.isPropertyAccessExpression(operand) || indexed) && !operand.questionDotToken ? strip2(operand.expression) : void 0;
         const plainReceiver = receiver && (receiver.kind === K5.ThisKeyword || typescript_default.isIdentifier(receiver) && !types.changedByClosure(checker.getSymbolAtLocation(receiver)));
         if (!typescript_default.isIdentifier(operand) && !plainReceiver) jsFail(node, "an optional numeric update needs a binding or a field of a name or `this`");
-        const member = indexed ? "[" + operand.argumentExpression.getText() + "]" : "." + (operand.name?.text ?? "");
+        const member = indexed ? (types.sharedUse(operand.expression, env.s) ? ".items[" : "[") + operand.argumentExpression.getText() + "]" : "." + (operand.name?.text ?? "");
         const copy = typescript_default.isIdentifier(operand) ? operand.getText() : `${receiver.kind === K5.ThisKeyword ? "this" : receiver.text}${types.mayBeEmpty(operand) ? "!" : ""}${member}`;
         const step = node.operator === K5.PlusPlusToken ? "+" : "-";
         const update = ` = (${copy} ?? NaN) ${step} 1`;
@@ -33677,6 +33716,24 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
           target: fieldTarget(inner, member, locals),
           op: "typedset",
           args: [index.ir, value.ir]
+        } }];
+      }
+      if (member && member.kind === "field" && ["f64", "bool", "text"].includes(elementOf(member.type)) && !tupleOf(member.type) && typescript_default.isElementAccessExpression(left) && update.operatorToken.kind === K16.EqualsToken && !ctorFieldLocal(inner.expression, member)) {
+        if (insideCaughtBlock(left)) fail2(left, "an array element write inside a try block with a catch clause is unsupported");
+        const effects = { direct: /* @__PURE__ */ new Set(), callees: /* @__PURE__ */ new Set() };
+        scanEffects(left.argumentExpression, effects);
+        scanEffects(update.right, effects);
+        if (effects.callees.size || effects.direct.has(ALL_FIELDS)) {
+          fail2(left, "array field writes need an index and value that cannot replace the array");
+        }
+        const index = expression(left.argumentExpression, locals);
+        if (index.type !== "f64") fail2(left, "array writes need a numeric index");
+        const value = coerce(owned(expression(update.right, locals), update.right), elementOf(member.type), update.right);
+        return [{ kind: "expr", value: {
+          kind: "mutate",
+          target: fieldTarget(inner, member, locals),
+          op: "setindex",
+          args: [index.ir, value]
         } }];
       }
       if (member && (member.kind === "field" || member.kind === "static") && isCollection(member.type)) {

@@ -92,6 +92,32 @@ test('owned byte arrays in fields, records and arrays match JavaScript', async t
   await compareStrings(t, SOURCE, ['writer', 'records', 'buffers']);
 });
 
+test('ordinary array fields support indexed replacement and append', async t => {
+  const source = `
+class Row {
+  cells: number[] = [5, 7];
+  change(i: number): void {
+    this.cells[i] = (this.cells[i] ?? 0) + 1;
+  }
+  reset(): number { this.cells = [0]; return 1; }
+}
+`;
+  await compareStrings(t, source + `
+export function trace(): string {
+  const row = new Row();
+  row.change(1);
+  row.change(2);
+  row.cells[0] = 9;
+  return row.cells.join('/');
+}`, ['trace']);
+  await rejects(t, [
+    ['a value that replaces the array', 'export function f(): void { const r = new Row(); r.cells[0] = r.reset(); }',
+      /cannot replace the array/u],
+    ['a caught write', 'export function f(): void { const r = new Row(); try { r.cells[5] = 1; } catch {} }',
+      /array element write inside a try/u],
+  ], source);
+});
+
 test('keeping bytes JavaScript would share fails closed', async t => {
   const prefix = `
 class Keep {

@@ -2626,6 +2626,41 @@ test('load-time configuration arrays dispatch own callbacks on constructed rows'
   ['--compile-package', 'levels']);
 });
 
+test('successful numeric comparisons narrow hoisted indexes only on the true path', async t => {
+  await matchesNode(t, [{ ranges: {
+    'package.json': JSON.stringify({ name: 'ranges', main: 'index.js', types: 'index.d.ts' }),
+    'index.d.ts': 'export function run(): string;',
+    'index.js': `
+      function lookup(a, index) { var item = a[index]; return String(item); }
+      function probe(flag) {
+        var a = new Uint16Array([20, 30, 40]);
+        var index;
+        if (flag) index = 1;
+        var text = index < 2 ? lookup(a, index) : String(index);
+        if (0 <= index) text += ':' + lookup(a, index);
+        for (index = 2; index >= 0; index--) text += '/' + lookup(a, index);
+        return text;
+      }
+      exports.run = function() { return probe(false) + ',' + probe(true); };`,
+  } }], "import { run } from 'ranges'; export function trace(): string { return run(); }",
+  ['--compile-package', 'ranges']);
+});
+
+test('materialized module arrays with aliases retain mutations across helper calls', async t => {
+  await matchesNode(t, [{ counts: {
+    'package.json': JSON.stringify({ name: 'counts', main: 'index.js', types: 'index.d.ts' }),
+    'index.d.ts': 'export function run(): string;',
+    'index.js': `
+      function zero(a) { for(var i=0; i<a.length; i++) a[i] = 0; }
+      var table = new Array(4);
+      zero(table);
+      var alias = table;
+      function bump(a) { a[1]++; }
+      exports.run = function() { bump(table); return alias.join('/'); };`,
+  } }], "import { run } from 'counts'; export function trace(): string { return run() + ',' + run(); }",
+  ['--compile-package', 'counts']);
+});
+
 const copyOptions = `
   function own(o, k) { return Object.prototype.hasOwnProperty.call(o, k); }
   exports.merge = function(target) {

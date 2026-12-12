@@ -220,6 +220,10 @@ The compiler also recognizes a variadic defaults loop over plain records. It vis
 
 A second form starts with a fresh object literal and consumes `Array.prototype.slice.call(arguments, 1)` with `shift()`. In a loop that copies each own field to the destination, the last present field wins. For example, `merge({ size: 7 }, { size: undefined })` leaves an own field with value `undefined`, while `merge({ size: 7 }, {})` keeps 7. A shared destination or a source that is not a plain record cannot use this specialization.
 
+When a module initializes an ordinary array at load time and passes it to a helper that mutates it, the compiler can store the evaluated contents in a shared array. Same-module aliases of that value see subsequent writes. Materializing the same shared array in multiple modules is unsupported.
+
+A successful comparison such as `i >= 0` rules out `undefined` for a local numeric index while the binding stays unchanged. This also applies to a hoisted `var i` in a loop. The false branch still admits `undefined`.
+
 A dense, read-only configuration array can contain rows built by a constructor that assigns parameters to own fields. The compiler can lower immediate reads like `rows[i].size` and calls like `rows[i].fn(n)` when the callback is independent of `this`. This projection requires the field on every row. It cannot preserve row identity, writes or inherited members, so those uses disable it.
 
 ### When inference fails

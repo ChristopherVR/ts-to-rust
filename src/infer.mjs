@@ -1865,7 +1865,7 @@ export function inferTypes(model, { seeds, imported, recordClasses = new Map(), 
     if (assigned || !pure && !ref.symbol) return undefined;
     return { fn, test: statement.expression, parameter: { symbol: model.resolve(symbol) }, pure };
   }
-  let callNarrowings = 0;
+  let extraNarrowings = 0;
   function narrowByCall(call, truth, ref, list) {
     if (bufferMethod(strip(call.expression)) === 'isBuffer' && call.arguments.length === 1
         && sameRef(refOf(call.arguments[0]), ref)) {
@@ -1888,7 +1888,7 @@ export function inferTypes(model, { seeds, imported, recordClasses = new Map(), 
         return 'error' in result || Boolean(result.value) === truth;
       }) ? [fact] : [];
     }))];
-    if (kept.length < list.length || kept.some(fact => !list.includes(fact))) callNarrowings++;
+    if (kept.length < list.length || kept.some(fact => !list.includes(fact))) extraNarrowings++;
     return kept;
   }
   // The evidence of the arguments a parameter `ref` names receives, or undefined.
@@ -2409,6 +2409,14 @@ export function inferTypes(model, { seeds, imported, recordClasses = new Map(), 
       }
       return kept;
     }
+    // Relational comparisons with undefined are always false. A successful
+    // comparison rules it out on either side, including in loop bodies.
+    if (truth && ref.symbol && [K.LessThanToken, K.LessThanEqualsToken, K.GreaterThanToken, K.GreaterThanEqualsToken].includes(operator)
+        && list.includes('undefined') && list.every(fact => fact === 'number' || fact === 'undefined')
+        && (sameRef(refOf(condition.left), ref) || sameRef(refOf(condition.right), ref)) && !assigns(condition, ref)) {
+      extraNarrowings++;
+      return list.filter(fact => fact !== 'undefined');
+    }
     const equal = operator === K.EqualsEqualsEqualsToken || operator === K.EqualsEqualsToken;
     const strict = operator === K.EqualsEqualsEqualsToken || operator === K.ExclamationEqualsEqualsToken;
     if (!equal && operator !== K.ExclamationEqualsEqualsToken && operator !== K.ExclamationEqualsToken) return list;
@@ -2553,7 +2561,7 @@ export function inferTypes(model, { seeds, imported, recordClasses = new Map(), 
   const emptyReads = new Set();
   const dereferencedReads = new Set();
   function narrowedRead(node, list, context) {
-    const before = callNarrowings;
+    const before = extraNarrowings;
     const dereferencedBefore = dereferenceNarrowings;
     const facts = narrow(node, list);
     const key = nodeId(node) + sfx(node, context);
@@ -2563,7 +2571,7 @@ export function inferTypes(model, { seeds, imported, recordClasses = new Map(), 
     if (facts.some(isEmpty)) emptyReads.add(key);
     const primitives = list => [...new Set(list.filter(fact => PRIMITIVES.includes(fact)))];
     const kept = primitives(facts);
-    if ((primitives(list).length > 1 || callNarrowings !== before) && kept.length === 1
+    if ((primitives(list).length > 1 || extraNarrowings !== before) && kept.length === 1
         && facts.every(fact => PRIMITIVES.includes(fact) || isEmpty(fact))) {
       const empty = [...new Set(facts.filter(isEmpty))].sort();
       const text = [kept[0], ...(empty.length === 2 ? ['null', 'undefined'] : empty)].join(' | ');
@@ -4642,7 +4650,13 @@ export function inferTypes(model, { seeds, imported, recordClasses = new Map(), 
       } else if (kind === 'export') {
         typeOf(root.value, { fn: undefined, thisClasses: [], exported: true });
       } else if (kind === null) {
-        add(symbolSlot(root.symbol, root.declaration), initialFacts(root));
+        const facts = initialFacts(root);
+        add(symbolSlot(root.symbol, root.declaration), facts);
+        // A folded array is allocated by the module binding, even when
+        // its original initializer no longer appears in the emitted code.
+        if (Array.isArray(root.constant?.value)) {
+          sharing.allocations.set(String(nodeId(root.declaration)), { node: root.declaration, facts });
+        }
       } else if (methodCopies.has(root)) {
         for (const copy of methodCopies.get(root).values()) walkFunction(root, shared.get(root) ?? kind, { fn: root, ...copy });
       } else if (!specializable(root) || valueUses.has(root) || exportUses.has(root)) {

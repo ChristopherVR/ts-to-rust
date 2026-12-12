@@ -374,6 +374,7 @@ export function emitPackage(model, types, rootNames, { errors, memberNames, extr
   // (a conservative, name-based closure: a call through any handle may dispatch to it).
   // Compiled code never converts objects to primitives implicitly, so `toString` is no exception.
   const reachable = new Set();
+  const arrayAliases = new SymbolMap();
   const tables = new Set();
   const tableHandlers = new Set();
   const foldedTables = new Set([...model.tables.keys(), ...model.constructorTables.keys()]);
@@ -776,13 +777,24 @@ export function emitPackage(model, types, rootNames, { errors, memberNames, extr
       foreignMethods.set(fn, { module, name });
     }
   }
+  const declaredWrappers = new Set();
+  const arrayOwners = new Map();
+  // Multiple names for one evaluated array must use the same handle.
+  for (const declaration of reachable) {
+    const { info } = declaration;
+    if (declaration.kind !== 'variable' || !Array.isArray(info.constant?.value)
+        || !types.sharedAllocation(info.declaration, '')) continue;
+    const owner = arrayOwners.get(info.constant.value);
+    if (!owner) arrayOwners.set(info.constant.value, info);
+    else if (owner.module !== info.module) jsFail(info.declaration, 'a shared array materialized in multiple modules is unsupported');
+    else arrayAliases.set(info.symbol, owner);
+  }
   const files = new Map();
   // Settled before any type is written: a keyed parameter is typed `string`.
   keyedParameters();
   for (const module of model.modules.values()) files.set(module.file, emitModule(module));
   // A shared collection kind is a handle: a class holding the array or dictionary, declared by
   // the module that creates its values.
-  const declaredWrappers = new Set();
   for (let added = true; added;) {
     added = false;
     for (const wrapper of [...usedWrappers]) {
@@ -848,11 +860,7 @@ ${fields.map(field => `  ${field.key}: ${field.type} = undefined;\n`).join('')}}
 }
 `;
       } else {
-        file.text += `export class ${wrapper.name} {
-  items: ${items.text};
-  constructor(items: ${items.text}) { this.items = items; }
-}
-`;
+        file.text += collectionWrapper(wrapper, items);
       }
     }
   }
@@ -866,6 +874,14 @@ ${fields.map(field => `  ${field.key}: ${field.type} = undefined;\n`).join('')}}
     return emitPackage(model, types, rootNames, { errors, memberNames, extraClasses: [...extraClasses, ...missingClasses] });
   }
   return files;
+
+  function collectionWrapper(wrapper, items) {
+    return `export class ${wrapper.name} {
+  items: ${items.text};
+  constructor(items: ${items.text}) { this.items = items; }
+}
+`;
+  }
 
   function emitModule(module) {
     const source = module.source;
@@ -991,7 +1007,20 @@ ${fields.map(field => `  ${field.key}: ${field.type} = undefined;\n`).join('')}}
           const annotation = inferred.error && (value instanceof RegExp || typeof value === 'object' && value !== null && !Array.isArray(value))
             ? '' : ': ' + typed(inferred, info.declaration, info.name);
           const binding = info.mutableState ? 'let' : 'export const';
-          out.add(`${binding} ${info.name}${annotation} = ${info.constant.text};\n`, info.declaration.getStart(source));
+          const owner = arrayAliases.get(info.symbol);
+          if (owner) {
+            out.add(`export { ${owner.name} as ${info.name} };\n`, info.declaration.getStart(source));
+            return;
+          }
+          const wrapper = types.sharedAllocation(info.declaration, '');
+          if (wrapper && wrapper.module === module && !declaredWrappers.has(wrapper)) {
+            const items = types.wrapperItems(wrapper, classRef);
+            if (items.error) jsFail(info.declaration, 'cannot infer the type of a shared array: ' + items.error);
+            out.add(collectionWrapper(wrapper, items));
+            declaredWrappers.add(wrapper);
+          }
+          const init = wrapper ? `new ${classRef(wrapper)}(${info.constant.text})` : info.constant.text;
+          out.add(`${binding} ${info.name}${annotation} = ${init};\n`, info.declaration.getStart(source));
           return;
         }
         // An object literal or regular expression literal constant takes the checker's type.
@@ -2012,7 +2041,11 @@ ${fields.map(field => `  ${field.key}: ${field.type} = undefined;\n`).join('')}}
           && !(ts.isPropertyAssignment(node.parent) && node.parent.name === node)) {
         const shorthand = ts.isShorthandPropertyAssignment(node.parent);
         const symbol = shorthand ? checker.getShorthandAssignmentValueSymbol(node.parent) : checker.getSymbolAtLocation(node);
-        const renamed = localName(symbol);
+        const owner = arrayAliases.get(symbol);
+        if (owner && checker.resolveName(owner.name, node, ts.SymbolFlags.Value, false) !== owner.symbol) {
+          jsFail(node, 'the shared array ' + owner.name + ' is shadowed where its alias is used');
+        }
+        const renamed = owner?.name ?? localName(symbol);
         if (renamed) edits.push({ pos: node.getStart(source), end: node.end, text: shorthand ? `${node.text}: ${renamed}` : renamed });
       }
       // A use of an alias of a built-in global (`new u8(n)`) names the global.
@@ -2586,7 +2619,9 @@ ${fields.map(field => `  ${field.key}: ${field.type} = undefined;\n`).join('')}}
           || ts.isIdentifier(receiver) && !types.changedByClosure(checker.getSymbolAtLocation(receiver)));
         // (One Get and one Set, as the update does, so an accessor sees the same calls.)
         if (!ts.isIdentifier(operand) && !plainReceiver) jsFail(node, 'an optional numeric update needs a binding or a field of a name or `this`');
-        const member = indexed ? '[' + operand.argumentExpression.getText() + ']' : '.' + (operand.name?.text ?? '');
+        const member = indexed
+          ? (types.sharedUse(operand.expression, env.s) ? '.items[' : '[') + operand.argumentExpression.getText() + ']'
+          : '.' + (operand.name?.text ?? '');
         const copy = ts.isIdentifier(operand) ? operand.getText()
           : `${receiver.kind === K.ThisKeyword ? 'this' : receiver.text}${types.mayBeEmpty(operand) ? '!' : ''}${member}`;
         const step = node.operator === K.PlusPlusToken ? '+' : '-';

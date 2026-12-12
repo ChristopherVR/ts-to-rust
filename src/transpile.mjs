@@ -13867,6 +13867,25 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
         return [{ kind: 'expr', value: { kind: 'mutate', target: fieldTarget(inner, member, locals), op: 'typedset',
           args: [index.ir, value.ir] } }];
       }
+      if (member && member.kind === 'field' && ['f64', 'bool', 'text'].includes(elementOf(member.type))
+          && !tupleOf(member.type)
+          && ts.isElementAccessExpression(left) && update.operatorToken.kind === K.EqualsToken
+          && !ctorFieldLocal(inner.expression, member)) {
+        if (insideCaughtBlock(left)) fail(left, 'an array element write inside a try block with a catch clause is unsupported');
+        // The runtime locks the field after evaluating the operands. A call
+        // or a getter could have replaced the array in the meantime.
+        const effects = { direct: new Set(), callees: new Set() };
+        scanEffects(left.argumentExpression, effects);
+        scanEffects(update.right, effects);
+        if (effects.callees.size || effects.direct.has(ALL_FIELDS)) {
+          fail(left, 'array field writes need an index and value that cannot replace the array');
+        }
+        const index = expression(left.argumentExpression, locals);
+        if (index.type !== 'f64') fail(left, 'array writes need a numeric index');
+        const value = coerce(owned(expression(update.right, locals), update.right), elementOf(member.type), update.right);
+        return [{ kind: 'expr', value: { kind: 'mutate', target: fieldTarget(inner, member, locals), op: 'setindex',
+          args: [index.ir, value] } }];
+      }
       if (member && (member.kind === 'field' || member.kind === 'static') && isCollection(member.type)) {
         if (!dictOf(member.type) || update.operatorToken.kind !== K.EqualsToken) {
           fail(left, 'changing an element of an array, Map or Set field this way is unsupported');
