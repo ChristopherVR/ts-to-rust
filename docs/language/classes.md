@@ -206,7 +206,9 @@ function make(): number {
 }
 ```
 
-Use a module-level function declaration, either in the same file or imported by name. Its expression statements can read `context.kind`, `context.name` and, on members, `context.static` and `context.private`. Decorators on ordinary fields, methods, getters and setters need identifier names. A class decorator can register a synchronous parameterless arrow with `context.addInitializer` to run after the static fields and blocks. A decorator on an initialized field can return an arrow or anonymous function of one explicitly typed parameter. Stacked decorators apply bottom to top, and field initializers run top to bottom.
+Use a module-level function declaration, either in the same file or imported by name. Its expression statements can read `context.kind`, `context.name` and, on members, `context.static` and `context.private`. Decorated members need identifier names. A class decorator can register a synchronous parameterless arrow or anonymous function with `context.addInitializer` to run after the static fields and blocks. In an ordinary function, `this` is the class and can read and write static properties or call static methods. An arrow cannot use `this` here.
+
+A decorator on an initialized field can return an arrow or anonymous function of one explicitly typed parameter. Stacked decorators apply bottom to top, and field initializers run top to bottom.
 
 A module-level factory can take explicit `number`, `string`, `boolean` or `bigint` arguments, run expression statements and return an anonymous function or arrow. Its parameters must keep their values. Factory calls run in source order before any decorator applies. Each call to `makeScaled` below evaluates `scale` once and each new object uses that call's factor.
 
@@ -240,7 +242,7 @@ function total(): number {
 
 Static and instance methods can be wrapped, including overrides. Each wrapper calls the next through `method.call(this, ...)` or `method.apply(this, args)`. A wrapper with a single rest parameter can forward it or read its length or elements at fixed indices. The original method must be synchronous and non-generic, with a fixed number of required parameters. A replacement arrow cannot use `this`.
 
-Decorators on instance getters and setters can wrap each side independently with the same calling conventions as methods. An initialized `accessor` field has private storage for each object. Its decorator can return an object literal with any combination of `get`, `set` and `init` functions. For example, `new Item().price` in `total` below reads `11`.
+Decorators on instance or static getters and setters can wrap each side independently with the same calling conventions as methods. An initialized `accessor` field has storage for each object, or for each run of the class declaration if static. Its decorator can return an object literal with any combination of `get`, `set` and `init` functions. For example, `new Item().price` in `total` below reads `11`.
 
 ```ts
 function adjusted(original: ClassAccessorDecoratorTarget<unknown, number>) {
@@ -256,9 +258,11 @@ function total(): number {
 }
 ```
 
-An `init` function receives the field's initial value once per instance. Stacked initializers run top to bottom, at the field's position in construction. Reading or assigning the property runs the outermost getter or setter first. Each wrapper can call the previous pair through `original.get.call(this)` and `original.set.call(this, value)`.
+An `init` function receives the field's initial value. Stacked initializers run top to bottom at the field's position in construction or static initialization. Ordinary functions that initialize fields or auto-accessors can read earlier initialized data fields on the same receiver, such as `return value + this.base`. A static initializer reads earlier static fields and an instance initializer reads earlier instance fields. Writing those fields, calling receiver methods or using the receiver as a value during field initialization fails at conversion.
 
-Local decorators cannot replace a class, use the decorated value outside the supported method and accessor calls, or use legacy `experimentalDecorators`. Only method, getter and setter replacements can use `this`. Static accessors and member-level `context.addInitializer` remain unsupported on local classes. The other restrictions on local classes still apply.
+Reading or assigning the property runs the outermost getter or setter first. Each wrapper can call the previous pair through `original.get.call(this)` and `original.set.call(this, value)`.
+
+Local decorators cannot replace a class, use the decorated value outside the supported method and accessor calls, or use legacy `experimentalDecorators`. Inheriting static accessors from another local class and member-level `context.addInitializer` remain unsupported. The other restrictions on local classes still apply.
 
 ## Error classes
 

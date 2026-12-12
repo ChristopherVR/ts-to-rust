@@ -302,6 +302,8 @@ export function inferTypes(model, { seeds, imported, recordClasses = new Map(), 
     const key = nodeId(fn) + s;
     if (!callbackGroups.has(key)) callbackGroups.set(key, {
       keys: new Set([key]), counts: new Set(), positions: [], reads: false,
+      needsReceiver: ts.isFunctionExpression(fn) && usesThis(fn),
+      explicitReceiver: ts.isFunctionExpression(fn) || ts.isArrowFunction(fn),
     });
     return callbackGroups.get(key);
   }
@@ -314,12 +316,22 @@ export function inferTypes(model, { seeds, imported, recordClasses = new Map(), 
     }
     for (const count of right.counts) left.counts.add(count);
     left.reads ||= right.reads;
+    left.needsReceiver ||= right.needsReceiver;
+    left.explicitReceiver &&= right.explicitReceiver;
+    if (right.receiver !== undefined) {
+      if (left.receiver === undefined) left.receiver = right.receiver;
+      else unify(left.receiver, right.receiver);
+    }
     right.positions.forEach((id, i) => {
       if (left.positions[i] === undefined) left.positions[i] = id;
       else unify(left.positions[i], id);
     });
     changed = true;
   }
+  // All alternatives sharing a callback signature use the same receiver
+  // position. It never contributes to arguments.length or indexed arguments.
+  const callbackCalls = new Map();
+  const callbackReceiver = (fn, s) => callbackGroups.get(nodeId(fn) + s)?.receiver;
   function callbackPosition(fn, s, index) {
     const group = callbackGroup(fn, s);
     return group.positions[index] ??= slot('callback:' + nodeId(fn) + s + ':' + index, 'callback argument');
@@ -3059,7 +3071,8 @@ export function inferTypes(model, { seeds, imported, recordClasses = new Map(), 
         return ['record:' + find(root)];
       }
       case K.FunctionExpression: case K.ArrowFunction:
-        walkFunction(node, ts.isArrowFunction(node) ? context.thisClasses : [], context.spec, ts.isArrowFunction(node) ? context.receiver : undefined);
+        walkFunction(node, ts.isArrowFunction(node) ? context.thisClasses : [], context.spec,
+          ts.isArrowFunction(node) ? context.receiver : callbackReceiver(node, sfx(node, context)));
         return [fnFact(node, sfx(node, context))];
       case K.PrefixUnaryExpression: {
         const operand = typeOf(node.operand, context);
@@ -3360,7 +3373,9 @@ export function inferTypes(model, { seeds, imported, recordClasses = new Map(), 
       // number, `Number(x)`.
       if (operator !== K.EqualsToken && !value.includes('string') && right.length
           && ![K.BarBarEqualsToken, K.QuestionQuestionEqualsToken, K.AmpersandAmpersandEqualsToken].includes(operator)
-          && right.every(fact => fact === 'boolean' || fact === 'false' || fact === 'lib:Date')) {
+          && (right.every(fact => fact === 'boolean' || fact === 'false' || fact === 'lib:Date')
+            || right.some(fact => textFact(fact) || fact === 'null' || fact === 'boolean' || fact === 'false')
+              && right.every(fact => PRIMITIVES.includes(fact) || isEmpty(fact)))) {
         numberOperands.add(nodeId(node.right) + sfx(node, context));
       }
       if (operator === K.BarBarEqualsToken || operator === K.QuestionQuestionEqualsToken || operator === K.AmpersandAmpersandEqualsToken) {
@@ -4625,7 +4640,26 @@ export function inferTypes(model, { seeds, imported, recordClasses = new Map(), 
       const values = recordsOf(receiver).flatMap(root => read(recordField(root, key)));
       const held = functionsOf(values);
       if (held.length) return callFunctions(held, node.arguments, context, node, values);
-      if (key === 'call' && functionsOf(receiver).length) return callFunctions(functionsOf(receiver), node.arguments.slice(1), context);
+      if (key === 'call' && functionsOf(receiver).length) {
+        const targets = functionsOf(receiver);
+        const first = targets[0];
+        for (const ref of targets.slice(1)) unifyFunctions(first, ref);
+        const group = callbackGroup(first.node, first.s);
+        if (node.arguments.length && !node.arguments.some(ts.isSpreadElement) && !node.questionDotToken
+            && !callee.questionDotToken && group.explicitReceiver) {
+          if (group.receiver === undefined && group.needsReceiver) {
+            group.receiver = receiverSlot(first.node, first.s);
+            changed = true;
+          }
+          if (group.receiver !== undefined) {
+            add(group.receiver, typeOf(node.arguments[0], context));
+            const missing = new Set(receiver.filter(isEmpty));
+            if (ts.isElementAccessExpression(strip(callee.expression))) missing.add('undefined');
+            callbackCalls.set(nodeId(node) + sfx(node, context), { missing: [...missing], facts: receiver.filter(f => f.startsWith('fn:')) });
+          }
+        }
+        return callFunctions(targets, node.arguments.slice(1), context);
+      }
     } else {
       // A parameter, local or expression (`(f || g)(x)`) holding a function value.
       const values = typeOf(callee, context);
@@ -5244,6 +5278,7 @@ export function inferTypes(model, { seeds, imported, recordClasses = new Map(), 
     emptyElements.clear();
     walkedStatements.clear();
     voidReturns.clear();
+    callbackCalls.clear();
     deadStatements.clear();
     walkedVariants.clear();
     sharing.mutated.length = 0;
@@ -6104,7 +6139,8 @@ export function inferTypes(model, { seeds, imported, recordClasses = new Map(), 
       } else if (kinds.has('fn')) {
         // A function value: its (unified) parameters and result.
         const { node: fn, s } = functionsOf(rest)[0];
-        if (ts.isMethodDeclaration(fn) || usesThis(fn)) return { error: 'function value using `this`' };
+        const receiver = callbackReceiver(fn, s);
+        if (ts.isMethodDeclaration(fn) || usesThis(fn) && receiver === undefined) return { error: 'function value using `this`' };
         const params = fn.parameters.map(parameter => {
           if (!ts.isIdentifier(parameter.name) || parameter.dotDotDotToken) throw new SlotError('function value with a pattern or rest parameter');
           const type = keyedParameters.has(parameter) ? 'string' : part(paramSlot(parameter, s), 'function parameter');
@@ -6114,6 +6150,7 @@ export function inferTypes(model, { seeds, imported, recordClasses = new Map(), 
         for (let i = params.length; i < width; i++) {
           params.push(`__arg${i}: ${part(callbackPosition(fn, s, i), 'callback argument')}`);
         }
+        if (receiver !== undefined) params.unshift(`__receiver: ${part(receiver, 'callback receiver')}`);
         const result = find(returnSlot(fn, s)) === id ? { error: 'recursive' } : typeOfSlot(returnSlot(fn, s), classRef, stack);
         if (result.error && result.error !== 'no evidence') throw new SlotError('function result: ' + result.error);
         const returns = result.error || result.text === 'undefined' ? 'void' : result.text;
@@ -6220,6 +6257,15 @@ export function inferTypes(model, { seeds, imported, recordClasses = new Map(), 
     tupleApplication: (node, s) => tupleApplications.get(nodeId(node) + s),
     unnamedPosition,
     callbackWidth,
+    callbackReceiver(fn, s, classRef) {
+      const receiver = callbackReceiver(fn, s);
+      return receiver === undefined ? undefined : resultFor(receiver, classRef);
+    },
+    callsWithReceiver(node, s, classRef) {
+      const call = callbackCalls.get(nodeId(node) + s);
+      if (!call?.missing.length) return call;
+      return { ...call, signature: typeOfSlot(slot('listener-signature'), classRef, new Set(), call.facts) };
+    },
     callbackArgument: (fn, s, i, classRef) => resultFor(callbackPosition(fn, s, i), classRef),
     emptyCopyArgument: node => emptyCopyArguments.has(node),
     defaultsBody: (fn, s) => defaultsCopies.get(s)?.fn === fn,
@@ -6325,6 +6371,11 @@ export function inferTypes(model, { seeds, imported, recordClasses = new Map(), 
     updatesOptionalNumber: (node, s = '') => {
       const list = updateReads.get(nodeId(node) + s) ?? [];
       return list.includes('undefined') && list.includes('number') && list.every(fact => fact === 'number' || fact === 'undefined');
+    },
+    convertsUpdate: (node, s = '') => {
+      const list = updateReads.get(nodeId(node) + s) ?? [];
+      return list.some(fact => fact !== 'number' && fact !== 'undefined')
+        && list.every(fact => PRIMITIVES.includes(fact) || isEmpty(fact));
     },
     // A local or parameter some nested function assigns.
     changedByClosure: symbol => changedByClosure(model.resolve(symbol)),

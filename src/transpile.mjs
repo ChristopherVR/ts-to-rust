@@ -586,8 +586,9 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     },
     receiverName: () => '__tsr_then_receiver' + chainCount++,
     isUndefined, rejectionReason,
-    dataReasonType: (type, node) => type === DYN || type && (recordOf(type) || elementOf(type))
-      || ts.isIdentifier(node) && reasonBindings.has(checker.getSymbolAtLocation(node)?.valueDeclaration)
+    dataReasonType: (type, node, locals) => type === DYN || type && (recordOf(type) || elementOf(type))
+      || ts.isIdentifier(node) && (locals.get(checker.getSymbolAtLocation(node))?.type === DYN
+        || reasonBindings.has(checker.getSymbolAtLocation(node)?.valueDeclaration))
       || ts.isObjectLiteralExpression(node) || ts.isArrayLiteralExpression(node),
     dataReason(node, locals) {
       // A named literal may still be observed or changed after rejection.
@@ -1565,7 +1566,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     }
     if (checker.isArrayType(type) || type.symbol?.name === 'ArrayLike' && type.symbol.declarations?.every(
       decl => isDefaultLibrary(decl.getSourceFile()))) {
-      const element = ownedType(checker.getTypeArguments(type)[0]);
+      const element = toFunc(ownedType(checker.getTypeArguments(type)[0]));
       return element && element !== 'bytes' && element !== 'dataview' ? arrayOf(element) : undefined;
     }
     if (WEAK_TYPES.has(type.symbol?.name) && type.symbol.declarations?.every(
@@ -1597,7 +1598,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       const key = keyType && valueType(keyType);
       if (!collectionKeys.has(key)) return undefined;
       if (type.symbol.name.endsWith('Set')) return `set<${key}>`;
-      const value = valueTypeArgument && ownedType(valueTypeArgument);
+      const value = valueTypeArgument && toFunc(ownedType(valueTypeArgument));
       return value && value !== 'bytes' && value !== 'dataview' && !hasFn(value) ? `map<${key},${value}>` : undefined;
     }
     if (type.isUnion()) {
@@ -2815,7 +2816,8 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       const declared = checker.getTypeAtLocation(parameter);
       // A method's `unknown` parameter (not compiled per use) takes dynamic values; so does an
       // `object` parameter given something other than an object with identity.
-      let type = declared.flags & ts.TypeFlags.Unknown ? unknownTypes[index] ?? DYN
+      let type = declared.flags & ts.TypeFlags.Any && unknownTypes[index] === DYN ? DYN
+        : declared.flags & ts.TypeFlags.Unknown ? unknownTypes[index] ?? DYN
         : objectParameter(declared) ? unknownTypes[index] ?? valueType(declared) : valueType(declared);
       if (!type) fail(parameter, 'unsupported parameter type: ' + unsupportedType(declared));
       if (parameter.dotDotDotToken && (!elementOf(type) || tupleOf(type))) fail(parameter, 'a rest parameter must be an array');
@@ -10564,7 +10566,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
         && host.isGlobalFunction(value.expression);
     };
     if (isTimerCall(node)) return true;
-    if (typeAt(node).getSymbol()?.name === 'Timeout' || typeAt(node).aliasSymbol?.name === 'Timeout') return true;
+    if (typeAt(node).getSymbol()?.name === 'Timeout' || ['Timeout', 'NodeTimeoutHandle', 'NodeImmediateHandle'].includes(typeAt(node).aliasSymbol?.name)) return true;
     if (!ts.isIdentifier(node) && !ts.isPropertyAccessExpression(node)) return false;
     const symbol = checker.getSymbolAtLocation(ts.isIdentifier(node) ? node : node.name);
     if (!symbol?.declarations?.length) return false;
@@ -14446,6 +14448,10 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       if (delegate && key !== ASYNC_ITERATOR_KEY && found.decl.parameters.length > 1) {
         fail(found.decl, `a delegated async iterator's ${key}() takes at most one parameter`);
       }
+      const reason = delegate && key === 'throw' && found.decl.parameters[0];
+      if (reason && !(checker.getTypeAtLocation(reason).flags & (ts.TypeFlags.Unknown | ts.TypeFlags.Any))) {
+        fail(reason, 'a delegated class iterator throw() parameter must be unknown or any');
+      }
       if (!(delegate && key === 'throw') && !found.decl.parameters.every(param => param.questionToken || param.initializer)) {
         fail(found.decl, `an async iterator's ${key}() is called without arguments: its parameters must be optional`);
       }
@@ -14762,7 +14768,10 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
         continue;
       }
       if (member.kind === 'method') {
-        const signature = signatureOf(member.decl);
+        // Iterator.throw accepts arbitrary JavaScript values, even when its
+        // reason parameter follows the library declaration's explicit `any`.
+        const iteratorThrow = !member.static && member.key === 'throw' && (info.members.has('next') || inheritedMember(info, 'next'));
+        const signature = signatureOf(member.decl, iteratorThrow ? [DYN] : []);
         const key = member.key === ITERATOR_KEY ? 'symbol_iterator' : member.key === ASYNC_ITERATOR_KEY ? 'symbol_async_iterator'
           : snake(member.key);
         member.binding = { name: memberFnName(joinName(`${prefix}${member.static ? '_static' : ''}`, key)),

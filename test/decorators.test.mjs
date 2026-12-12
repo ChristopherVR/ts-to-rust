@@ -1214,6 +1214,58 @@ export function run(): string { make(1); make(2); return trace.join('|'); }
 ` });
 });
 
+test('local static accessors and class initializers share the class receiver on each declaration', t => {
+  matchesNode(t, { 'entry.ts': `
+const trace: string[] = [];
+type State = { base: number };
+function ready(_target: unknown, ctx: ClassDecoratorContext) {
+  ctx.addInitializer(function (this: any) {
+    trace.push('ready:' + this.value);
+    this.value = this.base + 3;
+  });
+}
+function layer(n: number) {
+  return (original: ClassAccessorDecoratorTarget<State, number>, ctx: ClassAccessorDecoratorContext<State, number>) => {
+    trace.push(String(ctx.name) + ':' + ctx.static);
+    return {
+      init(this: State, x: number) { trace.push('init:' + x); return x + this.base + n; },
+      get(this: State): number { return original.get.call(this) + n; },
+      set(this: State, x: number): void { original.set.call(this, x * 2); }
+    };
+  };
+}
+function plus(_target: undefined, ctx: ClassFieldDecoratorContext<State, number>) {
+  return function (this: State, x: number) { return this.base + x; };
+}
+function twice(original: () => number, ctx: ClassGetterDecoratorContext) {
+  return function (this: unknown) { return 2 * original.call(this); };
+}
+function write(original: (x: number) => void, ctx: ClassSetterDecoratorContext) {
+  return function (this: unknown, x: number) { original.call(this, x + 1); };
+}
+function make(n: number): void {
+  @ready class Local {
+    static base = n;
+    @plus static amount = 2;
+    @layer(1) @layer(2) static accessor value = 5;
+    @twice static get total(): number { return this.value + this.amount; }
+    @write static set total(x: number) { this.amount = x; }
+    static { trace.push('block:' + this.total); }
+    base = n;
+    @plus count = 3;
+    @layer(5) accessor own = 7;
+    read(): number { return Local.value + this.count + this.own; }
+  }
+  const a = new Local();
+  trace.push('declared:' + Local.total + ':' + a.read());
+  Local.total = 9;
+  Local.value = 3;
+  trace.push('updated:' + Local.total + ':' + a.read());
+}
+export function run(): string { make(3); make(8); return trace.join('|'); }
+` });
+});
+
 test('local field captures initialize in order before the constructor body', t => {
   matchesNode(t, { 'entry.ts': `
 const trace: string[] = [];
@@ -1251,9 +1303,9 @@ test('decorators, mixins and classes in functions fail closed where they would d
   const method = 'class A { y = 1; @dec m(): number { return 1; } }\nexport function f(): number { return new A().m(); }';
   for (const [source, message] of [
     ['function dec(v: unknown) { return { init(this: unknown, v: number) { return this ? v : 0; } }; }\nexport function f(): number { class A { @dec accessor x = 1; } return new A().x; }',
-      /a local accessor initializer needs one parameter and cannot use this/u],
-    ['function dec(v: unknown) {}\nexport function f(): number { class A { @dec static accessor x = 1; } return A.x; }',
-      /cannot be a static accessor/u],
+      /a local initializer can read only earlier data fields/u],
+    ['export function f(): number { class A { static accessor x = 1; } class B extends A {} return B.x; }',
+      /inheriting static accessors/u],
     ['function d(m: () => number) { return function (): number { return m.call(null); }; }\nexport function f(): number { class A { @d m(): number { return 1; } } return new A().m(); }',
       /call a decorated local method with this as receiver/u],
     ['function d(m: (x?: number) => number) { return function (this: unknown, ...args: [number?]): number { return m.apply(this, args); }; }\nexport function f(): number { class A { @d m(x?: number): number { return x ?? 1; } } return new A().m(); }',

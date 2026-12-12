@@ -115,12 +115,24 @@ interface NodeProcess {
 }
 declare var process: NodeProcess;
 
-/** Runs the callback in the event loop's check phase (see docs/language/async.md); returns its id. */
-declare function setImmediate<Args extends unknown[]>(callback: (...args: NoInfer<Args>) => void, ...args: Args): number;
+/** Handles also fit numeric timer slots used by DOM-typed code. */
+type NodeImmediateHandle = number & {
+  ref: () => NodeImmediateHandle;
+  unref: () => NodeImmediateHandle;
+  hasRef: () => boolean;
+};
+type NodeTimeoutHandle = number & {
+  ref: () => NodeTimeoutHandle;
+  unref: () => NodeTimeoutHandle;
+  hasRef: () => boolean;
+  refresh: () => NodeTimeoutHandle;
+};
+/** Runs the callback in the event loop's check phase (see docs/language/async.md). */
+declare function setImmediate<Args extends unknown[]>(callback: (...args: NoInfer<Args>) => void, ...args: Args): NodeImmediateHandle;
 declare function clearImmediate(id: number | undefined): void;
 /** Give timer callbacks the types of their extra arguments, which the DOM declares as any. */
-declare function setTimeout<Args extends unknown[]>(callback: (...args: NoInfer<Args>) => void, delay?: number, ...args: Args): number;
-declare function setInterval<Args extends unknown[]>(callback: (...args: NoInfer<Args>) => void, delay?: number, ...args: Args): number;
+declare function setTimeout<Args extends unknown[]>(callback: (...args: NoInfer<Args>) => void, delay?: number, ...args: Args): NodeTimeoutHandle;
+declare function setInterval<Args extends unknown[]>(callback: (...args: NoInfer<Args>) => void, delay?: number, ...args: Args): NodeTimeoutHandle;
 
 declare module 'node:fs' {
   /** The file's bytes. */

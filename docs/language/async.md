@@ -154,7 +154,7 @@ Timers wait real (wall-clock) time and run in the order Node.js runs them. The l
 - **Order.** When the loop's timers phase finds lists due, it runs them in (expiry, list creation) order; each list runs every one of its timers that is due before the next list, with the microtasks between timers. So after a long synchronous stretch, `setTimeout(x, 10)`, then 3 ms later `setTimeout(w, 9)` and `setTimeout(z, 10)`, run `x z w`, as in Node.js. A list with timers not yet due waits again.
 - **Intervals.** `setInterval` runs again its delay after the loop time at which its callback started, unless the callback cleared it.
 
-Then come the [host tasks](#host-tasks) that have finished, and the loop sleeps until the next timer is due or a host operation finishes. The program ends when no timer that keeps it running (an unref'd timer such as `AbortSignal.timeout`'s does not) and no host operation is left.
+Then come the [host tasks](#host-tasks) that have finished and the immediates queued for this turn. The loop waits for the next timer or host operation while referenced work remains. A timer or immediate starts referenced. Calling `unref()` lets the program finish while the callback is still pending. It can still run while another referenced timer, immediate or host operation keeps the loop alive. Calling `ref()` restores the reference. The timer behind `AbortSignal.timeout` starts unreferenced.
 
 `performance.now()` and `Date.now()` read the real clocks, so they agree with the timers as in Node.js: a timer of 100 ms set when `performance.now()` is `p` runs when it is about `p + 100` (from `p + 99`, since loop times are whole milliseconds, as in Node.js).
 
@@ -259,7 +259,9 @@ In an async generator, `yield* source()` evaluates to the fulfilled completion v
 
 Both `for await` and async `yield*` call a class's `[Symbol.asyncIterator]()` once. It can be an async generator method, or a factory returning an async generator, a separate iterator instance or `this`. The returned object receives every request, so a factory can start a fresh cursor for each loop.
 
-For a hand-written class iterator, `for await` calls `next()` and, on early exit, `return()` without arguments. Make their parameters optional or give them defaults. Async `yield*` forwards sent values to `next()` and early completion values to `return()`. Each can take one optional or defaulted parameter. A class can also handle a delegated error with a parameterless `throw()`. All delegated methods must return promises of the same `IteratorResult` type.
+For a hand-written class iterator, `for await` calls `next()` and, on early exit, `return()` without arguments. Make their parameters optional or give them defaults. Async `yield*` forwards sent values to `next()` and early completion values to `return()`. Each can take one optional or defaulted parameter. All delegated methods must return promises of the same `IteratorResult` type.
+
+A class can handle a delegated error with `throw()` or `throw(reason: unknown)`. The parameter can also use `any`. An object reason keeps its identity through mutation and rethrow. In `throw(reason: unknown = 'retry')`, only `undefined` selects the default. The next queued request waits for the handler to settle. If the handler rejects, the delegating generator receives the rejection and runs its `finally` block.
 
 ```ts
 class Sequence {
@@ -309,7 +311,7 @@ Async arrows and promise callbacks run later, so they own copies of the locals t
 
 ## Not supported
 
-- Passing a class instance as a general `AsyncIterable` value outside `for await` and async `yield*`, and iterator literals with additional properties. To inspect a delegated `throw(reason)` argument, use an iterator literal or an async generator method.
+- Passing a class instance as a general `AsyncIterable` value outside `for await` and async `yield*`, and iterator literals with additional properties. A delegated class `throw` method with a narrower parameter type such as `string` cannot receive every possible reason. Annotate defaulted parameters with `unknown` or `any`.
 - Recursive thenable definitions and ambient declarations with no implementation or interop binding. To combine several callable signatures in a class getter, return inline functions with a void result and one or two callbacks. Each callback takes one number, string, boolean or union of these and returns void. A previously stored function with a narrower signature cannot be widened automatically. For combinations that cannot be stored, such as a handler mixed with a `DataView` and an array, promise resolution and direct `typeof` checks still work when the check does not need to distinguish non-callable alternatives. Stateful literals cannot copy reassigned methods, use runtime-dependent field names or use a `then` arrow capturing lexical `this`. Stateful literals follow the capture restrictions for [local classes](classes.md). Class methods need supported callback signatures. Their rejection callback can take a string, number, boolean, bigint, symbol, compiled `Error` subclass instance or no argument.
 - Async function values outside supported callback positions.
 - Host APIs such as `fetch`, workers and streams. See the [host platform layer](host-apis.md).

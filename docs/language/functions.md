@@ -65,10 +65,12 @@ A parameter of a function type `(a: A) => R` takes `&mut dyn FnMut(A') -> R`, wh
 
 ### Function pointers
 
-- Module data can hold arrays of module functions and non-capturing arrows as Rust `fn` pointers, called as `TABLE[i]!(x)`.
+- Module arrays can hold functions and arrows, including callbacks that throw when called. For example, `TABLE[i]!(x)` propagates a failure from the selected callback.
 - A function can return a function value that captures nothing (a module function, a non-capturing arrow, or one read from such a table; optionally `undefined`) as a Rust `fn` pointer, called directly (`pick(flag)(x)`) or with `?.()`.
 
 ### Owned function values
+
+Arrays and maps can store capturing closures as values. Returning the collection keeps the captures alive. Copying the array with a spread shares the captured cells, and replacing a map entry leaves previously retrieved callbacks usable.
 
 Owned function values are `Arc<dyn Fn(..) -> Result<R, Error> + Send + Sync>` (in a `Func` newtype, behind a `__TsrFnN` type alias per signature; calling one may fail, so its callers return `Result`). They are used where a borrowed closure cannot be:
 
@@ -111,6 +113,6 @@ A local closure that changes a local read between its calls, or reads one change
 - A shared collection, record or byte array as a cell, and collections or records changed in place after an owned closure captures them.
 - `===` on owned function values (each use of a module function as a value would be a new allocation).
 - Owned functions that need a borrowed callback to escape, owned closures that require a dynamically bound `this`, and class field initializers capturing `this` before construction finishes.
-- Storing a capturing closure in an array or map, recursion of local closures, `this` in borrowed closures other than arrows in methods, using the `arguments` object beyond its count, reading the count through arbitrary function values, generic functions as values, and throwing functions in module data.
+- Recursion of local closures, `this` in borrowed closures other than arrows in methods, using the `arguments` object beyond its count, reading the count through arbitrary function values, and generic functions as values.
 
 All of these fail at conversion. Async arrows and promise callbacks have their own capture rules; see [Async](async.md#captures).

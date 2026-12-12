@@ -13,6 +13,59 @@ const require = createRequire(import.meta.url);
 const TSCONFIG = JSON.stringify({ compilerOptions: { strict: true, noUncheckedIndexedAccess: true,
   exactOptionalPropertyTypes: true, target: 'ES2022', module: 'ESNext', moduleResolution: 'Bundler' }, include: ['*.ts'] });
 
+test('module callback arrays propagate throws only from the selected call', async t => {
+  await compareStrings(t, `
+    function check(n: number): number { if (n > 1) throw new Error("x"); return n; }
+    const table: ((x: number) => number)[] = [x => check(x)];
+    function invoke(n: number): number { return table[0]!(n); }
+    export function trace(): string {
+      const first = invoke(1);
+      try { return String(invoke(2)); }
+      catch (e) { return String(first) + ":" + (e instanceof Error ? e.message : "other"); }
+    }
+  `, ['trace']);
+});
+
+test('maps keep closures alive after their factory returns and across replacement', async t => {
+  await compareStrings(t, `
+    type Handler = (n: number) => number;
+    function handlers(seed: number): Map<string, Handler> {
+      const result = new Map<string, Handler>();
+      result.set("add", n => n + seed);
+      result.set("mul", n => n * seed);
+      return result;
+    }
+    export function trace(): string {
+      const m = handlers(3);
+      const add = m.get("add")!;
+      m.set("add", n => n - 1);
+      return [add(4), m.get("mul")!(4), m.get("add")!(4), m.get("x")?.(4) ?? -1].join(",");
+    }
+  `, ['trace']);
+});
+
+test('arrays own closures across returns, shared captures, spreads and indexed calls', async t => {
+  await compareStrings(t, `
+    type Handler = (delta: number) => number;
+    function make(seed: number): Handler[] {
+      let total = seed;
+      const handlers: Handler[] = [
+        n => { total += n; return total; },
+        n => { total -= n; return total; }
+      ];
+      handlers.push(n => total * n);
+      return handlers;
+    }
+    export function trace(): string {
+      const fs = [() => 5];
+      const a = make(fs[0]!());
+      const b = make(1);
+      const copy = [...a];
+      return [a[0]!(2), copy[1]!(3), a[2]!(4), b[2]!(6), a[9]?.(7) ?? -1].join(",");
+    }
+  `, ['trace']);
+});
+
 test('typeof evaluates calls once even when their tag is statically known or nullish', async t => {
   await compareStrings(t, `
     class Source {

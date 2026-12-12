@@ -1768,6 +1768,24 @@ ${fields.map(field => `  ${field.key}: ${field.type} = undefined;\n`).join('')}}
     }
     return arrayLikeHelpers.get(key).name;
   }
+  // Accessing .call on a missing listener throws before even the first
+  // argument runs. Return the checked function, keeping it across argument effects.
+  function listenerHelper(node, signature, missing) {
+    const module = moduleOf(node);
+    const key = JSON.stringify([module.file, 'listener', signature, missing]);
+    if (!arrayLikeHelpers.has(key)) {
+      const symbol = checker.resolveName('TypeError', module.source, ts.SymbolFlags.Value, false);
+      if (symbol?.valueDeclaration?.getSourceFile() === module.source) jsFail(node, 'TypeError is shadowed in a listener call');
+      let name = 'tsrListener' + arrayLikeHelpers.size;
+      while (module.source.identifiers.has(name)) name += '_';
+      let text = `function ${name}(fn: ${signature} | ${missing.join(' | ')}): ${signature} {\n`;
+      for (const base of missing) {
+        text += `  if (fn === ${base}) throw new TypeError("Cannot read properties of ${base} (reading 'call')");\n`;
+      }
+      arrayLikeHelpers.set(key, { name, module, text: text + '  return fn;\n}\n' });
+    }
+    return arrayLikeHelpers.get(key).name;
+  }
   function primitiveHelper(node, spec) {
     const module = moduleOf(node);
     const { left, right, operator } = spec;
@@ -2288,6 +2306,11 @@ ${checks}  list[index] = ${convert ? 'Number(value)' : 'value'};
     const localChains = [];
     const splitArguments = [];
     const mixedReceivers = new Set();
+    function receiverName(fn) {
+      let name = 'tsrCallbackThis' + fn.pos;
+      while (source.identifiers.has(name)) name += '_';
+      return name;
+    }
     (function visit(node) {
       // JS can return a void call on one path and a value on another.
       // Make the undefined result explicit without discarding the call.
@@ -2475,7 +2498,18 @@ ${checks}  list[index] = ${convert ? 'Number(value)' : 'value'};
           const type = typed(types.parameter(parameter, classRef, env.s), parameter, 'parameter ' + parameter.name.text);
           edits.push({ pos: parameter.name.end, end: parameter.name.end, text: ': ' + type });
         }
+        if (ts.isArrowFunction(node) && node.parameters.length === 1 && !node.getChildren().some(child => child.kind === K.OpenParenToken)) {
+          const parameter = node.parameters[0];
+          edits.push({ pos: parameter.getStart(source), end: parameter.getStart(source), text: '(' });
+          edits.push({ pos: parameter.name.end, end: parameter.name.end, text: ')', after: true });
+        }
         const width = types.callbackWidth(node, env.s);
+        const receiver = types.callbackReceiver(node, env.s, classRef);
+        if (receiver) {
+          const pos = node.parameters[0]?.getStart(source) ?? node.parameters.pos;
+          const type = typed(receiver, node, 'callback receiver');
+          edits.push({ pos, end: pos, text: receiverName(node) + ': ' + type + (node.parameters.length || width ? ', ' : '') });
+        }
         if (width > node.parameters.length && ts.isFunctionExpression(node)) {
           const extra = [];
           for (let i = node.parameters.length; i < width; i++) {
@@ -2485,11 +2519,6 @@ ${checks}  list[index] = ${convert ? 'Number(value)' : 'value'};
           const pos = node.parameters.end;
           const comma = node.parameters.length && !node.parameters.hasTrailingComma ? ', ' : '';
           edits.push({ pos, end: pos, text: comma + extra.join(', '), after: true });
-        }
-        if (ts.isArrowFunction(node) && node.parameters.length === 1 && !node.getChildren().some(child => child.kind === K.OpenParenToken)) {
-          const parameter = node.parameters[0];
-          edits.push({ pos: parameter.getStart(source), end: parameter.getStart(source), text: '(' });
-          edits.push({ pos: parameter.name.end, end: parameter.name.end, text: ')', after: true });
         }
       }
       // `var self = this;` of a module receiver: left out (its reads are folded comparisons).
@@ -3126,14 +3155,41 @@ ${checks}  list[index] = ${convert ? 'Number(value)' : 'value'};
         edits.push({ pos: node.getStart(source), end: node.getStart(source), text: mixedIndexHelper(node) + '(' });
         edits.push({ pos: node.end, end: node.end, text: ')', after: true, outermost: true });
       }
-      if (ts.isExpression(node) && types.isNumberOperand(node, env.s)) {
+      const convertUpdate = ts.isBinaryExpression(node) && types.convertsUpdate(node, env.s);
+      const convertOperand = ts.isExpression(node) && types.isNumberOperand(node, env.s);
+      if (convertOperand || convertUpdate) {
         const number = checker.resolveName('Number', node, ts.SymbolFlags.Value, false);
         if (number?.valueDeclaration?.getSourceFile() === source) jsFail(node, 'Number is shadowed at a numeric conversion');
+      }
+      if (convertOperand) {
         edits.push({ pos: node.getStart(source), end: node.getStart(source), text: 'Number(' });
         // (It wraps every edit inside the operand: its parenthesis closes last.)
         edits.push({ pos: node.end, end: node.end, text: ')', after: true, outermost: true });
       }
       const operation = ts.isBinaryExpression(node) && types.primitiveOperation(node, env.s);
+      // Capture a nested receiver before reading its field. The RHS can
+      // replace the receiver or mutate that field before the write.
+      if (ts.isBinaryExpression(node) && ts.isExpressionStatement(node.parent)
+          && ts.isPropertyAccessExpression(node.left)
+          && (convertUpdate || operation && node.operatorToken.kind === K.PlusEqualsToken
+            || types.updatesOptionalNumber(node, env.s)
+              && !ts.isIdentifier(node.left.expression) && node.left.expression.kind !== K.ThisKeyword)) {
+        const receiver = node.left.expression;
+        let base = 'tsrUpdateTarget';
+        while (source.identifiers.has(base)) base += '_';
+        const field = base + '.' + node.left.name.text;
+        const op = node.operatorToken.getText(source).slice(0, -1);
+        const read = operation ? primitiveHelper(node, operation) + '(' + field + ','
+          : (convertUpdate ? 'Number(' + field + ')' : '(' + field + ' ?? NaN)') + ' ' + op + ' (';
+        const pos = node.getStart(source);
+        edits.push({ pos, end: pos, text: '{ const ' + base + ' = ' });
+        visit(receiver);
+        edits.push({ pos: receiver.end, end: node.operatorToken.end, after: true,
+          text: (types.mayBeEmpty(node.left) ? '!' : '') + '; ' + field + ' = ' + read });
+        visit(node.right);
+        edits.push({ pos: node.end, end: node.parent.end, text: '); }', after: true, outermost: true });
+        return;
+      }
       if (operation) {
         const name = primitiveHelper(node, operation);
         const assign = node.operatorToken.kind === K.PlusEqualsToken;
@@ -3272,17 +3328,17 @@ ${checks}  list[index] = ${convert ? 'Number(value)' : 'value'};
       }
       // An optional numeric compound assignment reads the old value before
       // evaluating its right operand. Only repeat a stable reference base.
-      if (ts.isBinaryExpression(node) && types.updatesOptionalNumber(node, env.s)) {
+      if (ts.isBinaryExpression(node) && (convertUpdate || types.updatesOptionalNumber(node, env.s))) {
         const target = strip(node.left);
         const receiver = ts.isPropertyAccessExpression(target) && strip(target.expression);
         if (ts.isIdentifier(target) || receiver && (receiver.kind === K.ThisKeyword
             || ts.isIdentifier(receiver) && !types.changedByClosure(checker.getSymbolAtLocation(receiver)))) {
-          const name = ts.isIdentifier(target) ? target.text
+          const name = ts.isIdentifier(target) ? localName(checker.getSymbolAtLocation(target)) ?? target.text
             : receiver.getText(source) + (types.mayBeEmpty(target) ? '!' : '') + '.' + target.name.text;
           visit(node.left);
           const op = node.operatorToken.getText(source).slice(0, -1);
           edits.push({ pos: node.operatorToken.getStart(source), end: node.operatorToken.end,
-            text: '= (' + name + ' ?? NaN) ' + op + ' (' });
+            text: '= ' + (convertUpdate ? 'Number(' + name + ')' : '(' + name + ' ?? NaN)') + ' ' + op + ' (' });
           visit(node.right);
           edits.push({ pos: node.end, end: node.end, text: ')', after: true });
           return;
@@ -3381,6 +3437,13 @@ ${checks}  list[index] = ${convert ? 'Number(value)' : 'value'};
       }
       // `this` of a top-level function is its `__this` parameter, or `undefined` when every
       // call of the copy passes that. A module receiver is only compared (see receiverMode).
+      if (node.kind === K.ThisKeyword) {
+        const scope = ownThisScope(node);
+        if (scope && types.callbackReceiver(scope, env.s, classRef)) {
+          edits.push({ pos: node.getStart(source), end: node.end, text: receiverName(scope) });
+          return;
+        }
+      }
       if (node.kind === K.ThisKeyword && env.thisOf && ownThisScope(node) === env.thisOf) {
         if (env.thisMode === 'module') jsFail(node, '`this` here is a module\'s exports object, which compiled code cannot hold; only comparing it with undefined or null is supported');
         edits.push({ pos: node.getStart(source), end: node.end, text: env.thisMode === 'undefined' ? 'undefined' : '__this' });
@@ -3388,6 +3451,19 @@ ${checks}  list[index] = ${convert ? 'Number(value)' : 'value'};
       if (ts.isIdentifier(node) && env.thisAliases?.size && !ts.isVariableDeclaration(node.parent)
           && env.thisAliases.has(checker.getSymbolAtLocation(node))) {
         jsFail(node, `${node.text} holds a module's exports object (this), which compiled code cannot hold; only comparing it with undefined or null is supported`);
+      }
+      const listener = ts.isCallExpression(node) && types.callsWithReceiver(node, env.s, classRef);
+      if (listener) {
+        const callee = strip(node.expression);
+        if (listener.signature) {
+          const helper = listenerHelper(node, typed(listener.signature, node, 'listener'), listener.missing);
+          const pos = callee.expression.getStart(source);
+          edits.push({ pos, end: pos, text: helper + '(' });
+        }
+        edits.push({ pos: callee.expression.end, end: callee.end, text: listener.signature ? ')' : '', after: true });
+        visit(callee.expression);
+        for (const arg of node.arguments) visit(arg);
+        return;
       }
       // `f.call(x, ...)` of a top-level function taking `__this`.
       if (ts.isCallExpression(node) && ts.isPropertyAccessExpression(strip(node.expression)) && strip(node.expression).name.text === 'call') {

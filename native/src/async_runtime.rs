@@ -46,6 +46,8 @@ pub mod __tsr_async {
         fn unhandled(&self) -> Option<Error>;
     }
 
+    type Restart = Box<dyn Fn() -> Job + Send>;
+
     /// A `setTimeout` or `setInterval` timer in its list.
     struct Timer {
         /// The id `setTimeout` returned (`clearTimeout` removes the timer).
@@ -90,6 +92,10 @@ pub mod __tsr_async {
         last_id: u64,
         /// The intervals not cleared yet (one may be running).
         intervals: Vec<u64>,
+        /// Timeouts keep their reference flag after firing and cancellation.
+        unrefed: ::std::collections::HashSet<u64>,
+        /// A fresh job for a completed timeout whose handle may be refreshed.
+        restart: ::std::collections::HashMap<u64, (f64, Restart)>,
         rejected: Vec<Arc<dyn Tracked>>,
         /// Timer warnings, written on the next tick as Node.js's `process.emitWarning` does.
         warnings: Vec<String>,
@@ -342,6 +348,26 @@ pub mod __tsr_async {
                 }
             }
         });
+    }
+
+    pub fn timer_ref(id: f64) -> f64 {
+        with_loop(|state| state.unrefed.remove(&(id as u64)));
+        set_timer_background(id as u64, false);
+        id
+    }
+
+    pub fn timer_unref(id: f64) -> f64 {
+        with_loop(|state| state.unrefed.insert(id as u64));
+        set_timer_background(id as u64, true);
+        id
+    }
+
+    pub fn timer_has_ref(id: f64) -> bool {
+        with_loop(|state| !state.unrefed.contains(&(id as u64)))
+    }
+
+    pub fn immediate_has_ref(id: f64) -> bool {
+        timer_has_ref(id) && with_loop(|state| state.immediates.iter().any(|(other, _)| *other as f64 == id))
     }
 
     /// An uncaught exception from a microtask or timer callback, or an unhandled rejection,
@@ -1200,6 +1226,42 @@ pub mod __tsr_async {
         id as f64
     }
 
+    pub fn set_refreshable_timeout<F>(delay: f64, callback: F) -> f64
+    where
+        F: FnOnce() -> Result<(), Error> + Clone + Send + 'static,
+    {
+        let id = next_id();
+        let delay = coerce_delay(delay);
+        let restart = move || -> Job {
+            let callback = callback.clone();
+            Box::new(move || {
+                if let Err(error) = callback() {
+                    uncaught(&error);
+                }
+            })
+        };
+        arm(id, delay, false, restart());
+        with_loop(|state| state.restart.insert(id, (delay, Box::new(restart))));
+        id as f64
+    }
+
+    pub fn timer_refresh(handle: f64) -> f64 {
+        let id = handle as u64;
+        let pending = with_loop(|state| {
+            for list in &mut state.lists {
+                if let Some(index) = list.timers.iter().position(|timer| timer.id == id) {
+                    let timer = list.timers.remove(index)?;
+                    return Some((timer.timeout, timer.job));
+                }
+            }
+            state.restart.get(&id).map(|(delay, restart)| (*delay, restart()))
+        });
+        if let Some((delay, job)) = pending {
+            arm(id, delay, !timer_has_ref(handle), job);
+        }
+        handle
+    }
+
     /// A timer that does not keep the event loop running (Node.js's unref'd timers, such as
     /// `AbortSignal.timeout`'s): it runs only while other work is left.
     pub fn set_background_timeout(
@@ -1244,7 +1306,7 @@ pub mod __tsr_async {
                 uncaught(&error);
             }
             if with_loop(|state| state.intervals.contains(&id)) {
-                insert(id, delay, start, false, repeat(id, delay, callback));
+                insert(id, delay, start, !timer_has_ref(id as f64), repeat(id, delay, callback));
             }
         })
     }
@@ -1255,6 +1317,9 @@ pub mod __tsr_async {
     /// pending timer does nothing.
     pub fn clear_timer(id: f64) {
         with_loop(|state| {
+            if id > 0.0 && id.fract() == 0.0 {
+                state.restart.remove(&(id as u64));
+            }
             state.intervals.retain(|&interval| interval as f64 != id);
             let found = state.lists.iter_mut().enumerate().find_map(|(index, list)| {
                 let position = list.timers.iter().position(|timer| timer.id as f64 == id)?;
@@ -1450,7 +1515,7 @@ pub mod __tsr_async {
     }
 
     enum Next {
-        Run(Job),
+        Run(u64),
         Wait,
         Done,
     }
@@ -1478,18 +1543,25 @@ pub mod __tsr_async {
                     list.id = state.list_id;
                     return Next::Wait;
                 }
-                let timer = state.lists[index].timers.pop_front().expect("a due timer");
-                Next::Run(timer.job)
+                Next::Run(timer.id)
             });
-            let Next::Run(job) = next else {
+            let Next::Run(id) = next else {
                 return;
             };
+            // Node picks the due timer before draining ticks. Clearing it cancels
+            // this callback, but refreshing the selected timer still runs it now.
             if ran_timer {
                 run_microtasks();
-            } else {
-                ran_timer = true;
             }
-            job();
+            let job = with_loop(|state| {
+                let list = state.lists.iter_mut().find(|list| list.instance == instance)?;
+                let index = list.timers.iter().position(|timer| timer.id == id)?;
+                list.timers.remove(index).map(|timer| timer.job)
+            });
+            if let Some(job) = job {
+                ran_timer = true;
+                job();
+            }
         }
     }
 
@@ -1564,24 +1636,6 @@ pub mod __tsr_async {
     fn drive() {
         run_microtasks();
         loop {
-            // Timers phase.
-            let now = now();
-            if next_expiry().is_some_and(|expiry| expiry <= now) {
-                process_timers(now);
-                run_microtasks();
-            }
-            // Poll phase: host operations that have finished, in the order they started.
-            while oldest_host().is_some_and(|slot| slot.finished()) {
-                if let Some(job) = next_host_task() {
-                    job();
-                    run_microtasks();
-                }
-            }
-            // Check phase: the immediates set so far, each followed by the microtasks it
-            // queued; then the loop goes round again without waiting.
-            if run_immediates() {
-                continue;
-            }
             if !alive() {
                 // Out of work: Node.js's 'beforeExit', which may queue more, then 'exit'.
                 let Some(external) = with_loop(|state| state.external.clone()) else {
@@ -1598,6 +1652,30 @@ pub mod __tsr_async {
                     uncaught(&error);
                 }
                 break;
+            }
+            // Timers phase.
+            let now = now();
+            if next_expiry().is_some_and(|expiry| expiry <= now) {
+                process_timers(now);
+                run_microtasks();
+                if !alive() {
+                    continue;
+                }
+            }
+            // Poll phase: host operations that have finished, in the order they started.
+            while oldest_host().is_some_and(|slot| slot.finished()) {
+                if let Some(job) = next_host_task() {
+                    job();
+                    run_microtasks();
+                }
+            }
+            // Check phase: the immediates set so far, each followed by the microtasks it
+            // queued; then the loop goes round again without waiting.
+            if run_immediates() {
+                continue;
+            }
+            if !alive() {
+                continue;
             }
             // Wait for the next timer or host completion.
             let host = oldest_host();
@@ -1635,7 +1713,7 @@ pub mod __tsr_async {
     /// Whether the loop has work that keeps it running (Node.js's `uv_loop_alive`): a host
     /// operation, an immediate or a timer that is not unref'd.
     fn alive() -> bool {
-        with_loop(|state| !state.host.is_empty() || !state.immediates.is_empty()) || refed_timers()
+        with_loop(|state| !state.host.is_empty() || state.immediates.iter().any(|(id, _)| !state.unrefed.contains(id))) || refed_timers()
     }
 
     /// Runs a synchronous export (in a program that keeps packages as JavaScript): when no

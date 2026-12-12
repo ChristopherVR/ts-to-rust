@@ -3351,7 +3351,106 @@ export async function trace(): Promise<string> {
 `, ['trace']);
 });
 
+test('delegated class throw reasons select defaults only for undefined and await cleanup in order', async t => {
+  await compare(t, LOG + `
+function fallback(log: Log): string { log.put('default'); return 'fallback'; }
+class Feed {
+  n = 0;
+  constructor(public log: Log) {}
+  [Symbol.asyncIterator]() { return this; }
+  async next(): Promise<IteratorResult<number>> {
+    return { done: false, value: ++this.n };
+  }
+  async throw(reason: unknown = fallback(this.log)): Promise<IteratorResult<number>> {
+    this.log.put('throw ' + typeof reason + ' ' + String(reason));
+    await 0;
+    if (reason === 'fail') throw new Error('handler failed');
+    this.log.put('recover');
+    return { done: false, value: ++this.n };
+  }
+  async return(): Promise<IteratorResult<number>> {
+    this.log.put('closing');
+    await 0;
+    throw new Error('cleanup failed');
+  }
+}
+async function* delegate(log: Log): AsyncGenerator<number, void> {
+  try { yield* new Feed(log); }
+  finally { log.put('finally'); }
+}
+export async function trace(): Promise<string> {
+  const log = new Log();
+  const it = delegate(log);
+  await it.next();
+  await it.throw(undefined);
+  await it.throw(null);
+  await it.throw(false);
+  await it.throw(0);
+  await it.throw(new TypeError('wrong'));
+  await it.throw(15n);
+  await it.throw(Symbol('token'));
+  const first = it.throw('resume');
+  const last = it.return();
+  log.put('queued');
+  await 0;
+  log.put('tick');
+  log.put(String((await first).value));
+  try { await last; } catch (e) { log.put((e as Error).message); }
+  const failed = delegate(log);
+  await failed.next();
+  const rejected = failed.throw('fail');
+  const done = failed.next();
+  log.put('requested');
+  try { await rejected; } catch (e) { log.put((e as Error).message); }
+  log.put(String((await done).done));
+  return log.text;
+}
+`, ['trace']);
+});
+
+test('delegated class throw handlers see the original object and rethrow its changed value', async t => {
+  await compare(t, LOG + `
+class Cursor {
+  async next(): Promise<IteratorResult<number>> { return { done: false, value: 1 }; }
+}
+class Feed extends Cursor {
+  constructor(public log: Log, public expected: unknown) { super(); }
+  [Symbol.asyncIterator]() { return this; }
+  async throw(reason: any): Promise<IteratorResult<number>> {
+    this.log.put('same ' + String(reason === this.expected));
+    await 0;
+    const data = reason as Record<string, unknown>;
+    data.count = (data.count as number) + 1;
+    throw reason;
+  }
+}
+async function* delegate(feed: Feed): AsyncGenerator<number, void> {
+  try { yield* feed; }
+  finally { feed.log.put('finally'); }
+}
+export async function trace(): Promise<string> {
+  const log = new Log();
+  const reason: unknown = { count: 5 };
+  const it = delegate(new Feed(log, reason));
+  await it.next();
+  const result = it.throw(reason);
+  log.put('queued');
+  try { await result; }
+  catch (e) { log.put('caught ' + String(e === reason)); }
+  log.put('count' + (reason as { count: number }).count);
+  return log.text;
+}
+`, ['trace']);
+});
+
 test('unsupported async forms fail closed', t => {
+  rejects(t, `class Feed {
+    [Symbol.asyncIterator]() { return this; }
+    async next(): Promise<IteratorResult<number>> { return { done: false, value: 1 }; }
+    async throw(reason: string): Promise<IteratorResult<number>> { return { done: false, value: reason.length }; }
+  }
+  export async function* items(): AsyncGenerator<number, void> { yield* new Feed(); }`,
+  /throw\(\) parameter must be unknown or any/u);
   rejects(t, `class Feed {
     [Symbol.asyncIterator]() { return this; }
     async next(): Promise<IteratorResult<number>> { return { done: false, value: 1 }; }

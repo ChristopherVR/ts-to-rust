@@ -506,6 +506,7 @@ impl Emitter<'_> {
                 callback,
                 delay,
                 repeat,
+                refreshable,
                 args,
                 ..
             } => {
@@ -515,6 +516,8 @@ impl Emitter<'_> {
                 let callback = self.scheduled(callback, args, scope)?;
                 let function = if *repeat {
                     "set_interval"
+                } else if *refreshable {
+                    "set_refreshable_timeout"
                 } else {
                     "set_timeout"
                 };

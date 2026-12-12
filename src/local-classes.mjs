@@ -65,6 +65,8 @@ export function lowerLocalClasses({ checker, files, fail, edits, fresh, mixinCla
       // while this continues to dispatch on the receiver.
       item.methods = new Map(own.filter(ts.isMethodDeclaration).map(member => [member.name.text, member]));
       item.implementations = new Map([...item.methods].map(([name, member]) => [member, name]));
+      // An accessor pair has two implementations under the same name.
+      for (const member of own.filter(ts.isAccessor)) item.implementations.set(member, member.name.text);
       const seen = new Set([item]);
       for (let base = baseOf(item); base && !seen.has(base); base = baseOf(base)) {
         seen.add(base);
@@ -80,7 +82,7 @@ export function lowerLocalClasses({ checker, files, fail, edits, fresh, mixinCla
           if (ts.isPropertyDeclaration(member)) item.inherited.set(key, member);
         }
       }
-      item.staticState = item.statics.length > 0 || item.inherited.size > 0 || item.methods.size > 0;
+      item.staticState = item.statics.length > 0 || item.inherited.size > 0 || item.implementations.size > 0;
       item.increments = new Map();
       const numericTargets = new Map(item.inherited);
       if (baseOf(item)) for (const member of item.statics) numericTargets.set(member.name.text, member);
@@ -604,12 +606,15 @@ export function lowerLocalClasses({ checker, files, fail, edits, fresh, mixinCla
     function whyNot(item) {
       const { node } = item;
       if (node.typeParameters?.length) return 'it is generic';
+      if (baseOf(item)?.node.members.some(m => isStaticMember(m) && ts.isAccessor(m))) {
+        fail(node, 'inheriting static accessors of a local class is unsupported');
+      }
       if (found.some(other => other !== node && other.pos >= node.pos && other.end <= node.end)) return 'it declares a class in itself';
       if (ts.canHaveDecorators(node) && ts.getDecorators(node)?.length) return 'it is decorated';
       for (const member of node.members) {
         if (isStaticMember(member)) {
           if (!member.name || !ts.isIdentifier(member.name)) return 'it has a non-identifier static member';
-          if (!ts.isMethodDeclaration(member) && !(ts.isPropertyDeclaration(member) && member.initializer)) {
+          if (!ts.isMethodDeclaration(member) && !ts.isAccessor(member) && !(ts.isPropertyDeclaration(member) && member.initializer)) {
             return 'it has an unsupported static member';
           }
         }

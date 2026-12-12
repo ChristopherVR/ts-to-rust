@@ -92,7 +92,12 @@ The second argument must be an object literal with an optional boolean `stream` 
 
 A resolve function can be passed directly as a timer or immediate callback (`new Promise<void>(resolve => setTimeout(resolve, ms))`, see [Promises](async.md)). `typeof` of a timer or immediate id is `'object'`, Node.js's `Timeout` and `Immediate` objects, where the id is a call of `setTimeout`, `setInterval` or `setImmediate` or a variable or property that an assignment in its file stores one in; `typeof` of such a variable that may be `undefined` fails at conversion, and arithmetic on ids gives numbers other than Node.js's.
 
-See [Callback arguments](async.md#callback-arguments) for extra arguments and spreads. Calling `timer.unref()` and other `Timeout` methods fails at conversion.
+Inferred handles and `ReturnType<typeof setTimeout>` expose Node's methods. An explicit `number` annotation keeps the numeric id for cancellation but hides the methods from TypeScript. See [Callback arguments](async.md#callback-arguments) for extra arguments and spreads.
+
+- `ref()` and `unref()` return the same handle. `hasRef()` reports its flag. A timeout or interval keeps that flag after completion or cancellation. An immediate loses its reference on cancellation or just before its callback runs.
+- `refresh()` on a timeout or interval restarts its original delay, preserving the handle, reference flag and callback arguments. It can restart a completed timeout. Clearing the timer prevents subsequent refreshes. Immediates have no `refresh()`.
+
+In programs using `refresh()`, the runtime retains timeout callbacks and their captures until cancellation or the end of the event loop run, even if the program drops its last copy of the handle. Handle identity and state are local to that run.
 
 ## `AbortController` and `AbortSignal`
 

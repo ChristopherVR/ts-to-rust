@@ -25,6 +25,11 @@ export { promisedOf };
 export function createPromiseLowering(ctx) {
   const { checker, fail, isDefaultLibrary, scheduler } = ctx;
 
+  // A handle may be passed to a different function before refresh(). Only programs
+  // that use refresh need to retain copies of completed timeout callbacks.
+  let refreshable = false;
+  const timeouts = [];
+
   const isAsync = node => Boolean(node?.modifiers?.some(modifier => modifier.kind === K.AsyncKeyword));
 
   function libraryDeclared(symbol) {
@@ -360,7 +365,7 @@ export function createPromiseLowering(ctx) {
     if (['text', 'f64', 'bool', 'bigint', 'symbol'].includes(type)) {
       return primitiveReason(type, ctx.expression(bare, locals).ir);
     }
-    if (ctx.dataReasonType(type, bare)) {
+    if (ctx.dataReasonType(type, bare, locals)) {
       const value = ctx.dataReason(bare, locals);
       return primitiveReason(value.type, value.ir);
     }
@@ -989,6 +994,10 @@ export function createPromiseLowering(ctx) {
       if (value.type !== 'f64') fail(delay, 'a timer delay must be a number');
       ir.delay = value.ir;
     }
+    if (name === 'setTimeout') {
+      if (refreshable) ir.refreshable = true;
+      else timeouts.push(ir);
+    }
     return callbackCall(node, locals, name, fn, args, ir);
   }
 
@@ -1157,6 +1166,26 @@ export function createPromiseLowering(ctx) {
       if (callee.text === 'queueMicrotask' && ctx.builtin(callee)) fail(node, 'queueMicrotask can only be called as a statement');
       if (TIMERS.has(callee.text) && scheduler(callee)) return { type: 'f64', ir: scheduling(node, locals) };
       if (['clearTimeout', 'clearInterval', 'clearImmediate'].includes(callee.text) && scheduler(callee)) return clearTimer(node, locals);
+    }
+    if (ts.isPropertyAccessExpression(callee) && !callee.questionDotToken && !node.questionDotToken
+        && ['ref', 'unref', 'hasRef', 'refresh'].includes(callee.name.text) && scheduler(callee.name)) {
+      const receiver = ctx.typeAt(callee.expression);
+      const handle = receiver.aliasSymbol?.name ?? receiver.getSymbol()?.name;
+      if (['NodeTimeoutHandle', 'NodeImmediateHandle', 'Timeout', 'Immediate'].includes(handle)) {
+        if (node.arguments.length) fail(node, 'timer handle methods take no arguments');
+        const value = ctx.expression(callee.expression, locals);
+        if (value.type !== 'f64') fail(callee, 'unsupported timer handle');
+        const method = callee.name.text;
+        const immediate = handle === 'NodeImmediateHandle' || handle === 'Immediate';
+        if (method === 'refresh' && !refreshable) {
+          refreshable = true;
+          for (const timeout of timeouts) timeout.refreshable = true;
+          timeouts.length = 0;
+        }
+        const op = { ref: 'timerRef', unref: 'timerUnref', refresh: 'timerRefresh',
+          hasRef: immediate ? 'immediateHasRef' : 'timerHasRef' }[method];
+        return { type: method === 'hasRef' ? 'bool' : 'f64', ir: { kind: 'host', op, args: [value.ir] } };
+      }
     }
     if (ts.isPropertyAccessExpression(callee) && isPromiseGlobal(callee.expression)) return promiseStatic(node, locals);
     if (ts.isPropertyAccessExpression(callee) && ['then', 'catch', 'finally'].includes(callee.name.text)

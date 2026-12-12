@@ -12,6 +12,7 @@
 // alive: such an argument must be fresh, module data, or a local nothing changes, and a
 // parameter of the calling function only when the generator cannot outlive that call.
 import ts from 'typescript';
+import { DYN } from './dynamic.mjs';
 import { promisedOf } from './promises.mjs';
 
 const K = ts.SyntaxKind;
@@ -796,9 +797,14 @@ export function createGeneratorLowering(ctx) {
       if (!fn) return undefined;
       if (promisedOf(fn.result) !== awaited) fail(node, `a delegated async iterator's ${key}() must return a promise of the same IteratorResult as next()`);
       const forward = fn.params.length && !fn.args.length;
-      if (forward && fn.params[0] !== input) fail(node, `unsupported delegated async iterator ${key}() parameter`);
       const params = forward ? [{ name: '__tsr_argument' }] : [];
-      const args = [{ kind: 'variable', name }, ...fn.args, ...params.map(param => ({ kind: 'variable', name: param.name }))];
+      const args = [{ kind: 'variable', name }, ...fn.args];
+      if (forward) {
+        const argument = { kind: 'variable', name: params[0].name };
+        if (key === 'throw') args.push(throwArgument(argument, fn.params[0], node));
+        else if (fn.params[0] === input) args.push(argument);
+        else fail(node, `unsupported delegated async iterator ${key}() parameter`);
+      }
       const signature = forward ? `${fn.result};${input}` : fn.result;
       const body = [{ kind: 'return', value: { kind: 'call', name: fn.name, args } }];
       return { kind: 'func', type: `func<${signature}>`, value: { kind: 'closure', type: `fn<${signature}>`, params, body } };
@@ -806,6 +812,17 @@ export function createGeneratorLowering(ctx) {
     const then = { kind: 'genmethods', type, next: method(next, 'next', sent),
       return: method(methods.close, 'return', returns) ?? null, throw: method(methods.throw, 'throw', 'error') };
     return { type, ir: { kind: 'bind', name, value: iterator.ir, then } };
+  }
+
+  // The method table receives the thrown value in its exception representation.
+  // Class parameters use ordinary dynamic values. Only undefined selects a default.
+  function throwArgument(reason, target, node) {
+    const value = { kind: 'errorpart', part: 'data', value: reason };
+    if (target === DYN) return value;
+    if (target !== ctx.optionalOf(DYN)) fail(node, 'a delegated class iterator throw() parameter must be unknown');
+    const test = { kind: 'binary', op: '===', left: { kind: 'errorpart', part: 'typeof', value: reason },
+      right: { kind: 'textliteral', units: Array.from('undefined', c => c.charCodeAt(0)) } };
+    return { kind: 'conditional', test, yes: { kind: 'undefined', type: target }, no: { kind: 'some', value } };
   }
 
   // An object literal with its own `next()` and optional `return()` and `throw()`, and a

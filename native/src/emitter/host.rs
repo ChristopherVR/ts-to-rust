@@ -905,6 +905,51 @@ const OPS: &[Op] = &[
         false
     ),
     op!(
+        "timerRef",
+        ASYNC,
+        "timer_ref",
+        None,
+        [Value(number)],
+        Returns::Type(number),
+        false
+    ),
+    op!(
+        "timerUnref",
+        ASYNC,
+        "timer_unref",
+        None,
+        [Value(number)],
+        Returns::Type(number),
+        false
+    ),
+    op!(
+        "timerRefresh",
+        ASYNC,
+        "timer_refresh",
+        None,
+        [Value(number)],
+        Returns::Type(number),
+        false
+    ),
+    op!(
+        "timerHasRef",
+        ASYNC,
+        "timer_has_ref",
+        None,
+        [Value(number)],
+        Returns::Type(boolean),
+        false
+    ),
+    op!(
+        "immediateHasRef",
+        ASYNC,
+        "immediate_has_ref",
+        None,
+        [Value(number)],
+        Returns::Type(boolean),
+        false
+    ),
+    op!(
         "clearTimer",
         ASYNC,
         "clear_timer",

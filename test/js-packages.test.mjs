@@ -3956,6 +3956,36 @@ test('optional updates preserve old and new values, signed zero and loop exit te
   ['--compile-package', 'steps']);
 });
 
+test('mixed compound updates capture the receiver and old field before running the right operand', async t => {
+  await matchesNode(t, [{ arithmetic: {
+    'package.json': JSON.stringify({ name: 'arithmetic', main: 'index.js', types: 'index.d.ts' }),
+    'index.d.ts': 'export function run(): string;',
+    'index.js': `
+      function Reader(n) { this.index = n; }
+      function Cursor(n) { this.reader = new Reader(n); this.calls = 0; }
+      Cursor.prototype.get = function() { this.calls++; return this.reader; };
+      Cursor.prototype.move = function(delta) {
+        this.reader.index = 90;
+        this.reader = new Reader(44);
+        return delta;
+      };
+      Cursor.prototype.read = function(delta) {
+        var original = this.reader;
+        this.get().index -= this.move(delta);
+        this.reader.index *= 2;
+        this.reader.index += delta;
+        var n = delta;
+        n -= 1;
+        return String(original.index) + "/" + this.reader.index + "/" + this.calls + "/" + n;
+      };
+      exports.run = function() {
+        return [new Cursor("12").read(4), new Cursor(2).read("3"), new Cursor(undefined).read(2),
+          new Cursor("x").read(3)].join("|");
+      };`,
+  } }], "import { run } from 'arithmetic'; export function main(): string { return run(); }",
+  ['--compile-package', 'arithmetic']);
+});
+
 test('optional compound arithmetic reads the target before the right operand and preserves NaN', async t => {
   await matchesNode(t, [{ arithmetic: {
     'package.json': JSON.stringify({ name: 'arithmetic', main: 'index.js', types: 'index.d.ts' }),
@@ -4918,6 +4948,48 @@ test('listeners sharing a signature can read unnamed arguments in either order',
       };`,
   } }], `import { run } from 'listeners';
     export function trace(): string { return run(false) + ',' + run(true); }`,
+  ['--compile-package', 'listeners']);
+});
+
+test('missing listener.call fails before arguments and present listeners share one receiver', async t => {
+  await matchesNode(t, [{ listeners: {
+    'package.json': JSON.stringify({ name: 'listeners', main: 'index.js', types: 'index.d.ts' }),
+    'index.d.ts': 'export function run(): string;',
+    'index.js': `
+      function Worker() { this.value = 1; this.calls = 0; }
+      Worker.prototype.arg = function() { this.calls++; return 3; };
+      Worker.prototype.run = function(i) {
+        var listeners = [n => n, function(n) { this.value += n; return this.value; }];
+        try { return String(listeners[i].call(this, this.arg())); }
+        catch (e) { return String(e.name) + ":" + e.message; }
+      };
+      exports.run = function() {
+        var w = new Worker();
+        return [w.run(0), w.run(1), w.run(2), String(w.calls), String(w.value)].join("|");
+      };`,
+  } }], "import { run } from 'listeners'; export function main(): string { return run(); }",
+  ['--compile-package', 'listeners']);
+});
+
+test('stored package callbacks take their receiver from each call and preserve argument positions', async t => {
+  await matchesNode(t, [{ listeners: {
+    'package.json': JSON.stringify({ name: 'listeners', main: 'index.js', types: 'index.d.ts' }),
+    'index.d.ts': 'export function run(): string;',
+    'index.js': `
+      function Worker(value) { this.value = value; }
+      function fire(callback, worker, arg) {
+        return callback.call(worker, arg);
+      }
+      exports.run = function() {
+        var a = new Worker(3);
+        var b = new Worker(7);
+        var listener = function(n) {
+          this.value += n;
+          return String(this.value) + ":" + arguments.length;
+        };
+        return [fire(listener, a, 2), fire(listener, b, 1), String(a.value), String(b.value)].join("|");
+      };`,
+  } }], "import { run } from 'listeners'; export function main(): string { return run(); }",
   ['--compile-package', 'listeners']);
 });
 

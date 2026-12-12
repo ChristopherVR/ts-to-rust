@@ -1758,6 +1758,8 @@ pub(crate) enum Expr {
     /// `setTimeout(callback, delay, ...args)`, or with `repeat` `setInterval(callback, delay, ...args)`: the
     /// timer's id.
     SetTimeout {
+        #[serde(default)]
+        refreshable: bool,
         callback: Box<Expr>,
         delay: Box<Expr>,
         #[serde(default)]
