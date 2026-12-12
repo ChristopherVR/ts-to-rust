@@ -21,6 +21,13 @@
 
 **ts-to-rust** compiles a checked TypeScript program into a Rust module you can call from your own crate. The compiler uses the official TypeScript checker. The resulting native code runs without Node.js or a JavaScript engine.
 
+<a href="#quick-start">
+  <picture>
+    <source media="(max-width: 760px)" srcset=".github/example-mobile.png">
+    <img src=".github/example.png" width="100%" alt="The TypeScript fahrenheit function compiles to a public Rust function, with number mapped to f64. Jump to the runnable example.">
+  </picture>
+</a>
+
 The goal is to preserve JavaScript behaviour down to signed zero, UTF-16 strings and the order of async jobs. When the compiler can’t preserve that behaviour, it reports the file, line, column and reason, leaving your last successful build intact.
 
 > [!NOTE]
