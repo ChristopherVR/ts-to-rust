@@ -26723,7 +26723,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
           const local3 = bindLocal(decl.name, { type: type2, mutable: true, reassignable: true }, locals);
           return [{ kind: "declare", name: local3.name, type: type2 }];
         }
-        if (!type2 || isCollection(definedOf(type2) ?? type2) || hasFn(type2) || type2 === "bytes" || type2 === "dataview") {
+        if (!type2 || isCollection(type2) || hasFn(type2) || type2 === "bytes" || type2 === "dataview") {
           fail2(decl, "a local without an initializer must have a supported value type: " + typeName(checked));
         }
         const placeholder2 = decl.exclamationToken && originOf(decl.getSourceFile(), decl.getStart()) && {
@@ -26750,8 +26750,12 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
             value: { kind: "cellnew", value: { kind: "undefined", type: type2 } }
           }];
         }
+        if (definedOf(type2)) {
+          const changes2 = reassigned(decl.name);
+          const local3 = bindLocal(decl.name, { type: type2, mutable: changes2 }, locals);
+          return [{ kind: "let", name: local3.name, type: type2, mutable: changes2, value: { kind: "undefined", type: type2 } }];
+        }
         const local2 = bindLocal(decl.name, { type: type2, mutable: true }, locals);
-        if (definedOf(type2)) return [{ kind: "let", name: local2.name, type: type2, mutable: true, value: { kind: "undefined", type: type2 } }];
         if (mayBeEmpty(checked)) fail2(decl, "a local without an initializer must have a supported value type: " + typeName(checked));
         return [{ kind: "declare", name: local2.name, type: type2 }];
       }

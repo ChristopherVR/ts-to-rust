@@ -9203,7 +9203,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
           const local = bindLocal(decl.name, { type, mutable: true, reassignable: true }, locals);
           return [{ kind: 'declare', name: local.name, type }];
         }
-        if (!type || isCollection(definedOf(type) ?? type) || hasFn(type) || type === 'bytes' || type === 'dataview') {
+        if (!type || isCollection(type) || hasFn(type) || type === 'bytes' || type === 'dataview') {
           fail(decl, 'a local without an initializer must have a supported value type: ' + typeName(checked));
         }
         // `let x!: T` of a number, string or boolean in a lowered JavaScript package: assigned
@@ -9225,8 +9225,12 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
           return [{ kind: 'let', name: local.name, type: `cell<${type}>`, mutable: false,
             value: { kind: 'cellnew', value: { kind: 'undefined', type } } }];
         }
+        if (definedOf(type)) {
+          const changes = reassigned(decl.name);
+          const local = bindLocal(decl.name, { type, mutable: changes }, locals);
+          return [{ kind: 'let', name: local.name, type, mutable: changes, value: { kind: 'undefined', type } }];
+        }
         const local = bindLocal(decl.name, { type, mutable: true }, locals);
-        if (definedOf(type)) return [{ kind: 'let', name: local.name, type, mutable: true, value: { kind: 'undefined', type } }];
         if (mayBeEmpty(checked)) fail(decl, 'a local without an initializer must have a supported value type: ' + typeName(checked));
         return [{ kind: 'declare', name: local.name, type }];
       }

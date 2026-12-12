@@ -34,6 +34,17 @@ export function tup(n: number): string {
   return String(last?.[0]) + ':' + (other ? other[0] + other[1] : 'none') + (more ? more[0] : '');
 }
 export function tuples(): string { return tup(0) + ' ' + tup(3); }
+function optionalList(enabled: boolean): string {
+  let values: number[] | undefined;
+  if (enabled) {
+    values = [1, 2];
+  }
+  return String(values?.[0]);
+}
+export function collections(): string {
+  let untouched: [string, number] | undefined;
+  return optionalList(false) + ':' + optionalList(true) + ':' + String(untouched === undefined);
+}
 
 // Module data that only stores functions does not run them while it is built, so they may
 // use module state.
@@ -49,7 +60,7 @@ export function table(): string {
 `;
 
 test('optional function parameters, optional tuple locals and stored functions in module data', async t => {
-  await compareStrings(t, SOURCE, ['optional', 'moduleValues', 'tuples', 'table']);
+  await compareStrings(t, SOURCE, ['optional', 'moduleValues', 'tuples', 'collections', 'table']);
 });
 
 test('function values called without their required parameters fail closed', async t => {
