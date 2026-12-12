@@ -23,20 +23,7 @@ pub(super) fn lower(
         "parenthesized_expression" => visit(single_child(node)?),
         "identifier" => {
             let name = identifier(node, source)?;
-            let symbol = locals
-                .get(name)
-                .or_else(|| globals.get(name))
-                .ok_or_else(|| located(node, &format!("unknown scalar binding: {name}")))?;
-            if matches!(symbol.shape, Shape::TypeOnly) {
-                return fail(node, "type-only binding is not a scalar value");
-            }
-            let Shape::Value(Some(ty)) = symbol.shape else {
-                return fail(
-                    node,
-                    "function values are outside the scalar compiler boundary",
-                );
-            };
-            Ok((ty, json!({"kind": "variable", "name": symbol.ir_name})))
+            scalar_reference(node, name, locals, globals)
         }
         "unary_expression" => {
             let op = text(field(node, "operator")?, source)?;
@@ -540,7 +527,13 @@ pub(super) fn lower(
                                 arguments.get(index).copied(),
                                 &parameter.name,
                                 source,
-                                visit,
+                                |node| {
+                                    if node.kind() == "shorthand_property_identifier" {
+                                        scalar_reference(node, text(node, source)?, locals, globals)
+                                    } else {
+                                        visit(node)
+                                    }
+                                },
                             );
                         }
                         Some(super::BooleanDefault::Positional(_)) => {
@@ -578,6 +571,28 @@ pub(super) fn lower(
     }
 }
 
+fn scalar_reference(
+    node: Node<'_>,
+    name: &str,
+    locals: &Symbols,
+    globals: &Symbols,
+) -> Result<(Ty, Value)> {
+    let symbol = locals
+        .get(name)
+        .or_else(|| globals.get(name))
+        .ok_or_else(|| located(node, &format!("unknown scalar binding: {name}")))?;
+    if matches!(symbol.shape, Shape::TypeOnly) {
+        return fail(node, "type-only binding is not a scalar value");
+    }
+    let Shape::Value(Some(ty)) = symbol.shape else {
+        return fail(
+            node,
+            "function values are outside the scalar compiler boundary",
+        );
+    };
+    Ok((ty, json!({"kind": "variable", "name": symbol.ir_name})))
+}
+
 fn boolean_option_argument<'a>(
     arg: Option<Node<'a>>,
     name: &str,
@@ -592,22 +607,26 @@ fn boolean_option_argument<'a>(
         return fail(arg, "expected a literal boolean options object");
     }
     let children = children(arg);
-    match children.as_slice() {
-        [] => Ok(absent()),
-        [pair] if pair.kind() == "pair" => {
-            let key = field(*pair, "key")?;
-            if super::checked_name(key, source, "property_identifier")? != name {
-                return fail(key, "expected a matching boolean property");
-            }
-            let value = field(*pair, "value")?;
-            let (ty, value_ir) = visit(value)?;
-            if ty != Ty::Boolean {
-                return fail(value, "option property must be boolean");
-            }
-            Ok(json!({"kind":"some","value":value_ir}))
+    let (key, kind, value) = match children.as_slice() {
+        [] => return Ok(absent()),
+        [pair] if pair.kind() == "pair" => (
+            field(*pair, "key")?,
+            "property_identifier",
+            field(*pair, "value")?,
+        ),
+        [field] if field.kind() == "shorthand_property_identifier" => {
+            (*field, "shorthand_property_identifier", *field)
         }
-        _ => fail(arg, "expected zero or one literal boolean options property"),
+        _ => return fail(arg, "expected zero or one literal boolean options property"),
+    };
+    if super::checked_name(key, source, kind)? != name {
+        return fail(key, "expected a matching boolean property");
     }
+    let (ty, value_ir) = visit(value)?;
+    if ty != Ty::Boolean {
+        return fail(value, "option property must be boolean");
+    }
+    Ok(json!({"kind":"some","value":value_ir}))
 }
 
 fn direct_property<'a>(node: Node<'_>, name: &str, source: &'a str) -> Result<&'a str> {

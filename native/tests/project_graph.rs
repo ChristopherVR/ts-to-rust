@@ -1564,6 +1564,9 @@ fn native_projects_one_defaulted_boolean_object_option() {
                 return choose(n) + choose(n, {}) + choose(n, { flip: false }) +
                     choose(n, { flip: n < 0 });
             }
+            export function shorthand(n: number, flip: boolean): number {
+                return choose(n, { flip });
+            }
         "#,
         ),
     ]);
@@ -1588,6 +1591,8 @@ fn native_projects_one_defaulted_boolean_object_option() {
             assert_eq!(apply(5.0, Some(true)), -5.0);
             assert_eq!(check(-2.0), 4.0);
             assert_eq!(check(2.0), 0.0);
+            assert_eq!(shorthand(5.0, false), 5.0);
+            assert_eq!(shorthand(5.0, true), -5.0);
         }
     "#),
     );
@@ -1608,6 +1613,14 @@ fn native_projects_one_defaulted_boolean_object_option() {
         (
             "export function run({ flip = false }: { flip?: boolean } = {}): boolean { return flip; } export function misuse(): boolean { return run({ flip: 1 }); }",
             "must be boolean",
+        ),
+        (
+            "export function run({ flag = false }: { flag?: boolean } = {}): boolean { return flag; } export function misuse(flag: number): boolean { return run({ flag }); }",
+            "must be boolean",
+        ),
+        (
+            "export function run({ flag = false }: { flag?: boolean } = {}): boolean { return flag; } export function misuse(alias: boolean): boolean { return run({ alias }); }",
+            "matching boolean property",
         ),
         (
             "export function run({ flip = false }: { flip?: boolean } = {}): boolean { return flip; } export function misuse(): boolean { return run({ other: true }); }",
