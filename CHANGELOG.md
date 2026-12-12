@@ -3,6 +3,12 @@
 All notable changes to ts-to-rust are listed here. Each release has a `## X.Y.Z` section; the
 release workflow uses it as the GitHub release notes.
 
+## 0.1.8
+
+- Support private stateless module regex tests in the native compiler (d1fabaf)
+
+Built from main commit d1fabaf4e0eee94a4300853d6efd67f71e2c92be.
+
 ## 0.1.0
 
 The first release on crates.io. ts-to-rust is in early development: it compiles an explicitly
