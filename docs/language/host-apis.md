@@ -154,13 +154,15 @@ export async function read(): Promise<string> {
 }
 ```
 
-- `new Blob(parts?, options?)` accepts strings, Uint8Arrays, DataViews, ArrayBuffers, Buffers and other Blobs. A literal list may combine these forms. Arrays and spreads also work where the compiler can represent the element type.
+- `new Blob(parts?, options?)` accepts strings, numeric typed arrays, DataViews, ArrayBuffers, Buffers and other Blobs. A literal list may combine these forms. Arrays and spreads also work where the compiler can represent the element type.
+- Int8, Uint8, Int16, Uint16, Int32, Uint32, Float16, Float32 and Float64 arrays contribute their visible bytes in the target machine's native byte order. Float16 values occupy two bytes each. Include `esnext.float16` in the TypeScript libraries for `Float16Array`.
+- An inline `subarray(start, end)` or a local `const` window used only as a direct Blob part preserves its element bounds. The constructor sees writes to the underlying array made before the snapshot, including those made by the options expression.
 - A DataView contributes only its visible bytes, starting at its byte offset. The DataView constructor validates its bounds before the following arguments run. The Blob copies the bytes after evaluating those arguments. A local DataView window used only as a direct Blob part permits writes to the backing bytes after its last snapshot, outside loops and closures.
 - Pass options as an object literal. Strings encode as UTF-8 with replacement for lone surrogates. The default `endings: 'transparent'` preserves line endings. `'native'` normalizes LF and CRLF to the platform convention. An invalid endings string throws a catchable TypeError.
 - `size` counts bytes. `type` lowercases printable ASCII and becomes empty for a value containing other characters. `slice(start?, end?, contentType?)` selects bytes, accepts negative offsets from the end and defaults to an empty media type.
 - `text()` decodes UTF-8 with replacement and consumes an initial UTF-8 BOM. `arrayBuffer()` and `bytes()` return promises for independent copies. A direct `await blob.bytes()` gives a mutable copy. Keep a reused promise's result read-only because multiple consumers can observe it.
 
-Blob streams, file-backed sources and typed arrays other than Uint8Array and Buffer are unsupported.
+Blob streams, file-backed sources, BigInt typed arrays and Uint8ClampedArray parts are unsupported.
 
 ## Node.js Buffer
 

@@ -5261,6 +5261,62 @@ test('stored package callbacks take their receiver from each call and preserve a
   ['--compile-package', 'listeners']);
 });
 
+test('literal event methods preserve distinct callback signatures through deferred argument relays', async t => {
+  await matchesNode(t, [{ 'channel-events': {
+    'package.json': JSON.stringify({ name: 'channel-events', main: 'index.js', types: 'index.d.ts' }),
+    'index.d.ts': 'export function run(): Promise<string>;',
+    'index.js': `
+      function delay(callback, args, self) {
+        setImmediate(function() { callback.apply(self || null, args || []); });
+      }
+      function dispatch(listener) { listener(7); }
+      function Channel() { this.prefix = "value"; }
+      Channel.prototype.onAtTag1 = function() { return "other"; };
+      Channel.prototype.on = function(event, fn) {
+        var self = this;
+        if (event === "data") {
+          fn.call(self, self.prefix, 3);
+        } else {
+          dispatch(function() { delay(fn, arguments, self); });
+        }
+        return this;
+      };
+      exports.run = function() {
+        return new Promise(function(resolve) {
+          var channel = new Channel();
+          var log = channel.onAtTag1();
+          channel.on("data", function(name, n) { log += ":" + name + n; })
+            .on("error", function(code) { log += ":error" + code; })
+            .on("trace", function() { log += ":" + arguments.length + ":" + arguments[0]; })
+            .on("end", function() { resolve(log + ":end"); });
+          queueMicrotask(function() { log += ":micro"; });
+        });
+      };`,
+  } }], "import { run } from 'channel-events'; export async function main(): Promise<string> { return await run(); }", ['--compile-package', 'channel-events']);
+});
+
+test('literal event methods keep runtime tests for reassigned and dynamic keys', async t => {
+  await matchesNode(t, [{ channels: {
+    'package.json': JSON.stringify({ name: 'channels', main: 'index.js', types: 'index.d.ts' }),
+    'index.d.ts': 'export function run(event: string): string;',
+    'index.js': `
+      function Channel() {}
+      Channel.prototype.changed = function(event) {
+        event = "error";
+        if (event === "data") return "bad";
+        return event;
+      };
+      Channel.prototype.choose = function(event) {
+        if (event === "data") return "value";
+        return event;
+      };
+      exports.run = function(key) {
+        var c = new Channel();
+        return [c.changed("data"), c.changed("end"), c.choose("data"), c.choose("end"), c.choose(key)].join(":");
+      };`,
+  } }], "import { run } from 'channels'; export function main(): string { return run('unknown'); }", ['--compile-package', 'channels']);
+});
+
 test('deferred listeners forward arguments after the current microtasks', async t => {
   await matchesNode(t, [{ 'deferred-listeners': {
     'package.json': JSON.stringify({ name: 'deferred-listeners', main: 'index.js', types: 'index.d.ts' }),

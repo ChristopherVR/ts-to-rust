@@ -875,7 +875,6 @@ export function createPromiseLowering(ctx) {
     const pending = union?.members.find(promisedOf);
     if (!pending) return;
     if (union.type !== value.type) fail(node, 'narrow a nullable promise union before settling it');
-    const direct = union.members.find(member => member !== pending);
     const result = ctx.valueType(ctx.typeAt(node));
     if (!result || !awaiting && result !== pending) fail(node, 'unsupported promise union fulfillment type');
     const name = ctx.receiverName();
@@ -885,8 +884,11 @@ export function createPromiseLowering(ctx) {
       if (!awaiting) return type === pending ? ir : { kind: 'promiseof', value: ctx.coerce({ type, ir }, promisedOf(result), node) };
       return ctx.coerce({ type: promisedOf(type) ?? type, ir: { kind: 'await', value: ir, fresh: false } }, result, node);
     };
-    return { type: result, ir: { kind: 'bind', name, value: value.ir, then: { kind: 'conditional',
-      test: { kind: 'union', op: 'is', value: input, type: pending }, yes: branch(pending), no: branch(direct) } } };
+    // A saved then getter may include several ordinary alternatives. Await
+    // exactly the selected value and preserve all other handles unchanged.
+    const then = union.members.slice(0, -1).reduceRight((no, type) => ({ kind: 'conditional',
+      test: { kind: 'union', op: 'is', value: input, type }, yes: branch(type), no }), branch(union.members.at(-1)));
+    return { type: result, ir: { kind: 'bind', name, value: value.ir, then } };
   }
 
   function tupleItem(element, locals) {

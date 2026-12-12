@@ -79,7 +79,7 @@ function splitTypes(inner) {
   return parts;
 }
 const CALLABLE_PRIMITIVES = ['f64', 'bool', 'text', 'bigint', 'symbol'];
-const CALLABLE_HANDLES = ['date', 'regexp', 'host<buffer>'];
+const callableHandle = type => ['date', 'regexp', 'host<buffer>'].includes(type) || Boolean(promisedOf(type));
 const unionOf = type => {
   if (!type?.startsWith('union<') || !type.endsWith('>')) return undefined;
   const members = splitTypes(type.slice(6, -1));
@@ -87,7 +87,7 @@ const unionOf = type => {
   if (members.some(member => member.startsWith('func<'))) {
     const extra = members.filter(member => !CALLABLE_PRIMITIVES.includes(member));
     if (members.length < 2 || !extra[0].startsWith('func<')
-        || extra.slice(1).some(type => !/^(class|record)</u.test(type) && !CALLABLE_HANDLES.includes(type))) return;
+        || extra.slice(1).some(type => !/^(class|record)</u.test(type) && !callableHandle(type))) return;
     return members;
   }
   const extra = members.filter(member => !UNION_ORDER.includes(member));
@@ -1636,7 +1636,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
           const collection = held => held === 'dataview' || held === 'typed<view>' ? 'typed<view>' : shareableKind(held);
           const shareable = held => {
             const record = recordOf(held);
-            return classOf(held) || CALLABLE_HANDLES.includes(held) || collection(held)
+            return classOf(held) || callableHandle(held) || collection(held)
               || record && !tupleRecords.has(record) && !unionRecordNames.has(record);
           };
           if (objects.every(shareable)) {
@@ -2880,7 +2880,9 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
   // Whether a function parameter is used as a value: anything but calling it, passing it to a
   // call, or testing it (`if (f)`, `!f`, `typeof f`, `f === g`, `f && ...`). A closure that
   // captures it and is not passed straight to a call uses it as a value too.
-  function parameterEscapes(parameter, implementation) {
+  function parameterEscapes(parameter, implementation, visiting = new Set()) {
+    if (visiting.has(parameter)) return false;
+    visiting.add(parameter);
     if (!ts.isIdentifier(parameter.name) || !implementation.body) return false;
     if (promises.isAsync(implementation) || ts.isConstructorDeclaration(implementation) && parameter.modifiers?.length) return true;
     const symbol = checker.getSymbolAtLocation(parameter.name);
@@ -2914,6 +2916,15 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
         const fallback = ts.isBinaryExpression(parent) && parent.operatorToken.kind === K.BarBarToken && parent.left === use
           && ts.isCallExpression(callee) && stripParens(callee.expression) === parent;
         const called = fallback || (ts.isCallExpression(parent) || ts.isNewExpression(parent)) && (parent.expression === use || parent.arguments?.includes(use));
+        // Forwarding a callback to another parameter can outlive this call.
+        // Follow the declaration without lowering its signature recursively.
+        if (called && parent.arguments?.includes(use)) {
+          const index = parent.arguments.indexOf(use);
+          const target = checker.getResolvedSignature(parent)?.declaration;
+          const next = target?.parameters[index];
+          if (target?.body && next && !next.initializer && !next.dotDotDotToken
+              && parameterEscapes(next, target, visiting)) escapes = true;
+        }
         if (!tested && !called) escapes = true;
       }
       ts.forEachChild(node, scan);
@@ -9432,7 +9443,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       fallback ||= available;
     }
     if (!fallback) fail(node, 'Unsupported Date locale: include an available fallback after the locale choices');
-    const { config, fields } = dateLocaleOptions(node, locals, bindings);
+    const { config, fields, optionalRecord } = dateLocaleOptions(node, locals, bindings);
     if (bindings.length === 1) {
       const format = dateLocale(node, method, requested.map(e => e.text), config);
       return { kind: 'datecall', op, args: [receiver.ir], format };
@@ -9474,9 +9485,17 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       }
       return result;
     }
-    let result = candidates.length ? format(candidates.pop()) : literal('Invalid Date');
+    const selected = candidate => {
+      const supplied = format(candidate);
+      if (!optionalRecord) return supplied;
+      // Only read fields when the object exists. Omitting the entire record
+      // is a single alternative, independent of its individual optional keys.
+      const present = optionalRecord.reads.reduceRight((then, binding) => ({ kind: 'bind', ...binding, then }), supplied);
+      return choose(optionalRecord.absent, format(candidate, {}, fields.length), present);
+    };
+    let result = candidates.length ? selected(candidates.pop()) : literal('Invalid Date');
     for (const candidate of candidates.reverse()) {
-      result = choose(candidate.test, format(candidate), result);
+      result = choose(candidate.test, selected(candidate), result);
     }
     // ICU validates every entry, including those after a match, unless the
     // receiver is invalid, in which case Date skips locale validation entirely.
@@ -9497,8 +9516,50 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     const config = Object.create(null);
     const fields = [];
     const seen = new Set();
+    let optionalRecord;
+    function option(key, value, type, arg, optionalProperty = false) {
+      const parts = type.isUnion() ? type.types : [type];
+      const optional = optionalProperty || parts.some(t => t.flags & ts.TypeFlags.Undefined);
+      const present = parts.filter(t => !(t.flags & ts.TypeFlags.Undefined));
+      const expected = key === 'hour12' ? 'bool' : key === 'fractionalSecondDigits' ? 'f64' : 'text';
+      const invalid = () => fail(value, 'Date locale options require literal values or finite choices of the expected type');
+      const choices = present.map(t => {
+        if (expected === 'bool' && t.flags & ts.TypeFlags.BooleanLiteral) return t.intrinsicName === 'true';
+        if (expected === 'f64' && t.isNumberLiteral() || expected === 'text' && t.isStringLiteral()) return t.value;
+        invalid();
+      });
+      // The first value is the default branch. Check optional absence
+      // on the outside, before any read of the contained value.
+      if (expected === 'bool') choices.sort();
+      if (optional) choices.push(undefined);
+      if (arg.type !== (optional ? optionalOf(expected) : expected) || !present.length) invalid();
+      const name = '__tsr_locale_option' + chainCount++;
+      (optionalRecord?.reads ?? bindings).push({ name, value: arg.ir });
+      fields.push({ key, choices, name, optional });
+    }
     if (object && !(ts.isIdentifier(object) && isUndefined(object))) {
-      if (!ts.isObjectLiteralExpression(object)) fail(options, 'Date locale options must be an object literal');
+      if (!ts.isObjectLiteralExpression(object)) {
+        // Evaluate the receiver and locale expressions before obtaining the
+        // options object. All property reads see this one record, including
+        // when a call returned it or an earlier argument changed its fields.
+        const source = expression(object, locals);
+        const inner = definedOf(source.type);
+        const members = recordFields(inner ?? source.type);
+        if (!members || tupleOf(inner ?? source.type)) fail(options, 'Date locale options must be an object literal or a record');
+        const type = checker.getNonNullableType(checker.getTypeAtLocation(object));
+        const name = '__tsr_date_options' + chainCount++;
+        bindings.push({ name, value: source.ir });
+        const record = { kind: 'variable', name };
+        const input = inner ? { kind: 'unwrap', value: record } : record;
+        if (inner) optionalRecord = { absent: { kind: 'isundefined', value: record, negate: false }, reads: [] };
+        for (const field of members) {
+          const property = type.getProperty(field.name);
+          if (!property || !keys.includes(field.name)) fail(options, 'Unsupported Date locale option: ' + field.name);
+          const arg = { type: field.type, ir: recordRead(field, input) };
+          option(field.name, options, checker.getTypeOfSymbol(property), arg, Boolean(property.flags & ts.SymbolFlags.Optional));
+        }
+        return { config, fields, optionalRecord };
+      }
       for (const property of object.properties) {
         const shorthand = ts.isShorthandPropertyAssignment(property);
         const key = (ts.isPropertyAssignment(property) || shorthand) && property.name.text;
@@ -9513,30 +9574,11 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
         } else if (key !== 'hour12' && key !== 'fractionalSecondDigits' && ts.isStringLiteralLike(value)) {
           config[key] = value.text;
         } else {
-          const type = checker.getTypeAtLocation(value);
-          const parts = type.isUnion() ? type.types : [type];
-          const optional = parts.some(t => t.flags & ts.TypeFlags.Undefined);
-          const present = parts.filter(t => !(t.flags & ts.TypeFlags.Undefined));
-          const expected = key === 'hour12' ? 'bool' : key === 'fractionalSecondDigits' ? 'f64' : 'text';
-          const invalid = () => fail(value, 'Date locale options require literal values or finite choices of the expected type');
-          const choices = present.map(t => {
-            if (expected === 'bool' && t.flags & ts.TypeFlags.BooleanLiteral) return t.intrinsicName === 'true';
-            if (expected === 'f64' && t.isNumberLiteral() || expected === 'text' && t.isStringLiteral()) return t.value;
-            invalid();
-          });
-          // The first value is the default branch. Check optional absence
-          // on the outside, before any read of the contained value.
-          if (expected === 'bool') choices.sort();
-          if (optional) choices.push(undefined);
           // A shorthand name is the property symbol, while its value comes
           // from the enclosing scope. Keep ordinary cell and optional reads.
           const local = shorthand && locals.get(checker.getShorthandAssignmentValueSymbol(property));
           const scope = local ? new Map(locals).set(checker.getSymbolAtLocation(value), local) : locals;
-          const arg = expression(value, scope);
-          if (arg.type !== (optional ? optionalOf(expected) : expected) || !present.length) invalid();
-          const name = '__tsr_locale_option' + chainCount++;
-          bindings.push({ name, value: arg.ir });
-          fields.push({ key, choices, name, optional });
+          option(key, value, checker.getTypeAtLocation(value), expression(value, scope));
         }
       }
     }
@@ -11243,7 +11285,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       value: { kind: 'typedwindow', name: array.name, args: args.map(arg => arg.ir) } }];
   }
 
-  // A DataView used exclusively as a direct Blob part is no longer borrowed
+  // A window used exclusively as a direct Blob part is no longer borrowed
   // once the last constructor has copied its bytes. A later write cannot reach
   // those snapshots. Keep the conservative guard for repeated and escaping uses.
   function blobSnapshotEnd(decl) {
@@ -11884,6 +11926,20 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
         const written = pushedArrays.has(checker.getSymbolAtLocation(decl.name));
         const binding = bindLocal(decl.name, { type: 'typed<view>', mutable: written }, locals);
         return [{ kind: 'let', name: binding.name, type: 'typed<view>', mutable: written, value: { kind: 'bufferview', input: buffer.ir } }];
+      }
+      if (!mutable && ts.isCallExpression(initializer) && ts.isPropertyAccessExpression(initializer.expression)
+          && initializer.expression.name.text === 'subarray' && Number.isFinite(blobSnapshotEnd(decl))) {
+        const statements = [];
+        const part = host.blobWindow(initializer, locals, value => {
+          const name = '__tsr_blob_bound' + chainCount++;
+          locals.set(Symbol(name), { name, type: value.type, mutable: false });
+          statements.push({ kind: 'let', name, type: value.type, value: value.ir, mutable: false });
+          return { kind: 'variable', name };
+        });
+        if (part) {
+          bindLocal(decl.name, { type: part.type, mutable: false, blobWindow: part }, locals);
+          return statements;
+        }
       }
       const window = typedWindow(decl, locals);
       if (window) return window;
@@ -15357,6 +15413,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       member = unshared(member);
       if (name === 'Date') return member === 'date';
       if (name === 'DataView') return member === 'typed<view>' || member === 'dataview';
+      if (name === 'Promise') return promisedOf(member);
       if (name === 'RegExp') return member === 'regexp';
       if (name === 'Map') return mapOf(member);
       if (name === 'Set') return setOf(member);
@@ -15425,7 +15482,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       }) };
     }
     if (host.isBlobConstructor(right)) return builtinInstanceTest(node.left, 'Blob', locals);
-    if (ts.isIdentifier(right) && (['Date', 'RegExp', 'Map', 'Set', 'Array', 'ArrayBuffer', 'DataView'].includes(right.text)
+    if (ts.isIdentifier(right) && (['Date', 'RegExp', 'Map', 'Set', 'Array', 'ArrayBuffer', 'DataView', 'Promise'].includes(right.text)
         || TYPED_ARRAYS.has(right.text)) && builtin(right)) return builtinInstanceTest(node.left, right.text, locals);
     let info = (ts.isIdentifier(right) || ts.isPropertyAccessExpression(right)) && classBySymbol.get(targetSymbol(right));
     if (!info && ts.isIdentifier(right) && right.text === 'Error' && builtin(right) && errorRoot) info = errorRoot;

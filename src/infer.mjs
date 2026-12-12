@@ -142,7 +142,7 @@ export function arrayPrototypeCall(node, alias) {
 const isFunctionNode = node => ts.isFunctionExpression(node) || ts.isFunctionDeclaration(node) || ts.isArrowFunction(node)
   || ts.isMethodDeclaration(node) || ts.isGetAccessorDeclaration(node) || ts.isSetAccessorDeclaration(node);
 
-export function inferTypes(model, { seeds, imported, recordClasses = new Map(), assignedVars = new Set(), neverReturning = new Set() } = {}) {
+export function inferTypes(model, { seeds, imported, recordClasses = new Map(), assignedVars = new Set(), neverReturning = new Set(), taggedMethods } = {}) {
   const { checker, classes } = model;
   const owners = ownersOf(model);
   const classByOrder = new Map([...classes.values()].map(info => [info.order, info]));
@@ -363,6 +363,13 @@ export function inferTypes(model, { seeds, imported, recordClasses = new Map(), 
   // Passing arguments to a helper that only reads length, fixed positions or
   // applies it cannot expose its identity, prototype or parameter aliasing.
   const argumentLists = new WeakMap();
+  function readsArguments(fn) {
+    function visit(node) {
+      if (ts.isIdentifier(node) && node.text === 'arguments') return true;
+      if (node === fn || !isFunctionNode(node) || ts.isArrowFunction(node)) return ts.forEachChild(node, visit);
+    }
+    return !!visit(fn);
+  }
   function listSource(node) {
     node = strip(node);
     if (ts.isBinaryExpression(node) && node.operatorToken.kind === K.BarBarToken
@@ -687,7 +694,7 @@ export function inferTypes(model, { seeds, imported, recordClasses = new Map(), 
     const relay = methodRelay(fn, call, argumentFacts);
     const variant = relay ? 'method:' + relay.key + ':' + kinds.join(',')
       : defaultsHelper(fn) ? 'defaults:' + nodeId(call) + sfx(call, context)
-      : kinds.join(',') + (privatePositions.length ? ':arguments:' + nodeId(call) : '');
+      : kinds.join(',') + (privatePositions.length ? ':arguments:' + nodeId(call) + sfx(call, context) : '');
     const key = nodeId(fn) + '(' + variant + ')' + (receiver ? `this=${receiverKind}` : '');
     if (!variantIds.has(key)) {
       const suffix = '@' + variantIds.size;
@@ -1120,7 +1127,8 @@ export function inferTypes(model, { seeds, imported, recordClasses = new Map(), 
 
   // Overloads selected by arguments.length need separate return and
   // parameter slots, even when the receiver is shared between calls.
-  const methodCopies = new Map();
+  const methodCopies = new Map(taggedMethods);
+  const unsplittable = new Set();
   const methodCalls = new Map();
   const consumerMethods = new Map();
   function countRead(node, fn) {
@@ -1133,7 +1141,11 @@ export function inferTypes(model, { seeds, imported, recordClasses = new Map(), 
   function methodSuffix(fn, node, context) {
     const copies = methodCopies.get(fn);
     if (!copies) return '';
-    const copy = copies.get(node.arguments.length);
+    const first = node.arguments[0] && strip(node.arguments[0]);
+    const byTag = taggedMethods?.has(fn);
+    if (byTag && (!first || !ts.isStringLiteralLike(first) || node.arguments.length !== fn.parameters.length
+        || !copies.has(first.text))) jsFail(node, 'a specialized method requires a known literal first argument');
+    const copy = copies.get(byTag ? first.text : node.arguments.length);
     if (!copy || node.arguments.some(ts.isSpreadElement)) jsFail(node, 'no matching method arity');
     const id = nodeId(node) + sfx(node, context);
     if (methodCalls.has(id) && methodCalls.get(id) !== copy.key) jsFail(node, 'ambiguous overloaded method call');
@@ -1259,6 +1271,7 @@ export function inferTypes(model, { seeds, imported, recordClasses = new Map(), 
     };
     // A shorter signature supplies undefined for trailing parameters.
     const seedOverloads = (signatures, fn, info, constructor = false) => {
+      unsplittable.add(fn);
       for (const signature of signatures) {
         seedSignature(signature, fn, info);
         for (const parameter of fn.parameters.slice(signature.getParameters().length)) add(paramSlot(parameter), ['undefined']);
@@ -4050,6 +4063,10 @@ export function inferTypes(model, { seeds, imported, recordClasses = new Map(), 
         return { value: info.constant.value };
       }
     }
+    if (context?.spec?.tag !== undefined && ts.isBinaryExpression(node) && node.operatorToken.kind === K.EqualsEqualsEqualsToken
+        && ts.isStringLiteral(node.right) && isSymbolAt(node.left, checker.getSymbolAtLocation(context.spec.fn.parameters[0].name))) {
+      return { value: context.spec.tag === node.right.text };
+    }
     if (context?.spec?.count !== undefined) {
       if (countRead(node, context.spec.fn)) return { value: context.spec.count };
       if (ts.isBinaryExpression(node) && (countRead(strip(node.left), context.spec.fn) || countRead(strip(node.right), context.spec.fn))) {
@@ -4310,6 +4327,7 @@ export function inferTypes(model, { seeds, imported, recordClasses = new Map(), 
       matched = true;
       const member = model.findMember(info, key);
       if (member?.kind === 'method') {
+        unsplittable.add(member.fn);
         result.push('method:' + nodeId(member.fn));
         continue;
       }
@@ -4485,11 +4503,24 @@ export function inferTypes(model, { seeds, imported, recordClasses = new Map(), 
         const targets = typeOf(callee.expression, context);
         const held = functionsOf(targets);
         if (positions && values.length === 1 && held.length && held.length === targets.length
-            && held.every(({ node: fn }) => !usesThis(fn) && fn.parameters.length === positions.length
+            && held.every(({ node: fn }) => !usesThis(fn) && fn.parameters.length === held[0].node.parameters.length
+              && fn.parameters.length <= positions.length
               && fn.parameters.every(p => !p.dotDotDotToken))) {
-          tupleApplications.set(id, { source, width: positions.length });
+          const declared = held[0].node.parameters.length;
+          // Unnamed arguments and arguments.length still see the full list.
+          // Only omit a trailing position if no callback can observe it.
+          const observes = held.some(({ node: fn, s }) => readsArguments(fn) || callbackGroup(fn, s).reads);
+          tupleApplications.set(id, { source, width: observes ? positions.length : declared });
           return held.flatMap(({ node: fn, s }) => {
-            positions.forEach((position, i) => add(paramSlot(fn.parameters[i], s), read(position)));
+            const group = callbackGroup(fn, s);
+            if (!group.counts.has(positions.length)) {
+              group.counts.add(positions.length);
+              changed = true;
+            }
+            positions.forEach((position, i) => {
+              add(callbackPosition(fn, s, i), read(position));
+              if (i < declared) add(paramSlot(fn.parameters[i], s), read(position));
+            });
             return read(returnSlot(fn, s));
           });
         }
@@ -4781,6 +4812,14 @@ export function inferTypes(model, { seeds, imported, recordClasses = new Map(), 
           if (group.receiver === undefined && group.needsReceiver) {
             group.receiver = receiverSlot(first.node, first.s);
             changed = true;
+          }
+          const self = strip(node.arguments[0]);
+          const binding = ts.isIdentifier(self) && checker.getSymbolAtLocation(self)?.valueDeclaration;
+          if (group.receiver === undefined && receiver.every(f => f.startsWith('fn:'))
+              && ts.isIdentifier(callee.expression) && (self.kind === K.ThisKeyword || self.kind === K.NullKeyword
+                || binding && (ts.isParameter(binding) || ts.isVariableDeclaration(binding) && binding.end <= self.pos))) {
+            typeOf(self, context);
+            callbackCalls.set(nodeId(node) + sfx(node, context), { missing: [], ignoresReceiver: true });
           }
           if (group.receiver !== undefined) {
             add(group.receiver, typeOf(node.arguments[0], context));
@@ -5486,7 +5525,7 @@ export function inferTypes(model, { seeds, imported, recordClasses = new Map(), 
       if (literals.length && recordAsClass(root, target, literals)) for (const node of literals) converted.set(node, target);
     }
   }
-  if (converted.size > recordClasses.size) return inferTypes(model, { seeds, imported, recordClasses: converted, assignedVars, neverReturning });
+  if (converted.size > recordClasses.size) return inferTypes(model, { seeds, imported, recordClasses: converted, assignedVars, neverReturning, taggedMethods });
 
   // ---- Hoisted vars assigned before every read ----
   // A `var` read outside the block that declares it (`tagStart`, assigned at the top of a
@@ -5519,14 +5558,66 @@ export function inferTypes(model, { seeds, imported, recordClasses = new Map(), 
   for (const [symbol, outside] of outsideBlock) {
     if (outside && !proved.has(symbol) && provesAssigned(symbol)) proved.add(symbol);
   }
-  if (proved.size > assignedVars.size) return inferTypes(model, { seeds, imported, recordClasses, assignedVars: proved, neverReturning });
+  if (proved.size > assignedVars.size) return inferTypes(model, { seeds, imported, recordClasses, assignedVars: proved, neverReturning, taggedMethods });
   // Calls proved never to return: known from the start of a fresh run, so that narrowing past
   // them holds in every pass (facts that entered before the proof would stay).
   const never = new Set(neverReturning);
   for (const { call } of callTargets.values()) {
     if (neverReturns(call)) never.add(call);
   }
-  if (never.size > neverReturning.size) return inferTypes(model, { seeds, imported, recordClasses, assignedVars, neverReturning: never });
+  if (never.size > neverReturning.size) return inferTypes(model, { seeds, imported, recordClasses, assignedVars, neverReturning: never, taggedMethods });
+  // Separate private methods selected by a literal argument. Discover all
+  // receivers first: a call shared by two classes cannot be renamed for
+  // just one of them. Start with fresh slots so each copy sees only its
+  // own callback signatures, including inside deferred listener closures.
+  if (!taggedMethods) {
+    const sites = new Map();
+    for (const { call, fns, complete } of callTargets.values()) {
+      for (const fn of fns) {
+        if (!owners.has(fn) || unsplittable.has(fn)) continue;
+        const target = strip(call.expression);
+        const first = call.arguments.length && strip(call.arguments[0]);
+        if (!complete || fns.size !== 1 || !ts.isPropertyAccessExpression(target)
+            || !first || !ts.isStringLiteralLike(first) || call.arguments.length !== fn.parameters.length
+            || call.arguments.some(ts.isSpreadElement)) {
+          unsplittable.add(fn);
+          continue;
+        }
+        if (!sites.has(fn)) sites.set(fn, new Set());
+        sites.get(fn).add(first.text);
+      }
+    }
+    const tagged = new Map();
+    for (const [fn, tags] of sites) {
+      if (tags.size < 2 || unsplittable.has(fn) || methodCopies.has(fn) || owners.get(fn).length !== 1
+          || !ts.isFunctionExpression(fn) || fn.parameters.some(p => !ts.isIdentifier(p.name) || p.dotDotDotToken || p.initializer)
+          || readsArguments(fn)) continue;
+      const info = ownerOf(fn);
+      if (info.base || subclassesOf(info).length || programCallable(info.symbol)) continue;
+      const key = [...info.members].find(([, member]) => member.fn === fn)?.[0];
+      if (!key) continue;
+      const symbol = checker.getSymbolAtLocation(fn.parameters[0].name);
+      const compares = node => ts.isIfStatement(node) && ts.isBinaryExpression(node.expression)
+        && node.expression.operatorToken.kind === K.EqualsEqualsEqualsToken
+        && isSymbolAt(node.expression.left, symbol) && ts.isStringLiteral(node.expression.right)
+        && tags.has(node.expression.right.text);
+      const changesTag = node => isSymbolAt(node, symbol) && (writes(node) || ts.isAssignmentTarget(node)
+        || ts.isVariableDeclaration(node.parent) && node.parent.name === node) || ts.forEachChild(node, changesTag);
+      if (!symbol || !fn.body.statements.some(compares) || changesTag(fn.body)) continue;
+      const copies = new Map();
+      for (const tag of tags) {
+        const index = copies.size;
+        let name = key;
+        if (index) {
+          name += 'AtTag' + index;
+          while (info.members.has(name) || info.statics.has(name) || own.get(info).has(name)) name += 'X';
+        }
+        copies.set(tag, { key: name, count: fn.parameters.length, suffix: '@tag' + index, tag, index });
+      }
+      tagged.set(fn, copies);
+    }
+    if (tagged.size) return inferTypes(model, { seeds, imported, recordClasses, assignedVars, neverReturning, taggedMethods: tagged });
+  }
   function factsAt(node) {
     const id = String(nodeId(node));
     const lists = [...readFacts].filter(([key]) => key === id || key.startsWith(id + '@')).map(([, facts]) => facts);
@@ -6682,17 +6773,13 @@ export function inferTypes(model, { seeds, imported, recordClasses = new Map(), 
     valueCallArity: (call, s = '') => {
       const refs = valueCalls.get(nodeId(call) + s);
       if (!refs?.size) return undefined;
-      let readsArguments = false;
       const list = [];
       for (const [key, { node: fn }] of refs) {
         if (callbackGroups.get(key)?.reads) return undefined;
+        if (readsArguments(fn)) return undefined;
         list.push(fn);
-        (function visit(node) {
-          if (ts.isIdentifier(node) && node.text === 'arguments') readsArguments = true;
-          if (node === fn || !isFunctionNode(node) || ts.isArrowFunction(node)) ts.forEachChild(node, visit);
-        })(fn);
       }
-      return readsArguments || list.some(fn => fn.parameters.some(parameter => parameter.dotDotDotToken)) ? undefined
+      return list.some(fn => fn.parameters.some(parameter => parameter.dotDotDotToken)) ? undefined
         : Math.max(...list.map(fn => fn.parameters.length));
     },
     // The class `x.key === value` (`==` unless strict) implies `x` is an instance of (see

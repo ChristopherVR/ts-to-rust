@@ -1050,6 +1050,38 @@ export function createHost(ctx) {
   }
 
   let concatCount = 0;
+  // Snapshot the receiver and bounds of a numeric subarray at creation. The
+  // actual slice is copied when the Blob consumes the part, after the options.
+  function blobWindow(node, locals, hold) {
+    node = strip(node);
+    if (ts.isIdentifier(node)) return locals.get(checker.getSymbolAtLocation(node))?.blobWindow;
+    if (!ts.isCallExpression(node) || node.questionDotToken || !ts.isPropertyAccessExpression(node.expression)
+        || node.expression.questionDotToken || node.expression.name.text !== 'subarray') return undefined;
+    const source = strip(node.expression.expression);
+    const symbol = checker.getTypeAtLocation(source).getSymbol();
+    if (!symbol || !libraryDeclared(symbol) || !/^(?:Int(?:8|16|32)|Uint(?:16|32)|Float(?:16|32|64))Array$/u.test(symbol.name)) {
+      return undefined;
+    }
+    if (node.arguments.length > 2 || node.arguments.some(ts.isSpreadElement)) fail(node, 'subarray takes up to two bounds');
+    let input = blobWindow(source, locals, hold);
+    if (!input) {
+      if (ts.isIdentifier(source) && locals.get(checker.getSymbolAtLocation(source))?.reassignable) {
+        fail(source, 'a Blob subarray needs a stable typed array binding');
+      }
+      const value = ctx.expression(source, locals);
+      input = ctx.consumeShared({ type: value.type, ir: value.ir.kind === 'variable' ? value.ir : hold(value) });
+    }
+    const bounds = node.arguments.map(arg => {
+      if (ctx.isUndefined(strip(arg))) return undefined;
+      const value = ctx.expression(strip(arg), locals);
+      if (value.type !== 'f64') fail(arg, 'a Blob subarray bound must be a number');
+      return hold(value);
+    });
+    const ir = { kind: 'arrayslice', input: input.ir, start: bounds[0] ?? bits(0) };
+    if (bounds[1]) ir.end = bounds[1];
+    return { type: input.type, ir };
+  }
+
   // Buffer.concat and new Blob both take the snapshot after all arguments run.
   function binaryParts(args, locals, options) {
     const buffer = options ? 'host<blob>' : 'host<buffer>';
@@ -1088,11 +1120,12 @@ export function createHost(ctx) {
       const members = ctx.unionOf(item.type);
       if (options) {
         if (item.type === 'text') return host('blob.fromText', [item.ir, native], buffer).ir;
+        if (/^typed<[iuf]\d+>$/u.test(item.type)) return host('blob.fromTyped', [item.ir], buffer).ir;
         if (item.type === 'dataview' || item.type === 'typed<view>') {
           return host('blob.fromView', [ctx.coerce(item, 'dataview', node)], buffer).ir;
         }
         if (item.type === 'host<buffer>') return host('blob.fromBytes', [copyBuffer(item).ir], buffer).ir;
-        if (!members) fail(node, 'Blob parts must be strings, byte arrays, DataViews, ArrayBuffers, Buffers or Blobs');
+        if (!members) fail(node, 'Blob parts must be strings, numeric typed arrays, DataViews, ArrayBuffers, Buffers or Blobs');
         const variants = members.map(type => part({ type, ir: { kind: 'union', op: 'get', type, value: item.ir } }, node));
         return variants.reduceRight((no, yes, index) => ({ kind: 'conditional', yes, no,
           test: { kind: 'union', op: 'is', type: members[index], value: item.ir } }));
@@ -1139,8 +1172,12 @@ export function createHost(ctx) {
           items = [];
           parts.push({ kind: 'arrayliteral', type: buffers, items });
         }
-        const value = ctx.expression(strip(item), locals);
-        items.push(part({ type: value.type, ir: capture(value.ir) }, item));
+        const window = options && blobWindow(item, locals, value => bind(value.ir));
+        if (window) items.push(part(window, item));
+        else {
+          const value = ctx.expression(strip(item), locals);
+          items.push(part({ type: value.type, ir: capture(value.ir) }, item));
+        }
       }
       values = parts.length === 1 ? parts[0] : parts.length ? { kind: 'arrayconcat', type: buffers, parts }
         : { kind: 'arrayliteral', type: buffers, items: [] };
@@ -1632,5 +1669,5 @@ export function createHost(ctx) {
       || isDefaultLibrary(decl.getSourceFile()));
   };
 
-  return { assignment, bufferBacking, isBlobConstructor: node => globalName(node) === 'Blob', moduleBinding, isGlobal, isGlobalFunction, domException, isSignalReason, signalReason, optionalCall, typeofPath, memberTypeof, truthy, valueType, expression, update, statement, randomFillTarget, literalEncoding, decodeSingleByte, copyBuffer, bufferText };
+  return { assignment, blobWindow, bufferBacking, isBlobConstructor: node => globalName(node) === 'Blob', moduleBinding, isGlobal, isGlobalFunction, domException, isSignalReason, signalReason, optionalCall, typeofPath, memberTypeof, truthy, valueType, expression, update, statement, randomFillTarget, literalEncoding, decodeSingleByte, copyBuffer, bufferText };
 }

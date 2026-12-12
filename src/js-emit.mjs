@@ -1615,7 +1615,7 @@ ${fields.map(field => `  ${field.key}: ${field.type} = undefined;\n`).join('')}}
     }
   }
   function helperName(method, copy) {
-    return copy ? method.name + 'AtArity' + copy.count : method.name;
+    return copy ? method.name + (copy.tag === undefined ? 'AtArity' + copy.count : 'AtTag' + copy.index) : method.name;
   }
   function emitMethod(key, fn, out, classRef, typed, prefix) {
     forEachMethod(fn, copy => emitMethodBody(copy?.key ?? key, fn, out, classRef, typed, prefix));
@@ -3648,6 +3648,14 @@ ${checks}  list[index] = ${convert ? 'Number(value)' : 'value'};
       const listener = ts.isCallExpression(node) && types.callsWithReceiver(node, env.s, classRef);
       if (listener) {
         const callee = strip(node.expression);
+        if (listener.ignoresReceiver) {
+          const [receiver, next] = node.arguments;
+          edits.push({ pos: callee.expression.end, end: callee.end, text: '' });
+          edits.push({ pos: receiver.getStart(source), end: next ? next.getStart(source) : receiver.end, text: '' });
+          visit(callee.expression);
+          for (const argument of node.arguments.slice(1)) visit(argument);
+          return;
+        }
         if (listener.signature) {
           const helper = listenerHelper(node, typed(listener.signature, node, 'listener'), listener.missing);
           const pos = callee.expression.getStart(source);

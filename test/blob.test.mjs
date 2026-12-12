@@ -11,7 +11,7 @@ test('global and node:buffer Blob declarations work without the DOM library', as
     import { Blob as NodeBlob } from 'node:buffer';
     export async function run(): Promise<string> {
       const data = new Uint8Array([65]);
-      const first: Blob = new Blob([new DataView(data.buffer), 'B']);
+      const first: Blob = new Blob([new DataView(data.buffer), new Int8Array([66])]);
       const next: NodeBlob = new NodeBlob([first, 'C'], { type: 'Text/Plain' });
       const bytes = await next.bytes();
       const raw = await next.arrayBuffer();
@@ -23,6 +23,51 @@ test('global and node:buffer Blob declarations work without the DOM library', as
   const blob = new Blob([new Uint8Array([65]), 'B', 'C'], { type: 'Text/Plain' });
   assert.equal(output.trim(), 'run: ' + [blob.type, blob.size, (await blob.bytes())[0],
     (await blob.arrayBuffer()).byteLength, await blob.slice(1).text()].join('/'));
+});
+
+test('Blob snapshots native-endian typed array bytes including binary16, signed zero and subnormal values', async t => {
+  await matchesNode(t, `/// <reference lib="esnext.float16" />
+    export async function run(): Promise<string> {
+      const ints = new Blob([
+        new Int8Array([-128, -1, 127]),
+        new Uint16Array([0x1234, 65535]),
+        new Int16Array([-32768, -2, 32767]),
+        new Uint32Array([0xfedcba98, 0x12345678]),
+        new Int32Array([-2147483648, -10, 2147483647])
+      ]);
+      const floats = new Blob([
+        new Float16Array([1.125, -0, 65504, 2 ** -24, -Infinity, NaN]),
+        new Float32Array([1.25, -0, 2 ** -149, Infinity, NaN]),
+        new Float64Array([-3.125, -0, 5e-324, Infinity, NaN])
+      ]);
+      return [String(ints.size), (await ints.bytes()).join(','), String(floats.size),
+        (await floats.bytes()).join(',')].join('/');
+    }
+  `);
+});
+
+test('Blob captures typed subarray bounds once and reads the visible window after options', async t => {
+  await matchesNode(t, `
+    class Trace {
+      log = '';
+      bound(n: number): number { this.log += String(n); return n; }
+    }
+    function change(data: Int16Array<ArrayBuffer>): string {
+      data[2] = -258;
+      return 'X/T';
+    }
+    export async function run(): Promise<string> {
+      const trace = new Trace();
+      const data = new Int16Array([0, 0x1234, 2, 3, 4]);
+      const part = data.subarray(trace.bound(1), trace.bound(-1));
+      const first = new Blob([part]);
+      data[1] = -100;
+      const second = new Blob([part, data.subarray(trace.bound(2), 4).subarray(-1),
+        data.subarray(4, 2), new Float32Array([1, 2, 3]).subarray(1, 2)], { type: change(data) });
+      data[2] = 0;
+      return [trace.log, (await first.bytes()).join(','), (await second.bytes()).join(','), second.type].join('/');
+    }
+  `);
 });
 
 test('Blob snapshots the visible bytes of owned, borrowed and inline DataView parts', async t => {

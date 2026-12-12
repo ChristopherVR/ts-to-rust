@@ -1706,6 +1706,29 @@ export async function run(): Promise<string> {
 `, ['run']);
 });
 
+test('forwarded callbacks survive recursive calls and delayed storage', async t => {
+  await compare(t, LOG + `
+class Sink {
+  save(callback: (n: number) => void) {
+    queueMicrotask(() => callback(7));
+  }
+}
+function forward(depth: number, callback: (n: number) => void) {
+  if (depth > 0) forward(depth - 1, callback);
+  else new Sink().save(callback);
+}
+function dispatch(callback: (n: number) => void) { forward(2, callback); }
+export async function trace(): Promise<string> {
+  const log = new Log();
+  dispatch(n => log.put('first' + n));
+  dispatch(n => log.put('second' + n));
+  log.put('sync');
+  await 0;
+  return log.text;
+}
+`, ['trace']);
+});
+
 test('stored then handlers forward union callbacks and delayed rejection without extra jobs', async t => {
   await compare(t, LOG + `
 type First = (ok: (value: number | boolean) => void, fail: (s: string) => void) => void;
@@ -1852,6 +1875,114 @@ export async function run(): Promise<string> {
 `, ['run']);
 });
 
+test('mixed then getters retain a non-callable Promise without adopting it or adding jobs', async t => {
+  await compare(t, LOG + `
+type Handler = (ok: (n: number) => void) => void;
+type Choice = Handler | number[] | Promise<number>;
+class Source {
+  mode = 0;
+  constructor(public pending: Promise<number>, public log: Log) {}
+  get then(): Choice {
+    this.log.put('get' + this.mode);
+    if (this.mode === 1) return [4];
+    if (this.mode === 2) return ok => { this.log.put('invoke'); ok(8); };
+    return this.pending;
+  }
+}
+class Slot { constructor(public value: Choice) {} }
+async function pending(log: Log): Promise<number> {
+  await 0;
+  await 0;
+  log.put('resolve');
+  return 12;
+}
+export async function trace(): Promise<string> {
+  const log = new Log();
+  const deferred = pending(log);
+  const source = new Source(deferred, log);
+  const saved = source.then;
+  const slot = new Slot(saved);
+  log.put('alias' + (slot.value === source.then));
+  log.put('same' + (source.pending === saved));
+  log.put(typeof source.then);
+  const plain = Promise.resolve<Source | number>(source);
+  plain.then(v => log.put('plain' + (v === source)));
+  source.pending = Promise.resolve(15);
+  log.put('replaced' + (slot.value !== source.then));
+  source.mode = 1;
+  slot.value = source.then;
+  log.put('array' + Array.isArray(slot.value));
+  log.put('direct' + Array.isArray(source.then));
+  source.mode = 2;
+  const task = Promise.resolve<Source | number>(source);
+  if (saved instanceof Promise) {
+    log.put('pending' + (saved === deferred));
+    log.put('resolveAlias' + (Promise.resolve(saved) === deferred));
+    saved.then(n => log.put('later' + n));
+  }
+  queueMicrotask(() => log.put('tick'));
+  await 0;
+  log.put('resume');
+  if (saved instanceof Promise) log.put('await' + await saved);
+  const n = await task;
+  if (typeof n === 'number') log.put('number' + n);
+  return log.text;
+}
+export async function failure(): Promise<string> {
+  const log = new Log();
+  const failed = Promise.reject<number>('rejected');
+  const source = new Source(failed, log);
+  const saved = source.then;
+  const plain = Promise.resolve<Source | number>(source);
+  queueMicrotask(() => log.put('tick'));
+  if (saved instanceof Promise) {
+    try { await saved; } catch (e) { log.put('caught ' + String(e)); }
+  }
+  log.put('plain' + ((await plain) === source));
+  return log.text;
+}
+`, ['trace', 'failure']);
+});
+
+test('awaiting a non-callable Promise alternative selects the saved value once', async t => {
+  await compare(t, LOG + `
+type Choice = ((ok: (n: number) => void) => void) | number | { id: number } | Promise<number>;
+class Source {
+  mode = 0;
+  constructor(public log: Log) {}
+  get then(): Choice {
+    this.log.put('get' + this.mode);
+    if (this.mode === 1) return 2;
+    if (this.mode === 2) return { id: 5 };
+    if (this.mode === 3) return ok => ok(9);
+    if (this.mode === 4) return Promise.reject<number>('oops');
+    return Promise.resolve(11);
+  }
+}
+async function inspect(source: Source, log: Log): Promise<void> {
+  const saved = source.then;
+  log.put(typeof saved);
+  if (source.mode <= 2) log.put('direct ' + typeof source.then);
+  queueMicrotask(() => log.put('tick'));
+  try {
+    const value = await saved;
+    if (typeof value === 'function') value(n => log.put('call' + n));
+    else if (typeof value === 'number') log.put('number' + value);
+    else log.put('record' + value.id);
+  } catch (e) { log.put('caught ' + String(e)); }
+}
+export async function trace(): Promise<string> {
+  const log = new Log();
+  const source = new Source(log);
+  for (let i = 0; i < 5; i++) {
+    source.mode = i;
+    await inspect(source, log);
+  }
+  return log.text;
+}
+`, ['trace']);
+});
+
 test('mixed then getters reject direct reads of unrepresentable combinations', t => {
   rejects(t, `
     class Source {
@@ -1872,7 +2003,7 @@ test('mixed then getters reject direct reads of unrepresentable combinations', t
   `, /unsupported result type/);
   rejects(t, `
     class Source {
-      get then(): ((ok: (n: number) => void) => void) | number[] | Promise<number> {
+      get then(): ((ok: (n: number) => void) => void) | number[] | WeakSet<object> {
         return [4];
       }
     }
@@ -1880,7 +2011,7 @@ test('mixed then getters reject direct reads of unrepresentable combinations', t
   `, /can only be read by promise resolution/);
   rejects(t, `
     class Source {
-      get then(): ((ok: (n: number) => void) => void) | number | { id: number } | Promise<number> {
+      get then(): ((ok: (n: number) => void) => void) | number | { id: number } | WeakSet<object> {
         return { id: 4 };
       }
     }

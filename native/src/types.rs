@@ -592,7 +592,7 @@ impl Scalar {
     pub(crate) fn union_handle(self) -> bool {
         matches!(
             self.def(),
-            Def::Class(_) | Def::Date | Def::RegExp | Def::Host(Host::Buffer)
+            Def::Class(_) | Def::Date | Def::RegExp | Def::Host(Host::Buffer) | Def::Promise(_)
         )
     }
 

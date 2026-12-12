@@ -77,7 +77,7 @@ Owned function values are `Arc<dyn Fn(..) -> Result<R, Error> + Send + Sync>` (i
 - string-keyed dictionaries of functions, including nested dictionaries. A closure stored in a local dictionary retains its captures. Calling a missing entry raises a catchable `TypeError`.
 - class fields and record fields of function type (`assign: (a: A) => R`, `onError?: (m: string) => void`);
 - interface members declared as methods (`pair(index: number): FcLcb`): an object literal or a class instance implementing the interface is a record of function values; a method written in an object literal (`{ get(name) { ... } }`) that does not use `this` is such a function value, like an arrow property; an instance's members calling its methods on the shared object;
-- function parameters the body stores, returns or captures in a value;
+- function parameters the body stores, returns, captures in a value or forwards to another parameter that escapes, including through recursive calls;
 - functions returning a closure that captures their parameters or locals;
 - local closures used as values.
 

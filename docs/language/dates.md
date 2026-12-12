@@ -53,7 +53,7 @@ The compiler accepts locales available to its Node.js installation when the runt
 
 These methods use the host time zone by default. A `timeZone` option selects a zone independently of the host. UTC and fixed offsets need no time zone dependencies. Invalid dates give `Invalid Date`.
 
-Pass an object literal to customize the output. Its properties can use literals, expressions with a finite union of literal values, and a boolean for `hour12`. Local names also work as shorthand properties. An optional value of `undefined` leaves the option unset.
+Pass an object literal or a [record](records.md) to customize the output. Its properties can use literals, expressions with a finite union of literal values, and a boolean for `hour12`. Local names also work as shorthand properties. An optional value of `undefined` leaves the option unset.
 
 ```ts
 function show(d: Date, timeZone: 'America/New_York' | '+05:30', hour12: boolean) {
@@ -62,6 +62,22 @@ function show(d: Date, timeZone: 'America/New_York' | '+05:30', hour12: boolean)
   });
 }
 ```
+
+Stored options can be local or module constants, function parameters or records returned by calls. Use `as const` to preserve literal types for a fixed format. For a reusable record whose fields can change, declare the available choices.
+
+```ts
+type DisplayOptions = {
+  timeZone: 'UTC' | '+05:30';
+  dateStyle: 'short' | 'long';
+  timeStyle?: 'short';
+};
+
+function displayDate(d: Date, options?: DisplayOptions) {
+  return d.toLocaleString('en-GB', options);
+}
+```
+
+Omitting the record uses the method's defaults. Each call reads the current field values, including changes made while evaluating the locale argument. A function returning the options runs once per call, even when the Date is invalid or the chosen locale tag is malformed.
 
 The compiler uses `Intl.DateTimeFormat` to resolve field order, names, padding and punctuation for each combination. It checks each pattern against ICU samples covering every month, weekday and hour, both eras and the Date limits. A mismatch fails at conversion. More independent choices can increase compilation time and the size of the generated Rust. At run time, the program evaluates the locale and option expressions once, in source order, then selects the format. Recompiling with a different version of ICU can change the formatting.
 
@@ -175,6 +191,6 @@ Scalar module constants can use `Date.UTC` with constant numbers and `Date.parse
 
 ## Not supported yet
 
-Locale methods reject omitted locales, unrestricted `string` inputs, lists without a guaranteed available locale, options objects passed by reference and options outside the [supported set](#locale-formatting), including SystemV time zones, regional names such as “Eastern Standard Time” and calendars outside the [supported calendars](#calendars). [Strings with time zone names](#strings-with-time-zone-names) require one of the supported English or C locales at run time.
+Locale methods reject omitted locales, unrestricted `string` inputs, lists without a guaranteed available locale and options outside the [supported set](#locale-formatting), including SystemV time zones, regional names such as “Eastern Standard Time” and calendars outside the [supported calendars](#calendars). A broad `Intl.DateTimeFormatOptions` annotation permits arbitrary zone names, so use a record with finite choices instead. [Strings with time zone names](#strings-with-time-zone-names) require one of the supported English or C locales at run time.
 
 Initializers that read the current time with `new Date()` or `Date.now()` remain unsupported. The separate compile-time evaluator used for top-level statements and [JavaScript packages](../modules/javascript-packages.md#step-2-compile-time-evaluation) does not expose `Date`.

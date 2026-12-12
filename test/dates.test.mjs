@@ -576,6 +576,52 @@ export function checks(): string {
 }`, [{ TZ: 'UTC' }]);
 });
 
+test('Date methods read stored option records, parameters, changed fields and omitted options', async t => {
+  await matchesNodeIn(t, `
+type Settings = { timeZone: 'UTC' | '+05:30'; dateStyle: 'short' | 'long'; timeStyle?: 'short'; hour12?: boolean };
+const shared = { timeZone: 'UTC', year: 'numeric', month: 'long' } as const;
+function display(d: Date, opts: Settings): string { return d.toLocaleString('en-GB', opts); }
+function select(opts: Settings): 'fr' | 'en' { opts.hour12 = false; return 'fr'; }
+function maybe(d: Date, opts?: { year: 'numeric' | '2-digit'; timeZone: 'UTC' }): string {
+  return d.toLocaleDateString('fr', opts);
+}
+export function run(): string {
+  const d = new Date(Date.UTC(2024, 8, 5, 23, 52));
+  const stored = { timeStyle: 'medium', timeZone: 'UTC' } as const;
+  const opts: Settings = { timeZone: 'UTC', dateStyle: 'short' };
+  const out = [d.toLocaleTimeString('de', stored), d.toLocaleDateString('en', shared), display(d, opts), maybe(d)];
+  opts.timeZone = '+05:30';
+  opts.dateStyle = 'long';
+  opts.timeStyle = 'short';
+  opts.hour12 = true;
+  out.push(display(d, opts), d.toLocaleString('en-GB', opts), d.toLocaleString(select(opts), opts),
+    maybe(d, { year: '2-digit', timeZone: 'UTC' }), maybe(d, { year: 'numeric', timeZone: 'UTC' }));
+  return out.join('|');
+}`, [{ TZ: 'UTC' }, { TZ: 'America/New_York' }]);
+});
+
+test('Date option record factories evaluate once after locale expressions and before validation', async t => {
+  await matchesNodeIn(t, `
+type Settings = { timeZone: 'UTC' | 'Asia/Unknown'; month: 'long'; day: 'numeric' };
+const trace: string[] = [];
+function locale(bad: boolean): 'fr' | 'en-u' { trace.push('tag'); return bad ? 'en-u' : 'fr'; }
+function options(d: Date, bad: boolean): Settings {
+  trace.push('options');
+  if (d.getTime() === 1) throw new Error('before validation');
+  if (d.getTime() === 0) d.setTime(86400000);
+  return { timeZone: bad ? 'Asia/Unknown' : 'UTC', month: 'long', day: 'numeric' };
+}
+function show(t: number, badTag: boolean, badZone: boolean): string {
+  const d = new Date(t);
+  try { return d.toLocaleDateString(locale(badTag), options(d, badZone)); }
+  catch (e) { return String(e); }
+}
+export function run(): string {
+  return [show(0, false, false), show(0, false, true), show(0, true, true), show(NaN, true, true),
+    show(1, true, true), trace.join(',')].join('|');
+}`, [{ TZ: 'UTC' }]);
+});
+
 test('Date operations requiring other locales or options fail at conversion', async t => {
   await rejects(t, [
     ['default locale', 'export function f(d: Date): string { return d.toLocaleDateString(); }', /literal locale/u],
@@ -595,6 +641,7 @@ test('Date operations requiring other locales or options fail at conversion', as
     ['regional name', 'export function f(d: Date): string { return d.toLocaleString("en-GB", { timeZone: "Asia/Tokyo", timeZoneName: "long" }); }', /time zone names require/u],
     ['numeric zero name', 'export function f(d: Date): string { return d.toLocaleString("en-GB", { timeZone: "+00:00", timeStyle: "full" }); }', /time zone names require/u],
     ['unbounded time zone', 'export function f(d: Date, zone: string): string { return d.toLocaleString("en-GB", { timeZone: zone }); }', /literal values/u],
+    ['unbounded record zone', 'export function f(d: Date, opts: {timeZone: string}): string { return d.toLocaleString("en-GB", opts); }', /literal values/u],
     ['local zone name', 'export function f(d: Date): string { return d.toLocaleTimeString("en-US", { timeStyle: "long" }); }', /time zone names require/u],
     ['invalid month', 'export function f(d: Date): string { return d.toLocaleString("en-US", { month: "bad" as "long" }); }', /Invalid Date locale options/u],
     ['invalid period', 'export function f(d: Date): string { return d.toLocaleString("en", { dayPeriod: "bad" as "long" }); }', /Invalid Date locale options/u],

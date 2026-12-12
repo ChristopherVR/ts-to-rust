@@ -22,6 +22,8 @@ enum Param {
     Bytes,
     /// A DataView's visible window, borrowed as `&[u8]`.
     DataView,
+    /// The native-endian bytes of the visible numeric typed array elements.
+    TypedBytes,
     Number,
     Bool,
     /// A compile-time integer (a literal the front end computed), such as key usage bits.
@@ -276,7 +278,7 @@ macro_rules! op {
     };
 }
 
-use Param::{Bits, Bool, Bytes, DataView, Number, Text, Value};
+use Param::{Bits, Bool, Bytes, DataView, Number, Text, TypedBytes, Value};
 
 const OPS: &[Op] = &[
     op!(
@@ -1142,6 +1144,15 @@ const OPS: &[Op] = &[
         false
     ),
     op!(
+        "blob.fromTyped",
+        BLOB,
+        "from_bytes",
+        None,
+        [TypedBytes],
+        Returns::Type(blob),
+        false
+    ),
+    op!(
         "blob.fromView",
         BLOB,
         "from_view",
@@ -1690,6 +1701,25 @@ impl Emitter<'_> {
             Param::DataView => self
                 .expression(arg, scope)?
                 .expect(Scalar::DataView, "host DataView argument"),
+            Param::TypedBytes => {
+                let kind = self.expression_type(arg, scope)?.typed();
+                let view = self.array_view(arg, scope)?;
+                let convert = match kind {
+                    Some(Typed::F16) => {
+                        // Float16 elements are stored as already-rounded f32 values.
+                        self.require_helpers(&["data_view_float_bits"]);
+                        let helper = self.data_view_module();
+                        format!(
+                            "|value| (self::{helper}::float_bits::<2>(::core::primitive::f64::from(value)) as u16).to_ne_bytes()"
+                        )
+                    }
+                    Some(Typed::View) | None => return invalid("expected a numeric typed array"),
+                    Some(kind) => format!("::core::primitive::{}::to_ne_bytes", kind.rust()),
+                };
+                Ok(format!(
+                    "{view}.iter().copied().flat_map({convert}).collect()"
+                ))
+            }
             Param::Number => self
                 .expression(arg, scope)?
                 .expect(Scalar::F64, "host number argument"),
