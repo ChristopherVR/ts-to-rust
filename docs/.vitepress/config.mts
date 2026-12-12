@@ -7,6 +7,7 @@ export default defineConfig({
   description:
     'ts-to-rust compiles TypeScript to native Rust with exact JavaScript semantics, and fails closed on anything it cannot reproduce exactly.',
   base: '/ts-to-rust/',
+  head: [['link', { rel: 'icon', href: '/ts-to-rust/crab.svg' }]],
   cleanUrls: true,
   lastUpdated: true,
   // package.json, node_modules and the build output are not pages.
@@ -27,8 +28,10 @@ export default defineConfig({
   },
 
   themeConfig: {
+    logo: '/crab.svg',
     nav: [
       { text: 'Guide', link: '/getting-started' },
+      { text: 'Examples', link: '/examples' },
       { text: 'Language', link: '/language/' },
       { text: 'Reference', link: '/configuration' },
     ],
