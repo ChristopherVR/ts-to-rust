@@ -47,6 +47,9 @@ pub mod __tsr_weak {
         fn downgrade(&self) -> Self::Weak;
         fn upgrade(weak: &Self::Weak) -> Option<Self>;
         fn alive(weak: &Self::Weak) -> bool;
+        fn registered(&self) -> Option<Vec<u16>> {
+            None
+        }
     }
 
     impl<T: super::__tsr_object::Object + Send + Sync> Target for super::__tsr_object::Handle<T> {
@@ -66,6 +69,87 @@ pub mod __tsr_weak {
 
         fn alive(weak: &Self::Weak) -> bool {
             weak.alive()
+        }
+    }
+
+    // A mixed key holds its original value while in use. A weak collection
+    // stores only a way to upgrade the original weak handle, never this Arc.
+    type WeakKey = Box<dyn Fn() -> Option<Key> + Send + Sync>;
+
+    trait Erased: Send + Sync {
+        fn identity(&self) -> Identity;
+        fn weaken(&self) -> WeakKey;
+        fn registry_key(&self) -> Option<Vec<u16>>;
+    }
+
+    impl<T: Target> Erased for T {
+        fn identity(&self) -> Identity {
+            self.address()
+        }
+
+        fn weaken(&self) -> WeakKey {
+            let weak = self.downgrade();
+            Box::new(move || T::upgrade(&weak).map(|value| Key(Arc::new(value))))
+        }
+
+        fn registry_key(&self) -> Option<Vec<u16>> {
+            self.registered()
+        }
+    }
+
+    #[derive(Clone)]
+    pub struct Key(Arc<dyn Erased>);
+
+    impl Key {
+        pub fn new<T: Target>(value: &T) -> Self {
+            Self(Arc::new(value.clone()))
+        }
+
+        pub fn key(&self) -> Option<Vec<u16>> {
+            self.0.registry_key()
+        }
+
+        pub fn type_of(&self) -> Vec<u16> {
+            match self.address() {
+                Identity::Object(_) => "object",
+                Identity::Symbol(_) => "symbol",
+            }.encode_utf16().collect()
+        }
+    }
+
+    impl Target for Key {
+        type Weak = WeakKey;
+
+        fn address(&self) -> Identity {
+            self.0.identity()
+        }
+
+        fn downgrade(&self) -> Self::Weak {
+            self.0.weaken()
+        }
+
+        fn upgrade(weak: &Self::Weak) -> Option<Self> {
+            weak()
+        }
+
+        fn alive(weak: &Self::Weak) -> bool {
+            weak().is_some()
+        }
+
+        fn registered(&self) -> Option<Vec<u16>> {
+            self.key()
+        }
+    }
+
+    impl PartialEq for Key {
+        fn eq(&self, other: &Self) -> bool {
+            self.address() == other.address()
+        }
+    }
+
+    impl ::core::fmt::Debug for Key {
+        fn fmt(&self, f: &mut ::core::fmt::Formatter<'_>) -> ::core::fmt::Result {
+            f.write_str("WeakKey")
         }
     }
 

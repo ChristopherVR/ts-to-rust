@@ -507,17 +507,21 @@ impl<'m> Emitter<'m> {
             return Some(block(format!("if let {pattern} = {value}.as_ref()"), body));
         }
         if let Some(members) = ty.union_members() {
-            // The array or object member (the last): traced when the union holds it.
-            let last = *members.last()?;
-            let variant = ty.union_variant(last)?;
-            let body = self.trace_value(last, &binding, group, records, depth + 1)?;
-            return Some(block(
-                format!(
-                    "if let {}::{variant}({binding}) = &{value}",
-                    super::union_path(ty)
-                ),
-                body,
-            ));
+            // Both an object and a closure's captured environment can hold handles.
+            let mut lines = Vec::new();
+            for member in members {
+                if let Some(body) = self.trace_value(member, &binding, group, records, depth + 1) {
+                    let variant = ty.union_variant(member)?;
+                    lines.extend(block(
+                        format!(
+                            "if let {}::{variant}({binding}) = &{value}",
+                            super::union_path(ty)
+                        ),
+                        body,
+                    ));
+                }
+            }
+            return (!lines.is_empty()).then_some(lines);
         }
         for (inner, iterate) in [
             (ty.element(), "iter"),

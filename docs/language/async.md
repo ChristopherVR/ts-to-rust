@@ -75,7 +75,17 @@ A class or local literal may expose a getter returning a callable `then`. A clas
 
 A class getter can switch between a function and a non-callable value such as a primitive, a class instance, a record or an array. Each resolution checks the getter once. A non-callable result fulfills immediately with the original receiver. Constructors and field initializers still run, and an exception rejects the promise. Even if the returned object has its own `then` getter, resolution leaves it untouched. A callable runs in a later job, even if the getter would now return something else.
 
-You can test `typeof source.then === "function"` directly. This reads the getter once and propagates any exception to the caller. A later `Promise.resolve(source)` reads it again. You can also use `typeof source.then` as a string when all the non-callable alternatives have the same JavaScript type. For example, a getter returning a function, a record or an array produces either `"function"` or `"object"`.
+You can test `typeof source.then === "function"` directly. This reads the getter once and propagates any exception to the caller. A later `Promise.resolve(source)` reads it again.
+
+For a getter returning a handler alongside numbers, strings, booleans or an instance of one class hierarchy, you can save the actual result in a local or class field. Use `typeof` to narrow the saved value. An alias of a saved closure keeps its identity and captures. A fresh closure from another read compares unequal. A saved instance still reflects mutations to the original object.
+
+```ts
+// source.then has type Handler | number
+const saved = source.then;
+await Promise.resolve();
+if (typeof saved === "function") saved(n => log.put(String(n)));
+else log.put(String(saved + 1));
+```
 
 When you use the fulfillment value, give the promise a union type that includes both the receiver and the value the function supplies. The compiler can take this type from `Promise.resolve<Source | number>(source)`, an annotated local or a function’s return type.
 
@@ -259,6 +269,6 @@ Async arrows and promise callbacks run later, so they own copies of the locals t
 ## Not supported
 
 - Class-based async iterators outside `for await` and iterator literals with additional properties.
-- Recursive thenable definitions and ambient declarations with no implementation or interop binding. Mixed class getters need a single callable signature. Beyond ordinary optional functions, the compiler supports promise resolution and direct `typeof` checks that do not need to distinguish between non-callable alternatives. Reading or storing the mixed property value itself remains unsupported. Stateful literals cannot copy reassigned methods, use runtime-dependent field names or use a `then` arrow capturing lexical `this`. Stateful literals follow the capture restrictions for [local classes](classes.md). Class methods need supported callback signatures. Their rejection callback can take a string, number, boolean, bigint, symbol, compiled `Error` subclass instance or no argument.
+- Recursive thenable definitions and ambient declarations with no implementation or interop binding. Mixed class getters need a single callable signature. For combinations that cannot be stored, such as a handler mixed with a bigint, symbol, record or array, promise resolution and direct `typeof` checks still work when the check does not need to distinguish non-callable alternatives. Stateful literals cannot copy reassigned methods, use runtime-dependent field names or use a `then` arrow capturing lexical `this`. Stateful literals follow the capture restrictions for [local classes](classes.md). Class methods need supported callback signatures. Their rejection callback can take a string, number, boolean, bigint, symbol, compiled `Error` subclass instance or no argument.
 - Async function values outside supported callback positions.
 - Host APIs such as `fetch`, workers and streams. See the [host platform layer](host-apis.md).

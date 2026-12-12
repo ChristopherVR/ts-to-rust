@@ -493,6 +493,10 @@ pub(crate) enum SymbolOp {
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq)]
 #[serde(rename_all = "lowercase")]
 pub(crate) enum WeakOp {
+    /// Box an object handle or symbol without losing its identity.
+    ToKey,
+    /// The JavaScript type of an object-or-symbol key, possibly optional.
+    KeyType,
     /// `new WeakMap()`, `new WeakSet()`.
     New,
     /// `new WeakRef(target)`.
@@ -535,15 +539,36 @@ pub(crate) enum DateField {
 #[derive(Debug, Deserialize)]
 #[serde(tag = "kind", rename_all = "lowercase", deny_unknown_fields)]
 pub(crate) enum DatePart {
-    Literal { value: String },
-    Number { field: DateField, two: bool },
-    Fraction { digits: u8 },
-    Month { names: Box<[String; 12]> },
-    Weekday { names: Box<[String; 7]> },
-    Era { names: [String; 2] },
-    Period { names: [String; 2] },
-    Flexible { names: Box<[[String; 4]; 24]> },
-    Offset { labels: [String; 3], long: bool },
+    Literal {
+        value: String,
+    },
+    Number {
+        field: DateField,
+        two: bool,
+    },
+    Fraction {
+        digits: u8,
+    },
+    Month {
+        names: Box<[String; 12]>,
+    },
+    Weekday {
+        names: Box<[String; 7]>,
+    },
+    Era {
+        names: [String; 2],
+    },
+    Period {
+        names: [String; 2],
+    },
+    Flexible {
+        names: Box<[[String; 4]; 24]>,
+    },
+    Offset {
+        labels: [String; 3],
+        long: bool,
+        punctuation: Option<Box<[[String; 3]; 2]>>,
+    },
 }
 
 #[derive(Debug, Deserialize)]

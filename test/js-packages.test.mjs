@@ -2939,6 +2939,33 @@ test('package arithmetic dispatches primitive unions after evaluating both opera
   `, ['--compile-package', 'combine']);
 });
 
+test('nullable subarray tests throw only on an evaluated missing receiver', async t => {
+  await matchesNode(t, [{ checks: {
+    'package.json': JSON.stringify({ name: 'checks', main: 'index.js', types: 'index.d.ts' }),
+    'index.d.ts': 'export function run(): string;',
+    'index.js': `
+      function ordinary(flag) {
+        var dst = flag ? [1] : null;
+        try {
+          if (dst.subarray) return "bad";
+          return "array";
+        } catch (e) { return e.name + ":" + e.message; }
+      }
+      function check(flag, other) {
+        var src = flag === 0 ? null : flag === 1 ? [2] : new Uint8Array([3]);
+        var dest = other ? new Uint8Array([4]) : undefined;
+        try {
+          if (src.subarray && dest.subarray) return "view";
+          return "copy";
+        } catch (e) { return e.name + ":" + e.message; }
+      }
+      exports.run = function() {
+        return ordinary(true) + "/" + ordinary(false) + "/" + check(0, true) + "/" + check(1, false) + "/" + check(2, false) + "/" + check(2, true);
+      };`,
+  } }], "import { run } from 'checks'; export function main(): string { return run(); }",
+  ['--compile-package', 'checks']);
+});
+
 test('subarray feature tests select typed windows and ordinary array fallbacks', async t => {
   await matchesNode(t, [{ windows: {
     'package.json': JSON.stringify({ name: 'windows', main: 'index.js', types: 'index.d.ts' }),
@@ -3412,6 +3439,28 @@ test('CommonJS export arrays skip invalid targets but never retry missing files'
       success(result);
     }
   }
+});
+
+test('mixed string and class inputs keep missing length distinct from zero and narrow chained class tests', async t => {
+  await matchesNode(t, [{ content: {
+    'package.json': JSON.stringify({ name: 'content', main: 'index.js', types: 'index.d.ts' }),
+    'index.d.ts': 'export function run(): string;',
+    'index.js': `
+      function Packed(size) { this.size = size; }
+      function Worker() { this.active = true; }
+      Worker.prototype.ready = function() { return this.active; };
+      function describe(flag, text) {
+        var data = flag ? new Packed(4) : text;
+        var length = data.length;
+        if (data.length === 0) return "empty";
+        if (data instanceof Packed || data instanceof Worker) return "packed/" + length;
+        return "text/" + length;
+      }
+      exports.run = function() {
+        return new Worker().ready() + ":" + describe(true, "") + ":" + describe(false, "") + ":" + describe(false, "abc");
+      };`,
+  } }], "import { run } from 'content'; export function main(): string { return run(); }",
+  ['--compile-package', 'content']);
 });
 
 test('CommonJS exports can shadow private helpers called with surplus arguments', async t => {

@@ -81,7 +81,8 @@ export function createPromiseLowering(ctx) {
   }
 
   function getterReturn(node, locals, result) {
-    if (!projectedGetters.has(ctx.currentFunction())
+    const stored = ctx.unionAt(result)?.members.some(ctx.funcOf) && ts.isGetAccessorDeclaration(ctx.currentFunction());
+    if (!stored && !projectedGetters.has(ctx.currentFunction())
         || ts.findAncestor(node, ts.isFunctionLike) !== ctx.currentFunction()) return;
     function branch(expression) {
       const bare = ctx.stripParens(expression);
@@ -92,7 +93,7 @@ export function createPromiseLowering(ctx) {
       const type = ctx.typeAt(bare);
       if (type.flags & (ts.TypeFlags.Any | ts.TypeFlags.Unknown)) fail(bare, 'a then getter branch needs a known callable or non-callable type');
       const value = ctx.expression(bare, locals);
-      if (type.getCallSignatures().length || type.isUnion?.() && type.types.some(part => part.getCallSignatures().length)) {
+      if (stored || type.getCallSignatures().length || type.isUnion?.() && type.types.some(part => part.getCallSignatures().length)) {
         return [{ kind: 'return', value: ctx.coerce(ctx.returned(value, bare), result, bare) }];
       }
       // Only callability matters. Even an object with its own then method

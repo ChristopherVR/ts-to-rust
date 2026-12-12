@@ -236,7 +236,7 @@ test('object keys, readonly values and initial entries match JavaScript', async 
 // object with its last handle, keeps WeakRef targets until the microtask checkpoint ends (the
 // continuation after \`await 0\` still runs inside it), and runs cleanups as host tasks after the
 // checkpoint that finds their targets dead.
-const TIMING = `
+const TIMING = `/// <reference lib="es2023.collection" />
 class Node {
   constructor(public name: string) {}
 }
@@ -252,6 +252,8 @@ export async function collected(): Promise<string> {
   const registry = new FinalizationRegistry<string>(held => { log.put('cleanup ' + held); });
   let node: Node | undefined = new Node('n');
   const ref = new WeakRef(node);
+  const mixed = new WeakRef<WeakKey>(node);
+  const symbol = new WeakRef<WeakKey>(Symbol('persistent'));
   registry.register(node, 'n');
   const kept = new Node('k');
   registry.register(kept, 'k');
@@ -261,6 +263,7 @@ export async function collected(): Promise<string> {
   log.put('next job ' + (ref.deref()?.name ?? 'gone'));
   await tick();
   log.put('after a task ' + (ref.deref()?.name ?? 'gone') + ' ' + kept.name);
+  log.put(typeof mixed.deref() + '/' + typeof symbol.deref());
   return log.text;
 }
 `;
@@ -279,7 +282,7 @@ test('collection timing is defined for compiled code', async t => {
   const executable = join(root, process.platform === 'win32' ? 'main.exe' : 'main');
   success(run('clippy-driver', ['--edition=2024', '-Dwarnings', 'main.rs', '-o', executable]));
   assert.equal(success(run(executable, [])),
-    'same job n; next job n; cleanup n; after a task gone k;');
+    'same job n; next job n; cleanup n; after a task gone k; undefined/symbol;');
 });
 
 test('weak symbol references survive a job boundary while the key is reachable', async t => {
@@ -294,12 +297,65 @@ export async function acrossJobs(): Promise<string> {
 }`, ['acrossJobs']);
 });
 
-test('mixed symbol and object keys fail at conversion', async t => {
-  await rejects(t, [['mixed weak keys', `/// <reference lib="es2023.collection" />
-export function mixed(): boolean {
-  const map = new WeakMap<object | symbol, number>();
-  return map.has(Symbol());
-}`, /keys and targets must be symbols/]]);
+test('mixed symbol and object keys keep identity across collections and weak references', async t => {
+  await compareStrings(t, `/// <reference lib="es2023.collection" />
+class Box { value = 0; }
+interface Tag { name: string; }
+interface Point { x: number; }
+function choose(flag: boolean, a: Box, b: symbol): WeakKey {
+  return flag ? a : b;
+}
+function inspect(key: object | symbol, map: WeakMap<WeakKey, number>): string {
+  const ref = new WeakRef<WeakKey>(key);
+  return [typeof key, typeof ref.deref(), String(typeof key === 'symbol'), String(typeof ref.deref() === 'object'),
+    String(key === ref.deref()), String(map.get(key))].join(':');
+}
+export function mixed(): string {
+  const box = new Box();
+  const other = new Box();
+  const symbol = Symbol('box');
+  const map = new WeakMap<object | symbol, number>([[box, 2], [symbol, 3], [Symbol.iterator, 4]]);
+  const set = new WeakSet<Box | symbol>([symbol, other]);
+  const tag: Tag = { name: 'a' };
+  const tags = new WeakMap<Tag | symbol, string>();
+  const point: Point = { x: 4 };
+  const copy: Point = { x: 4 };
+  map.set(point, 8);
+  tags.set(tag, 'object');
+  tags.set(symbol, 'symbol');
+  const out = [inspect(choose(true, box, symbol), map), inspect(choose(false, box, symbol), map),
+    String(map.has(other)), String(map.has(Symbol('box'))), String(map.get(Symbol.iterator)),
+    String(set.has(box)), String(set.has(other)), String(set.has(symbol)), tags.get(tag) ?? '', tags.get(symbol) ?? ''];
+  map.set(other, 7);
+  set.add(box);
+  out.push(String(map.get(point)), String(map.has(copy)), String(map.get(other)), String(set.delete(other)), String(set.has(box)), String(map.delete(symbol)),
+    String(map.has(symbol)), String(map.has(box)), String(new WeakRef<WeakKey>(box).deref() === box));
+  return out.join(',');
+}
+export function invalidMixed(): string {
+  const key = choose(false, new Box(), Symbol.for('bad'));
+  const map = new WeakMap<WeakKey, number>();
+  const set = new WeakSet<WeakKey>();
+  const out = [String(map.has(key)), String(set.delete(key))];
+  const registry = new FinalizationRegistry<string>(_held => {});
+  const object = new Box();
+  const symbol = Symbol('token');
+  const mixedObject = choose(true, object, symbol);
+  const mixedSymbol = choose(false, object, symbol);
+  registry.register(mixedObject, 'x', mixedSymbol);
+  registry.register(mixedSymbol, 'y', object);
+  out.push(String(registry.unregister(symbol)), String(registry.unregister(mixedObject)));
+  const same = new FinalizationRegistry<WeakKey>(_held => {});
+  try { same.register(mixedObject, object); } catch (e) { out.push(e instanceof Error ? e.name + e.message : '?'); }
+  try { same.register(symbol, mixedSymbol); } catch (e) { out.push(e instanceof Error ? e.name + e.message : '?'); }
+  try { map.set(key, 3); } catch (e) { out.push(e instanceof Error ? e.name + e.message : '?'); }
+  try { set.add(key); } catch (e) { out.push(e instanceof Error ? e.name + e.message : '?'); }
+  try { out.push(typeof new WeakRef<WeakKey>(key).deref()); } catch (e) { out.push(e instanceof Error ? e.name + e.message : '?'); }
+  try { registry.register(key, 'x'); } catch (e) { out.push(e instanceof Error ? e.name + e.message : '?'); }
+  try { registry.register(new Box(), 'x', key); } catch (e) { out.push(e instanceof Error ? e.name + e.message : '?'); }
+  try { out.push(String(registry.unregister(key))); } catch (e) { out.push(e instanceof Error ? e.name + e.message : '?'); }
+  return out.join(',');
+}`, ['mixed', 'invalidMixed']);
 });
 
 test('weak collections outside the exact subset fail at conversion', async t => {

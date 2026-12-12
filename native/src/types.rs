@@ -107,6 +107,8 @@ enum Def {
     Registry(Scalar),
     /// `object` as the key type of a `WeakMap` or `WeakSet`: any object with identity.
     WeakObject,
+    /// A symbol or a handle to an object whose concrete type is erased.
+    WeakKey,
 }
 
 /// The kinds of host platform values (see native/src/host/).
@@ -338,6 +340,10 @@ impl Scalar {
         Self::intern(Def::Symbol)
     }
 
+    pub(crate) fn mixed_key() -> Self {
+        Self::intern(Def::WeakKey)
+    }
+
     pub(crate) fn unit() -> Self {
         Self::intern(Def::Unit)
     }
@@ -482,6 +488,24 @@ impl Scalar {
             .filter(|member| members.contains(member))
             .collect();
         let mut rest = members.iter().filter(|member| !ordered.contains(member));
+        // An owned closure and an optional class handle may both be held by
+        // the same union, e.g. a then getter returning a function or an object.
+        if let Some(function) = members.iter().find(|ty| ty.func_signature().is_some()) {
+            if ordered
+                .iter()
+                .any(|ty| !matches!(*ty, Self::F64 | Self::Bool | Self::Text))
+                || rest.next() != Some(function)
+            {
+                return None;
+            }
+            let object = rest.next().copied();
+            if rest.next().is_some() || object.is_some_and(|ty| !ty.is_class()) {
+                return None;
+            }
+            ordered.push(*function);
+            ordered.extend(object);
+            return (ordered.len() >= 2).then(|| Self::intern(Def::Union(ordered)));
+        }
         if let Some(&last) = rest.next() {
             if rest.next().is_some() || members.contains(&date) {
                 return None;
@@ -554,6 +578,7 @@ impl Scalar {
             }
             _ if member.union_object_element().is_some() => Some("Array"),
             _ if member.promised().is_some() => Some("Promise"),
+            _ if member.func_signature().is_some() => Some("Function"),
             _ if member.is_class() => Some("Object"),
             _ => None,
         }
@@ -595,7 +620,10 @@ impl Scalar {
             )
         };
         let plain = |ty: Self| owned(ty) && !ty.defined().unwrap_or(ty).is_collection();
-        let target = matches!(key.def(), Def::Class(_) | Def::Record(_) | Def::Symbol);
+        let target = matches!(
+            key.def(),
+            Def::Class(_) | Def::Record(_) | Def::Symbol | Def::WeakKey
+        );
         let any = target || key.def() == Def::WeakObject;
         Some(Self::intern(match (kind, value) {
             ("weakmap", Some(value)) if any && owned(value) => Def::WeakMap(key, value),
@@ -1004,6 +1032,7 @@ impl Scalar {
             "never" => Self::intern(Def::Never),
             "unit" | "nullunit" => Self::unit(),
             "symbol" => Self::symbol(),
+            "weakkey" => Self::mixed_key(),
             "error" => Self::error(),
             "jsobject" => Self::js_object(),
             "dyn" => Self::dynamic(),
@@ -1168,6 +1197,12 @@ impl fmt::Display for Scalar {
                 if let Some(kind) = members.iter().find_map(|member| member.typed()) {
                     params.push(kind.rust().to_owned());
                 }
+                if let Some(function) = members
+                    .iter()
+                    .find(|member| member.func_signature().is_some())
+                {
+                    params.push(function.to_string());
+                }
                 if let Some(last) = members.last() {
                     if last.is_class() {
                         params.push(last.to_string());
@@ -1215,6 +1250,7 @@ impl fmt::Display for Scalar {
             Def::WeakRef(key) => write!(f, "self::__tsr_weak::WeakRef<{key}>"),
             Def::Registry(held) => write!(f, "self::__tsr_weak::Registry<{held}>"),
             Def::WeakObject => f.write_str("self::__tsr_weak::Object"),
+            Def::WeakKey => f.write_str("self::__tsr_weak::Key"),
         }
     }
 }

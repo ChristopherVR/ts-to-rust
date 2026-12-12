@@ -18,4 +18,8 @@ impl self::__tsr_weak::Target for self::__tsr_symbol::Symbol {
     fn alive(_: &Self) -> bool {
         true
     }
+
+    fn registered(&self) -> Option<Vec<u16>> {
+        self.key()
+    }
 }

@@ -4651,7 +4651,17 @@ impl<'m> Emitter<'m> {
                             P::Weekday { names } => format!("Weekday(&{names:?})"),
                             P::Period { names } => format!("Period(&{names:?})"),
                             P::Flexible { names } => format!("Flexible(&{names:?})"),
-                            P::Offset { labels, long } => format!("Offset(&{labels:?}, {long})"),
+                            P::Offset {
+                                labels,
+                                long,
+                                punctuation,
+                            } => {
+                                let patterns = punctuation.as_ref().map_or_else(
+                                    || r#"[[":", "", ""]; 2]"#.to_owned(),
+                                    |patterns| format!("{patterns:?}"),
+                                );
+                                format!("Offset(&{labels:?}, {long}, &{patterns})")
+                            }
                             P::Era { names } => format!("Era(&{names:?})"),
                         };
                         Ok(format!("{module}::Part::{value}"))
@@ -5336,6 +5346,7 @@ impl<'m> Emitter<'m> {
             (true, _)
                 if member.union_object_element().is_some()
                     || member.is_class()
+                    || member.func_signature().is_some()
                     || member.promised().is_some()
                     || member == Scalar::host(crate::types::Host::Buffer)
                     || member == Scalar::date() =>
@@ -5411,6 +5422,7 @@ impl<'m> Emitter<'m> {
                             Scalar::Bool => "a boolean",
                             Scalar::Text => "a string",
                             _ if ty.promised().is_some() => "a promise",
+                            _ if ty.func_signature().is_some() => "a function",
                             _ if ty.is_class() => "an object",
                             _ if ty == Scalar::date() => "a Date",
                             _ => "an array",
@@ -5419,10 +5431,9 @@ impl<'m> Emitter<'m> {
                 )
             }
             UnionOp::Text => {
-                if members
-                    .iter()
-                    .any(|member| member.union_object_element().is_some())
-                    || members.last().is_some_and(|member| member.is_class())
+                if members.iter().any(|member| {
+                    member.union_object_element().is_some() || member.func_signature().is_some()
+                }) || members.last().is_some_and(|member| member.is_class())
                     || members.contains(&Scalar::host(crate::types::Host::Buffer))
                     || members.contains(&Scalar::date())
                 {
@@ -9679,6 +9690,8 @@ fn union_module(output: &str) -> String {
         // Buffers and class handles have identity. Owned vectors never compare by
         // contents. In mixed unions Array holds typed elements and List ordinary ones.
         for (suffix, params, bounds) in [
+            ("Function", "F", "F: PartialEq"),
+            ("FunctionOrObject", "F, O", "F: PartialEq, O: PartialEq"),
             ("Buffer", "B", "B: PartialEq"),
             ("BufferOrArray", "B, A", "B: PartialEq, A"),
             ("BufferOrList", "B, T", "B: PartialEq, T"),
@@ -9702,6 +9715,7 @@ fn union_module(output: &str) -> String {
             let mut equal = equal.clone();
             for variant in suffix.split("Or") {
                 let ty = match variant {
+                    "Function" => "F",
                     "Buffer" => "B",
                     "Array" => "::std::vec::Vec<A>",
                     "List" => "::std::vec::Vec<T>",
@@ -9709,7 +9723,7 @@ fn union_module(output: &str) -> String {
                     _ => unreachable!(),
                 };
                 variants.push_str(&format!("        {variant}({ty}),\n"));
-                if matches!(variant, "Buffer" | "Object") {
+                if matches!(variant, "Buffer" | "Function" | "Object") {
                     equal.push_str(&format!(
                         "                (Self::{variant}(a), Self::{variant}(b)) => a == b,\n"
                     ));

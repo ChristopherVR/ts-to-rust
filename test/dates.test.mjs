@@ -93,6 +93,30 @@ export function styles(): string {
 }`, ['styles']);
 });
 
+test('Date patterns follow ICU across languages, regions, scripts and Gregorian overrides', async t => {
+  const locales = ['af-ZA', 'am-ET', 'ar-SA', 'az-Latn-AZ', 'bg-BG', 'ca-ES', 'cs-CZ', 'cy-GB', 'da-DK',
+    'de-CH', 'el-GR', 'en-NZ', 'es-MX', 'et-EE', 'eu-ES', 'fa-IR', 'fi-FI', 'fr-CA', 'ga-IE', 'he-IL',
+    'hr-HR', 'hu-HU', 'id-ID', 'is-IS', 'ka-GE', 'lt-LT', 'lv-LV', 'ms-MY', 'nb-NO', 'ne-NP', 'pt-PT',
+    'ro-RO', 'sk-SK', 'sl-SI', 'sr-Cyrl-RS', 'sr-Latn-RS', 'sw-KE', 'ta-IN', 'th-TH', 'tr-TR', 'uk-UA',
+    'ur-PK', 'vi-VN', 'zh-Hant-HK', 'zu-ZA'];
+  const calls = locales.flatMap(locale => [
+    `d.toLocaleString('${locale}', { calendar: 'gregory', timeZone: 'UTC', dateStyle: 'full', timeStyle: 'short' })`,
+    `d.toLocaleDateString('${locale}', { calendar: 'gregory', timeZone: 'UTC', dateStyle: 'short' })`,
+    `d.toLocaleTimeString('${locale}', { calendar: 'gregory', timeZone: 'UTC', hour12: true, hour: 'numeric',
+      minute: 'numeric', dayPeriod: 'long' })`,
+  ]);
+  await matchesNodeIn(t, `
+export function regional(): string {
+  const out: string[] = [];
+  for (const t of [0, Date.UTC(2024, 3, 2, 3, 4), Date.UTC(2024, 10, 30, 12), Date.UTC(2024, 11, 31, 19, 30),
+    -62167219200000, Date.UTC(-1, 7, 11), -8.64e15, 8.64e15, NaN]) {
+    const d = new Date(t);
+    out.push(${calls.join(',\n      ')});
+  }
+  return out.join('|');
+}`, [{ TZ: 'UTC' }]);
+});
+
 test('Date numbering systems preserve native digits, localized text, widths and era years', async t => {
   const locales = ['ar', 'ar-AE', 'ar-EG', 'ar-MA', 'bn', 'bn-IN', 'bn-BD', 'hi', 'hi-IN', 'en-IN',
     'hi-IN-u-nu-deva', 'en-US-u-hc-h23-nu-arab', 'zh-CN-u-nu-hanidec', 'en-GB-u-nu-mathsans'];
@@ -128,11 +152,15 @@ export function offsets(): string {
   for (const t of [Date.UTC(1880, 0), 0, Date.UTC(2024, 2, 10, 6, 59, 59), Date.UTC(2024, 2, 10, 7)]) {
     const d = new Date(t);
     out.push(d.toLocaleTimeString('ar-EG', { timeZoneName: 'longOffset' }),
+      d.toLocaleTimeString('fi-FI', { timeZoneName: 'shortOffset' }),
+      d.toLocaleTimeString('da-DK', { timeZoneName: 'longOffset' }),
+      d.toLocaleTimeString('fa-IR-u-ca-gregory', { timeZoneName: 'longOffset' }),
+      d.toLocaleTimeString('he-IL', { timeZoneName: 'shortOffset' }),
       d.toLocaleTimeString('bn-BD', { timeZone: 'Asia/Kathmandu', timeZoneName: 'shortOffset' }),
       d.toLocaleTimeString('en-GB', { timeZone: 'America/New_York', timeZoneName: 'longOffset', numberingSystem: 'mathbold' }));
   }
   return out.join('|');
-}`, [{ TZ: 'UTC' }, { TZ: 'America/New_York' }]);
+}`, [{ TZ: 'UTC' }, { TZ: 'America/New_York' }, { TZ: 'Asia/Kathmandu' }]);
 });
 
 test('Date numeric fields match Node across the installed ICU numbering systems', async t => {
@@ -336,7 +364,8 @@ export function order(): string {
 test('Date operations requiring other locales or options fail at conversion', async t => {
   await rejects(t, [
     ['default locale', 'export function f(d: Date): string { return d.toLocaleDateString(); }', /literal locale/u],
-    ['other locale', 'export function f(d: Date): string { return d.toLocaleTimeString("fa-IR"); }', /Unsupported Date locale/u],
+    ['default Persian calendar', 'export function f(d: Date): string { return d.toLocaleTimeString("fa-IR"); }', /Unsupported Date calendar/u],
+    ['default Buddhist calendar', 'export function f(d: Date): string { return d.toLocaleDateString("th-TH"); }', /Unsupported Date calendar/u],
     ['other calendar', 'export function f(d: Date): string { return d.toLocaleString("ja-JP-u-ca-japanese"); }', /Unsupported Date calendar/u],
     ['invalid numbering system', 'export function f(d: Date): string { return d.toLocaleDateString("en", { numberingSystem: "bad_tag" }); }', /Invalid Date locale options/u],
     ['unavailable locale', 'export function f(d: Date): string { return d.toLocaleString(["zz-ZZ"]); }', /Unsupported Date locale/u],

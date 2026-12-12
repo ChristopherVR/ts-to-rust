@@ -114,6 +114,22 @@ A `WeakMap` value may be an array, `Map` or `Set` when its type is readonly all 
 
 With the TypeScript `ES2023.Collection` library, `WeakMap<symbol, V>`, `WeakSet<symbol>`, `WeakRef<symbol>` and registry targets and unregister tokens accept fresh symbols and well-known symbols such as `Symbol.iterator`. Symbols with identical descriptions remain distinct. A registered symbol from `Symbol.for()` throws a `TypeError` on insertion, reference construction, registration or use as an unregister token. Looking it up with `get` returns `undefined`, and `has` and `delete` return `false`. A registry also rejects a symbol used as both target and held value.
 
+Use `WeakKey` (the TypeScript alias for `object | symbol`) to mix both kinds in one collection or select a target at runtime. More specific unions such as `Box | symbol` also work for classes and records with identity. A mixed key retains the underlying object or symbol identity across function calls, registry tokens and `WeakRef.deref()`. Use `typeof` and `===` to inspect it. For access to class or record fields, keep a reference with the concrete type.
+
+~~~ts
+class Box { value = 1; }
+export function lookup(useTag: boolean): string {
+  const cache = new WeakMap<WeakKey, string>();
+  const box = new Box();
+  const tag = Symbol('tag');
+  cache.set(box, 'object');
+  cache.set(tag, 'symbol');
+  const ref = new WeakRef<WeakKey>(useTag ? tag : box);
+  const key = ref.deref();
+  return key === undefined ? 'missing' : cache.get(key) ?? 'missing';
+}
+~~~
+
 **Symbol lifetime differs from object lifetime.** Compiled code keeps symbol IDs valid for the entire program. A symbol reference continues to return the symbol across jobs. Entries keyed by symbols keep their values until deletion or until the collection is dropped. A registry never schedules cleanup for a symbol target, so its held value remains until unregistration or until the registry is dropped. Node may collect fresh symbols once they become unreachable.
 
-Unsupported cases include mixed `object | symbol` key types, a `WeakRef<object>` (`deref()` would have no type), tuples and unions of object types as keys, `WeakMap` values that are changeable arrays, Maps, Sets, dictionaries or typed arrays (JavaScript would share them with the map), held values that are collections, entries that are not an array literal (`new WeakMap(pairs)`), and `set`, `add` or `register` used as a value.
+Unsupported cases include a `WeakRef<object>` (`deref()` would have no concrete type), tuples and unions of unrelated object types as keys, `WeakMap` values that are changeable arrays, Maps, Sets, dictionaries or typed arrays (JavaScript would share them with the map), held values that are collections, entries that are not an array literal (`new WeakMap(pairs)`), and `set`, `add` or `register` used as a value.

@@ -2413,13 +2413,35 @@ function ${name}(target: ${snapshot}, rhs: number): number {
         for (const value of values) visit(value);
         return;
       }
+      // A nullable ordinary array has no subarray method. Its truthy
+      // branch is unreachable but the lookup can still throw, including
+      // when an earlier operand decides whether the lookup runs.
       const failed = ts.isIfStatement(node) && types.failedCondition(node, env.s);
-      if (failed) {
-        for (const global of ['String', 'TypeError']) {
+      let guard;
+      if (ts.isIfStatement(node) && types.isDead(node.thenStatement, env.s)) {
+        const test = strip(node.expression);
+        const tail = ts.isBinaryExpression(test) && test.operatorToken.kind === K.AmpersandAmpersandToken
+          ? strip(test.right) : test;
+        if (types.viewTest(tail, env.s)?.present === false) guard = tail;
+      }
+      if (failed || guard) {
+        for (const global of guard ? ['TypeError'] : ['String', 'TypeError']) {
           const symbol = checker.resolveName(global, node, ts.SymbolFlags.Value, false);
           if (symbol?.valueDeclaration?.getSourceFile() === source) {
             jsFail(node, global + ' is shadowed where a nullish lookup throws');
           }
+        }
+        if (guard) {
+          const test = strip(node.expression);
+          if (test !== guard) visit(test.left);
+          const name = localName(checker.getSymbolAtLocation(guard.expression)) || guard.expression.text;
+          const missing = types.viewTest(guard, env.s).missing;
+          const label = missing.length === 1 ? JSON.stringify(missing[0]) : `(${name} === null ? "null" : "undefined")`;
+          edits.push({ pos: guard.getStart(source), end: guard.end, text: '(' + name + ' == null)' });
+          edits.push({ pos: node.thenStatement.getStart(source), end: node.thenStatement.end,
+            text: `{ throw new TypeError("Cannot read properties of " + ${label} + " (reading 'subarray')"); }` });
+          if (node.elseStatement) visit(node.elseStatement);
+          return;
         }
         const receiver = failed.expression;
         edits.push({ pos: node.getStart(source), end: receiver.getStart(source),
@@ -2600,18 +2622,37 @@ function ${name}(target: ${snapshot}, rhs: number): number {
       if (ts.isPropertyAccessExpression(node) && node.name.text === 'subarray') {
         const test = types.viewTest(node, env.s);
         if (test !== undefined) {
-          if (test === 'mixed') {
+          const present = test.present ?? test;
+          if (present === 'mixed') {
             const symbol = checker.resolveName('Uint8Array', node, ts.SymbolFlags.Value, false);
             if (symbol?.valueDeclaration?.getSourceFile() === source) jsFail(node, 'Uint8Array is shadowed at a subarray test');
-            edits.push({ pos: node.getStart(source), end: node.getStart(source), text: '(' });
-            edits.push({ pos: node.expression.end, end: node.end, text: ' instanceof Uint8Array)' });
-            visit(node.expression);
-          } else edits.push({ pos: node.getStart(source), end: node.end, text: String(test) });
+          }
+          const name = localName(checker.getSymbolAtLocation(node.expression)) || node.expression.text;
+          let text = present === 'mixed' ? 'true' : String(present);
+          for (const missing of test.missing ?? []) {
+            const fail = nothingReadHelper(node, missing);
+            text = `(${name} === ${missing} ? ${fail}("subarray") : ${text})`;
+          }
+          if (present === 'mixed') {
+            const check = test.missing ? text + ' && ' : '';
+            text = '(' + check + name + ' instanceof Uint8Array)';
+          }
+          edits.push({ pos: node.getStart(source), end: node.end, text });
           return;
         }
       }
       if (types.isAbsentMethodTest(node, env.s)) {
         edits.push({ pos: node.getStart(source), end: node.end, text: 'false' });
+        return;
+      }
+      if (ts.isBinaryExpression(node) && types.primitiveInstance(node, env.s)) {
+        edits.push({ pos: node.getStart(source), end: node.end, text: 'false' });
+        return;
+      }
+      if (ts.isPropertyAccessExpression(node) && types.textLength(node, env.s)) {
+        const name = localName(checker.getSymbolAtLocation(node.expression)) || node.expression.text;
+        edits.push({ pos: node.getStart(source), end: node.end,
+          text: `(typeof ${name} === "string" ? ${name}.length : undefined)` });
         return;
       }
       if (ts.isBinaryExpression(node) && types.isFoldedComparison(node, env.s)) {

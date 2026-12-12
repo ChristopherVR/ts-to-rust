@@ -950,13 +950,17 @@ export async function trace(): Promise<string> {
   queueMicrotask(() => log.put('middle'));
   item.mode = 2;
   read(item, log);
+  const text = item.then;
   item.mode = 3;
   read(item, log);
+  const flag = item.then;
   item.mode = -1;
   read(item, log);
   log.put('sync');
   await 0;
   log.put('tick');
+  if (typeof text === 'string') log.put(text.toUpperCase());
+  if (typeof flag === 'boolean') log.put(String(flag));
   await 0;
   return log.text;
 }
@@ -1081,14 +1085,64 @@ export async function containers(): Promise<string> {
 `, ['trace', 'reads', 'containers']);
 });
 
-test('mixed then getters reject direct reads that need the discarded value or its exact type', t => {
+test('mixed then getters preserve stored values, closure identity and side effects across jobs', async t => {
+  await compare(t, LOG + `
+type Handler = (ok: (n: number) => void) => void;
+class Stamp { constructor(public n: number) {} }
+class Slot { constructor(public saved: Handler | number | Stamp) {} }
+class Source {
+  constructor(readonly log: Log, public mode: number, readonly stamp: Stamp) {}
+  get then(): Handler | number | Stamp {
+    const n = this.mode;
+    this.log.put('read' + n);
+    if (n < 0) throw new Error('lookup');
+    if (n === 0) return this.stamp;
+    if (n === 4) return 4;
+    return ok => { this.log.put('run' + n + '/' + this.mode); ok(n); };
+  }
+}
+export async function values(): Promise<string> {
+  const log = new Log();
+  const stamp = new Stamp(20);
+  const item = new Source(log, 0, stamp);
+  const first = item.then;
+  item.mode = 1;
+  const fn = item.then;
+  const slot = new Slot(fn);
+  const alias = slot.saved;
+  const other = item.then;
+  item.mode = 4;
+  const number = item.then;
+  if (item.then === 4) log.put('four');
+  log.put(String(fn === alias) + '/' + String(fn === other));
+  if (typeof first === 'object') log.put(first === stamp ? 'same' : 'copy');
+  stamp.n = 30;
+  item.mode = 2;
+  Promise.resolve<Source | number>(item).then(x => { if (typeof x === 'number') log.put('settle' + x); });
+  item.mode = -1;
+  try { log.put(typeof item.then); }
+  catch (e) { log.put(String(e)); }
+  await 0;
+  if (typeof alias === 'function') alias(n => log.put('saved' + n));
+  slot.saved = first;
+  const stored = slot.saved;
+  if (typeof stored === 'object') log.put(stored === stamp ? 'held' : 'copy');
+  if (typeof first === 'object') log.put('stamp' + first.n);
+  if (typeof number === 'number') log.put('number' + (number + 1));
+  await 0;
+  return log.text;
+}
+`, ['values']);
+});
+
+test('mixed then getters reject direct reads of unrepresentable combinations', t => {
   rejects(t, `
     class Source {
-      get then(): ((ok: (n: number) => void) => void) | number {
-        return 4;
+      get then(): ((ok: (n: number) => void) => void) | bigint {
+        return 4n;
       }
     }
-    export function run(): boolean { return new Source().then === 4; }
+    export function run(): boolean { return new Source().then === 4n; }
   `, /can only be read by promise resolution/);
   rejects(t, `
     class Source {

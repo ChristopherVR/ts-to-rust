@@ -1489,7 +1489,7 @@ pub mod __tsr_date {
         Weekday(&'static [&'static str; 7]),
         Period(&'static [&'static str; 2]),
         Flexible(&'static [[&'static str; 4]; 24]),
-        Offset(&'static [&'static str; 3], bool),
+        Offset(&'static [&'static str; 3], bool, &'static [[&'static str; 3]; 2]),
         Era(&'static [&'static str; 2]),
     }
 
@@ -1536,24 +1536,28 @@ pub mod __tsr_date {
                     let index = 2 * usize::from(minute != 0) + usize::from(second != 0);
                     out.push_str(names[hour as usize][index]);
                 }
-                Part::Offset([zero, east, west], long) => {
+                Part::Offset([zero, east, west], long, punctuation) => {
                     let offset = (time - instant) as i64 / 1000;
                     if offset == 0 {
                         out.push_str(zero);
                         continue;
                     }
                     out.push_str(if offset > 0 { east } else { west });
+                    let [separator, suffix, whole] = punctuation[usize::from(offset < 0)];
                     let seconds = offset.abs();
                     let width = if long { 2 } else { 1 };
                     decimal(&mut out, digits, seconds / 3600, width);
-                    if long || seconds % 3600 != 0 {
-                        out.push(':');
-                        decimal(&mut out, digits, seconds / 60 % 60, 2);
+                    if !long && seconds % 3600 == 0 {
+                        out.push_str(whole);
+                        continue;
                     }
+                    out.push_str(separator);
+                    decimal(&mut out, digits, seconds / 60 % 60, 2);
                     if seconds % 60 != 0 {
-                        out.push(':');
+                        out.push_str(separator);
                         decimal(&mut out, digits, seconds % 60, 2);
                     }
+                    out.push_str(suffix);
                 }
                 Part::Era(names) => out.push_str(names[usize::from(year > 0)]),
             }

@@ -2566,7 +2566,7 @@ export function inferTypes(model, { seeds, imported, recordClasses = new Map(), 
     }
     if (ts.isPropertyAccessExpression(condition) && sameRef(refOf(condition.expression), ref)
         && viewTest(condition, list) !== undefined) {
-      return list.filter(fact => fact.startsWith('lib:') === truth);
+      return list.filter(fact => isEmpty(fact) || fact.startsWith('lib:') === truth);
     }
     if (ts.isCallExpression(condition)) return narrowByCall(condition, truth, ref, list);
     if (!ts.isBinaryExpression(condition)) return list;
@@ -3356,7 +3356,16 @@ export function inferTypes(model, { seeds, imported, recordClasses = new Map(), 
     }
     if (operator === K.InKeyword) collectionUse(node.right, right, context);
     if (operator === K.InKeyword) observe(right);
-    if (operator === K.InstanceOfKeyword) observe(left);
+    if (operator === K.InstanceOfKeyword) {
+      observe(left);
+      // A previous branch can leave only primitives on the right side of
+      // an OR chain of class tests. Neither identifier runs user code.
+      if (ts.isIdentifier(node.left) && ts.isIdentifier(node.right)
+          && left.length && left.every(fact => PRIMITIVES.includes(fact) || isEmpty(fact))
+          && model.classOfIdentifier(node.right)) {
+        primitiveInstances.add(nodeId(node) + sfx(node, context));
+      }
+    }
     switch (operator) {
       case K.PlusToken:
         if (left.some(textFact) || right.some(textFact)) return ['string'];
@@ -3734,11 +3743,17 @@ export function inferTypes(model, { seeds, imported, recordClasses = new Map(), 
   // Only fold the call in a test position: x && ... returns x for falsy x.
   const absentMethodTests = new Set();
   const viewTests = new Map();
+  const throwingViewTests = new WeakSet();
   // In a boolean context the built-in subarray method distinguishes
   // typed views (including Buffer) from arrays and strings.
   function viewTest(node, receiver) {
     if (!ts.isPropertyAccessExpression(node) || node.name.text !== 'subarray' || node.questionDotToken
         || !ts.isIdentifier(node.expression) || !testPosition(node) || !receiver.length) return;
+    if (receiver.some(isEmpty)) {
+      const present = viewTest(node, receiver.filter(fact => !isEmpty(fact)));
+      if (present !== undefined) return { present, missing: [...new Set(receiver.filter(isEmpty))] };
+      return;
+    }
     if (!receiver.every(fact => fact.startsWith('array:') || textFact(fact)
         || fact.startsWith('lib:') && INDEXED_LIBRARIES.has(fact.slice(4)))) return;
     const views = librariesOf(receiver);
@@ -3791,13 +3806,15 @@ export function inferTypes(model, { seeds, imported, recordClasses = new Map(), 
   const absentReads = new Set();
   // Strict comparisons whose operands never share a type (always unequal).
   const foldedComparisons = new Set();
+  const primitiveInstances = new Set();
+  const textLengths = new Set();
   function pureCondition(node) {
     node = strip(node);
     if (ts.isCallExpression(node) && node.arguments.length === 1 && ts.isIdentifier(strip(node.arguments[0]))
         && bufferMethod(strip(node.expression)) === 'isBuffer') return true;
     if (ts.isIdentifier(node) || node.kind === K.ThisKeyword || node.kind === K.NullKeyword || ts.isLiteralExpression(node)
         || node.kind === K.TrueKeyword || node.kind === K.FalseKeyword) return true;
-    if (ts.isPropertyAccessExpression(node)) return pureCondition(node.expression);
+    if (ts.isPropertyAccessExpression(node)) return !throwingViewTests.has(node) && pureCondition(node.expression);
     if (ts.isTypeOfExpression(node)) return pureCondition(node.expression);
     if (ts.isPrefixUnaryExpression(node) && node.operator === K.ExclamationToken) return pureCondition(node.operand);
     if (ts.isBinaryExpression(node) && !ts.isAssignmentOperator(node.operatorToken.kind)) return pureCondition(node.left) && pureCondition(node.right);
@@ -3898,10 +3915,11 @@ export function inferTypes(model, { seeds, imported, recordClasses = new Map(), 
     return undefined;
   }
   function deadBranch(condition, context, knownFacts) {
-    if (absentMethodTests.size) {
+    if (viewTests.size || absentMethodTests.size) {
       let tail = strip(condition);
       while (ts.isBinaryExpression(tail) && tail.operatorToken.kind === K.AmpersandAmpersandToken) tail = strip(tail.right);
-      if (absentMethodTests.has(nodeId(tail) + sfx(tail, context))) return true;
+      const key = nodeId(tail) + sfx(tail, context);
+      if (absentMethodTests.has(key) || viewTests.get(key)?.present === false) return true;
     }
     const builtin = builtinTypeof(condition);
     if (builtin !== undefined) return !builtin;
@@ -4062,6 +4080,7 @@ export function inferTypes(model, { seeds, imported, recordClasses = new Map(), 
     if (key === 'subarray') {
       const test = viewTest(node, receiver);
       if (test !== undefined) {
+        if (typeof test === 'object') throwingViewTests.add(node);
         viewTests.set(nodeId(node) + sfx(node, context), test);
         return ['boolean'];
       }
@@ -4069,6 +4088,17 @@ export function inferTypes(model, { seeds, imported, recordClasses = new Map(), 
     noteReceiver(node, receiver);
     const result = [];
     let matched = false;
+    // A plain package instance with no length member reads undefined.
+    // Keep string length distinct from the absent class property.
+    if (key === 'length' && ts.isIdentifier(node.expression) && !writes(node) && !node.questionDotToken
+        && receiver.some(textFact) && receiver.every(fact => textFact(fact) || fact.startsWith('class:'))) {
+      const classes = classesOf(receiver);
+      if (classes.length && classes.every(info => [info, ...subclassesOf(info)].every(candidate =>
+        !model.findMember(candidate, key) && !declaringClass(candidate, key)))) {
+        textLengths.add(nodeId(node) + sfx(node, context));
+        return ['number', 'undefined'];
+      }
+    }
     hoistToCommon(classesOf(receiver), key);
     for (const info of classesOf(receiver)) {
       matched = true;
@@ -5059,6 +5089,8 @@ export function inferTypes(model, { seeds, imported, recordClasses = new Map(), 
     methodCalls.clear();
     dictionaryWrites.clear();
     foldedComparisons.clear();
+    primitiveInstances.clear();
+    textLengths.clear();
     narrowedReads.clear();
     narrowedArrays.clear();
     nanOperands.clear();
@@ -6254,6 +6286,8 @@ export function inferTypes(model, { seeds, imported, recordClasses = new Map(), 
     methodParameters,
     methodCopies: fn => methodCopies.get(fn),
     methodCall: (node, s = '') => methodCalls.get(nodeId(node) + s),
+    primitiveInstance: (node, s = '') => primitiveInstances.has(nodeId(node) + s),
+    textLength: (node, s = '') => textLengths.has(nodeId(node) + s),
     isFoldedComparison: (node, s = '') => foldedComparisons.has(nodeId(node) + s),
     // The type a read of a primitive union is narrowed to (`string`), or undefined.
     narrowedType(node, s, classRef) {

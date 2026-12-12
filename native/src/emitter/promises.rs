@@ -962,7 +962,7 @@ impl Emitter<'_> {
                     .owned_value(plain, &inner)?
                     .expect(ty_of_promise, "plain then receiver")?;
                 format!(
-                    "let Some({emitted}) = {read} else {{ return Ok({ASYNC}::Then::Value({receiver})); }};"
+                    "let {emitted} = {read}; let Some({emitted}) = {emitted} else {{ return Ok({ASYNC}::Then::Value({receiver})); }};"
                 )
             } else {
                 format!("let {emitted} = {read};")

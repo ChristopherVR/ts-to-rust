@@ -39,17 +39,13 @@ The numeric offset uses the actual instant. For the name only, [V8 maps instants
 
 ## Locale formatting
 
-`toLocaleString`, `toLocaleDateString` and `toLocaleTimeString` accept a literal locale or a nonempty array of literal locales. Node validates every entry and selects the first available locale. For example, `['zz-ZZ', 'fr-FR']` selects French. A list with no available locale fails at conversion. The compiler supports these resolved locales.
+`toLocaleString`, `toLocaleDateString` and `toLocaleTimeString` accept a literal locale or a nonempty array of literal locales. Node validates every entry and selects the first available locale. For example, `['zz-ZZ', 'fr-FR']` selects French. A list with no available locale fails at conversion.
 
-- `en`, `en-US`, `en-GB`, `en-AU`, `en-CA`, `en-IN`
-- `ar`, `ar-EG`, `ar-AE`, `ar-MA`, `bn`, `bn-BD`, `bn-IN`, `hi`, `hi-IN`
-- `de`, `de-DE`, `fr`, `fr-FR`, `es`, `es-ES`, `it`, `it-IT`, `pt`, `pt-BR`
-- `nl`, `nl-NL`, `sv`, `sv-SE`, `pl`, `pl-PL`, `ru`, `ru-RU`
-- `ja`, `ja-JP`, `ko`, `ko-KR`, `zh`, `zh-CN`, `zh-TW`
+The compiler accepts locales available to its Node.js installation when their Gregorian format can be represented by the runtime. This includes regional and script variants such as `fr-CA`, `es-MX`, `sr-Cyrl-RS` and `sr-Latn-RS`. If the default calendar differs, as in `fa-IR` or `th-TH`, request `calendar: 'gregory'` or add `-u-ca-gregory` to the locale.
 
 These methods use the host time zone by default. A literal `timeZone` selects a zone independently of the host. UTC and fixed offsets need no time zone dependencies. Invalid dates give `Invalid Date`.
 
-Pass an object literal with literal values to customize the output. The compiler uses its Node.js version of `Intl.DateTimeFormat` to resolve field order, names, padding and punctuation. Generated Rust fills in those fields at run time. Recompiling with a different version of ICU can change the formatting.
+Pass an object literal with literal values to customize the output. The compiler uses `Intl.DateTimeFormat` to resolve field order, names, padding and punctuation. It checks the pattern against ICU samples covering every month, weekday and hour, both eras and the Date limits. A mismatch fails at conversion. Generated Rust fills in those fields at run time. Recompiling with a different version of ICU can change the formatting.
 
 - Use `dateStyle` or `timeStyle` for a preset. Only `toLocaleString` accepts both styles.
 - Use the locale's default digits or request a decimal numbering system with `numberingSystem` or a Unicode locale extension such as `'hi-IN-u-nu-deva'`. The compiler reads the ten digits from ICU. They apply to numeric fields, fractional seconds and numeric time zone offsets. For example, `numberingSystem: 'latn'` selects Latin digits while preserving Arabic month names in `'ar-EG'`.
@@ -58,7 +54,7 @@ Pass an object literal with literal values to customize the output. The compiler
 - Use `dayPeriod` with `'long'`, `'short'` or `'narrow'` for a phrase such as “in the morning”. You can request it alone or with a 12-hour clock. The label depends on the displayed precision. In US English, 12:01 PM can display as “12 noon” with only the hour or “12:01 in the afternoon” with minutes.
 - For a regional zone, use an IANA name such as `'America/New_York'`. Node validates the name and normalizes aliases at conversion. The generated code looks up the offset at the date's instant using the bundled [time zone database](#local-time), including daylight saving transitions. An unavailable identifier raises a runtime error.
 - Fixed offsets include `'+09'`, `'+0545'` and `'-03:30'`. The IANA identifier `'Etc/GMT+5'` means five hours **behind** UTC.
-- Use `timeZoneName: 'shortOffset'` or `'longOffset'` with any supported zone, including the host zone. The label reflects the offset at the instant being formatted, including daylight saving changes and historical offsets with seconds. Node supplies locale-specific prefixes and signs.
+- Use `timeZoneName: 'shortOffset'` or `'longOffset'` with any supported zone, including the host zone. The label reflects the offset at the instant being formatted, including daylight saving changes and historical offsets with seconds. Node supplies prefixes, signs, separators and suffixes. Finnish uses a period between hours and minutes. Persian puts the zone name after the number.
 - Other zone names and `timeStyle: 'long'` or `'full'` require `timeZone: 'UTC'` or a nonzero fixed offset. For example, Node can change the name of `'+00:00'` from a numeric label to “Greenwich Mean Time” depending on the year.
 
 Invalid settings, including a preset combined with individual fields, fail at conversion. This means a runtime `try` block cannot catch these errors.
@@ -143,6 +139,6 @@ Scalar module constants can use `Date.UTC` with constant numbers and `Date.parse
 
 ## Not supported yet
 
-Locale methods reject omitted or dynamic locales, other locales, dynamic options and options outside the [supported set](#locale-formatting), including SystemV time zones, regional names such as “Eastern Standard Time” and alternate calendars. [Strings with time zone names](#strings-with-time-zone-names) require one of the supported English or C locales at run time.
+Locale methods reject omitted or dynamic locales, unavailable locales, dynamic options and options outside the [supported set](#locale-formatting), including SystemV time zones, regional names such as “Eastern Standard Time” and alternate calendars. [Strings with time zone names](#strings-with-time-zone-names) require one of the supported English or C locales at run time.
 
 Initializers that read the current time with `new Date()` or `Date.now()` remain unsupported. The separate compile-time evaluator used for top-level statements and [JavaScript packages](../modules/javascript-packages.md#step-2-compile-time-evaluation) does not expose `Date`.

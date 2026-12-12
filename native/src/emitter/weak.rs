@@ -10,7 +10,7 @@ const SET_ERROR: &str = "Invalid value used in weak set";
 
 impl Emitter<'_> {
     fn check_weak_symbol(&self, key: Scalar, name: &str, message: &str) -> String {
-        if key != Scalar::symbol() {
+        if key != Scalar::symbol() && key != Scalar::mixed_key() {
             return String::new();
         }
         self.weak_type_error(
@@ -33,12 +33,12 @@ impl Emitter<'_> {
     }
 
     fn check_weak_token(&self, ty: Scalar, token: &str) -> String {
-        if ty != Scalar::symbol() {
+        if ty != Scalar::symbol() && ty != Scalar::mixed_key() {
             return String::new();
         }
         self.weak_type_error(
             &format!("{token}.key().is_some()"),
-            &format!("\"Invalid unregisterToken ('\".encode_utf16().chain({token}.text()).chain(\"')\".encode_utf16()).collect::<::std::vec::Vec<_>>()"),
+            &format!("\"Invalid unregisterToken ('Symbol(\".encode_utf16().chain({token}.key().unwrap_or_default()).chain(\")')\".encode_utf16()).collect::<::std::vec::Vec<_>>()"),
         )
     }
 
@@ -54,7 +54,11 @@ impl Emitter<'_> {
         let arity = match op {
             // `new WeakMap([[k, v], ..])` and `new WeakSet([k, ..])`: the entries, flattened.
             WeakOp::New => 0..=usize::MAX,
-            WeakOp::NewRef | WeakOp::NewRegistry | WeakOp::Deref => 1..=1,
+            WeakOp::NewRef
+            | WeakOp::NewRegistry
+            | WeakOp::Deref
+            | WeakOp::ToKey
+            | WeakOp::KeyType => 1..=1,
             WeakOp::Get | WeakOp::Has | WeakOp::Add | WeakOp::Delete | WeakOp::Unregister => 2..=2,
             WeakOp::Set => 3..=3,
             WeakOp::Register => 3..=4,
@@ -85,7 +89,9 @@ impl Emitter<'_> {
         // An object argument, borrowed: a key, a target or an unregister token.
         let object = |arg: &Expr, expected: Option<Scalar>| -> Result<String> {
             let ty = self.expression_type(arg, scope)?;
-            if ty == Scalar::symbol() && expected.is_none_or(|key| key == ty) {
+            if (ty == Scalar::symbol() || ty == Scalar::mixed_key())
+                && expected.is_none_or(|key| key == ty)
+            {
                 return self.record_borrow(arg, scope);
             }
             // `object` (a `WeakMap<object, V>` key) takes any object with identity.
@@ -98,6 +104,25 @@ impl Emitter<'_> {
             self.record_borrow(arg, scope)
         };
         Ok(match op {
+            WeakOp::ToKey => {
+                let value = object(&args[0], None)?;
+                (Scalar::mixed_key(), format!("{module}::Key::new({value})"))
+            }
+            WeakOp::KeyType => {
+                let (rust, ty) = self.receiver(&args[0], scope)?;
+                if ty == Scalar::mixed_key() {
+                    (Scalar::Text, format!("{rust}.type_of()"))
+                } else if ty.defined() == Some(Scalar::mixed_key()) {
+                    (
+                        Scalar::Text,
+                        format!(
+                            "{rust}.as_ref().map_or_else(|| \"undefined\".encode_utf16().collect(), {module}::Key::type_of)"
+                        ),
+                    )
+                } else {
+                    return invalid("key type requires a mixed weak key");
+                }
+            }
             WeakOp::New => {
                 let ty = made.expect("a constructor's type");
                 let (map, key, value) = match ty.weak_parts() {
@@ -278,13 +303,18 @@ impl Emitter<'_> {
                     &target_name,
                     "FinalizationRegistry.prototype.register: invalid target",
                 );
-                if target_ty == Scalar::symbol()
-                    && held_ty.defined().unwrap_or(held_ty) == target_ty
+                let held_inner = held_ty.defined().unwrap_or(held_ty);
+                if held_inner == Scalar::mixed_key()
+                    || (target_ty == Scalar::symbol() || target_ty == Scalar::mixed_key())
+                        && (held_inner == Scalar::symbol() || held_inner.is_class())
                 {
-                    let same = if held_ty == target_ty {
-                        format!("*{target_name} == {name}")
+                    let address = format!("{module}::Target::address");
+                    let same = if held_ty == held_inner {
+                        format!("{address}({target_name}) == {address}(&{name})")
                     } else {
-                        format!("::core::option::Option::Some(*{target_name}) == {name}")
+                        format!(
+                            "::core::option::Option::Some({address}({target_name})) == {name}.as_ref().map({address})"
+                        )
                     };
                     check.push_str(&self.weak_type_error(
                         &same,
