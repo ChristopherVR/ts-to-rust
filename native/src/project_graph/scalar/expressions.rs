@@ -213,7 +213,7 @@ pub(super) fn lower(
                         "keep_bom": decoder.keep_bom, "fatal": decoder.fatal, "input": input}),
                     ));
                 }
-                let integer = dataview_integer(method);
+                let data_view_read = dataview_numeric_read(method);
                 let direct =
                     children(target) == [receiver, property] && !super::has_token(target, "?.");
                 if method == "replace" {
@@ -385,7 +385,7 @@ pub(super) fn lower(
                         },
                     ));
                 }
-                if (matches!(method, "subarray" | "at") || integer.is_some()) && !direct {
+                if (matches!(method, "subarray" | "at") || data_view_read.is_some()) && !direct {
                     return fail(target, "expected a direct byte intrinsic method call");
                 }
                 if method == "at" {
@@ -427,10 +427,10 @@ pub(super) fn lower(
                         json!({"kind": "bytesubarray", "input": input, "args": args}),
                     ));
                 }
-                if let Some((width, signed)) = integer {
+                if let Some((width, signed, float)) = data_view_read {
                     let (ty, input) = visit(receiver)?;
                     if ty != Ty::DataView {
-                        return fail(receiver, "integer reads require a DataView receiver");
+                        return fail(receiver, "numeric reads require a DataView receiver");
                     }
                     let arguments = children(args_node);
                     if arguments.is_empty() || arguments.len() > if width == 1 { 1 } else { 2 } {
@@ -453,7 +453,7 @@ pub(super) fn lower(
                     return Ok((
                         Ty::Number,
                         json!({"kind": "dataviewread", "input": input,
-                        "index": index, "little": little, "width": width, "signed": signed}),
+                        "index": index, "little": little, "width": width, "signed": signed, "float": float}),
                     ));
                 }
                 if receiver.kind() != "identifier"
@@ -591,14 +591,16 @@ fn direct_property<'a>(node: Node<'_>, name: &str, source: &'a str) -> Result<&'
     identifier(object, source)
 }
 
-fn dataview_integer(method: &str) -> Option<(usize, bool)> {
+fn dataview_numeric_read(method: &str) -> Option<(usize, bool, bool)> {
     Some(match method {
-        "getUint8" => (1, false),
-        "getInt8" => (1, true),
-        "getUint16" => (2, false),
-        "getInt16" => (2, true),
-        "getUint32" => (4, false),
-        "getInt32" => (4, true),
+        "getUint8" => (1, false, false),
+        "getInt8" => (1, true, false),
+        "getUint16" => (2, false, false),
+        "getInt16" => (2, true, false),
+        "getUint32" => (4, false, false),
+        "getInt32" => (4, true, false),
+        "getFloat32" => (4, false, true),
+        "getFloat64" => (8, false, true),
         _ => return None,
     })
 }

@@ -2425,6 +2425,63 @@ fn native_byte_windows_and_dataview_reads_match_javascript_semantics() {
 }
 
 #[test]
+fn native_dataview_float_reads_preserve_window_endian_and_ieee_values() {
+    let fixture = Fixture::create(&[
+        ("tsconfig.json", r#"{"files":["main.ts"]}"#),
+        (
+            "main.ts",
+            r#"
+            export function readF32(view: DataView, offset: number, little: boolean): number {
+                return view.getFloat32(offset, little);
+            }
+            export function readF64(view: DataView, offset: number, little: boolean): number {
+                return view.getFloat64(offset, little);
+            }
+            export function fromWindow(bytes: Uint8Array, offset: number): number {
+                const part = bytes.subarray(1, -1);
+                const view = new DataView(part.buffer, part.byteOffset, part.byteLength);
+                return view.getFloat32(offset);
+            }
+        "#,
+        ),
+    ]);
+    let run = || {
+        fixture
+            .command("tsconfig.json")
+            .args(["--entry", "main.ts"])
+            .output()
+            .unwrap()
+    };
+    let output = run();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(output.stdout, run().stdout);
+    let mut generated = String::from_utf8(output.stdout).unwrap();
+    generated.push_str(r#"
+        fn main() {
+            let bytes = [0xaa,0x80,0,0,0,0x3f,0xc0,0,0,0x7f,0xc0,0,1,0xff,0xf0,0,0,0,0,0,0,0xbb];
+            let view = &bytes[1..21];
+            assert_eq!(from_window(&bytes, 0.0).unwrap().to_bits(), (-0.0_f64).to_bits());
+            assert_eq!(from_window(&bytes, 4.0).unwrap(), 1.5);
+            assert!(read_f32(view, 8.0, false).unwrap().is_nan());
+            assert_eq!(read_f64(view, 12.0, false).unwrap(), f64::NEG_INFINITY);
+            assert_eq!(read_f32(view, 0.0, true).unwrap(), f64::from(f32::from_bits(128)));
+            assert_eq!(read_f32(view, f64::NAN, false).unwrap().to_bits(), (-0.0_f64).to_bits());
+            assert_eq!(read_f32(view, -0.75, false).unwrap().to_bits(), (-0.0_f64).to_bits());
+            for offset in [-1.0, 13.0, f64::INFINITY, 9_007_199_254_740_992.0] {
+                assert!(matches!(read_f64(view, offset, false), Err(__tsr_data_view::ReadError::DataViewRange)));
+            }
+            assert!(from_window(&bytes, 17.0).is_err());
+            assert_eq!(read_f64(&1.5_f64.to_le_bytes(),0.0,true).unwrap(),1.5);
+        }
+    "#);
+    run_rust_probe(&fixture, &generated);
+}
+
+#[test]
 fn native_byte_views_reject_unsupported_ownership_writes_and_constructors() {
     let cases = [
         (
