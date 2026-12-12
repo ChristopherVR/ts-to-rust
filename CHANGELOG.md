@@ -3,6 +3,12 @@
 All notable changes to ts-to-rust are listed here. Each release has a `## X.Y.Z` section; the
 release workflow uses it as the GitHub release notes.
 
+## 0.1.9
+
+- Support tuple spreads, record widening, top-level destructuring, builtin callbacks and closure-shared collections (0a50bf6)
+
+Built from main commit 0a50bf65a014d69d1e3cac3789e967543ef6d057.
+
 ## 0.1.0
 
 The first release on crates.io. ts-to-rust is in early development: it compiles an explicitly
