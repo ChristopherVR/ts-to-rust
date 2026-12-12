@@ -57,7 +57,7 @@ export function utc(): string {
 }`, ['utc']);
 });
 
-test('English Date styles, component widths and clock cycles match Node in UTC', async t => {
+test('Date styles, component widths and clock cycles match Node in UTC', async t => {
   const cases = [
     ['Date', { dateStyle: 'full' }],
     ['Date', { dateStyle: 'short' }],
@@ -77,7 +77,7 @@ test('English Date styles, component widths and clock cycles match Node in UTC',
     ['', { fractionalSecondDigits: 2 }],
     ['', { hour: 'numeric', minute: 'numeric', second: 'numeric', fractionalSecondDigits: 3 }],
   ];
-  const calls = ['en-US', 'en-GB'].flatMap(locale => cases.map(([method, options]) =>
+  const calls = ['en-US', 'en-GB', 'en-AU', 'en-CA', 'de-DE', 'fr-FR', 'es-ES', 'it-IT', 'pt-BR'].flatMap(locale => cases.map(([method, options]) =>
     `d.toLocale${method}String('${locale}', ${JSON.stringify({ ...options, timeZone: 'UTC' })})`));
   await compareStrings(t, `
 export function styles(): string {
@@ -88,6 +88,20 @@ export function styles(): string {
   }
   return out.join('|');
 }`, ['styles']);
+});
+
+test('Date locale lists use the first available locale and preserve localized period spacing', async t => {
+  await compareStrings(t, `
+export function localized(): string {
+  const out: string[] = [];
+  for (const t of [0, 43200000, -1, Date.UTC(2024, 7, 1), NaN]) {
+    const d = new Date(t);
+    out.push(d.toLocaleTimeString(['zz-ZZ', 'es', 'en'], { timeZone: 'UTC', hour12: true }),
+      d.toLocaleDateString(['fr', 'de'], { timeZone: 'UTC', dateStyle: 'long' }),
+      d.toLocaleString('PT-br', { timeZone: 'UTC', dateStyle: 'full', timeStyle: 'short' }));
+  }
+  return out.join('|');
+}`, ['localized']);
 });
 
 test('module Dates use the runtime zone for local calendar inputs and preserve explicit offsets', async t => {
@@ -189,7 +203,11 @@ export function current(): boolean {
 test('Date operations requiring other locales or options fail at conversion', async t => {
   await rejects(t, [
     ['default locale', 'export function f(d: Date): string { return d.toLocaleDateString(); }', /literal locale/u],
-    ['other locale', 'export function f(d: Date): string { return d.toLocaleTimeString("de-DE"); }', /literal locale/u],
+    ['other locale', 'export function f(d: Date): string { return d.toLocaleTimeString("ar-EG"); }', /Unsupported Date locale/u],
+    ['unavailable locale', 'export function f(d: Date): string { return d.toLocaleString(["zz-ZZ"]); }', /Unsupported Date locale/u],
+    ['empty list', 'export function f(d: Date): string { return d.toLocaleString([]); }', /literal locale/u],
+    ['invalid later tag', 'export function f(d: Date): string { return d.toLocaleString(["en", "bad_tag"]); }', /Invalid Date locale/u],
+    ['dynamic list', 'export function f(d: Date, l: string): string { return d.toLocaleString(["de", l]); }', /literal locale/u],
     ['unknown zone', 'export function f(d: Date): string { return d.toLocaleString("en-GB", { timeZone: "Asia/Unknown" }); }', /Invalid Date locale options/u],
     ['invalid offset', 'export function f(d: Date): string { return d.toLocaleString("en-GB", { timeZone: "+24:00" }); }', /Invalid Date locale options/u],
     ['SystemV zone', 'export function f(d: Date): string { return d.toLocaleString("en-GB", { timeZone: "SystemV/PST8" }); }', /SystemV|Invalid Date locale options/u],

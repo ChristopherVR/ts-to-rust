@@ -33,7 +33,7 @@ The numeric offset uses the actual instant. For the name only, [V8 maps instants
 
 ## Locale formatting
 
-`toLocaleString`, `toLocaleDateString` and `toLocaleTimeString` accept the explicit string literals `'en-US'` and `'en-GB'` (case insensitive). They use the host time zone by default. A literal `timeZone` selects a zone independently of the host. UTC and fixed offsets need no time zone dependencies. Invalid dates give `Invalid Date`.
+`toLocaleString`, `toLocaleDateString` and `toLocaleTimeString` accept a literal locale or a nonempty array of literal locales. Node validates every entry and selects the first available locale. For example, `['zz-ZZ', 'fr-FR']` selects French. The supported resolved locales are `en`, `en-US`, `en-GB`, `en-AU`, `en-CA`, `de`, `de-DE`, `fr`, `fr-FR`, `es`, `es-ES`, `it`, `it-IT`, `pt` and `pt-BR`. A list with no available locale fails at conversion. They use the host time zone by default. A literal `timeZone` selects a zone independently of the host. UTC and fixed offsets need no time zone dependencies. Invalid dates give `Invalid Date`.
 
 Pass an object literal with literal values to customize the output. The compiler uses its Node.js version of `Intl.DateTimeFormat` to resolve field order, names, padding and punctuation. Generated Rust fills in those fields at run time. Recompiling with a different version of ICU can change the formatting.
 

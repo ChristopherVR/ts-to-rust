@@ -102,7 +102,7 @@ export function currentTime(d: Date): string {
 ```
 
 ```text
-.../current-time.ts:2:10: Date locale formatting requires the literal locale "en-US" or "en-GB"
+.../current-time.ts:2:10: Date locale formatting requires a literal locale or a nonempty list of literal locales
 ```
 
 ## A slightly larger example

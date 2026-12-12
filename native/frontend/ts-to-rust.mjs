@@ -28447,9 +28447,38 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
   }
   function dateLocale(node, method) {
     const [locales, options, ...more] = node.arguments;
-    const locale = locales && stripAssertions(locales);
-    if (!locale || !typescript_default.isStringLiteralLike(locale) || !/^en-(US|GB)$/iu.test(locale.text)) {
-      fail2(node, 'Date locale formatting requires the literal locale "en-US" or "en-GB"');
+    const arg = locales && stripAssertions(locales);
+    const requested = arg && typescript_default.isArrayLiteralExpression(arg) ? arg.elements.map((e) => stripAssertions(e)) : [arg];
+    if (!requested.length || !requested.every((e) => e && typescript_default.isStringLiteralLike(e))) {
+      fail2(node, "Date locale formatting requires a literal locale or a nonempty list of literal locales");
+    }
+    const tags = requested.map((e) => e.text);
+    let locale;
+    try {
+      if (Intl.DateTimeFormat.supportedLocalesOf(tags).length) {
+        locale = new Intl.DateTimeFormat(tags).resolvedOptions().locale;
+      }
+    } catch (error) {
+      fail2(node, "Invalid Date locale: " + error.message);
+    }
+    if (![
+      "en",
+      "en-US",
+      "en-GB",
+      "en-AU",
+      "en-CA",
+      "de",
+      "de-DE",
+      "fr",
+      "fr-FR",
+      "es",
+      "es-ES",
+      "it",
+      "it-IT",
+      "pt",
+      "pt-BR"
+    ].includes(locale)) {
+      fail2(node, "Unsupported Date locale: " + (locale ?? tags.join(", ")));
     }
     const object = options && stripAssertions(options);
     if (more.length) fail2(node, "Date locale formatting takes at most two arguments");
@@ -28491,7 +28520,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     const sample = Date.UTC(2024, 8, 3, 3, 4, 5, 678);
     let expected;
     try {
-      expected = new Date(sample)[method](locale.text, config);
+      expected = new Date(sample)[method](tags, config);
     } catch (error) {
       fail2(node, "Invalid Date locale options: " + error.message);
     }
@@ -28503,7 +28532,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       if (wantsDate) for (const key of date) config[key] = "numeric";
       if (wantsTime) for (const key of time) config[key] = "numeric";
     }
-    const format = new Intl.DateTimeFormat(locale.text, config);
+    const format = new Intl.DateTimeFormat(tags, config);
     if (format.format(sample) !== expected) fail2(node, "Unsupported Date locale options");
     const parts = format.formatToParts(sample).map(({ type, value }) => {
       const name = (t) => format.formatToParts(t).find((part) => part.type === type).value;
@@ -28518,7 +28547,9 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
         return { kind: "weekday", names: Array.from({ length: 7 }, (_, i) => name(Date.UTC(2024, 8, 1 + i))) };
       }
       if (type === "era") return { kind: "era", names: [name(Date.UTC(-1, 0)), value] };
-      if (type === "dayPeriod") return { kind: "period", names: [value, name(sample + 432e5)] };
+      if (type === "dayPeriod") {
+        return { kind: "period", names: [value, name(sample + 432e5)].map((s) => s.replaceAll("\u202F", " ")) };
+      }
       if (type === "fractionalSecond") return { kind: "fraction", digits: value.length };
       if (![...date, ...time].includes(type)) fail2(node, "Unsupported Date locale field " + type);
       const field = type === "hour" ? format.resolvedOptions().hourCycle : type;
