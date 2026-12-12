@@ -7,7 +7,7 @@
 import { resolve } from 'node:path';
 import ts from 'typescript';
 import { setEvaluatedTexts } from './const-eval.mjs';
-import { lowerDecorators } from './decorators.mjs';
+import { lowerDecorators, lowerLocalDecorators } from './decorators.mjs';
 import { lowerMixins } from './mixins.mjs';
 import { setRewrittenOrigin } from './js-lane.mjs';
 import { applyEdits, blank } from './source-edits.mjs';
@@ -334,6 +334,15 @@ export function rewriteClasses(program, entry, host, fail, originals) {
     return rewriteClasses(first.program, first.program.getSourceFile(entry.fileName), first.host, fail, sources) ?? first.program;
   }
   if (!found.decorators && !found.mixins) return undefined;
+  // Local decorators run on each execution of a declaration. Expose those
+  // calls to the local-class pass before it moves the class to module scope.
+  if (found.decorators && found.mixins && !program.getCompilerOptions().experimentalDecorators
+      && lowerLocalDecorators({ checker, files, edits, runtimeNodes, decoratorNodes, fresh, fail })) {
+    eraseCompileTimeOnly({ checker, entry, files, edits, runtimeNodes, decoratorNodes, erased });
+    const sources = originals ?? new Map([...files].map(file => [file.fileName, file.text]));
+    const first = rebuild(program, host, edits, evaluationExtras, sources);
+    return rewriteClasses(first.program, first.program.getSourceFile(entry.fileName), first.host, fail, sources) ?? first.program;
+  }
   const importer = createImporter({ checker, files, entry, edits, fresh, fail });
   // Class decorators the mixin lowering replaces by subclasses, and the new names of the classes
   // they decorate.

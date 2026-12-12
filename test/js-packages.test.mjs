@@ -2390,6 +2390,82 @@ test('Node Buffer feature checks in CommonJS select the modern allocation and co
   `, ['--compile-package', 'binary']);
 });
 
+test('typed array constructors dispatch primitive lengths and mixed array copies once', async t => {
+  await matchesNode(t, [{ binary: {
+    'package.json': JSON.stringify({ name: 'binary', main: 'index.js', types: 'index.d.ts' }),
+    'index.d.ts': 'export function run(): string;',
+    'index.js': `
+      function Reader(input) { this.input = input; this.calls = 0; }
+      Reader.prototype.take = function() { this.calls++; return this.input; };
+      Reader.prototype.read = function() {
+        try {
+          var bytes = new Uint8Array(this.take());
+          return bytes.length + ':' + bytes.join(',') + ':' + this.calls;
+        } catch (e) { return e.name + ':' + e.message + ':' + this.calls; }
+      };
+      exports.run = function() {
+        var a = [4, -1, 258];
+        var r = new Reader(a);
+        a[0] = 9;
+        return [r.read(), new Reader(new Uint8Array([3,4])).read(), new Reader(Buffer.from('AB')).read(),
+          new Reader('2.9').read(), new Reader('abc').read(), new Reader('-01').read(),
+          new Reader(true).read(), new Reader(2).read(), new Reader('-0.5').read(),
+          new Reader(null).read(), new Reader(undefined).read()].join('|');
+      };`,
+  } }], "import { run } from 'binary'; export function main(): string { return run(); }",
+  ['--compile-package', 'binary']);
+});
+
+test('typed array set copies string code units or byte views at the requested offset', async t => {
+  await matchesNode(t, [{ chunks: {
+    'package.json': JSON.stringify({ name: 'chunks', main: 'index.js', types: 'index.d.ts' }),
+    'index.d.ts': 'export function run(): string;',
+    'index.js': `
+      function direct(flag) {
+        var result = new Uint8Array(3);
+        var chunk = flag === 1 ? "42" : flag === 2 ? null : new Uint8Array([7, 255]);
+        try { result.set(chunk); } catch (e) { return String(e.name); }
+        return result.join(",");
+      }
+      function Reader(chunk) { this.chunk = chunk; }
+      Reader.prototype.put = function(pos) {
+        var result = new Uint8Array(6);
+        var chunk = this.chunk;
+        try { result.set(chunk, pos); }
+        catch (e) { return e.name + ":" + result.join(","); }
+        return result.join(",");
+      };
+      exports.run = function() {
+        var text = new Reader("1x\\ud83d\\ude008");
+        var empty = new Reader(null);
+        return [text.put(1), new Reader(new Uint8Array([7, 255])).put(3), text.put(2),
+          direct(0), direct(1), direct(2), empty.put(-1), empty.put(0), empty.put(9)].join("|");
+      };`,
+  } }], "import { run } from 'chunks'; export function main(): string { return run(); }",
+  ['--compile-package', 'chunks']);
+});
+
+test('String.fromCharCode.apply accepts mixed arrays, byte views and empty argument lists', async t => {
+  await matchesNode(t, [{ units: {
+    'package.json': JSON.stringify({ name: 'units', main: 'index.js', types: 'index.d.ts' }),
+    'index.d.ts': 'export function run(): string;',
+    'index.js': `
+      function Reader(data) { this.data = data; }
+      Reader.prototype.read = function() {
+        try { return String.fromCharCode.apply(null, this.data); }
+        catch (e) { return e.name + ":" + e.message; }
+      };
+      exports.run = function() {
+        var a = [65, 65536 + 66, 0xd83d, 0xde00];
+        var r = new Reader(a);
+        a[0] = 67;
+        return [r.read(), new Reader(new Uint8Array([90])).read(), new Reader(Buffer.from('XY')).read(),
+          new Reader(null).read(), new Reader(undefined).read(), new Reader("bad").read()].join("|");
+      };`,
+  } }], "import { run } from 'units'; export function main(): string { return run(); }",
+  ['--compile-package', 'units']);
+});
+
 test('Buffer.from dispatches mixed shared bytes and strings after evaluating encoding', async t => {
   await matchesNode(t, [{ binary: {
     'package.json': JSON.stringify({ name: 'binary', main: 'index.js', types: 'index.d.ts' }),

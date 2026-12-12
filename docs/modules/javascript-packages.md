@@ -126,6 +126,8 @@ An immutable boolean exported by a required module can select a branch during in
 
 A typed array assignment such as `saved = dst[key()] = src[i]` evaluates the receiver, key and right operand in order. If the receiver is missing, the write throws after evaluating the right operand. The expression gives back the original value, so reading outside `src` can store zero in an integer array while leaving `saved` undefined.
 
+`String.fromCharCode.apply(null, list)` accepts ordinary and shared arrays, numeric typed arrays and Buffers. Null and undefined supply no arguments. A primitive string throws a TypeError.
+
 Direct `String.fromCharCode` and `String.fromCodePoint` calls convert primitive arguments to numbers. An out-of-range typed array read produces a zero code unit in the former and a `RangeError` in the latter.
 
 Numeric compound assignments to a local or a field of a stable receiver read the old value before evaluating the right operand. A missing numeric value converts to `NaN`. Bitwise operations then apply JavaScript integer conversion.
@@ -137,6 +139,8 @@ For a local that can hold a string or an instance of a class without a `length` 
 A missing optional numeric index reads as `undefined` on ordinary arrays, typed arrays and strings. A lookup such as `bytes[order[index]]` can therefore miss at either step. The index expression runs once per lookup. This rule only covers reads. A write to the key `undefined` would create a named property.
 
 A reader that accepts strings and byte sequences can search for a string with one-argument `indexOf`, `lastIndexOf` and `includes`. A string reports UTF-16 positions, a Buffer searches UTF-8 bytes, and an ordinary array compares elements without coercion. A string never matches a numeric Uint8Array element.
+
+A numeric typed array constructor can copy an ordinary or shared array, another numeric typed array or a Buffer. String inputs specify a length. In contrast, `bytes.set(source, offset)` reads each UTF-16 code unit of a string as a separate numeric input. For a source that can be a string or nullish, the offset must be absent, a numeric literal or a numeric local. A negative integer offset raises a RangeError before a nullish source raises a TypeError.
 
 A `Buffer.from` input can be a string, a Buffer, a typed array or an ordinary or shared array of primitive elements. Both arguments run before the conversion. Strings use the encoding, arrays convert their elements to bytes, and a null or undefined input throws a TypeError.
 

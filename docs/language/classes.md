@@ -92,7 +92,7 @@ A module constant made with `new` (`const registry = new Registry()`), and a sta
 
 Both kinds of decorators TypeScript compiles are supported, chosen by the project's tsconfig as tsc chooses: TC39 standard decorators (TypeScript 5's default) and, with `experimentalDecorators`, the legacy ones (`emitDecoratorMetadata` fails at conversion: it needs the `reflect-metadata` polyfill). Node runs no decorators itself; the reference is tsc's output for the project's options, run in Node.
 
-A decorated class is defined while its module loads, and modules load at compile time ([as for module data](module-data.md)): the compiler loads them as tsc emits them, decorators included, in the deterministic compile-time context. So every decorator expression and decorator call, every initializer a class or static decorator adds with `addInitializer`, and every change they make to module data and static fields happens in exactly the order tsc's output runs it, and the program sees the result (a registry a class decorator fills, a trace of the decorators' order, a static field a decorator initialized). Like other code that runs as modules load, decorators may not use `console`, `Date`, `Math.random` or I/O there.
+A decorated module-level class is defined while its module loads, and modules load at compile time ([as for module data](module-data.md)): the compiler loads them as tsc emits them, decorators included, in the deterministic compile-time context. So every decorator expression and decorator call, every initializer a class or static decorator adds with `addInitializer`, and every change they make to module data and static fields happens in exactly the order tsc's output runs it, and the program sees the result (a registry a class decorator fills, a trace of the decorators' order, a static field a decorator initialized). Like other code that runs as modules load, decorators may not use `console`, `Date`, `Math.random` or I/O there.
 
 What decorators leave on the class for run time is compiled into it. Each function a decorator returns or adds must be a function written in the compiled modules (a function expression, an arrow, a function declaration or an object literal method), and the compiler writes the class again with it as a member:
 
@@ -106,11 +106,11 @@ What decorators leave on the class for run time is compiled into it. Each functi
 - The variables the function captures from the decorator take the values they have once the modules have loaded: `context.name` (also `kind`, `static`, `private`), a factory's arguments and other primitives become literals, arrays of primitives become array literals, and a captured variable the functions change (a call counter) becomes module state, one per decorator call that created it (two functions share it when JavaScript shares it).
 - Names the function uses from its own module are imported into the class's module (a function the decorators' module does not export is exported for it, unless that module is the entry).
 
-Functions used only as decorators run only at compile time and are not compiled.
+Functions used only as decorators on module-level classes run only at compile time and are not compiled.
 
 Decorated classes may be generic, and a class expression a module-level `const` holds (`const Shape = @sealed class { ... }`) may be decorated.
 
-Fail at conversion: a class decorator returning a class other than one written in the decorator (such as another module-level class), or replacing a generic class, decorators on classes declared in functions (they run each time the declaration runs, at run time, while decorators run as the modules load), a decorator returning a function not written in the compiled modules (`.bind(...)`), arrow functions using `this` as replacements, a field initializer function using `this`, an initializer for each instance using `this` that runs before a field initializer, capturing objects other than arrays of primitives and the context (`context.addInitializer` other than called as a statement), calling the original member other than with `.call`/`.apply` on a receiver, a legacy property decorator returning a value, and replacements whose types the class's members cannot have (the rewritten class must type-check; TypeScript reports where it does not).
+Fail at conversion: a class decorator returning a class other than one written in the decorator (such as another module-level class), or replacing a generic class, a decorator returning a function not written in the compiled modules (`.bind(...)`), arrow functions using `this` as replacements, a field initializer function using `this`, an initializer for each instance using `this` that runs before a field initializer, capturing objects other than arrays of primitives and the context (`context.addInitializer` other than called as a statement), calling the original member other than with `.call`/`.apply` on a receiver, a legacy property decorator returning a value, and replacements whose types the class's members cannot have (the rewritten class must type-check; TypeScript reports where it does not).
 
 ## Accessor fields
 
@@ -186,7 +186,29 @@ Static methods can be inherited and overridden. In `Child.next()`, an inherited 
 
 In `const Cell = class Inner { ... }`, use `Inner` inside methods that run during static initialization. The outer `Cell` binding becomes available only after the class expression finishes. An early read throws a `ReferenceError` in JavaScript, so the compiler rejects initialization paths that reference the outer binding.
 
-Captured variables must be declared before the class, keep their values and hold primitives or class instances. Constructors, static and instance methods and accessors can use captures, including in arrow functions. Inherited methods keep the captures of the class that declared them. Instance field initializers cannot use captures. Local classes cannot be generic, decorated or passed as values. The function can construct the class, extend it with another local class, test `instanceof` on a variable, `this` or a property of them, access static members or use the class as a type.
+Captured variables must be declared before the class, keep their values and hold primitives or class instances. Constructors, static and instance methods and accessors can use captures, including in arrow functions. Inherited methods keep the captures of the class that declared them. Instance field initializers cannot use captures. Local classes cannot be generic or passed as values. The function can construct the class, extend it with another local class, test `instanceof` on a variable, `this` or a property of them, access static members or use the class as a type.
+
+### Decorators on local classes
+
+Standard decorators on classes in functions run each time execution reaches the declaration. For example, every call to `make` below records the class name once and applies the field initializer to both instances.
+
+```ts
+const names: string[] = [];
+function record(_value: unknown, context: ClassDecoratorContext): void {
+  names.push(String(context.name));
+}
+function double(_value: undefined, _context: ClassFieldDecoratorContext) {
+  return (n: number) => n * 2;
+}
+function make(): number {
+  @record class Item { @double value = 5; }
+  return new Item().value + new Item().value;
+}
+```
+
+Use a module-level function declaration, either in the same file or imported by name. Its expression statements can read `context.kind`, `context.name` and, on members, `context.static` and `context.private`. Decorators on ordinary fields, methods, getters and setters need identifier names. A class decorator can register a synchronous parameterless arrow with `context.addInitializer` to run after the static fields and blocks. A decorator on an initialized field can return an arrow or anonymous function of one explicitly typed parameter. Stacked decorators apply bottom to top, and field initializers run top to bottom.
+
+Local decorators cannot use `this`, the decorated value, factories, class or method replacements, or legacy `experimentalDecorators`. The other restrictions on local classes still apply.
 
 ## Error classes
 

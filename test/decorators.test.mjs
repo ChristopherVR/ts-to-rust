@@ -986,10 +986,58 @@ export function crash(): string {
 ` });
 });
 
+test('local decorators run on each declaration and field initializers run on each object', t => {
+  matchesNode(t, { 'deco.ts': `
+export const trace: string[] = [];
+export function log(_value: unknown, context: ClassMethodDecoratorContext | ClassFieldDecoratorContext): void {
+  trace.push(context.kind + ':' + String(context.name) + (context.static ? ':static' : ':own'));
+}
+export function record(_value: unknown, context: ClassDecoratorContext): void {
+  trace.push('class:' + String(context.name));
+  context.addInitializer(() => { trace.push('ready:' + String(context.name)); });
+}
+export function plus(_value: undefined, context: ClassFieldDecoratorContext) {
+  trace.push('plus:' + String(context.name));
+  return (n: number) => n + 3;
+}
+`, 'entry.ts': `
+import { trace, record, plus, log } from './deco';
+@record class ModuleItem { @plus n = 1; }
+function double(_value: undefined, context: ClassFieldDecoratorContext) {
+  trace.push('double:' + String(context.name));
+  return function (n: number): number { trace.push('init:' + String(context.name)); return 2 * n; };
+}
+function make(k: number): void {
+  trace.push('enter');
+  @record class Local {
+    @plus @double x = 4;
+    @log static count = 1;
+    @log value(): number { return this.x + k; }
+    @log static label(): string { return 'x'; }
+    static { trace.push('block'); }
+  }
+  trace.push('defined');
+  trace.push(String(new Local().value()), String(new Local().value()));
+}
+export function run(): string {
+  trace.push(String(new ModuleItem().n));
+  make(1);
+  make(2);
+  const Other = @record class { @plus n = 10; };
+  trace.push(String(new Other().n));
+  return trace.join('|');
+}
+` });
+});
+
 test('decorators, mixins and classes in functions fail closed where they would differ from JavaScript', t => {
   const { write, compile } = workspace(t);
   const method = 'class A { y = 1; @dec m(): number { return 1; } }\nexport function f(): number { return new A().m(); }';
   for (const [source, message] of [
+    ['function d(v: unknown, c: ClassDecoratorContext) { String(v); }\nexport function f(): number { @d class A { x = 1; } return new A().x; }',
+      /cannot use the target/u],
+    ['function d(v: unknown, c: ClassDecoratorContext) { return class {}; }\nexport function f(): number { @d class A {} return 1; }',
+      /local decorators support expression statements/u],
     ['function dec<T extends new (...args: any[]) => object>(t: T, c: ClassDecoratorContext) { return class extends t { n = String(c.name); }; }\n@dec class A { x = 1; }\nexport function f(): number { return new A().x; }',
       /a mixin class can only use its base, literal parameters and module-level names \(c\)/u],
     ['function dec(t: typeof A, c: ClassDecoratorContext) { return class { static n = 2; x = 2; }; }\n@dec class A { static n = 1; x = 1; }\nexport function f(): number { return new A().x; }',

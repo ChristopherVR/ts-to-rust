@@ -1685,12 +1685,44 @@ ${fields.map(field => `  ${field.key}: ${field.type} = undefined;\n`).join('')}}
     const key = JSON.stringify([module.file, 'fromCharCodes', kind]);
     if (!arrayLikeHelpers.has(key)) {
       const name = `fromCharCodes${kind}Builtin${arrayLikeHelpers.size}`;
-      arrayLikeHelpers.set(key, { name, module, text: `export function ${name}(list: ${kind}): string {
+      arrayLikeHelpers.set(key, { name, module, text: `export function ${name}(list: ${kind === 'Array' ? 'number[]' : kind}): string {
   let text: string = '';
   for (let index: number = 0; index < list.length; index++) text += String.fromCharCode(list[index]!);
   return text;
 }
 ` });
+    }
+    return arrayLikeHelpers.get(key).name;
+  }
+  // Function.prototype.apply treats nullish arguments as an empty list,
+  // but a primitive string is not an object and cannot supply arguments.
+  function codeListHelper(node, spec) {
+    const module = moduleOf(node);
+    const { array, views, empty, text, shared, convert } = spec;
+    const key = JSON.stringify([module.file, 'codeList', spec]);
+    if (!arrayLikeHelpers.has(key)) {
+      let name = 'tsrCodeList' + arrayLikeHelpers.size;
+      while (module.source.identifiers.has(name)) name += '_';
+      for (const global of ['String', ...views, ...(text ? ['TypeError'] : []), ...(convert ? ['Number'] : [])]) {
+        const symbol = checker.resolveName(global, module.source, ts.SymbolFlags.Value, false);
+        if (symbol?.valueDeclaration?.getSourceFile() === module.source) jsFail(node, global + ' is shadowed in String.fromCharCode.apply');
+      }
+      const input = [array, ...views, text && 'string', ...empty].filter(Boolean).join(' | ');
+      let code = `function ${name}(value: ${input}): string {\n`;
+      const arms = empty.map(base => [`value === ${base}`, 'return ""']);
+      if (text) arms.push(['typeof value === "string"', 'throw new TypeError("CreateListFromArrayLike called on non-object")']);
+      for (const view of views) {
+        const test = view === 'Buffer' ? 'Buffer.isBuffer(value!)' : 'value instanceof ' + view;
+        arms.push([test, `return ${fromCharCodesHelper(node, view)}(value)`]);
+      }
+      if (array) {
+        const items = shared ? '.items.slice()' : '';
+        const numbers = convert ? '.map(item => Number(item))' : '';
+        arms.push([undefined, `return ${fromCharCodesHelper(node, 'Array')}(value${items}${numbers})`]);
+      }
+      const [, last] = arms.pop();
+      for (const [test, action] of arms) code += `  if (${test}) ${action};\n`;
+      arrayLikeHelpers.set(key, { module, name, text: code + `  ${last};\n}\n` });
     }
     return arrayLikeHelpers.get(key).name;
   }
@@ -1758,37 +1790,57 @@ ${fields.map(field => `  ${field.key}: ${field.type} = undefined;\n`).join('')}}
     return arrayLikeHelpers.get(key).name;
   }
 
-  // Buffer.from reads the encoding only for strings. A helper evaluates
-  // both arguments before dispatch or a nullish input error.
-  function bufferInputHelper(node, spec) {
+  // Evaluate arguments once before dispatch. Buffer.from uses an encoding
+  // for strings, while a typed array constructor reads them as lengths.
+  function copyInputHelper(node, spec) {
     const module = moduleOf(node);
-    const key = JSON.stringify([module.file, 'bufferInput', spec]);
+    const key = JSON.stringify([module.file, 'copyInput', spec]);
     if (!arrayLikeHelpers.has(key)) {
-      const { array, views, text, empty, encoding } = spec;
+      const { typed, array, views, text, empty, encoding } = spec;
+      const copy = typed ? 'new ' + typed : 'Buffer.from';
       let name = 'tsrCopyBytes' + arrayLikeHelpers.size;
       while (module.source.identifiers.has(name)) name += '_';
-      for (const global of ['Buffer', ...views, ...(empty.length ? ['TypeError'] : []), ...(spec.convert ? ['Number'] : [])]) {
+      for (const global of [typed ?? 'Buffer', ...views, ...((!typed || spec.set) && empty.length ? ['TypeError'] : []),
+        ...(typed && text && !spec.set || spec.offset ? ['RangeError'] : []), ...(spec.convert || typed && (text || spec.boolean) ? ['Number'] : [])]) {
         const symbol = checker.resolveName(global, module.source, ts.SymbolFlags.Value, false);
-        if (symbol?.valueDeclaration?.getSourceFile() === module.source) jsFail(node, global + ' is shadowed in Buffer.from');
+        if (symbol?.valueDeclaration?.getSourceFile() === module.source) jsFail(node, global + ' is shadowed in ' + copy);
       }
-      const input = [array, ...views, text && 'string', ...empty].filter(Boolean).join(' | ');
-      const param = encoding ? ', encoding: string | undefined' : '';
-      let code = `function ${name}(value: ${input}${param}): Buffer {\n`;
+      const input = [array, ...views, text && 'string', spec.number && 'number', spec.boolean && 'boolean', ...empty].filter(Boolean).join(' | ');
+      const param = encoding ? ', encoding: string | undefined' : spec.offset ? ', offset: number' : '';
+      let code = `function ${name}(value: ${input}${param}): ${typed ?? 'Buffer'} {\n`;
+      if (spec.offset) code += '  if (offset <= -1) throw new RangeError("offset is out of bounds");\n';
       const arms = [];
       for (const base of empty) {
-        arms.push([`value === ${base}`, `throw new TypeError("The first argument must be of type string or an instance of Buffer, ArrayBuffer, or Array or an Array-like Object. Received ${base}")`]);
+        if (spec.set) arms.push([`value === ${base}`, 'throw new TypeError("Cannot convert undefined or null to object")']);
+        else arms.push([`value === ${base}`, typed ? `return ${copy}(0)` : `throw new TypeError("The first argument must be of type string or an instance of Buffer, ArrayBuffer, or Array or an Array-like Object. Received ${base}")`]);
       }
       // Node declarations narrow encoding labels, while host-node.d.ts accepts
       // strings. Use the same encoding parameter as the non-overloaded
       // byteLength and leave validation to Buffer.from at runtime.
-      if (text) arms.push(['typeof value === "string"', `return Buffer.from(value${encoding ? ', encoding as Parameters<typeof Buffer.byteLength>[1]' : ''})`]);
+      if (spec.set && text) {
+        // set() treats a string as an array-like sequence of UTF-16 units.
+        arms.push(['typeof value === "string"', `{
+    const result = ${copy}(value.length);
+    for (let i = 0; i < value.length; i++) result[i] = Number(value.charAt(i));
+    return result;
+  }`]);
+      } else if (text && typed) {
+        // V8's RangeError names the original string, including leading zeros.
+        arms.push(['typeof value === "string"', `{
+    const length = Number(value);
+    if (length <= -1 || length > 9007199254740991) throw new RangeError("Invalid typed array length: " + value);
+    return ${copy}(length);
+  }`]);
+      } else if (text) arms.push(['typeof value === "string"', `return Buffer.from(value${encoding ? ', encoding as Parameters<typeof Buffer.byteLength>[1]' : ''})`]);
+      if (spec.number) arms.push(['typeof value === "number"', `return ${copy}(value)`]);
+      if (spec.boolean) arms.push(['typeof value === "boolean"', `return ${copy}(Number(value))`]);
       for (const view of views) {
-        arms.push([view === 'Buffer' ? 'Buffer.isBuffer(value!)' : 'value instanceof ' + view, 'return Buffer.from(value)']);
+        arms.push([view === 'Buffer' ? 'Buffer.isBuffer(value!)' : 'value instanceof ' + view, `return ${copy}(value)`]);
       }
       if (array) {
-        const copy = spec.shared ? '.items.slice()' : '';
+        const items = spec.shared ? '.items.slice()' : '';
         const convert = spec.convert ? '.map(item => Number(item))' : '';
-        arms.push([undefined, `return Buffer.from(value${copy}${convert})`]);
+        arms.push([undefined, `return ${copy}(value${items}${convert})`]);
       }
       const [, last] = arms.pop();
       for (const [test, action] of arms) code += `  if (${test}) ${action};\n`;
@@ -2203,6 +2255,32 @@ ${checks}  list[index] = ${convert ? 'Number(value)' : 'value'};
         edits.push({ pos: node.getStart(source), end: node.end, text: types.constructorAliases.get(node).name });
         return;
       }
+      if (ts.isNewExpression(node) || ts.isCallExpression(node)) {
+        const input = types.copyInput(node, env.s, classRef);
+        if (input?.codes) {
+          const list = node.arguments[1];
+          mixedReceivers.add(list);
+          edits.push({ pos: node.getStart(source), end: list.getStart(source), text: codeListHelper(node, input) + '(' });
+          visit(list);
+          return;
+        }
+        if (input) {
+          mixedReceivers.add(node.arguments[0]);
+          const helper = copyInputHelper(node, input);
+          if (input.set) {
+            const argument = node.arguments[0];
+            visit(node.expression);
+            edits.push({ pos: argument.getStart(source), end: argument.getStart(source), text: helper + '(' });
+            // Only a literal or local offset can be repeated for the nullish
+            // input check. A negative offset throws before reading the source.
+            const offset = input.offset && strip(node.arguments[1]);
+            const name = offset && (ts.isIdentifier(offset) ? localName(checker.getSymbolAtLocation(offset)) ?? offset.text : offset.text);
+            edits.push({ pos: argument.end, end: argument.end, text: offset ? ', ' + name + ')' : ')', after: true });
+          } else edits.push({ pos: node.getStart(source), end: node.expression.end, text: helper });
+          for (const arg of node.arguments) visit(arg);
+          return;
+        }
+      }
       if (ts.isNewExpression(node)) {
         const table = ts.isElementAccessExpression(node.expression) && model.constructorTables.get(node.expression.expression);
         if (table) {
@@ -2230,13 +2308,6 @@ ${checks}  list[index] = ${convert ? 'Number(value)' : 'value'};
         }
       }
       if (ts.isCallExpression(node)) {
-        const input = types.bufferInput(node, env.s, classRef);
-        if (input) {
-          mixedReceivers.add(node.arguments[0]);
-          edits.push({ pos: node.expression.getStart(source), end: node.expression.end, text: bufferInputHelper(node, input) });
-          for (const arg of node.arguments) visit(arg);
-          return;
-        }
         // A resolver shared by valued and empty settlements takes an
         // explicit undefined in TypeScript even when JavaScript omits it.
         if (!node.arguments.length && types.needsExplicitUndefined(node, env.s)) {

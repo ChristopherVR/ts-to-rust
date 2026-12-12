@@ -79,6 +79,7 @@ function splitTypes(inner) {
   return parts;
 }
 const CALLABLE_PRIMITIVES = ['f64', 'bool', 'text', 'bigint', 'symbol'];
+const CALLABLE_HANDLES = ['date', 'regexp', 'host<buffer>'];
 const unionOf = type => {
   if (!type?.startsWith('union<') || !type.endsWith('>')) return undefined;
   const members = splitTypes(type.slice(6, -1));
@@ -86,7 +87,7 @@ const unionOf = type => {
   if (members.some(member => member.startsWith('func<'))) {
     const extra = members.filter(member => !CALLABLE_PRIMITIVES.includes(member));
     if (members.length < 2 || !extra[0].startsWith('func<')
-        || extra.slice(1).some(type => !/^(class|record)</u.test(type))) return;
+        || extra.slice(1).some(type => !/^(class|record)</u.test(type) && !CALLABLE_HANDLES.includes(type))) return;
     return members;
   }
   const extra = members.filter(member => !UNION_ORDER.includes(member));
@@ -961,6 +962,25 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       : { kind: 'field', input: object.ir, name: table.key };
     return { kind: 'field', object: handle, field: 'items' };
   }
+  function copySymbolMap(table, input) {
+    return { kind: 'mapcopy', input: { kind: 'load', target: symbolTarget(table, input) } };
+  }
+  // A leading spread snapshots the map before later initializers run. Rest
+  // removes the exact keys already evaluated by the destructuring pattern.
+  function copiedSymbols(table, snapshot, entries, excluded, dictionary = false) {
+    if (dictionary && !excluded.length) return snapshot;
+    const value = { kind: 'objnew', class: table.name, fields: [snapshot] };
+    if (!entries.length && !excluded.length) return value;
+    const name = '__tsr_symbols_copy' + chainCount++;
+    const object = { kind: 'variable', name };
+    const target = { kind: 'field', object, field: 'items' };
+    const effects = [
+      ...entries.map(({ key, value }) => ({ kind: 'mutate', target, op: 'set', args: [key, value] })),
+      ...excluded.map(key => ({ kind: 'mutate', target, op: 'delete', args: [key] })),
+    ];
+    return { kind: 'bind', name, value, effects,
+      then: dictionary ? { kind: 'mapcopy', input: { kind: 'load', target } } : object };
+  }
   function symbolLookup(table, object, key, op, inherited = false) {
     // Read the map only after both operands have run. The key expression
     // may itself change the map. The 'in' operator evaluates its key first.
@@ -1036,6 +1056,8 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
   }
   function buildRecord(type, pending, properties, index) {
     const fields = [];
+    const indexValue = index && ownedType(index.type);
+    if (index && (!indexValue || isCollection(indexValue) || hasFn(indexValue) || indexValue === 'dataview')) return undefined;
     // A mapped type of function values (`Record<'a' | 'b', F>`) is a table of `fn` pointers (a
     // dictionary), not a record.
     const tableOfFunctions = ts.getObjectFlags(type) & ts.ObjectFlags.Mapped;
@@ -1055,6 +1077,15 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
         recordsByType.delete(type);
         return undefined;
       }
+      // Declared and runtime keys can refer to the same symbol. There is
+      // just one map entry, including when a dynamic alias deletes the key.
+      if (index && symbol) {
+        const present = property.flags & ts.SymbolFlags.Optional ? definedOf(field) ?? field : field;
+        if (present !== indexValue && present !== definedOf(indexValue)) {
+          fail(key, 'a declared symbol field must match the value type of its open symbol index');
+        }
+        continue;
+      }
       const alias = symbol && fields.find(previous => previous.name === symbol);
       if (alias) {
         if (alias.type !== field || definedOf(field)) fail(key, 'aliases of one Symbol.for key need the same required field type');
@@ -1064,10 +1095,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     }
     let table;
     if (index) {
-      const value = ownedType(index.type);
-      if (!value || isCollection(value) || hasFn(value) || value === 'dataview'
-          || fields.some(field => symbolNames.has(field.name))) return undefined;
-      table = symbolTable(value);
+      table = symbolTable(indexValue);
       fields.push({ name: table.key, type: 'class<' + table.name + '>' });
     }
     const shape = JSON.stringify(fields.map(f => [f.name, f.type]).sort());
@@ -1590,18 +1618,18 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
           const objects = others.filter(type => !CALLABLE_PRIMITIVES.includes(type)).sort();
           const shareable = held => {
             const record = recordOf(held);
-            return classOf(held) || elementOf(held) && shareableKind(held)
+            return classOf(held) || CALLABLE_HANDLES.includes(held) || shareableKind(held)
               || record && !tupleRecords.has(record) && !unionRecordNames.has(record);
           };
           if (objects.every(shareable)) {
             // A saved getter result aliases the original object. Reuse the
-            // same shared handles as ordinary records and arrays with aliases.
+            // same shared handles as ordinary records and collections with aliases.
             for (const held of objects) {
               const record = recordOf(held);
               if (record) shareRecord(record);
-              else if (elementOf(held)) {
-                failShared(functions[0].getCallSignatures()[0].declaration, held,
-                  'an array in a callable union must preserve its identity');
+              else if (shareableKind(held)) {
+                failShared(functions[0].getCallSignatures()[0].declaration, shareableKind(held),
+                  'a collection in a callable union must preserve its identity');
               }
             }
             const union = unionType([callable, ...objects, ...others.filter(type => CALLABLE_PRIMITIVES.includes(type))]);
@@ -1734,7 +1762,13 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
   function presentRead(node, receiver, read) {
     const type = checker.getNonNullableType(typeAt(receiver));
     if (checker.getIndexInfosOfType(type).length) {
-      if (!optionsAt(node).noUncheckedIndexedAccess) return read;
+      if (!optionsAt(node).noUncheckedIndexedAccess) {
+        // A declared symbol property keeps its required type even when
+        // unchecked reads through the open index are not narrowed.
+        const key = ts.isElementAccessExpression(node) && symbolField(stripParens(node.argumentExpression));
+        const property = key && recordProperty(type, key);
+        if (!property || property.flags & ts.SymbolFlags.Optional) return read;
+      }
       // TypeScript can retain a write's narrowing even after delete. Keep the
       // runtime presence check where the operation explicitly handles undefined.
       let use = node;
@@ -1901,10 +1935,14 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       value = { type: union.type, ir: { kind: 'union', op: 'wrap', value: value.ir, type: union.type } };
       if (value.type === target) return value.ir;
     } else if (union && unionOf(definedOf(value.type)) === undefined && union.members.includes(definedOf(value.type))) {
-      // An optional member into an optional union: wrap the defined value.
+      // The optional chain owns a fresh array on its defined path. Transfer
+      // that array into the union instead of reading it as a scalar.
+      const member = definedOf(value.type);
+      const collection = elementOf(member) || typedOf(member);
+      if (collection && node) value = owned(value, node);
       const name = '__tsr_chain' + chainCount++;
       value = { type: optionalOf(union.type), ir: { kind: 'optionalchain', input: value.ir, name,
-        then: { kind: 'union', op: 'wrap', value: { kind: 'variable', name }, type: union.type } } };
+        then: { kind: 'union', op: 'wrap', value: { kind: collection ? 'move' : 'variable', name }, type: union.type } } };
       if (value.type === target) return value.ir;
     }
     // Rewrap each possible member, keeping undefined. A narrower target is
@@ -4485,6 +4523,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
         return { kind: 'move', name };
       };
       const entries = [];
+      let snapshot;
       let leadingSpread;
       for (const property of node.properties) {
         if (table && ts.isPropertyAssignment(property) && ts.isComputedPropertyName(property.name)) {
@@ -4496,8 +4535,8 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
         }
         if (ts.isSpreadAssignment(property)) {
           const spread = stripAssertions(property.expression);
-          if (table && (node.properties.length !== 1 || ts.isConditionalExpression(spread))) {
-            fail(property, 'an indexed record supports a single spread without other properties');
+          if (table && (property !== node.properties[0] || ts.isConditionalExpression(spread))) {
+            fail(property, 'an indexed record supports a single leading spread');
           }
           if (ts.isConditionalExpression(spread)) {
             // `...(test ? { a } : {})`: each field the branches name takes the branch's value.
@@ -4561,8 +4600,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
             const field = fieldOf(sourceField.name);
             if (!field) continue;
             if (table && field.name === table.key) {
-              const snapshot = { kind: 'mapcopy', input: { kind: 'load', target: symbolTarget(table, input) } };
-              assign(table.key, { ir: { kind: 'objnew', class: table.name, fields: [snapshot] }, pure: true }, property);
+              snapshot = capture(copySymbolMap(table, input));
               continue;
             }
             const read = { type: sourceField.type, ir: recordRead(sourceField, input.ir) };
@@ -4594,9 +4632,17 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
         const ir = coerce(value, field.type, property);
         assign(name, { ir: table ? capture(ir) : ir, pure, origin: written(value) }, property);
       }
-      if (table && !leadingSpread) {
-        const map = { kind: 'mapliteral', type: table.type, entries };
-        assign(table.key, { ir: { kind: 'objnew', class: table.name, fields: [map] }, pure: true }, node);
+      if (table) {
+        // The map is captured at the spread. Named fields are loaded later,
+        // so a subsequent call must not be able to mutate the source.
+        const simple = ir => ir.kind === 'some' ? simple(ir.value)
+          : ['literal', 'variable', 'textliteral', 'undefined'].includes(ir.kind);
+        if (leadingSpread && sharedRecordOf(leadingSpread.type) && bindings.slice(1).some(({ value }) => !simple(value))) {
+          fail(node, 'a spread of an indexed record with mutable named fields needs a separate copy before further initializers');
+        }
+        const ir = snapshot ? copiedSymbols(table, snapshot, entries, [])
+          : { kind: 'objnew', class: table.name, fields: [{ kind: 'mapliteral', type: table.type, entries }] };
+        assign(table.key, { ir, pure: true }, node);
       }
       const groups = noteLiteralOrder(type, node, fields, plainName);
       const values = fields.map(field => {
@@ -8480,7 +8526,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
         && target.expression.text === 'Array' && builtin(target.expression) && target.name.text === 'isArray') {
       // `Array.isArray(x)`: the member a union holds; otherwise decided by the type.
       if (node.arguments.length !== 1 || ts.isSpreadElement(node.arguments[0])) fail(node, 'Array.isArray takes one argument');
-      return arrayTest(node.arguments[0], 'Array', locals);
+      return builtinInstanceTest(node.arguments[0], 'Array', locals);
     }
     const args = () => node.arguments.map(arg => expression(arg, locals));
     const expectTypes = (values, types) => {
@@ -10935,6 +10981,8 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
   // copied only where no one can change them.
   function objectPattern(pattern, expr, mutable, locals) {
     const fields = recordFields(expr.type);
+    const table = indexedRecords.get(recordOf(expr.type));
+    const excluded = [];
     const statements = [];
     let source = expr.ir;
     if (source.kind !== 'variable') {
@@ -10947,20 +10995,28 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       const key = item.propertyName ?? item.name;
       if (item.dotDotDotToken) {
         // `{ a, ...rest }`: a new record of the other fields (a shallow copy, as JavaScript's).
-        if (indexedRecords.has(recordOf(expr.type))) fail(item, 'object rest of a record with an open symbol index is unsupported');
         if (!ts.isIdentifier(item.name)) fail(item, 'object rest must be a name');
         const restType = ownedType(checker.getTypeAtLocation(item.name));
         const restFields = restType && recordFields(restType);
+        const snapshot = table && copySymbolMap(table, { type: expr.type, ir: source });
+        if (table && unshared(restType) === table.type) {
+          const ir = copiedSymbols(table, snapshot, [], excluded, true);
+          // A const dictionary can still have its own entries assigned or deleted.
+          statements.push(...bindTarget(item.name, { type: table.type, ir }, restType === table.type ? true : mutable, locals));
+          continue;
+        }
+        if (table && indexedRecords.get(recordOf(restType)) !== table) fail(item, 'object rest must preserve the open symbol index');
         if (!restFields || tupleOf(restType)) fail(item, 'object rest needs a record type: ' + typeName(checker.getTypeAtLocation(item.name)));
         orderFacts(recordOf(restType)).includes.add(recordOf(expr.type));
         // Of an object whose fields change, the rest is a new object holding the fields' values
         // now; exact while those values are numbers, strings, booleans or bigints (JavaScript
         // would share an array, object or function field with it).
         const plain = type => ['f64', 'text', 'bool', 'bigint'].includes(definedOf(type) ?? nullishOf(type) ?? type);
-        if ((sharedRecordOf(expr.type) || sharedRecordOf(restType)) && !restFields.every(field => plain(field.type))) {
+        if ((sharedRecordOf(expr.type) || sharedRecordOf(restType)) && !restFields.every(field => field.name === table?.key || plain(field.type))) {
           fail(item, 'object rest of an object whose fields change is unsupported where a rest field holds an array, object or function (JavaScript shares it)');
         }
         const values = restFields.map(target => {
+          if (table && target.name === table.key) return copiedSymbols(table, snapshot, [], excluded);
           const field = fields.find(candidate => candidate.name === target.name) ?? fail(item, 'unknown record field ' + target.name);
           if (mayBeUndefined(target.type)) notePresence(presenceKey(restType, target.name),
             { facts: [], edges: [presenceKey(expr.type, field.name)] });
@@ -10971,6 +11027,18 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
         statements.push({ kind: 'let', name: local.name, type: restType, mutable: changes,
           value: recordLiteral(restType, values, key => ownField(expr.type, fields.find(field => field.name === key), source),
             { names: [], symbols: [], source: { type: expr.type, ir: source } }) });
+        continue;
+      }
+      if (table && ts.isComputedPropertyName(key)) {
+        const name = '__tsr_exclude' + forOfEntries++;
+        const value = coerce(expression(key.expression, locals), 'symbol', key.expression);
+        statements.push({ kind: 'let', name, type: 'symbol', mutable: false, value });
+        const symbol = { kind: 'variable', name };
+        excluded.push(symbol);
+        const ir = symbolLookup(table, { type: expr.type, ir: source }, { ir: symbol }, 'mapget');
+        const type = definedOf(table.value) ? table.value : optionalOf(table.value);
+        const read = item.initializer ? elementDefault(item, { type, ir }, locals) : narrowRead({ type, ir }, item.name);
+        statements.push(...bindTarget(item.name, read, mutable, locals));
         continue;
       }
       const keyText = ts.isIdentifier(key) || ts.isStringLiteral(key) ? key.text : undefined;
@@ -14726,17 +14794,22 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       args: callArguments(info.ctorBinding, node, args, locals) } };
   }
 
-  // Array.isArray and the built-in array constructors test the runtime
-  // alternative, including Buffer's Uint8Array prototype.
-  function arrayTest(node, name, locals) {
+  // Array.isArray and instanceof test the runtime alternative, including
+  // shared collection handles and Buffer's Uint8Array prototype.
+  function builtinInstanceTest(node, name, locals) {
     const value = expression(node, locals);
-    if (value.type === DYN) fail(node, 'an array test needs a known value type');
+    if (value.type === DYN) fail(node, 'a built-in instance test needs a known value type');
     const type = unshared(value.type);
     const base = nullishOf(type) ?? definedOf(type) ?? type;
     const members = unionOf(base);
     const target = TYPED_ARRAYS.get(name);
     const matches = member => {
-      if (name === 'Array') return elementOf(unshared(member)) || member === 'match'
+      member = unshared(member);
+      if (name === 'Date') return member === 'date';
+      if (name === 'RegExp') return member === 'regexp';
+      if (name === 'Map') return mapOf(member);
+      if (name === 'Set') return setOf(member);
+      if (name === 'Array') return elementOf(member) || member === 'match'
         || classOf(member) && classList.some(info => info.name === classOf(member) && info.items);
       if (member === 'host<buffer>') return name === 'Uint8Array';
       if (heldMember(member) === 'typed<u8>' && isArrayBuffer(checker.getNonNullableType(typeAt(node)))) {
@@ -14790,8 +14863,8 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
         return tests.length ? tests.reduce((left, right) => ({ kind: 'binary', op: '||', left, right })) : FALSE;
       }) };
     }
-    if (ts.isIdentifier(right) && (right.text === 'Array' || right.text === 'ArrayBuffer' || TYPED_ARRAYS.has(right.text))
-        && builtin(right)) return arrayTest(node.left, right.text, locals);
+    if (ts.isIdentifier(right) && (['Date', 'RegExp', 'Map', 'Set', 'Array', 'ArrayBuffer'].includes(right.text)
+        || TYPED_ARRAYS.has(right.text)) && builtin(right)) return builtinInstanceTest(node.left, right.text, locals);
     let info = (ts.isIdentifier(right) || ts.isPropertyAccessExpression(right)) && classBySymbol.get(targetSymbol(right));
     if (!info && ts.isIdentifier(right) && right.text === 'Error' && builtin(right) && errorRoot) info = errorRoot;
     if (!info) fail(node.right, 'instanceof requires a class declared in the compiled modules');

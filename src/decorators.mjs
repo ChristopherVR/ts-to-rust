@@ -24,6 +24,131 @@ import { afterImports } from './rewrite-imports.mjs';
 
 const K = ts.SyntaxKind;
 
+// Unlike module decorators, local decorators cannot be evaluated once and
+// snapshotted. Specialize simple standard decorators on their fixed metadata,
+// leaving the actual calls in static blocks and field initializers.
+export function lowerLocalDecorators({ checker, files, edits, runtimeNodes, decoratorNodes, fresh, fail }) {
+  let changed = false;
+  for (const file of files) {
+    (function visit(node) {
+      if (ts.isClassDeclaration(node) && node.name && ts.isBlock(node.parent)
+          && ts.findAncestor(node, ts.isFunctionLike)) lower(node, node.name.text);
+      if (ts.isClassExpression(node) && ts.isVariableDeclaration(node.parent) && ts.isIdentifier(node.parent.name)
+          && ts.isVariableStatement(node.parent.parent.parent) && ts.isBlock(node.parent.parent.parent.parent)
+          && ts.findAncestor(node, ts.isFunctionLike)) lower(node, node.name?.text ?? node.parent.name.text);
+      ts.forEachChild(node, visit);
+    })(file);
+
+    function lower(node, name) {
+      const calls = [];
+      const after = [];
+      // tsc applies static methods, instance methods, static fields, instance
+      // fields, then the class. Each decorator list runs bottom to top.
+      for (const field of [false, true]) for (const stat of [true, false]) {
+        for (const member of node.members) {
+          if (ts.isPropertyDeclaration(member) !== field || !!member.modifiers?.some(m => m.kind === K.StaticKeyword) !== stat) continue;
+          const decorators = ts.canHaveDecorators(member) && ts.getDecorators(member);
+          if (!decorators?.length) continue;
+          const kind = field ? 'field' : ts.isMethodDeclaration(member) ? 'method'
+            : ts.isGetAccessorDeclaration(member) ? 'getter' : ts.isSetAccessorDeclaration(member) ? 'setter' : undefined;
+          if (!kind || !ts.isIdentifier(member.name) || member.modifiers?.some(m => m.kind === K.AccessorKeyword)) {
+            fail(member, 'a decorated local member needs an ordinary field, method or getter/setter with an identifier name');
+          }
+          apply(member, decorators, { kind, name: member.name.text, static: stat, private: false });
+        }
+      }
+      apply(node, ts.getDecorators(node) ?? [], { kind: 'class', name });
+      if (calls.length) edits.get(file).push({ start: node.members.pos, end: node.members.pos, text: ` static { ${calls.join(' ')} } ` });
+      if (after.length) edits.get(file).push({ start: node.members.end, end: node.members.end, text: ` static { ${after.join(' ')} } ` });
+
+      function apply(target, decorators, metadata) {
+        const initializers = [];
+        for (const decorator of [...decorators].reverse()) {
+          const ref = decorator.expression;
+          const symbol = ts.isIdentifier(ref) && checker.getSymbolAtLocation(ref);
+          const original = symbol && (symbol.flags & ts.SymbolFlags.Alias ? checker.getAliasedSymbol(symbol) : symbol);
+          const fn = original?.valueDeclaration;
+          if (!fn || !ts.isFunctionDeclaration(fn) || !ts.isSourceFile(fn.parent) || !files.has(fn.parent)
+              || !fn.body || fn.asteriskToken || fn.modifiers?.some(m => m.kind === K.AsyncKeyword)
+              || fn.parameters.length > 2 || fn.parameters.some(p => !ts.isIdentifier(p.name) || p.initializer || p.dotDotDotToken || p.name.text === 'this')) {
+            fail(ref, 'a local decorator must name a module-level function with plain parameters');
+          }
+          const [value, context] = fn.parameters.map(p => checker.getSymbolAtLocation(p.name));
+          const render = part => {
+            runtimeNodes.push(part);
+            return emitNode(part, child => {
+              if (ts.isPropertyAccessExpression(child) && context && ts.isIdentifier(child.expression)
+                  && checker.getSymbolAtLocation(child.expression) === context && Object.hasOwn(metadata, child.name.text)
+                  && !written(child)) return JSON.stringify(metadata[child.name.text]);
+              if (ts.isIdentifier(child)) {
+                const id = ts.isShorthandPropertyAssignment(child.parent) ? checker.getShorthandAssignmentValueSymbol(child.parent)
+                  : checker.getSymbolAtLocation(child);
+                if (id && (id === value || id === context || id === original) || child.text === 'arguments') {
+                  fail(child, 'local decorators can read only fixed context metadata and cannot use the target');
+                }
+              }
+              if (child.kind === K.ThisKeyword || ts.isClassLike(child) || ts.isDecorator(child)) {
+                fail(child, 'a local decorator cannot use this or declare another class');
+              }
+            });
+          };
+          const helper = (params, type, body) => {
+            const name = fresh('__tsr_local_decorator');
+            const remote = fn.parent !== file;
+            if (remote) {
+              const imported = symbol.declarations?.find(ts.isImportSpecifier);
+              if (!imported) fail(ref, 'a local decorator from another module needs a named import');
+              const at = afterImports(file);
+              edits.get(file).push({ start: at, end: at, text: `\nimport { ${name} } from ${imported.parent.parent.parent.moduleSpecifier.getText()};\n` });
+            }
+            edits.get(fn.parent).push({ start: fn.parent.end, end: fn.parent.end,
+              text: `\n${remote ? 'export ' : ''}function ${name}(${params}): ${type} { ${body} }\n` });
+            return name;
+          };
+          const effects = [];
+          for (const statement of fn.body.statements) {
+            const expr = ts.isExpressionStatement(statement) && statement.expression;
+            if (expr && metadata.kind === 'class' && context && ts.isCallExpression(expr)
+                && ts.isPropertyAccessExpression(expr.expression) && expr.expression.name.text === 'addInitializer'
+                && checker.getSymbolAtLocation(expr.expression.expression) === context && expr.arguments.length === 1) {
+              const init = expr.arguments[0];
+              if (!ts.isArrowFunction(init) || init.parameters.length || init.modifiers?.length) {
+                fail(init, 'a local class initializer needs a synchronous parameterless arrow');
+              }
+              const body = render(init.body);
+              after.push(helper('', 'void', ts.isBlock(init.body) ? body.slice(1, -1) : body + ';') + '();');
+            } else if (expr) effects.push(render(statement));
+            else if (ts.isReturnStatement(statement) && statement === fn.body.statements.at(-1) && metadata.kind === 'field') {
+              const init = statement.expression;
+              if (!target.initializer || !init || !(ts.isArrowFunction(init) || ts.isFunctionExpression(init))
+                  || init.name || init.modifiers?.length || init.asteriskToken || init.parameters.length !== 1
+                  || !ts.isIdentifier(init.parameters[0].name) || !init.parameters[0].type || init.parameters[0].initializer
+                  || init.parameters[0].dotDotDotToken || init.parameters[0].questionToken) {
+                fail(statement, 'a local field decorator needs an initialized field and a function of one typed parameter');
+              }
+              const body = render(init.body);
+              initializers.push(helper(init.parameters[0].getText(), (init.type ?? init.parameters[0].type).getText(),
+                ts.isBlock(init.body) ? body.slice(1, -1) : `return ${body};`));
+            } else fail(statement, 'local decorators support expression statements and field initializer returns');
+          }
+          if (effects.length) calls.push(helper('', 'void', effects.join('\n')) + '();');
+          decoratorNodes.push(decorator);
+          edits.get(file).push(blank(file.text, decorator.getStart(file), decorator.end));
+          changed = true;
+        }
+        // tsc prepends field initializers as it applies the decorators.
+        if (initializers.length) {
+          const start = target.initializer.getStart(file);
+          const end = target.initializer.end;
+          edits.get(file).push({ start, end: start, text: initializers.join('(') + '(' });
+          edits.get(file).push({ start: end, end, text: ')'.repeat(initializers.length) });
+        }
+      }
+    }
+  }
+  return changed;
+}
+
 const PRELUDE = `
 const __tsr_rec = { apps: [], fns: new Map() };
 globalThis.__tsr_rec = __tsr_rec;

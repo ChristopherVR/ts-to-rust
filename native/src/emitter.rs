@@ -3483,9 +3483,15 @@ impl<'m> Emitter<'m> {
         let call_suffix = format!("({emitted})");
         if let Some(function) = body.strip_suffix(&call_suffix)
             && !function.is_empty()
-            && function
+            && (matches!(
+                then,
+                Expr::Union {
+                    op: UnionOp::Wrap,
+                    ..
+                }
+            ) || function
                 .chars()
-                .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == ':')
+                .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == ':'))
         {
             return Ok((result, format!("({scrutinee}).{method}({function})")));
         }
@@ -5376,12 +5382,10 @@ impl<'m> Emitter<'m> {
             (true, Scalar::Text) => format!("{text}.clone()"),
             (true, _)
                 if member.union_object_element().is_some()
-                    || member.is_class()
+                    || member.union_handle()
                     || member == Scalar::bigint()
                     || member.func_signature().is_some()
-                    || member.promised().is_some()
-                    || member == Scalar::host(crate::types::Host::Buffer)
-                    || member == Scalar::date() =>
+                    || member.promised().is_some() =>
             {
                 format!("{text}.clone()")
             }

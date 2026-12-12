@@ -159,7 +159,7 @@ Module-level declarations, loop-header declarations and arbitrary structural dis
 - An [Array subclass](classes.md) can declare `static get [Symbol.species]() { return Array; }` to produce plain arrays.
 - `static [Symbol.hasInstance](value)` of a class or a base class decides `x instanceof Class`.
 
-A record type can declare fixed symbol fields or one open symbol index signature. Combining both in the same type is unsupported. Class member declarations need fixed keys. Other unsupported uses include additional well-known symbols as member names such as `Symbol.isConcatSpreadable` and custom species constructors, symbol-keyed properties of `globalThis` (`globalThis[Symbol.for(key)]`), and conversions of `Error` subclasses through these members. The checker rejects implicit conversions of a symbol to a string (template literals, `+`), which throw in JavaScript.
+A record type can combine declared symbol fields with one [open symbol index](records.md#dictionaries) when their value types match. A dynamic key and a declared key that refer to the same symbol access the same property. Class member declarations need fixed keys. Other unsupported uses include additional well-known symbols as member names such as `Symbol.isConcatSpreadable` and custom species constructors, symbol-keyed properties of `globalThis` (`globalThis[Symbol.for(key)]`), and conversions of `Error` subclasses through these members. The checker rejects implicit conversions of a symbol to a string (template literals, `+`), which throw in JavaScript.
 
 ## Host feature detection
 

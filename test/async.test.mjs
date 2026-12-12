@@ -1426,10 +1426,147 @@ export async function reason(): Promise<string> {
 `, ['run', 'reason']);
 });
 
+test('mixed then getters retain mutable Date, RegExp and Buffer identities across jobs', async t => {
+  await compare(t, LOG + `
+import { Buffer } from 'node:buffer';
+type Handler = (ok: (value: number) => void) => void;
+type Choice = Handler | Date | RegExp | Buffer | number[];
+class Slot { constructor(public value: Choice) {} }
+class Source {
+  mode = 0;
+  constructor(readonly log: Log, readonly date: Date, readonly pattern: RegExp, readonly data: Buffer) {}
+  get then(): Choice {
+    const n = this.mode;
+    this.log.put('get' + n);
+    if (n === 0) return this.date;
+    if (n === 1) return this.pattern;
+    if (n === 2) return this.data;
+    if (n === 3) return ok => {
+      this.log.put('run');
+      ok(this.date.getTime() + this.pattern.lastIndex + this.data.readUInt8(0));
+    };
+    if (n === 4) return new Date(12);
+    if (n === 5) return [4];
+    throw new Error('lookup');
+  }
+}
+function change(value: Choice): void {
+  if (value instanceof Date) value.setTime(123);
+  else if (value instanceof RegExp) value.lastIndex = 2;
+  else if (value instanceof Uint8Array) value.writeUInt8(7, 0);
+  else if (Array.isArray(value)) value.push(3);
+}
+function observe(item: Source, log: Log): void {
+  Promise.resolve<Source | number>(item).then(x => {
+    if (typeof x === 'number') log.put('number' + x);
+    else log.put(x === item ? 'same' : 'other');
+  }, e => log.put('reject ' + String(e)));
+}
+export async function run(): Promise<string> {
+  const log = new Log();
+  const date = new Date(12);
+  const pattern = /a/g;
+  const data = Buffer.from('a');
+  const item = new Source(log, date, pattern, data);
+  const slot = new Slot(item.then);
+  const time = slot.value;
+  observe(item, log);
+  item.mode = 1;
+  slot.value = item.then;
+  const regex = slot.value;
+  observe(item, log);
+  item.mode = 2;
+  slot.value = item.then;
+  observe(item, log);
+  item.mode = 3;
+  observe(item, log);
+  change(time);
+  change(regex);
+  change(slot.value);
+  item.mode = 4;
+  log.put(item.then === item.then ? 'same' : 'fresh');
+  log.put(item.then instanceof Date ? 'date' : 'other');
+  item.mode = 5;
+  const list = item.then;
+  change(list);
+  item.mode = -1;
+  try { slot.value = item.then; } catch (e) { log.put(String(e)); }
+  observe(item, log);
+  queueMicrotask(() => log.put('tick'));
+  await 0;
+  log.put(time === date ? 'date' : 'other');
+  log.put(regex === pattern ? 'regex' : 'other');
+  log.put(slot.value === data ? 'data' : 'other');
+  if (Array.isArray(list)) log.put(list.join(','));
+  log.put('time' + date.getTime() + '/index' + pattern.lastIndex + '/byte' + data.readUInt8(0));
+  await 0;
+  return log.text;
+}
+`, ['run']);
+});
+
+test('mixed then getters retain mutable collections and typed arrays', async t => {
+  await compare(t, LOG + `
+type Table = Record<string, number>;
+type Choice = ((ok: (value: number) => void) => void) | Map<string, number> | Set<number> | Uint8Array | Table;
+class Source {
+  mode = 0;
+  constructor(readonly map: Map<string, number>, readonly set: Set<number>, readonly bytes: Uint8Array,
+    readonly table: Table) {}
+  get then(): Choice {
+    if (this.mode === 0) return this.map;
+    if (this.mode === 1) return this.set;
+    if (this.mode === 2) return this.bytes;
+    if (this.mode === 3) return this.table;
+    return ok => ok(this.map.get('a')! + this.set.size + this.bytes[0]! + this.table['x']!);
+  }
+}
+function change(value: Choice): void {
+  if (value instanceof Map) value.set('a', 7);
+  else if (value instanceof Set) value.add(9);
+  else if (value instanceof Uint8Array) value[0] = 8;
+  else if (typeof value !== 'function') value['x'] = 10;
+}
+export async function run(): Promise<string> {
+  const log = new Log();
+  const map = new Map<string, number>();
+  const set = new Set<number>();
+  const bytes = new Uint8Array([1]);
+  const table: Table = {};
+  const item = new Source(map, set, bytes, table);
+  const first = item.then;
+  item.mode = 1;
+  const second = item.then;
+  item.mode = 2;
+  const third = item.then;
+  item.mode = 3;
+  const fourth = item.then;
+  Promise.resolve<Source | number>(item).then(x => log.put(x === item ? 'same' : 'other'));
+  item.mode = 4;
+  Promise.resolve<Source | number>(item).then(x => {
+    if (typeof x === 'number') log.put('result' + x);
+  });
+  change(first);
+  change(second);
+  change(third);
+  change(fourth);
+  queueMicrotask(() => log.put('tick'));
+  await 0;
+  log.put(first === map ? 'map' : 'other');
+  log.put(second === set ? 'set' : 'other');
+  log.put(third === bytes ? 'bytes' : 'other');
+  log.put(fourth === table ? 'table' : 'other');
+  log.put('values' + map.get('a') + ':' + set.has(9) + ':' + bytes[0] + ':' + table['x']);
+  await 0;
+  return log.text;
+}
+`, ['run']);
+});
+
 test('mixed then getters reject direct reads of unrepresentable combinations', t => {
   rejects(t, `
     class Source {
-      get then(): ((ok: (n: number) => void) => void) | number[] | Date {
+      get then(): ((ok: (n: number) => void) => void) | number[] | DataView {
         return [4];
       }
     }
@@ -1437,7 +1574,7 @@ test('mixed then getters reject direct reads of unrepresentable combinations', t
   `, /can only be read by promise resolution/);
   rejects(t, `
     class Source {
-      get then(): ((ok: (n: number) => void) => void) | number | { id: number } | Date {
+      get then(): ((ok: (n: number) => void) => void) | number | { id: number } | DataView {
         return { id: 4 };
       }
     }

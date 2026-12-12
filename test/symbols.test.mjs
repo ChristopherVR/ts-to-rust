@@ -726,26 +726,78 @@ export function main(): string {
   const out = [String(row.id), Object.keys(row).join(), String(k in row), String(row[k]),
     String(Object.getOwnPropertySymbols(row)[0] === k)];
   const copy: Mutable = { ...alias };
+  const extended: Mutable = { ...alias, id: 11, [k]: 4 };
   alias[k] = 9;
   delete copy[k];
-  out.push(String(row[k]), String(k in copy), String(k in alias));
+  out.push(String(row[k]), String(k in copy), String(k in alias), String(extended[k]), String(extended.id));
   return out.join('|');
+}
+`, ['main']);
+});
+
+test('open symbol index shares declared keys and copies rest and leading spread in JS order', async t => {
+  await compareStrings(t, `
+const fixed = Symbol.for('fixed');
+const optional = Symbol('same');
+const fresh = Symbol('same');
+type Row = { title: string; id: string; [fixed]: string; [optional]?: string; [k: symbol]: string };
+function label(k: symbol): string { return k === optional ? 'optional' : k === fresh ? 'fresh' : Symbol.keyFor(k) ?? '?'; }
+function change(r: Row): string { delete r[optional]; r[fresh] = 'changed'; return 'after'; }
+function remove(r: Row, key: symbol): void { delete r[key]; }
+export function main(): string {
+  const row: Row = { id: 'i', [fresh]: 'f', [fixed]: 'one', title: 't', [optional]: 'present' };
+  const alias = row;
+  const k = Symbol.for('fixed');
+  alias[k] = 'two';
+  const out = [row[fixed], row[optional] ?? 'missing', Object.keys(row).join()];
+  const copy: Row = { ...row, title: change(row), [fixed]: 'copy', [Symbol.for('extra')]: 'last' };
+  out.push(row[fresh] ?? '-', copy[fresh] ?? '-', copy[fixed], row[fixed], copy.title,
+    Object.getOwnPropertySymbols(copy).map(label).join(), Object.getOwnPropertySymbols(row).map(label).join());
+  const { [fixed]: value, title, ...rest } = copy;
+  out.push(value, title, String(fixed in rest), rest.id, Object.getOwnPropertySymbols(rest).map(label).join());
+  delete rest[optional];
+  out.push(String(optional in copy), String(optional in rest), JSON.stringify(rest));
+  remove(alias, k);
+  out.push(row[fixed] ?? 'missing', String(Object.hasOwn(row, fixed)));
+  row[fixed] = 'again';
+  out.push(Object.getOwnPropertySymbols(alias).map(label).join(), copy[fixed]);
+  return out.join('|');
+}
+`, ['main']);
+});
+
+test('open symbol index rest can produce a standalone dictionary', async t => {
+  await compareStrings(t, `
+type Row = { title: string; [k: symbol]: string };
+const a = Symbol('a');
+const b = Symbol('b');
+let calls = 0;
+function pick(): symbol { calls++; return a; }
+export function main(): string {
+  const row: Row = { title: 'one', [a]: 'A', [b]: 'B' };
+  const { title, ...other } = row;
+  const alias = other;
+  alias[a] = 'changed';
+  const { [pick()]: taken = 'none', title: first, ...rest } = row;
+  delete rest[b];
+  return [title, first, taken, String(calls), String(a in rest), String(b in row), other[a] ?? '-', row[a] ?? '-'].join('|');
 }
 `, ['main']);
 });
 
 test('open symbol index rejects copies that would share or lose symbol entries', async t => {
   await rejects(t, [
-    ['spread and overwrite', `export function f(): string {
+    ['later spread', `export function f(): string {
       const row: Row = { title: 'one' };
-      const other: Row = { ...row, title: 'two' };
+      const other: Row = { [Symbol('other')]: 'two', ...row };
       return other.title;
-    }`, /single spread/u],
-    ['rest', `export function f(): string {
-      const row: Row = { title: 'one', [Symbol.for('x')]: 'value' };
-      const { title, ...other } = row;
-      return title + String(Object.getOwnPropertySymbols(other).length);
-    }`, /object rest.*open symbol index/u],
+    }`, /single leading spread/u],
+    ['incompatible value types', `const key = Symbol('key');
+      type Other = { title: string; [key]: number; [s: symbol]: number | string };
+      export function f(): string {
+        const row: Other = { title: 'one', [key]: 1 };
+        return row.title;
+      }`, /must match the value type/u],
   ], 'type Row = { title: string; [key: symbol]: string };\n');
 });
 

@@ -470,6 +470,32 @@ impl Scalar {
         {
             return Some(Self::intern(Def::Union(members.to_vec())));
         }
+        let mut ordered: Vec<Self> = [Self::F64, Self::Bool, Self::Text]
+            .into_iter()
+            .filter(|member| members.contains(member))
+            .collect();
+        // A callable union holds distinct shared handles for its object
+        // alternatives, including built-ins, shared arrays and records.
+        if let Some(function) = members.iter().find(|ty| ty.func_signature().is_some()) {
+            for extra in [Self::bigint(), Self::symbol()] {
+                if members.contains(&extra) {
+                    ordered.push(extra);
+                }
+            }
+            let mut rest = members.iter().filter(|member| !ordered.contains(member));
+            if rest.next() != Some(function) {
+                return None;
+            }
+            let objects: Vec<_> = rest.copied().collect();
+            ordered.push(*function);
+            for object in objects {
+                if !object.union_handle() || ordered.contains(&object) {
+                    return None;
+                }
+                ordered.push(object);
+            }
+            return (ordered.len() >= 2).then(|| Self::intern(Def::Union(ordered)));
+        }
         let date = Self::date();
         let buffer = Self::host(Host::Buffer);
         let typed = members
@@ -482,37 +508,12 @@ impl Scalar {
         if typed == Some(Self::typed_of(Typed::View)) {
             return None;
         }
-        let mut ordered: Vec<Self> = [Self::F64, Self::Bool, Self::Text, date, buffer]
-            .into_iter()
-            .chain(typed)
-            .filter(|member| members.contains(member))
-            .collect();
-        // A callable union holds distinct shared handles for its object
-        // alternatives, including shared arrays and records.
-        if let Some(function) = members.iter().find(|ty| ty.func_signature().is_some()) {
-            for extra in [Self::bigint(), Self::symbol()] {
-                if members.contains(&extra) {
-                    ordered.push(extra);
-                }
-            }
-            let mut rest = members.iter().filter(|member| !ordered.contains(member));
-            if ordered
-                .iter()
-                .any(|ty| *ty == date || *ty == buffer || ty.typed().is_some())
-                || rest.next() != Some(function)
-            {
-                return None;
-            }
-            let objects: Vec<_> = rest.copied().collect();
-            ordered.push(*function);
-            for object in objects {
-                if !object.is_class() || ordered.contains(&object) {
-                    return None;
-                }
-                ordered.push(object);
-            }
-            return (ordered.len() >= 2).then(|| Self::intern(Def::Union(ordered)));
-        }
+        ordered.extend(
+            [date, buffer]
+                .into_iter()
+                .chain(typed)
+                .filter(|member| members.contains(member)),
+        );
         let mut rest = members.iter().filter(|member| !ordered.contains(member));
         if let Some(&last) = rest.next() {
             if rest.next().is_some() || members.contains(&date) {
@@ -571,6 +572,13 @@ impl Scalar {
         Self::variant_in(&members, member)
     }
 
+    pub(crate) fn union_handle(self) -> bool {
+        matches!(
+            self.def(),
+            Def::Class(_) | Def::Date | Def::RegExp | Def::Host(Host::Buffer)
+        )
+    }
+
     pub(crate) fn object_variant(index: usize) -> String {
         if index == 0 {
             "Object".to_owned()
@@ -580,10 +588,10 @@ impl Scalar {
     }
 
     fn variant_in(members: &[Self], member: Self) -> Option<String> {
-        if member.is_class() {
+        if member.union_handle() && members.iter().any(|ty| ty.func_signature().is_some()) {
             let index = members
                 .iter()
-                .filter(|ty| ty.is_class())
+                .filter(|ty| ty.union_handle())
                 .position(|ty| *ty == member)?;
             return Some(Self::object_variant(index));
         }
@@ -604,6 +612,7 @@ impl Scalar {
             _ if member.union_object_element().is_some() => Some("Array"),
             _ if member.promised().is_some() => Some("Promise"),
             _ if member.func_signature().is_some() => Some("Function"),
+            _ if member.is_class() => Some("Object"),
             _ => None,
         }
         .map(str::to_owned)
@@ -1216,16 +1225,16 @@ impl fmt::Display for Scalar {
                 {
                     params.push(promise.to_string());
                 }
-                if members.contains(&buffer) {
+                let callable = members
+                    .iter()
+                    .find(|member| member.func_signature().is_some());
+                if callable.is_none() && members.contains(&buffer) {
                     params.push(buffer.to_string());
                 }
                 if let Some(kind) = members.iter().find_map(|member| member.typed()) {
                     params.push(kind.rust().to_owned());
                 }
-                if let Some(function) = members
-                    .iter()
-                    .find(|member| member.func_signature().is_some())
-                {
+                if let Some(function) = callable {
                     for extra in [Self::bigint(), Self::symbol()] {
                         if members.contains(&extra) {
                             params.push(extra.to_string());
@@ -1236,7 +1245,13 @@ impl fmt::Display for Scalar {
                 params.extend(
                     members
                         .iter()
-                        .filter(|ty| ty.is_class())
+                        .filter(|ty| {
+                            if callable.is_some() {
+                                ty.union_handle()
+                            } else {
+                                ty.is_class()
+                            }
+                        })
                         .map(Self::to_string),
                 );
                 if let Some(element) = members.last().and_then(|ty| ty.element()) {
