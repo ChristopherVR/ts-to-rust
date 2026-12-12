@@ -1266,6 +1266,75 @@ export function run(): string { make(3); make(8); return trace.join('|'); }
 ` });
 });
 
+test('local member initializers keep per-member queues, receivers and derived construction order', t => {
+  matchesNode(t, { 'entry.ts': `
+const trace: string[] = [];
+function step(label: string): number { trace.push(label); return 2; }
+function watch(label: string) {
+  return (_target: unknown, ctx: ClassMemberDecoratorContext) => {
+    trace.push('apply:' + label);
+    ctx.addInitializer(() => { trace.push('init:' + label + ':' + String(ctx.name)); });
+    ctx.addInitializer(() => { trace.push('done:' + label); });
+  };
+}
+function bump(_target: unknown, ctx: ClassFieldDecoratorContext) {
+  ctx.addInitializer(function (this: any) { this.x += 5; trace.push('bump:' + this.x); });
+}
+function finish(_target: unknown, ctx: ClassAccessorDecoratorContext) {
+  ctx.addInitializer(function (this: any) {
+    trace.push('finish:' + this.y);
+    this.y = this.read() + 3;
+    trace.push('same:' + (this.self() === this));
+  });
+}
+class Base { constructor() { trace.push('base'); } }
+function make(n: number): void {
+  class Local extends Base {
+    @watch('outer' + n) @watch('inner') @bump x = step('x');
+    @watch('static-x') @bump static x = step('static-x');
+    @watch('getter') get z(): number { return this.x; }
+    @watch('instance') read(): number { return this.x + this.y; }
+    @watch('static') static read(): number { return this.x; }
+    static { trace.push('block:' + this.x); }
+    @watch('static-y') static accessor y = step('static-y');
+    @watch('y') @finish accessor y = step('y');
+    self(): Local { return this; }
+    constructor() { super(); trace.push('ctor:' + this.y); }
+  }
+  trace.push('defined:' + Local.x + ':' + Local.y);
+  const a = new Local();
+  const b = new Local();
+  trace.push('sum:' + (a.read() + b.read()));
+}
+export function run(): string { make(1); make(2); return trace.join('|'); }
+` });
+});
+
+test('a throwing local initializer interrupts construction before later fields', t => {
+  matchesNode(t, { 'entry.ts': `
+const trace: string[] = [];
+function stop(_target: unknown, ctx: ClassFieldDecoratorContext) {
+  ctx.addInitializer(() => { trace.push('stop'); throw new Error('halt'); });
+  ctx.addInitializer(() => { trace.push('late'); });
+}
+function step(label: string): number { trace.push(label); return 1; }
+class Base { constructor() { step('base'); } }
+export function run(): string {
+  class Local extends Base { @stop x = step('x'); y = step('y'); }
+  try { const a = new Local(); trace.push(String(a.y)); } catch (error) { trace.push(String(error)); }
+  try {
+    class Another {
+      @stop static first = step('first');
+      static second = step('second');
+      static { step('block'); }
+    }
+    trace.push(String(Another.second));
+  } catch (error) { trace.push(String(error)); }
+  return trace.join('|');
+}
+` });
+});
+
 test('local field captures initialize in order before the constructor body', t => {
   matchesNode(t, { 'entry.ts': `
 const trace: string[] = [];
@@ -1302,6 +1371,10 @@ test('decorators, mixins and classes in functions fail closed where they would d
   const { write, compile } = workspace(t);
   const method = 'class A { y = 1; @dec m(): number { return 1; } }\nexport function f(): number { return new A().m(); }';
   for (const [source, message] of [
+    ['function d(_v: unknown, c: ClassFieldDecoratorContext) { c.addInitializer(() => {}); }\nexport function f(): number { class A { @d x = 1; constructor(public n: number) {} } return new A(1).x; }',
+      /before constructor parameter properties/u],
+    ['function d(_v: unknown, c: ClassFieldDecoratorContext) { c.addInitializer(async () => {}); }\nexport function f(): number { class A { @d x = 1; } return new A().x; }',
+      /synchronous parameterless function/u],
     ['function dec(v: unknown) { return { init(this: unknown, v: number) { return this ? v : 0; } }; }\nexport function f(): number { class A { @dec accessor x = 1; } return new A().x; }',
       /a local initializer can read only earlier data fields/u],
     ['export function f(): number { class A { static accessor x = 1; } class B extends A {} return B.x; }',

@@ -148,6 +148,8 @@ A `Buffer.from` input can be a string, a Buffer, a typed array or an ordinary or
 
 A numeric index or `length` read can select between an ordinary or shared array, a typed array, a Buffer and a string. The shared array keeps its identity when another reference changes its contents. The index runs once, even if the receiver is null or undefined. Missing elements read as `undefined` and numeric operators such as `^` convert numeric strings as in JavaScript.
 
+An indexed assignment such as `reader.data[i] = 258` evaluates the receiver, key and value in order. It returns 258 even when a Uint8Array or Buffer stores 2. A nullish receiver throws after evaluating the value. Assigning to a string throws in strict mode and leaves the string unchanged in sloppy mode.
+
 A lookup such as `table[reader.data[i]]` accepts a mix of numbers, strings and missing keys. A string must spell an array index exactly. For example, `"1"` selects the second element while `"01"` and `" "` select neither element.
 
 A field holding several input types can call `slice` on strings, ordinary arrays, Uint8Arrays and Buffers. Dispatch preserves the receiver’s slice semantics, including Buffer views. Numeric strings and other primitive bounds follow JavaScript conversion rules. An explicit `undefined` end extends to the full length. For `toString(encoding, start, end)`, a Buffer decodes the requested byte range, a string returns itself and an array or Uint8Array joins its elements with commas. Arguments run in order even when the receiver ignores them. A mixed field can also call `charCodeAt` and `substring` on strings. A nullish receiver throws before the arguments run, while a receiver missing the method throws after the arguments run.

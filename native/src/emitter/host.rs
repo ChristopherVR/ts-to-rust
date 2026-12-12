@@ -1184,6 +1184,15 @@ const OPS: &[Op] = &[
         true
     ),
     op!(
+        "buffer.wrap",
+        NODE_BUFFER,
+        "wrap",
+        None,
+        [Value(buffer), Value(number), Value(optional_number)],
+        Returns::Type(buffer),
+        true
+    ),
+    op!(
         "buffer.fromBytes",
         NODE_BUFFER,
         "from_bytes",

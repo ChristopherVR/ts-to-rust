@@ -2,6 +2,73 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { dependencies, matchesNode, runRust, success, workspace } from './support/host.mjs';
 
+test('legacy Buffer calls and constructors copy bytes and validate numeric sizes', async t => {
+  await matchesNode(t, `
+    import { Buffer as B } from 'node:buffer';
+    function size(n: number): string {
+      try { return new B(n).toString('hex'); }
+      catch (e) { return e instanceof Error ? e.name + '/' + e.message : 'bad'; }
+    }
+    export function run(): string {
+      const a = new B('4142', 'hex');
+      const b = B(a);
+      a[0] = 67;
+      const c = new B(new Uint16Array([258, 513]));
+      return [a.toString(), b.toString(), c.toString('hex'), B([255, 256]).toString('hex'),
+        size(-1), size(NaN), size(3.8), B(2).toString('hex')].join('/');
+    }
+  `);
+});
+
+test('Buffer wrapping shares ArrayBuffer bytes across offsets, slices and constructors', async t => {
+  await matchesNode(t, `
+    export function run(): string {
+      const data = new ArrayBuffer(6);
+      const first = Buffer.from(data, 1, 3);
+      const second = new Buffer(data, 2, 4);
+      const whole = Buffer(data);
+      const window = Buffer.from(first.buffer, first.byteOffset, first.byteLength);
+      first[1] = 255;
+      const copy = Buffer.from(second);
+      second.writeUInt16BE(258, 0);
+      window[0] = 4;
+      return [first.toString('hex'), second.toString('hex'), whole.toString('hex'),
+        copy.toString('hex'), String(whole === Buffer.from(data)), String(data.byteLength),
+        String(window === first), window.toString('hex')].join('/');
+    }
+  `);
+});
+
+test('Buffer wrapping rejects mixed consumers and unbounded pooled backing stores', t => {
+  const space = workspace(t);
+  for (const [code, reason] of [
+    ['const data = new ArrayBuffer(4); const view = new Uint8Array(data); return Buffer.from(data).length + view.length;',
+      /cannot be shared with other kinds of views/u],
+    ["const data = Buffer.from('abc'); return Buffer.from(data.buffer).length;", /byteOffset and byteLength/u],
+    ["const a = Buffer.from('abc'); const b = Buffer.alloc(2); return Buffer.from(a.buffer, b.byteOffset, a.length).length;",
+      /byteOffset and byteLength/u],
+  ]) {
+    space.write('entry.ts', `export function run(): number { ${code} }`);
+    const result = space.compile();
+    assert.notEqual(result.status, 0);
+    assert.match(result.stderr, reason);
+  }
+});
+
+test('Buffer wrapping checks raw offsets and lengths and exposes catchable range errors', async t => {
+  await matchesNode(t, `
+    function check(o: number, n?: number): string {
+      try { return String(Buffer.from(new ArrayBuffer(4), o, n).length); }
+      catch (e) { return e instanceof Error ? e.name + '/' + e.message : 'bad'; }
+    }
+    export function run(): string {
+      return [check(1.9), check(1.9, 2.2), check(1.9, 1.8), check(-0.5, 2), check(-1), check(5),
+        check(-0.9999999999999999, 5), check(3, 2), check(1, -2), check(1, NaN), check(NaN),
+        check(0, Infinity), check(4)].join('/');
+    }
+  `);
+});
+
 test('Buffer numeric methods and aliases preserve endianness, view offsets and adjacent bytes', async t => {
   const calls = [];
   const check = (name, value, width) => {

@@ -105,7 +105,9 @@ const called = Promise.resolve<Source | number>(source);
 // plain fulfills with source. called fulfills with 8.
 ```
 
-A class getter can return inline handlers with different signatures. For example, one branch can resolve a number and another can resolve a string or reject with a numeric code. The getter runs once per lookup. The queued job calls the selected handler, which sees any changes to captured objects made before the job starts.
+A class getter can return inline or stored handlers with different signatures. For example, one branch can resolve a number and another can resolve a string or reject with a numeric code. The getter runs once per lookup. The queued job calls the selected handler, which sees any changes to captured objects made before the job starts.
+
+If a branch returns a handler stored in a field, repeated reads preserve its identity. Replacing the field after `Promise.resolve(item)` affects later lookups. The pending job still calls the original function. A handler can save a callback for later, and forwarding a value to that callback adds no extra promise job.
 
 ```ts
 type Numeric = (ok: (n: number) => void) => void;
@@ -312,6 +314,6 @@ Async arrows and promise callbacks run later, so they own copies of the locals t
 ## Not supported
 
 - Passing a class instance as a general `AsyncIterable` value outside `for await` and async `yield*`, and iterator literals with additional properties. A delegated class `throw` method with a narrower parameter type such as `string` cannot receive every possible reason. Annotate defaulted parameters with `unknown` or `any`.
-- Recursive thenable definitions and ambient declarations with no implementation or interop binding. To combine several callable signatures in a class getter, return inline functions with a void result and one or two callbacks. Each callback takes one number, string, boolean or union of these and returns void. A previously stored function with a narrower signature cannot be widened automatically. For combinations that cannot be stored, such as a handler mixed with a `DataView` and an array, promise resolution and direct `typeof` checks still work when the check does not need to distinguish non-callable alternatives. Stateful literals cannot copy reassigned methods, use runtime-dependent field names or use a `then` arrow capturing lexical `this`. Stateful literals follow the capture restrictions for [local classes](classes.md). Class methods need supported callback signatures. Their rejection callback can take a string, number, boolean, bigint, symbol, compiled `Error` subclass instance or no argument.
+- Recursive thenable definitions and ambient declarations with no implementation or interop binding. To combine several callable signatures in a class getter, use functions with a void result and one or two callbacks. Each callback takes one number, string, boolean or union of these and returns void. A stored handler can use a subset of these callback inputs. For combinations that cannot be stored, such as a handler mixed with a `DataView` and an array, promise resolution and direct `typeof` checks still work when the check does not need to distinguish non-callable alternatives. Stateful literals cannot copy reassigned methods, use runtime-dependent field names or use a `then` arrow capturing lexical `this`. Stateful literals follow the capture restrictions for [local classes](classes.md). Class methods need supported callback signatures. Their rejection callback can take a string, number, boolean, bigint, symbol, compiled `Error` subclass instance or no argument.
 - Async function values outside supported callback positions.
 - Host APIs such as `fetch`, workers and streams. See the [host platform layer](host-apis.md).

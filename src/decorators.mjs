@@ -27,7 +27,7 @@ const K = ts.SyntaxKind;
 // Unlike module decorators, local decorators cannot be evaluated once and
 // snapshotted. Specialize simple standard decorators on their fixed metadata,
 // leaving the actual calls in static blocks and field initializers.
-export function lowerLocalDecorators({ checker, files, edits, runtimeNodes, decoratorNodes, importer, fresh, fail }) {
+export function lowerLocalDecorators({ checker, files, edits, runtimeNodes, decoratorNodes, importer, fresh, fail, instanceHooks = new Set() }) {
   let changed = false;
   for (const file of files) {
     (function visit(node) {
@@ -71,8 +71,8 @@ export function lowerLocalDecorators({ checker, files, edits, runtimeNodes, deco
         const text = factories.sort((a, b) => a.pos - b.pos).map(f => f.text).join('\n');
         edits.get(file).push({ start: at, end: at, text: text + '\n' });
       }
-      if (calls.length) edits.get(file).push({ start: node.members.pos, end: node.members.pos, text: ` static { ${calls.join(' ')} } ` });
-      if (after.length) edits.get(file).push({ start: node.members.end, end: node.members.end, text: ` static { ${after.join(' ')} } ` });
+      if (calls.length) edits.get(file).push({ start: node.members.pos, end: node.members.pos, text: ` static { ${calls.join(' ')} } `, order: -2 });
+      if (after.length) edits.get(file).push({ start: node.members.end, end: node.members.end, text: ` static { ${after.join(' ')} } `, order: 2 });
 
       function apply(target, decorators, metadata) {
         const initializers = [];
@@ -221,14 +221,46 @@ export function lowerLocalDecorators({ checker, files, edits, runtimeNodes, deco
           const statements = ts.isBlock(action.body) ? action.body.statements : [action.body];
           for (const statement of statements) {
             const expr = ts.isExpressionStatement(statement) ? statement.expression : statement === action.body && statement;
-            if (expr && metadata.kind === 'class' && context && ts.isCallExpression(expr)
+            if (expr && context && ts.isCallExpression(expr)
                 && ts.isPropertyAccessExpression(expr.expression) && expr.expression.name.text === 'addInitializer'
                 && checker.getSymbolAtLocation(expr.expression.expression) === context && expr.arguments.length === 1) {
               const init = expr.arguments[0];
               if (!(ts.isArrowFunction(init) || ts.isFunctionExpression(init))
                   || init.parameters.some(p => !ts.isIdentifier(p.name) || p.name.text !== 'this')
                   || init.modifiers?.length || init.name || init.asteriskToken) {
-                fail(init, 'a local class initializer needs a synchronous parameterless function');
+                fail(init, 'a local decorator initializer needs a synchronous parameterless function');
+              }
+              if (metadata.kind !== 'class') {
+                // Method hooks precede all fields. Fields and auto-accessors
+                // have independent queues, each executed after its own value.
+                const at = ts.isPropertyDeclaration(target) ? target.end : node.members.pos;
+                const name = fresh('__tsr_member_init');
+                const early = node.members.some(m => ts.isPropertyDeclaration(m) && m.getStart(file) >= at
+                  && !!m.modifiers?.some(mod => mod.kind === K.StaticKeyword) === metadata.static);
+                let body;
+                if (usesThis(init)) {
+                  const hook = localMethodReplacement({ target, replacement: init, context, captures, render,
+                    checker, importer, files, fresh, fail, auto: { slot: 'hook' } });
+                  body = hook();
+                  if (early) {
+                    (function check(n) {
+                      if (ts.isReturnStatement(n)) fail(n, 'a local initializer before another field cannot return early');
+                      if (!ts.isFunctionLike(n)) ts.forEachChild(n, check);
+                    })(init.body);
+                  }
+                } else {
+                  const text = render(init.body);
+                  body = helper('', 'void', ts.isBlock(init.body) ? text.slice(1, -1) : text + ';');
+                }
+                let text;
+                if (metadata.static) {
+                  text = early || !usesThis(init) ? `static { ${body} }` : `static ${name}(): void { ${body} } static { this.${name}(); }`;
+                } else {
+                  instanceHooks.add(name);
+                  text = `${name}(): void { ${body} }`;
+                }
+                edits.get(file).push({ start: at, end: at, text: '\n' + text + '\n', order: 1 });
+                continue;
               }
               if (usesThis(init)) {
                 const name = fresh('__tsr_after_class');
@@ -392,6 +424,7 @@ function localMethodReplacement({ target, replacement, previous, value, context,
   const body = render(replacement.body, transform);
   const code = ts.isBlock(replacement.body) ? body.slice(1, -1) : `return ${body};`;
   return next => {
+    if (auto?.slot === 'hook') return code;
     if (auto) return `${next}(${signature.join(', ')}): ${auto.slot === 'get' ? auto.type : 'void'} { ${prefix}\n${code}\n}`;
     const modifiers = (target.modifiers ?? []).filter(m => !ts.isDecorator(m) && !(next && m.kind === K.OverrideKeyword))
       .map(m => m.getText() + ' ').join('');

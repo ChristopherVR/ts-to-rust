@@ -73,6 +73,13 @@ interface Buffer extends Uint8Array<ArrayBuffer> {
   subarray(start?: number, end?: number): Buffer;
 }
 interface BufferConstructor {
+  new (size: number): Buffer;
+  new (input: string | ArrayLike<number>, encoding?: string): Buffer;
+  new (input: ArrayBuffer, byteOffset?: number, length?: number): Buffer;
+  (size: number): Buffer;
+  (input: string | ArrayLike<number>, encoding?: string): Buffer;
+  (input: ArrayBuffer, byteOffset?: number, length?: number): Buffer;
+  from(input: ArrayBuffer, byteOffset?: number, length?: number): Buffer;
   alloc(size: number, fill?: number | string | Buffer, encoding?: string): Buffer;
   concat(list: readonly (Buffer | Uint8Array)[], totalLength?: number): Buffer;
   byteLength(input: string | Buffer, encoding?: string): number;

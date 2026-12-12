@@ -90,6 +90,44 @@ export function createPromiseLowering(ctx) {
     return `fn<void;${params.join(';')}>`;
   }
 
+  // A stored handler keeps the signature it was compiled with. Adapt each
+  // callback to the subset of values that handler can supply, retaining the
+  // original identities even if either side saves a function for later.
+  function widenHandler(value, target, node) {
+    const from = ctx.funcOf(value.type);
+    const to = ctx.funcOf(target);
+    if (!from || !to || from.result !== 'void' || to.result !== 'void'
+        || !from.params.length || from.params.length > to.params.length || to.params.length > 2) return;
+    const input = type => {
+      const callback = ctx.funcOf(type);
+      if (callback?.result !== 'void' || callback.params.length !== 1) return;
+      const [arg] = callback.params;
+      const union = ctx.unionAt(arg);
+      if (union && union.type !== arg) return;
+      const members = union?.members ?? [arg];
+      if (members.every(member => ['text', 'bool', 'f64'].includes(member))) return { arg, members };
+    };
+    const outputs = to.params.map(input);
+    const inputs = from.params.map(input);
+    if (outputs.some(output => !output) || inputs.some((entry, i) =>
+      !entry || entry.members.some(member => !outputs[i].members.includes(member)))) return;
+    const variable = name => ({ kind: 'variable', name });
+    const adapter = (type, identity, params, args) => ({
+      kind: 'func', type, identity, value: { kind: 'closure', type: ctx.fnFromFunc(type), params,
+        body: [{ kind: 'expr', value: { kind: 'callfunc', callee: variable(identity), args } }] }
+    });
+    const name = ctx.receiverName();
+    const params = outputs.map(() => ({ name: ctx.receiverName() }));
+    const args = inputs.map(({ arg }, i) => {
+      const callback = params[i].name;
+      if (arg === outputs[i].arg) return variable(callback);
+      const param = { name: ctx.receiverName() };
+      const wider = ctx.coerce({ type: arg, ir: variable(param.name) }, outputs[i].arg, node);
+      return adapter(from.params[i], callback, [param], [wider]);
+    });
+    return { type: target, ir: { kind: 'bind', name, value: value.ir, then: adapter(target, name, params, args) } };
+  }
+
   // Promise resolution only needs to distinguish a callable from a non-callable.
   // Keep ordinary reads of supported optional getters unchanged. For mixed
   // signatures with no value representation, use this projection only for lookup.
@@ -1236,6 +1274,6 @@ export function createPromiseLowering(ctx) {
   }
 
   return { isAsync, valueType, coerce, asyncBody, asyncCallback, expression, statement, isPromiseType, errorValue,
-    getterResult, getterReturn, checkGetterRead, getterTypeof, commonHandler, tupleItem,
+    getterResult, getterReturn, checkGetterRead, getterTypeof, commonHandler, widenHandler, tupleItem,
     defineThenable, returnedThenable, awaitOperand, runsLater, withResolvers, hasSymbolReason: () => symbolReason };
 }

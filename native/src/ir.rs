@@ -1871,6 +1871,9 @@ pub(crate) enum Expr {
         #[serde(rename = "type")]
         ty: Scalar,
         value: Box<Expr>,
+        /// A signature adapter captures this owned function and keeps its identity.
+        #[serde(default)]
+        identity: Option<String>,
     },
     /// A call of an owned function value. It can fail like any JavaScript function.
     CallFunc {

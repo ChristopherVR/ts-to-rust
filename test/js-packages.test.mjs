@@ -168,12 +168,12 @@ test('package input unions preserve length across consumer modules', async t => 
 
 // Run every exported zero-argument function in Node (bundled with the real package) and in
 // Rust (compiled from the same package source), and compare the printed results.
-async function matchesNode(t, packages, source, flags, modules = {}) {
+async function matchesNode(t, packages, source, flags, modules = {}, external = []) {
   const { root, run, write, compile } = workspace(t, packages);
   for (const [path, text] of Object.entries(modules)) write(path, text);
   write('entry.ts', source);
   await build({ absWorkingDir: root, entryPoints: ['entry.ts'], outfile: 'bundle.cjs',
-    bundle: true, platform: 'node', format: 'cjs', logLevel: 'silent' });
+    bundle: true, platform: 'node', format: 'cjs', external, logLevel: 'silent' });
   const js = require(join(root, 'bundle.cjs'));
   const names = Object.keys(js);
   const lines = [];
@@ -4074,6 +4074,59 @@ test('optional numeric indexes preserve missing reads, nested lookups and index 
       return [run(), run(0), run(1), run(2), run(9), run(-1), run(0.5), run(NaN)].join('|');
     }
   `, ['--compile-package', 'tables']);
+});
+
+test('sloppy string writes are ignored while strict functions throw on the same input', async t => {
+  await matchesNode(t, [{ writers: {
+    'package.json': JSON.stringify({ name: 'writers', main: 'index.js', types: 'index.d.ts' }),
+    'index.d.ts': 'export function run(): string;',
+    'index.js': `
+      function Writer(data) { this.data = data; }
+      Writer.prototype.loose = function() {
+        this.data[0] = 17;
+        return String(this.data[0]);
+      };
+      Writer.prototype.strict = function() {
+        "use strict";
+        try { this.data[0] = 8; }
+        catch (e) { return String(e.name); }
+        return String(this.data[0]);
+      };
+      exports.run = function() {
+        var text = new Writer("abc");
+        var numbers = new Writer([1]);
+        return [text.loose(), text.strict(), numbers.loose(), numbers.strict()].join("|");
+      };`,
+  } }], "import { run } from 'writers'; export function main(): string { return run(); }",
+  // Bundling the package into the strict entry would change loose().
+  ['--compile-package', 'writers'], {}, ['writers']);
+});
+
+test('mixed indexed assignments preserve aliases, the unconverted value and operand order', async t => {
+  await matchesNode(t, [{ writers: {
+    'package.json': JSON.stringify({ name: 'writers', main: 'index.js', types: 'index.d.ts' }),
+    'index.d.ts': 'export function run(): string;',
+    'index.js': `
+      "use strict";
+      function Writer(data) { this.data = data; this.log = ""; }
+      Writer.prototype.key = function(i) { this.log += "k"; return i; };
+      Writer.prototype.value = function() { this.log += "v"; return 258; };
+      Writer.prototype.put = function(i) {
+        try {
+          var result = (this.data[this.key(i)] = this.value());
+          return result + ":" + this.data[i] + ":" + this.log;
+        } catch (e) { return e.name + ":" + e.message + ":" + this.log; }
+      };
+      exports.run = function() {
+        var a = [0, 1];
+        var bytes = new Uint8Array(2);
+        var b = Buffer.alloc(2);
+        return [new Writer(a).put(1), String(a[1]), new Writer(b).put(0), String(b[0]),
+          new Writer(bytes).put(1), String(bytes[1]), new Writer("xy").put(1), new Writer("").put(2),
+          new Writer(null).put(1), new Writer(undefined).put(0)].join("|");
+      };`,
+  } }], "import { run } from 'writers'; export function main(): string { return run(); }",
+  ['--compile-package', 'writers']);
 });
 
 test('mixed readers dispatch string methods and preserve failures before or after argument effects', async t => {

@@ -6686,7 +6686,11 @@ export function inferTypes(model, { seeds, imported, recordClasses = new Map(), 
         passTarget: set && node.arguments.length === 2 && ts.isIdentifier(strip(node.expression).expression),
         offset: set && empty.length > 0 && node.arguments.length === 2, encoding: !typed && node.arguments.length === 2 };
     },
-    mixedArrayRead(node, s, classRef) {
+    mixedArrayAccess(node, s, classRef, assignment) {
+      if (assignment) {
+        const rhs = assignmentFacts.get(nodeId(assignment) + s);
+        if (!rhs?.length || !rhs.every(fact => fact === 'number')) return;
+      }
       const facts = sharing.uses.get(nodeId(strip(node.expression)) + s);
       if (!facts) return;
       const wrapper = wrappers.get(sharedKindOf(facts));

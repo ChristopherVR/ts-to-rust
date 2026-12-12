@@ -105,7 +105,7 @@ fn __tsr_async_summarize(path: ::std::vec::Vec<::core::primitive::u16>) -> self:
     __tsr_js_op16_method_for_each(reread.clone(), { let count = count.clone(); self::__TsrFn18 { 0: ::std::sync::Arc::new(move |___tsr_arg0: ::std::vec::Vec<::core::primitive::u16>, ___tsr_arg1: self::__tsr_js::Object| -> ::core::result::Result<(), self::__tsr_error::Error> {
     { let __tsr_value = count.get() + 1_f64; count.set(__tsr_value) };
     ::core::result::Result::Ok(())
-}), 1: ::core::default::Default::default() } })?;
+}), 1: ::core::default::Default::default(), 2: 0 } })?;
     lines.push(self::__tsr_text_ops::concat(self::__tsr_text_ops::concat(self::__tsr_text_ops::concat(self::__tsr_text_ops::concat(::std::vec![114, 101, 119, 114, 105, 116, 116, 101, 110, 58, 32], (self::__tsr_int_ops::number_text(bytes.as_slice().len() as f64)).as_slice()), [32, 98, 121, 116, 101, 115, 44, 32].as_slice()), (self::__tsr_int_ops::number_text(count.get())).as_slice()), [32, 101, 110, 116, 114, 105, 101, 115].as_slice()));
     ::core::result::Result::Ok(lines.as_slice().join([10].as_slice()))
 })
@@ -39573,18 +39573,25 @@ pub type __TsrFn18 = self::__tsr_func::Func<dyn Fn(::std::vec::Vec<::core::primi
 
 #[allow(dead_code)]
 pub mod __tsr_func {
-    /// The closure, and the environment object holding the objects it captured.
-    pub struct Func<F: ?Sized>(pub ::std::sync::Arc<F>, pub ());
+    /// The closure, its traced environment and the original function identity
+    /// for signature adapters. An adapter keeps its source alive by capturing it.
+    pub struct Func<F: ?Sized>(pub ::std::sync::Arc<F>, pub (), pub usize);
+
+    impl<F: ?Sized> Func<F> {
+        pub fn identity(&self) -> usize {
+            if self.2 == 0 { ::std::sync::Arc::as_ptr(&self.0).cast::<()>() as usize } else { self.2 }
+        }
+    }
 
     impl<F: ?Sized> Clone for Func<F> {
         fn clone(&self) -> Self {
-            Self(::std::sync::Arc::clone(&self.0), ())
+            Self(::std::sync::Arc::clone(&self.0), (), self.2)
         }
     }
 
     impl<F: ?Sized> PartialEq for Func<F> {
         fn eq(&self, other: &Self) -> bool {
-            ::std::sync::Arc::ptr_eq(&self.0, &other.0)
+            self.identity() == other.identity()
         }
     }
 

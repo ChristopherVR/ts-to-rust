@@ -232,8 +232,8 @@ export function createHost(ctx) {
   function valueType(type) {
     const name = hostInterface(type);
     if (name) return HOST_TYPES.get(name).type;
-    // An `ArrayBuffer` is only ever made by a host operation in compiled code, and only read
-    // through one view (see `bufferView`): its bytes.
+    // The ordinary ArrayBuffer representation is its bytes. A fresh local used
+    // only for Buffer views gets shared storage instead (see bufferBacking).
     if (isArrayBuffer(type)) return 'typed<u8>';
     return undefined;
   }
@@ -1127,6 +1127,34 @@ export function createHost(ctx) {
     return { type: buffer, ir: bindings.reduceRight((then, binding) => ({ ...binding, then }), ir) };
   }
 
+  function bufferFactory(node) {
+    if ((!ts.isCallExpression(node) && !ts.isNewExpression(node)) || node.questionDotToken) return false;
+    const target = node.expression;
+    return globalName(target) === 'Buffer' || ts.isCallExpression(node)
+      && ts.isPropertyAccessExpression(target) && !target.questionDotToken
+      && target.name.text === 'from' && globalName(target.expression) === 'Buffer';
+  }
+
+  // Keep the storage behind a fresh local ArrayBuffer in the same shared handle
+  // as its Buffer views. No other consumer may observe a detached byte copy.
+  function bufferBacking(name, initializer) {
+    if (!ts.isNewExpression(initializer) || hostValue(initializer.expression) !== 'ArrayBuffer') return false;
+    const symbol = checker.getSymbolAtLocation(name);
+    let wraps = false;
+    let other = false;
+    const visit = child => {
+      if (ts.isIdentifier(child) && child !== name && checker.getSymbolAtLocation(child) === symbol) {
+        const parent = child.parent;
+        if (bufferFactory(parent) && parent.arguments?.[0] === child) wraps = true;
+        else if (!(ts.isPropertyAccessExpression(parent) && parent.expression === child && parent.name.text === 'byteLength')) other = true;
+      }
+      ts.forEachChild(child, visit);
+    };
+    visit(ts.findAncestor(name, node => ts.isFunctionLike(node) || ts.isSourceFile(node)));
+    if (wraps && other) fail(name, 'an ArrayBuffer wrapped by Buffer cannot be shared with other kinds of views or consumers');
+    return wraps;
+  }
+
   function bufferExpression(node, locals) {
     const type = 'host<buffer>';
     if (ts.isElementAccessExpression(node) && !node.questionDotToken && interfaceAt(node.expression) === 'Buffer') {
@@ -1137,12 +1165,18 @@ export function createHost(ctx) {
         && interfaceAt(node.expression) === 'Buffer') {
       return host('buffer.length', [lower(node.expression, locals, type, 'the Buffer')], 'f64');
     }
-    if (!ts.isCallExpression(node) || node.questionDotToken || !ts.isPropertyAccessExpression(node.expression)
-        || node.expression.questionDotToken) return undefined;
-    const receiver = node.expression.expression;
-    const method = node.expression.name.text;
-    const args = node.arguments;
-    const constructor = hostValue(receiver) === 'Buffer' || ts.isPropertyAccessExpression(receiver) && globalName(receiver) === 'Buffer';
+    if (ts.isPropertyAccessExpression(node) && node.name.text === 'byteLength' && ts.isIdentifier(node.expression)
+        && locals.get(checker.getSymbolAtLocation(node.expression))?.bufferBacking) {
+      return host('buffer.length', [lower(node.expression, locals, type, 'the ArrayBuffer')], 'f64');
+    }
+    const legacy = (ts.isNewExpression(node) || ts.isCallExpression(node)) && !node.questionDotToken
+      && globalName(node.expression) === 'Buffer';
+    if (!legacy && (!ts.isCallExpression(node) || node.questionDotToken || !ts.isPropertyAccessExpression(node.expression)
+        || node.expression.questionDotToken)) return undefined;
+    const receiver = legacy ? node.expression : node.expression.expression;
+    const method = legacy ? 'from' : node.expression.name.text;
+    const args = node.arguments ?? [];
+    const constructor = legacy || globalName(receiver) === 'Buffer';
     if (!constructor && interfaceAt(receiver) !== 'Buffer') return undefined;
     if (args.some(ts.isSpreadElement)) fail(node, 'spread arguments in Buffer calls are unsupported');
     const optional = (arg, expected, fallback) => {
@@ -1193,9 +1227,38 @@ export function createHost(ctx) {
           return { type: 'bool', ir: { kind: 'literal', type: 'bool', value: 'false' } };
         }
       }
+      if (method === 'from' && args.length >= 1 && args.length <= 3
+          && isArrayBuffer(checker.getTypeAtLocation(args[0]))) {
+        const source = strip(args[0]);
+        // A pooled Buffer's underlying ArrayBuffer can include unrelated bytes.
+        // Only the exact visible window can be exposed without modelling the pool.
+        if (ts.isPropertyAccessExpression(source) && !source.questionDotToken && source.name.text === 'buffer'
+            && ts.isIdentifier(source.expression) && interfaceAt(source.expression) === 'Buffer') {
+          const symbol = checker.getSymbolAtLocation(source.expression);
+          const same = (arg, names) => arg && ts.isPropertyAccessExpression(arg) && !arg.questionDotToken
+            && names.includes(arg.name.text) && ts.isIdentifier(arg.expression)
+            && checker.getSymbolAtLocation(arg.expression) === symbol;
+          if (!same(args[1], ['byteOffset']) || !same(args[2], ['byteLength', 'length'])) {
+            fail(source, 'wrapping a Buffer backing store requires the same Buffer’s byteOffset and byteLength');
+          }
+          return host('buffer.slice', [lower(source.expression, locals, type, 'the Buffer'), bits(0),
+            { kind: 'nonfinite', value: 'infinity' }], type);
+        }
+        let backing;
+        if (ts.isIdentifier(source) && locals.get(checker.getSymbolAtLocation(source))?.bufferBacking) {
+          backing = lower(source, locals, type, 'the ArrayBuffer');
+        } else if (ts.isNewExpression(source) && hostValue(source.expression) === 'ArrayBuffer') {
+          backing = host('buffer.fromBytes', [lower(source, locals, 'typed<u8>', 'the ArrayBuffer')], type).ir;
+        } else fail(source, 'Buffer wrapping requires a fresh ArrayBuffer or a const ArrayBuffer local used only for Buffer views');
+        const offset = optional(args[1], 'f64', bits(0));
+        const length = args[2] ? ctx.expression(strip(args[2]), locals) : undefined;
+        const count = length ? ctx.coerce(length, 'optionalnumber', args[2]) : { kind: 'undefined', type: 'optionalnumber' };
+        return host('buffer.wrap', [backing, offset, count], type);
+      }
       if (method === 'from' && args.length >= 1 && args.length <= 2) {
         const arg = strip(args[0]);
         const input = ctx.readShared(ctx.expression(arg, locals), arg);
+        if (legacy && input.type === 'f64' && args.length === 1) return host('buffer.alloc', [input.ir], type);
         if (input.type === 'text') return host('buffer.fromText', [input.ir, encoding(args[1])], type);
         let bytes;
         if (input.type === type) bytes = host('buffer.bytes', [input.ir], 'typed<u8>').ir;
@@ -1482,5 +1545,5 @@ export function createHost(ctx) {
       || isDefaultLibrary(decl.getSourceFile()));
   };
 
-  return { assignment, moduleBinding, isGlobal, isGlobalFunction, domException, isSignalReason, signalReason, optionalCall, typeofPath, memberTypeof, truthy, valueType, expression, update, statement, randomFillTarget, literalEncoding, decodeSingleByte, copyBuffer, bufferText };
+  return { assignment, bufferBacking, moduleBinding, isGlobal, isGlobalFunction, domException, isSignalReason, signalReason, optionalCall, typeofPath, memberTypeof, truthy, valueType, expression, update, statement, randomFillTarget, literalEncoding, decodeSingleByte, copyBuffer, bufferText };
 }

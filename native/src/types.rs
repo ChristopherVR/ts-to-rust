@@ -514,9 +514,24 @@ impl Scalar {
                 .chain(typed)
                 .filter(|member| members.contains(member)),
         );
-        let mut rest = members.iter().filter(|member| !ordered.contains(member));
-        if let Some(&last) = rest.next() {
-            if rest.next().is_some() || members.contains(&date) {
+        let rest: Vec<_> = members
+            .iter()
+            .copied()
+            .filter(|member| !ordered.contains(member))
+            .collect();
+        if rest.len() > 1
+            && typed.is_none()
+            && !members.contains(&date)
+            && rest.iter().all(|ty| ty.is_class())
+        {
+            for member in rest {
+                if ordered.contains(&member) {
+                    return None;
+                }
+                ordered.push(member);
+            }
+        } else if let Some(&last) = rest.first() {
+            if rest.len() > 1 || members.contains(&date) {
                 return None;
             }
             match last.def() {
@@ -595,6 +610,13 @@ impl Scalar {
                 .position(|ty| *ty == member)?;
             return Some(Self::object_variant(index));
         }
+        if member.is_class() {
+            let index = members
+                .iter()
+                .filter(|ty| ty.is_class())
+                .position(|ty| *ty == member)?;
+            return Some(Self::object_variant(index));
+        }
         match member {
             Self::F64 => Some("Number"),
             Self::Bool => Some("Boolean"),
@@ -612,7 +634,6 @@ impl Scalar {
             _ if member.union_object_element().is_some() => Some("Array"),
             _ if member.promised().is_some() => Some("Promise"),
             _ if member.func_signature().is_some() => Some("Function"),
-            _ if member.is_class() => Some("Object"),
             _ => None,
         }
         .map(str::to_owned)

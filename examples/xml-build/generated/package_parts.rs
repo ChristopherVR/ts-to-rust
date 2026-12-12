@@ -3920,18 +3920,25 @@ pub type __TsrFn55 = self::__tsr_func::Func<dyn Fn(&Node, &Node, ::core::option:
 
 #[allow(dead_code)]
 pub mod __tsr_func {
-    /// The closure, and the environment object holding the objects it captured.
-    pub struct Func<F: ?Sized>(pub ::std::sync::Arc<F>, pub super::__tsr_object::Env);
+    /// The closure, its traced environment and the original function identity
+    /// for signature adapters. An adapter keeps its source alive by capturing it.
+    pub struct Func<F: ?Sized>(pub ::std::sync::Arc<F>, pub super::__tsr_object::Env, pub usize);
+
+    impl<F: ?Sized> Func<F> {
+        pub fn identity(&self) -> usize {
+            if self.2 == 0 { ::std::sync::Arc::as_ptr(&self.0).cast::<()>() as usize } else { self.2 }
+        }
+    }
 
     impl<F: ?Sized> Clone for Func<F> {
         fn clone(&self) -> Self {
-            Self(::std::sync::Arc::clone(&self.0), self.1.clone())
+            Self(::std::sync::Arc::clone(&self.0), self.1.clone(), self.2)
         }
     }
 
     impl<F: ?Sized> PartialEq for Func<F> {
         fn eq(&self, other: &Self) -> bool {
-            ::std::sync::Arc::ptr_eq(&self.0, &other.0)
+            self.identity() == other.identity()
         }
     }
 

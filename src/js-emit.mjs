@@ -1971,6 +1971,47 @@ ${fields.map(field => `  ${field.key}: ${field.type} = undefined;\n`).join('')}}
     }
     return arrayLikeHelpers.get(key).name;
   }
+  function mixedStoreHelper(node, spec) {
+    const module = moduleOf(node);
+    const { array, views, text, empty } = spec;
+    const strict = module.strict || !!ts.findAncestor(node, scope => {
+      if (ts.isClassLike(scope)) return true;
+      if (!ts.isFunctionLike(scope) || !scope.body || !ts.isBlock(scope.body)) return false;
+      for (const statement of scope.body.statements) {
+        if (!ts.isExpressionStatement(statement) || !ts.isStringLiteral(statement.expression)) break;
+        if (statement.expression.text === 'use strict') return true;
+      }
+      return false;
+    });
+    const key = JSON.stringify([module.file, 'mixedStore', spec, strict]);
+    if (!arrayLikeHelpers.has(key)) {
+      let name = 'tsrStoreArray' + arrayLikeHelpers.size;
+      while (module.source.identifiers.has(name)) name += '_';
+      for (const global of [...views, 'String', 'TypeError', 'Number']) {
+        const symbol = checker.resolveName(global, module.source, ts.SymbolFlags.Value, false);
+        if (symbol?.valueDeclaration?.getSourceFile() === module.source) jsFail(node, global + ' is shadowed in a mixed array write');
+      }
+      const input = [array, ...views, ...(text ? ['string'] : []), ...empty].join(' | ');
+      let code = `function ${name}(value: ${input}, index: number, item: number): number {\n`;
+      for (const base of empty) {
+        code += `  if (value === ${base}) throw new TypeError("Cannot set properties of ${base} (setting '" + String(index) + "')");\n`;
+      }
+      if (text) code += strict ? `  if (typeof value === "string") {
+    if (Number.isInteger(index) && index >= 0 && index < value.length) {
+      throw new TypeError("Cannot assign to read only property '" + String(index) + "' of string '" + value + "'");
+    }
+    throw new TypeError("Cannot create property '" + String(index) + "' on string '" + value + "'");
+  }
+` : '  if (typeof value === "string") return item;\n';
+      for (const view of views) {
+        const test = view === 'Buffer' ? 'Buffer.isBuffer(value)' : 'value instanceof ' + view;
+        code += `  if (${test}) { value[index] = item; return item; }\n`;
+      }
+      code += `  value${spec.shared ? '.items' : ''}[index] = item;\n  return item;\n}\n`;
+      arrayLikeHelpers.set(key, { module, name, text: code });
+    }
+    return arrayLikeHelpers.get(key).name;
+  }
   // Property lookup on a nullish receiver fails before argument evaluation.
   // Calling an absent method on a present receiver fails afterwards.
   function readerHelper(node, spec, typed, classRef) {
@@ -3069,6 +3110,25 @@ ${checks}  list[index] = ${convert ? 'Number(value)' : 'value'};
         edits.push({ pos: node.getStart(source), end: node.end, text: `${guard}${target.text} = { ...${target.text}, ...${from.text} };` });
         return;
       }
+      if (ts.isBinaryExpression(node) && node.operatorToken.kind === K.EqualsToken && ts.isElementAccessExpression(node.left)) {
+        const target = node.left;
+        const store = types.mixedArrayAccess(target, env.s, classRef, node);
+        if (store) {
+          const name = mixedStoreHelper(node, store);
+          const receiver = target.expression;
+          const index = target.argumentExpression;
+          mixedReceivers.add(receiver);
+          const start = receiver.getStart(source);
+          edits.push({ pos: start, end: start, text: name + '(' });
+          visit(receiver);
+          edits.push({ pos: receiver.end, end: index.getStart(source), text: ', ', after: true });
+          visit(index);
+          edits.push({ pos: index.end, end: node.right.getStart(source), text: ', ', after: true });
+          visit(node.right);
+          edits.push({ pos: node.end, end: node.end, text: ')', after: true, outermost: true });
+          return;
+        }
+      }
       // `(list[i] = v)` of a typed array whose value is used: a helper that stores `v` and returns
       // it (the assigned number, not the element it converts to).
       if (ts.isBinaryExpression(node) && node.operatorToken.kind === K.EqualsToken && ts.isElementAccessExpression(strip(node.left))
@@ -3255,7 +3315,7 @@ ${checks}  list[index] = ${convert ? 'Number(value)' : 'value'};
       }
       const mixed = (ts.isElementAccessExpression(node) || ts.isPropertyAccessExpression(node) && node.name.text === 'length')
         && !node.questionDotToken && !isWriteTarget(node) && !ts.isDeleteExpression(node.parent)
-        && types.mixedArrayRead(node, env.s, classRef);
+        && types.mixedArrayAccess(node, env.s, classRef);
       if (mixed) {
         const name = mixedReadHelper(node, mixed);
         const receiver = node.expression;

@@ -1,5 +1,5 @@
 /// Node.js Buffer values. Each view has its own identity and shares its bytes
-/// with the buffer it was sliced from. Buffer.from and bytes copy their input.
+/// with the buffer it was sliced from. Wrapping an ArrayBuffer shares storage.
 pub mod __tsr_host_node_buffer {
     #![allow(dead_code)]
 
@@ -30,7 +30,7 @@ pub mod __tsr_host_node_buffer {
 
     // Node formats large, integral sizes with underscores and shows nonfinite
     // values and exponents using JavaScript's spellings.
-    fn received_size(size: f64) -> String {
+    fn number_text(size: f64) -> String {
         if size.is_infinite() {
             return if size.is_sign_negative() {
                 "-Infinity"
@@ -39,13 +39,17 @@ pub mod __tsr_host_node_buffer {
             }
             .into();
         }
-        let mut text = if size.abs() >= 1e21 {
+        if size.abs() >= 1e21 {
             ::std::format!("{size:e}").replace('e', "e+")
         } else if size != 0.0 && size.abs() < 1e-6 {
             ::std::format!("{size:e}")
         } else {
             size.to_string()
-        };
+        }
+    }
+
+    fn received_size(size: f64) -> String {
+        let mut text = number_text(size);
         if size.abs() > 4_294_967_296.0 && size.fract() == 0.0 {
             group_digits(&mut text);
         }
@@ -236,6 +240,44 @@ pub mod __tsr_host_node_buffer {
             end: bytes.len(),
             data: Arc::new(Mutex::new(bytes)),
         }))
+    }
+
+    /// Buffer.from(arrayBuffer, offset, length) checks the raw values before
+    /// the typed array constructor truncates them. Omitted length uses the rest.
+    pub fn wrap(buffer: Buffer, offset: f64, length: Option<f64>) -> Result<Buffer, Error> {
+        let view = &buffer.0;
+        let offset = if offset.is_nan() { 0.0 } else { offset };
+        let remaining = (view.end - view.start) as f64 - offset;
+        let bounds = |field: &str| {
+            let message = ::std::format!("\"{field}\" is outside of buffer bounds");
+            Error::new("RangeError", message.encode_utf16().collect())
+        };
+        if remaining < 0.0 {
+            return Err(bounds("offset"));
+        }
+        if length.is_some_and(|len| len > remaining) {
+            return Err(bounds("length"));
+        }
+        if offset.trunc() < 0.0 {
+            let message = ::std::format!(
+                "Start offset {} is outside the bounds of the buffer",
+                number_text(offset)
+            );
+            return Err(Error::new("RangeError", message.encode_utf16().collect()));
+        }
+        let start = view.start + offset as usize;
+        let count = length.map_or(view.end - start, |len| len as usize);
+        // A negative offset just above -1 can round remaining up by one byte.
+        // V8 checks the final integer window again when creating its view.
+        if count > view.end - start {
+            let message = ::std::format!("Invalid typed array length: {count}");
+            return Err(Error::new("RangeError", message.encode_utf16().collect()));
+        }
+        Ok(Buffer(Arc::new(View {
+            data: Arc::clone(&view.data),
+            start,
+            end: start + count,
+        })))
     }
 
     pub fn bytes(buffer: Buffer) -> Vec<u8> {

@@ -265,7 +265,7 @@ function receiverLiteral(node, checker, fresh, sources, asSource) {
     expression: `new ${name}(${args.join(', ')})` };
 }
 
-export function rewriteClasses(program, entry, host, fail, originals) {
+export function rewriteClasses(program, entry, host, fail, originals, instanceHooks = new Set()) {
   const checker = program.getTypeChecker();
   const files = projectModules(program, checker, entry);
   const found = { decorators: false, mixins: false };
@@ -331,7 +331,7 @@ export function rewriteClasses(program, entry, host, fail, originals) {
   if (replaced.size) {
     const sources = originals ?? new Map([...files].map(file => [file.fileName, file.text]));
     const first = rebuild(program, host, edits, evaluationExtras, sources);
-    return rewriteClasses(first.program, first.program.getSourceFile(entry.fileName), first.host, fail, sources) ?? first.program;
+    return rewriteClasses(first.program, first.program.getSourceFile(entry.fileName), first.host, fail, sources, instanceHooks) ?? first.program;
   }
   if (!found.decorators && !found.mixins) return undefined;
   const importer = createImporter({ checker, files, entry, edits, fresh, fail });
@@ -344,17 +344,17 @@ export function rewriteClasses(program, entry, host, fail, originals) {
   // Local decorators run on each execution of a declaration. Expose those
   // calls to the local-class pass before it moves the class to module scope.
   if (found.decorators && found.mixins && !program.getCompilerOptions().experimentalDecorators
-      && lowerLocalDecorators({ checker, files, edits, runtimeNodes, decoratorNodes, importer, fresh, fail })) {
+      && lowerLocalDecorators({ checker, files, edits, runtimeNodes, decoratorNodes, importer, fresh, fail, instanceHooks })) {
     addImports();
     eraseCompileTimeOnly({ checker, entry, files, edits, runtimeNodes, decoratorNodes, erased });
     const sources = originals ?? new Map([...files].map(file => [file.fileName, file.text]));
     const first = rebuild(program, host, edits, evaluationExtras, sources);
-    return rewriteClasses(first.program, first.program.getSourceFile(entry.fileName), first.host, fail, sources) ?? first.program;
+    return rewriteClasses(first.program, first.program.getSourceFile(entry.fileName), first.host, fail, sources, instanceHooks) ?? first.program;
   }
   // Class decorators the mixin lowering replaces by subclasses, and the new names of the classes
   // they decorate.
   const replacements = { decorators: new Set(), names: new Map() };
-  lowerMixins({ program, checker, entry, files, fail, edits, fresh, erased, importer, evaluationExtras, replacements });
+  lowerMixins({ program, checker, entry, files, fail, edits, fresh, erased, importer, evaluationExtras, replacements, instanceHooks });
   if (found.decorators) {
     lowerDecorators({ program, checker, entry, files, fail, edits, runtimeNodes, decoratorNodes, generatedNames, evaluationExtras, importer, fresh,
       replacements });

@@ -2,6 +2,31 @@ import { test } from 'node:test';
 import { compareStrings, rejects } from './support/compare.mjs';
 import { matchesNodeIn } from './support/host.mjs';
 
+test('narrowed union writes share byte storage across aliases and preserve other object tags', async t => {
+  await compareStrings(t, `
+    class Header { count = 1; }
+    type Input = string | Header | Uint8Array | null | undefined;
+    function change(input: Input, n: number): string {
+      if (input === null || input === undefined) return "empty";
+      if (typeof input === "string") return input;
+      if (input instanceof Uint8Array) {
+        input[0] = n;
+        input[0] += 2;
+        return String(input[0]);
+      }
+      input.count += n;
+      return String(input.count);
+    }
+    export function trace(): string {
+      const header = new Header();
+      const bytes = new Uint8Array(1);
+      const alias = bytes;
+      return [change(bytes, 257), String(alias[0]), change(header, 2), String(header.count),
+        change(null, 0), change(undefined, 0), change("ok", 0)].join(",");
+    }
+  `, ['trace']);
+});
+
 test('typeof words and comparisons distinguish both empty values in effectful union reads', async t => {
   await compareStrings(t, `
 type Data = number | string | Uint8Array | null | undefined;

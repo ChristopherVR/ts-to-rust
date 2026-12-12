@@ -92,6 +92,7 @@ const unionOf = type => {
   }
   const extra = members.filter(member => !UNION_ORDER.includes(member));
   const typed = members.filter(numericTyped);
+  if (extra.length > 1 && extra.every(member => member.startsWith('class<')) && !members.includes('date') && !typed.length) return members;
   if (members.length < 2 || extra.length > 1 || typed.length > 1
       || (members.includes('host<buffer>') || typed.length || extra.length) && members.includes('date')) return undefined;
   if (extra.length && (members.at(-1) !== extra[0] || !heldObject(extra[0]))) return undefined;
@@ -1862,6 +1863,13 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     // `undefined` result panics).
     if (value.type === 'optionaltext' && target === 'text' && node && isJsonText(node)) return { kind: 'unwrap', value: value.ir };
     const ownedFn = funcOf(target) ? target : funcOf(definedOf(target)) ? definedOf(target) : undefined;
+    if (funcOf(value.type)) {
+      const handler = ownedFn ?? unionAt(target)?.members.find(funcOf);
+      if (handler && handler !== value.type) {
+        const widened = promises.widenHandler(value, handler, node);
+        if (widened) return coerce(widened, target, node);
+      }
+    }
     if (ownedFn && definedOf(target) && definedOf(value.type) === fnFromFunc(ownedFn)
         && value.ir.kind === 'conditional') {
       const arm = ir => ir.kind === 'undefined' ? { ...ir, type: target }
@@ -1938,7 +1946,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       if (iterator?.type === target) return iterator.ir;
     }
     const union = unionAt(target);
-    if (union && union.members.some(funcOf) && sharedCollections.has(value.type)) {
+    if (union && sharedCollections.has(value.type)) {
       const type = classType(sharedCollections.get(value.type));
       if (union.members.includes(type)) value = { type, ir: coerce(value, type, node) };
     }
@@ -2169,6 +2177,11 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     const declared = checker.getTypeAtLocation(node);
     let narrowed = valueType(declared);
     if (fnOf(narrowed) && unionOf(inner)?.includes(toFunc(narrowed))) narrowed = toFunc(narrowed);
+    // A guard can exclude both empty alternatives and some union members
+    // in one step. Keep the union tag for subsequent tests of the remainder.
+    if (unionOf(narrowed)?.every(member => unionOf(inner)?.includes(member))) {
+      return { type: inner, ir: { kind: 'unwrap', value: { kind: 'unwrap', value: value.ir } } };
+    }
     if (narrowed === inner || unionOf(inner)?.includes(heldMember(narrowed))) {
       const present = { type: inner, ir: { kind: 'unwrap', value: { kind: 'unwrap', value: value.ir } } };
       return narrowed === inner ? present : narrowUnion(present, node);
@@ -2864,7 +2877,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
   // captures it and is not passed straight to a call uses it as a value too.
   function parameterEscapes(parameter, implementation) {
     if (!ts.isIdentifier(parameter.name) || !implementation.body) return false;
-    if (promises.isAsync(implementation)) return true;
+    if (promises.isAsync(implementation) || ts.isConstructorDeclaration(implementation) && parameter.modifiers?.length) return true;
     const symbol = checker.getSymbolAtLocation(parameter.name);
     let escapes = false;
     (function scan(node) {
@@ -5268,6 +5281,14 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
         return { type: defined, ir: { kind: 'bytefallback', left: left.ir, right: coerce(right, defined, node.right) } };
       }
       if (strictEquality.has(operator) && [left.type, right.type].some(type => funcOf(definedOf(type) ?? nullishOf(type) ?? type))) {
+        // A stored handler may be compared with the same function viewed
+        // through a mixed getter. The adapter preserves its original identity.
+        const mixed = unionAt(left.type) ?? unionAt(right.type);
+        if (mixed?.members.some(funcOf) && (funcOf(left.type) || funcOf(right.type))) {
+          const type = unionAt(left.type) ? left.type : right.type;
+          return { type: 'bool', ir: { kind: 'binary', op: strictEquality.get(operator),
+            left: coerce(left, type, node.left), right: coerce(right, type, node.right) } };
+        }
         // Each use of a module function as a value makes a new owned value, so identity is not exact.
         fail(node, 'comparing function values is unsupported');
       }
@@ -11646,6 +11667,13 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
         encoders.add(checker.getSymbolAtLocation(decl.name));
         return [];
       }
+      if (!mutable && ts.isIdentifier(decl.name) && host.bufferBacking(decl.name, initializer)) {
+        const bytes = expression(initializer, locals);
+        if (bytes.type !== 'typed<u8>') fail(initializer, 'expected a fresh ArrayBuffer');
+        const local = bindLocal(decl.name, { type: 'host<buffer>', bufferBacking: true, mutable: false }, locals);
+        return [{ kind: 'let', name: local.name, type: local.type, mutable: false,
+          value: { kind: 'host', op: 'buffer.fromBytes', args: [bytes.ir] } }];
+      }
       const backing = ts.isIdentifier(decl.name) && viewBacking(decl.name);
       if (backing && !mutable) {
         const backingLocal = locals.get(checker.getSymbolAtLocation(backing));
@@ -12238,6 +12266,10 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     const symbol = ts.isIdentifier(receiver) && checker.getSymbolAtLocation(receiver);
     const found = symbol && locals.get(symbol);
     const local = asserted && found && definedOf(found.type) ? { ...found, type: definedOf(found.type) } : found;
+    if (local && unionAt(local.type)) {
+      const kind = shareableKind(valueType(typeAt(receiver)));
+      if (kind) failShared(receiver, kind, 'an element write through a narrowed union needs shared storage');
+    }
     if (!local || !(elementOf(local.type) || numericTyped(local.type))) return undefined;
     changeableLocal(left.expression, 'element write', locals);
     if (tupleOf(local.type)) fail(left, 'tuples cannot change');
@@ -12894,6 +12926,8 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       return declarationsIr(node.declarationList, locals);
     }
     if (ts.isExpressionStatement(node)) {
+      // Directive prologues have already selected strict-mode semantics.
+      if (ts.isStringLiteral(node.expression)) return [];
       const js = interop.update(node.expression, locals);
       if (js) return js;
       const call = stripParens(node.expression);
@@ -15518,8 +15552,9 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
         const handleName = '__tsr_handle' + chainCount++;
         const indexName = '__tsr_index' + chainCount++;
         const target = { kind: 'field', object: { kind: 'variable', name: handleName }, field: 'items' };
-        const read = { kind: 'bytefallback', left: { kind: 'arrayat', input: { kind: 'load', target }, index: { kind: 'variable', name: indexName } },
-          right: { kind: 'nonfinite', value: 'nan' } };
+        const access = { input: { kind: 'load', target }, index: { kind: 'variable', name: indexName } };
+        const old = numericTyped(type) ? { kind: 'typedat', ...access, float: floatTyped(type) } : { kind: 'arrayat', ...access };
+        const read = { kind: 'bytefallback', left: old, right: { kind: 'nonfinite', value: 'nan' } };
         const right = expression(update.right, locals);
         if (right.type !== 'f64') fail(update.right, 'compound element assignment requires numbers');
         const value = { kind: 'binary', op: compound.slice(0, -1), left: read, right: right.ir };

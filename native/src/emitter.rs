@@ -4033,7 +4033,13 @@ impl<'m> Emitter<'m> {
     /// An owned function value (`func<..>`) made from a closure or a module function. A closure
     /// owns copies of the locals it captures (cells share theirs; borrowed parameters are
     /// copied and borrowed again inside) and always returns `Result`.
-    fn func_value(&self, ty: Scalar, value: &Expr, scope: &Scopes) -> Result<String> {
+    fn func_value(
+        &self,
+        ty: Scalar,
+        value: &Expr,
+        identity: Option<&str>,
+        scope: &Scopes,
+    ) -> Result<String> {
         let Some((params, result)) = ty.func_signature() else {
             return invalid("expected an owned function type");
         };
@@ -4053,6 +4059,22 @@ impl<'m> Emitter<'m> {
                     .collect();
                 captured.sort_unstable();
                 let mut outside = String::new();
+                let identity = if let Some(name) = identity {
+                    if !captured.contains(&name)
+                        || scope
+                            .get(name)
+                            .and_then(|v| v.ty.func_signature())
+                            .is_none()
+                    {
+                        return invalid("a signature adapter must capture its source function");
+                    }
+                    let source = self.emitted_name(name, scope);
+                    write!(outside, "let __tsr_identity = {source}.identity(); ")
+                        .expect("writing to a String cannot fail");
+                    "__tsr_identity"
+                } else {
+                    "0"
+                };
                 let mut inside = String::new();
                 // Captured values holding objects live in an environment object the collector
                 // traces through the function value (see `classes::Environments`).
@@ -4109,7 +4131,7 @@ impl<'m> Emitter<'m> {
                     "::core::default::Default::default()"
                 };
                 Ok(format!(
-                    "{{ {outside}{ty} {{ 0: ::std::sync::Arc::new(move {closure}), 1: {held} }} }}"
+                    "{{ {outside}{ty} {{ 0: ::std::sync::Arc::new(move {closure}), 1: {held}, 2: {identity} }} }}"
                 ))
             }
             Expr::FnRef { name } => {
@@ -4137,7 +4159,7 @@ impl<'m> Emitter<'m> {
                     (false, false) => format!("::core::result::Result::Ok({call})"),
                 };
                 Ok(format!(
-                    "{ty} {{ 0: ::std::sync::Arc::new(|{signature}| -> ::core::result::Result<{result}, {error}> {{ {body} }}), 1: ::core::default::Default::default() }}"
+                    "{ty} {{ 0: ::std::sync::Arc::new(|{signature}| -> ::core::result::Result<{result}, {error}> {{ {body} }}), 1: ::core::default::Default::default(), 2: 0 }}"
                 ))
             }
             _ => invalid("an owned function value is made from a closure or a module function"),
@@ -7528,7 +7550,14 @@ impl<'m> Emitter<'m> {
                     (result, format!("{{ {lets}{call} }}"))
                 }
             }
-            Expr::Func { ty, value } => (*ty, self.func_value(*ty, value, scope)?),
+            Expr::Func {
+                ty,
+                value,
+                identity,
+            } => (
+                *ty,
+                self.func_value(*ty, value, identity.as_deref(), scope)?,
+            ),
             Expr::CallFunc {
                 callee,
                 args,
@@ -9482,18 +9511,25 @@ fn is_data(ty: Scalar) -> bool {
 const FUNC_MODULE: &str = "
 #[allow(dead_code)]
 pub mod __tsr_func {
-    /// The closure, and the environment object holding the objects it captured.
-    pub struct Func<F: ?Sized>(pub ::std::sync::Arc<F>, pub __TSR_ENV);
+    /// The closure, its traced environment and the original function identity
+    /// for signature adapters. An adapter keeps its source alive by capturing it.
+    pub struct Func<F: ?Sized>(pub ::std::sync::Arc<F>, pub __TSR_ENV, pub usize);
+
+    impl<F: ?Sized> Func<F> {
+        pub fn identity(&self) -> usize {
+            if self.2 == 0 { ::std::sync::Arc::as_ptr(&self.0).cast::<()>() as usize } else { self.2 }
+        }
+    }
 
     impl<F: ?Sized> Clone for Func<F> {
         fn clone(&self) -> Self {
-            Self(::std::sync::Arc::clone(&self.0), __TSR_ENV_CLONE)
+            Self(::std::sync::Arc::clone(&self.0), __TSR_ENV_CLONE, self.2)
         }
     }
 
     impl<F: ?Sized> PartialEq for Func<F> {
         fn eq(&self, other: &Self) -> bool {
-            ::std::sync::Arc::ptr_eq(&self.0, &other.0)
+            self.identity() == other.identity()
         }
     }
 
@@ -9767,18 +9803,30 @@ fn union_module(output: &str) -> String {
         // A closure union holds the original bigint, symbol and class handles.
         // Use type parameters so the generated program only links the helpers
         // for types it actually mentions.
-        if output.contains("OrFunction") || output.contains("__tsr_union::FunctionOr") {
-            for extra in 0..4_usize {
-                let mut parts = members.clone();
-                let mut params = Vec::new();
-                for (bit, variant, parameter) in
-                    [(1, "BigInt", "I"), (2, "Symbol", "S"), (0, "Function", "F")]
-                {
-                    if bit == 0 || extra & bit != 0 {
-                        parts.push((variant, parameter));
-                        params.push(parameter);
-                    }
+        let callable = output.contains("OrFunction") || output.contains("__tsr_union::FunctionOr");
+        let handles = output.contains("OrObject2");
+        if callable || handles {
+            // Each shape has a fixed prefix followed by as many object
+            // handles as the source union contains.
+            let function = ("Function", "F");
+            let bigint = ("BigInt", "I");
+            let symbol = ("Symbol", "S");
+            let prefixes: &[&[(&str, &str)]] = &[
+                &[function],
+                &[bigint, function],
+                &[symbol, function],
+                &[bigint, symbol, function],
+                &[],
+                &[("Buffer", "B")],
+            ];
+            for &prefix in prefixes {
+                let has_function = prefix.contains(&function);
+                if !(if has_function { callable } else { handles }) {
+                    continue;
                 }
+                let mut parts = members.clone();
+                parts.extend_from_slice(prefix);
+                let params: Vec<_> = prefix.iter().map(|(_, p)| *p).collect();
                 let mut mixed = parts
                     .iter()
                     .map(|(name, _)| *name)
@@ -9793,19 +9841,24 @@ fn union_module(output: &str) -> String {
                 // parameter. Stop when no longer union has this prefix.
                 for index in 0.. {
                     let prefix = format!("__tsr_union::{mixed}");
-                    if output.contains(&format!("{prefix}<"))
-                        || output.contains(&format!("{prefix}::"))
+                    if (has_function || index >= 2)
+                        && (output.contains(&format!("{prefix}<"))
+                            || output.contains(&format!("{prefix}::")))
                     {
                         module.push_str(&format!(
                             "\n    #[derive(Clone, Debug, PartialEq)]\n    pub enum {mixed}<{params}> {{\n{fields}    }}\n"
                         ));
                     }
-                    if !output.contains(&format!("{prefix}OrObject")) {
+                    let sep = if mixed.is_empty() { "" } else { "Or" };
+                    if !output.contains(&format!("{prefix}{sep}Object")) {
                         break;
                     }
                     let variant = Scalar::object_variant(index);
-                    mixed.push_str(&format!("Or{variant}"));
-                    params.push_str(&format!(", O{index}"));
+                    mixed.push_str(&format!("{sep}{variant}"));
+                    if !params.is_empty() {
+                        params.push_str(", ");
+                    }
+                    params.push_str(&format!("O{index}"));
                     fields.push_str(&format!("        {variant}(O{index}),\n"));
                 }
             }

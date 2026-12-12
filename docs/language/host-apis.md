@@ -166,7 +166,21 @@ export function edit(): string {
 - Compiled searches encode unpaired surrogates like `Buffer.from`. UTF-8 replaces them with U+FFFD, UTF-16LE preserves them, and Latin-1 and ASCII keep the low byte. For portable UTF-8 searches, pass `Buffer.from(needle)` directly. Some Node versions can terminate when searching for a string containing an unpaired surrogate.
 - Invalid allocation lengths, fill patterns and encodings can throw catchable errors. The runtime preserves error names and messages. Node-specific error codes are unavailable.
 
-The legacy constructor, unsafe allocation and wrapping an ArrayBuffer without copying remain unsupported.
+The legacy forms `Buffer(input, ...)` and `new Buffer(input, ...)` accept the same inputs as `Buffer.from`. A numeric argument allocates zero-filled bytes and uses the size checks of `Buffer.alloc`. Compiled programs omit Node's constructor deprecation warning. Unsafe allocation remains unsupported.
+
+### Wrapping an ArrayBuffer
+
+`Buffer.from(data, byteOffset?, length?)` and the legacy constructors can share the bytes of a fresh `new ArrayBuffer(size)`. A local `const` binding can supply several overlapping Buffer views and expose `data.byteLength`. Mixing those views with other consumers, such as a DataView or a Uint8Array, fails at conversion. The runtime checks offsets and lengths before truncation and throws a catchable `RangeError` for invalid bounds.
+
+```ts
+const data = new ArrayBuffer(4);
+const all = Buffer.from(data);
+const middle = Buffer.from(data, 1, 2);
+middle[0] = 65;
+// all.toString('hex') is '00410000'
+```
+
+For an existing Buffer `b`, `Buffer.from(b.buffer, b.byteOffset, b.byteLength)` makes a distinct view sharing the visible bytes. The final argument can also be `b.length`. All three references must name the same Buffer. Access to the rest of a Node allocation pool is unsupported. Use `Buffer.from(b)` for an independent copy.
 
 ### Numeric Buffer reads and writes
 
@@ -314,7 +328,7 @@ Algorithm names other than `digest`'s must be string literals (or `{ name: '...'
 
 ### `ArrayBuffer` results
 
-An `ArrayBuffer` in compiled code is only ever the result of a host operation, represented by its bytes (`new ArrayBuffer(n)` is not supported). Views of it are exact as long as there is only one: `new Uint8Array(await subtle.digest(...))`, or `new Uint8Array(buffer, offset, length)` of a local or parameter that is read once (reads of `byteLength` aside), outside loops and closures of its own scope. Reading the same buffer twice, or in a loop, fails at conversion (two views would share memory in JavaScript). An offset or length outside the buffer panics with V8's `RangeError` message and fails at conversion inside a `try` block with a `catch` clause.
+A Web Crypto `ArrayBuffer` result is represented by its bytes. For sharing a fresh `new ArrayBuffer(n)` across Buffer views see [Wrapping an ArrayBuffer](#wrapping-an-arraybuffer). Use a single byte view for a Web Crypto result, for example `new Uint8Array(await subtle.digest(...))`, or `new Uint8Array(buffer, offset, length)` of a local or parameter that is read once (reads of `byteLength` aside), outside loops and closures of its own scope. Reading the same buffer twice, or in a loop, fails at conversion (two views would share memory in JavaScript). An offset or length outside the buffer panics with V8's `RangeError` message and fails at conversion inside a `try` block with a `catch` clause.
 
 ## What fails closed
 

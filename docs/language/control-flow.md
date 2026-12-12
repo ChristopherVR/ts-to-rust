@@ -55,7 +55,7 @@ A union can hold a `Buffer`, one numeric typed array, and either an ordinary arr
 
 A union may also have one array member (`string | readonly string[]`, `number | number[]`, also optional): a generic Rust enum (`StringOrArray<T>`) that `typeof` (`"object"`) and `Array.isArray` tell apart exactly; `Array.isArray` of a value whose type is or is not an array is constant.
 
-- A narrowed read of the array member borrows it in place; it is only read (the union owns its array).
+- A narrowed read can borrow the array in place. An indexed write through a narrowed local uses shared storage so aliases see the update. A union holding both a shared typed array and a class instance keeps a separate tag for each.
 - An array flows into such a union as the array does into any value: a fresh array, or a local at its last use (`f(xs)` followed by `xs.length` fails, since JavaScript would share it).
 - `===` compares such a union only with a primitive (or `undefined`): two arrays compare by identity, which the enum cannot reproduce. `String()`, template literals and `+` of such a union fail at conversion (JavaScript would join the array).
 

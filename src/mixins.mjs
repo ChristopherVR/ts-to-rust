@@ -87,7 +87,7 @@ function pureArgument(node, checker) {
   return false;
 }
 
-export function lowerMixins({ checker, files, fail, edits, fresh, erased, importer, evaluationExtras, replacements }) {
+export function lowerMixins({ checker, files, fail, edits, fresh, erased, importer, evaluationExtras, replacements, instanceHooks }) {
   // ---- Mixin functions: module-level functions returning a class expression extending a parameter.
   const mixins = new Map();
   const factories = new Map();
@@ -135,7 +135,7 @@ export function lowerMixins({ checker, files, fail, edits, fresh, erased, import
       mixins.set(symbol, { fn, statement, name: nameNode.text, classNode, baseIndex, file });
     }
   }
-  lowerLocalClasses({ checker, files, fail, edits, fresh,
+  lowerLocalClasses({ checker, files, fail, edits, fresh, instanceHooks,
     mixinClasses: new Set([...mixins.values(), ...factories.values()].map(mixin => mixin.classNode)) });
   if (!mixins.size && !factories.size) return;
   const mixinOf = callee => {

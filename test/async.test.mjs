@@ -1648,6 +1648,94 @@ export async function run(): Promise<string> {
 `, ['run']);
 });
 
+test('stored then handlers widen callbacks once while preserving identity and job order', async t => {
+  await compare(t, LOG + `
+type Numeric = (ok: (n: number) => void) => void;
+type Textual = (ok: (s: string) => void, bad: (n: number) => void) => void;
+type Choice = Numeric | Textual | number;
+class Source {
+  mode = 0;
+  constructor(public log: Log, public numeric: Numeric, public textual: Textual) {}
+  get then(): Choice {
+    this.log.put('get' + this.mode);
+    if (this.mode === 1) {
+      const stored = this.numeric;
+      return stored;
+    }
+    if (this.mode === 2) return this.textual;
+    return 0;
+  }
+}
+function observe(item: Source, log: Log): void {
+  Promise.resolve<Source | number | string>(item).then(x => {
+    if (typeof x === 'number') log.put('number' + x);
+    else if (typeof x === 'string') log.put('string' + x);
+    else log.put('plain');
+  }, e => log.put('error ' + String(e)));
+}
+function call(choice: Choice, log: Log): void {
+  if (typeof choice === 'function') choice((x: number | string) => log.put('saved' + x), n => log.put('bad' + n));
+}
+export async function run(): Promise<string> {
+  const log = new Log();
+  const item = new Source(log, ok => { log.put('original'); ok(11); },
+    (ok, bad) => { log.put('text'); bad(404); ok('ignored'); });
+  item.mode = 1;
+  const saved = item.then;
+  log.put(saved === item.then ? 'same' : 'different');
+  log.put(item.numeric === saved ? 'original' : 'wrapped');
+  observe(item, log);
+  item.numeric = ok => { log.put('new'); throw new Error('failed'); };
+  log.put(saved === item.then ? 'same' : 'different');
+  observe(item, log);
+  item.mode = 2;
+  observe(item, log);
+  const other = item.then;
+  item.textual = (ok, bad) => { log.put('changed'); ok('later'); };
+  observe(item, log);
+  item.mode = 0;
+  observe(item, log);
+  queueMicrotask(() => log.put('tick'));
+  log.put('start');
+  await 0;
+  call(saved, log);
+  call(other, log);
+  await 0;
+  return log.text;
+}
+`, ['run']);
+});
+
+test('stored then handlers forward union callbacks and delayed rejection without extra jobs', async t => {
+  await compare(t, LOG + `
+type First = (ok: (value: number | boolean) => void, fail: (s: string) => void) => void;
+type Second = (ok: (value: string) => void, fail: (code: number) => void) => void;
+class Source {
+  first = true;
+  constructor(public a: First, public b: Second) {}
+  get then(): First | Second { return this.first ? this.a : this.b; }
+}
+export async function trace(): Promise<string> {
+  const log = new Log();
+  const item = new Source((ok, fail) => {
+    log.put('first');
+    queueMicrotask(() => { log.put('later'); fail('rejected'); ok(false); });
+  }, (ok, fail) => { log.put('second'); ok('value'); fail(7); });
+  const first = Promise.resolve(item);
+  item.first = false;
+  const second = Promise.resolve(item);
+  queueMicrotask(() => log.put('tick'));
+  log.put('queued');
+  log.put('result' + String(await second));
+  try { await first; } catch (e) { log.put('caught ' + String(e)); }
+  item.first = true;
+  item.a = (ok, fail) => { ok(9); };
+  log.put('value' + String(await item));
+  return log.text;
+}
+`, ['trace']);
+});
+
 test('then getter callback unions support direct await, nullable lookup and delayed rejection', async t => {
   await compare(t, LOG + `
 type Resolve = (value: number) => void;

@@ -262,7 +262,25 @@ An `init` function receives the field's initial value. Stacked initializers run 
 
 Reading or assigning the property runs the outermost getter or setter first. Each wrapper can call the previous pair through `original.get.call(this)` and `original.set.call(this, value)`.
 
-Local decorators cannot replace a class, use the decorated value outside the supported method and accessor calls, or use legacy `experimentalDecorators`. Inheriting static accessors from another local class and member-level `context.addInitializer` remain unsupported. The other restrictions on local classes still apply.
+A member decorator can call `context.addInitializer` as a statement with a synchronous parameterless arrow or anonymous function. The registered functions run in registration order. An ordinary function receives the instance or class as `this`. An arrow cannot use `this` here.
+
+- Method, getter and setter initializers run before the first field. Instance initializers in a subclass run after `super()`.
+- Field and auto-accessor initializers registered with `addInitializer` run after that member receives its value and before the next field or static block. Static initializers run once per declaration. Instance initializers run once per object, before the constructor's own statements.
+- Before the last field is ready, the initializer can read and write initialized data fields directly. It cannot call receiver methods, pass the receiver as a value or return early. After all fields are ready it can use the receiver normally. Throwing stops later initializers, as in JavaScript.
+
+For example, each instance below records `6` in `copy` because the initializer updates `count` before the next field runs.
+
+```ts
+function bump(_value: undefined, context: ClassFieldDecoratorContext<{ count: number }, number>) {
+  context.addInitializer(function () { this.count += 1; });
+}
+function read(): number {
+  class Item { @bump count = 5; copy = this.count; }
+  return new Item().copy;
+}
+```
+
+Local decorators cannot replace a class, use the decorated value outside the supported method and accessor calls, or use legacy `experimentalDecorators`. Inheriting static accessors from another local class and combining instance `addInitializer` callbacks with constructor parameter properties remain unsupported. The other restrictions on local classes still apply.
 
 ## Error classes
 

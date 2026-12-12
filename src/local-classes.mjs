@@ -18,7 +18,7 @@ import { written } from './decorators.mjs';
 
 const K = ts.SyntaxKind;
 
-export function lowerLocalClasses({ checker, files, fail, edits, fresh, mixinClasses }) {
+export function lowerLocalClasses({ checker, files, fail, edits, fresh, mixinClasses, instanceHooks = new Set() }) {
   for (const file of files) {
     const found = [];
     (function visit(node, inFunction) {
@@ -57,6 +57,7 @@ export function lowerLocalClasses({ checker, files, fail, edits, fresh, mixinCla
     // its local base's static values until it assigns the property itself.
     for (const item of hoisted.values()) {
       const own = item.node.members.filter(isStaticMember);
+      item.hooks = new Set(item.node.members.filter(m => ts.isMethodDeclaration(m) && instanceHooks.has(m.name.text)));
       item.statics = own.filter(ts.isPropertyDeclaration);
       const names = new Set(own.map(member => member.name?.text));
       item.inherited = new Map();
@@ -108,7 +109,7 @@ export function lowerLocalClasses({ checker, files, fail, edits, fresh, mixinCla
           changed = true;
           continue;
         }
-        const needs = item.captures.length > 0 || item.instanceofs.length > 0 || item.staticState
+        const needs = item.captures.length > 0 || item.instanceofs.length > 0 || item.staticState || item.hooks.size > 0
           || [...item.uses].some(other => other.needsEnv) || Boolean(base?.needsEnv);
         if (needs && !item.needsEnv) {
           item.needsEnv = true;
@@ -380,26 +381,41 @@ export function lowerLocalClasses({ checker, files, fail, edits, fresh, mixinCla
       // effects still run in order, immediately after super and before user code.
       const deferred = new Map();
       const assignments = [];
-      if (item.captures.length) for (const member of item.node.members) {
+      if (item.hooks.size && ctor?.parameters.some(p => ts.isParameterPropertyDeclaration(p, ctor))) {
+        fail(ctor, 'local decorator initializers cannot run before constructor parameter properties');
+      }
+      const lastField = item.node.members.filter(m => memberPlace.get(m) === 'field').at(-1);
+      function checkConstructorScope(node) {
+        if (!ctor) return;
+        if (ts.isIdentifier(node) && !(ts.isPropertyAccessExpression(node.parent) && node.parent.name === node)) {
+          const local = checker.resolveName(node.text, ctor.body, ts.SymbolFlags.Value, false)?.valueDeclaration;
+          if (local && local.getSourceFile() === file && local.pos >= ctor.pos && local.end <= ctor.end) {
+            fail(node, 'a constructor local would shadow a name in a captured field initializer');
+          }
+        }
+        ts.forEachChild(node, checkConstructorScope);
+      }
+      if (item.captures.length || item.hooks.size) for (const member of item.node.members) {
+        // The decorator pass positioned each initializer at its execution
+        // point. Until the last field, only direct field operations are safe.
+        if (item.hooks.has(member)) {
+          if (lastField && member.pos < lastField.pos) {
+            checkConstructorScope(member.body);
+            memberPlace.set(member, 'ctor');
+            deferred.set(member, '');
+            assignments.push(emitNode(member.body, child => rewrite(child, true)));
+          } else assignments.push(`this.${member.name.text}();`);
+          continue;
+        }
         if (memberPlace.get(member) !== 'field' || !member.initializer) continue;
         const readsCapture = node => ts.isIdentifier(node) && item.captures.some(c => c.symbol === (
           ts.isShorthandPropertyAssignment(node.parent) ? checker.getShorthandAssignmentValueSymbol(node.parent)
             : checker.getSymbolAtLocation(node))) || ts.forEachChild(node, readsCapture);
-        if (!deferred.size && !readsCapture(member.initializer)) continue;
+        if (!assignments.length && !readsCapture(member.initializer)) continue;
         if (!ts.isIdentifier(member.name) && !ts.isPrivateIdentifier(member.name)) {
           fail(member, 'a field initialized from a capture needs an identifier name');
         }
-        if (ctor) {
-          (function check(node) {
-            if (ts.isIdentifier(node) && !(ts.isPropertyAccessExpression(node.parent) && node.parent.name === node)) {
-              const local = checker.resolveName(node.text, ctor.body, ts.SymbolFlags.Value, false)?.valueDeclaration;
-              if (local && local.getSourceFile() === file && local.pos >= ctor.pos && local.end <= ctor.end) {
-                fail(node, 'a constructor local would shadow a name in a captured field initializer');
-              }
-            }
-            ts.forEachChild(node, check);
-          })(member.initializer);
-        }
+        checkConstructorScope(member.initializer);
         memberPlace.set(member, 'ctor');
         const type = member.type ? emitNode(member.type, child => rewrite(child, true))
           : checker.typeToString(checker.getTypeAtLocation(member.name), member, ts.TypeFormatFlags.NoTruncation);
