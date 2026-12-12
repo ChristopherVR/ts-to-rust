@@ -458,6 +458,12 @@ impl Scalar {
     /// Primitives can be combined with a Date, a typed array, or any combination of
     /// Buffer, one numeric typed array and one ordinary array or class. Keep the traceable member last.
     pub(crate) fn union(members: &[Self]) -> Option<Self> {
+        if let [promise, object] = members
+            && promise.promised().is_some()
+            && object.is_class()
+        {
+            return Some(Self::intern(Def::Union(members.to_vec())));
+        }
         let date = Self::date();
         let buffer = Self::host(Host::Buffer);
         let typed = members
@@ -547,6 +553,7 @@ impl Scalar {
                 Some("List")
             }
             _ if member.union_object_element().is_some() => Some("Array"),
+            _ if member.promised().is_some() => Some("Promise"),
             _ if member.is_class() => Some("Object"),
             _ => None,
         }
@@ -1151,6 +1158,10 @@ impl fmt::Display for Scalar {
                 write!(f, "self::__tsr_union::{}", names.join("Or"))?;
                 let buffer = Self::host(Host::Buffer);
                 let mut params = Vec::new();
+                if let Some(promise) = members.first().filter(|member| member.promised().is_some())
+                {
+                    params.push(promise.to_string());
+                }
                 if members.contains(&buffer) {
                     params.push(buffer.to_string());
                 }

@@ -5515,7 +5515,8 @@ export function inferTypes(model, { seeds, imported, recordClasses = new Map(), 
       if (both) return { text: union + ' | null | undefined', nullable: 'both' };
       return { text: empty.length ? `${union} | ${empty[0]}` : union, nullable: empty[0] };
     }
-    if (!mixedRecord && (kinds.size > 1 || rest.filter(fact => PRIMITIVES.includes(fact)).length > 1)) {
+    const promisedClass = kinds.size === 2 && kinds.has('promise') && kinds.has('class');
+    if (!mixedRecord && !promisedClass && (kinds.size > 1 || rest.filter(fact => PRIMITIVES.includes(fact)).length > 1)) {
       return { error: 'conflicting types: ' + [...kinds].sort().join(' | ') };
     }
     let text;
@@ -5539,7 +5540,7 @@ export function inferTypes(model, { seeds, imported, recordClasses = new Map(), 
       if (!rest.length) {
         text = empty[0];
       } else if (kinds.has('promise')) {
-        const id = Number(rest[0].slice(8));
+        const id = Number(rest.find(fact => fact.startsWith('promise:')).slice(8));
         const inner = read(id).length ? part(id, 'promise fulfillment') : 'never';
         text = `Promise<${inner === 'undefined' ? 'void' : inner}>`;
       } else if (kinds.has('fn')) {
@@ -5590,14 +5591,15 @@ export function inferTypes(model, { seeds, imported, recordClasses = new Map(), 
     } finally {
       stack.delete(id);
     }
-    if (text !== undefined) {
-      // already typed
-    } else if (kinds.has('class')) {
+    if (kinds.has('class') && (text === undefined || promisedClass)) {
       const instances = classesOf(rest);
       const common = lowestCommonClass(instances);
       // Keep unrelated alternatives explicit. The typed lane merges their
       // handles and validates every member read, call and write on the union.
-      text = common ? classRef(common) : instances.map(classRef).join(' | ');
+      const classes = common ? classRef(common) : instances.map(classRef).join(' | ');
+      text = promisedClass ? classes + ' | ' + text : classes;
+    } else if (text !== undefined) {
+      // already typed
     } else if (kinds.has('array')) {
       stack.add(id);
       const element = typeOfSlot(Number(rest[0].slice(6)), classRef, stack);

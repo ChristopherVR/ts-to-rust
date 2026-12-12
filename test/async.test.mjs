@@ -89,6 +89,51 @@ function rejects(t, source, pattern) {
   assert.match(result.stderr, pattern);
 }
 
+test('class and promise unions keep identity and suspend once per await', async t => {
+  await compare(t, `
+    class Item { constructor(public n: number) {} }
+    class Counter {
+      calls = 0;
+      read(x: Item | Promise<Item>): Item | Promise<Item> { this.calls++; return x; }
+    }
+    async function read(x: Item | Promise<Item>): Promise<string> {
+      const counter = new Counter();
+      const direct = counter.read(x) instanceof Item;
+      const p = Promise.resolve(counter.read(x));
+      const same = p === x;
+      const item = await counter.read(x);
+      item.n++;
+      const again = await p;
+      return String(direct) + String(same) + counter.calls + ":" + again.n;
+    }
+    export async function trace(): Promise<string> {
+      const a = await read(new Item(1));
+      const b = await read(Promise.resolve(new Item(2)));
+      return a + "/" + b;
+    }
+    class Events { text = ""; }
+    async function observe(x: Item | Promise<Item>, events: Events): Promise<void> {
+      try {
+        const item = await x;
+        events.text += item.n;
+      } catch (e) { events.text += String(e); }
+    }
+    export async function order(): Promise<string> {
+      const events = new Events();
+      const rejected: Promise<Item> = Promise.reject("failed");
+      const a = observe(new Item(3), events);
+      queueMicrotask(() => { events.text += "tick"; });
+      const b = observe(Promise.resolve(new Item(4)), events);
+      const c = observe(rejected, events);
+      events.text += "sync";
+      await a;
+      await b;
+      await c;
+      return events.text;
+    }
+  `, ['trace', 'order']);
+});
+
 const LOG = `
 class Log {
   text = '';

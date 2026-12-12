@@ -78,6 +78,7 @@ function splitTypes(inner) {
 const unionOf = type => {
   if (!type?.startsWith('union<') || !type.endsWith('>')) return undefined;
   const members = splitTypes(type.slice(6, -1));
+  if (members.length === 2 && promisedOf(members[0]) && members[1].startsWith('class<')) return members;
   const extra = members.filter(member => !UNION_ORDER.includes(member));
   const typed = members.filter(numericTyped);
   if (members.length < 2 || extra.length > 1 || typed.length > 1
@@ -519,7 +520,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
   // Async functions and promises (see src/promises.mjs).
   const implicitReasons = [];
   const promises = createPromiseLowering({
-    fnOf, funcOf, fnFromFunc,
+    unionAt, fnOf, funcOf, fnFromFunc,
     thenBinding(node, element) {
       const owner = element ? classOfType(element, node) : classAtValue(node);
       if (!owner) {
@@ -1440,6 +1441,17 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
         if (new Set(instances.map(info => info.root)).size !== 1) return undefined;
         const handle = classType(instances[0]);
         return !empty ? handle : optionalOf(handle);
+      }
+      // Keep the promise handle intact until a read actually awaits it.
+      if (defined.length > 1 && defined.some(promises.isPromiseType)) {
+        const pending = defined.filter(promises.isPromiseType);
+        const classes = instances.filter(Boolean);
+        if (pending.length !== 1 || classes.length !== defined.length - 1
+            || new Set(classes.map(info => info.root)).size !== 1) return undefined;
+        const promise = promises.valueType(pending[0]);
+        if (!promise) return undefined;
+        const union = unionType([promise, classType(classes[0])]);
+        return !empty ? union : optionalOf(union);
       }
       if (defined.length > 1 && defined.every(part => part.flags & F.Object && !checker.isArrayType(part)
           && !checker.isTupleType(part) && !libraryType(part, 'Uint8Array') && host.valueType(part) !== 'host<buffer>')) {
@@ -12896,7 +12908,8 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     };
     const consider = type => {
       if (!type?.isUnion?.()) return;
-      const parts = type.types.filter(part => !(part.flags & (ts.TypeFlags.Undefined | ts.TypeFlags.Null)));
+      const parts = type.types.filter(part => !(part.flags & (ts.TypeFlags.Undefined | ts.TypeFlags.Null))
+        && !promises.isPromiseType(part));
       const classes = parts.map(part => part.flags & ts.TypeFlags.Object && part.symbol && part.symbol.flags & ts.SymbolFlags.Class
         && !part.getConstructSignatures().length ? classBySymbol.get(part.symbol) : undefined);
       if (!classes.some(Boolean)) return;
@@ -13730,6 +13743,11 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       return selected.map(type => ({ kind: 'union', op: 'is', value: ir, type }))
         .reduce((left, right) => ({ kind: 'binary', op: '||', left, right }));
     };
+    return presentTest(value, type, test);
+  }
+
+  // Bind an effectful operand once, even if its type makes the test constant.
+  function presentTest(value, type, test) {
     const present = ir => ({ kind: 'isundefined', value: ir, negate: true });
     const check = ir => {
       if (nullishOf(type)) {
@@ -13741,7 +13759,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       return test(ir);
     };
     if (!value.ir || value.ir.kind === 'variable') return { type: 'bool', ir: check(value.ir) };
-    const local = '__tsr_array_test' + chainCount++;
+    const local = '__tsr_type_test' + chainCount++;
     return { type: 'bool', ir: { kind: 'bind', name: local, value: value.ir, then: check({ kind: 'variable', name: local }) } };
   }
 
@@ -13781,12 +13799,9 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       return { type: 'bool', ir: { kind: 'call', name: fn.name, args: [coerce(value, fn.params[0], node.left)] } };
     }
     const value = expression(node.left, locals);
-    const unionHandle = unionObject(definedOf(value.type) ?? value.type);
-    if (unionHandle && !nullishOf(value.type)) {
-      // A union with an object member: whether it holds an object, which is an instance.
-      if (!isPure(node.left)) fail(node.left, 'instanceof of a union needs a pure operand');
+    const unionHandle = unionObject(nullishOf(value.type) ?? definedOf(value.type) ?? value.type);
+    if (unionHandle) {
       if (info.generic) fail(node.right, 'instanceof of a generic class on a union is unsupported');
-      const union = definedOf(value.type) ?? value.type;
       const test = ir => {
         const holds = { kind: 'union', op: 'is', value: ir, type: unionHandle };
         if (info.root.name !== objectOf(unionHandle)) return FALSE;
@@ -13794,10 +13809,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
         return { kind: 'binary', op: '&&', left: holds,
           right: { kind: 'instanceof', value: { kind: 'union', op: 'get', value: ir, type: unionHandle }, class: info.name } };
       };
-      if (union === value.type) return { type: 'bool', ir: test(value.ir) };
-      const name = '__tsr_chain' + chainCount++;
-      return { type: 'bool', ir: { kind: 'bytefallback', left: { kind: 'optionalchain', input: value.ir, name,
-        then: test({ kind: 'variable', name }) }, right: FALSE } };
+      return presentTest(value, value.type, test);
     }
     if (!objectOf(value.type)) fail(node.left, 'instanceof requires an object of a compiled class');
     if (info.generic) {

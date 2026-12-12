@@ -5285,6 +5285,7 @@ impl<'m> Emitter<'m> {
             (true, _)
                 if member.union_object_element().is_some()
                     || member.is_class()
+                    || member.promised().is_some()
                     || member == Scalar::host(crate::types::Host::Buffer)
                     || member == Scalar::date() =>
             {
@@ -5358,6 +5359,7 @@ impl<'m> Emitter<'m> {
                             Scalar::F64 => "a number",
                             Scalar::Bool => "a boolean",
                             Scalar::Text => "a string",
+                            _ if ty.promised().is_some() => "a promise",
                             _ if ty.is_class() => "an object",
                             _ if ty == Scalar::date() => "a Date",
                             _ => "an array",
@@ -9590,6 +9592,11 @@ fn union_module(output: &str) -> String {
                 "\n    #[derive(Clone, Debug, PartialEq)]\n    pub enum {name} {{\n{variants}    }}\n"
             ));
         }
+    }
+    if output.contains("PromiseOrObject") {
+        module.push_str(
+            "\n    #[derive(Clone, Debug, PartialEq)]\n    pub enum PromiseOrObject<P, O> {\n        Promise(P),\n        Object(O),\n    }\n",
+        );
     }
     let primitives = [
         ("Number", "f64"),

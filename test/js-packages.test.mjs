@@ -2555,6 +2555,42 @@ test('CommonJS export tables dispatch record handlers with their defining import
   `, ['--compile-package', 'lookup']);
 });
 
+test('package class or promise fields preserve narrowing, rejection and job order', async t => {
+  await matchesNode(t, [{ jobs: {
+    'package.json': JSON.stringify({ name: 'jobs', main: 'index.js', types: 'index.d.ts' }),
+    'index.d.ts': 'export function start(n: number): Promise<number>;',
+    'index.js': `
+      function Item(n) { this.n = n; }
+      function Job(value) { this.value = value; }
+      Job.prototype.read = function() {
+        if (this.value instanceof Item) return Promise.resolve(this.value.n);
+        return this.value;
+      };
+      function start(n) {
+        if (n === 0) return new Job(new Item(7)).read();
+        return new Job(new Promise(function(resolve, reject) {
+          if (n < 0) reject("negative");
+          else resolve(n);
+        })).read();
+      }
+      exports.start = start;
+    `,
+  } }], `
+    import { start } from 'jobs';
+    class Log { text = ""; }
+    export async function trace(): Promise<string> {
+      const log = new Log();
+      const first = start(0).then(n => { log.text += "item" + n; });
+      const second = start(3).then(n => { log.text += "done" + n; });
+      queueMicrotask(() => { log.text += "tick"; });
+      try { await start(-1); } catch (e) { log.text += String(e); }
+      await first;
+      await second;
+      return log.text;
+    }
+  `, ['--compile-package', 'jobs']);
+});
+
 test('package promises preserve settlement, adoption and reaction order', async t => {
   await matchesNode(t, [{ jobs: {
     'package.json': JSON.stringify({ name: 'jobs', main: 'index.js', types: 'index.d.ts' }),

@@ -662,6 +662,27 @@ export function createPromiseLowering(ctx) {
     return { type, ir };
   }
 
+  // Preserve the original promise (and its reaction queue) on the pending
+  // branch. The direct object needs a resolved promise only for resolve().
+  function settleUnion(value, node, awaiting) {
+    const union = ctx.unionAt(value.type);
+    const pending = union?.members.find(promisedOf);
+    if (!pending) return;
+    if (union.type !== value.type) fail(node, 'narrow a nullable promise union before settling it');
+    const direct = union.members.find(member => member !== pending);
+    const result = ctx.valueType(ctx.typeAt(node));
+    if (!result || !awaiting && result !== pending) fail(node, 'unsupported promise union fulfillment type');
+    const name = ctx.receiverName();
+    const input = { kind: 'variable', name };
+    const branch = type => {
+      const ir = { kind: 'union', op: 'get', value: input, type };
+      if (!awaiting) return type === pending ? ir : { kind: 'promiseof', value: ctx.coerce({ type, ir }, promisedOf(result), node) };
+      return ctx.coerce({ type: promisedOf(type) ?? type, ir: { kind: 'await', value: ir, fresh: false } }, result, node);
+    };
+    return { type: result, ir: { kind: 'bind', name, value: value.ir, then: { kind: 'conditional',
+      test: { kind: 'union', op: 'is', value: input, type: pending }, yes: branch(pending), no: branch(direct) } } };
+  }
+
   // `Promise.resolve`, `Promise.reject`, `Promise.all`, `Promise.race`, `Promise.any`.
   function promiseStatic(node, locals) {
     const name = node.expression.name.text;
@@ -692,6 +713,8 @@ export function createPromiseLowering(ctx) {
       const value = isThenable(ctx.typeAt(arg)) ? assimilate(arg, locals) : ctx.expression(arg, locals);
       if (!value) fail(arg, 'Promise.resolve of an unsupported thenable');
       if (promisedOf(value.type)) return value;
+      const settled = settleUnion(value, node, false);
+      if (settled) return settled;
       const type = valueType(ctx.typeAt(node));
       if (!type) fail(node, 'unsupported promise type');
       if (promisedOf(type) === 'void') return { type, ir: { kind: 'promiseof', value: voidArgument(value) ?? { kind: 'void' } } };
@@ -919,6 +942,8 @@ export function createPromiseLowering(ctx) {
       }
       const operand = ctx.stripParens(node.expression);
       value ??= ctx.expression(node.expression, locals);
+      const settled = settleUnion(value, node, true);
+      if (settled) return settled;
       const inner = promisedOf(value.type);
       const fresh = !(ts.isIdentifier(operand) || ts.isPropertyAccessExpression(operand) || ts.isElementAccessExpression(operand));
       if (inner) return { type: inner, ir: { kind: 'await', value: value.ir, fresh } };

@@ -10240,7 +10240,8 @@ function inferTypes(model, { seeds, imported, recordClasses = /* @__PURE__ */ ne
       if (both) return { text: union2 + " | null | undefined", nullable: "both" };
       return { text: empty.length ? `${union2} | ${empty[0]}` : union2, nullable: empty[0] };
     }
-    if (!mixedRecord && (kinds.size > 1 || rest.filter((fact) => PRIMITIVES.includes(fact)).length > 1)) {
+    const promisedClass = kinds.size === 2 && kinds.has("promise") && kinds.has("class");
+    if (!mixedRecord && !promisedClass && (kinds.size > 1 || rest.filter((fact) => PRIMITIVES.includes(fact)).length > 1)) {
       return { error: "conflicting types: " + [...kinds].sort().join(" | ") };
     }
     let text;
@@ -10263,7 +10264,7 @@ function inferTypes(model, { seeds, imported, recordClasses = /* @__PURE__ */ ne
       if (!rest.length) {
         text = empty[0];
       } else if (kinds.has("promise")) {
-        const id2 = Number(rest[0].slice(8));
+        const id2 = Number(rest.find((fact) => fact.startsWith("promise:")).slice(8));
         const inner = read(id2).length ? part(id2, "promise fulfillment") : "never";
         text = `Promise<${inner === "undefined" ? "void" : inner}>`;
       } else if (kinds.has("fn")) {
@@ -10311,11 +10312,12 @@ function inferTypes(model, { seeds, imported, recordClasses = /* @__PURE__ */ ne
     } finally {
       stack.delete(id);
     }
-    if (text !== void 0) {
-    } else if (kinds.has("class")) {
+    if (kinds.has("class") && (text === void 0 || promisedClass)) {
       const instances = classesOf(rest);
       const common = lowestCommonClass(instances);
-      text = common ? classRef(common) : instances.map(classRef).join(" | ");
+      const classes2 = common ? classRef(common) : instances.map(classRef).join(" | ");
+      text = promisedClass ? classes2 + " | " + text : classes2;
+    } else if (text !== void 0) {
     } else if (kinds.has("array")) {
       stack.add(id);
       const element = typeOfSlot(Number(rest[0].slice(6)), classRef, stack);
@@ -18576,6 +18578,28 @@ function createPromiseLowering(ctx) {
     if (present(callbacks[1])) ir.rejected = detached(callbacks[1], locals, ["error"], result, `a ${method} callback`, adopt ? type : void 0);
     return { type, ir };
   }
+  function settleUnion(value, node, awaiting) {
+    const union2 = ctx.unionAt(value.type);
+    const pending = union2?.members.find(promisedOf);
+    if (!pending) return;
+    if (union2.type !== value.type) fail3(node, "narrow a nullable promise union before settling it");
+    const direct = union2.members.find((member) => member !== pending);
+    const result = ctx.valueType(ctx.typeAt(node));
+    if (!result || !awaiting && result !== pending) fail3(node, "unsupported promise union fulfillment type");
+    const name = ctx.receiverName();
+    const input = { kind: "variable", name };
+    const branch = (type) => {
+      const ir = { kind: "union", op: "get", value: input, type };
+      if (!awaiting) return type === pending ? ir : { kind: "promiseof", value: ctx.coerce({ type, ir }, promisedOf(result), node) };
+      return ctx.coerce({ type: promisedOf(type) ?? type, ir: { kind: "await", value: ir, fresh: false } }, result, node);
+    };
+    return { type: result, ir: { kind: "bind", name, value: value.ir, then: {
+      kind: "conditional",
+      test: { kind: "union", op: "is", value: input, type: pending },
+      yes: branch(pending),
+      no: branch(direct)
+    } } };
+  }
   function promiseStatic(node, locals) {
     const name = node.expression.name.text;
     const resultType = () => {
@@ -18605,6 +18629,8 @@ function createPromiseLowering(ctx) {
       const value = isThenable(ctx.typeAt(arg)) ? assimilate(arg, locals) : ctx.expression(arg, locals);
       if (!value) fail3(arg, "Promise.resolve of an unsupported thenable");
       if (promisedOf(value.type)) return value;
+      const settled = settleUnion(value, node, false);
+      if (settled) return settled;
       const type = valueType(ctx.typeAt(node));
       if (!type) fail3(node, "unsupported promise type");
       if (promisedOf(type) === "void") return { type, ir: { kind: "promiseof", value: voidArgument(value) ?? { kind: "void" } } };
@@ -18815,6 +18841,8 @@ function createPromiseLowering(ctx) {
       }
       const operand = ctx.stripParens(node.expression);
       value ??= ctx.expression(node.expression, locals);
+      const settled = settleUnion(value, node, true);
+      if (settled) return settled;
       const inner = promisedOf(value.type);
       const fresh = !(typescript_default.isIdentifier(operand) || typescript_default.isPropertyAccessExpression(operand) || typescript_default.isElementAccessExpression(operand));
       if (inner) return { type: inner, ir: { kind: "await", value: value.ir, fresh } };
@@ -21514,6 +21542,7 @@ function splitTypes(inner) {
 var unionOf = (type) => {
   if (!type?.startsWith("union<") || !type.endsWith(">")) return void 0;
   const members = splitTypes(type.slice(6, -1));
+  if (members.length === 2 && promisedOf(members[0]) && members[1].startsWith("class<")) return members;
   const extra = members.filter((member) => !UNION_ORDER.includes(member));
   const typed = members.filter(numericTyped);
   if (members.length < 2 || extra.length > 1 || typed.length > 1 || (members.includes("host<buffer>") || typed.length || extra.length) && members.includes("date")) return void 0;
@@ -21902,6 +21931,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
   let currentThis;
   const implicitReasons = [];
   const promises = createPromiseLowering({
+    unionAt,
     fnOf,
     funcOf,
     fnFromFunc,
@@ -22760,6 +22790,15 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
         if (new Set(instances.map((info) => info.root)).size !== 1) return void 0;
         const handle2 = classType(instances[0]);
         return !empty ? handle2 : optionalOf(handle2);
+      }
+      if (defined.length > 1 && defined.some(promises.isPromiseType)) {
+        const pending = defined.filter(promises.isPromiseType);
+        const classes = instances.filter(Boolean);
+        if (pending.length !== 1 || classes.length !== defined.length - 1 || new Set(classes.map((info) => info.root)).size !== 1) return void 0;
+        const promise = promises.valueType(pending[0]);
+        if (!promise) return void 0;
+        const union2 = unionType([promise, classType(classes[0])]);
+        return !empty ? union2 : optionalOf(union2);
       }
       if (defined.length > 1 && defined.every((part) => part.flags & F2.Object && !checker.isArrayType(part) && !checker.isTupleType(part) && !libraryType(part, "Uint8Array") && host.valueType(part) !== "host<buffer>")) {
         const record = unionRecordType(type, defined);
@@ -32868,7 +32907,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     };
     const consider = (type) => {
       if (!type?.isUnion?.()) return;
-      const parts = type.types.filter((part) => !(part.flags & (typescript_default.TypeFlags.Undefined | typescript_default.TypeFlags.Null)));
+      const parts = type.types.filter((part) => !(part.flags & (typescript_default.TypeFlags.Undefined | typescript_default.TypeFlags.Null)) && !promises.isPromiseType(part));
       const classes = parts.map((part) => part.flags & typescript_default.TypeFlags.Object && part.symbol && part.symbol.flags & typescript_default.SymbolFlags.Class && !part.getConstructSignatures().length ? classBySymbol.get(part.symbol) : void 0);
       if (!classes.some(Boolean)) return;
       const infos = parts.map((part, index) => classes[index] ?? recordPart(part));
@@ -33677,6 +33716,9 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       if (!members || selected.length === members.length) return TRUE;
       return selected.map((type2) => ({ kind: "union", op: "is", value: ir2, type: type2 })).reduce((left, right) => ({ kind: "binary", op: "||", left, right }));
     };
+    return presentTest(value, type, test);
+  }
+  function presentTest(value, type, test) {
     const present = (ir2) => ({ kind: "isundefined", value: ir2, negate: true });
     const check = (ir2) => {
       if (nullishOf(type)) {
@@ -33692,7 +33734,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       return test(ir2);
     };
     if (!value.ir || value.ir.kind === "variable") return { type: "bool", ir: check(value.ir) };
-    const local = "__tsr_array_test" + chainCount++;
+    const local = "__tsr_type_test" + chainCount++;
     return { type: "bool", ir: { kind: "bind", name: local, value: value.ir, then: check({ kind: "variable", name: local }) } };
   }
   function instanceOfIr(node, locals) {
@@ -33728,11 +33770,9 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       return { type: "bool", ir: { kind: "call", name: fn.name, args: [coerce(value2, fn.params[0], node.left)] } };
     }
     const value = expression(node.left, locals);
-    const unionHandle = unionObject(definedOf(value.type) ?? value.type);
-    if (unionHandle && !nullishOf(value.type)) {
-      if (!isPure(node.left)) fail2(node.left, "instanceof of a union needs a pure operand");
+    const unionHandle = unionObject(nullishOf(value.type) ?? definedOf(value.type) ?? value.type);
+    if (unionHandle) {
       if (info.generic) fail2(node.right, "instanceof of a generic class on a union is unsupported");
-      const union2 = definedOf(value.type) ?? value.type;
       const test = (ir2) => {
         const holds = { kind: "union", op: "is", value: ir2, type: unionHandle };
         if (info.root.name !== objectOf(unionHandle)) return FALSE;
@@ -33744,14 +33784,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
           right: { kind: "instanceof", value: { kind: "union", op: "get", value: ir2, type: unionHandle }, class: info.name }
         };
       };
-      if (union2 === value.type) return { type: "bool", ir: test(value.ir) };
-      const name = "__tsr_chain" + chainCount++;
-      return { type: "bool", ir: { kind: "bytefallback", left: {
-        kind: "optionalchain",
-        input: value.ir,
-        name,
-        then: test({ kind: "variable", name })
-      }, right: FALSE } };
+      return presentTest(value, value.type, test);
     }
     if (!objectOf(value.type)) fail2(node.left, "instanceof requires an object of a compiled class");
     if (info.generic) {

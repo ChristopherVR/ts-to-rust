@@ -18,6 +18,8 @@ A thread-local loop with a microtask queue (promise jobs, `queueMicrotask`), a t
 - resolving a promise with another promise takes two more (NewPromiseResolveThenableJob, then the `then`);
 - `Promise.resolve(p)` returns `p`.
 
+A value of type `Item | Promise<Item>` can hold a compiled class instance or a promise. Storing or reading the value leaves the promise pending if it was pending. Use `instanceof Item` to select the direct object. `Promise.resolve(value)` preserves an existing promise's identity, and `await value` suspends even for a direct object. Narrow away null and undefined before settling a union. If the promise fulfills with a different type, narrow first before calling `Promise.resolve`.
+
 ### Custom thenables
 
 `await`, async returns, resolving functions, promise chains and combinators recognize a compiled class with a `then` method or an object literal with a `then` method or function. A literal can appear inline or in a local `const`. In a function block it can also have plain data fields, shorthand properties and helper methods. You can spread records with required or optional data fields and use computed keys whose types are single string literals naming valid identifiers, including `then`. A spread copies the fields before the next initializer runs. If evaluating a key throws, the remaining initializers are skipped. Initializers run once in source order when the literal is evaluated. A method or anonymous function sees the same receiver on every call, including writes made after `Promise.resolve` returns and before its queued job runs.
