@@ -4542,3 +4542,52 @@ fn native_literal_regex_test_rejects_unsupported_operands() {
         assert!(output.stdout.is_empty(), "{source}");
     }
 }
+
+#[test]
+fn native_defaults_positional_boolean_parameters() {
+    let fixture = Fixture::create(&[
+        (
+            "tsconfig.json",
+            r#"{"files":["main.ts"],"compilerOptions":{"strict":true}}"#,
+        ),
+        (
+            "main.ts",
+            r#"
+            export function choose(n: number, flip = true): number {
+                return flip ? -n : n;
+            }
+            export function keep(n: number, flip: boolean = false): number {
+                return choose(n, flip);
+            }
+            export function check(n: number): number {
+                return choose(n) + choose(n, false) + choose(n, n < 0) + keep(n);
+            }
+        "#,
+        ),
+    ]);
+    let result = fixture
+        .command("tsconfig.json")
+        .args(["--entry", "main.ts"])
+        .output()
+        .unwrap();
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    let rust = String::from_utf8(result.stdout).unwrap();
+    run_rust_probe(
+        &fixture,
+        &(rust
+            + r#"
+        fn main() {
+            assert_eq!(choose(5.0, None), -5.0);
+            assert_eq!(choose(5.0, Some(false)), 5.0);
+            assert_eq!(keep(5.0, None), 5.0);
+            assert_eq!(check(-2.0), 0.0);
+            assert_eq!(check(2.0), 4.0);
+            assert!(choose(0.0, None).is_sign_negative());
+        }
+    "#),
+    );
+}

@@ -52,7 +52,21 @@ enum Shape {
 struct Parameter {
     name: String,
     ty: Ty,
-    default: Option<bool>,
+    default: Option<BooleanDefault>,
+}
+
+#[derive(Clone, Copy)]
+enum BooleanDefault {
+    Positional(bool),
+    ObjectProperty(bool),
+}
+
+impl BooleanDefault {
+    fn value(self) -> bool {
+        match self {
+            Self::Positional(value) | Self::ObjectProperty(value) => value,
+        }
+    }
 }
 
 impl Parameter {
@@ -609,7 +623,7 @@ impl Frontend<'_> {
                         )?;
                         let mut ir = json!({"name": ir_name, "type": parameter.ty.name()});
                         if let Some(default) = parameter.default {
-                            ir["default"] = literal(Ty::Boolean, default.to_string()).1;
+                            ir["default"] = literal(Ty::Boolean, default.value().to_string()).1;
                         }
                         ir_params.push(ir);
                     }
@@ -1110,18 +1124,49 @@ fn function_declaration<'a>(
                 .child_by_field_name("pattern")
                 .or_else(|| parameter.child_by_field_name("name"))
                 .ok_or_else(|| located(parameter, "missing required scalar parameter name"))?;
-            let annotated = field(parameter, "type")?;
+            let annotated = parameter.child_by_field_name("type");
             if let Some(default) = parameter.child_by_field_name("value") {
-                if index + 1 == parameters.len()
-                    && children(parameter) == [binding, annotated, default]
-                {
-                    return defaulted_boolean_parameter(binding, annotated, default, source);
+                if index + 1 != parameters.len() {
+                    return fail(
+                        parameter,
+                        "defaulted options must be the final scalar parameter",
+                    );
                 }
-                return fail(
-                    parameter,
-                    "defaulted options must be the final scalar parameter",
+                let expected: Vec<_> = [Some(binding), annotated, Some(default)]
+                    .into_iter()
+                    .flatten()
+                    .collect();
+                if children(parameter) != expected {
+                    return fail(parameter, "unsupported scalar parameter modifier");
+                }
+                if binding.kind() == "identifier" {
+                    if let Some(annotated) = annotated
+                        && annotation(annotated, source)? != Ty::Boolean
+                    {
+                        return fail(
+                            annotated,
+                            "a positional boolean default requires boolean type",
+                        );
+                    }
+                    let value = match default.kind() {
+                        "true" => true,
+                        "false" => false,
+                        _ => return fail(default, "expected a literal boolean positional default"),
+                    };
+                    return Ok(Parameter {
+                        name: identifier(binding, source)?.to_owned(),
+                        ty: Ty::Boolean,
+                        default: Some(BooleanDefault::Positional(value)),
+                    });
+                }
+                return defaulted_boolean_parameter(
+                    binding,
+                    field(parameter, "type")?,
+                    default,
+                    source,
                 );
             }
+            let annotated = field(parameter, "type")?;
             if children(parameter) != [binding, annotated] {
                 return fail(parameter, "unsupported scalar parameter modifier");
             }
@@ -1184,7 +1229,7 @@ fn defaulted_boolean_parameter(
     Ok(Parameter {
         name: name.to_owned(),
         ty: Ty::Boolean,
-        default: Some(default),
+        default: Some(BooleanDefault::ObjectProperty(default)),
     })
 }
 

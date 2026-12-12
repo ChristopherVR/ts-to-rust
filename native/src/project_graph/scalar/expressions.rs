@@ -534,13 +534,29 @@ pub(super) fn lower(
                 .iter()
                 .enumerate()
                 .map(|(index, parameter)| {
-                    if parameter.default.is_some() {
-                        return boolean_option_argument(
-                            arguments.get(index).copied(),
-                            &parameter.name,
-                            source,
-                            visit,
-                        );
+                    match parameter.default {
+                        Some(super::BooleanDefault::ObjectProperty(_)) => {
+                            return boolean_option_argument(
+                                arguments.get(index).copied(),
+                                &parameter.name,
+                                source,
+                                visit,
+                            );
+                        }
+                        Some(super::BooleanDefault::Positional(_)) => {
+                            let Some(argument) = arguments.get(index).copied() else {
+                                return Ok(json!({"kind":"undefined","type":"optional<bool>"}));
+                            };
+                            let (ty, value) = visit(argument)?;
+                            if ty != Ty::Boolean {
+                                return fail(
+                                    argument,
+                                    "defaulted positional argument must be boolean",
+                                );
+                            }
+                            return Ok(json!({"kind":"some","value":value}));
+                        }
+                        None => {}
                     }
                     let arg = arguments[index];
                     let (actual, value) = visit(arg)?;
