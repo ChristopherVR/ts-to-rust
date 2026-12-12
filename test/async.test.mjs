@@ -1333,7 +1333,49 @@ export async function trace(): Promise<string> {
 `, ['trace']);
 });
 
+test('async iterator literals receive sent and return values directly and through yield*', async t => {
+  await compare(t, LOG + `
+function feed(log: Log): AsyncIterableIterator<number, string, number | undefined> {
+  return {
+    async next(n = 12): Promise<IteratorResult<number, string>> {
+      log.put('next ' + n);
+      await 0;
+      return { done: false, value: n + 1 };
+    },
+    return: (s?: string): Promise<IteratorResult<number, string>> => {
+      log.put('close ' + String(s));
+      return Promise.resolve({ done: true, value: s ?? 'default' });
+    },
+    [Symbol.asyncIterator]() { return this; }
+  };
+}
+async function* delegate(log: Log): AsyncGenerator<number, string, number> {
+  return yield* feed(log);
+}
+export async function trace(): Promise<string> {
+  const log = new Log();
+  const source = feed(log);
+  const first = await source.next(0);
+  if (!first.done) log.put('direct ' + first.value);
+  for await (const x of source) { log.put('loop ' + x); break; }
+  const it = delegate(log);
+  await it.next();
+  const step = await it.next(4);
+  if (!step.done) log.put('sent ' + step.value);
+  const end = await it.return('end');
+  if (end.done) log.put('done ' + end.value);
+  return log.text;
+}
+`, ['trace']);
+});
+
 test('unsupported async forms fail closed', t => {
+  rejects(t, `export function feed(): AsyncIterableIterator<number> {
+    return {
+      async next(n = 1): Promise<IteratorResult<number>> { return { value: n, done: false }; },
+      [Symbol.asyncIterator]() { return this; }
+    };
+  }`, /declare the iterator's TNext type/u);
   rejects(t, `function feed(): AsyncIterableIterator<number> {
   return { async next(): Promise<IteratorResult<number>> { return { value: 1, done: false }; },
     [Symbol.asyncIterator]() { console.log('side effect'); return this; } };

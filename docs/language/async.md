@@ -160,7 +160,9 @@ function count(limit: number): AsyncIterableIterator<number> {
 }
 ```
 
-The literal supports these methods and an optional `return()`. Both `next()` and `return()` can be async methods, ordinary methods returning promises, or arrow properties. They take no parameters and cannot use `this`. An ordinary method can return `Promise.resolve({ done: false, value: n++ })`. If it throws before returning a promise, the caller catches the error synchronously. If it returns a rejected promise, the caller resumes after a promise job.
+The literal supports these methods and an optional `return()`. Both `next()` and `return()` can be async methods, ordinary methods returning promises, or arrow properties. Neither can use `this`. An ordinary method can return `Promise.resolve({ done: false, value: n++ })`. If it throws before returning a promise, the caller catches the error synchronously. If it returns a rejected promise, the caller resumes after a promise job.
+
+To receive a value, declare `AsyncIterableIterator<T, TReturn, TNext>`. Each method can take one optional or defaulted parameter. For example, `AsyncIterableIterator<number, string, number | undefined>` supports `next(n = 12)` and `return(label?: string)`. A direct `next(0)` passes zero. A delegating generator forwards sent and return values through `yield*`. A `for await` loop calls both methods without arguments, so include `undefined` in `TNext` for loop use.
 
 `for await` can also destructure array entries (`for await (const [i, value] of xs.entries())`). Both `for await` and `yield*` iterate strings by Unicode code point, so a surrogate pair stays together.
 

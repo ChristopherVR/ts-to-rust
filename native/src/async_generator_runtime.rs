@@ -106,19 +106,19 @@ pub mod __tsr_agen {
 
     /// An object literal's methods return their own promises. Observing the settlement
     /// directly avoids inserting another promise reaction before the loop resumes.
-    pub type Method<U> = Arc<dyn Fn() -> Result<Promise<U>, Error> + Send + Sync>;
+    pub type Method<A, U> = Arc<dyn Fn(A) -> Result<Promise<U>, Error> + Send + Sync>;
 
-    struct Methods<U, T, R> {
-        next: Method<U>,
-        ret: Option<Method<U>>,
+    struct Methods<U, T, R, N> {
+        next: Method<N, U>,
+        ret: Option<Method<R, U>>,
         map: fn(U) -> Step<T, R>,
     }
 
-    impl<U, T, R, N> Source<T, R, N> for Methods<U, T, R>
+    impl<U, T, R, N> Source<T, R, N> for Methods<U, T, R, N>
     where
         U: Clone + Send + 'static,
         T: 'static,
-        R: 'static,
+        R: Default + 'static,
     {
         fn forwarded_return(&self) -> bool {
             self.ret.is_none()
@@ -130,10 +130,10 @@ pub mod __tsr_agen {
 
         fn resume(&self, how: Resume<N, R>, settle: Settle<T, R>) -> Result<(), Error> {
             let map = self.map;
-            let method = match how {
-                Resume::Next(_) => &self.next,
+            let result = match how {
+                Resume::Next(sent) => (self.next)(sent)?,
                 Resume::Return(value) => match &self.ret {
-                    Some(ret) => ret,
+                    Some(ret) => ret(value)?,
                     None => {
                         settle(Ok(Step::Done(value)));
                         return Ok(());
@@ -151,13 +151,13 @@ pub mod __tsr_agen {
                     let Some(ret) = &self.ret else {
                         return Err(missing());
                     };
-                    ret()?.observe(move |outcome| {
+                    ret(R::default())?.observe(move |outcome| {
                         settle(Err(outcome.err().unwrap_or_else(missing)));
                     });
                     return Ok(());
                 }
             };
-            method()?.observe(move |outcome| settle(outcome.map(map)));
+            result.observe(move |outcome| settle(outcome.map(map)));
             Ok(())
         }
     }
@@ -238,8 +238,8 @@ pub mod __tsr_agen {
         }
 
         pub fn from_methods<U: Clone + Send + 'static>(
-            next: Method<U>,
-            ret: Option<Method<U>>,
+            next: Method<N, U>,
+            ret: Option<Method<R, U>>,
             map: fn(U) -> Step<T, R>,
         ) -> Self {
             Self(Arc::new(Methods { next, ret, map }))

@@ -2872,6 +2872,67 @@ test('array tests narrow plain arrays away from typed windows in package code', 
   ['--compile-package', 'readers']);
 });
 
+test('aliased package tag tests distinguish strings and byte inputs across loops', async t => {
+  await matchesNode(t, [{ tags: {
+    'package.json': JSON.stringify({ name: 'tags', main: 'index.js', types: 'index.d.ts' }),
+    'index.d.ts': 'export function codes(input: string | Uint8Array | Buffer): string;',
+    'types.js': `
+      var count = 0;
+      exports.calls = function() { return count; };
+      exports.kind = function(x) {
+        if (typeof x === 'string') return 'text';
+        count++;
+        return 'bytes';
+      };
+    `,
+    'index.js': `
+      var types = require('./types');
+      function codes(input) {
+        var binary = types.kind(input) !== 'text';
+        var i = 0, output = "";
+        while (i < input.length) {
+          if (!binary) output += input.charCodeAt(i++) + "/";
+          else output += input[i++] + "/";
+        }
+        return output + ":" + types.calls();
+      }
+      exports.codes = codes;
+    `,
+  } }], `
+    import { codes } from 'tags';
+    export function main(): string {
+      return codes("Āa") + codes(new Uint8Array([0, 255, 8])) + codes(Buffer.from("Hi")) + codes("");
+    }
+  `, ['--compile-package', 'tags']);
+});
+
+test('package tag guards reject stale flags, changed inputs and ambiguous labels', t => {
+  for (const [update, fallback] of [['text = true;', 'bytes'], ['input = new Uint8Array(2);', 'bytes'], ['', 'text']]) {
+    const { write, compile } = workspace(t, [{ tags: {
+      'package.json': JSON.stringify({ name: 'tags', main: 'index.js', types: 'index.d.ts' }),
+      'index.d.ts': 'export function first(input: string | Uint8Array): number;',
+      'index.js': `
+        function kind(x) {
+          if (typeof x === 'string') return 'text';
+          return '${fallback}';
+        }
+        function first(input) {
+          var text = kind(input) === 'text';
+          ${update}
+          if (text) return input.charCodeAt(0);
+          return 0;
+        }
+        exports.first = first;
+      `,
+    } }]);
+    write('entry.ts', `import { first } from 'tags';
+      export function main(): number { return first('abc') + first(new Uint8Array(4)); }`);
+    const result = compile('--compile-package', 'tags');
+    assert.notEqual(result.status, 0);
+    assert.match(result.stderr, /Property 'charCodeAt' does not exist/u);
+  }
+});
+
 test('package method guards short circuit for non-streams and preserve earlier calls', async t => {
   await matchesNode(t, [{ readers: {
     'package.json': JSON.stringify({ name: 'readers', main: 'index.js', types: 'index.d.ts' }),

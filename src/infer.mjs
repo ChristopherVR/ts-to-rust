@@ -2434,6 +2434,76 @@ export function inferTypes(model, { seeds, imported, recordClasses = new Map(), 
     runtimeWrites.set(key, found);
     return found;
   }
+  // Recognize a tag returned exclusively for one primitive type. Keep
+  // the helper call in the program, including effects on the other paths.
+  const tagGuards = new WeakMap();
+  function returnedTag(fn) {
+    if (tagGuards.has(fn)) return tagGuards.get(fn);
+    tagGuards.set(fn, undefined);
+    if (isAsync(fn) || fn.asteriskToken || fn.parameters.length !== 1 || !fn.body?.statements) return;
+    const [param] = fn.parameters;
+    if (!ts.isIdentifier(param.name) || param.initializer || param.dotDotDotToken) return;
+    const [first, ...rest] = fn.body.statements;
+    if (!first || !ts.isIfStatement(first) || first.elseStatement) return;
+    const test = strip(first.expression);
+    if (!ts.isBinaryExpression(test) || test.operatorToken.kind !== K.EqualsEqualsEqualsToken
+        || !ts.isTypeOfExpression(test.left) || !ts.isStringLiteralLike(test.right)
+        || !sameRef(refOf(test.left.expression), refOf(param.name))) return;
+    const branch = first.thenStatement;
+    const result = ts.isBlock(branch) ? branch.statements[0] : branch;
+    if (!result || !ts.isReturnStatement(result) || !result.expression || !ts.isStringLiteralLike(result.expression)) return;
+    const tag = result.expression.text;
+    const otherReturn = node => {
+      if (isFunctionNode(node)) return false;
+      if (ts.isReturnStatement(node)) return node.expression
+        && (!ts.isStringLiteralLike(node.expression) || node.expression.text === tag);
+      return ts.forEachChild(node, otherReturn);
+    };
+    if (rest.some(otherReturn)) return;
+    const guard = { tag, kind: test.right.text };
+    tagGuards.set(fn, guard);
+    return guard;
+  }
+  // Restrict helper analysis to stable bindings. A property on a
+  // runtime receiver may be a getter or an overridden method.
+  function stableHelper(callee) {
+    if (ts.isIdentifier(callee)) return !runtimeAssigned(model.valueAt(callee));
+    return ts.isPropertyAccessExpression(callee) && ts.isIdentifier(callee.expression)
+      && moduleOfNode(callee)?.namespaces.has(checker.getSymbolAtLocation(callee.expression))
+      && !runtimeAssigned(model.valueAt(callee.expression)) && !writtenKeys().has(callee.name.text);
+  }
+  function tagComparison(condition, ref) {
+    if (!ref.symbol || !ts.isBinaryExpression(condition)
+        || ![K.EqualsEqualsEqualsToken, K.ExclamationEqualsEqualsToken].includes(condition.operatorToken.kind)) return;
+    const left = strip(condition.left), right = strip(condition.right);
+    const [value, literal] = ts.isStringLiteralLike(left) ? [right, left] : [left, right];
+    if (!ts.isStringLiteralLike(literal)) return;
+    if (ts.isTypeOfExpression(value) && sameRef(refOf(value.expression), ref)) return literal.text;
+    if (!ts.isCallExpression(value) || value.arguments.length !== 1 || !sameRef(refOf(value.arguments[0]), ref)) return;
+    const callee = strip(value.expression);
+    if (!stableHelper(callee)) return;
+    const fn = functionAt(callee);
+    const guard = fn && specializable(fn) && returnedTag(fn);
+    if (guard && guard.tag === literal.text) return guard.kind;
+  }
+  // A flag initialized before the test in an enclosing block. A write
+  // to either the flag or the input would invalidate the relation.
+  function guardAlias(node, ref) {
+    const symbol = checker.getSymbolAtLocation(node);
+    const decl = symbol?.valueDeclaration;
+    if (!decl || !ts.isVariableDeclaration(decl) || !decl.initializer || decl.end > node.pos
+        || !ts.isVariableStatement(decl.parent.parent)) return;
+    const block = decl.parent.parent.parent;
+    if (!ts.isBlock(block) || !ts.findAncestor(node, parent => parent === block)) return;
+    const fn = enclosingFunction(decl);
+    if (!fn || fn !== enclosingFunction(node) || fn !== enclosingFunction(ref.symbol.valueDeclaration)) return;
+    const input = ref.symbol.valueDeclaration;
+    if (!ts.isParameter(input) && (!ts.isVariableDeclaration(input) || input.end > decl.pos)) return;
+    const writes = writesIn(fn.body);
+    if (writes.get(symbol)?.some(site => site !== decl)
+        || writes.get(ref.symbol)?.some(site => site !== ref.symbol.valueDeclaration)) return;
+    return strip(decl.initializer);
+  }
   // The facts left when `condition` evaluates to `truth`.
   function narrowBy(condition, truth, ref, list) {
     condition = strip(condition);
@@ -2442,6 +2512,16 @@ export function inferTypes(model, { seeds, imported, recordClasses = new Map(), 
     }
     if (sameRef(refOf(condition), ref)) {
       return truth ? list.filter(fact => !isEmpty(fact) && fact !== 'false' && fact !== "''") : list.filter(fact => !truthyOnly(fact));
+    }
+    if (ref.symbol && (ts.isIdentifier(condition) || ts.isBinaryExpression(condition)
+        && (ts.isCallExpression(strip(condition.left)) || ts.isCallExpression(strip(condition.right))))) {
+      const comparison = ts.isIdentifier(condition) ? guardAlias(condition, ref) : condition;
+      const kind = comparison && tagComparison(comparison, ref);
+      if (kind && primitiveTags.has(kind)) {
+        const positive = (comparison.operatorToken.kind === K.EqualsEqualsEqualsToken) === truth;
+        extraNarrowings++;
+        return list.filter(fact => TYPEOF[kind](fact) === positive);
+      }
     }
     if (ts.isCallExpression(condition)) return narrowByCall(condition, truth, ref, list);
     if (!ts.isBinaryExpression(condition)) return list;
@@ -2643,13 +2723,17 @@ export function inferTypes(model, { seeds, imported, recordClasses = new Map(), 
     if (facts.some(isEmpty)) emptyReads.add(key);
     const primitives = list => [...new Set(list.filter(fact => PRIMITIVES.includes(fact)))];
     const kept = primitives(facts);
+    let text;
     if ((primitives(list).length > 1 || extraNarrowings !== before) && kept.length === 1
         && facts.every(fact => PRIMITIVES.includes(fact) || isEmpty(fact))) {
       const empty = [...new Set(facts.filter(isEmpty))].sort();
-      const text = [kept[0], ...(empty.length === 2 ? ['null', 'undefined'] : empty)].join(' | ');
-      if (narrowedReads.has(key) && narrowedReads.get(key) !== text) narrowedReads.set(key, undefined);
-      else narrowedReads.set(key, text);
-    } else narrowedReads.set(key, undefined);
+      text = [kept[0], ...(empty.length === 2 ? ['null', 'undefined'] : empty)].join(' | ');
+    } else if (extraNarrowings !== before && facts.length && facts.every(fact =>
+        fact.startsWith('lib:') && INDEXED_LIBRARIES.has(fact.slice(4)))) {
+      text = [...new Set(librariesOf(facts))].sort().join(' | ');
+    }
+    if (narrowedReads.has(key) && narrowedReads.get(key) !== text) narrowedReads.set(key, undefined);
+    else narrowedReads.set(key, text);
     return facts;
   }
 
@@ -3556,11 +3640,7 @@ export function inferTypes(model, { seeds, imported, recordClasses = new Map(), 
     const returned = fn.body.statements[0];
     if (!ts.isReturnStatement(returned) || !returned.expression) return false;
     const callee = strip(call.expression);
-    if (ts.isIdentifier(callee)) {
-      if (runtimeAssigned(model.valueAt(callee))) return false;
-    } else if (!ts.isPropertyAccessExpression(callee) || !ts.isIdentifier(callee.expression)
-        || !moduleOfNode(callee)?.namespaces.has(checker.getSymbolAtLocation(callee.expression))
-        || runtimeAssigned(model.valueAt(callee.expression)) || writtenKeys().has(callee.name.text)) return false;
+    if (!stableHelper(callee)) return false;
     const inputs = [];
     function flatten(node) {
       node = strip(node);

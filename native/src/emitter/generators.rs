@@ -168,10 +168,11 @@ impl Emitter<'_> {
             Expr::GenMethods { ty, next, ret } => {
                 let (yields, returns, sent, is_async) = any_parts(*ty)?;
                 let mut convert = "::core::convert::identity";
-                let mut method = |value: &Expr| -> Result<String> {
+                let mut method = |value: &Expr, input: Scalar| -> Result<String> {
                     let func = self.expression(value, scope)?;
-                    let result = match func.ty.func_signature() {
-                        Some((params, result)) if params.is_empty() => result,
+                    let (takes_input, result) = match func.ty.func_signature() {
+                        Some((params, result)) if params.is_empty() => (false, result),
+                        Some((params, result)) if params == [input] => (true, result),
                         _ => return invalid(format!("an iterator method of type {}", func.ty)),
                     };
                     let result = if is_async {
@@ -190,17 +191,34 @@ impl Emitter<'_> {
                     } else {
                         return invalid(format!("an iterator method returning {result}"));
                     };
-                    if is_async {
-                        return Ok(format!("({}).0", func.rust));
-                    }
+                    let map = if is_async { "" } else { map };
+                    // A returned string, for example, nests Vec inside Option,
+                    // Step, Promise and the method closure's Result.
+                    let allow = if is_async && result.step_parts().is_some() {
+                        "#[allow(clippy::type_complexity)] "
+                    } else {
+                        ""
+                    };
+                    let call = if takes_input && map.is_empty() {
+                        "__tsr_method.0".to_owned()
+                    } else {
+                        let (param, arg) = if takes_input {
+                            ("arg", "arg")
+                        } else {
+                            ("_", "")
+                        };
+                        format!(
+                            "::std::sync::Arc::new(move |{param}| (__tsr_method.0)({arg}){map})"
+                        )
+                    };
                     Ok(format!(
-                        "{{ let __tsr_method = {}; ::std::sync::Arc::new(move |_| (__tsr_method.0)(){map}) }}",
+                        "{{ {allow}let __tsr_method = {}; {call} }}",
                         func.rust
                     ))
                 };
-                let next = method(next)?;
+                let next = method(next, sent)?;
                 let ret = match ret {
-                    Some(ret) => format!("::core::option::Option::Some({})", method(ret)?),
+                    Some(ret) => format!("::core::option::Option::Some({})", method(ret, returns)?),
                     None => "::core::option::Option::None".to_owned(),
                 };
                 let made = if is_async {

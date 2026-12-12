@@ -31,6 +31,41 @@ export function tags(): string {
 }`, ['tags']);
 });
 
+test('record tags and direct class conversion hooks match JavaScript', async t => {
+  await compareStrings(t, `
+type Tagged = { name: string, [Symbol.toStringTag]?: string };
+function describe(item: Tagged): string {
+  return [Object.prototype.toString.call(item), String(item), item[Symbol.toStringTag] ?? '-',
+    String(Object.hasOwn(item, Symbol.toStringTag))].join('/');
+}
+let calls = 0;
+function make(): Tagged { calls++; return { name: 'a', [Symbol.toStringTag]: 'one' }; }
+function tag(value: number | string | null | undefined): string {
+  return Object.prototype.toString.call({ [Symbol.toStringTag]: value });
+}
+export function records(): string {
+  const item = make();
+  const alias = item;
+  const copy: Tagged = { ...item };
+  alias[Symbol.toStringTag] = 'two';
+  const OTHER = Symbol.for('Symbol.toStringTag');
+  const mixed = { name: 'b', [OTHER]: 'other', [Symbol.toStringTag]: 'literal' };
+  return [describe(item), describe(copy), describe({ name: 'missing' }), JSON.stringify(mixed),
+    String(mixed), Object.prototype.toString.call(make()), String(calls), String(Symbol.toStringTag in mixed),
+    tag('custom'), tag(42), tag(null), tag(undefined), String({ [Symbol.toStringTag]: false })].join('|');
+}
+class Base {
+  get [Symbol.toStringTag](): string { return 'base'; }
+  [Symbol.toPrimitive](hint: string): string { return hint + ':' + this[Symbol.toStringTag]; }
+}
+class Child extends Base {
+  get [Symbol.toStringTag](): string { return 'child'; }
+}
+function direct(obj: Base): string { return obj[Symbol.toStringTag] + '/' + obj[Symbol.toPrimitive]('custom'); }
+export function hooks(): string { return direct(new Base()) + '|' + direct(new Child()); }
+`, ['records', 'hooks']);
+});
+
 test('nullable dictionary and Map entries distinguish null from absent keys', async t => {
   await compareStrings(t, `
 export function lookups(): string {

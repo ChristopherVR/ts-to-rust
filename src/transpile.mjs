@@ -43,6 +43,8 @@ const extrema = new Set(['min', 'max']);
 // The global properties of a realm with only ECMAScript built-ins (see `hostTypeof`).
 const ECMASCRIPT_GLOBALS = new Set(Object.getOwnPropertyNames(vm.runInNewContext('globalThis')));
 const MATH_CONSTANTS = ['PI', 'E', 'LN2', 'LN10', 'LOG2E', 'LOG10E', 'SQRT2', 'SQRT1_2'];
+const NUMBER_CONSTANTS = ['EPSILON', 'MAX_SAFE_INTEGER', 'MIN_SAFE_INTEGER', 'MAX_VALUE', 'MIN_VALUE',
+  'NaN', 'NEGATIVE_INFINITY', 'POSITIVE_INFINITY'];
 const commonJsWrapperBindings = new Set(['exports', 'module', 'require', '__filename', '__dirname', 'Object']);
 
 // Type spellings shared with the native emitter (see native/src/types.rs).
@@ -841,6 +843,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
   }
 
   function symbolField(key) {
+    if (wellKnownSymbol(key) && key.name.text === 'toStringTag') return internSymbolField(Symbol.toStringTag);
     if (!ts.isIdentifier(key)) return undefined;
     const type = checker.getTypeAtLocation(key);
     if (!(type.flags & ts.TypeFlags.UniqueESSymbol) || canonical(checker.getSymbolAtLocation(key)) !== type.symbol) return undefined;
@@ -858,6 +861,10 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
         && init.arguments.length === 1 && checker.getTypeAtLocation(init.arguments[0]).isStringLiteral()) {
       identity = checker.getTypeAtLocation(init.arguments[0]).value;
     } else return undefined;
+    return internSymbolField(identity);
+  }
+
+  function internSymbolField(identity) {
     if (!symbolFields.has(identity)) {
       // The IR needs an identifier. Keep its spelling disjoint from source properties.
       if (!symbolFields.size) {
@@ -880,7 +887,8 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
   function symbolAccess(node) {
     if (!ts.isElementAccessExpression(node)) return undefined;
     const key = stripParens(node.argumentExpression);
-    const name = wellKnownSymbol(key) && STRING_PROTOCOLS.has(key.name.text) ? WELL_KNOWN_KEYS.get(key.name.text) : symbolField(key);
+    const name = wellKnownSymbol(key) && (STRING_PROTOCOLS.has(key.name.text) || key.name.text === 'toPrimitive')
+      ? WELL_KNOWN_KEYS.get(key.name.text) : symbolField(key);
     return name && !symbolDictionary(node.expression) ? name : undefined;
   }
 
@@ -1711,18 +1719,24 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
         then: { kind: 'union', op: 'wrap', value: { kind: 'variable', name }, type: union.type } } };
       if (value.type === target) return value.ir;
     }
-    // A union (or optional union) into a wider one: each member re-wrapped, `undefined` kept.
+    // Rewrap each possible member, keeping undefined. A narrower target is
+    // valid only for a package assertion proved by flow analysis.
     const from = unionAt(value.type);
     if (union && from && !nullishOf(value.type) && !nullishOf(target) && from.type !== union.type
-        && from.members.every(member => union.members.includes(member)) && (definedOf(target) || !definedOf(value.type))) {
+        && (definedOf(target) || !definedOf(value.type))) {
+      const wider = from.members.every(member => union.members.includes(member));
+      const narrower = !wider && node && ts.isAsExpression(node) && originOf(node.getSourceFile(), node.getStart())
+        && union.members.every(member => from.members.includes(member));
+      if (!wider && !narrower) fail(node, `expected ${target}, got ${value.type}`);
+      const possible = wider ? from.members : union.members;
       const name = '__tsr_chain' + chainCount++;
       const held = { kind: 'variable', name };
       const wrap = member => ({ kind: 'union', op: 'wrap', type: union.type,
         value: { kind: 'union', op: 'get', value: held, type: member } });
-      const widened = from.members.slice(0, -1).reduceRight((rest, member) => ({ kind: 'conditional',
-        test: { kind: 'union', op: 'is', value: held, type: member }, yes: wrap(member), no: rest }), wrap(from.members.at(-1)));
+      const repacked = possible.slice(0, -1).reduceRight((rest, member) => ({ kind: 'conditional',
+        test: { kind: 'union', op: 'is', value: held, type: member }, yes: wrap(member), no: rest }), wrap(possible.at(-1)));
       const input = definedOf(value.type) ? value.ir : { kind: 'some', value: value.ir };
-      const ir = { kind: 'optionalchain', input, name, then: widened };
+      const ir = { kind: 'optionalchain', input, name, then: repacked };
       return definedOf(target) ? ir : { kind: 'unwrap', value: ir };
     }
     if (unionAt(value.type) && !union) return unionNarrowed(value, target, node);
@@ -3119,14 +3133,24 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     }
   }
 
+  // The shortest decimal of a built-in constant round-trips to the same double.
+  function numericConstant(node) {
+    if (ts.isIdentifier(node) && (node.text === 'NaN' || node.text === 'Infinity') && builtin(node)) return node.text;
+    if (!ts.isPropertyAccessExpression(node) || q(node) || !ts.isIdentifier(node.expression)) return undefined;
+    const owner = node.expression.text;
+    const key = node.name.text;
+    if (owner === 'Math' && MATH_CONSTANTS.includes(key) && builtin(node.expression)) return String(Math[key]);
+    if (owner === 'Number' && NUMBER_CONSTANTS.includes(key) && builtin(node.expression)) return String(Number[key]);
+    return undefined;
+  }
+
   function checkedConstant(binding) {
     if (binding.type !== undefined) return binding;
     const owner = binding.declaration;
     function read(node) {
       if (ts.isParenthesizedExpression(node)) return read(node.expression);
-      if (ts.isIdentifier(node) && (node.text === 'NaN' || node.text === 'Infinity') && builtin(node)) {
-        return { type: 'f64', value: node.text };
-      }
+      const constant = numericConstant(node);
+      if (constant !== undefined) return { type: 'f64', value: constant };
       if (ts.isBinaryExpression(node) && node.operatorToken.kind === K.AsteriskAsteriskToken) {
         return foldNumber(node, numberValue(node.left) ** numberValue(node.right));
       }
@@ -4379,14 +4403,8 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
           : { kind: 'binary', op: '*', left: length, right: { kind: 'literal', type: 'f64', value: String(size) } } };
       }
     }
-    if (ts.isIdentifier(node) && (node.text === 'NaN' || node.text === 'Infinity') && builtin(node)) {
-      return { type: 'f64', ir: numberIr('f64', node.text) };
-    }
-    // `Math.PI` and the other Math constants: the shortest decimal of the double round-trips.
-    if (ts.isPropertyAccessExpression(node) && !q(node) && ts.isIdentifier(node.expression)
-        && node.expression.text === 'Math' && builtin(node.expression) && MATH_CONSTANTS.includes(node.name.text)) {
-      return { type: 'f64', ir: numberIr('f64', String(Math[node.name.text])) };
-    }
+    const constant = numericConstant(node);
+    if (constant !== undefined) return { type: 'f64', ir: numberIr('f64', constant) };
     if (ts.isIdentifier(node) || ts.isPropertyAccessExpression(node) || namespaceIndex) {
       const symbol = targetSymbol(node);
       const local = locals.get(symbol);
@@ -4617,6 +4635,9 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       // it, as `x!` does. In lowered package code it is a fact inference proved, which no catch
       // clause can see fail.
       const proved = Boolean(originOf(node.getSourceFile(), node.getStart()));
+      if (proved && target === 'bytes' && unionAt(value.type)?.members.includes('typed<u8>')) {
+        return { type: 'typed<u8>', ir: unionNarrowed(value, 'typed<u8>', node) };
+      }
       if (definedOf(value.type) === target) {
         if (!proved && insideCaughtBlock(node)) fail(node, 'a non-null assertion inside a try block with a catch clause is unsupported');
         return { type: target, ir: { kind: 'unwrap', value: value.ir } };
@@ -5084,6 +5105,9 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
           return { type: created.type, ir: { ...created.ir, fill: value.ir } };
         }
       }
+      if (ts.isIdentifier(target) && target.text === 'Number' && builtin(target) && !node.arguments.length) {
+        return { type: 'f64', ir: numberIr('f64', '0') };
+      }
       if (ts.isIdentifier(target) && (target.text === 'BigInt' || target.text === 'Number') && builtin(target)
           && node.arguments.length === 1) {
         const value = expression(node.arguments[0], locals);
@@ -5096,6 +5120,11 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
           return target.text === 'BigInt' ? value : { type: 'f64', ir: { kind: 'bigintnumber', value: value.ir } };
         }
         if (target.text === 'Number') {
+          if (value.type === 'undefined' || value.type === 'unit' || value.type === 'nullunit') {
+            const result = numberIr('f64', value.null || value.type === 'nullunit' ? '0' : 'NaN');
+            return { type: 'f64', ir: value.ir
+              ? { kind: 'bind', name: '__tsr_number' + chainCount++, value: value.ir, then: result } : result };
+          }
           // ToNumber: strings by StringToNumber, booleans as 0 or 1.
           if (value.type === 'f64') return value;
           if (value.type === 'text') return { type: 'f64', ir: { kind: 'textop', op: 'tonumber', input: value.ir, args: [] } };
@@ -5766,6 +5795,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     const identity = symbolNames.get(field);
     const literal = text => ({ kind: 'textliteral', units: text.split('').map(char => char.charCodeAt(0)) });
     if (identity === undefined) return literal(field);
+    if (typeof identity === 'symbol') return { kind: 'symbolcall', op: 'wellknown', args: [literal(identity.description)] };
     return typeof identity === 'string' ? { kind: 'symbolcall', op: 'for', args: [literal(identity)] }
       : expression(identity.valueDeclaration.name, locals).ir;
   }
@@ -8040,9 +8070,21 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       case 'isFinite': case 'isNaN': case 'Number.isFinite': case 'Number.isNaN':
       case 'Number.isInteger': case 'Number.isSafeInteger': {
         const values = args();
-        if (values.length !== 1 || values[0].type !== 'f64') fail(node, global + ' requires one number');
+        if (values.length !== 1) fail(node, global + ' requires one argument');
+        const [value] = values;
         const op = global.replace(/^(Number\.)?is/u, '').toLowerCase();
-        return { type: 'bool', ir: { kind: 'numbertest', op, value: values[0].ir } };
+        const test = ir => ({ kind: 'numbertest', op, value: ir });
+        if (value.type === 'f64') return { type: 'bool', ir: test(value.ir) };
+        // Global isNaN and isFinite coerce their arguments. Number methods never do.
+        if (!global.startsWith('Number.')) fail(node, global + ' requires one number');
+        const base = nullishOf(value.type) ?? definedOf(value.type) ?? value.type;
+        if (base === 'f64') return presentTest(value, value.type, test);
+        if (unionOf(base)?.includes('f64')) {
+          return presentTest(value, value.type, ir => ({ kind: 'binary', op: '&&',
+            left: { kind: 'union', op: 'is', type: 'f64', value: ir },
+            right: test({ kind: 'union', op: 'get', type: 'f64', value: ir }) }));
+        }
+        return presentTest(value, base, () => FALSE);
       }
       default:
     }
@@ -8065,6 +8107,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       if (bits.type !== 'f64' || value.type !== 'bigint') fail(node, `BigInt.${name} takes a bit count and a bigint`);
       return { type: 'bigint', ir: { kind: 'bigintcall', op: name.toLowerCase(), args: [bits.ir, value.ir] } };
     }
+    if (receiverType === 'f64' && name === 'valueOf' && !node.arguments.length) return expression(target.expression, locals);
     if (receiverType === 'f64' && name === 'toString') {
       const value = expression(target.expression, locals);
       const radix = node.arguments[0];
@@ -9367,13 +9410,46 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     fail(node, 'only strings, numbers and booleans convert to strings here');
   }
 
-  // ToPrimitive(object, hint) of a class instance (not an Error): its `[Symbol.toPrimitive](hint)`,
+  // A tagged record uses Object.prototype.toString. ToPrimitive(object, hint)
+  // of a class instance (not an Error): its `[Symbol.toPrimitive](hint)`,
   // else OrdinaryToPrimitive: `toString()` then `valueOf()` for "string", the other way round
   // otherwise, where Object.prototype's `valueOf` returns the object (so it is skipped) and its
   // `toString` gives `[object Tag]` (`Tag` from `[Symbol.toStringTag]`, else `Object`). Each path
   // makes one call the class decides statically; a member only a subclass defines fails.
   // Undefined for other values.
   function objectPrimitive(value, node, hint) {
+    const text = words => ({ kind: 'textliteral', units: Array.from(words, char => char.charCodeAt(0)) });
+    const tagged = tag => ({ type: 'text', ir: { kind: 'textconcat',
+      left: { kind: 'textconcat', left: text('[object '), right: tag }, right: text(']') } });
+    if (recordOf(value.type)) {
+      const fields = recordFields(value.type);
+      const tag = fields.find(field => field.name === symbolFields.get(Symbol.toStringTag));
+      if (!tag) return undefined;
+      if (hint !== 'tag' && fields.some(field => field.name === 'toString' || field.name === 'valueOf')) {
+        fail(node, 'a tagged record with custom conversion methods needs Object.prototype.toString.call');
+      }
+      const shared = sharedRecords.get(recordOf(value.type));
+      const read = shared ? { kind: 'load', target: { kind: 'field', object: value.ir, field: shared.members.get(tag.name).ir } }
+        : recordRead(tag, value.ir);
+      if (tag.type === 'text') return tagged(read);
+      if (definedOf(tag.type) === 'text') return tagged({ kind: 'bytefallback', left: read, right: text('Object') });
+      // Object.prototype.toString ignores a non-string tag. A union needs a
+      // runtime test, and a call that produces the record must still run once.
+      const name = '__tsr_tag_value' + chainCount++;
+      const held = { kind: 'variable', name };
+      const fallback = text('Object');
+      const tagOf = (type, ir) => {
+        if (type === 'text') return ir;
+        if (nullishOf(type)) return { kind: 'conditional', test: { kind: 'nullish', op: 'isempty', value: ir },
+          yes: fallback, no: tagOf(nullishOf(type), { kind: 'unwrap', value: { kind: 'unwrap', value: ir } }) };
+        if (definedOf(type)) return { kind: 'conditional', test: { kind: 'isundefined', value: ir, negate: false },
+          yes: fallback, no: tagOf(definedOf(type), { kind: 'unwrap', value: ir }) };
+        if (!unionOf(type)?.includes('text')) return fallback;
+        return { kind: 'conditional', test: { kind: 'union', op: 'is', type: 'text', value: ir },
+          yes: { kind: 'union', op: 'get', type: 'text', value: ir }, no: fallback };
+      };
+      return tagged({ kind: 'bind', name, value: read, then: tagOf(tag.type, held) });
+    }
     if (!classOf(value.type)) return undefined;
     const info = classInstance(checker.getNonNullableType(typeAt(node)));
     if (!info || errorRoot && extendsClass(info, errorRoot)) return undefined;
@@ -9396,7 +9472,6 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       }
       return { type: fn.result, ir: { kind: 'call', name: fn.name, args: [value.ir, ...args] } };
     };
-    const text = words => ({ kind: 'textliteral', units: Array.from(words, char => char.charCodeAt(0)) });
     const toPrimitive = hint !== 'tag' && member('@@toPrimitive');
     if (toPrimitive) {
       const fn = toPrimitive.kind === 'method' && dispatch(toPrimitive, 'method');
@@ -9421,8 +9496,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       if (tag.type !== 'text') fail(tag.decl, '[Symbol.toStringTag] must be a string');
       tagText = { kind: 'load', target: { kind: 'field', object: value.ir, field: tag.ir } };
     }
-    return { type: 'text', ir: { kind: 'textconcat', left: { kind: 'textconcat', left: text('[object '), right: tagText },
-      right: text(']') } };
+    return tagged(tagText);
   }
 
   // Object.prototype.toString.call reads Symbol.toStringTag directly. Even
@@ -9461,7 +9535,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
         return members.slice(0, -1).reduceRight((rest, member) => ({ kind: 'conditional',
           test: { kind: 'union', op: 'is', value: ir, type: member }, yes: tag(member), no: rest }), tag(members.at(-1)));
       }
-      if (classOf(type)) {
+      if (classOf(type) || recordOf(type)) {
         const result = objectPrimitive({ type, ir }, arg, 'tag');
         if (result) return result.ir;
       }
@@ -13490,7 +13564,10 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
   function memberAt(node, quiet = false) {
     if (forcedMember?.node === node) return forcedMember.member;
     const key = !node.name && symbolAccess(node);
-    if (key && key.startsWith('@@')) return stringProtocol(node.expression, key.slice(2));
+    if (key && key.startsWith('@@')) {
+      const info = classAtValue(node.expression);
+      return info && (info.members.get(key) ?? inheritedMember(info, key));
+    }
     const symbol = node.name ? checker.getSymbolAtLocation(node.name)
       : recordProperty(checker.getNonNullableType(typeAt(node.expression)), key);
     const declarations = symbol?.declarations ?? [];

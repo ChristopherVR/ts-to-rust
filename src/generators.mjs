@@ -780,11 +780,19 @@ export function createGeneratorLowering(ctx) {
       fail(self, `an iterator object literal's [Symbol.${key}]() must return this`);
     }
     const result = resultType(parts.yields, parts.returns);
-    const fnType = parts.async ? `fn<promise<${result}>>` : `fn<${result}>`;
+    const output = parts.async ? `promise<${result}>` : result;
     const method = name => {
       const fnNode = methods.get(name);
       if (!fnNode) return undefined;
-      if (fnNode.parameters.length) fail(fnNode.parameters[0], `an object literal iterator's ${name}() cannot take parameters`);
+      const [param, extra] = fnNode.parameters;
+      const input = name === 'next' ? parts.sent : parts.returns;
+      if (extra || param && (param.dotDotDotToken || !ts.isIdentifier(param.name))) {
+        fail(extra ?? param, `an iterator's ${name}() takes at most one named parameter`);
+      }
+      if (param && (input === 'unit' || input === 'void')) {
+        fail(param, `declare the iterator's ${name === 'next' ? 'TNext' : 'TReturn'} type to receive a ${name}() argument`);
+      }
+      const fnType = param ? `fn<${output};${input}>` : `fn<${output}>`;
       if (!parts.async) return ctx.ownedClosure(fnNode, locals, fnType);
       methodResults.set(fnNode, result);
       try {

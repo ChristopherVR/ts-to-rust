@@ -66,6 +66,36 @@ test('hand-written iterators match Node', async t => {
     'fieldIterators', 'resultOrder']);
 });
 
+test('iterator literal methods receive optional next values and defaulted return values', async t => {
+  await compareStrings(t, `
+class Log { text = ''; put(s: string): void { this.text += s; } }
+function feed(log: Log): IterableIterator<string, string, number | undefined> {
+  return {
+    next(n?: number): IteratorResult<string, string> {
+      return { value: 'next ' + String(n), done: false };
+    },
+    return(s = 'default'): IteratorResult<string, string> {
+      log.put('close ' + s);
+      return { value: s + '!', done: true };
+    },
+    [Symbol.iterator]() { return this; }
+  };
+}
+function* delegate(log: Log): Generator<string, string, number> {
+  return yield* feed(log);
+}
+export function trace(): string {
+  const log = new Log();
+  for (const s of feed(log)) { log.put(s); break; }
+  const it = delegate(log);
+  log.put(it.next().value);
+  log.put(it.next(0).value);
+  log.put(it.return('stop').value);
+  return log.text;
+}
+`, ['trace']);
+});
+
 // A generator object is a Send + Sync handle: it can move to another thread and resume there.
 test('generator objects are Send and Sync', t => {
   const { root, run, write, compile } = workspace(t, 'ts-rust-generators-');

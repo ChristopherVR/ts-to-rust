@@ -13,6 +13,14 @@ TypeScript `number` maps to `f64`, including signed zero, infinities and NaN fro
 - `Number(text)` and `Number(b)` of a boolean are described under [Strings](strings.md#conversions).
 - Number-to-string conversions (`String(n)`, template literals, `+` with a string) follow JavaScript.
 
+### Number constants and tests
+
+The compiler recognizes `Number.EPSILON`, `Number.MIN_VALUE`, `Number.MAX_VALUE`, `Number.MIN_SAFE_INTEGER`, `Number.MAX_SAFE_INTEGER`, `Number.NaN`, `Number.NEGATIVE_INFINITY` and `Number.POSITIVE_INFINITY` in functions and module constants.
+
+`Number()` and `Number(null)` give positive zero. `Number(undefined)` gives NaN. A number's `valueOf()` preserves the original value, including negative zero.
+
+`Number.isFinite`, `Number.isInteger`, `Number.isSafeInteger` and `Number.isNaN` evaluate their argument once and return `false` for nonnumbers, including missing optional values and nonnumeric members of a union. For example, `Number.isFinite('12')` and `Number.isNaN('NaN')` both return `false`. The global `isFinite` and `isNaN` currently require a number.
+
 ## Formatting numbers
 
 | Method | Behaviour |

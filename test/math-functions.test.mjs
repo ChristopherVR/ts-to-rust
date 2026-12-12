@@ -3,6 +3,52 @@
 import { test } from 'node:test';
 import { compareStrings, rejects } from './support/compare.mjs';
 
+test('Number constants match Node at module scope and in functions', async t => {
+  await compareStrings(t, `
+const nan = Number.NaN;
+const low = Number.NEGATIVE_INFINITY;
+const high = Number.POSITIVE_INFINITY;
+const above = 1 + Number.EPSILON;
+function shadow(Number: { EPSILON: number }): number { return Number.EPSILON; }
+export function constants(): string {
+  return [nan, low, high, above, Number.MAX_SAFE_INTEGER, Number.MIN_SAFE_INTEGER, Number.MAX_VALUE, Number.MIN_VALUE,
+    Number.EPSILON, Number.NaN, Number.NEGATIVE_INFINITY, Number.POSITIVE_INFINITY, shadow({ EPSILON: 3 })].join('|');
+}
+`, ['constants']);
+});
+
+test('Number distinguishes omitted and undefined inputs and valueOf preserves signed zero', async t => {
+  await compareStrings(t, `
+export function conversions(): string {
+  const out = [Number(), Number(undefined), Number(null), 1 / Number(), 1 / Number(null)];
+  for (const n of [-0, 0, NaN, Infinity, -42]) out.push(n.valueOf(), 1 / n.valueOf());
+  return out.join('|');
+}
+`, ['conversions']);
+});
+
+test('Number predicates check the held type without coercion and evaluate arguments once', async t => {
+  await compareStrings(t, `
+function check(value: string | number | boolean | undefined): string {
+  return String(Number.isNaN(value)) + Number.isFinite(value) + Number.isInteger(value) + Number.isSafeInteger(value);
+}
+function optional(value: number | null | undefined): string {
+  return String(Number.isNaN(value)) + Number.isFinite(value) + Number.isInteger(value) + Number.isSafeInteger(value);
+}
+export function predicates(): string {
+  const out = [check('0'), check('NaN'), check(false), check(undefined), check(NaN), check(Infinity),
+    check(1.25), check(-0), check(Number.MAX_SAFE_INTEGER + 1), optional(null), optional(undefined), optional(NaN), optional(0)];
+  out.push(String(Number.isFinite(null)), String(Number.isNaN(undefined)), String(Number.isInteger('1')),
+    String(Number.isSafeInteger(true)), String(Number.isFinite([1])));
+  let calls = 0;
+  const text = (): string => { calls++; return '1'; };
+  const mixed = (): string | number => { calls++; return calls === 2 ? 42 : '42'; };
+  out.push(String(Number.isNaN(text())), String(Number.isSafeInteger(mixed())), String(Number.isInteger(mixed())), String(calls));
+  return out.join('|');
+}
+`, ['predicates']);
+});
+
 const SOURCE = `
 const SPECIAL = [0, -0, 1, -1, 0.5, -0.5, 2, 1e-300, 5e-324, -5e-324, 2.2250738585072014e-308,
   1.7976931348623157e308, -1.7976931348623157e308, Infinity, -Infinity, NaN, Math.PI, Math.PI / 2,

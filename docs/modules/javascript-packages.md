@@ -113,6 +113,8 @@ A package field can hold a compiled class instance or a promise. For example, a 
 
 For a test like `if (isStream(data))`, the compiler can rule out a stream when the helper starts with `return x && typeof x.on === "function"` and the incoming values lack that method. This covers primitive parameters, nullish values and Uint8Array inputs. An earlier condition in `if (start() && isStream(data))` still runs.
 
+A package can store a type check in a local flag such as `var binary = kind(input) !== 'text'`. If the helper starts with `if (typeof x === 'string') return 'text'` and every other return uses a different literal label, the flag separates string reads from byte reads. The helper still runs at the original call site. Reassigning the flag or input prevents this narrowing.
+
 A reader can distinguish ordinary arrays from typed views with `Array.isArray` or `instanceof`. On a field holding a Buffer or Uint8Array, `subarray(start, end)` keeps the byte view’s kind. The bounds can be omitted. If the same field can hold ordinary arrays, strings, `null` or `undefined`, a missing receiver throws before the bounds run. An ordinary array or string throws after evaluating the bounds. Storing a window as owned bytes requires that copying it cannot change observable behavior.
 
 ## Step 3: type inference
