@@ -1202,6 +1202,42 @@ const OPS: &[Op] = &[
         false
     ),
     op!(
+        "buffer.readNumber",
+        NODE_BUFFER,
+        "read_number",
+        Some("host_buffer_number"),
+        [Value(buffer), Number, Number, Bool, Bool, Bool],
+        Returns::Type(number),
+        true
+    ),
+    op!(
+        "buffer.writeNumber",
+        NODE_BUFFER,
+        "write_number",
+        Some("host_buffer_number"),
+        [Value(buffer), Number, Number, Number, Bool, Bool, Bool],
+        Returns::Type(number),
+        true
+    ),
+    op!(
+        "buffer.readBigInt",
+        NODE_BUFFER,
+        "read_bigint",
+        Some("host_buffer_bigint"),
+        [Value(buffer), Number, Bool, Bool],
+        Returns::Type(Scalar::bigint),
+        true
+    ),
+    op!(
+        "buffer.writeBigInt",
+        NODE_BUFFER,
+        "write_bigint",
+        Some("host_buffer_bigint"),
+        [Value(buffer), Value(Scalar::bigint), Number, Bool, Bool],
+        Returns::Type(number),
+        true
+    ),
+    op!(
         "buffer.searchText",
         NODE_BUFFER,
         "search_text",

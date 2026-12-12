@@ -1736,6 +1736,8 @@ export function inferTypes(model, { seeds, imported, recordClasses = new Map(), 
   const NUMERIC_OPERATORS = new Set([K.MinusToken, K.AsteriskToken, K.SlashToken, K.PercentToken, K.AsteriskAsteriskToken,
     K.LessThanLessThanToken, K.GreaterThanGreaterThanToken, K.GreaterThanGreaterThanGreaterThanToken, K.AmpersandToken, K.BarToken,
     K.CaretToken, K.LessThanToken, K.GreaterThanToken, K.LessThanEqualsToken, K.GreaterThanEqualsToken]);
+  const optionalNumeric = facts => facts.includes('undefined')
+    && facts.every(fact => fact === 'number' || fact === 'undefined');
   const nanOperands = new Set();
   // `if` statements without `else` whose condition is always true.
   const alwaysTaken = new Set();
@@ -3038,7 +3040,8 @@ export function inferTypes(model, { seeds, imported, recordClasses = new Map(), 
         const operand = typeOf(node.operand, context);
         updateReads.set(nodeId(node) + sfx(node, context), operand);
         if (node.operator === K.ExclamationToken) return ['boolean'];
-        if ([K.MinusToken, K.PlusToken, K.TildeToken].includes(node.operator) && isUnchecked(node.operand, context)) {
+        if ([K.MinusToken, K.PlusToken, K.TildeToken].includes(node.operator)
+            && (isUnchecked(node.operand, context) || optionalNumeric(operand))) {
           nanOperands.add(nodeId(node.operand) + sfx(node, context));
         }
         if ((node.operator === K.PlusPlusToken || node.operator === K.MinusMinusToken)) assignTo(node.operand, ['number'], context);
@@ -3299,7 +3302,11 @@ export function inferTypes(model, { seeds, imported, recordClasses = new Map(), 
         value = primitiveOperation(node, context, left, right) ?? ['string'];
       }
       // An element read outside a typed array is `undefined`, which the operator makes NaN.
-      if (operator !== K.EqualsToken && !value.includes('string') && isUnchecked(node.right, context)
+      if (!value.includes('string') && operator >= K.FirstCompoundAssignment && operator <= K.LastCompoundAssignment
+          && ![K.BarBarEqualsToken, K.QuestionQuestionEqualsToken, K.AmpersandAmpersandEqualsToken].includes(operator)) {
+        updateReads.set(nodeId(node) + sfx(node, context), left);
+      }
+      if (operator !== K.EqualsToken && !value.includes('string') && (isUnchecked(node.right, context) || optionalNumeric(right))
           && !right.every(fact => fact === 'boolean' || fact === 'false' || fact === 'lib:Date')
           && ![K.BarBarEqualsToken, K.QuestionQuestionEqualsToken, K.AmpersandAmpersandEqualsToken].includes(operator)) {
         nanOperands.add(nodeId(node.right) + sfx(node, context));

@@ -1857,7 +1857,26 @@ ${fields.map(field => `  ${field.key}: ${field.type} = undefined;\n`).join('')}}
     }
     return arrayLikeHelpers.get(key);
   }
-  // A module's helper changing an element of one typed array kind by `delta` (see collectEdits).
+  // Retain the original view, key and value across evaluation of the RHS.
+  function compoundHelper(node, kind, op) {
+    const module = moduleOf(node);
+    const key = JSON.stringify([module.file, 'compound', kind, op]);
+    if (!arrayLikeHelpers.has(key)) {
+      let name = 'tsrUpdate' + kind + arrayLikeHelpers.size;
+      while (module.source.identifiers.has(name) || module.source.identifiers.has(name + 'Read')) name += '_';
+      const snapshot = `{ list: ${kind}, index: number, old: number }`;
+      arrayLikeHelpers.set(key, { name, module, text: `function ${name}Read(list: ${kind}, index: number): ${snapshot} {
+  return { list, index, old: list[index] ?? NaN };
+}
+function ${name}(target: ${snapshot}, rhs: number): number {
+  const result = target.old ${op} rhs;
+  target.list[target.index] = result;
+  return result;
+}
+` });
+    }
+    return arrayLikeHelpers.get(key).name;
+  }
   function incrementHelper(node, kind) {
     const module = [...model.modules.values()].find(candidate => candidate.source === node.getSourceFile());
     const key = JSON.stringify([module.file, 'increment', kind]);
@@ -2656,27 +2675,38 @@ ${fields.map(field => `  ${field.key}: ${field.type} = undefined;\n`).join('')}}
           edits.push({ pos: node.end, end: node.end, text: logical ? ')' : ' ?? NaN)', after: true });
         }
       }
-      // `list[i]++` of a typed array: `list[i] += 1` as a statement, otherwise a helper that
-      // stores the changed element and returns the old (postfix) or new (prefix) number.
+      // Evaluate the receiver and key once. Delay the RHS until after the read,
+      // and return the numeric result before typed storage wraps or rounds it.
+      if (ts.isBinaryExpression(node) && node.operatorToken.kind >= K.FirstCompoundAssignment
+          && node.operatorToken.kind <= K.LastCompoundAssignment && ts.isElementAccessExpression(strip(node.left))
+          && ![K.BarBarEqualsToken, K.QuestionQuestionEqualsToken, K.AmpersandAmpersandEqualsToken].includes(node.operatorToken.kind)) {
+        const target = strip(node.left);
+        const kind = types.typedElementKind(target, env.s);
+        if (kind) {
+          const name = compoundHelper(node, kind, node.operatorToken.getText(source).slice(0, -1));
+          edits.push({ pos: node.getStart(source), end: target.getStart(source), text: name + '(' + name + 'Read(' });
+          visit(target.expression);
+          edits.push({ pos: target.expression.end, end: target.argumentExpression.getStart(source), text: ', ', after: true });
+          visit(target.argumentExpression);
+          edits.push({ pos: target.argumentExpression.end, end: node.right.getStart(source), text: '), (', after: true });
+          visit(node.right);
+          edits.push({ pos: node.end, end: node.end, text: '))', after: true });
+          return;
+        }
+      }
+      // Prefix and postfix typed updates share the same checked read and store.
       if ((ts.isPrefixUnaryExpression(node) || ts.isPostfixUnaryExpression(node))
           && (node.operator === K.PlusPlusToken || node.operator === K.MinusMinusToken)
           && ts.isElementAccessExpression(strip(node.operand)) && types.typedElementKind(strip(node.operand), env.s)) {
         const target = strip(node.operand);
         const kind = types.typedElementKind(target, env.s);
         const delta = node.operator === K.PlusPlusToken ? '1' : '-1';
-        let statement = node.parent;
-        while (ts.isParenthesizedExpression(statement)) statement = statement.parent;
-        if (ts.isExpressionStatement(statement) || ts.isForStatement(statement) && statement.incrementor === node) {
-          edits.push({ pos: node.getStart(source), end: target.getStart(source), text: '' });
-          edits.push({ pos: target.end, end: node.end, text: ` ${delta === '1' ? '+' : '-'}= 1`, after: true });
-        } else {
-          const name = incrementHelper(node, kind);
-          edits.push({ pos: node.getStart(source), end: target.getStart(source), text: `${name}(` });
-          edits.push({ pos: target.expression.end, end: target.argumentExpression.getStart(source), text: ', ' });
-          edits.push({ pos: target.argumentExpression.end, end: node.end, text: `, ${delta}, ${ts.isPrefixUnaryExpression(node)})`, after: true });
-        }
+        const name = incrementHelper(node, kind);
+        edits.push({ pos: node.getStart(source), end: target.getStart(source), text: `${name}(` });
         visit(target.expression);
+        edits.push({ pos: target.expression.end, end: target.argumentExpression.getStart(source), text: ', ', after: true });
         visit(target.argumentExpression);
+        edits.push({ pos: target.argumentExpression.end, end: node.end, text: `, ${delta}, ${ts.isPrefixUnaryExpression(node)})`, after: true });
         return;
       }
       // `for (var k in a) o[k] = a[k];` over records: `o = { ...o, ...a };`.
@@ -2907,6 +2937,24 @@ ${fields.map(field => `  ${field.key}: ${field.type} = undefined;\n`).join('')}}
             // (Before any assertion of the read itself, which then applies to the cast.)
             edits.push({ pos: node.end, end: node.end, text: ` as ${typed(inferred, declaration, 'variable ' + declaration.name.text)})` });
           }
+        }
+      }
+      // An optional numeric compound assignment reads the old value before
+      // evaluating its right operand. Only repeat a stable reference base.
+      if (ts.isBinaryExpression(node) && types.updatesOptionalNumber(node, env.s)) {
+        const target = strip(node.left);
+        const receiver = ts.isPropertyAccessExpression(target) && strip(target.expression);
+        if (ts.isIdentifier(target) || receiver && (receiver.kind === K.ThisKeyword
+            || ts.isIdentifier(receiver) && !types.changedByClosure(checker.getSymbolAtLocation(receiver)))) {
+          const name = ts.isIdentifier(target) ? target.text
+            : receiver.getText(source) + (types.mayBeEmpty(target) ? '!' : '') + '.' + target.name.text;
+          visit(node.left);
+          const op = node.operatorToken.getText(source).slice(0, -1);
+          edits.push({ pos: node.operatorToken.getStart(source), end: node.operatorToken.end,
+            text: '= (' + name + ' ?? NaN) ' + op + ' (' });
+          visit(node.right);
+          edits.push({ pos: node.end, end: node.end, text: ')', after: true });
+          return;
         }
       }
       // `i++` or `o.f++` (as a statement) of a number or `undefined`:

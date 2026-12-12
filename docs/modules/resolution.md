@@ -79,7 +79,9 @@ A private `imports` map can redirect to an installed dependency. For example, wi
 
 The compiler looks up the dependency from the directory containing the map. Each external dependency reached this way needs its own `--allow-package` entry, including transitive dependencies. Both package imports and exports resolution must be enabled. Private redirects to Node builtins remain unsupported.
 
-If the same manifest declares `"name": "@example/metrics"` and an `exports` map, the example becomes a self-reference. Node and the compiler select `./rates` from that map before searching installed packages. A blocked or missing export stops resolution even if another copy is installed. The project needs no allowlist entry for its own files. An installed package stays within its existing scope. If `exports` is absent or `null`, the name resolves as an external dependency and requires the allowlist entry.
+If the same manifest declares `"name": "@example/metrics"` and an `exports` map, the example becomes a self-reference. Direct imports such as `import { rate } from "@example/metrics/rates"` follow the same rule and need no private map. Importing `"@example/metrics"` itself selects the root export `.`.
+
+Only the nearest `package.json` defines a self-reference. Node and the compiler select `./rates` from that map before searching installed packages. A blocked or missing export stops resolution even if another copy is installed. The project needs no allowlist entry for its own files. An installed package stays within its existing scope. If the nearest manifest has no matching name or its `exports` is absent or `null`, an installed dependency needs the usual allowlist entry. A TypeScript path alias that selects a different file from the self-reference fails conversion.
 
 ~~~sh
 node bin/ts-to-rust.mjs --project tsconfig.browser.json --allow-package @example/metrics --input src/entry.ts --output generated.rs

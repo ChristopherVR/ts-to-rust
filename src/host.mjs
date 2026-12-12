@@ -1211,6 +1211,29 @@ export function createHost(ctx) {
     const buffer = lower(receiver, locals, type, 'the Buffer');
     const start = arg => optional(arg, 'f64', bits(0));
     const end = arg => optional(arg, 'f64', { kind: 'nonfinite', value: 'infinity' });
+    const numeric = /^(read|write)(BigInt|BigUInt|BigUint|Int|UInt|Uint|Float|Double)(8|16|32|64)?(LE|BE)?$/u.exec(method);
+    if (numeric) {
+      const [, action, format, width, endian] = numeric;
+      const big = format.startsWith('Big');
+      const float = format === 'Float' || format === 'Double';
+      const signed = format === 'Int' || format === 'BigInt';
+      const variable = !width && !float;
+      const write = action === 'write';
+      const offset = write ? 1 : 0;
+      if ((width === '8') === Boolean(endian) || big !== (width === '64') || (float && width)
+          || (variable ? args.length !== offset + 2 : args.length < offset || args.length > offset + 1)) {
+        fail(node, 'unsupported Buffer operation or arguments: ' + method);
+      }
+      const params = [buffer];
+      if (write) params.push(lower(args[0], locals, big ? 'bigint' : 'f64', 'value'));
+      params.push(start(args[offset]));
+      if (!big) params.push(variable ? lower(args[offset + 1], locals, 'f64', 'byteLength')
+        : bits(float ? (format === 'Float' ? 4 : 8) : Number(width) / 8));
+      const flag = value => ({ kind: 'literal', type: 'bool', value: String(value) });
+      params.push(flag(endian === 'LE'), flag(signed));
+      if (!big) params.push(flag(float));
+      return host('buffer.' + action + (big ? 'BigInt' : 'Number'), params, big && !write ? 'bigint' : 'f64');
+    }
     if (['indexOf', 'lastIndexOf', 'includes'].includes(method) && args.length >= 1 && args.length <= 3) {
       return bufferSearch(buffer, method, args, locals, optional);
     }

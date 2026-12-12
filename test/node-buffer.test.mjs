@@ -2,6 +2,85 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { dependencies, matchesNode, runRust, success, workspace } from './support/host.mjs';
 
+test('Buffer numeric methods and aliases preserve endianness, view offsets and adjacent bytes', async t => {
+  const calls = [];
+  const check = (name, value, width) => {
+    const args = width ? '1, ' + width : '1';
+    const reverse = name.endsWith('LE') ? name.slice(0, -2) + 'BE' : name;
+    calls.push(`out.push(String(b.write${name}(${value}, ${args})), String(b.read${name}(${args})),
+      String(b.read${reverse}(${args})), data.toString('hex'));`);
+  };
+  for (const type of ['Int', 'UInt', 'Uint']) {
+    const value = type === 'Int' ? -57 : 201;
+    check(type + '8', value);
+    for (const endian of ['LE', 'BE']) {
+      for (const bits of [16, 32]) check(type + bits + endian, value * 201);
+      for (let width = 1; width <= 6; width++) check(type + endian, value * 256 ** (width - 1) + 0.5, width);
+      check('Big' + type + '64' + endian, type === 'Int' ? '-9223372036854775808n' : '18446744073709551615n');
+    }
+  }
+  for (const type of ['Float', 'Double']) {
+    for (const endian of ['LE', 'BE']) {
+      for (const value of ['-12.75', '-0', 'NaN', 'Infinity', '-Infinity', '1e-40']) check(type + endian, value);
+    }
+  }
+  await matchesNode(t, `
+    export function run(): string {
+      const data = Buffer.alloc(12, 170);
+      const b = data.subarray(1, -1);
+      const out: string[] = [data.toString('hex')];
+      ${calls.join('\n')}
+      b.writeUInt16LE(513);
+      b.writeInt8(-1, 2);
+      out.push(String(b.readUInt16BE()), String(b.readInt8(2)), data.toString('hex'));
+      return out.join('/');
+    }
+  `);
+});
+
+test('Buffer numeric reads may be discarded while preserving errors', async t => {
+  await matchesNode(t, `
+    function validate(b: Buffer, offset?: number): void { b.readBigInt64LE(offset); }
+    export function run(): string {
+      const b = Buffer.alloc(8);
+      validate(b);
+      try { validate(b, 1); return 'unexpected'; }
+      catch (e) { return e instanceof Error ? e.message : 'bad'; }
+    }
+  `);
+});
+
+test('Buffer numeric range errors leave views unchanged and match Node', async t => {
+  await matchesNode(t, `
+    function check(b: Buffer, which: number, n: number): string {
+      try {
+        if (which === 0) return String(b.readInt32LE(n));
+        if (which === 1) return String(b.writeUInt16BE(5, n));
+        if (which === 2) return String(b.readUIntBE(0, n));
+        if (which === 3) return String(b.writeIntLE(-1, 0, n));
+        if (which === 4) return String(b.writeUInt8(n));
+        if (which === 5) return String(b.writeIntBE(n, 0, 5));
+        if (which === 6) return String(b.writeUintLE(n, 0, 6));
+        if (which === 7) return String(b.readDoubleBE(n));
+        if (which === 8) return String(b.writeBigInt64BE(9223372036854775808n));
+        if (which === 9) return String(b.writeBigUint64LE(-1n));
+        return String(b.readBigUInt64LE(n));
+      } catch (e) { return e instanceof Error ? e.name + '/' + e.message : 'bad'; }
+    }
+    export function run(): string {
+      const root = Buffer.alloc(12, 255);
+      const b = root.slice(3, 9);
+      const out: string[] = [];
+      for (let which = 0; which <= 10; which++) {
+        for (const n of [-Infinity, -1, -0.9, -0, 0, 1.5, 3, 6, 7, 256, 2 ** 48, Infinity, NaN]) {
+          out.push(check(b, which, n), root.toString('hex'));
+        }
+      }
+      return out.join('/');
+    }
+  `);
+});
+
 test('Buffer searches encode unpaired surrogates like Buffer.from', t => {
   // Use Node's byte search as the oracle. Direct string search for an
   // unpaired surrogate can abort the Node process on some releases.

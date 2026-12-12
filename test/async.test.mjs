@@ -912,6 +912,95 @@ export async function nullable(): Promise<string> {
 `, ['switching', 'deferredLookup', 'nullable']);
 });
 
+test('mixed then getters evaluate plain branches once and preserve receiver identity and job order', async t => {
+  await compare(t, LOG + `
+type Handler = (ok: (n: number) => void) => void;
+class Mixed {
+  constructor(readonly log: Log, public mode: number) {}
+  plain(): number {
+    this.log.put('plain' + this.mode);
+    if (this.mode < 0) throw new Error('plain failed');
+    return this.mode;
+  }
+  get then(): Handler | number | string | boolean {
+    const n = this.mode;
+    this.log.put('get' + n);
+    if (n === 2) return 'ignored';
+    if (n === 3) return false;
+    return n === 1 ? ok => { this.log.put('call' + n + '/' + this.mode); ok(10); } : this.plain();
+  }
+}
+function read(item: Mixed, log: Log): void {
+  const result: Promise<Mixed | number> = Promise.resolve(item);
+  result.then(x => {
+    if (typeof x === 'number') log.put('value' + x);
+    else log.put(x === item ? 'same' : 'other');
+  }, e => log.put(String(e)));
+}
+export async function trace(): Promise<string> {
+  const log = new Log();
+  const item = new Mixed(log, 0);
+  Promise.resolve(item).then(() => log.put('plain complete'));
+  read(item, log);
+  item.mode = 1;
+  Promise.resolve(item).then(() => log.put('call complete'));
+  read(item, log);
+  queueMicrotask(() => log.put('middle'));
+  item.mode = 2;
+  read(item, log);
+  item.mode = 3;
+  read(item, log);
+  item.mode = -1;
+  read(item, log);
+  log.put('sync');
+  await 0;
+  log.put('tick');
+  await 0;
+  return log.text;
+}
+class Alternatives {
+  constructor(readonly log: Log, public mode: number) {}
+  get then(): Handler | symbol | bigint | null | undefined {
+    this.log.put('read' + this.mode);
+    if (this.mode === 0) return undefined;
+    if (this.mode === 1) return null;
+    if (this.mode === 2) return 0n;
+    if (this.mode === 3) return Symbol('plain');
+    return ok => { this.log.put('invoke'); ok(7); };
+  }
+}
+function resolve(item: Alternatives): Promise<Alternatives | number> {
+  return Promise.resolve(item);
+}
+export async function alternatives(): Promise<string> {
+  const log = new Log();
+  const item = new Alternatives(log, 0);
+  for (let i = 0; i <= 4; i++) {
+    item.mode = i;
+    resolve(item).then(x => {
+      if (typeof x === 'number') log.put('number ' + x);
+      else log.put(x === item ? 'same' : 'different');
+    });
+  }
+  queueMicrotask(() => log.put('tick'));
+  await 0;
+  await 0;
+  return log.text;
+}
+`, ['trace', 'alternatives']);
+});
+
+test('mixed then getter projections cannot escape promise lookup', t => {
+  rejects(t, `
+    class Source {
+      get then(): ((ok: (n: number) => void) => void) | number {
+        return 4;
+      }
+    }
+    export function run(): boolean { return new Source().then === 4; }
+  `, /can only be read by promise resolution/);
+});
+
 test('optional then getters require a result type that can hold both outcomes', t => {
   rejects(t, `
     class Source {
@@ -919,7 +1008,9 @@ test('optional then getters require a result type that can hold both outcomes', 
         return ok => ok(1);
       }
     }
-    export async function run(): Promise<void> { Promise.resolve(new Source()); }
+    export async function run(): Promise<void> {
+      Promise.resolve(new Source()).then(item => { console.log(item === new Source()); });
+    }
   `, /optional then getter needs a promise result/);
 });
 

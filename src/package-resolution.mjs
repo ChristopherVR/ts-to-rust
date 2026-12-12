@@ -125,6 +125,7 @@ export function allowlistedPackages(program, project, allowPackages) {
   const importConditions = new Set(['import', ...customConditions]);
   const requireConditions = new Set(['require', ...customConditions]);
   const packageFiles = new Map();
+  const manifests = new Map();
   const root = project && realpathSync.native(dirname(project));
 
   function resolutionProfile(option, file, specifier, fail) {
@@ -147,17 +148,45 @@ export function allowlistedPackages(program, project, allowPackages) {
     fail('package requires an ECMAScript import or a static TypeScript import-equals require');
   }
 
-  function descriptor(manifest, commonjs, fail) {
+  function descriptor(manifest, fail) {
+    if (manifests.has(manifest)) return manifests.get(manifest);
     const folder = realpathSync.native(dirname(manifest));
     if (!insideDirectory(root, folder)) fail('package resolves outside the selected project');
     const realManifest = checkedFile(manifest, 'package metadata', fail);
     if (!insideDirectory(folder, realManifest)) fail('package metadata escapes its package directory');
     const data = JSON.parse(readFileSync(realManifest, 'utf8'));
+    const scope = { manifest, folder, data };
+    manifests.set(manifest, scope);
+    return scope;
+  }
+
+  function checkFormat(data, commonjs, fail) {
     if (Object.hasOwn(data, 'browser')) fail('legacy browser remapping is unsupported');
     if (!commonjs && data.type !== 'module') {
       fail('package must declare an ESM type');
     }
-    return { folder, data };
+  }
+
+  // Only the nearest package.json defines self-references and private imports.
+  // An intervening manifest stops lookup even if it has no name or exports.
+  function currentScope(source, fail) {
+    if (!root) return undefined;
+    let directory = dirname(realpathSync.native(source.fileName));
+    while (insideDirectory(root, directory)) {
+      const manifest = join(directory, 'package.json');
+      if (existsSync(manifest)) {
+        const scope = descriptor(manifest, fail);
+        const packageScope = packageFiles.get(source);
+        if (packageScope ? !insideDirectory(packageScope, scope.folder) : relative(root, scope.folder).split(sep).includes('node_modules')) {
+          fail('package metadata is outside the current package scope');
+        }
+        return scope;
+      }
+      const parent = dirname(directory);
+      if (parent === directory) break;
+      directory = parent;
+    }
+    return undefined;
   }
 
   function checkedFile(path, label, fail) {
@@ -202,61 +231,53 @@ export function allowlistedPackages(program, project, allowPackages) {
 
   function claim(specifier, target, fail) {
     const spec = splitPackage(specifier.text);
-    if (!spec || !allowed.has(spec.name)) return undefined;
-    return claimExport(spec, specifier.getSourceFile().fileName, specifier, target, fail);
+    if (!spec || isBuiltin(specifier.text)) return undefined;
+    return claimExport(spec, currentScope(specifier.getSourceFile(), fail), specifier, target, fail);
   }
 
-  function claimExport(spec, from, specifier, target, fail) {
+  function claimExport(spec, scope, specifier, target, fail) {
+    const self = scope && spec.name === scope.data.name && scope.data.exports != null;
+    if (!self && !allowed.has(spec.name)) return undefined;
     const source = specifier.getSourceFile();
     const { conditions, commonjs } = resolutionProfile('package exports', source, specifier, fail);
-    const manifest = locateManifest(realpathSync.native(from), root, spec.name, fail);
-    const { folder, data } = descriptor(manifest, commonjs, fail);
+    if (!self) {
+      // External redirects resolve from the imports map, direct imports from the caller.
+      const from = specifier.text.startsWith('#') ? scope.manifest : source.fileName;
+      scope = descriptor(locateManifest(realpathSync.native(from), root, spec.name, fail), fail);
+    }
+    const { folder, data } = scope;
+    checkFormat(data, commonjs, fail);
     if (data.name !== spec.name) fail('package metadata name does not match the allowlist: ' + spec.name);
     proveExactTarget(folder, selectExport(data.exports, spec.key, conditions, fail), target, commonjs, fail);
-    packageFiles.set(target, folder);
+    // Local project files stay local. Installed packages retain their boundary.
+    const packageScope = self ? packageFiles.get(source) : folder;
+    if (packageScope) packageFiles.set(target, packageScope);
     return folder;
   }
 
   function projectImport(specifier, target, fail) {
     const source = specifier.getSourceFile();
     const { conditions, commonjs } = resolutionProfile('package imports', source, specifier, fail);
-    let directory = dirname(realpathSync.native(source.fileName));
-    while (insideDirectory(root, directory)) {
-      const manifest = join(directory, 'package.json');
-      if (existsSync(manifest)) {
-        const { folder, data } = descriptor(manifest, commonjs, fail);
-        const packageScope = packageFiles.get(source);
-        if (packageScope ? !insideDirectory(packageScope, folder) : relative(root, folder).split(sep).includes('node_modules')) {
-          fail('package imports metadata is outside the current package scope');
-        }
-        const map = data.imports;
-        if (!map || typeof map !== 'object' || Array.isArray(map)) fail('package imports requires a declared subpath map');
-        let runtime = selectSubpath(map, specifier.text, conditions, fail, true);
-        if (typeof runtime === 'string' && !runtime.startsWith('./')) {
-          const spec = splitPackage(runtime);
-          if (!spec || !/^[A-Za-z0-9_@.\/-]+$/u.test(runtime) || isBuiltin(runtime)) {
-            fail('package imports requires a package export or a relative source target');
-          }
-          if (spec.name === data.name && data.exports != null) {
-            // A self-reference uses this scope's exports, even if the requested
-            // path is blocked and another copy is installed in node_modules.
-            resolutionProfile('package exports', source, specifier, fail);
-            runtime = selectExport(data.exports, spec.key, conditions, fail);
-          } else {
-            if (!allowed.has(spec.name)) fail('private import requires --allow-package ' + spec.name);
-            // External redirects resolve from the declaring package.json.
-            return claimExport(spec, manifest, specifier, target, fail);
-          }
-        }
-        proveExactTarget(folder, runtime, target, commonjs, fail);
-        if (packageScope) packageFiles.set(target, packageScope);
-        return;
+    const scope = currentScope(source, fail);
+    if (!scope) fail('package imports requires project-local package metadata');
+    const { folder, data } = scope;
+    checkFormat(data, commonjs, fail);
+    const map = data.imports;
+    if (!map || typeof map !== 'object' || Array.isArray(map)) fail('package imports requires a declared subpath map');
+    const runtime = selectSubpath(map, specifier.text, conditions, fail, true);
+    if (typeof runtime === 'string' && !runtime.startsWith('./')) {
+      const spec = splitPackage(runtime);
+      if (!spec || !/^[A-Za-z0-9_@.\/-]+$/u.test(runtime) || isBuiltin(runtime)) {
+        fail('package imports requires a package export or a relative source target');
       }
-      const parent = dirname(directory);
-      if (parent === directory) break;
-      directory = parent;
+      if (!claimExport(spec, scope, specifier, target, fail)) {
+        fail('private import requires --allow-package ' + spec.name);
+      }
+      return;
     }
-    fail('package imports requires project-local package metadata');
+    proveExactTarget(folder, runtime, target, commonjs, fail);
+    const packageScope = packageFiles.get(source);
+    if (packageScope) packageFiles.set(target, packageScope);
   }
   function contains(specifier, target, fail) {
     const module = specifier.getSourceFile();

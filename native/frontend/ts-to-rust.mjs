@@ -227,6 +227,7 @@ function allowlistedPackages(program, project, allowPackages) {
   const importConditions2 = /* @__PURE__ */ new Set(["import", ...customConditions]);
   const requireConditions2 = /* @__PURE__ */ new Set(["require", ...customConditions]);
   const packageFiles = /* @__PURE__ */ new Map();
+  const manifests = /* @__PURE__ */ new Map();
   const root2 = project && realpathSync.native(dirname2(project));
   function resolutionProfile(option2, file, specifier, fail3) {
     if (!root2) fail3(option2 + " requires --project to declare the resolution context.");
@@ -245,17 +246,41 @@ function allowlistedPackages(program, project, allowPackages) {
     }
     fail3("package requires an ECMAScript import or a static TypeScript import-equals require");
   }
-  function descriptor(manifest, commonjs, fail3) {
+  function descriptor(manifest, fail3) {
+    if (manifests.has(manifest)) return manifests.get(manifest);
     const folder = realpathSync.native(dirname2(manifest));
     if (!insideDirectory(root2, folder)) fail3("package resolves outside the selected project");
     const realManifest = checkedFile(manifest, "package metadata", fail3);
     if (!insideDirectory(folder, realManifest)) fail3("package metadata escapes its package directory");
     const data = JSON.parse(readFileSync(realManifest, "utf8"));
+    const scope = { manifest, folder, data };
+    manifests.set(manifest, scope);
+    return scope;
+  }
+  function checkFormat(data, commonjs, fail3) {
     if (Object.hasOwn(data, "browser")) fail3("legacy browser remapping is unsupported");
     if (!commonjs && data.type !== "module") {
       fail3("package must declare an ESM type");
     }
-    return { folder, data };
+  }
+  function currentScope(source, fail3) {
+    if (!root2) return void 0;
+    let directory = dirname2(realpathSync.native(source.fileName));
+    while (insideDirectory(root2, directory)) {
+      const manifest = join2(directory, "package.json");
+      if (existsSync(manifest)) {
+        const scope = descriptor(manifest, fail3);
+        const packageScope = packageFiles.get(source);
+        if (packageScope ? !insideDirectory(packageScope, scope.folder) : relative(root2, scope.folder).split(sep).includes("node_modules")) {
+          fail3("package metadata is outside the current package scope");
+        }
+        return scope;
+      }
+      const parent = dirname2(directory);
+      if (parent === directory) break;
+      directory = parent;
+    }
+    return void 0;
   }
   function checkedFile(path, label, fail3) {
     if (!existsSync(path)) fail3(label + " is missing");
@@ -293,56 +318,49 @@ function allowlistedPackages(program, project, allowPackages) {
   }
   function claim(specifier, target, fail3) {
     const spec = splitPackage(specifier.text);
-    if (!spec || !allowed.has(spec.name)) return void 0;
-    return claimExport(spec, specifier.getSourceFile().fileName, specifier, target, fail3);
+    if (!spec || isBuiltin(specifier.text)) return void 0;
+    return claimExport(spec, currentScope(specifier.getSourceFile(), fail3), specifier, target, fail3);
   }
-  function claimExport(spec, from, specifier, target, fail3) {
+  function claimExport(spec, scope, specifier, target, fail3) {
+    const self = scope && spec.name === scope.data.name && scope.data.exports != null;
+    if (!self && !allowed.has(spec.name)) return void 0;
     const source = specifier.getSourceFile();
     const { conditions, commonjs } = resolutionProfile("package exports", source, specifier, fail3);
-    const manifest = locateManifest(realpathSync.native(from), root2, spec.name, fail3);
-    const { folder, data } = descriptor(manifest, commonjs, fail3);
+    if (!self) {
+      const from = specifier.text.startsWith("#") ? scope.manifest : source.fileName;
+      scope = descriptor(locateManifest(realpathSync.native(from), root2, spec.name, fail3), fail3);
+    }
+    const { folder, data } = scope;
+    checkFormat(data, commonjs, fail3);
     if (data.name !== spec.name) fail3("package metadata name does not match the allowlist: " + spec.name);
     proveExactTarget(folder, selectExport(data.exports, spec.key, conditions, fail3), target, commonjs, fail3);
-    packageFiles.set(target, folder);
+    const packageScope = self ? packageFiles.get(source) : folder;
+    if (packageScope) packageFiles.set(target, packageScope);
     return folder;
   }
   function projectImport(specifier, target, fail3) {
     const source = specifier.getSourceFile();
     const { conditions, commonjs } = resolutionProfile("package imports", source, specifier, fail3);
-    let directory = dirname2(realpathSync.native(source.fileName));
-    while (insideDirectory(root2, directory)) {
-      const manifest = join2(directory, "package.json");
-      if (existsSync(manifest)) {
-        const { folder, data } = descriptor(manifest, commonjs, fail3);
-        const packageScope = packageFiles.get(source);
-        if (packageScope ? !insideDirectory(packageScope, folder) : relative(root2, folder).split(sep).includes("node_modules")) {
-          fail3("package imports metadata is outside the current package scope");
-        }
-        const map = data.imports;
-        if (!map || typeof map !== "object" || Array.isArray(map)) fail3("package imports requires a declared subpath map");
-        let runtime = selectSubpath(map, specifier.text, conditions, fail3, true);
-        if (typeof runtime === "string" && !runtime.startsWith("./")) {
-          const spec = splitPackage(runtime);
-          if (!spec || !/^[A-Za-z0-9_@.\/-]+$/u.test(runtime) || isBuiltin(runtime)) {
-            fail3("package imports requires a package export or a relative source target");
-          }
-          if (spec.name === data.name && data.exports != null) {
-            resolutionProfile("package exports", source, specifier, fail3);
-            runtime = selectExport(data.exports, spec.key, conditions, fail3);
-          } else {
-            if (!allowed.has(spec.name)) fail3("private import requires --allow-package " + spec.name);
-            return claimExport(spec, manifest, specifier, target, fail3);
-          }
-        }
-        proveExactTarget(folder, runtime, target, commonjs, fail3);
-        if (packageScope) packageFiles.set(target, packageScope);
-        return;
+    const scope = currentScope(source, fail3);
+    if (!scope) fail3("package imports requires project-local package metadata");
+    const { folder, data } = scope;
+    checkFormat(data, commonjs, fail3);
+    const map = data.imports;
+    if (!map || typeof map !== "object" || Array.isArray(map)) fail3("package imports requires a declared subpath map");
+    const runtime = selectSubpath(map, specifier.text, conditions, fail3, true);
+    if (typeof runtime === "string" && !runtime.startsWith("./")) {
+      const spec = splitPackage(runtime);
+      if (!spec || !/^[A-Za-z0-9_@.\/-]+$/u.test(runtime) || isBuiltin(runtime)) {
+        fail3("package imports requires a package export or a relative source target");
       }
-      const parent = dirname2(directory);
-      if (parent === directory) break;
-      directory = parent;
+      if (!claimExport(spec, scope, specifier, target, fail3)) {
+        fail3("private import requires --allow-package " + spec.name);
+      }
+      return;
     }
-    fail3("package imports requires project-local package metadata");
+    proveExactTarget(folder, runtime, target, commonjs, fail3);
+    const packageScope = packageFiles.get(source);
+    if (packageScope) packageFiles.set(target, packageScope);
   }
   function contains(specifier, target, fail3) {
     const module = specifier.getSourceFile();
@@ -5632,6 +5650,27 @@ function createHost(ctx) {
     const buffer = lower(receiver, locals, type, "the Buffer");
     const start = (arg) => optional(arg, "f64", bits(0));
     const end = (arg) => optional(arg, "f64", { kind: "nonfinite", value: "infinity" });
+    const numeric2 = /^(read|write)(BigInt|BigUInt|BigUint|Int|UInt|Uint|Float|Double)(8|16|32|64)?(LE|BE)?$/u.exec(method);
+    if (numeric2) {
+      const [, action, format, width, endian] = numeric2;
+      const big = format.startsWith("Big");
+      const float = format === "Float" || format === "Double";
+      const signed = format === "Int" || format === "BigInt";
+      const variable = !width && !float;
+      const write = action === "write";
+      const offset = write ? 1 : 0;
+      if (width === "8" === Boolean(endian) || big !== (width === "64") || float && width || (variable ? args.length !== offset + 2 : args.length < offset || args.length > offset + 1)) {
+        fail3(node, "unsupported Buffer operation or arguments: " + method);
+      }
+      const params = [buffer];
+      if (write) params.push(lower(args[0], locals, big ? "bigint" : "f64", "value"));
+      params.push(start(args[offset]));
+      if (!big) params.push(variable ? lower(args[offset + 1], locals, "f64", "byteLength") : bits(float ? format === "Float" ? 4 : 8 : Number(width) / 8));
+      const flag = (value) => ({ kind: "literal", type: "bool", value: String(value) });
+      params.push(flag(endian === "LE"), flag(signed));
+      if (!big) params.push(flag(float));
+      return host("buffer." + action + (big ? "BigInt" : "Number"), params, big && !write ? "bigint" : "f64");
+    }
     if (["indexOf", "lastIndexOf", "includes"].includes(method) && args.length >= 1 && args.length <= 3) {
       return bufferSearch(buffer, method, args, locals, optional);
     }
@@ -7281,6 +7320,7 @@ function inferTypes(model, { seeds, imported, recordClasses = /* @__PURE__ */ ne
     K4.LessThanEqualsToken,
     K4.GreaterThanEqualsToken
   ]);
+  const optionalNumeric = (facts2) => facts2.includes("undefined") && facts2.every((fact) => fact === "number" || fact === "undefined");
   const nanOperands = /* @__PURE__ */ new Set();
   const alwaysTaken = /* @__PURE__ */ new Set();
   const nothingReads = /* @__PURE__ */ new Map();
@@ -8366,7 +8406,7 @@ function inferTypes(model, { seeds, imported, recordClasses = /* @__PURE__ */ ne
         const operand = typeOf(node.operand, context);
         updateReads.set(nodeId(node) + sfx(node, context), operand);
         if (node.operator === K4.ExclamationToken) return ["boolean"];
-        if ([K4.MinusToken, K4.PlusToken, K4.TildeToken].includes(node.operator) && isUnchecked(node.operand, context)) {
+        if ([K4.MinusToken, K4.PlusToken, K4.TildeToken].includes(node.operator) && (isUnchecked(node.operand, context) || optionalNumeric(operand))) {
           nanOperands.add(nodeId(node.operand) + sfx(node, context));
         }
         if (node.operator === K4.PlusPlusToken || node.operator === K4.MinusMinusToken) assignTo(node.operand, ["number"], context);
@@ -8593,7 +8633,10 @@ function inferTypes(model, { seeds, imported, recordClasses = /* @__PURE__ */ ne
       if (operator === K4.PlusEqualsToken && (left2.some(textFact) || right2.some(textFact))) {
         value = primitiveOperation(node, context, left2, right2) ?? ["string"];
       }
-      if (operator !== K4.EqualsToken && !value.includes("string") && isUnchecked(node.right, context) && !right2.every((fact) => fact === "boolean" || fact === "false" || fact === "lib:Date") && ![K4.BarBarEqualsToken, K4.QuestionQuestionEqualsToken, K4.AmpersandAmpersandEqualsToken].includes(operator)) {
+      if (!value.includes("string") && operator >= K4.FirstCompoundAssignment && operator <= K4.LastCompoundAssignment && ![K4.BarBarEqualsToken, K4.QuestionQuestionEqualsToken, K4.AmpersandAmpersandEqualsToken].includes(operator)) {
+        updateReads.set(nodeId(node) + sfx(node, context), left2);
+      }
+      if (operator !== K4.EqualsToken && !value.includes("string") && (isUnchecked(node.right, context) || optionalNumeric(right2)) && !right2.every((fact) => fact === "boolean" || fact === "false" || fact === "lib:Date") && ![K4.BarBarEqualsToken, K4.QuestionQuestionEqualsToken, K4.AmpersandAmpersandEqualsToken].includes(operator)) {
         nanOperands.add(nodeId(node.right) + sfx(node, context));
       }
       if (operator !== K4.EqualsToken && !value.includes("string") && right2.length && ![K4.BarBarEqualsToken, K4.QuestionQuestionEqualsToken, K4.AmpersandAmpersandEqualsToken].includes(operator) && right2.every((fact) => fact === "boolean" || fact === "false" || fact === "lib:Date")) {
@@ -13089,6 +13132,25 @@ ${fields.map((field) => `  ${field.key}: ${field.type} = undefined;
     }
     return arrayLikeHelpers.get(key);
   }
+  function compoundHelper(node, kind, op) {
+    const module = moduleOf(node);
+    const key = JSON.stringify([module.file, "compound", kind, op]);
+    if (!arrayLikeHelpers.has(key)) {
+      let name = "tsrUpdate" + kind + arrayLikeHelpers.size;
+      while (module.source.identifiers.has(name) || module.source.identifiers.has(name + "Read")) name += "_";
+      const snapshot = `{ list: ${kind}, index: number, old: number }`;
+      arrayLikeHelpers.set(key, { name, module, text: `function ${name}Read(list: ${kind}, index: number): ${snapshot} {
+  return { list, index, old: list[index] ?? NaN };
+}
+function ${name}(target: ${snapshot}, rhs: number): number {
+  const result = target.old ${op} rhs;
+  target.list[target.index] = result;
+  return result;
+}
+` });
+    }
+    return arrayLikeHelpers.get(key).name;
+  }
   function incrementHelper(node, kind) {
     const module = [...model.modules.values()].find((candidate) => candidate.source === node.getSourceFile());
     const key = JSON.stringify([module.file, "increment", kind]);
@@ -13801,23 +13863,31 @@ ${fields.map((field) => `  ${field.key}: ${field.type} = undefined;
           edits.push({ pos: node.end, end: node.end, text: logical2 ? ")" : " ?? NaN)", after: true });
         }
       }
+      if (typescript_default.isBinaryExpression(node) && node.operatorToken.kind >= K5.FirstCompoundAssignment && node.operatorToken.kind <= K5.LastCompoundAssignment && typescript_default.isElementAccessExpression(strip2(node.left)) && ![K5.BarBarEqualsToken, K5.QuestionQuestionEqualsToken, K5.AmpersandAmpersandEqualsToken].includes(node.operatorToken.kind)) {
+        const target = strip2(node.left);
+        const kind = types.typedElementKind(target, env.s);
+        if (kind) {
+          const name = compoundHelper(node, kind, node.operatorToken.getText(source).slice(0, -1));
+          edits.push({ pos: node.getStart(source), end: target.getStart(source), text: name + "(" + name + "Read(" });
+          visit(target.expression);
+          edits.push({ pos: target.expression.end, end: target.argumentExpression.getStart(source), text: ", ", after: true });
+          visit(target.argumentExpression);
+          edits.push({ pos: target.argumentExpression.end, end: node.right.getStart(source), text: "), (", after: true });
+          visit(node.right);
+          edits.push({ pos: node.end, end: node.end, text: "))", after: true });
+          return;
+        }
+      }
       if ((typescript_default.isPrefixUnaryExpression(node) || typescript_default.isPostfixUnaryExpression(node)) && (node.operator === K5.PlusPlusToken || node.operator === K5.MinusMinusToken) && typescript_default.isElementAccessExpression(strip2(node.operand)) && types.typedElementKind(strip2(node.operand), env.s)) {
         const target = strip2(node.operand);
         const kind = types.typedElementKind(target, env.s);
         const delta = node.operator === K5.PlusPlusToken ? "1" : "-1";
-        let statement = node.parent;
-        while (typescript_default.isParenthesizedExpression(statement)) statement = statement.parent;
-        if (typescript_default.isExpressionStatement(statement) || typescript_default.isForStatement(statement) && statement.incrementor === node) {
-          edits.push({ pos: node.getStart(source), end: target.getStart(source), text: "" });
-          edits.push({ pos: target.end, end: node.end, text: ` ${delta === "1" ? "+" : "-"}= 1`, after: true });
-        } else {
-          const name = incrementHelper(node, kind);
-          edits.push({ pos: node.getStart(source), end: target.getStart(source), text: `${name}(` });
-          edits.push({ pos: target.expression.end, end: target.argumentExpression.getStart(source), text: ", " });
-          edits.push({ pos: target.argumentExpression.end, end: node.end, text: `, ${delta}, ${typescript_default.isPrefixUnaryExpression(node)})`, after: true });
-        }
+        const name = incrementHelper(node, kind);
+        edits.push({ pos: node.getStart(source), end: target.getStart(source), text: `${name}(` });
         visit(target.expression);
+        edits.push({ pos: target.expression.end, end: target.argumentExpression.getStart(source), text: ", ", after: true });
         visit(target.argumentExpression);
+        edits.push({ pos: target.argumentExpression.end, end: node.end, text: `, ${delta}, ${typescript_default.isPrefixUnaryExpression(node)})`, after: true });
         return;
       }
       if (typescript_default.isForInStatement(node) && types.isCopyLoop(node, env.s)) {
@@ -13985,6 +14055,23 @@ ${fields.map((field) => `  ${field.key}: ${field.type} = undefined;
             edits.push({ pos: node.getStart(source), end: node.getStart(source), text: "(" });
             edits.push({ pos: node.end, end: node.end, text: ` as ${typed2(inferred, declaration, "variable " + declaration.name.text)})` });
           }
+        }
+      }
+      if (typescript_default.isBinaryExpression(node) && types.updatesOptionalNumber(node, env.s)) {
+        const target = strip2(node.left);
+        const receiver = typescript_default.isPropertyAccessExpression(target) && strip2(target.expression);
+        if (typescript_default.isIdentifier(target) || receiver && (receiver.kind === K5.ThisKeyword || typescript_default.isIdentifier(receiver) && !types.changedByClosure(checker.getSymbolAtLocation(receiver)))) {
+          const name = typescript_default.isIdentifier(target) ? target.text : receiver.getText(source) + (types.mayBeEmpty(target) ? "!" : "") + "." + target.name.text;
+          visit(node.left);
+          const op = node.operatorToken.getText(source).slice(0, -1);
+          edits.push({
+            pos: node.operatorToken.getStart(source),
+            end: node.operatorToken.end,
+            text: "= (" + name + " ?? NaN) " + op + " ("
+          });
+          visit(node.right);
+          edits.push({ pos: node.end, end: node.end, text: ")", after: true });
+          return;
         }
       }
       if ((typescript_default.isPostfixUnaryExpression(node) || typescript_default.isPrefixUnaryExpression(node)) && (node.operator === K5.PlusPlusToken || node.operator === K5.MinusMinusToken) && (typescript_default.isExpressionStatement(node.parent) || typescript_default.isForStatement(node.parent) && node.parent.incrementor === node) && types.updatesOptionalNumber(node, env.s)) {
@@ -19327,7 +19414,42 @@ function createPromiseLowering(ctx) {
   function optionalThen(type) {
     if (type.isUnion?.()) return type.types.some(optionalThen);
     const member = checker.getTypeOfPropertyOfType(type, "then");
-    return member?.isUnion?.() && member.types.some((t) => t.flags & (typescript_default.TypeFlags.Null | typescript_default.TypeFlags.Undefined)) && member.types.some((t) => t.getCallSignatures().length);
+    return member?.isUnion?.() && member.types.some((t) => !t.getCallSignatures().length) && member.types.some((t) => t.getCallSignatures().length);
+  }
+  const projectedGetters = /* @__PURE__ */ new WeakSet();
+  function getterResult(decl, type) {
+    if (!typescript_default.isGetAccessorDeclaration(decl) || decl.name.text !== "then" || !type?.isUnion() || decl.modifiers?.some((mod) => mod.kind === K12.StaticKeyword)) return;
+    const functions = type.types.filter((part) => part.getCallSignatures().length);
+    const F2 = typescript_default.TypeFlags;
+    const plain = F2.NumberLike | F2.StringLike | F2.BooleanLike | F2.BigIntLike | F2.ESSymbolLike | F2.Null | F2.Undefined;
+    if (functions.length !== 1 || !type.types.some((part) => part.flags & plain) || !type.types.every((part) => part === functions[0] || part.flags & plain)) return;
+    const fn = ctx.valueType(functions[0]);
+    if (!ctx.fnOf(fn)) return;
+    projectedGetters.add(decl);
+    return `optional<${fn}>`;
+  }
+  function getterReturn(node, locals, result) {
+    if (!projectedGetters.has(ctx.currentFunction()) || typescript_default.findAncestor(node, typescript_default.isFunctionLike) !== ctx.currentFunction()) return;
+    function branch(expression2) {
+      const bare = ctx.stripParens(expression2);
+      if (typescript_default.isConditionalExpression(bare)) {
+        const test = ctx.condition(bare.condition, locals);
+        return [{ kind: "if", test: test.ir, yes: branch(bare.whenTrue), no: branch(bare.whenFalse) }];
+      }
+      const type = ctx.typeAt(bare);
+      if (type.flags & (typescript_default.TypeFlags.Any | typescript_default.TypeFlags.Unknown)) fail3(bare, "a then getter branch needs a known callable or primitive type");
+      const value = ctx.expression(bare, locals);
+      if (type.getCallSignatures().length || type.isUnion?.() && type.types.some((part) => part.getCallSignatures().length)) {
+        return [{ kind: "return", value: ctx.coerce(ctx.returned(value, bare), result, bare) }];
+      }
+      const missing = { kind: "undefined", type: result };
+      if (!value.ir || ["literal", "textliteral", "void"].includes(value.ir.kind)) return [{ kind: "return", value: missing }];
+      return [{ kind: "return", value: { kind: "bind", name: ctx.receiverName(), value: value.ir, then: missing } }];
+    }
+    return branch(node.expression);
+  }
+  function checkGetterRead(node, getter) {
+    if (projectedGetters.has(getter)) fail3(node, "a mixed callable and primitive then getter can only be read by promise resolution");
   }
   function valueType(type) {
     if (!isPromiseType(type)) return void 0;
@@ -19760,7 +19882,7 @@ function createPromiseLowering(ctx) {
     return { type, ir: { kind: "bind", name, value: receiver, then: job } };
   }
   const compiling = /* @__PURE__ */ new Set();
-  function assimilate(node, locals, defer = false, expected) {
+  function assimilate(node, locals, defer = false, expected, discarded = false) {
     if (!isThenable(ctx.typeAt(node))) return;
     let actual = ctx.stripParens(node);
     while (typescript_default.isAsExpression(actual) || typescript_default.isTypeAssertionExpression(actual)) actual = ctx.stripParens(actual.expression);
@@ -19769,7 +19891,12 @@ function createPromiseLowering(ctx) {
     const binding = !method && ctx.thenBinding(node);
     if (!method && !binding) return;
     const awaited = checker.getAwaitedType(ctx.typeAt(node));
-    const inner = binding?.optionalLookup ? expected ?? ctx.valueType(ctx.typeAt(node)) : awaited && (awaited.flags & (typescript_default.TypeFlags.Void | typescript_default.TypeFlags.Undefined) ? "void" : ctx.valueType(awaited));
+    let inner = binding?.optionalLookup ? expected ?? ctx.valueType(ctx.typeAt(node)) : awaited && (awaited.flags & (typescript_default.TypeFlags.Void | typescript_default.TypeFlags.Undefined) ? "void" : ctx.valueType(awaited));
+    if (binding?.optionalLookup && discarded && !ctx.unionAt(inner)) {
+      const callback = binding.params[0];
+      const input = (ctx.fnOf(callback) ?? ctx.funcOf(callback))?.params[0];
+      if (["text", "f64", "bool"].includes(input)) inner = ctx.unionType([input, ctx.valueType(ctx.typeAt(node))]);
+    }
     if (!inner) fail3(node, "unsupported thenable result");
     if (binding) return boundThenable(node, ctx.expression(node, locals).ir, binding, `promise<${inner}>`, inner, defer);
     const fn = plainFunction(method, "a then method", false, true);
@@ -19921,7 +20048,22 @@ function createPromiseLowering(ctx) {
         const result = ctx.resolvedResult(node, locals);
         if (result) return { type: `promise<${result.type}>`, ir: { kind: "promiseof", value: result.ir } };
       }
-      const value = isThenable(ctx.typeAt(arg)) ? assimilate(arg, locals, false, promisedOf(valueType(ctx.typeAt(node)))) : ctx.expression(arg, locals);
+      const source = ctx.typeAt(arg);
+      let value;
+      if (isThenable(source)) {
+        let expected = promisedOf(valueType(ctx.typeAt(node)));
+        if (!node.typeArguments && optionalThen(source) && !ctx.unionAt(expected)) {
+          const contextual = checker.getContextualType(node);
+          const target = contextual && promisedOf(valueType(contextual));
+          if (target && ctx.unionAt(target)) expected = target;
+        }
+        const parent = node.parent;
+        const handler = typescript_default.isPropertyAccessExpression(parent) && parent.name.text === "then" && typescript_default.isCallExpression(parent.parent) && parent.parent.expression === parent && parent.parent.arguments[0];
+        const discarded = typescript_default.isExpressionStatement(parent) || handler && (typescript_default.isArrowFunction(handler) || typescript_default.isFunctionExpression(handler)) && !handler.parameters.length;
+        value = assimilate(arg, locals, false, expected, discarded);
+      } else {
+        value = ctx.expression(arg, locals);
+      }
       if (!value) fail3(arg, "Promise.resolve of an unsupported thenable");
       if (promisedOf(value.type)) return value;
       const settled = settleUnion(value, node, false);
@@ -20218,6 +20360,9 @@ function createPromiseLowering(ctx) {
     statement,
     isPromiseType,
     errorValue,
+    getterResult,
+    getterReturn,
+    checkGetterRead,
     defineThenable,
     returnedThenable,
     runsLater,
@@ -23264,9 +23409,11 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
   const promises = createPromiseLowering({
     resolvedResult: (node, locals) => generators.resolvedResult(node, locals),
     unionAt,
+    unionType,
     fnOf,
     funcOf,
     fnFromFunc,
+    condition: (node, locals) => condition(node, locals),
     thenBinding(node, element) {
       const owner = element ? classOfType(element, node) : classAtValue(node);
       if (!owner) {
@@ -25055,6 +25202,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     const signature2 = checker.getSignatureFromDeclaration(implementation);
     const returned2 = signature2 && checker.getReturnTypeOfSignature(signature2);
     let result = returned2 && (returned2.flags & typescript_default.TypeFlags.Void ? "void" : returned2.flags & typescript_default.TypeFlags.Never ? "never" : ownedType(returned2));
+    if (!result || nullishOf(result) && hasFn(result)) result = promises.getterResult(implementation, returned2) ?? result;
     if (fnOf(definedOf(result) ?? result) && (typescript_default.isGetAccessorDeclaration(implementation) || returnsOwnedFunction(implementation))) {
       result = toFunc(result);
       if (!result) fail2(implementation.type ?? implementation, "a returned function value needs an owned signature");
@@ -33582,6 +33730,8 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
         if (!definedOf(result)) fail2(node, "expected a return value");
         return [{ kind: "return", value: { kind: "undefined", type: result } }];
       }
+      const projected = promises.getterReturn(node, locals, result);
+      if (projected) return projected;
       const awaited = generators.asyncReturn(node, locals, result);
       if (awaited) return [{ kind: "return", value: awaited }];
       const adopted = promises.returnedThenable(node.expression, locals, result);
@@ -35254,6 +35404,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     }
     if (member.kind === "accessor") {
       if (!member.get) fail2(node, "reading a property that only has a setter is unsupported");
+      promises.checkGetterRead(node, member.get);
       const object2 = expression(node.expression, locals);
       const fn = dispatch(member, "get");
       return { type: fn.result, ir: { kind: "call", name: fn.name, args: [object2.ir] } };
@@ -35280,6 +35431,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     const receiver = thisValue(node.expression).ir;
     const fn = member[which + "Binding"];
     if (which === "set") return { ...fn, receiver };
+    promises.checkGetterRead(node, member.get);
     return { type: fn.result, ir: { kind: "call", name: fn.name, args: [receiver] } };
   }
   function classCall(node, locals) {

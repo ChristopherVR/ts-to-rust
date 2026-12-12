@@ -161,7 +161,29 @@ export function edit(): string {
 - Compiled searches encode unpaired surrogates like `Buffer.from`. UTF-8 replaces them with U+FFFD, UTF-16LE preserves them, and Latin-1 and ASCII keep the low byte. For portable UTF-8 searches, pass `Buffer.from(needle)` directly. Some Node versions can terminate when searching for a string containing an unpaired surrogate.
 - Invalid allocation lengths, fill patterns and encodings can throw catchable errors. The runtime preserves error names and messages. Node-specific error codes are unavailable.
 
-The legacy constructor, unsafe allocation, wrapping an ArrayBuffer without copying, and the full set of numeric read/write methods remain unsupported.
+The legacy constructor, unsafe allocation and wrapping an ArrayBuffer without copying remain unsupported.
+
+### Numeric Buffer reads and writes
+
+Offsets count bytes from the start of the current view. Fixed-width methods default to offset zero. Reads return the decoded value. Writes change the shared bytes and return the offset immediately after the written value. Use `LE` for little-endian order and `BE` for big-endian order. Both `UInt` and `Uint` spellings work.
+
+| Value | Read and write forms |
+| --- | --- |
+| Signed or unsigned integer | `readInt8()`, `writeUInt8(value)`, and 16- or 32-bit methods with an endian suffix such as `readUInt32LE(offset)` |
+| Integer of 1–6 bytes | `readIntBE(offset, byteLength)`, `writeUintLE(value, offset, byteLength)` and their signed, unsigned and endian variants |
+| Floating point | `Float` for 32 bits and `Double` for 64 bits, such as `writeFloatBE(value, offset)` and `readDoubleLE(offset)` |
+| 64-bit integer | `BigInt64`, `BigUInt64` and `BigUint64` with an endian suffix. Values use JavaScript `bigint` |
+
+```ts
+const bytes = Buffer.alloc(6);
+const view = bytes.subarray(1, 5);
+const next = view.writeUInt16LE(0x1234); // 2
+view.writeInt16BE(-2, next);
+bytes.toString('hex'); // '003412fffe00'
+view.readUInt16BE(); // 0x3412
+```
+
+Invalid byte lengths, offsets outside the view and integer values outside the method's range throw a catchable `RangeError`. A failed write leaves the bytes untouched.
 
 ## Node.js file system: `node:fs` and `node:fs/promises`
 

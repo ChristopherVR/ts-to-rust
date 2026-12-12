@@ -54,8 +54,53 @@ export function createPromiseLowering(ctx) {
   function optionalThen(type) {
     if (type.isUnion?.()) return type.types.some(optionalThen);
     const member = checker.getTypeOfPropertyOfType(type, 'then');
-    return member?.isUnion?.() && member.types.some(t => t.flags & (ts.TypeFlags.Null | ts.TypeFlags.Undefined))
+    return member?.isUnion?.() && member.types.some(t => !t.getCallSignatures().length)
       && member.types.some(t => t.getCallSignatures().length);
+  }
+
+  // Promise resolution only needs to distinguish a callable from a non-callable.
+  // Keep ordinary reads of supported optional getters unchanged. For mixed
+  // signatures with no value representation, use this projection only for lookup.
+  const projectedGetters = new WeakSet();
+  function getterResult(decl, type) {
+    if (!ts.isGetAccessorDeclaration(decl) || decl.name.text !== 'then' || !type?.isUnion()
+        || decl.modifiers?.some(mod => mod.kind === K.StaticKeyword)) return;
+    const functions = type.types.filter(part => part.getCallSignatures().length);
+    const F = ts.TypeFlags;
+    const plain = F.NumberLike | F.StringLike | F.BooleanLike | F.BigIntLike | F.ESSymbolLike | F.Null | F.Undefined;
+    if (functions.length !== 1 || !type.types.some(part => part.flags & plain)
+        || !type.types.every(part => part === functions[0] || part.flags & plain)) return;
+    const fn = ctx.valueType(functions[0]);
+    if (!ctx.fnOf(fn)) return;
+    projectedGetters.add(decl);
+    return `optional<${fn}>`;
+  }
+
+  function getterReturn(node, locals, result) {
+    if (!projectedGetters.has(ctx.currentFunction())
+        || ts.findAncestor(node, ts.isFunctionLike) !== ctx.currentFunction()) return;
+    function branch(expression) {
+      const bare = ctx.stripParens(expression);
+      if (ts.isConditionalExpression(bare)) {
+        const test = ctx.condition(bare.condition, locals);
+        return [{ kind: 'if', test: test.ir, yes: branch(bare.whenTrue), no: branch(bare.whenFalse) }];
+      }
+      const type = ctx.typeAt(bare);
+      if (type.flags & (ts.TypeFlags.Any | ts.TypeFlags.Unknown)) fail(bare, 'a then getter branch needs a known callable or primitive type');
+      const value = ctx.expression(bare, locals);
+      if (type.getCallSignatures().length || type.isUnion?.() && type.types.some(part => part.getCallSignatures().length)) {
+        return [{ kind: 'return', value: ctx.coerce(ctx.returned(value, bare), result, bare) }];
+      }
+      // The primitive is discarded, but producing it can run user code or throw.
+      const missing = { kind: 'undefined', type: result };
+      if (!value.ir || ['literal', 'textliteral', 'void'].includes(value.ir.kind)) return [{ kind: 'return', value: missing }];
+      return [{ kind: 'return', value: { kind: 'bind', name: ctx.receiverName(), value: value.ir, then: missing } }];
+    }
+    return branch(node.expression);
+  }
+
+  function checkGetterRead(node, getter) {
+    if (projectedGetters.has(getter)) fail(node, 'a mixed callable and primitive then getter can only be read by promise resolution');
   }
 
   // `Promise<T>` → `promise<T>` (`promise<void>` for `Promise<void>`); '' when T has no promise.
@@ -548,7 +593,7 @@ export function createPromiseLowering(ctx) {
   }
 
   const compiling = new Set();
-  function assimilate(node, locals, defer = false, expected) {
+  function assimilate(node, locals, defer = false, expected, discarded = false) {
     if (!isThenable(ctx.typeAt(node))) return;
     // A PromiseLike assertion changes the static interface, never the object
     // whose then property JavaScript actually reads.
@@ -559,8 +604,15 @@ export function createPromiseLowering(ctx) {
     const binding = !method && ctx.thenBinding(node);
     if (!method && !binding) return;
     const awaited = checker.getAwaitedType(ctx.typeAt(node));
-    const inner = binding?.optionalLookup ? expected ?? ctx.valueType(ctx.typeAt(node))
+    let inner = binding?.optionalLookup ? expected ?? ctx.valueType(ctx.typeAt(node))
       : awaited && (awaited.flags & (ts.TypeFlags.Void | ts.TypeFlags.Undefined) ? 'void' : ctx.valueType(awaited));
+    if (binding?.optionalLookup && discarded && !ctx.unionAt(inner)) {
+      // A discarded result has no uses typed as just the receiver. Infer
+      // the two possible runtime outcomes from the getter's signature.
+      const callback = binding.params[0];
+      const input = (ctx.fnOf(callback) ?? ctx.funcOf(callback))?.params[0];
+      if (['text', 'f64', 'bool'].includes(input)) inner = ctx.unionType([input, ctx.valueType(ctx.typeAt(node))]);
+    }
     if (!inner) fail(node, 'unsupported thenable result');
     if (binding) return boundThenable(node, ctx.expression(node, locals).ir, binding, `promise<${inner}>`, inner, defer);
     const fn = plainFunction(method, 'a then method', false, true);
@@ -737,8 +789,26 @@ export function createPromiseLowering(ctx) {
         const result = ctx.resolvedResult(node, locals);
         if (result) return { type: `promise<${result.type}>`, ir: { kind: 'promiseof', value: result.ir } };
       }
-      const value = isThenable(ctx.typeAt(arg)) ? assimilate(arg, locals, false, promisedOf(valueType(ctx.typeAt(node))))
-        : ctx.expression(arg, locals);
+      const source = ctx.typeAt(arg);
+      let value;
+      if (isThenable(source)) {
+        // The inferred Promise<Source> drops what an optional callback may
+        // produce. A surrounding Promise<Source | T> provides both outcomes.
+        let expected = promisedOf(valueType(ctx.typeAt(node)));
+        if (!node.typeArguments && optionalThen(source) && !ctx.unionAt(expected)) {
+          const contextual = checker.getContextualType(node);
+          const target = contextual && promisedOf(valueType(contextual));
+          if (target && ctx.unionAt(target)) expected = target;
+        }
+        const parent = node.parent;
+        const handler = ts.isPropertyAccessExpression(parent) && parent.name.text === 'then'
+          && ts.isCallExpression(parent.parent) && parent.parent.expression === parent && parent.parent.arguments[0];
+        const discarded = ts.isExpressionStatement(parent) || handler
+          && (ts.isArrowFunction(handler) || ts.isFunctionExpression(handler)) && !handler.parameters.length;
+        value = assimilate(arg, locals, false, expected, discarded);
+      } else {
+        value = ctx.expression(arg, locals);
+      }
       if (!value) fail(arg, 'Promise.resolve of an unsupported thenable');
       if (promisedOf(value.type)) return value;
       const settled = settleUnion(value, node, false);
@@ -1057,5 +1127,6 @@ export function createPromiseLowering(ctx) {
   }
 
   return { isAsync, valueType, coerce, asyncBody, asyncCallback, expression, statement, isPromiseType, errorValue,
+    getterResult, getterReturn, checkGetterRead,
     defineThenable, returnedThenable, runsLater, withResolvers, hasSymbolReason: () => symbolReason };
 }

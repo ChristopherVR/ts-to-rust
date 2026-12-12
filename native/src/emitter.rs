@@ -742,7 +742,9 @@ impl<'m> Emitter<'m> {
                 emitter.output.borrow_mut().push_str(date);
             }
         }
-        if emitter.output.borrow().contains("self::__tsr_bigint::") {
+        if emitter.output.borrow().contains("self::__tsr_bigint::")
+            || host_runtimes.contains("super::__tsr_bigint::")
+        {
             if emitter.uses_global_name("__tsr_bigint") {
                 return invalid("module binding conflicts with the bigint runtime");
             }

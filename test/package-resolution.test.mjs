@@ -223,6 +223,74 @@ test('private self-references do not fall through blocked, missing or mismatched
   assert.throws(() => run(false), /private import requires --allow-package/);
 });
 
+test('direct project self-imports use root and wildcard exports ahead of an installed copy', t => {
+  const { dir, write, run, pkg } = fixture(t);
+  write('package.json', {
+    name: '@fixtures/metrics', type: 'module',
+    exports: { '.': './base.ts', './rates/*': { browser: './local/*.ts', default: './fallback.ts' } },
+  });
+  write('entry.ts', `import { base } from '@fixtures/metrics';
+    import { city } from '@fixtures/metrics/rates/city';
+    export function rate() { return base * city; }`);
+  write('base.ts', 'export const base = 6;');
+  write('local/city.ts', 'export const city = 8;');
+  write(pkg + 'package.json', { name: '@fixtures/metrics', type: 'module',
+    exports: { '.': './duplicate.ts', './rates/city': './duplicate.ts' } });
+  write(pkg + 'duplicate.ts', 'export const base = 1; export const city = 2;');
+  const expected = nodeResult(dir, './entry.ts');
+  assert.equal(expected, '48');
+  assert.equal(rustResult(dir, write, []), expected);
+  // Explicitly allowing the package cannot change a self-reference either.
+  assert.doesNotThrow(run);
+  write('tsconfig.json', {
+    compilerOptions: { moduleResolution: 'Bundler', customConditions: ['browser'],
+      paths: { '@fixtures/metrics': ['./local/other.ts'] } }, include: ['entry.ts'],
+  });
+  write('local/other.ts', 'export const base = 90;');
+  assert.throws(() => run(false), /checker and runtime package targets differ/);
+});
+
+test('direct installed self-imports never fall through to a nested copy', t => {
+  const { dir, write, run, pkg, descriptor } = fixture(t);
+  const nested = pkg + 'node_modules/@fixtures/metrics/';
+  write(nested + 'package.json', { name: '@fixtures/metrics', type: 'module', exports: { './value': './value.ts' } });
+  write(nested + 'value.ts', 'export const value = 300;');
+  write(pkg + 'src/rates.ts', "import { value } from '@fixtures/metrics/value'; export function rate() { return value; }");
+  write(pkg + 'value.ts', 'export const value = 17;');
+  descriptor({ './rates': './src/rates.ts', './value': './value.ts' });
+  const expected = nodeResult(dir, './entry.ts');
+  assert.equal(expected, '17');
+  assert.equal(rustResult(dir, write, ['@fixtures/metrics']), expected);
+  write(pkg + 'types.d.ts', 'export declare const value: number;');
+  for (const [branch, result, diagnostic] of [
+    [null, 'ERR_PACKAGE_PATH_NOT_EXPORTED', /blocks this subpath/],
+    ['./absent.ts', 'ERR_MODULE_NOT_FOUND', /selected package target source is missing/],
+    ['./value.ts', '17', /checker and runtime package targets differ/],
+  ]) {
+    descriptor({ './rates': './src/rates.ts', './value': { types: './types.d.ts', browser: branch } });
+    assert.equal(nodeResult(dir, './entry.ts'), result);
+    assert.throws(run, diagnostic);
+  }
+});
+
+test('an intervening manifest stops direct self-import lookup at the nearest package boundary', t => {
+  const { dir, write, run, pkg } = fixture(t);
+  write('package.json', { name: '@fixtures/metrics', type: 'module', exports: { './rates': './local.ts' } });
+  write('local.ts', 'export function rate() { return 1; }');
+  write('entry.ts', "export { rate } from './nested/caller.ts';");
+  write('tsconfig.json', {
+    compilerOptions: { moduleResolution: 'Bundler', customConditions: ['browser'], allowImportingTsExtensions: true, noEmit: true },
+    include: ['entry.ts'],
+  });
+  write('nested/package.json', { type: 'module' });
+  write('nested/caller.ts', "export { rate } from '@fixtures/metrics/rates';");
+  write(pkg + 'browser.ts', 'export function rate() { return 33; }');
+  const expected = nodeResult(dir, './entry.ts');
+  assert.equal(expected, '33');
+  assert.throws(() => run(false), /bare dependency.*--allow-package/);
+  assert.equal(rustResult(dir, write, ['@fixtures/metrics']), expected);
+});
+
 test('finds named exports with an exact ESM condition and validates the transitive package source', t => {
   const { run } = fixture(t);
   assert.throws(() => run(false), /bare dependency.*--allow-package/);

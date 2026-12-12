@@ -41,20 +41,24 @@ pub mod __tsr_host_node_buffer {
         }
         let mut text = if size.abs() >= 1e21 {
             ::std::format!("{size:e}").replace('e', "e+")
-        } else if size.abs() < 1e-6 {
+        } else if size != 0.0 && size.abs() < 1e-6 {
             ::std::format!("{size:e}")
         } else {
             size.to_string()
         };
         if size.abs() > 4_294_967_296.0 && size.fract() == 0.0 {
-            let start = usize::from(size.is_sign_negative());
-            let mut i = text.len();
-            while i > start + 3 {
-                i -= 3;
-                text.insert(i, '_');
-            }
+            group_digits(&mut text);
         }
         text
+    }
+
+    fn group_digits(text: &mut String) {
+        let start = usize::from(text.starts_with('-'));
+        let mut i = text.len();
+        while i > start + 3 {
+            i -= 3;
+            text.insert(i, '_');
+        }
     }
 
     fn range_error(name: &str, value: f64, requirement: &str) -> Error {
@@ -277,6 +281,184 @@ pub mod __tsr_host_node_buffer {
             end: position(end).max(start),
         }))
     }
+
+    fn position(view: &View, offset: f64, width: usize) -> Result<usize, Error> {
+        if offset.trunc() != offset {
+            return Err(range_error("offset", offset, "an integer"));
+        }
+        let Some(last) = (view.end - view.start).checked_sub(width) else {
+            return Err(Error::new(
+                "RangeError",
+                "Attempt to access memory outside buffer bounds"
+                    .encode_utf16()
+                    .collect(),
+            ));
+        };
+        if offset < 0.0 || offset > last as f64 {
+            return Err(range_error(
+                "offset",
+                offset,
+                &::std::format!(">= 0 and <= {last}"),
+            ));
+        }
+        Ok(view.start + offset as usize)
+    }
+
+    fn read_bits(buffer: Buffer, offset: f64, width: usize, little: bool) -> Result<u64, Error> {
+        let view = &buffer.0;
+        let start = position(view, offset, width)?;
+        let mut bytes = [0; 8];
+        bytes[..width].copy_from_slice(&data(view)[start..start + width]);
+        if !little {
+            bytes[..width].reverse();
+        }
+        Ok(u64::from_le_bytes(bytes))
+    }
+
+    fn write_bits(
+        buffer: Buffer,
+        bits: u64,
+        offset: f64,
+        width: usize,
+        little: bool,
+    ) -> Result<f64, Error> {
+        let view = &buffer.0;
+        let start = position(view, offset, width)?;
+        let mut bytes = bits.to_le_bytes();
+        if !little {
+            bytes[..width].reverse();
+        }
+        data(view)[start..start + width].copy_from_slice(&bytes[..width]);
+        Ok(offset + width as f64)
+    }
+
+    // @helper host_buffer_number
+    fn byte_length_arg(length: f64, float: bool) -> Result<usize, Error> {
+        if length.trunc() != length {
+            return Err(range_error("byteLength", length, "an integer"));
+        }
+        if !(1.0..=6.0).contains(&length) && !(float && length == 8.0) {
+            return Err(range_error("byteLength", length, ">= 1 and <= 6"));
+        }
+        Ok(length as usize)
+    }
+
+    pub fn read_number(
+        buffer: Buffer,
+        offset: f64,
+        length: f64,
+        little: bool,
+        signed: bool,
+        float: bool,
+    ) -> Result<f64, Error> {
+        let width = byte_length_arg(length, float)?;
+        let bits = read_bits(buffer, offset, width, little)?;
+        Ok(if float && width == 4 {
+            f64::from(f32::from_bits(bits as u32))
+        } else if float {
+            f64::from_bits(bits)
+        } else if signed {
+            let shift = 64 - width * 8;
+            ((bits << shift) as i64 >> shift) as f64
+        } else {
+            bits as f64
+        })
+    }
+
+    fn integer_bits(value: f64, width: usize, signed: bool) -> Result<u64, Error> {
+        let exponent = width * 8 - usize::from(signed);
+        let upper = 1_i64 << exponent;
+        let min = if signed { -upper } else { 0 };
+        let max = upper - 1;
+        if value < min as f64 || value > max as f64 {
+            let range = if width <= 4 {
+                ::std::format!(">= {min} and <= {max}")
+            } else if signed {
+                ::std::format!(">= -(2 ** {exponent}) and < 2 ** {exponent}")
+            } else {
+                ::std::format!(">= 0 and < 2 ** {exponent}")
+            };
+            return Err(range_error("value", value, &range));
+        }
+        // Node computes the upper bytes separately for 40- and 48-bit writes.
+        // The high word rounds down while the low word truncates toward zero.
+        let bits = value as i64;
+        Ok(if width > 4 {
+            (((value / 4_294_967_296.0).floor() as i64 as u64) << 32) | u64::from(bits as u32)
+        } else {
+            bits as u64
+        })
+    }
+
+    pub fn write_number(
+        buffer: Buffer,
+        value: f64,
+        offset: f64,
+        length: f64,
+        little: bool,
+        signed: bool,
+        float: bool,
+    ) -> Result<f64, Error> {
+        let width = byte_length_arg(length, float)?;
+        let bits = if float && width == 4 {
+            u64::from((value as f32).to_bits())
+        } else if float {
+            value.to_bits()
+        } else {
+            integer_bits(value, width, signed)?
+        };
+        write_bits(buffer, bits, offset, width, little)
+    }
+    // @end-helper
+
+    // @helper host_buffer_bigint
+    use super::__tsr_bigint::{BigInt, to_text, to_u64};
+
+    pub fn read_bigint(
+        buffer: Buffer,
+        offset: f64,
+        little: bool,
+        signed: bool,
+    ) -> Result<BigInt, Error> {
+        let bits = read_bits(buffer, offset, 8, little)?;
+        Ok(if signed {
+            BigInt::from_i64(bits as i64)
+        } else {
+            BigInt::from_u64(bits)
+        })
+    }
+
+    pub fn write_bigint(
+        buffer: Buffer,
+        value: BigInt,
+        offset: f64,
+        little: bool,
+        signed: bool,
+    ) -> Result<f64, Error> {
+        let bits = to_u64(&value);
+        let stored = if signed {
+            BigInt::from_i64(bits as i64)
+        } else {
+            BigInt::from_u64(bits)
+        };
+        if stored != value {
+            let range = if signed {
+                ">= -(2n ** 63n) and < 2n ** 63n"
+            } else {
+                ">= 0n and < 2n ** 64n"
+            };
+            let mut text = String::from_utf16_lossy(&to_text(&value, 10.0));
+            if value < BigInt::from_i64(-4_294_967_296) || value > BigInt::from_u64(4_294_967_296) {
+                group_digits(&mut text);
+            }
+            let message = ::std::format!(
+                "The value of \"value\" is out of range. It must be {range}. Received {text}n"
+            );
+            return Err(Error::new("RangeError", message.encode_utf16().collect()));
+        }
+        write_bits(buffer, bits, offset, 8, little)
+    }
+    // @end-helper
 
     // Node checks byte bounds before rounding a UTF-16 search to whole units.
     fn search(input: &[u8], needle: &[u8], offset: f64, reverse: bool, wide: bool) -> f64 {

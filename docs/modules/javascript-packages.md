@@ -124,6 +124,10 @@ A package can store a type check in a local flag such as `var binary = kind(inpu
 
 An immutable boolean exported by a required module can select a branch during inference. For example, a feature check for `Uint8Array` can choose a typed output array while keeping the ordinary array fallback for environments where the check is false. A class extending another module’s constructor imports that constructor under a fresh name to avoid collisions with local bindings.
 
+Numeric compound assignments to a local or a field of a stable receiver read the old value before evaluating the right operand. A missing numeric value converts to `NaN`. Bitwise operations then apply JavaScript integer conversion.
+
+For typed array updates such as `counts[next()]++` and `counts[i] += f()`, the receiver and index run once. The update uses the original element even if `f()` changes it. The compound expression returns the numeric result before storage converts it to the element type. An out-of-bounds update reads `undefined` and stores nothing. These rules also apply with `noUncheckedIndexedAccess`.
+
 A missing optional numeric index reads as `undefined` on ordinary arrays, typed arrays and strings. A lookup such as `bytes[order[index]]` can therefore miss at either step. The index expression runs once per lookup. This rule only covers reads. A write to the key `undefined` would create a named property.
 
 A reader that accepts strings and byte sequences can search for a string with one-argument `indexOf`, `lastIndexOf` and `includes`. A string reports UTF-16 positions, a Buffer searches UTF-8 bytes, and an ordinary array compares elements without coercion. A string never matches a numeric Uint8Array element.

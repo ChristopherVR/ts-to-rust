@@ -3485,6 +3485,61 @@ test('mixed reader searches distinguish text, byte offsets and ordinary array el
   ['--compile-package', 'searches']);
 });
 
+test('typed updates evaluate computed indices once and return untruncated values', async t => {
+  await matchesNode(t, [{ counters: {
+    'package.json': JSON.stringify({ name: 'counters', main: 'index.js', types: 'index.d.ts' }),
+    'index.d.ts': 'export function run(): string;',
+    'index.js': `
+      function index(state) { return state.next++; }
+      function change(list) { list[1] = 99; return 3; }
+      exports.run = function() {
+        var list = new Uint16Array([65535, 0, 65535, 0]);
+        var state = { next: 0 };
+        list[index(state)]++;
+        --list[index(state)];
+        var more = ++list[index(state)];
+        var less = list[index(state)]--;
+        list[index(state)]++;
+        state.next = 0;
+        var total = list[index(state)] += index(state) + 65535;
+        list[index(state)] >>= 1;
+        list[1] += change(list);
+        var missing = list[9] *= 4;
+        return list.join("/") + ":" + more + ":" + less + ":" + state.next + ":" + total + ":" + missing;
+      };`,
+  } }], "import { run } from 'counters'; export function main(): string { return run(); }",
+  ['--compile-package', 'counters'], {
+    'tsconfig.json': JSON.stringify({ compilerOptions: { ...JSON.parse(TSCONFIG).compilerOptions, noUncheckedIndexedAccess: true },
+      include: ['*.ts'] }),
+  });
+});
+
+test('optional compound arithmetic reads the target before the right operand and preserves NaN', async t => {
+  await matchesNode(t, [{ arithmetic: {
+    'package.json': JSON.stringify({ name: 'arithmetic', main: 'index.js', types: 'index.d.ts' }),
+    'index.d.ts': 'export function run(): string;',
+    'index.js': `
+      function replace(o, delta) {
+        o.value = 80;
+        return delta;
+      }
+      function calculate(present, known) {
+        var o = { value: present ? 10 : undefined };
+        var n = known ? 3 : undefined;
+        var neg = -n;
+        o.value += replace(o, n);
+        var first = o.value;
+        o.value |= 4;
+        n -= present ? 1 : 2;
+        return first + "/" + o.value + "/" + n + "/" + neg;
+      }
+      exports.run = function() {
+        return calculate(true, true) + ":" + calculate(false, true) + ":" + calculate(true, false);
+      };`,
+  } }], "import { run } from 'arithmetic'; export function main(): string { return run(); }",
+  ['--compile-package', 'arithmetic']);
+});
+
 test('optional numeric indexes preserve missing reads, nested lookups and index effects', async t => {
   await matchesNode(t, [{ tables: {
     'package.json': JSON.stringify({ name: 'tables', main: 'index.js', types: 'index.d.ts' }),

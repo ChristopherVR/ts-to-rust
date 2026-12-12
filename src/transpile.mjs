@@ -526,7 +526,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
   const implicitReasons = [];
   const promises = createPromiseLowering({
     resolvedResult: (node, locals) => generators.resolvedResult(node, locals),
-    unionAt, fnOf, funcOf, fnFromFunc,
+    unionAt, unionType, fnOf, funcOf, fnFromFunc, condition: (node, locals) => condition(node, locals),
     thenBinding(node, element) {
       const owner = element ? classOfType(element, node) : classAtValue(node);
       if (!owner) {
@@ -2593,6 +2593,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     // uninhabited result, `Infallible`.
     let result = returned && (returned.flags & ts.TypeFlags.Void ? 'void' : returned.flags & ts.TypeFlags.Never ? 'never'
       : ownedType(returned));
+    if (!result || nullishOf(result) && hasFn(result)) result = promises.getterResult(implementation, returned) ?? result;
     if (fnOf(definedOf(result) ?? result) && (ts.isGetAccessorDeclaration(implementation) || returnsOwnedFunction(implementation))) {
       // A function returning a closure that captures its locals (or a stored function value):
       // an owned function value.
@@ -12185,6 +12186,8 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
         if (!definedOf(result)) fail(node, 'expected a return value');
         return [{ kind: 'return', value: { kind: 'undefined', type: result } }];
       }
+      const projected = promises.getterReturn(node, locals, result);
+      if (projected) return projected;
       const awaited = generators.asyncReturn(node, locals, result);
       if (awaited) return [{ kind: 'return', value: awaited }];
       const adopted = promises.returnedThenable(node.expression, locals, result);
@@ -13947,6 +13950,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     }
     if (member.kind === 'accessor') {
       if (!member.get) fail(node, 'reading a property that only has a setter is unsupported');
+      promises.checkGetterRead(node, member.get);
       const object = expression(node.expression, locals);
       const fn = dispatch(member, 'get');
       return { type: fn.result, ir: { kind: 'call', name: fn.name, args: [object.ir] } };
@@ -13979,6 +13983,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     const receiver = thisValue(node.expression).ir;
     const fn = member[which + 'Binding'];
     if (which === 'set') return { ...fn, receiver };
+    promises.checkGetterRead(node, member.get);
     return { type: fn.result, ir: { kind: 'call', name: fn.name, args: [receiver] } };
   }
 
