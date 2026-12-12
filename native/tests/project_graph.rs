@@ -1677,9 +1677,11 @@ fn native_text_decoders_are_private_static_bindings() {
             const UTF8 = new TextDecoder('utf-8', {ignoreBOM: true});
             const LE = new TextDecoder('utf-16le', {fatal: false});
             const BE = new TextDecoder('utf-16be');
+            const DEFAULT = new TextDecoder();
             export function decode8(bytes: Uint8Array): string { return UTF8.decode(bytes); }
             export const decodeLe = (bytes: Uint8Array): string => LE.decode(bytes);
             export function decodeBe(bytes: Uint8Array): string { return BE.decode(bytes); }
+            export function decodeDefault(bytes: Uint8Array): string { return DEFAULT.decode(bytes); }
         "#,
         ),
     ]);
@@ -1705,6 +1707,9 @@ fn native_text_decoders_are_private_static_bindings() {
             assert_eq!(decode_le(&[0xff, 0xfe, 0x3d, 0xd8, 0x00, 0xde]), [0xd83d, 0xde00]);
             assert_eq!(decode_be(&[0xfe, 0xff, 0xd8, 0x3d, 0x00]), [0xfffd]);
             assert_eq!(decode_be(&[0, 0x61]), [0x61]);
+            assert_eq!(decode_default(&[0xef, 0xbb, 0xbf, 0x61, 0xff]), [0x61, 0xfffd]);
+            assert_eq!(decode_default(&[0xf0, 0x9f, 0x98, 0x80]), [0xd83d, 0xde00]);
+            assert!(decode_default(&[]).is_empty());
         }
     "#,
     );

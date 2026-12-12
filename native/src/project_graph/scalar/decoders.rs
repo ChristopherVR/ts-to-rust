@@ -19,8 +19,9 @@ pub(super) fn parse(node: Node<'_>, source: &str) -> Result<Decoder> {
     }
     let args = children(arguments);
     let (label, options) = match args.as_slice() {
-        [label] => (*label, None),
-        [label, options] if options.kind() == "object" => (*label, Some(*options)),
+        [] => (None, None),
+        [label] => (Some(*label), None),
+        [label, options] if options.kind() == "object" => (Some(*label), Some(*options)),
         _ => {
             return fail(
                 arguments,
@@ -28,11 +29,15 @@ pub(super) fn parse(node: Node<'_>, source: &str) -> Result<Decoder> {
             );
         }
     };
-    let encoding = match string_literal(label, source)? {
-        "utf-8" => "utf8",
-        "utf-16le" => "utf16le",
-        "utf-16be" => "utf16be",
-        _ => return fail(label, "unsupported native TextDecoder encoding"),
+    let encoding = if let Some(label) = label {
+        match string_literal(label, source)? {
+            "utf-8" => "utf8",
+            "utf-16le" => "utf16le",
+            "utf-16be" => "utf16be",
+            _ => return fail(label, "unsupported native TextDecoder encoding"),
+        }
+    } else {
+        "utf8"
     };
     let mut keep_bom = None;
     let mut fatal = None;
