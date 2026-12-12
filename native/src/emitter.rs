@@ -1300,6 +1300,8 @@ impl<'m> Emitter<'m> {
                 {
                     // A body ending in `throw`: its error is the tail value.
                     self.tail(body, &mut scope, *result, 1)?;
+                } else if *result == Scalar::unit() && returns_in_tail(body) {
+                    self.tail(body, &mut scope, *result, 1)?;
                 } else if void {
                     self.statements(body, &mut scope, *result, 1, Loop::Outside)?;
                     if self.current_fallible.get() && !self.leaves(body) {
@@ -1656,7 +1658,9 @@ impl<'m> Emitter<'m> {
                         self.return_expression(value, scope, result)
                     })?
                 };
-                self.line(depth, &tail);
+                if result != Scalar::unit() || tail != "()" {
+                    self.line(depth, &tail);
+                }
             }
             Stmt::Unreachable => self.line(depth, UNREACHABLE),
             Stmt::Expr {

@@ -61,6 +61,17 @@ function nodeResult(dir, specifier) {
     { cwd: dir, encoding: 'utf8', windowsHide: true }));
 }
 
+function rustResult(dir, write, packages) {
+  const emitter = process.env.TS_TO_RUST_TEST_EMITTER;
+  success(frontEnd(dir, ['--project', 'tsconfig.json', '--input', 'entry.ts', '--output', 'generated.rs',
+    ...packages.flatMap(name => ['--allow-package', name]), ...(emitter ? ['--emitter', emitter] : [])]));
+  write('main.rs', 'mod generated; fn main() { println!("{}", generated::rate()); }');
+  const executable = join(dir, process.platform === 'win32' ? 'main.exe' : 'main');
+  const options = { cwd: dir, encoding: 'utf8', windowsHide: true };
+  success(spawnSync('clippy-driver', ['--edition=2024', '-Dwarnings', 'main.rs', '-o', executable], options));
+  return success(spawnSync(executable, [], options));
+}
+
 test('ordered package target arrays agree with Node for nested conditions, wildcards and private imports', t => {
   const { dir, write, descriptor, pkg } = fixture(t);
   descriptor({
@@ -77,14 +88,7 @@ test('ordered package target arrays agree with Node for nested conditions, wildc
     export function rate() { return base + city + rural; }`);
   const expected = nodeResult(dir, './entry.ts');
   assert.equal(expected, '41');
-  const emitter = process.env.TS_TO_RUST_TEST_EMITTER;
-  success(frontEnd(dir, ['--project', 'tsconfig.json', '--input', 'entry.ts', '--output', 'generated.rs',
-    '--allow-package', '@fixtures/metrics', ...(emitter ? ['--emitter', emitter] : [])]));
-  write('main.rs', 'mod generated; fn main() { println!("{}", generated::rate()); }');
-  const executable = join(dir, process.platform === 'win32' ? 'main.exe' : 'main');
-  const options = { cwd: dir, encoding: 'utf8', windowsHide: true };
-  success(spawnSync('clippy-driver', ['--edition=2024', '-Dwarnings', 'main.rs', '-o', executable], options));
-  assert.equal(success(spawnSync(executable, [], options)), expected);
+  assert.equal(rustResult(dir, write, ['@fixtures/metrics']), expected);
 });
 
 test('package target arrays preserve Node blocking, configuration errors and missing targets', t => {
@@ -105,7 +109,48 @@ test('package target arrays preserve Node blocking, configuration errors and mis
   write('package.json', { type: 'module', imports: { '#private': ['missing-fixture-dependency', './local.ts'] } });
   write('local.ts', 'export function rate() { return 11; }');
   assert.equal(nodeResult(dir, '#private'), 'ERR_MODULE_NOT_FOUND');
-  assert.throws(() => run(false), /not an explicit TypeScript source target/iu);
+  assert.throws(() => analyzeFile(join(dir, 'entry.ts'), join(dir, 'tsconfig.json'), {
+    allowPackages: ['missing-fixture-dependency'],
+  }), /package is not installed within the selected project/iu);
+});
+
+test('external private imports match Node through two allowlisted packages and nested exports', t => {
+  const { dir, run, descriptor, write, pkg } = fixture(t);
+  write('package.json', { type: 'module', imports: {
+    '#metrics/*': { browser: '@fixtures/metrics/*', default: './fallback.ts' },
+  } });
+  write('entry.ts', "export { rate } from '#metrics/rates';");
+  descriptor({ './rates': { import: './src/rates.ts' } }, { imports: { '#scale': '@fixtures/scale' } });
+  write(pkg + 'src/rates.ts', "import { scale } from '#scale'; export function rate() { return 3 * scale; }");
+  // The map belongs to metrics/package.json, even though its caller lives in src.
+  for (const [prefix, scale] of [['', 4], [pkg, 7], [pkg + 'src/', 10]]) {
+    const dep = prefix + 'node_modules/@fixtures/scale/';
+    write(dep + 'package.json', { name: '@fixtures/scale', type: 'module', exports: { browser: './value.ts' } });
+    write(dep + 'value.ts', 'export const scale = ' + scale + ';');
+  }
+  const expected = nodeResult(dir, './entry.ts');
+  assert.equal(expected, '21');
+  assert.throws(() => run(false), /private import requires --allow-package @fixtures\/metrics/);
+  assert.throws(run, /private import requires --allow-package @fixtures\/scale/);
+  assert.equal(rustResult(dir, write, ['@fixtures/metrics', '@fixtures/scale']), expected);
+});
+
+test('external private imports reject blocked exports, missing files and divergent checker targets', t => {
+  const { dir, run, descriptor, write, pkg } = fixture(t);
+  write('package.json', { type: 'module', imports: { '#rates': ['@fixtures/metrics/rates', './fallback.ts'] } });
+  write('entry.ts', "export { rate } from '#rates';");
+  write('fallback.ts', 'export function rate() { return 99; }');
+  write(pkg + 'runtime.ts', 'export function rate() { return 13; }');
+  write(pkg + 'types.d.ts', 'export declare function rate(): number;');
+  for (const [branch, result, diagnostic] of [
+    [null, 'ERR_PACKAGE_PATH_NOT_EXPORTED', /blocks this subpath/],
+    ['./missing.ts', 'ERR_MODULE_NOT_FOUND', /selected package target source is missing/],
+    ['./runtime.ts', '13', /checker and runtime package targets differ/],
+  ]) {
+    descriptor({ './rates': { types: './types.d.ts', browser: branch } });
+    assert.equal(nodeResult(dir, './entry.ts'), result);
+    assert.throws(run, diagnostic);
+  }
 });
 
 test('finds named exports with an exact ESM condition and validates the transitive package source', t => {

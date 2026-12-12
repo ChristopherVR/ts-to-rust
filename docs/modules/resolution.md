@@ -8,7 +8,7 @@ title: Module resolution
 
 - Named and namespace imports of supported values, relative specifiers and project-selected tsconfig `paths` aliases, plus named and star re-exports. TypeScript resolves them; the compiler checks every direct dependency, including barrels, for unsupported runtime behavior.
 - Type-only declarations are erased. A module of types only compiles to an empty Rust module.
-- Checked package subpaths and private imports support exact keys, wildcards, and conditional targets. Static CommonJS TypeScript (`.cts`) supports `import = require(...)`, named scalar exports, and `export =` of a local scalar binding. Dependencies must resolve to checked source.
+- Checked package subpaths and private imports support exact keys, wildcards, conditions and ordered target arrays. Private imports can point to allowlisted dependencies. Static CommonJS TypeScript (`.cts`) supports `import = require(...)`, named scalar exports, and `export =` of a local scalar binding. Dependencies must resolve to checked source.
 - Default exports and imports, below.
 - Namespace imports and namespace re-exports in dependencies (`export * as ns from './lib.js'`) support nested member reads, including `ns['count']`. A local `const alias = ns` preserves identity and live reads. Destructuring takes a snapshot. You can compare namespaces for equality and read `typeof ns`. Passing a namespace as an ordinary object, indexing it with a runtime key and exposing it as an entry-point Rust value remain unsupported.
 - `export *` re-exports every name of the module but `default`; a name the module declares or re-exports by name wins over a star, and one binding reached through several stars is one export. Where two stars export a name from different bindings, ECMAScript leaves the name out (importing it is an error), while TypeScript rejects the module (TS2308), so it fails at conversion.
@@ -68,6 +68,17 @@ Pass the project's `tsconfig.json` using `--project`. For a bundler-style ESM pr
 
 For each trusted local installed package whose TypeScript source should be included, pass `--allow-package PACKAGE`. Use the package name, not the import subpath. The compiler can translate checked direct source targets; it does not infer a Rust implementation from a declaration-only API or run the package's JavaScript. Package and private specifier resolution must agree with the type checker. The analyzer checks all visited modules for unsupported effects, even if only one export gets used.
 
+A private `imports` map can redirect to an installed dependency. For example, with this map in `package.json`, `import { rate } from "#metrics/rates"` selects the `./rates` export of `@example/metrics`.
+
+~~~json
+{
+  "type": "module",
+  "imports": { "#metrics/*": "@example/metrics/*" }
+}
+~~~
+
+The compiler looks up the dependency from the directory containing the map. Each dependency reached this way needs its own `--allow-package` entry, including transitive dependencies. Both package imports and exports resolution must be enabled. Private redirects to Node builtins or to the declaring package’s own name remain unsupported.
+
 ~~~sh
 node bin/ts-to-rust.mjs --project tsconfig.browser.json --allow-package @example/metrics --input src/entry.ts --output generated.rs
 ~~~
@@ -86,7 +97,7 @@ For a bundler project with package maps, set `module` to `Preserve` and `moduleR
 
 The same TypeScript fixtures are bundled and executed with pinned esbuild, webpack, and Vite. They select separate browser and Node targets, and exercise named package subpath exports, private package imports, a TypeScript path alias, and multiple active conditions. The fixtures exercise wildcard precedence, including exact matches overriding patterns, and a dual import/require package with a transitive CommonJS dependency. The generated Rust is compiled and executed, and its result must match each JavaScript bundle. A separate fixture also runs JavaScript emitted by TypeScript directly in Node. Bundler configurations for the fixtures are explicit: in particular the Vite SSR test bundles the dependency instead of delegating its resolution to Node.
 
-The target array tests compare generated Rust with Node’s package resolver and check failures for blocked paths, invalid package maps and missing files. Bundler-specific plugins and aliases configured outside tsconfig, arbitrary JavaScript CommonJS, ESM named/default imports from CommonJS, computed dynamic imports or require calls, external private-import targets, initialization side effects or value cycles, and divergent type/runtime implementations remain unsupported.
+The target array and private import tests compare generated Rust with Node’s package resolver. They check selection between nested installations of one dependency and failures for blocked paths, invalid package maps and missing files. Bundler-specific plugins and aliases configured outside tsconfig, arbitrary JavaScript CommonJS, ESM named/default imports from CommonJS, computed dynamic imports or require calls, initialization side effects or value cycles, and divergent type/runtime implementations remain unsupported.
 
 ### The native graph resolver
 

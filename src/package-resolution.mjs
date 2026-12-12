@@ -1,4 +1,5 @@
 import { existsSync, readFileSync, realpathSync, statSync } from 'node:fs';
+import { isBuiltin } from 'node:module';
 import { dirname, extname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import ts from 'typescript';
 
@@ -29,8 +30,8 @@ function selectConditionalEntry(entry, conditions, fail, internal = false) {
     if (value === null || value === undefined) return value;
     if (typeof value === 'string') {
       if (!value.startsWith('./')) {
-        // Bare dependencies are valid private imports. Leave them selected
-        // so the caller rejects an external target instead of falling through.
+        // Bare dependencies are valid private imports. Select one before
+        // checking its allowlist entry and exports, without falling through.
         return internal && !value.startsWith('../') && !value.startsWith('/') && !URL.canParse(value) ? value : invalid;
       }
       for (const segment of value.slice(2).split(/[\\/]/u)) {
@@ -202,9 +203,13 @@ export function allowlistedPackages(program, project, allowPackages) {
   function claim(specifier, target, fail) {
     const spec = splitPackage(specifier.text);
     if (!spec || !allowed.has(spec.name)) return undefined;
+    return claimExport(spec, specifier.getSourceFile().fileName, specifier, target, fail);
+  }
+
+  function claimExport(spec, from, specifier, target, fail) {
     const source = specifier.getSourceFile();
     const { conditions, commonjs } = resolutionProfile('package exports', source, specifier, fail);
-    const manifest = locateManifest(realpathSync.native(source.fileName), root, spec.name, fail);
+    const manifest = locateManifest(realpathSync.native(from), root, spec.name, fail);
     const { folder, data } = descriptor(manifest, commonjs, fail);
     if (data.name !== spec.name) fail('package metadata name does not match the allowlist: ' + spec.name);
     proveExactTarget(folder, selectExport(data.exports, spec.key, conditions, fail), target, commonjs, fail);
@@ -227,6 +232,16 @@ export function allowlistedPackages(program, project, allowPackages) {
         const map = data.imports;
         if (!map || typeof map !== 'object' || Array.isArray(map)) fail('package imports requires a declared subpath map');
         const runtime = selectSubpath(map, specifier.text, conditions, fail, true);
+        if (typeof runtime === 'string' && !runtime.startsWith('./')) {
+          const spec = splitPackage(runtime);
+          if (!spec || !/^[A-Za-z0-9_@.\/-]+$/u.test(runtime) || isBuiltin(runtime) || spec.name === data.name) {
+            fail('package imports requires an external dependency or a relative source target');
+          }
+          if (!allowed.has(spec.name)) fail('private import requires --allow-package ' + spec.name);
+          // The imports map redirects from the declaring package.json. A nested
+          // node_modules beside the importing file must not shadow this target.
+          return claimExport(spec, manifest, specifier, target, fail);
+        }
         proveExactTarget(folder, runtime, target, commonjs, fail);
         if (packageScope) packageFiles.set(target, packageScope);
         return;

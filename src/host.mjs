@@ -976,6 +976,72 @@ export function createHost(ctx) {
 
   const bufferText = value => host('buffer.string', [value.ir, textLiteral('utf8'), bits(0),
     { kind: 'nonfinite', value: 'infinity' }], 'text').ir;
+
+  let searchCount = 0;
+  function bufferSearch(buffer, method, args, locals, optional) {
+    const arg = strip(args[0]);
+    const needle = ctx.readShared(ctx.expression(arg, locals), arg);
+    const members = ctx.unionOf(needle.type);
+    const reverse = method === 'lastIndexOf';
+    const defaultOffset = reverse ? { kind: 'nonfinite', value: 'infinity' } : bits(0);
+    const defaultEncoding = textLiteral('utf8');
+    const second = args[1] && ctx.valueType(checker.getTypeAtLocation(args[1]));
+    const unionOffset = second === 'union<f64;text>' || second === 'optional<union<f64;text>>';
+    const short = second === 'text' || second === 'optionaltext';
+    // Dispatch on the held member only after evaluating the receiver and
+    // earlier arguments. In particular a Buffer needle can alias the receiver.
+    const bindings = [];
+    const bind = value => {
+      const name = '__tsr_search' + searchCount++;
+      bindings.push({ kind: 'bind', name, value });
+      return { kind: 'variable', name };
+    };
+    const dispatch = members || unionOffset || (short && args[2]);
+    const receiver = dispatch ? bind(buffer) : buffer;
+    const input = dispatch ? bind(needle.ir) : needle.ir;
+    let offset, encoding;
+    if (unionOffset) {
+      const value = ctx.expression(strip(args[1]), locals);
+      const held = bind(value.type === 'union<f64;text>' ? value.ir : { kind: 'bytefallback', left: value.ir,
+        right: { kind: 'union', op: 'wrap', type: 'union<f64;text>', value: defaultOffset } });
+      const test = { kind: 'union', op: 'is', value: held, type: 'text' };
+      offset = { kind: 'conditional', test, yes: defaultOffset, no: { kind: 'union', op: 'get', value: held, type: 'f64' } };
+      encoding = { kind: 'conditional', test, yes: { kind: 'union', op: 'get', value: held, type: 'text' },
+        no: args[2] ? bind(optional(args[2], 'text', defaultEncoding)) : defaultEncoding };
+    } else if (short) {
+      offset = defaultOffset;
+      if (!args[2]) encoding = optional(args[1], 'text', defaultEncoding);
+      else {
+        // The third argument still runs when the second supplies an encoding.
+        const name = bind(ctx.expression(strip(args[1]), locals).ir);
+        const fallback = bind(optional(args[2], 'text', defaultEncoding));
+        encoding = second === 'optionaltext' ? { kind: 'bytefallback', left: name, right: fallback } : name;
+      }
+    } else {
+      offset = optional(args[1], 'f64', defaultOffset);
+      encoding = optional(args[2], 'text', defaultEncoding);
+    }
+    const search = type => {
+      let value = members ? { kind: 'union', op: 'get', value: input, type } : input;
+      let op;
+      if (type === 'text') op = 'buffer.searchText';
+      else if (type === 'f64') op = 'buffer.searchByte';
+      else if (type === 'host<buffer>') op = 'buffer.searchBuffer';
+      else if (['typed<u8>', 'bytes'].includes(type) && !isArrayBuffer(checker.getTypeAtLocation(arg))) {
+        op = 'buffer.searchBuffer';
+        value = host('buffer.fromBytes', [{ kind: 'typednew', type: 'typed<u8>', source: value }], 'host<buffer>').ir;
+      } else fail(arg, 'Buffer search needs a string, number, Buffer or Uint8Array');
+      return host(op, [receiver, value, offset, encoding,
+        { kind: 'literal', type: 'bool', value: String(reverse) }], 'f64').ir;
+    };
+    const result = members ? members.slice(0, -1).reduceRight((no, type) => ({ kind: 'conditional',
+      test: { kind: 'union', op: 'is', value: input, type }, yes: search(type), no }), search(members.at(-1)))
+      : search(needle.type);
+    const ir = bindings.reduceRight((then, binding) => ({ ...binding, then }), result);
+    return method === 'includes' ? { type: 'bool', ir: { kind: 'binary', op: '>=', left: ir, right: bits(0) } }
+      : { type: 'f64', ir };
+  }
+
   function bufferExpression(node, locals) {
     const type = 'host<buffer>';
     if (ts.isElementAccessExpression(node) && !node.questionDotToken && interfaceAt(node.expression) === 'Buffer') {
@@ -1066,24 +1132,7 @@ export function createHost(ctx) {
     const start = arg => optional(arg, 'f64', bits(0));
     const end = arg => optional(arg, 'f64', { kind: 'nonfinite', value: 'infinity' });
     if (['indexOf', 'lastIndexOf', 'includes'].includes(method) && args.length >= 1 && args.length <= 3) {
-      const arg = strip(args[0]);
-      const needle = ctx.readShared(ctx.expression(arg, locals), arg);
-      let op, value = needle.ir;
-      if (needle.type === 'text') op = 'buffer.searchText';
-      else if (needle.type === 'f64') op = 'buffer.searchByte';
-      else if (needle.type === type) op = 'buffer.searchBuffer';
-      else if (['typed<u8>', 'bytes'].includes(needle.type) && !isArrayBuffer(checker.getTypeAtLocation(arg))) {
-        op = 'buffer.searchBuffer';
-        value = host('buffer.fromBytes', [{ kind: 'typednew', type: 'typed<u8>', source: value }], type).ir;
-      } else fail(arg, 'Buffer search needs a string, number, Buffer or Uint8Array');
-      const reverse = method === 'lastIndexOf';
-      const second = args[1] && ctx.valueType(checker.getTypeAtLocation(args[1]));
-      const short = args.length === 2 && (second === 'text' || second === 'optionaltext');
-      const offset = (reverse ? end : start)(short ? undefined : args[1]);
-      const search = host(op, [buffer, value, offset, encoding(args[short ? 1 : 2]),
-        { kind: 'literal', type: 'bool', value: String(reverse) }], 'f64');
-      return method === 'includes' ? { type: 'bool', ir: { kind: 'binary', op: '>=', left: search.ir, right: bits(0) } }
-        : search;
+      return bufferSearch(buffer, method, args, locals, optional);
     }
     if (method === 'toString' && args.length <= 3) {
       return host('buffer.string', [buffer, encoding(args[0]), start(args[1]), end(args[2])], 'text');

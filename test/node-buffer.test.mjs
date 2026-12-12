@@ -1,5 +1,63 @@
+import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { matchesNode } from './support/host.mjs';
+import { dependencies, matchesNode, runRust, success, workspace } from './support/host.mjs';
+
+test('Buffer searches encode unpaired surrogates like Buffer.from', t => {
+  // Use Node's byte search as the oracle. Direct string search for an
+  // unpaired surrogate can abort the Node process on some releases.
+  const space = workspace(t);
+  const calls = [], expected = [];
+  for (const needle of ['\ud800', '\udfff', 'a\ud800b', '\udfff😀']) {
+    for (const encoding of ['utf8', 'utf16le', 'latin1', 'ascii']) {
+      const bytes = Buffer.from(needle, encoding);
+      const input = Buffer.concat([Buffer.alloc(2, 33), bytes, Buffer.alloc(2, 33), bytes]);
+      calls.push(`find('${input.toString('hex')}', ${JSON.stringify(needle)}, '${encoding}')`);
+      expected.push([input.indexOf(bytes), input.lastIndexOf(bytes)].join(','));
+    }
+  }
+  space.write('entry.ts', `
+    function find(hex: string, needle: string, encoding: string): string {
+      const input = Buffer.from(hex, 'hex');
+      return [input.indexOf(needle, encoding), input.lastIndexOf(needle, encoding)].join(',');
+    }
+    export function run(): string { return [${calls.join(',')}].join('/'); }
+  `);
+  success(space.compile());
+  const output = success(runRust(space.read('generated.rs'), dependencies(space), ['run'], space.root));
+  assert.equal(output.trim(), 'run: ' + expected.join('/'));
+});
+
+test('Buffer searches dispatch union needles and optional offsets in evaluation order', async t => {
+  await matchesNode(t, `
+    type Needle = string | number | Buffer | Uint8Array;
+    function find(b: Buffer, needle: Needle, offset?: number | string): string {
+      return [b.indexOf(needle, offset), b.lastIndexOf(needle, offset),
+        b.lastIndexOf(needle, offset, 'hex')].join(',') + String(b.includes(needle, offset));
+    }
+    function fallback(b: Buffer, name?: string): number { return b.indexOf('62', name, 'hex'); }
+    function binary(b: Buffer, pattern: Uint8Array, offset: string | number): number {
+      return b.lastIndexOf(pattern, offset);
+    }
+    class Trace {
+      log = '';
+      b = Buffer.from('abcdabc');
+      receiver(): Buffer { this.log += 'r'; return this.b; }
+      needle(): Needle { this.log += 'n'; return this.b.slice(0, 2); }
+      offset(): number | string { this.log += 'o'; this.b[0] = 120; return 1; }
+      encoding(): string { this.log += 'e'; return 'utf8'; }
+    }
+    export function run(): string {
+      const b = Buffer.from('abab');
+      const trace = new Trace();
+      return [find(b, 'ab'), find(b, '6162', 'hex'), find(b, 97, 1),
+        find(b, b.slice(0, 1), -2), find(b, new Uint8Array([98, 97])),
+        String(trace.receiver().indexOf(trace.needle(), trace.offset(), trace.encoding())),
+        String(trace.receiver().indexOf('62', 'hex', trace.encoding())), trace.log,
+        String(fallback(b)), String(fallback(b, 'utf8')),
+        String(binary(b, new Uint8Array([98]), 'utf8'))].join('/');
+    }
+  `);
+});
 
 test('Buffer searches use byte offsets, overlapping matches and shared views', async t => {
   await matchesNode(t, `

@@ -369,6 +369,10 @@ Class discriminants and calls (the DOM's `nodeType`):
 - An `if` whose condition has no effect and cannot throw (names, literals, `typeof`, `!`,
   `&&`, `||`, strict comparisons) and whose other branch inference proves unreachable lowers
   to the live branch's statements, so the checker sees they always run.
+- When an `if` first reads a named property of a receiver known to be `null` or
+  `undefined`, the compiled condition evaluates the receiver once and throws a
+  `TypeError`. This also applies under `!` and on the left of `&&` and `||`.
+  Optional chains and conditionally evaluated operands keep their short-circuit behavior.
 - A statement that always reads a member of a local or property path (`doc.documentElement`
   in an `if` condition, outside `&&` / `||` / `?:` branches) narrows later reads of it in the
   same block past `null` and `undefined` (reading the member would have thrown), and the

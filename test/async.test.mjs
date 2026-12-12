@@ -1720,6 +1720,153 @@ export async function forwardedReturn(): Promise<string> { return run(3, false);
 `, ['empty', 'unstarted', 'queued', 'suspended', 'forwarded', 'forwardedReturn']);
 });
 
+test('async yield* sends a rejected return to next with the original reason in queue order', async t => {
+  await compare(t, LOG + `
+function feed(log: Log): AsyncIterableIterator<number, string, string | undefined> {
+  return {
+    async next(s = 'initial'): Promise<IteratorResult<number, string>> {
+      log.put('next ' + s);
+      await 0;
+      if (s === 'fail') throw new Error('inside next');
+      return { done: false, value: s.length };
+    },
+    async throw(e: unknown): Promise<IteratorResult<number, string>> {
+      log.put('throw ' + String(e));
+      return { done: true, value: 'caught' };
+    },
+    [Symbol.asyncIterator]() { return this; }
+  };
+}
+async function* delegate(log: Log): AsyncGenerator<number, string, string> {
+  try { return yield* feed(log); }
+  finally { log.put('cleanup'); }
+}
+async function ticks(log: Log): Promise<void> {
+  for (let i = 1; i <= 8; i++) { await 0; log.put('t' + i); }
+}
+async function fail(log: Log, reason: string): Promise<string> {
+  await 0;
+  log.put('reject');
+  throw reason;
+}
+async function run(reason: string): Promise<string> {
+  const log = new Log();
+  const it = delegate(log);
+  await it.next();
+  const clock = ticks(log);
+  const value = fail(log, reason);
+  value.catch(() => { log.put('before'); return ''; });
+  const pending = it.return(value);
+  value.catch(() => { log.put('after'); return ''; });
+  const queued = it.next('later');
+  try {
+    const step = await pending;
+    if (!step.done) log.put('yield ' + step.value);
+    await queued;
+    const end = await it.throw('explicit');
+    if (end.done) log.put('done ' + end.value);
+  } catch (e) { log.put('error ' + String(e)); }
+  await clock;
+  return log.text;
+}
+export async function success(): Promise<string> { return run('resume'); }
+export async function failure(): Promise<string> { return run('fail'); }
+function* source(log: Log): Generator<number, string, number> {
+  const n = yield 1;
+  log.put('received ' + n);
+  return 'sum ' + (n + 2);
+}
+async function* fromSync(log: Log): AsyncGenerator<number, string, number> {
+  return yield* source(log);
+}
+export async function numeric(): Promise<string> {
+  const log = new Log();
+  const it = fromSync(log);
+  await it.next();
+  const clock = ticks(log);
+  const end = await it.return(Promise.reject(40));
+  if (end.done) log.put(end.value);
+  await clock;
+  return log.text;
+}
+class Trouble extends Error {}
+async function* identity(e: Trouble): AsyncGenerator<number, string, Trouble> {
+  const reason = yield 1;
+  return reason === e ? 'same' : 'different';
+}
+async function* outer(e: Trouble): AsyncGenerator<number, string, Trouble> {
+  return yield* identity(e);
+}
+export async function object(): Promise<string> {
+  const e = new Trouble('example');
+  const it = outer(e);
+  await it.next();
+  const end = await it.return(Promise.reject(e));
+  return end.done ? end.value : 'unexpected yield';
+}
+async function* unionSource(): AsyncGenerator<number, string, string | number> {
+  const n = yield 1;
+  return typeof n === 'string' ? n + '!' : String(n + 1);
+}
+async function* unionOuter(): AsyncGenerator<number, string, string | number> {
+  return yield* unionSource();
+}
+export async function mixed(): Promise<string> {
+  const a = unionOuter();
+  const b = unionOuter();
+  await a.next();
+  await b.next();
+  const first = await a.return(Promise.reject(9));
+  const second = await b.return(Promise.reject('ready'));
+  if (first.done && second.done) return first.value + second.value;
+  return 'unexpected';
+}
+async function* nullableSource(): AsyncGenerator<number, string, boolean | null | undefined> {
+  const x = yield 1;
+  return x === null ? 'null' : x === undefined ? 'undefined' : String(x);
+}
+async function* nullableOuter(): AsyncGenerator<number, string, boolean | null | undefined> {
+  return yield* nullableSource();
+}
+export async function nullable(): Promise<string> {
+  const a = nullableOuter();
+  const b = nullableOuter();
+  const c = nullableOuter();
+  await a.next();
+  await b.next();
+  await c.next();
+  const first = await a.return(Promise.reject(false));
+  const second = await b.return(Promise.reject(null));
+  const third = await c.return(Promise.reject(undefined));
+  return String(first.value) + String(second.value) + String(third.value);
+}
+async function* symbols(id: symbol): AsyncGenerator<number, string, symbol> {
+  const x = yield 1;
+  return x === id ? 'same symbol' : 'different';
+}
+async function* delegateSymbol(id: symbol): AsyncGenerator<number, string, symbol> {
+  return yield* symbols(id);
+}
+async function* bigints(): AsyncGenerator<number, string, bigint> {
+  const x = yield 1;
+  return String(x + 1n);
+}
+async function* delegateBigint(): AsyncGenerator<number, string, bigint> {
+  return yield* bigints();
+}
+export async function otherPrimitives(): Promise<string> {
+  const id: symbol = Symbol('test');
+  const a = delegateSymbol(id);
+  const b = delegateBigint();
+  await a.next();
+  await b.next();
+  const first = await a.return(Promise.reject(id));
+  const second = await b.return(Promise.reject(9007199254740993n));
+  return String(first.value) + String(second.value);
+}
+`, ['success', 'failure', 'numeric', 'object', 'mixed', 'nullable', 'otherPrimitives']);
+});
+
 test('async iteration places cleanup jobs correctly when return is absent', async t => {
   await compare(t, LOG + `
 async function ticks(log: Log): Promise<void> {

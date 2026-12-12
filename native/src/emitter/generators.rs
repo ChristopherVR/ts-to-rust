@@ -603,6 +603,76 @@ impl Emitter<'_> {
         invalid(format!("yield* sends {outer} to an iterator sent {inner}"))
     }
 
+    /// V8 sends a rejected return's reason to the yield* delegate's next method.
+    /// The reason has no static type, so project it into the delegate's TNext.
+    fn delegated_reason(sent: Scalar) -> String {
+        let Some(inner) = sent.defined() else {
+            return undefined(sent);
+        };
+        let ty = inner.defined().unwrap_or(inner);
+        let nullable = ty != inner;
+        let some = |value: String| {
+            if nullable {
+                format!("Some(Some({value}))")
+            } else {
+                format!("Some({value})")
+            }
+        };
+        if ty == Scalar::dynamic() {
+            return some("self::__tsr_dyn::reason_value(&__tsr_reason)".to_owned());
+        }
+        if ty == Scalar::error() {
+            return some("__tsr_reason".to_owned());
+        }
+        let mut arms = Vec::new();
+        if nullable {
+            arms.push("Some(self::__tsr_error::Primitive::Null) => Some(None)".to_owned());
+        }
+        for member in ty.union_members().unwrap_or_else(|| vec![ty]) {
+            let wrap = |value: &str| match ty.union_variant(member) {
+                Some(variant) => format!("<{ty}>::{variant}({value})"),
+                None => value.to_owned(),
+            };
+            let (pattern, value) = match member {
+                Scalar::F64 => ("Number(n)", "*n"),
+                Scalar::Bool => ("Boolean(b)", "*b"),
+                Scalar::Text => ("String", "__tsr_reason.message"),
+                _ if member == Scalar::bigint() => (
+                    "BigInt",
+                    "self::__tsr_bigint::from_text(&__tsr_reason.message)",
+                ),
+                _ if member == Scalar::symbol() => {
+                    ("Symbol(id)", "self::__tsr_symbol::Symbol::from_id(*id)")
+                }
+                _ if member.is_class() => {
+                    let mut object = format!(
+                        "__tsr_reason.value.as_deref().and_then(|v| v.downcast_ref::<{member}>()).cloned()"
+                    );
+                    if let Some(variant) = ty.union_variant(member) {
+                        object.push_str(&format!(".map(<{ty}>::{variant})"));
+                    }
+                    if nullable {
+                        object.push_str(".map(Some)");
+                    }
+                    arms.push(format!("None => {object}"));
+                    continue;
+                }
+                _ => continue,
+            };
+            arms.push(format!(
+                "Some(self::__tsr_error::Primitive::{pattern}) => {}",
+                some(wrap(value))
+            ));
+        }
+        if arms.is_empty() {
+            return undefined(sent);
+        }
+        format!(
+            "match __tsr_reason.reason() {{ {}, _ => None }}",
+            arms.join(", ")
+        )
+    }
+
     /// An async iterator over `input`: an async iterator itself, or an async-from-sync
     /// iterator over an array or a sync iterator of values or promises. With `keep`, a sync
     /// iterator's returned and sent types are kept (for `yield*`); otherwise it is erased to
@@ -685,21 +755,15 @@ impl Emitter<'_> {
             "Next({})",
             Self::forwarded(Scalar::unit(), inner_sent, "()")?
         ))?;
-        let next = request(format!(
-            "Next({})",
-            Self::forwarded(sent, inner_sent, "__tsr_sent")?
-        ))?;
+        let forward = Self::forwarded(sent, inner_sent, "__tsr_input")?;
+        let rejected = Self::delegated_reason(inner_sent);
+        let next = request("Next(__tsr_sent)".to_owned())?;
         let throw = request("Throw(__tsr_thrown)".to_owned())?;
         // The inner result's returned value is not awaited again (ecma262 #2819, as in V8).
         let (returned, argument, done, leave) = self.delegated_return(returns, inner_returns);
         let close = request(format!("Return({argument})"))?;
-        let sent_pattern = if inner_sent == Scalar::unit() || sent == Scalar::unit() {
-            "_"
-        } else {
-            "__tsr_sent"
-        };
         let text = format!(
-            "{{ let __tsr_inner = {inner}; let mut __tsr_step = {first}; loop {{ match __tsr_step {{ {GEN}::Step::Done(__tsr_done) => break __tsr_done, {GEN}::Step::Yield(__tsr_value) => {{ __tsr_step = match {CO}.delegate(__tsr_value).await {{ {GEN}::Resume::Next({sent_pattern}) => {next}, {GEN}::Resume::Throw(__tsr_thrown) => {throw}, {GEN}::Resume::Return({returned}) => {{ match {close} {{ {GEN}::Step::Done({done}) => {{ {leave} }} __tsr_left => __tsr_left }} }} }}; }} }} }} }}"
+            "{{ let __tsr_inner = {inner}; let mut __tsr_step = {first}; loop {{ match __tsr_step {{ {GEN}::Step::Done(__tsr_done) => break __tsr_done, {GEN}::Step::Yield(__tsr_value) => {{ __tsr_step = match {CO}.delegate(__tsr_value, |__tsr_input| {forward}, |__tsr_reason| {rejected}).await {{ {GEN}::Resume::Next(__tsr_sent) => {next}, {GEN}::Resume::Throw(__tsr_thrown) => {throw}, {GEN}::Resume::Return({returned}) => {{ match {close} {{ {GEN}::Step::Done({done}) => {{ {leave} }} __tsr_left => __tsr_left }} }} }}; }} }} }} }}"
         );
         Ok((inner_returns, text))
     }

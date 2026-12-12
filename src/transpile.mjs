@@ -9526,7 +9526,15 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     // A value that is always `undefined` or always `null` (nothing is stored).
     if (value.type === 'unit' || value.type === 'nullunit' || value.type === 'undefined' && value.ir === null) {
       const word = value.type === 'nullunit' || value.null ? 'null' : 'undefined';
-      return { kind: 'textliteral', units: Array.from(word, char => char.charCodeAt(0)) };
+      const literal = { kind: 'textliteral', units: Array.from(word, char => char.charCodeAt(0)) };
+      // A plain field read can disappear, but its receiver may be a call.
+      let base = value.ir;
+      while (base?.kind === 'field' || base?.kind === 'unwrap') {
+        base = base.kind === 'field' ? base.input : base.value;
+      }
+      if (!base || ['literal', 'variable', 'undefined'].includes(base.kind)) return literal;
+      const name = '__tsr_empty' + chainCount++;
+      return { kind: 'bind', name, value: literal, effects: [value.ir], then: { kind: 'variable', name } };
     }
     // A class instance: ToPrimitive with hint "string", or "default" as an operand of `+`.
     const hint = ts.isBinaryExpression(node.parent) && [K.PlusToken, K.PlusEqualsToken].includes(node.parent.operatorToken.kind)

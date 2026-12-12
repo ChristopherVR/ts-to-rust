@@ -4651,6 +4651,24 @@ export function inferTypes(model, { seeds, imported, recordClasses = new Map(), 
   }
   // Follow only the first evaluation of a statement. An absent global
   // throws before computed keys, arguments or fallback expressions run.
+  // If the first property lookup in a condition necessarily throws,
+  // neither branch contributes values. Only follow unconditional operands.
+  const failedConditions = new Map();
+  function failedLookup(statement, context) {
+    let test = strip(statement.expression);
+    while (ts.isBinaryExpression(test) && [K.AmpersandAmpersandToken, K.BarBarToken].includes(test.operatorToken.kind)
+        || ts.isPrefixUnaryExpression(test) && test.operator === K.ExclamationToken) {
+      test = strip(ts.isBinaryExpression(test) ? test.left : test.operand);
+    }
+    if (!ts.isPropertyAccessExpression(test) || ts.isOptionalChain(test)) return;
+    const receiver = typeOf(test.expression, context);
+    if (!receiver.length || !receiver.every(isEmpty)) return;
+    const branches = [statement.thenStatement, statement.elseStatement].filter(Boolean);
+    if (!branches.every(branch => droppable(branch, branches))) return;
+    for (const branch of branches) markDead(branch, sfx(statement, context));
+    failedConditions.set(nodeId(statement) + sfx(statement, context), test);
+    return true;
+  }
   const referenceErrors = new WeakMap();
   function firstUnbound(statement) {
     let expr;
@@ -4818,7 +4836,7 @@ export function inferTypes(model, { seeds, imported, recordClasses = new Map(), 
         return;
       }
       case K.IfStatement: {
-        if (isBuiltinDefault(statement)) return;
+        if (isBuiltinDefault(statement) || failedLookup(statement, context)) return;
         const tag = context.spec?.count === undefined ? undefined : primitiveTagTest(statement.expression, context);
         if (tag !== undefined) tagTests.set(nodeId(statement.expression) + sfx(statement, context), tag);
         else typeOf(statement.expression, context);
@@ -5021,6 +5039,7 @@ export function inferTypes(model, { seeds, imported, recordClasses = new Map(), 
     nanOperands.clear();
     alwaysTaken.clear();
     nothingReads.clear();
+    failedConditions.clear();
     nullishOrs.clear();
     storedElements.clear();
     copyLoops.clear();
@@ -6215,6 +6234,7 @@ export function inferTypes(model, { seeds, imported, recordClasses = new Map(), 
     },
     isDead: (node, s = '') => deadCode.has(nodeId(node) + s),
     referenceError: node => referenceErrors.get(node),
+    failedCondition: (node, s) => failedConditions.get(nodeId(node) + s),
     missingHostGlobal,
     isAbsentBuiltin: node => absentReads.has(nodeId(node)),
     assertsIndex: (node, s = '') => assertedIndexes.has(nodeId(node) + s),

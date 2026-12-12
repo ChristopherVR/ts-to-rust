@@ -680,7 +680,11 @@ impl Emitter<'_> {
         for name in used {
             let local = scope.get(name).expect("a captured local");
             let emitted = scope.emitted(name).expect("a captured local").to_owned();
-            if self.caught.borrow().contains(&emitted) {
+            // A catch in another function can have the same emitted name.
+            // Only catch placeholders and error parameters carry a reason here.
+            if (local.ty == Scalar::Void || local.ty == Scalar::error())
+                && self.caught.borrow().contains(&emitted)
+            {
                 prelude.push(format!("let {emitted} = {emitted}.clone();"));
                 continue;
             }

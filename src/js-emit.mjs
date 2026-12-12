@@ -2357,6 +2357,22 @@ ${fields.map(field => `  ${field.key}: ${field.type} = undefined;\n`).join('')}}
         for (const value of values) visit(value);
         return;
       }
+      const failed = ts.isIfStatement(node) && types.failedCondition(node, env.s);
+      if (failed) {
+        for (const global of ['String', 'TypeError']) {
+          const symbol = checker.resolveName(global, node, ts.SymbolFlags.Value, false);
+          if (symbol?.valueDeclaration?.getSourceFile() === source) {
+            jsFail(node, global + ' is shadowed where a nullish lookup throws');
+          }
+        }
+        const receiver = failed.expression;
+        edits.push({ pos: node.getStart(source), end: receiver.getStart(source),
+          text: 'throw new TypeError("Cannot read properties of " + String(' });
+        visit(receiver);
+        edits.push({ pos: receiver.end, end: node.end, after: true,
+          text: ') + ' + JSON.stringify(" (reading '" + failed.name.text + "')") + ');' });
+        return;
+      }
       // An `if` with a condition free of effects whose other branch inference proves
       // unreachable is the live branch (so the checker sees that it always runs): its
       // statements in place, when they declare nothing block-scoped.

@@ -39,8 +39,7 @@ pub mod __tsr_agen {
     /// What passes between an async generator object and its suspended body.
     struct Channel<T, R, N> {
         yielded: Option<T>,
-        resume: Option<Resume<N, R>>,
-        delegated: bool,
+        resume: Option<Result<Resume<N, R>, Error>>,
         forwarded: bool,
     }
 
@@ -54,40 +53,49 @@ pub mod __tsr_agen {
 
         /// `yield value` (of a value already awaited): suspends the body, and resolves to how
         /// it is resumed.
-        pub fn suspend(&self, value: T) -> Suspend<T, R, N> {
+        fn yield_value(&self, value: T) -> Suspend<T, R, N> {
             Suspend {
                 channel: self.0.clone(),
                 value: Some(value),
-                delegated: false,
             }
         }
 
-        pub fn delegate(&self, value: T) -> Suspend<T, R, N> {
-            Suspend {
-                delegated: true,
-                ..self.suspend(value)
+        pub async fn suspend(&self, value: T) -> Resume<N, R> {
+            self.yield_value(value).await.unwrap_or_else(Resume::Throw)
+        }
+
+        /// V8 resumes a yield* delegate via next(reason) when a return promise
+        /// rejects. Only an explicit throw request calls the delegate's throw.
+        pub async fn delegate<I>(
+            &self,
+            value: T,
+            sent: fn(N) -> I,
+            rejected: fn(Error) -> I,
+        ) -> Resume<I, R> {
+            match self.yield_value(value).await {
+                Ok(Resume::Next(input)) => Resume::Next(sent(input)),
+                Ok(Resume::Return(result)) => Resume::Return(result),
+                Ok(Resume::Throw(error)) => Resume::Throw(error),
+                Err(error) => Resume::Next(rejected(error)),
             }
         }
     }
 
     /// The future of one `yield`: pending once (holding the yielded value), then resumed.
-    pub struct Suspend<T, R, N> {
+    struct Suspend<T, R, N> {
         channel: Arc<Mutex<Channel<T, R, N>>>,
         value: Option<T>,
-        delegated: bool,
     }
 
     impl<T, R, N> Unpin for Suspend<T, R, N> {}
 
     impl<T, R, N> Future for Suspend<T, R, N> {
-        type Output = Resume<N, R>;
+        type Output = Result<Resume<N, R>, Error>;
 
-        fn poll(mut self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<Resume<N, R>> {
+        fn poll(mut self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<Self::Output> {
             match self.value.take() {
                 Some(value) => {
-                    let mut channel = lock(&self.channel);
-                    channel.yielded = Some(value);
-                    channel.delegated = self.delegated;
+                    lock(&self.channel).yielded = Some(value);
                     Poll::Pending
                 }
                 None => Poll::Ready(
@@ -225,7 +233,6 @@ pub mod __tsr_agen {
             let channel = Arc::new(Mutex::new(Channel {
                 yielded: None,
                 resume: None,
-                delegated: false,
                 forwarded: false,
             }));
             let body: Body<R> = Box::pin(start(Co(channel.clone())));
@@ -516,8 +523,8 @@ pub mod __tsr_agen {
             self.poll_body();
         }
 
-        /// AsyncGeneratorUnwrapYieldResumption awaits a return before resuming
-        /// the suspended yield, turning a rejected return into a throw at that yield.
+        /// Keep return rejections distinct from explicit throw requests until
+        /// the suspension point decides how to resume.
         fn resume_yield(&self, completion: Resume<N, AwaitReturn<R>>) -> bool {
             let how = match completion {
                 Resume::Next(sent) => Resume::Next(sent),
@@ -525,22 +532,14 @@ pub mod __tsr_agen {
                 Resume::Return(subscribe) => {
                     if let Some(this) = self.this.upgrade() {
                         subscribe(Box::new(move |result| {
-                            let mut channel = lock(&this.channel);
-                            channel.resume = Some(match result {
-                                Ok(value) => Resume::Return(value),
-                                // V8 resumes yield* via next(reason) on rejection.
-                                // A delegate with no sent value discards the reason.
-                                Err(_) if channel.delegated => Resume::Next(N::default()),
-                                Err(error) => Resume::Throw(error),
-                            });
-                            drop(channel);
+                            lock(&this.channel).resume = Some(result.map(Resume::Return));
                             this.poll_body();
                         }));
                     }
                     return false;
                 }
             };
-            lock(&self.channel).resume = Some(how);
+            lock(&self.channel).resume = Some(Ok(how));
             true
         }
 

@@ -120,6 +120,7 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 
 // src/package-resolution.mjs
 import { existsSync, readFileSync, realpathSync, statSync as statSync2 } from "node:fs";
+import { isBuiltin } from "node:module";
 import { dirname as dirname2, extname, isAbsolute, join as join2, relative, resolve as resolve2, sep } from "node:path";
 var packageName = /^(?:@[a-z0-9_.-]+\/)?[a-z0-9_][a-z0-9_.-]*$/u;
 var safeConditions = /^(?:[a-zA-Z0-9_-]+)$/u;
@@ -293,9 +294,12 @@ function allowlistedPackages(program, project, allowPackages) {
   function claim(specifier, target, fail3) {
     const spec = splitPackage(specifier.text);
     if (!spec || !allowed.has(spec.name)) return void 0;
+    return claimExport(spec, specifier.getSourceFile().fileName, specifier, target, fail3);
+  }
+  function claimExport(spec, from, specifier, target, fail3) {
     const source = specifier.getSourceFile();
     const { conditions, commonjs } = resolutionProfile("package exports", source, specifier, fail3);
-    const manifest = locateManifest(realpathSync.native(source.fileName), root2, spec.name, fail3);
+    const manifest = locateManifest(realpathSync.native(from), root2, spec.name, fail3);
     const { folder, data } = descriptor(manifest, commonjs, fail3);
     if (data.name !== spec.name) fail3("package metadata name does not match the allowlist: " + spec.name);
     proveExactTarget(folder, selectExport(data.exports, spec.key, conditions, fail3), target, commonjs, fail3);
@@ -317,6 +321,14 @@ function allowlistedPackages(program, project, allowPackages) {
         const map = data.imports;
         if (!map || typeof map !== "object" || Array.isArray(map)) fail3("package imports requires a declared subpath map");
         const runtime = selectSubpath(map, specifier.text, conditions, fail3, true);
+        if (typeof runtime === "string" && !runtime.startsWith("./")) {
+          const spec = splitPackage(runtime);
+          if (!spec || !/^[A-Za-z0-9_@.\/-]+$/u.test(runtime) || isBuiltin(runtime) || spec.name === data.name) {
+            fail3("package imports requires an external dependency or a relative source target");
+          }
+          if (!allowed.has(spec.name)) fail3("private import requires --allow-package " + spec.name);
+          return claimExport(spec, manifest, specifier, target, fail3);
+        }
         proveExactTarget(folder, runtime, target, commonjs, fail3);
         if (packageScope) packageFiles.set(target, packageScope);
         return;
@@ -5371,6 +5383,81 @@ function createHost(ctx) {
     bits(0),
     { kind: "nonfinite", value: "infinity" }
   ], "text").ir;
+  let searchCount = 0;
+  function bufferSearch(buffer, method, args, locals, optional) {
+    const arg = strip3(args[0]);
+    const needle = ctx.readShared(ctx.expression(arg, locals), arg);
+    const members = ctx.unionOf(needle.type);
+    const reverse = method === "lastIndexOf";
+    const defaultOffset = reverse ? { kind: "nonfinite", value: "infinity" } : bits(0);
+    const defaultEncoding = textLiteral("utf8");
+    const second = args[1] && ctx.valueType(checker.getTypeAtLocation(args[1]));
+    const unionOffset = second === "union<f64;text>" || second === "optional<union<f64;text>>";
+    const short = second === "text" || second === "optionaltext";
+    const bindings = [];
+    const bind = (value) => {
+      const name = "__tsr_search" + searchCount++;
+      bindings.push({ kind: "bind", name, value });
+      return { kind: "variable", name };
+    };
+    const dispatch = members || unionOffset || short && args[2];
+    const receiver = dispatch ? bind(buffer) : buffer;
+    const input = dispatch ? bind(needle.ir) : needle.ir;
+    let offset, encoding;
+    if (unionOffset) {
+      const value = ctx.expression(strip3(args[1]), locals);
+      const held = bind(value.type === "union<f64;text>" ? value.ir : {
+        kind: "bytefallback",
+        left: value.ir,
+        right: { kind: "union", op: "wrap", type: "union<f64;text>", value: defaultOffset }
+      });
+      const test = { kind: "union", op: "is", value: held, type: "text" };
+      offset = { kind: "conditional", test, yes: defaultOffset, no: { kind: "union", op: "get", value: held, type: "f64" } };
+      encoding = {
+        kind: "conditional",
+        test,
+        yes: { kind: "union", op: "get", value: held, type: "text" },
+        no: args[2] ? bind(optional(args[2], "text", defaultEncoding)) : defaultEncoding
+      };
+    } else if (short) {
+      offset = defaultOffset;
+      if (!args[2]) encoding = optional(args[1], "text", defaultEncoding);
+      else {
+        const name = bind(ctx.expression(strip3(args[1]), locals).ir);
+        const fallback = bind(optional(args[2], "text", defaultEncoding));
+        encoding = second === "optionaltext" ? { kind: "bytefallback", left: name, right: fallback } : name;
+      }
+    } else {
+      offset = optional(args[1], "f64", defaultOffset);
+      encoding = optional(args[2], "text", defaultEncoding);
+    }
+    const search = (type) => {
+      let value = members ? { kind: "union", op: "get", value: input, type } : input;
+      let op;
+      if (type === "text") op = "buffer.searchText";
+      else if (type === "f64") op = "buffer.searchByte";
+      else if (type === "host<buffer>") op = "buffer.searchBuffer";
+      else if (["typed<u8>", "bytes"].includes(type) && !isArrayBuffer(checker.getTypeAtLocation(arg))) {
+        op = "buffer.searchBuffer";
+        value = host("buffer.fromBytes", [{ kind: "typednew", type: "typed<u8>", source: value }], "host<buffer>").ir;
+      } else fail3(arg, "Buffer search needs a string, number, Buffer or Uint8Array");
+      return host(op, [
+        receiver,
+        value,
+        offset,
+        encoding,
+        { kind: "literal", type: "bool", value: String(reverse) }
+      ], "f64").ir;
+    };
+    const result = members ? members.slice(0, -1).reduceRight((no, type) => ({
+      kind: "conditional",
+      test: { kind: "union", op: "is", value: input, type },
+      yes: search(type),
+      no
+    }), search(members.at(-1))) : search(needle.type);
+    const ir = bindings.reduceRight((then, binding) => ({ ...binding, then }), result);
+    return method === "includes" ? { type: "bool", ir: { kind: "binary", op: ">=", left: ir, right: bits(0) } } : { type: "f64", ir };
+  }
   function bufferExpression(node, locals) {
     const type = "host<buffer>";
     if (typescript_default.isElementAccessExpression(node) && !node.questionDotToken && interfaceAt(node.expression) === "Buffer") {
@@ -5454,28 +5541,7 @@ function createHost(ctx) {
     const start = (arg) => optional(arg, "f64", bits(0));
     const end = (arg) => optional(arg, "f64", { kind: "nonfinite", value: "infinity" });
     if (["indexOf", "lastIndexOf", "includes"].includes(method) && args.length >= 1 && args.length <= 3) {
-      const arg = strip3(args[0]);
-      const needle = ctx.readShared(ctx.expression(arg, locals), arg);
-      let op, value = needle.ir;
-      if (needle.type === "text") op = "buffer.searchText";
-      else if (needle.type === "f64") op = "buffer.searchByte";
-      else if (needle.type === type) op = "buffer.searchBuffer";
-      else if (["typed<u8>", "bytes"].includes(needle.type) && !isArrayBuffer(checker.getTypeAtLocation(arg))) {
-        op = "buffer.searchBuffer";
-        value = host("buffer.fromBytes", [{ kind: "typednew", type: "typed<u8>", source: value }], type).ir;
-      } else fail3(arg, "Buffer search needs a string, number, Buffer or Uint8Array");
-      const reverse = method === "lastIndexOf";
-      const second = args[1] && ctx.valueType(checker.getTypeAtLocation(args[1]));
-      const short = args.length === 2 && (second === "text" || second === "optionaltext");
-      const offset = (reverse ? end : start)(short ? void 0 : args[1]);
-      const search = host(op, [
-        buffer,
-        value,
-        offset,
-        encoding(args[short ? 1 : 2]),
-        { kind: "literal", type: "bool", value: String(reverse) }
-      ], "f64");
-      return method === "includes" ? { type: "bool", ir: { kind: "binary", op: ">=", left: search.ir, right: bits(0) } } : search;
+      return bufferSearch(buffer, method, args, locals, optional);
     }
     if (method === "toString" && args.length <= 3) {
       return host("buffer.string", [buffer, encoding(args[0]), start(args[1]), end(args[2])], "text");
@@ -9576,6 +9642,21 @@ function inferTypes(model, { seeds, imported, recordClasses = /* @__PURE__ */ ne
     const declarations2 = checker.getSymbolAtLocation(node)?.declarations;
     return declarations2?.length && declarations2.every((decl) => /(^|[\\/])lib\.dom\.d\.ts$/u.test(decl.getSourceFile().fileName));
   }
+  const failedConditions = /* @__PURE__ */ new Map();
+  function failedLookup(statement, context) {
+    let test = strip2(statement.expression);
+    while (typescript_default.isBinaryExpression(test) && [K4.AmpersandAmpersandToken, K4.BarBarToken].includes(test.operatorToken.kind) || typescript_default.isPrefixUnaryExpression(test) && test.operator === K4.ExclamationToken) {
+      test = strip2(typescript_default.isBinaryExpression(test) ? test.left : test.operand);
+    }
+    if (!typescript_default.isPropertyAccessExpression(test) || typescript_default.isOptionalChain(test)) return;
+    const receiver = typeOf(test.expression, context);
+    if (!receiver.length || !receiver.every(isEmpty)) return;
+    const branches = [statement.thenStatement, statement.elseStatement].filter(Boolean);
+    if (!branches.every((branch) => droppable(branch, branches))) return;
+    for (const branch of branches) markDead(branch, sfx(statement, context));
+    failedConditions.set(nodeId(statement) + sfx(statement, context), test);
+    return true;
+  }
   const referenceErrors = /* @__PURE__ */ new WeakMap();
   function firstUnbound(statement) {
     let expr;
@@ -9725,7 +9806,7 @@ function inferTypes(model, { seeds, imported, recordClasses = /* @__PURE__ */ ne
         return;
       }
       case K4.IfStatement: {
-        if (isBuiltinDefault(statement)) return;
+        if (isBuiltinDefault(statement) || failedLookup(statement, context)) return;
         const tag = context.spec?.count === void 0 ? void 0 : primitiveTagTest(statement.expression, context);
         if (tag !== void 0) tagTests.set(nodeId(statement.expression) + sfx(statement, context), tag);
         else typeOf(statement.expression, context);
@@ -9926,6 +10007,7 @@ function inferTypes(model, { seeds, imported, recordClasses = /* @__PURE__ */ ne
     nanOperands.clear();
     alwaysTaken.clear();
     nothingReads.clear();
+    failedConditions.clear();
     nullishOrs.clear();
     storedElements.clear();
     copyLoops.clear();
@@ -11011,6 +11093,7 @@ function inferTypes(model, { seeds, imported, recordClasses = /* @__PURE__ */ ne
     },
     isDead: (node, s = "") => deadCode.has(nodeId(node) + s),
     referenceError: (node) => referenceErrors.get(node),
+    failedCondition: (node, s) => failedConditions.get(nodeId(node) + s),
     missingHostGlobal,
     isAbsentBuiltin: (node) => absentReads.has(nodeId(node)),
     assertsIndex: (node, s = "") => assertedIndexes.has(nodeId(node) + s),
@@ -13359,6 +13442,29 @@ ${fields.map((field) => `  ${field.key}: ${field.type} = undefined;
         for (const value of values) visit(value);
         return;
       }
+      const failed = typescript_default.isIfStatement(node) && types.failedCondition(node, env.s);
+      if (failed) {
+        for (const global of ["String", "TypeError"]) {
+          const symbol = checker.resolveName(global, node, typescript_default.SymbolFlags.Value, false);
+          if (symbol?.valueDeclaration?.getSourceFile() === source) {
+            jsFail(node, global + " is shadowed where a nullish lookup throws");
+          }
+        }
+        const receiver = failed.expression;
+        edits.push({
+          pos: node.getStart(source),
+          end: receiver.getStart(source),
+          text: 'throw new TypeError("Cannot read properties of " + String('
+        });
+        visit(receiver);
+        edits.push({
+          pos: receiver.end,
+          end: node.end,
+          after: true,
+          text: ") + " + JSON.stringify(" (reading '" + failed.name.text + "')") + ");"
+        });
+        return;
+      }
       if (typescript_default.isIfStatement(node) && node.elseStatement && typescript_default.isBlock(node.parent) && effectFree(node.expression) && types.isDead(node.thenStatement, env.s) !== types.isDead(node.elseStatement, env.s)) {
         const live = types.isDead(node.thenStatement, env.s) ? node.elseStatement : node.thenStatement;
         const statements = typescript_default.isBlock(live) ? live.statements : [live];
@@ -14442,7 +14548,7 @@ function packageHost(options, lowered) {
 
 // src/modules.mjs
 import { realpathSync as realpathSync3 } from "node:fs";
-import { isBuiltin } from "node:module";
+import { isBuiltin as isBuiltin2 } from "node:module";
 import { dirname as dirname8, isAbsolute as isAbsolute2, resolve as resolve7 } from "node:path";
 import { pathToFileURL as pathToFileURL3 } from "node:url";
 var K6 = typescript_default.SyntaxKind;
@@ -14501,7 +14607,7 @@ function linkConstantImports(program, host, fail3) {
           if (typeof specifier !== "string") fail3(node, "import.meta.resolve needs one constant string");
           let url;
           try {
-            if (isBuiltin(specifier)) url = import.meta.resolve(specifier);
+            if (isBuiltin2(specifier)) url = import.meta.resolve(specifier);
             else if (/^\.{1,2}(?:\/|$)/u.test(specifier)) {
               url = import.meta.resolve(new URL(specifier, pathToFileURL3(file.fileName)).href);
             } else if (/^[a-z][a-z0-9+.\-]*:/iu.test(specifier)) url = import.meta.resolve(specifier);
@@ -15011,7 +15117,7 @@ import { builtinModules as builtinModules2, createRequire as createRequire3 } fr
 import { dirname as dirname9, extname as extname3, join as join4, relative as relative4, resolve as resolve8, sep as sep3 } from "node:path";
 var packageName3 = /^(?:@[a-z0-9_.-]+\/)?[a-z0-9_][a-z0-9_.-]*$/u;
 var builtins = new Set(builtinModules2);
-var isBuiltin2 = (specifier) => specifier.startsWith("node:") || builtins.has(specifier);
+var isBuiltin3 = (specifier) => specifier.startsWith("node:") || builtins.has(specifier);
 var builtinName = (specifier) => specifier.replace(/^node:/u, "").split("/")[0];
 var importConditions = /* @__PURE__ */ new Set(["import", "node"]);
 var K7 = typescript_default.SyntaxKind;
@@ -15103,7 +15209,7 @@ var InteropBundle = class {
         return;
       }
       let entry;
-      if (isBuiltin2(specifier)) {
+      if (isBuiltin3(specifier)) {
         entry = { specifier, builtin: builtinName(specifier), names: [...names] };
       } else {
         let target;
@@ -30972,7 +31078,14 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     }
     if (value.type === "unit" || value.type === "nullunit" || value.type === "undefined" && value.ir === null) {
       const word = value.type === "nullunit" || value.null ? "null" : "undefined";
-      return { kind: "textliteral", units: Array.from(word, (char) => char.charCodeAt(0)) };
+      const literal = { kind: "textliteral", units: Array.from(word, (char) => char.charCodeAt(0)) };
+      let base = value.ir;
+      while (base?.kind === "field" || base?.kind === "unwrap") {
+        base = base.kind === "field" ? base.input : base.value;
+      }
+      if (!base || ["literal", "variable", "undefined"].includes(base.kind)) return literal;
+      const name = "__tsr_empty" + chainCount++;
+      return { kind: "bind", name, value: literal, effects: [value.ir], then: { kind: "variable", name } };
     }
     const hint = typescript_default.isBinaryExpression(node.parent) && [K16.PlusToken, K16.PlusEqualsToken].includes(node.parent.operatorToken.kind) ? "default" : "string";
     const primitive = objectPrimitive(value, node, hint);

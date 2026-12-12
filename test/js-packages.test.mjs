@@ -3414,6 +3414,28 @@ test('CommonJS export arrays skip invalid targets but never retry missing files'
   }
 });
 
+test('nullish property conditions evaluate the receiver and throw before either branch', async t => {
+  await matchesNode(t, [{ headers: {
+    'package.json': JSON.stringify({ name: 'headers', main: 'index.js', types: 'index.d.ts' }),
+    'index.d.ts': 'export function run(): string;',
+    'index.js': `
+      function Reader() { this.header = null; this.count = 0; }
+      Reader.prototype.next = function() { this.count++; return this.header; };
+      Reader.prototype.read = function() {
+        if (this.next().extra && this.next().other) {
+          return this.header.extra.length;
+        } else { return 0; }
+      };
+      exports.run = function() {
+        var reader = new Reader();
+        try { reader.read(); }
+        catch (e) { return e.name + ":" + e.message + "/" + reader.count; }
+        return "miss";
+      };`,
+  } }], "import { run } from 'headers'; export function main(): string { return run(); }",
+  ['--compile-package', 'headers']);
+});
+
 test('mixed reader searches distinguish text, byte offsets and ordinary array elements', async t => {
   await matchesNode(t, [{ searches: {
     'package.json': JSON.stringify({ name: 'searches', main: 'index.js', types: 'index.d.ts' }),
