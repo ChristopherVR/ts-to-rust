@@ -920,6 +920,18 @@ export function buildModel(program, pkg, { errors } = {}) {
   })).values()];
   const model = { methodInitializers, program, checker, pkg, modules, classes, functions, variables, resolve, valueAt, classOfIdentifier, findMember,
     environment };
+  model.requiredInstanceClass = node => {
+    if (!ts.isBinaryExpression(node) || node.operatorToken.kind !== ts.SyntaxKind.InstanceOfKeyword) return;
+    const call = strip(node.right);
+    const specifier = requireOf(call);
+    if (specifier === undefined || checker.getSymbolAtLocation(call.expression)?.valueDeclaration) return;
+    const file = fileOf.get(node.getSourceFile());
+    const target = modules.get(pkg.modules.get(file)?.requires.get(specifier));
+    const exported = target?.exports.get('default');
+    if (!exported?.derived) return;
+    const info = classes.get(exported.symbol ?? resolve(checker.getSymbolAtLocation(exported.value)));
+    if (info?.module === target) return info;
+  };
   model.inBounds = boundsProver(model);
   // A load-time call of a top-level function declaration (see heap.callFunction).
   model.evaluateCall = (fn, args) => heap.callFunction(fileOf.get(fn.getSourceFile()), fn.name.text, args);
@@ -965,8 +977,88 @@ export function buildModel(program, pkg, { errors } = {}) {
     const name = prop && 'value' in prop && heap.globalName(prop.value);
     if (name) return { name, target };
   };
+  specializeRecordImports(model, callableImports);
   model.isBuiltin = object => heap.isBuiltin(object);
   return model;
+}
+
+// A private record constructor can have a different payload type in each
+// consumer. Only specialize when every import is used solely to allocate
+// records. An escaping binding or instanceof test needs one shared class.
+function specializeRecordImports({ classes, modules, checker, pkg }, callableImports) {
+  const groups = new Map();
+  const direct = new Set();
+  for (const module of modules.values()) for (const ns of module.namespaces.values()) {
+    const info = classes.get(callableImports.get(ns.symbol));
+    if (!info || info.module.file !== ns.target || ns.target === pkg.entry || !isRecordConstructor(info)) continue;
+    if (!groups.has(ns.target)) groups.set(ns.target, { info, imports: [] });
+    groups.get(ns.target).imports.push({ module, ns });
+    direct.add(strip(ns.declaration.initializer));
+  }
+  for (const [file, group] of groups) if (group.imports.length < 2) groups.delete(file);
+  for (const module of modules.values()) {
+    if (!groups.size) return;
+    const aliases = new Set([...module.namespaces.values()].filter(ns => groups.has(ns.target)).map(ns => ns.name));
+    const requires = pkg.modules.get(module.file).requires;
+    function visit(node) {
+      if (ts.isCallExpression(node) && !direct.has(node)) {
+        const specifier = requireOf(node);
+        if (specifier !== undefined) groups.delete(requires.get(specifier));
+      }
+      if (ts.isIdentifier(node) && aliases.has(node.text)) {
+        const parent = node.parent;
+        const symbol = ts.isShorthandPropertyAssignment(parent)
+          ? checker.getShorthandAssignmentValueSymbol(parent) : checker.getSymbolAtLocation(node);
+        const ns = module.namespaces.get(symbol);
+        if (ns && node !== ns.declaration.name &&
+            !(ts.isNewExpression(parent) && parent.expression === node && !parent.arguments?.length)) {
+          groups.delete(ns.target);
+        }
+      }
+      ts.forEachChild(node, visit);
+    }
+    visit(module.source);
+  }
+  for (const { info, imports } of groups.values()) {
+    info.recordOrigin = info.symbol;
+    let index = 1;
+    for (const { module, ns } of imports.slice(1)) {
+      let name;
+      do { name = info.name + 'Record' + ++index; }
+      while (info.module.source.identifiers.has(name) || info.module.exports.has(name));
+      const symbol = { name };
+      const copy = { ...info, name, symbol, order: classes.size };
+      classes.set(symbol, copy);
+      info.module.declarations.push({ kind: 'class', info: copy, node: info.decl });
+      callableImports.set(ns.symbol, symbol);
+      module.named.get(ns.symbol).imported = name;
+    }
+  }
+}
+
+function isRecordConstructor({ decl, module, base, members, statics, failures }) {
+  if (base || members.size || statics.size || failures?.length || !ts.isFunctionDeclaration(decl)
+      || decl.parameters.length || !decl.body || module.exports.size !== 1) return false;
+  for (const statement of module.source.statements) {
+    if (statement === decl) continue;
+    if (!ts.isExpressionStatement(statement)) return false;
+    const expr = statement.expression;
+    if (ts.isStringLiteral(expr)) continue;
+    if (!ts.isBinaryExpression(expr) || expr.operatorToken.kind !== ts.SyntaxKind.EqualsToken
+        || !isModuleExports(expr.left) || !ts.isIdentifier(expr.right) || expr.right.text !== decl.name.text) return false;
+  }
+  let nullable = false;
+  for (const statement of decl.body.statements) {
+    if (!ts.isExpressionStatement(statement)) return false;
+    const expr = statement.expression;
+    if (!ts.isBinaryExpression(expr) || expr.operatorToken.kind !== ts.SyntaxKind.EqualsToken
+        || !ts.isPropertyAccessExpression(expr.left) || expr.left.expression.kind !== ts.SyntaxKind.ThisKeyword
+        || expr.left.name.text === '__proto__') return false;
+    if (expr.right.kind === ts.SyntaxKind.NullKeyword) nullable = true;
+    else if (!ts.isNumericLiteral(expr.right) && !ts.isStringLiteral(expr.right)
+        && expr.right.kind !== ts.SyntaxKind.TrueKeyword && expr.right.kind !== ts.SyntaxKind.FalseKeyword) return false;
+  }
+  return nullable;
 }
 
 // A computed read of require('./handlers') sees the final CommonJS

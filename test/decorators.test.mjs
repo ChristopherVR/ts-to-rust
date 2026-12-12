@@ -732,6 +732,71 @@ export function run(): string {
 }` });
 });
 
+test('local static blocks and dependent fields initialize in source order on every call', t => {
+  matchesNode(t, { 'entry.ts': `let trace = '';
+function seed(n: number): number { trace += 'i'; return n; }
+function create(start: number) {
+  class Counter {
+    static { trace += 'a'; }
+    static n = seed(start);
+    static { const delta = 2; this.n += delta; trace += 'b'; }
+    static twice = Counter.n * 2;
+    static saved = this.twice + this.n;
+    static next(): number { return ++Counter.n; }
+    static { const delta = start; Counter.saved += this.next() + delta; trace += 'c'; }
+    read(): string { return Counter.n + '/' + Counter.saved; }
+  }
+  const item = new Counter();
+  return { read: () => item.read(), next: () => Counter.next() };
+}
+function anonymous(start: number): number {
+  const Cell = class {
+    static n = start;
+    static value = this.n;
+    static { this.value += this.n; }
+  };
+  return Cell.value;
+}
+function named(start: number): number {
+  const Cell = class Inner {
+    static n = start;
+    static next(): number { return ++Inner.n; }
+    static later(): number { return ++Cell.n; }
+    static { this.next(); }
+  };
+  return Cell.later();
+}
+function onlyBlock(): void {
+  class Setup {
+    static append(): void { trace += '!'; }
+    static { this.append(); }
+  }
+}
+export function run(): string {
+  const one = create(2);
+  onlyBlock();
+  const two = create(9);
+  return [one.read(), two.read(), String(one.next()), two.read(), one.read(), trace, String(anonymous(4)), String(named(8))].join('|');
+}` });
+});
+
+test('a static block cannot indirectly read the outer class expression binding during initialization', t => {
+  const { write, compile, reference } = workspace(t);
+  write('entry.ts', `export function run(): number {
+    const Cell = class {
+      static n = 1;
+      static next(): number { return ++Cell.n; }
+      static start(): number { return this.next(); }
+      static { this.start(); }
+    };
+    return Cell.n;
+  }`);
+  assert.match(reference().lines[0], /ReferenceError: Cannot access 'Cell' before initialization/u);
+  const result = compile();
+  assert.notEqual(result.status, 0);
+  assert.match(result.stderr, /cannot access Cell before its binding is initialized/u);
+});
+
 test('replaced classes keep static writes; unrelated replacement classes; addInitializer once defined throws', t => {
   matchesNode(t, { 'entry.ts': `const log: string[] = [];
 
@@ -815,7 +880,14 @@ test('decorators, mixins and classes in functions fail closed where they would d
     ['export function f(k: number): number { let j = k; class P { n(): number { return j; } } j += 1; return new P().n(); }', /class declarations in functions are unsupported here/u],
     ['export function f(k: number): number { const P = class { n = k; }; return new P().n; }', /can use k from the function only in its constructor and instance methods/u],
     ['export function f(k: number): number { class P { n(): number { return k; } } const K = P; return new K().n(); }', /class declarations in functions are unsupported here/u],
-    ['export function f(): number { class C { static x = 1; static y = this.x; } return C.y; }', /class declarations in functions are unsupported here/u],
+    ['export function f(): number { class C { static x = this.get(); static get(): number { return 1; } } return C.x; }',
+      /only earlier static fields/u],
+    ['export function f(): number { class C { static { new C(); } static x = 1; } return C.x; }',
+      /cannot be constructed or tested before all static fields are initialized/u],
+    ['export function f(): number { class C { static { this.x = 2; } static x = 1; } return C.x; }',
+      /before its initialization|only earlier static fields/u],
+    ['export function f(): number { class C { static x = 1; static read = () => C.x; } C.x++; return C.read(); }',
+      /cannot capture local static state before all fields are initialized/u],
     ['export function f(): number { class C { static n = 1; } class D extends C {} return D.n; }', /class declarations in functions are unsupported here/u],
   ]) {
     write('entry.ts', source);

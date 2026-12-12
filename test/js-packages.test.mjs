@@ -2906,6 +2906,59 @@ test('aliased package tag tests distinguish strings and byte inputs across loops
   `, ['--compile-package', 'tags']);
 });
 
+test('independent private state containers keep their payload types across modules', async t => {
+  const side = (name, property, n) => `
+    var Stream = require('./stream');
+    function ${name}State() { this.${property} = ${n}; }
+    function prepare(s) { s.state = new ${name}State(); }
+    function read(s) {
+      if (s.state === null) return -1;
+      return s.state.${property} + s.count;
+    }
+    function run() {
+      var stream = new Stream();
+      var before = read(stream);
+      prepare(stream);
+      stream.count++;
+      return before + "/" + read(stream);
+    }
+    exports.run = run;
+  `;
+  await matchesNode(t, [{ streams: {
+    'package.json': JSON.stringify({ name: 'streams', main: 'index.js', types: 'index.d.ts' }),
+    'index.d.ts': 'export function run(): string;',
+    'stream.js': 'function Stream() { this.state = null; this.count = 0; } module.exports = Stream;',
+    'encode.js': side('Encode', 'offset', 5),
+    'decode.js': side('Decode', 'remaining', 9),
+    'index.js': `
+      var enc = require('./encode');
+      var dec = require('./decode');
+      exports.run = function() { return enc.run() + ":" + dec.run(); };
+    `,
+  } }], `
+    import { run } from 'streams';
+    export function main(): string { return run(); }
+  `, ['--compile-package', 'streams']);
+});
+
+test('a shared constructor tested with instanceof retains cross-module identity', async t => {
+  await matchesNode(t, [{ streams: {
+    'package.json': JSON.stringify({ name: 'streams', main: 'index.js', types: 'index.d.ts' }),
+    'index.d.ts': 'export function run(): boolean;',
+    'stream.js': 'function Stream() { this.state = null; this.count = 0; } module.exports = Stream;',
+    'producer.js': "var Stream = require('./stream'); exports.create = function() { return new Stream(); };",
+    'index.js': `
+      var Stream = require('./stream');
+      var producer = require('./producer');
+      exports.run = function() { return producer.create() instanceof Stream
+        && new Stream() instanceof Stream && producer.create() instanceof require('./stream'); };
+    `,
+  } }], `
+    import { run } from 'streams';
+    export function main(): boolean { return run(); }
+  `, ['--compile-package', 'streams']);
+});
+
 test('cross-module prototype inheritance imports constructors as values under fresh names', async t => {
   await matchesNode(t, [{ workers: {
     'package.json': JSON.stringify({ name: 'workers', main: 'index.js', types: 'index.d.ts' }),

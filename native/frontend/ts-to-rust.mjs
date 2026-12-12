@@ -3661,6 +3661,18 @@ function buildModel(program, pkg, { errors } = {}) {
     findMember,
     environment
   };
+  model.requiredInstanceClass = (node) => {
+    if (!typescript_default.isBinaryExpression(node) || node.operatorToken.kind !== typescript_default.SyntaxKind.InstanceOfKeyword) return;
+    const call = strip2(node.right);
+    const specifier = requireOf(call);
+    if (specifier === void 0 || checker.getSymbolAtLocation(call.expression)?.valueDeclaration) return;
+    const file = fileOf.get(node.getSourceFile());
+    const target = modules.get(pkg.modules.get(file)?.requires.get(specifier));
+    const exported = target?.exports.get("default");
+    if (!exported?.derived) return;
+    const info = classes.get(exported.symbol ?? resolve15(checker.getSymbolAtLocation(exported.value)));
+    if (info?.module === target) return info;
+  };
   model.inBounds = boundsProver(model);
   model.evaluateCall = (fn, args) => heap.callFunction(fileOf.get(fn.getSourceFile()), fn.name.text, args);
   model.fold = (node, bindings) => heap.fold(fileOf.get(node.getSourceFile()), node, bindings);
@@ -3699,8 +3711,77 @@ function buildModel(program, pkg, { errors } = {}) {
     const name = prop && "value" in prop && heap.globalName(prop.value);
     if (name) return { name, target };
   };
+  specializeRecordImports(model, callableImports);
   model.isBuiltin = (object) => heap.isBuiltin(object);
   return model;
+}
+function specializeRecordImports({ classes, modules, checker, pkg }, callableImports) {
+  const groups = /* @__PURE__ */ new Map();
+  const direct = /* @__PURE__ */ new Set();
+  for (const module of modules.values()) for (const ns of module.namespaces.values()) {
+    const info = classes.get(callableImports.get(ns.symbol));
+    if (!info || info.module.file !== ns.target || ns.target === pkg.entry || !isRecordConstructor(info)) continue;
+    if (!groups.has(ns.target)) groups.set(ns.target, { info, imports: [] });
+    groups.get(ns.target).imports.push({ module, ns });
+    direct.add(strip2(ns.declaration.initializer));
+  }
+  for (const [file, group] of groups) if (group.imports.length < 2) groups.delete(file);
+  for (const module of modules.values()) {
+    let visit = function(node) {
+      if (typescript_default.isCallExpression(node) && !direct.has(node)) {
+        const specifier = requireOf(node);
+        if (specifier !== void 0) groups.delete(requires.get(specifier));
+      }
+      if (typescript_default.isIdentifier(node) && aliases.has(node.text)) {
+        const parent = node.parent;
+        const symbol = typescript_default.isShorthandPropertyAssignment(parent) ? checker.getShorthandAssignmentValueSymbol(parent) : checker.getSymbolAtLocation(node);
+        const ns = module.namespaces.get(symbol);
+        if (ns && node !== ns.declaration.name && !(typescript_default.isNewExpression(parent) && parent.expression === node && !parent.arguments?.length)) {
+          groups.delete(ns.target);
+        }
+      }
+      typescript_default.forEachChild(node, visit);
+    };
+    if (!groups.size) return;
+    const aliases = new Set([...module.namespaces.values()].filter((ns) => groups.has(ns.target)).map((ns) => ns.name));
+    const requires = pkg.modules.get(module.file).requires;
+    visit(module.source);
+  }
+  for (const { info, imports } of groups.values()) {
+    info.recordOrigin = info.symbol;
+    let index = 1;
+    for (const { module, ns } of imports.slice(1)) {
+      let name;
+      do {
+        name = info.name + "Record" + ++index;
+      } while (info.module.source.identifiers.has(name) || info.module.exports.has(name));
+      const symbol = { name };
+      const copy = { ...info, name, symbol, order: classes.size };
+      classes.set(symbol, copy);
+      info.module.declarations.push({ kind: "class", info: copy, node: info.decl });
+      callableImports.set(ns.symbol, symbol);
+      module.named.get(ns.symbol).imported = name;
+    }
+  }
+}
+function isRecordConstructor({ decl, module, base, members, statics, failures }) {
+  if (base || members.size || statics.size || failures?.length || !typescript_default.isFunctionDeclaration(decl) || decl.parameters.length || !decl.body || module.exports.size !== 1) return false;
+  for (const statement of module.source.statements) {
+    if (statement === decl) continue;
+    if (!typescript_default.isExpressionStatement(statement)) return false;
+    const expr = statement.expression;
+    if (typescript_default.isStringLiteral(expr)) continue;
+    if (!typescript_default.isBinaryExpression(expr) || expr.operatorToken.kind !== typescript_default.SyntaxKind.EqualsToken || !isModuleExports(expr.left) || !typescript_default.isIdentifier(expr.right) || expr.right.text !== decl.name.text) return false;
+  }
+  let nullable = false;
+  for (const statement of decl.body.statements) {
+    if (!typescript_default.isExpressionStatement(statement)) return false;
+    const expr = statement.expression;
+    if (!typescript_default.isBinaryExpression(expr) || expr.operatorToken.kind !== typescript_default.SyntaxKind.EqualsToken || !typescript_default.isPropertyAccessExpression(expr.left) || expr.left.expression.kind !== typescript_default.SyntaxKind.ThisKeyword || expr.left.name.text === "__proto__") return false;
+    if (expr.right.kind === typescript_default.SyntaxKind.NullKeyword) nullable = true;
+    else if (!typescript_default.isNumericLiteral(expr.right) && !typescript_default.isStringLiteral(expr.right) && expr.right.kind !== typescript_default.SyntaxKind.TrueKeyword && expr.right.kind !== typescript_default.SyntaxKind.FalseKeyword) return false;
+  }
+  return nullable;
 }
 function lookupTables(model, heap, fileOf, isDefaultsCall) {
   const { modules, checker } = model;
@@ -4571,6 +4652,7 @@ function createHost(ctx) {
     return void 0;
   }
   function typeofPath(names) {
+    if (names[0] === "AbortSignal" && names.length === 2 && ["abort", "any", "timeout"].includes(names[1])) return "function";
     if (names[0] === "Buffer" && names.length === 2 && ["alloc", "from", "isBuffer", "isEncoding", "concat", "byteLength"].includes(names[1])) return "function";
     const global = HOST_GLOBALS.get(names[0]);
     if (!global) return void 0;
@@ -5423,6 +5505,15 @@ function createHost(ctx) {
     if (typescript_default.isCallExpression(node) && typescript_default.isPropertyAccessExpression(node.expression) && typescript_default.isIdentifier(node.expression.expression) && node.expression.expression.text === "AbortSignal" && libraryDeclared(checker.getSymbolAtLocation(node.expression.expression))) {
       const method2 = node.expression.name.text;
       if (method2 === "abort" && !node.arguments.length) return host("abortedSignal", [], "host<abortsignal>");
+      if (method2 === "abort" && node.arguments.length === 1 && !typescript_default.isSpreadElement(node.arguments[0])) {
+        return host("abortedSignalReason", [ctx.errorValue(node.arguments[0], locals)], "host<abortsignal>");
+      }
+      if (method2 === "any" && node.arguments.length === 1) {
+        const list = strip3(node.arguments[0]);
+        const type = "array<host<abortsignal>>";
+        const signals = typescript_default.isArrayLiteralExpression(list) && !list.elements.length ? { kind: "arrayliteral", type, items: [] } : lower(list, locals, type, "AbortSignal.any input");
+        return host("abortAny", [signals], "host<abortsignal>");
+      }
       if (method2 === "timeout" && node.arguments.length === 1) {
         const delay = strip3(node.arguments[0]);
         if (typescript_default.isNumericLiteral(delay) && !(Number.isInteger(Number(delay.text)) && Number(delay.text) <= 4294967295)) {
@@ -5483,8 +5574,10 @@ function createHost(ctx) {
       fail3(node, `crypto.${method} is not supported by the host layer`);
     }
     if (owner === "AbortController" && method === "abort") {
-      if (node.arguments.length) fail3(node, "abort(reason) is not supported by the host layer; abort() uses the default AbortError");
-      return host("abort", [lower(target.expression, locals, "host<abortcontroller>", "the controller")], "void");
+      const controller = lower(target.expression, locals, "host<abortcontroller>", "the controller");
+      if (!node.arguments.length) return host("abort", [controller], "void");
+      if (node.arguments.length !== 1 || typescript_default.isSpreadElement(node.arguments[0])) fail3(node, "abort takes one optional reason");
+      return host("abortReason", [controller, ctx.errorValue(node.arguments[0], locals)], "void");
     }
     if (owner === "AbortSignal" && method === "throwIfAborted" && !node.arguments.length) {
       return host("throwIfAborted", [lower(target.expression, locals, "host<abortsignal>", "the signal")], "void");
@@ -6309,6 +6402,7 @@ function inferTypes(model, { seeds, imported, recordClasses = /* @__PURE__ */ ne
     if (["RegExpExecArray", "RegExpMatchArray"].includes(symbol?.name ?? type.aliasSymbol?.name)) return ["match"];
     if (symbol) {
       const info = classes.get(symbol) ?? dtsClasses.get(symbol);
+      if (info?.recordOrigin) return [];
       if (info && type.flags & F.Object && !type.getCallSignatures().length && !type.getConstructSignatures().length) {
         return ["class:" + info.order];
       }
@@ -6639,7 +6733,7 @@ function inferTypes(model, { seeds, imported, recordClasses = /* @__PURE__ */ ne
     });
   }
   for (const info of classes.values()) {
-    const instance = checker.getDeclaredTypeOfSymbol(info.symbol);
+    const instance = checker.getDeclaredTypeOfSymbol(info.recordOrigin ?? info.symbol);
     for (const key of own.get(info)) {
       const property3 = checker.getPropertyOfType(instance, key);
       const type = property3 && checker.getTypeOfSymbol(property3);
@@ -7676,7 +7770,7 @@ function inferTypes(model, { seeds, imported, recordClasses = /* @__PURE__ */ ne
     if (operator === K4.InstanceOfKeyword && sameRef(refOf(condition.left), ref)) {
       const target = strip2(condition.right);
       if (typescript_default.isIdentifier(target) && (target.text === "Array" || TYPED_ARRAY_NAMES.includes(target.text)) && builtinPath(target)) return arrayTestFacts(list, target.text, truth);
-      const info = model.classOfIdentifier(target);
+      const info = model.requiredInstanceClass(condition) ?? model.classOfIdentifier(target);
       if (!info) return list;
       if (!truth) return list.filter((fact) => !(fact.startsWith("class:") && chain(classByOrder.get(Number(fact.slice(6)))).includes(info)));
       if (ref.symbol?.valueDeclaration && typescript_default.isCatchClause(ref.symbol.valueDeclaration.parent)) return ["class:" + info.order];
@@ -9599,6 +9693,9 @@ function inferTypes(model, { seeds, imported, recordClasses = /* @__PURE__ */ ne
           const symbol = checker.getSymbolAtLocation(child);
           if (symbol) mark(model.resolve(symbol));
           for (const info of model.constructorTables.get(child)?.choices.values() ?? []) mark(info.symbol);
+        } else if (typescript_default.isBinaryExpression(child)) {
+          const info = model.requiredInstanceClass(child);
+          if (info) mark(info.symbol);
         }
         typescript_default.forEachChild(child, visit);
       })(node);
@@ -10965,7 +11062,7 @@ function coverage(model, types) {
   }
   for (const info of model.classes.values()) {
     for (const key of types.ownProperties(info)) {
-      const symbol = checker.getPropertyOfType(checker.getDeclaredTypeOfSymbol(info.symbol), key);
+      const symbol = checker.getPropertyOfType(checker.getDeclaredTypeOfSymbol(info.recordOrigin ?? info.symbol), key);
       count(info.decl, symbol && checker.getTypeOfSymbol(symbol), types.property(info, key, classRef));
     }
   }
@@ -12917,6 +13014,12 @@ ${fields.map((field) => `  ${field.key}: ${field.type} = undefined;
       if (typescript_default.isExpressionStatement(node) && typescript_default.isBinaryExpression(strip2(node.expression)) && strip2(node.expression).operatorToken.kind === K5.EqualsToken && typescript_default.isPropertyAccessExpression(strip2(strip2(node.expression).left)) && types.constructorProperty(strip2(strip2(node.expression).left))) {
         if (!isPureRead(strip2(node.expression).right)) jsFail(node, "a constructor stored in a property must be a plain read");
         edits.push({ pos: node.getStart(source), end: node.end, text: "" });
+        return;
+      }
+      const requiredClass = model.requiredInstanceClass(node);
+      if (requiredClass) {
+        edits.push({ pos: node.right.getStart(source), end: node.right.end, text: classValue(requiredClass, classRef) });
+        visit(node.left);
         return;
       }
       if (typescript_default.isPropertyAccessExpression(node) && !isWriteTarget(node) && types.constructorProperty(node)) {
@@ -17251,7 +17354,7 @@ function lowerLocalClasses({ checker, files, fail: fail3, edits, fresh, mixinCla
   }`;
       }
       const heritage = (item.node.heritageClauses ?? []).map((clause) => emitNode(clause, (child) => rewrite(child, true))).join(" ");
-      const members = item.node.members.filter((member) => !item.statics.length || !isStaticMember(member)).map((member) => emitNode(member, (child) => rewrite(child, true)));
+      const members = item.node.members.filter((member) => !typescript_default.isClassStaticBlockDeclaration(member) && (!item.statics.length || !isStaticMember(member))).map((member) => emitNode(member, (child) => rewrite(child, true)));
       if (item.needsEnv) {
         if (!ctor) members.unshift(implicitConstructor());
         members.unshift(`#__tsr_env_${item.name}!: ${item.envClass};`);
@@ -17273,8 +17376,87 @@ function lowerLocalClasses({ checker, files, fail: fail3, edits, fresh, mixinCla
 ` + text;
       }
       edits.get(file).push({ start: at, end: at, text, order: 0 });
-      const values = item.needsEnv ? item.fields.map((field) => field.initializer ? emitNode(field.initializer, outside) : field.item ? field.item.envVar : field.name) : [];
-      edits.get(file).push(item.needsEnv ? { start: item.statement.getStart(file), end: item.statement.end, text: `const ${item.envVar} = new ${item.envClass}(${values.join(", ")});` } : blank(file.text, item.statement.getStart(file), item.statement.end));
+      const initialization = [];
+      const ready = /* @__PURE__ */ new Map();
+      const materialize2 = () => {
+        if (!item.needsEnv) return;
+        const values = item.fields.map((field) => field.member ? ready.get(field.field) : field.item ? field.item.envVar : field.name);
+        initialization.push(`const ${item.envVar} = new ${item.envClass}(${values.join(", ")});`);
+      };
+      function checkClassBinding(source, entry) {
+        if (!typescript_default.isClassExpression(item.node)) return;
+        const seen = /* @__PURE__ */ new Set();
+        function inspect(member) {
+          if (seen.has(member)) return;
+          seen.add(member);
+          function scan(child) {
+            if (typescript_default.isIdentifier(child) && !isTypePosition(child) && checker.getSymbolAtLocation(child) === item.symbol) {
+              fail3(source, `a local class expression cannot access ${item.binding.text} before its binding is initialized; use the inner class name`);
+            }
+            if (typescript_default.isPropertyAccessExpression(child)) {
+              const decl = checker.getSymbolAtLocation(child.name)?.valueDeclaration;
+              if (decl?.parent === item.node) inspect(decl);
+            }
+            if (typescript_default.isNewExpression(child) && typescript_default.isIdentifier(child.expression) && itemOf(checker.getSymbolAtLocation(child.expression)) === item) inspectConstruction();
+            typescript_default.forEachChild(child, scan);
+          }
+          typescript_default.forEachChild(member, scan);
+        }
+        function inspectConstruction() {
+          for (const member of item.node.members) {
+            if (typescript_default.isConstructorDeclaration(member) || typescript_default.isPropertyDeclaration(member) && !isStaticMember(member)) inspect(member);
+          }
+        }
+        if (entry) inspect(entry);
+        else inspectConstruction();
+      }
+      const initial = (node) => {
+        const full = ready.size === item.statics.length;
+        const construct = typescript_default.isNewExpression(node) && node.expression;
+        const test = typescript_default.isBinaryExpression(node) && node.operatorToken.kind === K9.InstanceOfKeyword && node.right;
+        const target = construct || test;
+        if (target && typescript_default.isIdentifier(target) && itemOf(checker.getSymbolAtLocation(target)) === item) {
+          if (!full) fail3(node, "a local class cannot be constructed or tested before all static fields are initialized");
+          if (construct) checkClassBinding(node);
+        }
+        if (full && typescript_default.isClassExpression(item.node) && typescript_default.isPropertyAccessExpression(node)) {
+          const decl = checker.getSymbolAtLocation(node.name)?.valueDeclaration;
+          if (decl?.parent === item.node && typescript_default.isMethodDeclaration(decl)) checkClassBinding(node, decl);
+        }
+        if (typescript_default.isPropertyAccessExpression(node) && (node.expression.kind === K9.ThisKeyword || typescript_default.isIdentifier(node.expression) && itemOf(checker.getSymbolAtLocation(node.expression)) === item)) {
+          const key = node.name.text;
+          for (let parent = node.parent; parent !== item.node; parent = parent.parent) {
+            if (!typescript_default.isFunctionLike(parent)) continue;
+            if (!full) fail3(node, "a closure cannot capture local static state before all fields are initialized");
+            if (node.expression.kind === K9.ThisKeyword && !typescript_default.isArrowFunction(parent)) {
+              fail3(node, "use an arrow function to capture this in a local static block");
+            }
+          }
+          const member = item.node.members.find((member2) => isStaticMember(member2) && member2.name.text === key);
+          if (full && member) {
+            return `${item.statics.length ? item.envVar : item.name}.${key}`;
+          }
+          if (ready.has(key)) return ready.get(key);
+          fail3(node, "a local static initializer can access only earlier static fields until all fields are initialized");
+        }
+        if (node.kind === K9.ThisKeyword || node.kind === K9.SuperKeyword || typescript_default.isIdentifier(node) && itemOf(checker.getSymbolAtLocation(node)) === item && !isTypePosition(node)) {
+          fail3(node, "a local static initializer cannot use the class as a value");
+        }
+        return outside(node, initial);
+      };
+      if (!item.statics.length) materialize2();
+      for (const member of item.node.members) {
+        if (typescript_default.isClassStaticBlockDeclaration(member)) {
+          initialization.push(`${fresh("__tsr_static_block")}: ${emitNode(member.body, initial)}`);
+        } else if (item.statics.includes(member)) {
+          const field = item.fields.find((entry) => entry.member === member);
+          const local = fresh(`__tsr_${item.binding.text}_${field.field}`);
+          initialization.push(`let ${local}: ${field.type} = ${emitNode(member.initializer, initial)};`);
+          ready.set(field.field, local);
+          if (ready.size === item.statics.length) materialize2();
+        }
+      }
+      edits.get(file).push(initialization.length ? { start: item.statement.getStart(file), end: item.statement.end, text: initialization.join("\n") } : blank(file.text, item.statement.getStart(file), item.statement.end));
       function implicitConstructor() {
         if (!heritageType) return `constructor(__tsr_env: ${item.envClass}) { ${keep} }`;
         const baseType = checker.getTypeAtLocation(heritageType.expression);
@@ -17299,7 +17481,6 @@ function lowerLocalClasses({ checker, files, fail: fail3, edits, fresh, mixinCla
       if (found.some((other) => other !== node && other.pos >= node.pos && other.end <= node.end)) return "it declares a class in itself";
       if (typescript_default.canHaveDecorators(node) && typescript_default.getDecorators(node)?.length) return "it is decorated";
       for (const member of node.members) {
-        if (typescript_default.isClassStaticBlockDeclaration(member)) return "it has a static block";
         if (isStaticMember(member)) {
           if (!member.name || !typescript_default.isIdentifier(member.name)) return "it has a non-identifier static member";
           if (typescript_default.isPropertyDeclaration(member) && member.initializer) item.statics.push(member);
@@ -17309,14 +17490,10 @@ function lowerLocalClasses({ checker, files, fail: fail3, edits, fresh, mixinCla
         if (member.name && typescript_default.isComputedPropertyName(member.name)) return "it has computed member names";
       }
       if (item.statics.length && (node.heritageClauses?.some((clause) => clause.token === K9.ExtendsKeyword) || [...hoisted.values()].some((other) => baseOf(other) === item))) return "it combines static fields and inheritance";
-      function needsClass(child) {
-        return child.kind === K9.ThisKeyword || child.kind === K9.SuperKeyword || typescript_default.isIdentifier(child) && itemOf(checker.getSymbolAtLocation(child)) === item || typescript_default.forEachChild(child, needsClass);
-      }
-      if (item.statics.some((member) => needsClass(member.initializer))) return "a static initializer needs the class itself";
       let problem;
       (function visit(node2) {
         if (problem) return;
-        if (item.statics.includes(node2)) return;
+        if (item.statics.includes(node2) || typescript_default.isClassStaticBlockDeclaration(node2)) return;
         if (typescript_default.isIdentifier(node2) && !(typescript_default.isPropertyAccessExpression(node2.parent) && node2.parent.name === node2) && !(typescript_default.isQualifiedName(node2.parent) && node2.parent.right === node2) && !((typescript_default.isPropertyAssignment(node2.parent) || typescript_default.isClassElement(node2.parent) || typescript_default.isMethodSignature(node2.parent) || typescript_default.isPropertySignature(node2.parent)) && node2.parent.name === node2)) {
           const symbol = typescript_default.isShorthandPropertyAssignment(node2.parent) && node2.parent.name === node2 ? checker.getShorthandAssignmentValueSymbol(node2.parent) : checker.getSymbolAtLocation(node2);
           const declaration = symbol?.valueDeclaration ?? symbol?.declarations?.[0];
@@ -17454,7 +17631,7 @@ function lowerLocalClasses({ checker, files, fail: fail3, edits, fresh, mixinCla
         const type = checker.getTypeAtLocation(member.name);
         item.fields.push({
           field: member.name.text,
-          initializer: member.initializer,
+          member,
           type: checker.typeToString(type, item.statement, typescript_default.TypeFormatFlags.NoTruncation)
         });
       }
@@ -17462,7 +17639,7 @@ function lowerLocalClasses({ checker, files, fail: fail3, edits, fresh, mixinCla
     const lowered = [...hoisted.values()].filter((item) => !reasons.get(item));
     if (!lowered.length) continue;
     const moved = new Set(lowered.map((item) => item.statement));
-    const outside = (node) => {
+    const outside = (node, visit = outside) => {
       const owner = staticOwner(node);
       if (owner?.name) return `${owner.envVar}.${node.name.text}`;
       if (typescript_default.isIdentifier(node)) {
@@ -17474,7 +17651,7 @@ function lowerLocalClasses({ checker, files, fail: fail3, edits, fresh, mixinCla
       if (typescript_default.isNewExpression(node) && typescript_default.isIdentifier(node.expression)) {
         const other = itemOf(checker.getSymbolAtLocation(node.expression));
         if (other?.name) {
-          const args = (node.arguments ?? []).map((argument) => emitNode(argument, outside));
+          const args = (node.arguments ?? []).map((argument) => emitNode(argument, visit));
           if (other.needsEnv) args.unshift(other.envVar);
           const typeArguments = node.typeArguments ? `<${node.typeArguments.map((type) => type.getText(file)).join(", ")}>` : "";
           return `new ${other.name}${typeArguments}(${args.join(", ")})`;
@@ -17484,7 +17661,7 @@ function lowerLocalClasses({ checker, files, fail: fail3, edits, fresh, mixinCla
         const other = itemOf(checker.getSymbolAtLocation(node.right));
         if (other?.needsEnv) {
           if (!stable(node.left)) fail3(node.left, "test a variable, `this` or a property of them with instanceof of a class in a function");
-          const left = emitNode(node.left, outside);
+          const left = emitNode(node.left, visit);
           return `(${left} instanceof ${other.name} && ${other.name}.${other.envOf}(${left}) === ${other.envVar})`;
         }
       }
@@ -22184,6 +22361,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     isDefaultLibrary,
     unionOf,
     expression: (node, locals) => expression(node, locals),
+    errorValue: (node, locals) => promises.errorValue(node, locals, "throw"),
     // Bytes a host function reads: a shared Uint8Array is read from its handle.
     readShared: (value, node) => readShared(value, node),
     coerce: (value, target, node) => coerce(value, target, node),
@@ -25068,8 +25246,9 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       if (left || right) {
         if (left && right) return { type: "bool", ir: { kind: "binary", op: strictEquality.get(node.operatorToken.kind), left, right } };
         const other = left ? node.right : node.left;
-        if (!isUndefined(other) && !dynamic.isDynamicNode(other) && !["text", "f64", "bool", "bigint", "symbol", DYN].includes(valueType(typeAt(other)))) {
-          fail2(other, "a rejection reason can be compared with a primitive or a dynamic value");
+        const otherType = valueType(typeAt(other));
+        if (!isUndefined(other) && !dynamic.isDynamicNode(other) && !(errorRoot && classOf(otherType) === errorRoot.name) && !["text", "f64", "bool", "bigint", "symbol", DYN].includes(otherType)) {
+          fail2(other, "a rejection reason can be compared with a primitive, a compiled Error instance or a dynamic value");
         }
         const primitive = promises.errorValue(other, locals);
         return { type: "bool", ir: {
@@ -25595,6 +25774,10 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
         const value = { kind: "unwrap", value: read };
         const primitive = primitivePart(node);
         if (primitive) return { type: primitive.type, ir: { kind: "errorpart", value, part: primitive.part } };
+        const type = valueType(checker.getTypeAtLocation(node));
+        if (errorRoot && classOf(type) === errorRoot.name) {
+          return { type, ir: withReason(value, (name) => ({ kind: "caughtobject", name, type })) };
+        }
         if (reasonView(node, locals)) return { type: DYN, ir: { kind: "errorpart", value, part: "data" } };
         return { type: "error", ir: value };
       }
@@ -32034,6 +32217,11 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     const input = expression(node.expression, locals);
     if (settledTypes.has(input.type)) return { kind: "unwrap", value: { kind: "field", name: "reason", input: input.ir } };
   }
+  function withReason(value, read) {
+    if (value.kind === "caughterror") return read(value.name);
+    const name = "__tsr_reason" + chainCount++;
+    return { kind: "bind", name, value, then: read(name) };
+  }
   function reasonView(node, locals) {
     if (!locals) return false;
     const bare = stripParens3(node);
@@ -34299,23 +34487,22 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
   }
   function instanceOfIr(node, locals) {
     const right = stripParens3(node.right);
-    if (typescript_default.isIdentifier(right) && right.text === "Error" && builtin(right)) {
-      const reason = rejectionReason(node.left, locals);
-      if (reason) return { type: "bool", ir: { kind: "errorpart", value: reason, part: "iserror" } };
+    const reason = rejectionReason(node.left, locals);
+    if (reason && typescript_default.isIdentifier(right) && right.text === "Error" && builtin(right)) {
+      return { type: "bool", ir: { kind: "errorpart", value: reason, part: "iserror" } };
     }
-    const caught = caughtBase(node.left, locals);
-    if (caught) {
+    if (reason) {
       const errors = ["TypeError", "RangeError", "SyntaxError", "ReferenceError", "EvalError", "URIError"];
       if (typescript_default.isIdentifier(right) && errors.includes(right.text) && builtin(right)) {
-        return { type: "bool", ir: { kind: "caughtis", name: caught.name, builtin: right.text } };
+        return { type: "bool", ir: withReason(reason, (name) => ({ kind: "caughtis", name, builtin: right.text })) };
       }
       const info2 = (typescript_default.isIdentifier(right) || typescript_default.isPropertyAccessExpression(right)) && classBySymbol.get(targetSymbol(right));
       if (!info2) fail2(node.right, "instanceof on a caught error requires an error class");
-      if (info2.generic) {
-        const tests = [...info2.instances.values()].map((instance) => ({ kind: "caughtis", name: caught.name, class: instance.name }));
-        return { type: "bool", ir: tests.length ? tests.reduce((left, right2) => ({ kind: "binary", op: "||", left, right: right2 })) : FALSE };
-      }
-      return { type: "bool", ir: { kind: "caughtis", name: caught.name, class: info2.name } };
+      return { type: "bool", ir: withReason(reason, (name) => {
+        if (!info2.generic) return { kind: "caughtis", name, class: info2.name };
+        const tests = [...info2.instances.values()].map((instance) => ({ kind: "caughtis", name, class: instance.name }));
+        return tests.length ? tests.reduce((left, right2) => ({ kind: "binary", op: "||", left, right: right2 })) : FALSE;
+      }) };
     }
     if (typescript_default.isIdentifier(right) && (right.text === "Array" || right.text === "ArrayBuffer" || TYPED_ARRAYS.has(right.text)) && builtin(right)) return arrayTest(node.left, right.text, locals);
     let info = (typescript_default.isIdentifier(right) || typescript_default.isPropertyAccessExpression(right)) && classBySymbol.get(targetSymbol(right));
@@ -34837,6 +35024,15 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     if (op !== "=" && member.kind === "field") {
       const receiver = stripParens3(left.expression);
       if (receiver.kind !== K16.ThisKeyword && !typescript_default.isIdentifier(receiver)) {
+        if (typescript_default.isPropertyAccessExpression(receiver) && receiver.name.text === "reason" && libraryResult(typeAt(receiver.expression), "PromiseRejectedResult")) {
+          const object = expression(receiver, locals);
+          const name = "__tsr_reason_object" + chainCount++;
+          const target2 = { kind: "field", object: { kind: "variable", name }, field: member.ir };
+          return [
+            { kind: "let", name, type: object.type, mutable: false, value: object.ir },
+            { kind: "store", target: target2, value: combine({ kind: "load", target: target2 }) }
+          ];
+        }
         fail2(left, "compound assignment to a field of a computed object is unsupported; store the object in a local first");
       }
     }

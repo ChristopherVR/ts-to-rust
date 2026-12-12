@@ -186,6 +186,8 @@ export function createHost(ctx) {
   // `typeof` of a chain of names from the global object (`['crypto', 'subtle']`): 'object' or
   // 'function' for host APIs, undefined when the layer does not know the path.
   function typeofPath(names) {
+    if (names[0] === 'AbortSignal' && names.length === 2
+        && ['abort', 'any', 'timeout'].includes(names[1])) return 'function';
     if (names[0] === 'Buffer' && names.length === 2
         && ['alloc', 'from', 'isBuffer', 'isEncoding', 'concat', 'byteLength'].includes(names[1])) return 'function';
     const global = HOST_GLOBALS.get(names[0]);
@@ -1126,6 +1128,17 @@ export function createHost(ctx) {
         && node.expression.expression.text === 'AbortSignal' && libraryDeclared(checker.getSymbolAtLocation(node.expression.expression))) {
       const method = node.expression.name.text;
       if (method === 'abort' && !node.arguments.length) return host('abortedSignal', [], 'host<abortsignal>');
+      if (method === 'abort' && node.arguments.length === 1 && !ts.isSpreadElement(node.arguments[0])) {
+        return host('abortedSignalReason', [ctx.errorValue(node.arguments[0], locals)], 'host<abortsignal>');
+      }
+      if (method === 'any' && node.arguments.length === 1) {
+        const list = strip(node.arguments[0]);
+        const type = 'array<host<abortsignal>>';
+        const signals = ts.isArrayLiteralExpression(list) && !list.elements.length
+          ? { kind: 'arrayliteral', type, items: [] }
+          : lower(list, locals, type, 'AbortSignal.any input');
+        return host('abortAny', [signals], 'host<abortsignal>');
+      }
       if (method === 'timeout' && node.arguments.length === 1) {
         const delay = strip(node.arguments[0]);
         if (ts.isNumericLiteral(delay) && !(Number.isInteger(Number(delay.text)) && Number(delay.text) <= 0xFFFFFFFF)) {
@@ -1196,8 +1209,10 @@ export function createHost(ctx) {
       fail(node, `crypto.${method} is not supported by the host layer`);
     }
     if (owner === 'AbortController' && method === 'abort') {
-      if (node.arguments.length) fail(node, 'abort(reason) is not supported by the host layer; abort() uses the default AbortError');
-      return host('abort', [lower(target.expression, locals, 'host<abortcontroller>', 'the controller')], 'void');
+      const controller = lower(target.expression, locals, 'host<abortcontroller>', 'the controller');
+      if (!node.arguments.length) return host('abort', [controller], 'void');
+      if (node.arguments.length !== 1 || ts.isSpreadElement(node.arguments[0])) fail(node, 'abort takes one optional reason');
+      return host('abortReason', [controller, ctx.errorValue(node.arguments[0], locals)], 'void');
     }
     if (owner === 'AbortSignal' && method === 'throwIfAborted' && !node.arguments.length) {
       return host('throwIfAborted', [lower(target.expression, locals, 'host<abortsignal>', 'the signal')], 'void');

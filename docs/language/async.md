@@ -137,6 +137,23 @@ A panic in async code (a failed non-null assertion and the like) also ends the p
 
 Use `String(reason)`, `typeof reason`, `reason instanceof Error` or strict equality with a primitive in a rejection callback, a catch clause after `await`, or a rejected `Promise.allSettled` result. Narrow a reason with `typeof` before using it as a string, number, boolean, bigint or symbol. Rethrowing a catch binding or passing the reason to `Promise.reject` preserves its value.
 
+After checking `result.status === 'rejected'`, use `result.reason instanceof TypeError` or test a compiled class extending `Error`. Narrowing to a custom class exposes its fields and methods. Strict equality compares the original instances, so two promises rejected with the same object share any changes.
+
+```ts
+class Failure extends Error {
+  attempts = 0;
+}
+
+const failure = new Failure("broken");
+const results = await Promise.allSettled([Promise.reject(failure), Promise.reject(failure)]);
+for (const result of results) {
+  if (result.status === "rejected" && result.reason instanceof Failure) {
+    result.reason.attempts++;
+  }
+}
+// failure.attempts is 2
+```
+
 For an unguarded reason, `.message` and `.name` read as `undefined` on strings, numbers, booleans, bigints and symbols. Reading these properties on `null` or `undefined` throws a `TypeError`. Use `reason?.message` or `reason?.name` to skip the read on a nullish value.
 
 ```ts

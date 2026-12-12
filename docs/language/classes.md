@@ -51,7 +51,7 @@ Fail at conversion: more than 32 instantiations of one class, and a generic clas
 
 ## Static blocks
 
-A static initialization block runs as the class is defined, while the modules load, so it runs at compile time like [top-level code filling module data](module-data.md): the modules are evaluated in a deterministic context, and each static field of the class takes the value it has once they have loaded (a number, string, boolean, array, record, dictionary, `Map` or `Set` value). The block may only use its class (by name or as `this`), module constants and functions, and its own locals; it may change its locals, module data and its class's static fields. A `#private` static field of such a class cannot be read from outside the class at compile time and fails, as does a static field holding objects.
+A static initialization block on a module-level class runs while the modules load, so it runs at compile time like [top-level code filling module data](module-data.md): the modules are evaluated in a deterministic context, and each static field of the class takes the value it has once they have loaded (a number, string, boolean, array, record, dictionary, `Map` or `Set` value). The block may only use its class (by name or as `this`), module constants and functions, and its own locals; it may change its locals, module data and its class's static fields. A `#private` static field of such a class cannot be read from outside the class at compile time and fails, as does a static field holding objects. [Classes in functions](#classes-in-functions) run their static blocks at runtime.
 
 ## Construction
 
@@ -164,7 +164,7 @@ function kennel(suffix: string) {
 
 The class compiles once, at module level. What differs between the classes one declaration makes is an environment object made each time the declaration runs: the values of the function's variables the class uses, and the environments of the other classes of the function it constructs, tests or extends. Each object keeps its class's environment, so methods read the variables from it, and `a instanceof Dog` is true only for objects made by the same run of the declaration (or of a subclass declared with it), as in JavaScript: `kennel('!').isDog(kennel('?').make('rex'))` is `false`.
 
-Local classes without inheritance can have initialized static fields. Each run of the declaration evaluates the initializers once in source order. All instances and static methods from that run share the fields, even after the function returns. A later call starts with fresh state.
+Local classes without inheritance can have initialized static fields and static blocks. Each run of the declaration evaluates the initializers and blocks once in source order. All instances and static methods from that run share the fields, even after the function returns. A later call starts with fresh state.
 
 ```ts
 function sequence(start: number) {
@@ -176,7 +176,9 @@ function sequence(start: number) {
 }
 ```
 
-Static fields need identifier names and initializers that can run without `this`, `super` or the class itself. Static blocks, static accessors, `#private` static names and combining local static fields with inheritance are unsupported.
+Initializers and blocks can use `this.count` or `Counter.count` to read and update earlier fields. Each static block has its own local scope. A block after the last field can also call static methods. Before that point, constructing the class, testing `instanceof`, calling its methods or capturing static state in a closure fails at conversion. Static fields need identifier names. Static accessors, `#private` static names and combining local static fields with inheritance are unsupported.
+
+In `const Cell = class Inner { ... }`, use `Inner` inside methods that run during static initialization. The outer `Cell` binding becomes available only after the class expression finishes. An early read throws a `ReferenceError` in JavaScript, so the compiler rejects initialization paths that reference the outer binding.
 
 Captured variables must be declared before the class, keep their values and hold primitives or class instances. Constructors, instance methods and accessors can use captures, including in arrow functions. Static methods can use captures when the class has static fields. Instance field initializers cannot use captures. Local classes cannot be generic, decorated or passed as values. The function can construct the class, extend it with another local class when neither has static fields, test `instanceof` on a variable, `this` or a property of them, access static members or use the class as a type.
 

@@ -422,6 +422,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     asyncClosure: (node, locals, type) => closureExpression(node, locals, type, true) });
   // Host APIs that are not ECMAScript (src/host.mjs).
   const host = createHost({ checker, fail, isDefaultLibrary, unionOf, expression: (node, locals) => expression(node, locals),
+    errorValue: (node, locals) => promises.errorValue(node, locals, 'throw'),
     // Bytes a host function reads: a shared Uint8Array is read from its handle.
     readShared: (value, node) => readShared(value, node),
     coerce: (value, target, node) => coerce(value, target, node), stripAssertions: node => stripAssertions(node),
@@ -3780,9 +3781,11 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       if (left || right) {
         if (left && right) return { type: 'bool', ir: { kind: 'binary', op: strictEquality.get(node.operatorToken.kind), left, right } };
         const other = left ? node.right : node.left;
+        const otherType = valueType(typeAt(other));
         if (!isUndefined(other) && !dynamic.isDynamicNode(other)
-            && !['text', 'f64', 'bool', 'bigint', 'symbol', DYN].includes(valueType(typeAt(other)))) {
-          fail(other, 'a rejection reason can be compared with a primitive or a dynamic value');
+            && !(errorRoot && classOf(otherType) === errorRoot.name)
+            && !['text', 'f64', 'bool', 'bigint', 'symbol', DYN].includes(otherType)) {
+          fail(other, 'a rejection reason can be compared with a primitive, a compiled Error instance or a dynamic value');
         }
         const primitive = promises.errorValue(other, locals);
         return { type: 'bool', ir: { kind: 'binary', op: strictEquality.get(node.operatorToken.kind),
@@ -4352,6 +4355,10 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
         const value = { kind: 'unwrap', value: read };
         const primitive = primitivePart(node);
         if (primitive) return { type: primitive.type, ir: { kind: 'errorpart', value, part: primitive.part } };
+        const type = valueType(checker.getTypeAtLocation(node));
+        if (errorRoot && classOf(type) === errorRoot.name) {
+          return { type, ir: withReason(value, name => ({ kind: 'caughtobject', name, type })) };
+        }
         if (reasonView(node, locals)) return { type: DYN, ir: { kind: 'errorpart', value, part: 'data' } };
         return { type: 'error', ir: value };
       }
@@ -11540,6 +11547,14 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     if (settledTypes.has(input.type)) return { kind: 'unwrap', value: { kind: 'field', name: 'reason', input: input.ir } };
   }
 
+  // A settled reason needs a local for the same tests and downcast as catch.
+  // Bind it once even when a generic class has several runtime variants.
+  function withReason(value, read) {
+    if (value.kind === 'caughterror') return read(value.name);
+    const name = '__tsr_reason' + chainCount++;
+    return { kind: 'bind', name, value, then: read(name) };
+  }
+
   // Keep built-in Error operations and primitive narrowing on their typed paths.
   // A property, index or array guard projects the actual thrown data instead.
   function reasonView(node, locals) {
@@ -13963,24 +13978,22 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
 
   function instanceOfIr(node, locals) {
     const right = stripParens(node.right);
-    if (ts.isIdentifier(right) && right.text === 'Error' && builtin(right)) {
-      const reason = rejectionReason(node.left, locals);
-      if (reason) return { type: 'bool', ir: { kind: 'errorpart', value: reason, part: 'iserror' } };
+    const reason = rejectionReason(node.left, locals);
+    if (reason && ts.isIdentifier(right) && right.text === 'Error' && builtin(right)) {
+      return { type: 'bool', ir: { kind: 'errorpart', value: reason, part: 'iserror' } };
     }
-    const caught = caughtBase(node.left, locals);
-    if (caught) {
+    if (reason) {
       const errors = ['TypeError', 'RangeError', 'SyntaxError', 'ReferenceError', 'EvalError', 'URIError'];
       if (ts.isIdentifier(right) && errors.includes(right.text) && builtin(right)) {
-        return { type: 'bool', ir: { kind: 'caughtis', name: caught.name, builtin: right.text } };
+        return { type: 'bool', ir: withReason(reason, name => ({ kind: 'caughtis', name, builtin: right.text })) };
       }
       const info = (ts.isIdentifier(right) || ts.isPropertyAccessExpression(right)) && classBySymbol.get(targetSymbol(right));
       if (!info) fail(node.right, 'instanceof on a caught error requires an error class');
-      if (info.generic) {
-        // Any instantiation of the generic error class.
-        const tests = [...info.instances.values()].map(instance => ({ kind: 'caughtis', name: caught.name, class: instance.name }));
-        return { type: 'bool', ir: tests.length ? tests.reduce((left, right) => ({ kind: 'binary', op: '||', left, right })) : FALSE };
-      }
-      return { type: 'bool', ir: { kind: 'caughtis', name: caught.name, class: info.name } };
+      return { type: 'bool', ir: withReason(reason, name => {
+        if (!info.generic) return { kind: 'caughtis', name, class: info.name };
+        const tests = [...info.instances.values()].map(instance => ({ kind: 'caughtis', name, class: instance.name }));
+        return tests.length ? tests.reduce((left, right) => ({ kind: 'binary', op: '||', left, right })) : FALSE;
+      }) };
     }
     if (ts.isIdentifier(right) && (right.text === 'Array' || right.text === 'ArrayBuffer' || TYPED_ARRAYS.has(right.text))
         && builtin(right)) return arrayTest(node.left, right.text, locals);
@@ -14495,6 +14508,14 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     if (op !== '=' && member.kind === 'field') {
       const receiver = stripParens(left.expression);
       if (receiver.kind !== K.ThisKeyword && !ts.isIdentifier(receiver)) {
+        if (ts.isPropertyAccessExpression(receiver) && receiver.name.text === 'reason'
+            && libraryResult(typeAt(receiver.expression), 'PromiseRejectedResult')) {
+          const object = expression(receiver, locals);
+          const name = '__tsr_reason_object' + chainCount++;
+          const target = { kind: 'field', object: { kind: 'variable', name }, field: member.ir };
+          return [{ kind: 'let', name, type: object.type, mutable: false, value: object.ir },
+            { kind: 'store', target, value: combine({ kind: 'load', target }) }];
+        }
         fail(left, 'compound assignment to a field of a computed object is unsupported; store the object in a local first');
       }
     }

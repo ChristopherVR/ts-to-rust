@@ -430,7 +430,14 @@ impl Emitter<'_> {
     /// The Rust name of the catch binding `name`.
     fn caught_binding<'s>(&self, name: &str, scope: &'s Scopes) -> Result<&'s str> {
         match scope.emitted(name) {
-            Some(emitted) if self.caught.borrow().contains(emitted) => Ok(emitted),
+            Some(emitted)
+                if self.caught.borrow().contains(emitted)
+                    || scope
+                        .get(name)
+                        .is_some_and(|local| local.ty == Scalar::error()) =>
+            {
+                Ok(emitted)
+            }
             _ => invalid(format!("{name:?} is not a caught error")),
         }
     }
@@ -690,6 +697,27 @@ impl Emitter<'_> {
     /// The thrown object of a caught error, if it is an instance of a class extending `Error`.
     fn caught_object(caught: &str, root: &str) -> String {
         format!("{caught}.value.as_deref().and_then(|value| value.downcast_ref::<{root}>())")
+    }
+
+    /// Rejecting twice with the same class instance makes two error wrappers.
+    /// Compare the original handles, evaluating each operand exactly once.
+    pub(super) fn same_reason(&self, left: &str, right: &str) -> String {
+        let compare = |a: &str, b: &str| {
+            if self.data_reasons {
+                format!("self::__tsr_dyn::same_reason(&{a}, &{b})")
+            } else {
+                format!("{a}.same_reason(&{b})")
+            }
+        };
+        let Some(root) = self.error_root() else {
+            return compare(left, right);
+        };
+        let a = Self::caught_object("__tsr_left", &root);
+        let b = Self::caught_object("__tsr_right", &root);
+        let fallback = compare("__tsr_left", "__tsr_right");
+        format!(
+            "{{ let (__tsr_left, __tsr_right) = ({left}, {right}); match ({a}, {b}) {{ (Some(a), Some(b)) => self::__tsr_object::Handle::same(a, b), _ => {fallback} }} }}"
+        )
     }
 
     /// `error.name` or `error.message`: read from the thrown object when there is one (its

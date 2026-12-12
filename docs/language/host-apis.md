@@ -96,11 +96,17 @@ See [Callback arguments](async.md#callback-arguments) for extra arguments and sp
 
 ## `AbortController` and `AbortSignal`
 
-`new AbortController()`, `controller.signal`, `controller.abort()`, `signal.aborted`, `signal.throwIfAborted()`, `AbortSignal.abort()` and `AbortSignal.timeout(ms)`. Controllers and signals are shared handles (`controller.signal` is the same signal each time), also as optional parameters (`signal?.aborted`, `signal?.throwIfAborted()`). `abort()` keeps the first reason; `throwIfAborted()` throws Node.js's `AbortError: This operation was aborted`, or for a timeout signal `TimeoutError: The operation was aborted due to timeout`. The timeout is a timer of the event loop and, like Node.js's unref'd timer, does not keep the program running.
+`new AbortController()` creates a controller whose `signal` property returns the same shared signal each time. Read `signal.aborted` or call `signal.throwIfAborted()` to check for cancellation. Optional signals support `signal?.aborted` and `signal?.throwIfAborted()`.
+
+`controller.abort(reason?)` and `AbortSignal.abort(reason?)` accept the same reasons as `throw`, including primitives, supported data objects, errors and DOM exceptions. Omitting the reason or passing `undefined` selects Node.js's default `AbortError: This operation was aborted`. An explicit `null` stays `null`. Later calls still evaluate their arguments. The signal keeps the first reason and `throwIfAborted()` throws that value.
+
+`AbortSignal.timeout(ms)` aborts with `TimeoutError: The operation was aborted due to timeout`. Like Node.js's unref'd timer, it does not keep the program running.
+
+`AbortSignal.any(signals)` creates a distinct signal from an array of signals. If any inputs have already aborted, it takes the reason of the first aborted input in array order. Otherwise the first future abort wins, including a timeout. Nested combinations work even when intermediate signals go out of scope. Changing the input array later has no effect. `AbortSignal.any([])` never aborts.
 
 `new DOMException(message, name)` with a literal name is an error value: it can be thrown and rejected with, and a `catch` sees its `name` and `message` (`instanceof DOMException` is not supported).
 
-Not supported (failing at conversion): `abort(reason)`, `signal.reason`, `AbortSignal.any`, `addEventListener`/`removeEventListener` and `onabort`.
+The compiler rejects `signal.reason`, `addEventListener`, `removeEventListener` and `onabort`.
 
 ## Node.js Buffer
 

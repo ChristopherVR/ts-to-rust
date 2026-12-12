@@ -930,6 +930,8 @@ export function inferTypes(model, { seeds, imported, recordClasses = new Map(), 
     if (['RegExpExecArray', 'RegExpMatchArray'].includes(symbol?.name ?? type.aliasSymbol?.name)) return ['match'];
     if (symbol) {
       const info = classes.get(symbol) ?? dtsClasses.get(symbol);
+      // The checker merges all allocations of a record. Infer these from the resolved import instead.
+      if (info?.recordOrigin) return [];
       if (info && type.flags & F.Object && !type.getCallSignatures().length && !type.getConstructSignatures().length) {
         return ['class:' + info.order];
       }
@@ -1342,7 +1344,7 @@ export function inferTypes(model, { seeds, imported, recordClasses = new Map(), 
     });
   }
   for (const info of classes.values()) {
-    const instance = checker.getDeclaredTypeOfSymbol(info.symbol);
+    const instance = checker.getDeclaredTypeOfSymbol(info.recordOrigin ?? info.symbol);
     for (const key of own.get(info)) {
       const property = checker.getPropertyOfType(instance, key);
       const type = property && checker.getTypeOfSymbol(property);
@@ -2564,7 +2566,7 @@ export function inferTypes(model, { seeds, imported, recordClasses = new Map(), 
       const target = strip(condition.right);
       if (ts.isIdentifier(target) && (target.text === 'Array' || TYPED_ARRAY_NAMES.includes(target.text))
           && builtinPath(target)) return arrayTestFacts(list, target.text, truth);
-      const info = model.classOfIdentifier(target);
+      const info = model.requiredInstanceClass(condition) ?? model.classOfIdentifier(target);
       if (!info) return list;
       if (!truth) return list.filter(fact => !(fact.startsWith('class:') && chain(classByOrder.get(Number(fact.slice(6)))).includes(info)));
       // A catch binding (any thrown value) that is an instance of the class.
@@ -4803,6 +4805,9 @@ export function inferTypes(model, { seeds, imported, recordClasses = new Map(), 
           const symbol = checker.getSymbolAtLocation(child);
           if (symbol) mark(model.resolve(symbol));
           for (const info of model.constructorTables.get(child)?.choices.values() ?? []) mark(info.symbol);
+        } else if (ts.isBinaryExpression(child)) {
+          const info = model.requiredInstanceClass(child);
+          if (info) mark(info.symbol);
         }
         ts.forEachChild(child, visit);
       })(node);
@@ -6295,7 +6300,7 @@ export function coverage(model, types) {
   }
   for (const info of model.classes.values()) {
     for (const key of types.ownProperties(info)) {
-      const symbol = checker.getPropertyOfType(checker.getDeclaredTypeOfSymbol(info.symbol), key);
+      const symbol = checker.getPropertyOfType(checker.getDeclaredTypeOfSymbol(info.recordOrigin ?? info.symbol), key);
       count(info.decl, symbol && checker.getTypeOfSymbol(symbol), types.property(info, key, classRef));
     }
   }

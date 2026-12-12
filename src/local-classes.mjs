@@ -101,7 +101,7 @@ export function lowerLocalClasses({ checker, files, fail, edits, fresh, mixinCla
       }
       for (const member of item.statics) {
         const type = checker.getTypeAtLocation(member.name);
-        item.fields.push({ field: member.name.text, initializer: member.initializer,
+        item.fields.push({ field: member.name.text, member,
           type: checker.typeToString(type, item.statement, ts.TypeFormatFlags.NoTruncation) });
       }
     }
@@ -109,7 +109,7 @@ export function lowerLocalClasses({ checker, files, fail, edits, fresh, mixinCla
     if (!lowered.length) continue;
     const moved = new Set(lowered.map(item => item.statement));
     // Uses of the classes in the functions, outside the classes that move.
-    const outside = node => {
+    const outside = (node, visit = outside) => {
       const owner = staticOwner(node);
       if (owner?.name) return `${owner.envVar}.${node.name.text}`;
       if (ts.isIdentifier(node)) {
@@ -121,7 +121,7 @@ export function lowerLocalClasses({ checker, files, fail, edits, fresh, mixinCla
       if (ts.isNewExpression(node) && ts.isIdentifier(node.expression)) {
         const other = itemOf(checker.getSymbolAtLocation(node.expression));
         if (other?.name) {
-          const args = (node.arguments ?? []).map(argument => emitNode(argument, outside));
+          const args = (node.arguments ?? []).map(argument => emitNode(argument, visit));
           if (other.needsEnv) args.unshift(other.envVar);
           const typeArguments = node.typeArguments ? `<${node.typeArguments.map(type => type.getText(file)).join(', ')}>` : '';
           return `new ${other.name}${typeArguments}(${args.join(', ')})`;
@@ -131,7 +131,7 @@ export function lowerLocalClasses({ checker, files, fail, edits, fresh, mixinCla
         const other = itemOf(checker.getSymbolAtLocation(node.right));
         if (other?.needsEnv) {
           if (!stable(node.left)) fail(node.left, 'test a variable, `this` or a property of them with instanceof of a class in a function');
-          const left = emitNode(node.left, outside);
+          const left = emitNode(node.left, visit);
           return `(${left} instanceof ${other.name} && ${other.name}.${other.envOf}(${left}) === ${other.envVar})`;
         }
       }
@@ -269,7 +269,8 @@ export function lowerLocalClasses({ checker, files, fail, edits, fresh, mixinCla
       }
 
       const heritage = (item.node.heritageClauses ?? []).map(clause => emitNode(clause, child => rewrite(child, true))).join(' ');
-      const members = item.node.members.filter(member => !item.statics.length || !isStaticMember(member))
+      const members = item.node.members.filter(member => !ts.isClassStaticBlockDeclaration(member)
+        && (!item.statics.length || !isStaticMember(member)))
         .map(member => emitNode(member, child => rewrite(child, true)));
       if (item.needsEnv) {
         if (!ctor) members.unshift(implicitConstructor());
@@ -289,11 +290,100 @@ export function lowerLocalClasses({ checker, files, fail, edits, fresh, mixinCla
         text = `class ${item.envClass} { ${fields} constructor(${parameters}) { ${assigned} } ${methods} }\n` + text;
       }
       edits.get(file).push({ start: at, end: at, text, order: 0 });
-      // The declaration makes the environment where it runs.
-      const values = item.needsEnv ? item.fields.map(field => field.initializer ? emitNode(field.initializer, outside)
-        : field.item ? field.item.envVar : field.name) : [];
-      edits.get(file).push(item.needsEnv
-        ? { start: item.statement.getStart(file), end: item.statement.end, text: `const ${item.envVar} = new ${item.envClass}(${values.join(', ')});` }
+      // Run static fields and blocks where the declaration ran. Earlier fields
+      // are locals until the last field completes, then the environment owns
+      // them and later blocks can call methods on the initialized class.
+      const initialization = [];
+      const ready = new Map();
+      const materialize = () => {
+        if (!item.needsEnv) return;
+        const values = item.fields.map(field => field.member ? ready.get(field.field)
+          : field.item ? field.item.envVar : field.name);
+        initialization.push(`const ${item.envVar} = new ${item.envClass}(${values.join(', ')});`);
+      };
+      // In `const C = class Inner { ... }`, Inner and this are available
+      // during static initialization, but C remains in its temporal dead zone.
+      // TypeScript catches direct reads, not reads hidden behind method calls.
+      function checkClassBinding(source, entry) {
+        if (!ts.isClassExpression(item.node)) return;
+        const seen = new Set();
+        function inspect(member) {
+          if (seen.has(member)) return;
+          seen.add(member);
+          function scan(child) {
+            if (ts.isIdentifier(child) && !isTypePosition(child) && checker.getSymbolAtLocation(child) === item.symbol) {
+              fail(source, `a local class expression cannot access ${item.binding.text} before its binding is initialized; use the inner class name`);
+            }
+            if (ts.isPropertyAccessExpression(child)) {
+              const decl = checker.getSymbolAtLocation(child.name)?.valueDeclaration;
+              if (decl?.parent === item.node) inspect(decl);
+            }
+            if (ts.isNewExpression(child) && ts.isIdentifier(child.expression)
+                && itemOf(checker.getSymbolAtLocation(child.expression)) === item) inspectConstruction();
+            ts.forEachChild(child, scan);
+          }
+          ts.forEachChild(member, scan);
+        }
+        function inspectConstruction() {
+          for (const member of item.node.members) {
+            if (ts.isConstructorDeclaration(member) || ts.isPropertyDeclaration(member) && !isStaticMember(member)) inspect(member);
+          }
+        }
+        if (entry) inspect(entry);
+        else inspectConstruction();
+      }
+      const initial = node => {
+        const full = ready.size === item.statics.length;
+        const construct = ts.isNewExpression(node) && node.expression;
+        const test = ts.isBinaryExpression(node) && node.operatorToken.kind === K.InstanceOfKeyword && node.right;
+        const target = construct || test;
+        if (target && ts.isIdentifier(target) && itemOf(checker.getSymbolAtLocation(target)) === item) {
+          if (!full) fail(node, 'a local class cannot be constructed or tested before all static fields are initialized');
+          if (construct) checkClassBinding(node);
+        }
+        if (full && ts.isClassExpression(item.node) && ts.isPropertyAccessExpression(node)) {
+          const decl = checker.getSymbolAtLocation(node.name)?.valueDeclaration;
+          if (decl?.parent === item.node && ts.isMethodDeclaration(decl)) checkClassBinding(node, decl);
+        }
+        if (ts.isPropertyAccessExpression(node) && (node.expression.kind === K.ThisKeyword
+            || ts.isIdentifier(node.expression) && itemOf(checker.getSymbolAtLocation(node.expression)) === item)) {
+          const key = node.name.text;
+          for (let parent = node.parent; parent !== item.node; parent = parent.parent) {
+            if (!ts.isFunctionLike(parent)) continue;
+            if (!full) fail(node, 'a closure cannot capture local static state before all fields are initialized');
+            if (node.expression.kind === K.ThisKeyword && !ts.isArrowFunction(parent)) {
+              fail(node, 'use an arrow function to capture this in a local static block');
+            }
+          }
+          const member = item.node.members.find(member => isStaticMember(member) && member.name.text === key);
+          if (full && member) {
+            return `${item.statics.length ? item.envVar : item.name}.${key}`;
+          }
+          if (ready.has(key)) return ready.get(key);
+          fail(node, 'a local static initializer can access only earlier static fields until all fields are initialized');
+        }
+        if (node.kind === K.ThisKeyword || node.kind === K.SuperKeyword || ts.isIdentifier(node)
+            && itemOf(checker.getSymbolAtLocation(node)) === item && !isTypePosition(node)) {
+          fail(node, 'a local static initializer cannot use the class as a value');
+        }
+        return outside(node, initial);
+      };
+      if (!item.statics.length) materialize();
+      for (const member of item.node.members) {
+        if (ts.isClassStaticBlockDeclaration(member)) {
+          // Keep block-local declarations scoped independently, including
+          // repeated names in different initializers of the same class.
+          initialization.push(`${fresh('__tsr_static_block')}: ${emitNode(member.body, initial)}`);
+        } else if (item.statics.includes(member)) {
+          const field = item.fields.find(entry => entry.member === member);
+          const local = fresh(`__tsr_${item.binding.text}_${field.field}`);
+          initialization.push(`let ${local}: ${field.type} = ${emitNode(member.initializer, initial)};`);
+          ready.set(field.field, local);
+          if (ready.size === item.statics.length) materialize();
+        }
+      }
+      edits.get(file).push(initialization.length
+        ? { start: item.statement.getStart(file), end: item.statement.end, text: initialization.join('\n') }
         : blank(file.text, item.statement.getStart(file), item.statement.end));
 
       // Without a constructor: one taking the environment and the base class's arguments.
@@ -324,7 +414,6 @@ export function lowerLocalClasses({ checker, files, fail, edits, fresh, mixinCla
       if (found.some(other => other !== node && other.pos >= node.pos && other.end <= node.end)) return 'it declares a class in itself';
       if (ts.canHaveDecorators(node) && ts.getDecorators(node)?.length) return 'it is decorated';
       for (const member of node.members) {
-        if (ts.isClassStaticBlockDeclaration(member)) return 'it has a static block';
         if (isStaticMember(member)) {
           if (!member.name || !ts.isIdentifier(member.name)) return 'it has a non-identifier static member';
           if (ts.isPropertyDeclaration(member) && member.initializer) item.statics.push(member);
@@ -335,20 +424,12 @@ export function lowerLocalClasses({ checker, files, fail, edits, fresh, mixinCla
       }
       if (item.statics.length && (node.heritageClauses?.some(clause => clause.token === K.ExtendsKeyword)
           || [...hoisted.values()].some(other => baseOf(other) === item))) return 'it combines static fields and inheritance';
-      // Constructor arguments run before the environment exists, so they cannot
-      // refer to the local class or depend on its partially initialized state.
-      function needsClass(child) {
-        return child.kind === K.ThisKeyword || child.kind === K.SuperKeyword
-          || ts.isIdentifier(child) && itemOf(checker.getSymbolAtLocation(child)) === item
-          || ts.forEachChild(child, needsClass);
-      }
-      if (item.statics.some(member => needsClass(member.initializer))) return 'a static initializer needs the class itself';
       // Captures: names declared in the enclosing functions; and the local classes it uses.
       let problem;
       (function visit(node) {
         if (problem) return;
         // Static initializers stay at the declaration site. They need no captures.
-        if (item.statics.includes(node)) return;
+        if (item.statics.includes(node) || ts.isClassStaticBlockDeclaration(node)) return;
         if (ts.isIdentifier(node) && !(ts.isPropertyAccessExpression(node.parent) && node.parent.name === node)
             && !(ts.isQualifiedName(node.parent) && node.parent.right === node)
             && !((ts.isPropertyAssignment(node.parent) || ts.isClassElement(node.parent) || ts.isMethodSignature(node.parent)

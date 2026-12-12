@@ -1689,7 +1689,7 @@ impl<'m> Emitter<'m> {
                 let condition = self
                     .expression(test, scope)?
                     .expect(Scalar::Bool, "if condition")?;
-                self.line(depth, &format!("if {condition} {{"));
+                self.open_if(depth, &condition, scope);
                 for (index, branch) in [yes, no].into_iter().enumerate() {
                     if index == 1 {
                         self.line(depth, "} else {");
@@ -1704,6 +1704,18 @@ impl<'m> Emitter<'m> {
             _ => return invalid("tail block must end in return"),
         }
         Ok(())
+    }
+
+    // A condition can bind a computed value, such as a settled rejection
+    // reason. Keep the block out of the if header (blocks_in_conditions).
+    fn open_if(&self, depth: usize, condition: &str, scope: &Scopes) {
+        if condition.starts_with('{') {
+            let name = self.fresh_local_name("__tsr_test", scope);
+            self.line(depth, &format!("let {name}: bool = {condition};"));
+            self.line(depth, &format!("if {name} {{"));
+        } else {
+            self.line(depth, &format!("if {condition} {{"));
+        }
     }
 
     fn thrown(&self, value: &Expr, scope: &Scopes) -> Result<String> {
@@ -2197,7 +2209,7 @@ impl<'m> Emitter<'m> {
                     condition = format!("({condition}) && ({inner})");
                     yes = inner_yes;
                 }
-                self.line(depth, &format!("if {condition} {{"));
+                self.open_if(depth, &condition, scope);
                 self.block(yes, scope, result, depth, in_loop)?;
                 if let Some(no) = no
                     && !no.is_empty()
@@ -8436,16 +8448,10 @@ impl<'m> Emitter<'m> {
                         .expression(right, scope)?
                         .expect(Scalar::error(), "rejection reason")?;
                     let negate = if matches!(op, Binary::Ne) { "!" } else { "" };
+                    let same = self.same_reason(&left.rust, &right);
                     return Ok(Rendered {
                         ty: Scalar::Bool,
-                        rust: if self.data_reasons {
-                            format!(
-                                "{negate}self::__tsr_dyn::same_reason(&{}, &{right})",
-                                left.rust
-                            )
-                        } else {
-                            format!("{negate}{}.same_reason(&{right})", left.rust)
-                        },
+                        rust: format!("{negate}{same}"),
                     });
                 }
                 if matches!(left.ty, Scalar::Bytes | Scalar::DataView) {

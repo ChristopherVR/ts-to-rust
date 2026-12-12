@@ -114,6 +114,10 @@ fn optional_signal() -> Scalar {
     Scalar::optional(abort_signal()).expect("an optional signal")
 }
 
+fn signals() -> Scalar {
+    Scalar::array(abort_signal()).expect("an array of abort signals")
+}
+
 fn optional_bool() -> Scalar {
     Scalar::optional(Scalar::Bool).expect("an optional boolean")
 }
@@ -717,6 +721,33 @@ const OPS: &[Op] = &[
         "aborted_signal()",
         None,
         [],
+        Returns::Type(abort_signal),
+        false
+    ),
+    op!(
+        "abortReason",
+        ABORT,
+        "abort_reason",
+        None,
+        [Value(controller), Value(Scalar::error)],
+        Returns::Type(void),
+        false
+    ),
+    op!(
+        "abortedSignalReason",
+        ABORT,
+        "aborted_signal_reason",
+        None,
+        [Value(Scalar::error)],
+        Returns::Type(abort_signal),
+        false
+    ),
+    op!(
+        "abortAny",
+        ABORT,
+        "any",
+        None,
+        [Value(signals)],
         Returns::Type(abort_signal),
         false
     ),

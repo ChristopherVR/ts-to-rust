@@ -2,23 +2,25 @@
 /// docs/language/host-apis.md).
 ///
 /// A signal is a shared handle (an `AbortController` and its `signal` are one state). Aborting
-/// stores Node.js's default reason, a `DOMException` named `AbortError`; `AbortSignal.timeout`
+/// stores the first reason, defaulting to a `DOMException` named `AbortError`; `AbortSignal.timeout`
 /// aborts with a `TimeoutError` from a timer that, as in Node.js, does not keep the event loop
 /// running. Event listeners are not provided. Std only.
 pub mod __tsr_host_abort {
     #![allow(dead_code)]
 
-    use super::__tsr_error::Error;
-    use ::std::sync::{Arc, Mutex};
+    use super::__tsr_error::{Error, Primitive};
+    use ::std::sync::{Arc, Mutex, OnceLock, Weak};
 
     #[derive(Clone, Debug, Default)]
-    pub struct AbortSignal(Arc<Mutex<Option<Reason>>>);
+    pub struct AbortSignal(Arc<State>);
 
-    /// Why a signal aborted: the `DOMException` `throwIfAborted` throws.
-    #[derive(Clone, Copy, Debug)]
-    enum Reason {
-        Abort,
-        Timeout,
+    #[derive(Debug, Default)]
+    struct State {
+        reason: OnceLock<Arc<Error>>,
+        // Composite signals subscribe directly to their original sources so
+        // dropping an intermediate signal cannot break a chain of any() calls.
+        sources: Vec<AbortSignal>,
+        dependents: Mutex<Vec<Weak<State>>>,
     }
 
     impl PartialEq for AbortSignal {
@@ -32,18 +34,60 @@ pub mod __tsr_host_abort {
     #[derive(Clone, Debug, Default, PartialEq, Eq)]
     pub struct AbortController(AbortSignal);
 
-    fn state(signal: &AbortSignal) -> ::std::sync::MutexGuard<'_, Option<Reason>> {
+    fn dependents(signal: &AbortSignal) -> ::std::sync::MutexGuard<'_, Vec<Weak<State>>> {
         signal
             .0
+            .dependents
             .lock()
             .unwrap_or_else(::std::sync::PoisonError::into_inner)
     }
 
-    fn abort_with(signal: &AbortSignal, reason: Reason) {
-        let mut state = state(signal);
-        if state.is_none() {
-            *state = Some(reason);
+    fn abort_with(signal: &AbortSignal, reason: Arc<Error>) {
+        if signal.0.reason.set(reason.clone()).is_ok() {
+            for target in dependents(signal)
+                .drain(..)
+                .filter_map(|weak| weak.upgrade())
+            {
+                let _ = target.reason.set(reason.clone());
+            }
         }
+    }
+
+    /// AbortSignal.any takes the first already aborted input in array order,
+    /// otherwise the first future abort, independent of input order.
+    pub fn any(signals: Vec<AbortSignal>) -> AbortSignal {
+        let mut seen = ::std::collections::HashSet::new();
+        let mut state = State::default();
+        for signal in signals {
+            if let Some(reason) = signal.0.reason.get() {
+                let result = AbortSignal::default();
+                abort_with(&result, reason.clone());
+                return result;
+            }
+            let sources = if signal.0.sources.is_empty() {
+                ::std::slice::from_ref(&signal)
+            } else {
+                &signal.0.sources
+            };
+            for source in sources {
+                if seen.insert(Arc::as_ptr(&source.0)) {
+                    state.sources.push(source.clone());
+                }
+            }
+        }
+        let result = AbortSignal(Arc::new(state));
+        for source in &result.0.sources {
+            let mut targets = dependents(source);
+            if let Some(reason) = source.0.reason.get() {
+                let _ = result.0.reason.set(reason.clone());
+                break;
+            }
+            if targets.len() == targets.capacity() {
+                targets.retain(|target| target.strong_count() != 0);
+            }
+            targets.push(Arc::downgrade(&result.0));
+        }
+        result
     }
 
     /// `new AbortController()`.
@@ -56,31 +100,33 @@ pub mod __tsr_host_abort {
         controller.0
     }
 
-    /// `controller.abort()`: aborts the signal (once) with an `AbortError`.
+    fn default_reason() -> Error {
+        Error::new(
+            "AbortError",
+            "This operation was aborted".encode_utf16().collect(),
+        )
+    }
+
     pub fn abort(controller: AbortController) {
-        abort_with(&controller.0, Reason::Abort);
+        abort_reason(controller, default_reason());
+    }
+
+    pub fn abort_reason(controller: AbortController, reason: Error) {
+        let reason = match reason.reason() {
+            Some(Primitive::Undefined) => default_reason(),
+            _ => reason,
+        };
+        abort_with(&controller.0, Arc::new(reason));
     }
 
     /// `signal.aborted`.
     pub fn aborted(signal: AbortSignal) -> bool {
-        state(&signal).is_some()
+        signal.0.reason.get().is_some()
     }
 
     /// `signal.throwIfAborted()`.
     pub fn throw_if_aborted(signal: AbortSignal) -> Result<(), Error> {
-        match *state(&signal) {
-            None => Ok(()),
-            Some(Reason::Abort) => Err(Error::new(
-                "AbortError",
-                "This operation was aborted".encode_utf16().collect(),
-            )),
-            Some(Reason::Timeout) => Err(Error::new(
-                "TimeoutError",
-                "The operation was aborted due to timeout"
-                    .encode_utf16()
-                    .collect(),
-            )),
-        }
+        signal.0.reason.get().map_or(Ok(()), |e| Err((**e).clone()))
     }
 
     /// `signal?.aborted` of a signal that may be `undefined`.
@@ -95,9 +141,13 @@ pub mod __tsr_host_abort {
 
     /// `AbortSignal.abort()`: a signal already aborted.
     pub fn aborted_signal() -> AbortSignal {
-        let signal = AbortSignal::default();
-        abort_with(&signal, Reason::Abort);
-        signal
+        aborted_signal_reason(default_reason())
+    }
+
+    pub fn aborted_signal_reason(reason: Error) -> AbortSignal {
+        let controller = controller();
+        abort_reason(controller.clone(), reason);
+        signal(controller)
     }
 
     // @helper host_abort_timeout
@@ -112,7 +162,13 @@ pub mod __tsr_host_abort {
         let signal = AbortSignal::default();
         let target = signal.clone();
         super::__tsr_async::set_background_timeout(delay, move || {
-            abort_with(&target, Reason::Timeout);
+            let reason = Error::new(
+                "TimeoutError",
+                "The operation was aborted due to timeout"
+                    .encode_utf16()
+                    .collect(),
+            );
+            abort_with(&target, Arc::new(reason));
             Ok(())
         });
         signal

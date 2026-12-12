@@ -2181,6 +2181,12 @@ ${fields.map(field => `  ${field.key}: ${field.type} = undefined;\n`).join('')}}
         edits.push({ pos: node.getStart(source), end: node.end, text: '' });
         return;
       }
+      const requiredClass = model.requiredInstanceClass(node);
+      if (requiredClass) {
+        edits.push({ pos: node.right.getStart(source), end: node.right.end, text: classValue(requiredClass, classRef) });
+        visit(node.left);
+        return;
+      }
       if (ts.isPropertyAccessExpression(node) && !isWriteTarget(node) && types.constructorProperty(node)) {
         if (!isPureRead(node.expression)) jsFail(node, 'a constructor read from a property needs a plain receiver');
         edits.push({ pos: node.getStart(source), end: node.end, text: classValue(types.constructorProperty(node), classRef) });

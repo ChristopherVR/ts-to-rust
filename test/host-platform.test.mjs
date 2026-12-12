@@ -370,7 +370,54 @@ export async function promises(): Promise<string> {
   await matchesNode(t, source);
 });
 
-test('AbortController, AbortSignal.timeout and DOMException match Node', async t => {
+test('AbortController.abort and AbortSignal.abort preserve custom reasons, including through any', async t => {
+  await matchesNode(t, `
+function report(signal: AbortSignal): string {
+  try { signal.throwIfAborted(); return 'running'; }
+  catch (error) {
+    if (typeof error === 'number') return 'number:' + (1 / error);
+    return typeof error + ':' + String(error);
+  }
+}
+export function customReasons(): string {
+  const controller = new AbortController();
+  const combined = AbortSignal.any([controller.signal, AbortSignal.any([])]);
+  let calls = 0;
+  const next = (): string => { calls++; return 'cancel-' + calls; };
+  controller.abort(next());
+  controller.abort(next());
+  return [String(calls), report(controller.signal), report(combined),
+    report(AbortSignal.any([combined, AbortSignal.abort('ignored')])),
+    report(AbortSignal.abort(-0)), report(AbortSignal.abort(null)), report(AbortSignal.abort(false)),
+    report(AbortSignal.abort(undefined)), report(AbortSignal.abort(new RangeError('range'))),
+    report(AbortSignal.abort(new DOMException('stopped', 'AbortError')))].join('|');
+}
+export function objectReason(): string {
+  const reason = { code: 7 };
+  const signal = AbortSignal.abort(reason);
+  const combined = AbortSignal.any([signal]);
+  reason.code = 8;
+  try { combined.throwIfAborted(); return 'running'; }
+  catch (error) { return String((error as { code: number }).code); }
+}
+`);
+});
+
+test('AbortSignal.any propagates through nested signals without timers', async t => {
+  const { space } = await matchesNode(t, `
+export function nested(): string {
+  const controller = new AbortController();
+  let current = controller.signal;
+  for (let i = 0; i < 32; i++) current = AbortSignal.any([current, current]);
+  const before = current.aborted;
+  controller.abort();
+  return String(before) + ':' + current.aborted + ':' + (current === controller.signal);
+}
+`);
+  assert.doesNotMatch(space.read('generated.rs'), /set_background_timeout/u);
+});
+
+test('AbortController, AbortSignal.any, AbortSignal.timeout and DOMException match Node', async t => {
   const source = `
 function check(signal: AbortSignal | undefined): string {
   try {
@@ -402,13 +449,40 @@ class Log {
   put(entry: string): void { this.text += entry + ' '; }
 }
 
+function combine(signals: AbortSignal[]): AbortSignal { return AbortSignal.any(signals); }
+export function composite(): string {
+  const a = new AbortController();
+  const b = new AbortController();
+  const inputs = [a.signal, b.signal, a.signal];
+  const both = combine(inputs);
+  const nested = AbortSignal.any([AbortSignal.any([b.signal]), both]);
+  const empty = AbortSignal.any([]);
+  const out = [typeof AbortSignal.any, check(both), check(nested), check(empty),
+    String(both === a.signal), String(both === combine(inputs)), String(empty === AbortSignal.any([]))];
+  inputs.pop();
+  inputs.pop();
+  b.abort();
+  out.push(check(a.signal), check(both), check(nested), check(empty), check(combine(inputs)));
+  return out.join(' ');
+}
+
 export async function timeout(): Promise<string> {
   const log = new Log();
   const signal = AbortSignal.timeout(150);
+  const early = new AbortController();
+  const late = new AbortController();
+  const first = AbortSignal.any([signal, early.signal]);
+  const second = AbortSignal.any([late.signal, AbortSignal.any([signal])]);
+  early.abort();
   log.put(check(signal));
   await new Promise<void>(resolve => setTimeout(() => resolve(), 50));
   log.put(check(signal));
   await new Promise<void>(resolve => setTimeout(() => resolve(), 300));
+  late.abort();
+  log.put(check(first));
+  log.put(check(second));
+  log.put(check(AbortSignal.any([early.signal, signal])));
+  log.put(check(AbortSignal.any([signal, early.signal])));
   log.put(check(signal));
   // A pending timeout signal does not keep the program running.
   AbortSignal.timeout(100000);

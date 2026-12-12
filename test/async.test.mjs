@@ -384,7 +384,86 @@ export async function trace(): Promise<string> {
   try { await Promise.all([task, task]); } catch (e) {
     if (e instanceof Failure) e.count++;
   }
+  const results = await Promise.allSettled([task, task]);
+  for (const item of results) {
+    if (item.status === 'rejected' && item.reason instanceof Failure) item.reason.count++;
+  }
   return String(message) + '/' + failure.count;
+}
+`, ['trace']);
+});
+
+test('allSettled narrows built-in and custom errors and compares original instances', async t => {
+  await compare(t, `
+class Failure extends Error {
+  count = 0;
+  constructor(label: string) { super(label); this.name = 'Failure'; }
+  bump(): number { return ++this.count; }
+}
+class Child extends Failure {}
+export async function trace(): Promise<string> {
+  const failure = new Child('broken');
+  const other = new Failure('broken');
+  const entries = await Promise.allSettled([Promise.reject<number>(failure), Promise.reject<number>(failure),
+    Promise.reject<number>(other), Promise.reject<number>(new TypeError('type')), Promise.reject<number>('primitive'), 7]);
+  let log = '';
+  for (const item of entries) {
+    if (item.status !== 'rejected') continue;
+    if (item.reason instanceof Child) log += 'child';
+    if (item.reason instanceof Failure) {
+      log += item.reason.message + item.reason.bump();
+      log += String(item.reason === failure) + String(other !== item.reason);
+    } else if (item.reason instanceof TypeError) log += item.reason.name;
+    else log += String(item.reason);
+  }
+  const a = entries[0]!;
+  const b = entries[1]!;
+  const c = entries[2]!;
+  if (a.status === 'rejected' && b.status === 'rejected' && c.status === 'rejected') {
+    log += String(a.reason === b.reason) + String(a.reason === c.reason);
+    try { await Promise.reject(a.reason); } catch (e) {
+      if (e instanceof Child) log += String(e === failure) + e.count;
+    }
+  }
+  return log + '/' + failure.count + '/' + other.count;
+}
+`, ['trace']);
+});
+
+test('allSettled compares mixed rejection reasons by primitive value or object identity', async t => {
+  await compare(t, `
+class Failure extends Error {
+  hits = 0;
+  constructor() { super('same'); this.name = 'Failure'; }
+}
+export async function trace(): Promise<string> {
+  const first = new Failure();
+  const second = new Failure();
+  const payload = { code: 3 };
+  const repeated = Promise.reject<number>(new RangeError('same'));
+  const results = await Promise.allSettled([
+    Promise.reject<number>(first), Promise.reject<number>(second), Promise.reject<number>(first),
+    Promise.reject<number>('Failure: same'), Promise.reject<number>(0), Promise.reject<number>(-0),
+    Promise.reject<number>('0'), Promise.reject<number>(false), Promise.reject<number>(null),
+    Promise.reject<number>(undefined), Promise.reject<number>(NaN), Promise.reject<number>(0n),
+    repeated, repeated, Promise.reject<number>(new RangeError('same')),
+    Promise.reject<number>(payload), Promise.reject<number>(payload), Promise.reject<number>({ code: 3 }), 42
+  ]);
+  let log = '';
+  for (const a of results) {
+    if (a.status !== 'rejected') continue;
+    if (a.reason === first) log += 'first';
+    if (second === a.reason) log += 'second';
+    if (a.reason instanceof Failure) a.reason.hits++;
+    if (a.reason instanceof Error) log += a.reason.message;
+    log += typeof a.reason + ':' + String(a.reason) + ':';
+    for (const b of results) {
+      if (b.status !== 'rejected') continue;
+      log += a.reason === b.reason ? '1' : '0';
+    }
+    log += '/';
+  }
+  return log + first.hits + '/' + second.hits;
 }
 `, ['trace']);
 });
