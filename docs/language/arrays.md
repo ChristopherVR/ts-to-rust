@@ -4,7 +4,7 @@ title: Arrays
 
 # Arrays
 
-A numeric index can read a union such as `number[] | Uint16Array` directly. The compiler evaluates the receiver and index once and returns `undefined` for a missing element. Only one numeric typed array type can participate in this union. Use `Array.isArray` to narrow to the ordinary array.
+A numeric index can read a union such as `number[] | Uint16Array` or `Buffer | Uint8Array | number[]` directly. The compiler evaluates the receiver and index once and returns `undefined` for a missing element. Only one numeric typed array type can participate in this union. Use `Array.isArray` to narrow to the ordinary array.
 
 ## Ownership
 

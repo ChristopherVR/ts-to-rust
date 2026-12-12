@@ -26,6 +26,46 @@ export function run(): string {
 }`, ['run']);
 });
 
+test('array predicates distinguish typed arrays and subclasses and evaluate receivers once', async t => {
+  await compareStrings(t, `
+class List extends Array<number> {}
+function show(v: number[] | Uint16Array): string {
+  return [String(v instanceof Array), String(Array.isArray(v)), String(v instanceof Uint16Array),
+    String(v instanceof Float32Array)].join(',');
+}
+function nullable(v: number[] | Uint16Array | null | undefined): string {
+  return String(Array.isArray(v)) + '/' + String(v instanceof Uint16Array);
+}
+class Source {
+  calls = 0;
+  take(): number[] | Uint16Array { return ++this.calls === 1 ? [8] : new Uint16Array(3); }
+}
+export function trace(): string {
+  const list = new List();
+  const s = new Source();
+  const buffer = new ArrayBuffer(2);
+  return [String(buffer instanceof ArrayBuffer), String(buffer instanceof Uint8Array), show([1]), show(new Uint16Array(1)), nullable(null), nullable(undefined), nullable([0]),
+    nullable(new Uint16Array(1)), String(Array.isArray(list)), String(list instanceof Array),
+    String(s.take() instanceof Array), String(s.take() instanceof Uint16Array),
+    String(Array.isArray(s.take())), String(s.calls)].join('|');
+}`, ['trace']);
+});
+
+test('array predicates recognize Buffers as Uint8Array instances', async t => {
+  await matchesNodeIn(t, `
+import { Buffer } from 'node:buffer';
+type Data = Buffer | Uint8Array | number[];
+function tags(v: Data): string {
+  let index = 0;
+  const first = v[index++];
+  return [String(v instanceof Uint8Array), String(Array.isArray(v)), String(v instanceof Array),
+    String(Buffer.isBuffer(v)), String(first), String(index), String(v[-1]), String(v[0.25]), String(v[8])].join(',');
+}
+export function trace(): string {
+  return [tags(Buffer.from('hi')), tags(new Uint8Array(3)), tags([1, 2])].join('/');
+}`, [{}]);
+});
+
 test('nullable array reads and pop preserve null separately from missing elements', async t => {
   await compareStrings(t, `
 class Queue {

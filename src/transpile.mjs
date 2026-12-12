@@ -1680,6 +1680,11 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       if (iterator?.type === target) return iterator.ir;
     }
     const union = unionAt(target);
+    if (value.type === 'bytes' && union?.members.includes('typed<u8>')) {
+      // The union owns its byte member. Apply the same sharing check as
+      // storing the borrowed window directly in an owned Uint8Array.
+      value = { type: 'typed<u8>', ir: coerce(value, 'typed<u8>', node) };
+    }
     if (union && union.members.includes(value.type)) {
       // A member flowing into a union (or an optional or nullable union). The union owns an
       // array member: a local moves in at its last use (JavaScript would share it).
@@ -3934,11 +3939,12 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
         return { type: 'optionalnumber', ir: { kind: 'typedat', input: input.ir, index: index.ir, float: floatTyped(input.type) } };
       }
       const members = unionOf(input.type);
-      if (index.type === 'f64' && members?.every(member => elementOf(member) === 'f64' || numericTyped(member))) {
+      if (index.type === 'f64' && members?.every(member => member === 'host<buffer>' || elementOf(member) === 'f64' || numericTyped(member))) {
         const name = '__tsr_indexed' + chainCount++;
         const held = input.ir.kind === 'variable' ? input.ir : { kind: 'variable', name };
         const read = member => {
           const array = { kind: 'union', op: 'get', value: held, type: member };
+          if (member === 'host<buffer>') return { kind: 'host', op: 'buffer.optionalGet', args: [array, index.ir] };
           return numericTyped(member) ? { kind: 'typedat', input: array, index: index.ir, float: floatTyped(member) }
             : { kind: 'arrayat', input: array, index: index.ir };
         };
@@ -7967,17 +7973,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
         && target.expression.text === 'Array' && builtin(target.expression) && target.name.text === 'isArray') {
       // `Array.isArray(x)`: the member a union holds; otherwise decided by the type.
       if (node.arguments.length !== 1 || ts.isSpreadElement(node.arguments[0])) fail(node, 'Array.isArray takes one argument');
-      const value = expression(node.arguments[0], locals);
-      const array = unionArray(value.type);
-      // A typed array is not an array.
-      const held = unionArray(definedOf(value.type) ?? value.type);
-      if (held && typedOf(held) && isPure(node.arguments[0])) return { type: 'bool', ir: FALSE };
-      if (array && !typedOf(array)) return { type: 'bool', ir: { kind: 'union', op: 'is', value: value.ir, type: array } };
-      if (!isPure(node.arguments[0])) fail(node, 'Array.isArray of an expression with side effects is unsupported');
-      if (elementOf(value.type)) return { type: 'bool', ir: TRUE };
-      if (UNION_ORDER.includes(value.type) || unionOf(value.type) || recordOf(value.type) || classOf(value.type)
-          || dictOf(value.type) || keyOf(value.type) || typedOf(value.type) || value.type === 'bytes') return { type: 'bool', ir: FALSE };
-      fail(node, `Array.isArray of ${value.type} is unsupported`);
+      return arrayTest(node.arguments[0], 'Array', locals);
     }
     const args = () => node.arguments.map(arg => expression(arg, locals));
     const expectTypes = (values, types) => {
@@ -13709,6 +13705,46 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       args: callArguments(info.ctorBinding, node, args, locals) } };
   }
 
+  // Array.isArray and the built-in array constructors test the runtime
+  // alternative, including Buffer's Uint8Array prototype.
+  function arrayTest(node, name, locals) {
+    const value = expression(node, locals);
+    if (value.type === DYN) fail(node, 'an array test needs a known value type');
+    const type = unshared(value.type);
+    const base = nullishOf(type) ?? definedOf(type) ?? type;
+    const members = unionOf(base);
+    const target = TYPED_ARRAYS.get(name);
+    const matches = member => {
+      if (name === 'Array') return elementOf(member) || member === 'match'
+        || classOf(member) && classList.some(info => info.name === classOf(member) && info.items);
+      if (member === 'host<buffer>') return name === 'Uint8Array';
+      if (heldMember(member) === 'typed<u8>' && isArrayBuffer(checker.getNonNullableType(typeAt(node)))) {
+        return name === 'ArrayBuffer';
+      }
+      return target && typedOf(heldMember(member)) === target;
+    };
+    const selected = (members ?? [base]).filter(matches);
+    const test = ir => {
+      if (!selected.length) return FALSE;
+      if (!members || selected.length === members.length) return TRUE;
+      return selected.map(type => ({ kind: 'union', op: 'is', value: ir, type }))
+        .reduce((left, right) => ({ kind: 'binary', op: '||', left, right }));
+    };
+    const present = ir => ({ kind: 'isundefined', value: ir, negate: true });
+    const check = ir => {
+      if (nullishOf(type)) {
+        const inner = { kind: 'unwrap', value: ir };
+        return { kind: 'binary', op: '&&', left: present(ir), right: { kind: 'binary', op: '&&',
+          left: present(inner), right: test({ kind: 'unwrap', value: inner }) } };
+      }
+      if (definedOf(type)) return { kind: 'binary', op: '&&', left: present(ir), right: test({ kind: 'unwrap', value: ir }) };
+      return test(ir);
+    };
+    if (!value.ir || value.ir.kind === 'variable') return { type: 'bool', ir: check(value.ir) };
+    const local = '__tsr_array_test' + chainCount++;
+    return { type: 'bool', ir: { kind: 'bind', name: local, value: value.ir, then: check({ kind: 'variable', name: local }) } };
+  }
+
   function instanceOfIr(node, locals) {
     const right = stripParens(node.right);
     if (ts.isIdentifier(right) && right.text === 'Error' && builtin(right)) {
@@ -13730,22 +13766,8 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       }
       return { type: 'bool', ir: { kind: 'caughtis', name: caught.name, class: info.name } };
     }
-    if (ts.isIdentifier(right) && ['Uint8Array', 'ArrayBuffer'].includes(right.text) && builtin(right)) {
-      // Compiled bytes are always a Uint8Array, never an ArrayBuffer (see valueType).
-      const value = expression(node.left, locals);
-      if (!['bytes', 'typed<u8>'].includes(value.type)) fail(node.left, 'instanceof ' + right.text + ' requires bytes');
-      if (!isPure(node.left)) fail(node.left, 'instanceof of bytes needs a pure operand');
-      return { type: 'bool', ir: right.text === 'Uint8Array' ? TRUE : FALSE };
-    }
-    if (ts.isIdentifier(right) && right.text === 'Array' && builtin(right)) {
-      // Arrays and instances of classes extending Array (which no class extends) are arrays.
-      const value = expression(node.left, locals);
-      if (!isPure(node.left)) fail(node.left, 'instanceof Array needs a pure operand');
-      if (elementOf(value.type)) return { type: 'bool', ir: TRUE };
-      const root = objectOf(value.type) && !definedOf(value.type) && classList.find(info => info.name === objectOf(value.type));
-      if (root) return { type: 'bool', ir: root.items ? TRUE : FALSE };
-      fail(node.left, 'instanceof Array requires an array or an object of a compiled class');
-    }
+    if (ts.isIdentifier(right) && (right.text === 'Array' || right.text === 'ArrayBuffer' || TYPED_ARRAYS.has(right.text))
+        && builtin(right)) return arrayTest(node.left, right.text, locals);
     let info = (ts.isIdentifier(right) || ts.isPropertyAccessExpression(right)) && classBySymbol.get(targetSymbol(right));
     if (!info && ts.isIdentifier(right) && right.text === 'Error' && builtin(right) && errorRoot) info = errorRoot;
     if (!info) fail(node.right, 'instanceof requires a class declared in the compiled modules');

@@ -2737,6 +2737,71 @@ test('reader subclasses take byte windows from constructor data', async t => {
   ['--compile-package', 'readers']);
 });
 
+test('array tests narrow plain arrays away from typed windows in package code', async t => {
+  await matchesNode(t, [{ readers: {
+    'package.json': JSON.stringify({ name: 'readers', main: 'index.js', types: 'index.d.ts' }),
+    'index.d.ts': 'export function run(): string;',
+    'index.js': `
+      function instance(flag) {
+        var values = flag ? [10, 20] : new Uint8Array([30, 40]);
+        if (!(values instanceof Uint8Array)) return values.join(',');
+        var bytes = values.subarray(1);
+        return String(bytes[0]);
+      }
+      function read(flag) {
+        var data = flag ? [10,20] : new Uint8Array([30,40]);
+        if (Array.isArray(data)) return data.join(':');
+        var window = data.subarray(1);
+        return String(window[0]);
+      }
+      exports.run = function() { return read(false) + '/' + read(true) + instance(true) + instance(false); };`,
+  } }], "import { run } from 'readers'; export function trace(): string { return run(); }",
+  ['--compile-package', 'readers']);
+});
+
+test('mixed byte reader windows preserve method errors and bound evaluation order', async t => {
+  await matchesNode(t, [{ readers: {
+    'package.json': JSON.stringify({ name: 'readers', main: 'index.js', types: 'index.d.ts' }),
+    'index.d.ts': 'export function run(): string;',
+    'index.js': `
+      function Reader(data) { this.data = data; this.calls = 0; }
+      Reader.prototype.bound = function(n) { this.calls++; return n; };
+      Reader.prototype.read = function() {
+        var bytes = this.data.subarray(this.bound(-2), this.bound(4));
+        return String(Buffer.isBuffer(bytes)) + ':' + String(bytes[0]) + '/' + bytes.length;
+      };
+      function read(reader) {
+        try { return reader.read() + ':' + reader.calls; }
+        catch (e) { return e.name + ':' + e.message + ':' + reader.calls; }
+      }
+      exports.run = function() {
+        return [read(new Reader(new Uint8Array([4, 5, 6]))), read(new Reader(Buffer.from('abc'))), read(new Reader([4, 5])),
+          read(new Reader('hello')), read(new Reader(null)), read(new Reader(undefined))].join('|');
+      };`,
+  } }], "import { run } from 'readers'; export function trace(): string { return run(); }",
+  ['--compile-package', 'readers']);
+});
+
+test('byte-only reader dispatch preserves Buffer windows with omitted bounds', async t => {
+  await matchesNode(t, [{ readers: {
+    'package.json': JSON.stringify({ name: 'readers', main: 'index.js', types: 'index.d.ts' }),
+    'index.d.ts': 'export function run(): string;',
+    'index.js': `
+      function Reader(data) { this.data = data; }
+      Reader.prototype.read = function() {
+        var bytes = this.data.subarray();
+        return String(Buffer.isBuffer(bytes)) + String(bytes[0]) + '/' + bytes.length;
+      };
+      function read(reader) {
+        return reader.read();
+      }
+      exports.run = function() {
+        return [read(new Reader(new Uint8Array([4, 5, 6]))), read(new Reader(Buffer.from('xy')))].join('|');
+      };`,
+  } }], "import { run } from 'readers'; export function trace(): string { return run(); }",
+  ['--compile-package', 'readers']);
+});
+
 const copyOptions = `
   function own(o, k) { return Object.prototype.hasOwnProperty.call(o, k); }
   exports.merge = function(target) {

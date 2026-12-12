@@ -109,6 +109,8 @@ Constant data properties given to a function at load time become module constant
 
 Runtime package functions can use [Node Buffer operations](../language/host-apis.md#node-js-buffer). The compiler recognizes the built-in global and its module-level aliases, including tests for `Buffer.alloc` and `Buffer.from !== Uint8Array.from`. A local parameter named `Buffer` keeps its own meaning.
 
+A reader can distinguish ordinary arrays from typed views with `Array.isArray` or `instanceof`. On a field holding a Buffer or Uint8Array, `subarray(start, end)` keeps the byte view’s kind. The bounds can be omitted. If the same field can hold ordinary arrays, strings, `null` or `undefined`, a missing receiver throws before the bounds run. An ordinary array or string throws after evaluating the bounds. Storing a window as owned bytes requires that copying it cannot change observable behavior.
+
 ## Step 3: type inference
 
 `src/infer.mjs` infers a type for every binding, parameter, property and function result: a whole-program fixpoint over sets of facts (`number`, `string`, `boolean`, `null`, `undefined`, regular expressions, instances of the package's classes, arrays of a unified element slot, records of field slots, and function values).

@@ -26,6 +26,7 @@
 // their target may be. Identity uses (`===`, `!==`, `Object.is`, Map keys and Set elements,
 // `includes`/`indexOf` arguments) mark every memory their operand may be as observed.
 import ts from 'typescript';
+import { isNodeDeclarationFile } from './host.mjs';
 
 const K = ts.SyntaxKind;
 const TYPED = new Set(['Uint8Array', 'Uint8ClampedArray', 'Int8Array', 'Uint16Array', 'Int16Array', 'Uint32Array',
@@ -157,6 +158,12 @@ export function createAliases({ checker, files, isDefaultLibrary, identity }) {
   const holdsAt = node => holds(typeAt(node));
   const elementsHoldAt = node => elementsHold(typeAt(node));
   const trackedAt = node => isTracked(typeAt(node));
+  // A null check observes absence, never the identity of a live collection.
+  const nullish = node => {
+    const type = typeAt(node);
+    return type && (type.isUnion() ? type.types : [type]).every(part =>
+      part.flags & (ts.TypeFlags.Null | ts.TypeFlags.Undefined));
+  };
   const bytesAt = node => {
     const type = typeAt(node);
     const parts = type?.isUnion() ? type.types : [type];
@@ -534,7 +541,7 @@ export function createAliases({ checker, files, isDefaultLibrary, identity }) {
       if (op >= K.FirstCompoundAssignment && op <= K.LastCompoundAssignment || op === K.EqualsToken) {
         elementWrite(node.left);
       }
-      if (IDENTITY.has(op)) {
+      if (IDENTITY.has(op) && !nullish(node.left) && !nullish(node.right)) {
         if (trackedAt(node.left)) observe(node.left);
         if (trackedAt(node.right)) observe(node.right);
       }
@@ -607,12 +614,16 @@ export function createAliases({ checker, files, isDefaultLibrary, identity }) {
     }
     const owner = ts.isPropertyAccessExpression(callee) && ts.isIdentifier(callee.expression) ? callee.expression.text : '';
     const name = ts.isPropertyAccessExpression(callee) ? callee.name.text : ts.isIdentifier(callee) ? callee.text : '';
-    if (builtin && owner === 'Object' && name === 'is') for (const arg of args) if (!ts.isSpreadElement(arg) && trackedAt(arg)) observe(arg);
+    if (builtin && owner === 'Object' && name === 'is' && !args.some(nullish)) {
+      for (const arg of args) if (!ts.isSpreadElement(arg) && trackedAt(arg)) observe(arg);
+    }
     if (builtin && owner === 'Object' && name === 'assign' && args[0] && trackedAt(args[0])) write(args[0]);
     const writer = builtin ? ['getRandomValues', 'encodeInto'].includes(name) || owner === 'Atomics'
       : !declaration || !isFunction(declaration) || !declaration.body;
     // A host function (declared, not compiled) may change the collections it is given.
     const host = declaration && !builtin && !declaration.body && !files.has(declaration.getSourceFile());
+    // Node's brand check does not modify or retain the tested view.
+    if (host && name === 'isBuffer' && isNodeDeclarationFile(declaration.getSourceFile())) return;
     if (builtin ? writer : host) for (const arg of args) if (!ts.isSpreadElement(arg) && trackedAt(arg)) write(arg);
   }
 

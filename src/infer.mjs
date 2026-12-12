@@ -1730,6 +1730,7 @@ export function inferTypes(model, { seeds, imported, recordClasses = new Map(), 
   const uncheckedElements = new Set();
   // Typed array element accesses: the typed array kinds of their receiver.
   const typedElements = new Map();
+  const subarrayCalls = new Map();
   const isUnchecked = (node, context) => {
     node = strip(node);
     return ts.isElementAccessExpression(node) && uncheckedElements.has(nodeId(node) + sfx(node, context));
@@ -1873,7 +1874,23 @@ export function inferTypes(model, { seeds, imported, recordClasses = new Map(), 
     return { fn, test: statement.expression, parameter: { symbol: model.resolve(symbol) }, pure };
   }
   let extraNarrowings = 0;
+  // Keep unknown objects on both paths. For instance, a class can extend
+  // Array, and a match result is an array even though its fact is 'match'.
+  function arrayTestFacts(list, name, truth) {
+    return list.filter(fact => {
+      if (fact.startsWith('array:') || fact === 'match') return (name === 'Array') === truth;
+      if (PRIMITIVES.includes(fact) || isEmpty(fact)) return !truth;
+      if (!fact.startsWith('lib:') || !INDEXED_LIBRARIES.has(fact.slice(4))) return true;
+      return (fact === 'lib:' + name || name === 'Uint8Array' && fact === 'lib:Buffer') === truth;
+    });
+  }
   function narrowByCall(call, truth, ref, list) {
+    const method = strip(call.expression);
+    if (ts.isPropertyAccessExpression(method) && method.name.text === 'isArray'
+        && ts.isIdentifier(method.expression) && method.expression.text === 'Array' && builtinPath(method)
+        && call.arguments.length === 1 && sameRef(refOf(call.arguments[0]), ref)) {
+      return arrayTestFacts(list, 'Array', truth);
+    }
     if (bufferMethod(strip(call.expression)) === 'isBuffer' && call.arguments.length === 1
         && sameRef(refOf(call.arguments[0]), ref)) {
       // A Uint8Array parameter can also receive a Buffer from a caller.
@@ -2407,7 +2424,10 @@ export function inferTypes(model, { seeds, imported, recordClasses = new Map(), 
       return [...new Set([...first, ...second])];
     }
     if (operator === K.InstanceOfKeyword && sameRef(refOf(condition.left), ref)) {
-      const info = model.classOfIdentifier(strip(condition.right));
+      const target = strip(condition.right);
+      if (ts.isIdentifier(target) && (target.text === 'Array' || TYPED_ARRAY_NAMES.includes(target.text))
+          && builtinPath(target)) return arrayTestFacts(list, target.text, truth);
+      const info = model.classOfIdentifier(target);
       if (!info) return list;
       if (!truth) return list.filter(fact => !(fact.startsWith('class:') && chain(classByOrder.get(Number(fact.slice(6)))).includes(info)));
       // A catch binding (any thrown value) that is an instance of the class.
@@ -4016,6 +4036,22 @@ export function inferTypes(model, { seeds, imported, recordClasses = new Map(), 
       const receiver = typeOf(callee.expression, context);
       noteReceiver(callee, receiver);
       const key = callee.name.text;
+      // A shared reader field can also hold ordinary arrays and strings.
+      // Only a byte view can return from subarray on this union. Preserve
+      // the other alternatives for the runtime method checks.
+      if (key === 'subarray' && !node.questionDotToken && !callee.questionDotToken
+          && node.arguments.length <= 2 && !node.arguments.some(ts.isSpreadElement)
+          && receiver.some(fact => fact === 'lib:Uint8Array' || fact === 'lib:Buffer')
+          && new Set(receiver).size > 1
+          && receiver.every(fact => fact === 'lib:Uint8Array' || fact === 'lib:Buffer'
+            || fact.startsWith('array:') || textFact(fact) || isEmpty(fact))) {
+        const id = nodeId(node) + sfx(node, context);
+        const input = slot('subarray-input:' + id, 'subarray receiver');
+        add(input, receiver.filter(fact => !isEmpty(fact)));
+        subarrayCalls.set(id, { input, receiver });
+        for (const arg of node.arguments) typeOf(arg, context);
+        return receiver.filter(fact => fact.startsWith('lib:'));
+      }
       if (['then', 'catch', 'finally'].includes(key) && receiver.length && receiver.every(f => f.startsWith('promise:'))) {
         const id = fulfillmentSlot(node, context);
         const previous = fulfilled(receiver);
@@ -4643,6 +4679,7 @@ export function inferTypes(model, { seeds, imported, recordClasses = new Map(), 
     emptyAnds.clear();
     uncheckedElements.clear();
     typedElements.clear();
+    subarrayCalls.clear();
     listArguments.clear();
     numberOperands.clear();
     assertedArguments.clear();
@@ -5761,6 +5798,13 @@ export function inferTypes(model, { seeds, imported, recordClasses = new Map(), 
     copyLoop,
     isUncheckedElement: (node, s = '') => uncheckedElements.has(nodeId(node) + s),
     // The one typed array kind an element access reads (`Uint16Array`), or undefined.
+    subarrayCall(node, s, classRef) {
+      const call = subarrayCalls.get(nodeId(node) + s);
+      if (!call) return;
+      const { input, receiver } = call;
+      return { input: resultFor(input, classRef), views: [...new Set(librariesOf(receiver))],
+        empty: [...new Set(receiver.filter(isEmpty))], checked: receiver.some(f => textFact(f) || f.startsWith('array:')) };
+    },
     typedElementKind: (node, s = '') => {
       const kinds = typedElements.get(nodeId(node) + s);
       return kinds?.length === 1 ? kinds[0] : undefined;

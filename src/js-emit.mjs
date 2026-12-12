@@ -1684,6 +1684,45 @@ ${fields.map(field => `  ${field.key}: ${field.type} = undefined;\n`).join('')}}
     }
     return arrayLikeHelpers.get(key).name;
   }
+  // A nullish receiver throws before the bounds are evaluated. A present
+  // receiver with no subarray method throws after evaluating both bounds.
+  function subarrayHelper(node, spec, typed) {
+    const module = [...model.modules.values()].find(candidate => candidate.source === node.getSourceFile());
+    const { views, empty, checked } = spec;
+    const input = typed(spec.input, node, 'subarray receiver');
+    const arity = node.arguments.length;
+    const label = strip(node.expression).getText();
+    const key = JSON.stringify([module.file, 'subarray', input, views, empty, arity, label]);
+    if (!arrayLikeHelpers.has(key)) {
+      const globals = [...views, ...(checked || empty.length ? ['TypeError'] : [])];
+      for (const global of globals) {
+        const symbol = checker.resolveName(global, module.source, ts.SymbolFlags.Value, false);
+        if (symbol?.valueDeclaration?.getSourceFile() === module.source) {
+          jsFail(node, global + ' is shadowed where a mixed subarray call needs the built-in');
+        }
+      }
+      let name = 'tsrSubarray' + arrayLikeHelpers.size;
+      while (module.source.identifiers.has(name) || module.source.identifiers.has(name + 'Receiver')) name += '_';
+      const present = empty.length ? name + 'Receiver' : undefined;
+      let text = '';
+      if (present) {
+        text += `function ${present}(value: ${[input, ...empty].join(' | ')}): ${input} {\n`;
+        for (const base of empty) {
+          text += `  if (value === ${base}) throw new TypeError("Cannot read properties of ${base} (reading 'subarray')");\n`;
+        }
+        text += '  return value;\n}\n';
+      }
+      const args = ['start', 'end'].slice(0, arity);
+      const params = ['value: ' + input, ...args.map(arg => arg + ': number')];
+      text += `function ${name}(${params.join(', ')}): ${views.join(' | ')} {\n`;
+      const call = 'return value.subarray(' + args.join(', ') + ');\n';
+      if (views.includes('Buffer') && (views.length > 1 || checked)) text += '  if (Buffer.isBuffer(value)) ' + call;
+      if (checked && views.includes('Uint8Array')) text += '  if (value instanceof Uint8Array) ' + call;
+      text += checked ? '  throw new TypeError(' + JSON.stringify(label + ' is not a function') + ');\n' : '  ' + call;
+      arrayLikeHelpers.set(key, { name, module, present, text: text + '}\n' });
+    }
+    return arrayLikeHelpers.get(key);
+  }
   // A module's helper changing an element of one typed array kind by `delta` (see collectEdits).
   function incrementHelper(node, kind) {
     const module = [...model.modules.values()].find(candidate => candidate.source === node.getSourceFile());
@@ -1884,6 +1923,18 @@ ${fields.map(field => `  ${field.key}: ${field.type} = undefined;\n`).join('')}}
     const localChains = [];
     const splitArguments = [];
     (function visit(node) {
+      const subarray = ts.isCallExpression(node) && types.subarrayCall(node, env.s, classRef);
+      if (subarray) {
+        const { name, present } = subarrayHelper(node, subarray, typed);
+        const receiver = strip(node.expression).expression;
+        edits.push({ pos: node.getStart(source), end: receiver.getStart(source), text: name + '(' + (present ? present + '(' : '') });
+        visit(receiver);
+        const args = node.arguments;
+        edits.push({ pos: receiver.end, end: args.length ? args[0].getStart(source) : node.end,
+          text: (present ? ')' : '') + (args.length ? ', ' : ')'), after: true });
+        for (const argument of args) visit(argument);
+        return;
+      }
       const override = types.overrideAccess.get(node);
       if (override) {
         edits.push({ pos: node.name.getStart(source), end: node.name.end, text: override });
