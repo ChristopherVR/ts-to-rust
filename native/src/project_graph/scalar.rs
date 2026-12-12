@@ -42,9 +42,26 @@ enum Shape {
     Value(Option<Ty>),
     Decoder(decoders::Decoder),
     Function {
-        params: Vec<(String, Ty)>,
+        params: Vec<Parameter>,
         result: ReturnType,
     },
+}
+
+#[derive(Clone)]
+struct Parameter {
+    name: String,
+    ty: Ty,
+    default: Option<bool>,
+}
+
+impl Parameter {
+    fn ir_type(&self) -> &'static str {
+        if self.default.is_some() {
+            "optional<bool>"
+        } else {
+            self.ty.name()
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -578,18 +595,22 @@ impl Frontend<'_> {
                 Shape::Function { params, result } => {
                     let mut locals = Symbols::new();
                     let mut ir_params = Vec::new();
-                    for (index, (name, ty)) in params.iter().enumerate() {
+                    for (index, parameter) in params.iter().enumerate() {
                         let ir_name = format!("{INTERNAL}arg_{index}");
                         insert(
                             &mut locals,
-                            name,
+                            &parameter.name,
                             Symbol {
                                 ir_name: ir_name.clone(),
-                                shape: Shape::Value(Some(*ty)),
+                                shape: Shape::Value(Some(parameter.ty)),
                             },
                             declaration.node,
                         )?;
-                        ir_params.push(json!({"name": ir_name, "type": ty.name()}));
+                        let mut ir = json!({"name": ir_name, "type": parameter.ty.name()});
+                        if let Some(default) = parameter.default {
+                            ir["default"] = literal(Ty::Boolean, default.to_string()).1;
+                        }
+                        ir_params.push(ir);
                     }
                     let block = field(declaration.node, "body")?;
                     let mut body =
@@ -656,8 +677,8 @@ impl Frontend<'_> {
                 value.item(name, true)
             }
             Shape::Function { params, result } => {
-                let params: Vec<_> = params.iter().enumerate().map(|(i, (_, ty))| {
-                    json!({"name": format!("{INTERNAL}arg_{i}"), "type": ty.name()})
+                let params: Vec<_> = params.iter().enumerate().map(|(i, parameter)| {
+                    json!({"name": format!("{INTERNAL}arg_{i}"), "type": parameter.ir_type()})
                 }).collect();
                 let args: Vec<_> = params
                     .iter()
@@ -1071,11 +1092,12 @@ fn function_declaration<'a>(
             "returning byte views needs explicit ownership semantics",
         );
     }
-    let params = children(field(node, "parameters")?)
-        .into_iter()
-        .map(|parameter| {
+    let parameters = children(field(node, "parameters")?);
+    let params = parameters
+        .iter()
+        .enumerate()
+        .map(|(index, &parameter)| {
             if parameter.kind() != "required_parameter"
-                || parameter.child_by_field_name("value").is_some()
                 || parameter.child_by_field_name("decorator").is_some()
             {
                 return fail(
@@ -1088,11 +1110,25 @@ fn function_declaration<'a>(
                 .or_else(|| parameter.child_by_field_name("name"))
                 .ok_or_else(|| located(parameter, "missing required scalar parameter name"))?;
             let annotated = field(parameter, "type")?;
+            if let Some(default) = parameter.child_by_field_name("value") {
+                if index + 1 == parameters.len()
+                    && children(parameter) == [binding, annotated, default]
+                {
+                    return defaulted_boolean_parameter(binding, annotated, default, source);
+                }
+                return fail(
+                    parameter,
+                    "defaulted options must be the final scalar parameter",
+                );
+            }
             if children(parameter) != [binding, annotated] {
                 return fail(parameter, "unsupported scalar parameter modifier");
             }
-            let name = identifier(binding, source)?.to_owned();
-            Ok((name, annotation(annotated, source)?))
+            Ok(Parameter {
+                name: identifier(binding, source)?.to_owned(),
+                ty: annotation(annotated, source)?,
+                default: None,
+            })
         })
         .collect::<Result<Vec<_>>>()?;
     Ok(Declaration {
@@ -1100,6 +1136,54 @@ fn function_declaration<'a>(
         public,
         shape: Shape::Function { params, result },
         node,
+    })
+}
+
+fn defaulted_boolean_parameter(
+    binding: Node<'_>,
+    annotated: Node<'_>,
+    default: Node<'_>,
+    source: &str,
+) -> Result<Parameter> {
+    let context = "expected one optional boolean property and an empty object default";
+    let object_type = single_child(annotated)?;
+    if binding.kind() != "object_pattern"
+        || object_type.kind() != "object_type"
+        || default.kind() != "object"
+        || !children(default).is_empty()
+    {
+        return fail(binding, context);
+    }
+    let bindings = children(binding);
+    let properties = children(object_type);
+    let ([assignment], [property]) = (bindings.as_slice(), properties.as_slice()) else {
+        return fail(binding, context);
+    };
+    let (assignment, property) = (*assignment, *property);
+    if assignment.kind() != "object_assignment_pattern" || property.kind() != "property_signature" {
+        return fail(binding, context);
+    }
+    let key = field(assignment, "left")?;
+    let name = checked_name(key, source, "shorthand_property_identifier_pattern")?;
+    let property_name = field(property, "name")?;
+    let property_type = field(property, "type")?;
+    if checked_name(property_name, source, "property_identifier")? != name
+        || !has_token(property, "?")
+        || children(property) != [property_name, property_type]
+        || annotation(property_type, source)? != Ty::Boolean
+    {
+        return fail(property, context);
+    }
+    let value = field(assignment, "right")?;
+    let default = match value.kind() {
+        "true" => true,
+        "false" => false,
+        _ => return fail(value, "expected a literal boolean property default"),
+    };
+    Ok(Parameter {
+        name: name.to_owned(),
+        ty: Ty::Boolean,
+        default: Some(default),
     })
 }
 

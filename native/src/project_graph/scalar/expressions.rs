@@ -452,18 +452,30 @@ pub(super) fn lower(
                 return fail(target, "scalar value is not callable");
             };
             let arguments = children(args_node);
-            if params.len() != arguments.len() {
+            let may_omit_last = params.last().is_some_and(|param| param.default.is_some());
+            if params.len() != arguments.len()
+                && !(may_omit_last && params.len() == arguments.len() + 1)
+            {
                 return fail(
                     node,
                     "call argument count does not match its scalar signature",
                 );
             }
-            let values = arguments
-                .into_iter()
-                .zip(params)
-                .map(|(arg, (_, ty))| {
+            let values = params
+                .iter()
+                .enumerate()
+                .map(|(index, parameter)| {
+                    if parameter.default.is_some() {
+                        return boolean_option_argument(
+                            arguments.get(index).copied(),
+                            &parameter.name,
+                            source,
+                            visit,
+                        );
+                    }
+                    let arg = arguments[index];
                     let (actual, value) = visit(arg)?;
-                    if actual != *ty {
+                    if actual != parameter.ty {
                         return fail(arg, "argument type does not match its scalar signature");
                     }
                     Ok(value)
@@ -478,6 +490,38 @@ pub(super) fn lower(
             node,
             &format!("unsupported native scalar expression: {}", node.kind()),
         ),
+    }
+}
+
+fn boolean_option_argument<'a>(
+    arg: Option<Node<'a>>,
+    name: &str,
+    source: &str,
+    visit: impl Fn(Node<'a>) -> Result<(Ty, Value)>,
+) -> Result<Value> {
+    let absent = || json!({"kind":"undefined","type":"optional<bool>"});
+    let Some(arg) = arg else {
+        return Ok(absent());
+    };
+    if arg.kind() != "object" {
+        return fail(arg, "expected a literal boolean options object");
+    }
+    let children = children(arg);
+    match children.as_slice() {
+        [] => Ok(absent()),
+        [pair] if pair.kind() == "pair" => {
+            let key = field(*pair, "key")?;
+            if super::checked_name(key, source, "property_identifier")? != name {
+                return fail(key, "expected a matching boolean property");
+            }
+            let value = field(*pair, "value")?;
+            let (ty, value_ir) = visit(value)?;
+            if ty != Ty::Boolean {
+                return fail(value, "option property must be boolean");
+            }
+            Ok(json!({"kind":"some","value":value_ir}))
+        }
+        _ => fail(arg, "expected zero or one literal boolean options property"),
     }
 }
 

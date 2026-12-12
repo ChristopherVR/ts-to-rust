@@ -1543,6 +1543,100 @@ fn native_module_interfaces_are_erased_without_value_bindings() {
 }
 
 #[test]
+fn native_projects_one_defaulted_boolean_object_option() {
+    let dependency = r#"
+        export function choose(n: number, { flip = true }: { flip?: boolean } = {}): number {
+            return flip ? -n : n;
+        }
+    "#;
+    let fixture = Fixture::create(&[
+        (
+            "tsconfig.json",
+            r#"{"files":["main.ts"],"compilerOptions":{"strict":true}}"#,
+        ),
+        ("flags.ts", dependency),
+        (
+            "main.ts",
+            r#"
+            import { choose } from './flags.js';
+            export { choose as apply };
+            export function check(n: number): number {
+                return choose(n) + choose(n, {}) + choose(n, { flip: false }) +
+                    choose(n, { flip: n < 0 });
+            }
+        "#,
+        ),
+    ]);
+    let result = fixture
+        .command("tsconfig.json")
+        .args(["--entry", "main.ts"])
+        .output()
+        .unwrap();
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    let rust = String::from_utf8(result.stdout).unwrap();
+    run_rust_probe(
+        &fixture,
+        &(rust
+            + r#"
+        fn main() {
+            assert_eq!(apply(5.0, None), -5.0);
+            assert_eq!(apply(5.0, Some(false)), 5.0);
+            assert_eq!(apply(5.0, Some(true)), -5.0);
+            assert_eq!(check(-2.0), 4.0);
+            assert_eq!(check(2.0), 0.0);
+        }
+    "#),
+    );
+
+    for (source, expected) in [
+        (
+            "export function run({ flip = false }: { flip: boolean } = {}): boolean { return flip; }",
+            "optional boolean property",
+        ),
+        (
+            "export function run({ flip = false }: { flip?: boolean; extra?: boolean } = {}): boolean { return flip; }",
+            "one optional boolean property",
+        ),
+        (
+            "export function run({ flip = false }: { flip?: boolean } = { flip: true }): boolean { return flip; }",
+            "empty object default",
+        ),
+        (
+            "export function run({ flip = false }: { flip?: boolean } = {}): boolean { return flip; } export function misuse(): boolean { return run({ flip: 1 }); }",
+            "must be boolean",
+        ),
+        (
+            "export function run({ flip = false }: { flip?: boolean } = {}): boolean { return flip; } export function misuse(): boolean { return run({ other: true }); }",
+            "matching boolean property",
+        ),
+    ] {
+        let fixture = Fixture::create(&[
+            (
+                "tsconfig.json",
+                r#"{"files":["main.ts"],"compilerOptions":{"strict":true}}"#,
+            ),
+            ("main.ts", source),
+        ]);
+        let result = fixture
+            .command("tsconfig.json")
+            .args(["--entry", "main.ts"])
+            .output()
+            .unwrap();
+        assert!(!result.status.success(), "{source}");
+        assert!(result.stdout.is_empty(), "{source}");
+        assert!(
+            String::from_utf8_lossy(&result.stderr).contains(expected),
+            "{source}: {}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+    }
+}
+
+#[test]
 fn scalar_semantic_failures_do_not_create_or_overwrite_rust_output() {
     let cases = [
         (

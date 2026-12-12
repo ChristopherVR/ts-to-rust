@@ -115,6 +115,12 @@ target/debug/ts-to-rust-graph --root /path/to/repo --project tsconfig.json \
 This mode currently accepts primitive number, boolean and UTF-16 string constants (with or without a matching
 annotation), functions and const-bound arrows with required named scalar parameters
 and explicit scalar return annotations. Expression bodies are supported for arrows.
+A final parameter may also destructure one optional boolean property with a literal
+boolean fallback and an empty object default, for example
+`{ enabled = true }: { enabled?: boolean } = {}`. Direct callers can omit it,
+pass `{}`, or set that property to a boolean expression. The Rust export accepts
+`Option<bool>`: `None` selects the fallback and `Some(false)` remains false.
+Nonliteral objects, spreads, and wider option shapes are not supported here.
 Block bodies allow up to 32 preceding
 non-shadowing scalar const declarations and one final return expression, named
 runtime imports, named export lists (`export { binding }` or `export { binding as alias }`)
