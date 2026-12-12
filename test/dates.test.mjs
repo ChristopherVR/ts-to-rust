@@ -77,7 +77,9 @@ test('Date styles, component widths and clock cycles match Node in UTC', async t
     ['', { fractionalSecondDigits: 2 }],
     ['', { hour: 'numeric', minute: 'numeric', second: 'numeric', fractionalSecondDigits: 3 }],
   ];
-  const calls = ['en-US', 'en-GB', 'en-AU', 'en-CA', 'de-DE', 'fr-FR', 'es-ES', 'it-IT', 'pt-BR'].flatMap(locale => cases.map(([method, options]) =>
+  const locales = ['en-US', 'en-GB', 'en-AU', 'en-CA', 'de-DE', 'fr-FR', 'es-ES', 'it-IT', 'pt-BR',
+    'nl-NL', 'sv-SE', 'pl-PL', 'ru-RU', 'ja-JP', 'ko-KR', 'zh-CN', 'zh-TW'];
+  const calls = locales.flatMap(locale => cases.map(([method, options]) =>
     `d.toLocale${method}String('${locale}', ${JSON.stringify({ ...options, timeZone: 'UTC' })})`));
   await compareStrings(t, `
 export function styles(): string {
@@ -86,8 +88,28 @@ export function styles(): string {
     const d = new Date(t);
     out.push(${calls.join(',\n      ')});
   }
-  return out.join('|');
+  // Rust debug strings escape the thin space used by zh-TW, while JSON leaves it intact.
+  return out.join('|').replaceAll('\\u2009', '<thin>');
 }`, ['styles']);
+});
+
+test('Date day periods follow the local hour and the displayed precision around noon', async t => {
+  await compareStrings(t, `
+export function periods(): string {
+  const out: string[] = [];
+  for (let hour = 0; hour < 24; hour++) {
+    for (const delta of [0, 999, 1000, 60000, 61000, 3599999]) {
+      const d = new Date(hour * 3600000 + delta);
+      out.push(d.toLocaleTimeString('en', { timeZone: 'UTC', dayPeriod: 'long' }),
+        d.toLocaleString('es', { timeZone: 'UTC', hour12: true, hour: 'numeric', minute: 'numeric', dayPeriod: 'short' }),
+        d.toLocaleTimeString('ja', { timeZone: '+09', hour12: true, hour: 'numeric', second: 'numeric', dayPeriod: 'narrow' }),
+        d.toLocaleTimeString('ru', { timeZone: 'UTC', hour12: true, hour: 'numeric', minute: 'numeric',
+          second: 'numeric', fractionalSecondDigits: 3, dayPeriod: 'long' }),
+        d.toLocaleTimeString('zh-TW', { timeZone: 'UTC', timeStyle: 'full' }));
+    }
+  }
+  return out.join('|');
+}`, ['periods']);
 });
 
 test('Date locale lists use the first available locale and preserve localized period spacing', async t => {
@@ -216,6 +238,7 @@ test('Date operations requiring other locales or options fail at conversion', as
     ['dynamic hour', 'export function f(d: Date, b: boolean): string { return d.toLocaleString("en-GB", { hour12: b }); }', /literal values/u],
     ['local zone name', 'export function f(d: Date): string { return d.toLocaleTimeString("en-US", { timeStyle: "long" }); }', /time zone names require/u],
     ['invalid month', 'export function f(d: Date): string { return d.toLocaleString("en-US", { month: "bad" as "long" }); }', /Invalid Date locale options/u],
+    ['invalid period', 'export function f(d: Date): string { return d.toLocaleString("en", { dayPeriod: "bad" as "long" }); }', /Invalid Date locale options/u],
     ['invalid precision', 'export function f(d: Date): string { return d.toLocaleString("en-US", { fractionalSecondDigits: 4 as 3 }); }', /Invalid Date locale options/u],
     ['mixed style', 'export function f(d: Date): string { return d.toLocaleString("en-US", { dateStyle: "full", year: "numeric" }); }', /Invalid Date locale options/u],
     ['unexpected time style', 'export function f(d: Date): string { return d.toLocaleDateString("en-US", { timeStyle: "short" }); }', /Invalid Date locale options/u],

@@ -249,6 +249,7 @@ pub mod __tsr_date {
         MonthName(&'static [&'static str; 12]),
         Weekday(&'static [&'static str; 7]),
         Period(&'static [&'static str; 2]),
+        Flexible(&'static [[&'static str; 4]; 24]),
         Era(&'static [&'static str; 2]),
     }
 
@@ -288,6 +289,10 @@ pub mod __tsr_date {
                 Part::MonthName(names) => out.push_str(names[month as usize]),
                 Part::Weekday(names) => out.push_str(names[weekday as usize]),
                 Part::Period(names) => out.push_str(names[usize::from(hour >= 12)]),
+                Part::Flexible(names) => {
+                    let index = 2 * usize::from(minute != 0) + usize::from(second != 0);
+                    out.push_str(names[hour as usize][index]);
+                }
                 Part::Era(names) => out.push_str(names[usize::from(year > 0)]),
             }
         }

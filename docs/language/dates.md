@@ -33,12 +33,20 @@ The numeric offset uses the actual instant. For the name only, [V8 maps instants
 
 ## Locale formatting
 
-`toLocaleString`, `toLocaleDateString` and `toLocaleTimeString` accept a literal locale or a nonempty array of literal locales. Node validates every entry and selects the first available locale. For example, `['zz-ZZ', 'fr-FR']` selects French. The supported resolved locales are `en`, `en-US`, `en-GB`, `en-AU`, `en-CA`, `de`, `de-DE`, `fr`, `fr-FR`, `es`, `es-ES`, `it`, `it-IT`, `pt` and `pt-BR`. A list with no available locale fails at conversion. They use the host time zone by default. A literal `timeZone` selects a zone independently of the host. UTC and fixed offsets need no time zone dependencies. Invalid dates give `Invalid Date`.
+`toLocaleString`, `toLocaleDateString` and `toLocaleTimeString` accept a literal locale or a nonempty array of literal locales. Node validates every entry and selects the first available locale. For example, `['zz-ZZ', 'fr-FR']` selects French. A list with no available locale fails at conversion. The compiler supports these resolved locales.
+
+- `en`, `en-US`, `en-GB`, `en-AU`, `en-CA`
+- `de`, `de-DE`, `fr`, `fr-FR`, `es`, `es-ES`, `it`, `it-IT`, `pt`, `pt-BR`
+- `nl`, `nl-NL`, `sv`, `sv-SE`, `pl`, `pl-PL`, `ru`, `ru-RU`
+- `ja`, `ja-JP`, `ko`, `ko-KR`, `zh`, `zh-CN`, `zh-TW`
+
+These methods use the host time zone by default. A literal `timeZone` selects a zone independently of the host. UTC and fixed offsets need no time zone dependencies. Invalid dates give `Invalid Date`.
 
 Pass an object literal with literal values to customize the output. The compiler uses its Node.js version of `Intl.DateTimeFormat` to resolve field order, names, padding and punctuation. Generated Rust fills in those fields at run time. Recompiling with a different version of ICU can change the formatting.
 
 - Use `dateStyle` or `timeStyle` for a preset. Only `toLocaleString` accepts both styles.
 - For individual fields, use `weekday`, `era`, `year`, `month`, `day`, `hour`, `minute`, `second`, `fractionalSecondDigits` (1–3) and `timeZoneName`. You can also specify `hour12`, `hourCycle` and `formatMatcher`.
+- Use `dayPeriod` with `'long'`, `'short'` or `'narrow'` for a phrase such as “in the morning”. You can request it alone or with a 12-hour clock. The label depends on the displayed precision. In US English, 12:01 PM can display as “12 noon” with only the hour or “12:01 in the afternoon” with minutes.
 - For a regional zone, use an IANA name such as `'America/New_York'`. Node validates the name and normalizes aliases at conversion. The generated code looks up the offset at the date's instant using the bundled [time zone database](#local-time), including daylight saving transitions. An unavailable identifier raises a runtime error.
 - Fixed offsets include `'+09'`, `'+0545'` and `'-03:30'`. The IANA identifier `'Etc/GMT+5'` means five hours **behind** UTC.
 - Formats that include a zone name, including `timeStyle: 'long'` or `'full'`, require `timeZone: 'UTC'`.
@@ -52,6 +60,8 @@ Invalid settings, including a preset combined with individual fields, fail at co
 | `d.toLocaleDateString('en-GB', { timeZone: 'UTC' })` | `01/01/1970` |
 | `d.toLocaleTimeString('en-US', { timeZone: 'UTC' })` | `12:00:00 AM` |
 | `d.toLocaleDateString('en-GB', { timeZone: 'UTC', dateStyle: 'full' })` | `Thursday, 1 January 1970` |
+| `d.toLocaleDateString('ja-JP', { timeZone: 'UTC', dateStyle: 'full' })` | `1970年1月1日木曜日` |
+| `d.toLocaleTimeString('en-US', { timeZone: '+12', dayPeriod: 'long' })` | `noon` |
 | `d.toLocaleTimeString('en-US', { timeZone: 'UTC', hour12: false, fractionalSecondDigits: 3, hour: 'numeric', minute: 'numeric', second: 'numeric' })` | `00:00:00.000` |
 
 ## Parsing
@@ -118,6 +128,6 @@ Scalar module constants can use `Date.UTC` with constant numbers and `Date.parse
 
 ## Not supported yet
 
-Locale methods reject omitted or dynamic locales, other locales, dynamic options and options outside the [supported set](#locale-formatting), including SystemV time zones, regional zone labels, alternate calendars and flexible day periods. [Strings with time zone names](#strings-with-time-zone-names) require one of the supported English or C locales at run time.
+Locale methods reject omitted or dynamic locales, other locales, dynamic options and options outside the [supported set](#locale-formatting), including SystemV time zones, regional zone labels and alternate calendars. [Strings with time zone names](#strings-with-time-zone-names) require one of the supported English or C locales at run time.
 
 Initializers that read the current time with `new Date()` or `Date.now()` remain unsupported. The separate compile-time evaluator used for top-level statements and [JavaScript packages](../modules/javascript-packages.md#step-2-compile-time-evaluation) does not expose `Date`.

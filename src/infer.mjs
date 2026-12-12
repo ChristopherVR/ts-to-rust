@@ -3503,6 +3503,54 @@ export function inferTypes(model, { seeds, imported, recordClasses = new Map(), 
       === (test.operatorToken.kind === K.EqualsEqualsEqualsToken)));
     if (results.size === 1) return [...results][0];
   }
+  // A duck-typing helper can reject an input at the first missing method.
+  // Only fold the call in a test position: x && ... returns x for falsy x.
+  const absentMethodTests = new Set();
+  function rejectsMissingMethod(fn, call, context) {
+    if (fn.parameters.length !== 1 || call.arguments.length !== 1 || !testPosition(call)
+        || fn.asteriskToken || isAsync(fn) || fn.body?.statements?.length !== 1) return false;
+    const arg = strip(call.arguments[0]);
+    const param = fn.parameters[0];
+    if (!ts.isIdentifier(arg) || checker.getSymbolAtLocation(arg)?.valueDeclaration?.kind !== K.Parameter
+        || !ts.isIdentifier(param.name) || param.initializer || param.dotDotDotToken) return false;
+    const returned = fn.body.statements[0];
+    if (!ts.isReturnStatement(returned) || !returned.expression) return false;
+    const callee = strip(call.expression);
+    if (ts.isIdentifier(callee)) {
+      if (runtimeAssigned(model.valueAt(callee))) return false;
+    } else if (!ts.isPropertyAccessExpression(callee) || !ts.isIdentifier(callee.expression)
+        || !moduleOfNode(callee)?.namespaces.has(checker.getSymbolAtLocation(callee.expression))
+        || runtimeAssigned(model.valueAt(callee.expression)) || writtenKeys().has(callee.name.text)) return false;
+    const inputs = [];
+    function flatten(node) {
+      node = strip(node);
+      if (ts.isBinaryExpression(node) && node.operatorToken.kind === K.AmpersandAmpersandToken) {
+        flatten(node.left);
+        flatten(node.right);
+      } else inputs.push(node);
+    }
+    flatten(returned.expression);
+    const parameter = node => ts.isIdentifier(node) && checker.getSymbolAtLocation(node) === checker.getSymbolAtLocation(param.name);
+    const [guard, test] = inputs;
+    if (!parameter(guard) || !test || !ts.isBinaryExpression(test) || test.operatorToken.kind !== K.EqualsEqualsEqualsToken
+        || !ts.isStringLiteral(test.right) || test.right.text !== 'function' || !ts.isTypeOfExpression(test.left)) return false;
+    const access = strip(test.left.expression);
+    if (!ts.isPropertyAccessExpression(access) || !parameter(access.expression)) return false;
+    const facts = typeOf(arg, context);
+    return facts.length && facts.every(fact => {
+      if (isEmpty(fact)) return true;
+      const name = primitiveTags.get(fact) ?? (fact === 'lib:Uint8Array' ? 'Uint8Array' : undefined);
+      const receiver = name && libraryType(name);
+      const key = access.name.text;
+      if (fact === 'lib:Uint8Array') {
+        // Buffer is also a Uint8Array, with additional methods.
+        const buffer = libraryType('Buffer');
+        if (buffer && checker.getPropertyOfType(buffer, key)) return false;
+      }
+      return receiver && !checker.getPropertyOfType(receiver, key) && !checker.getPropertyOfType(libraryType('Object'), key)
+        && !key.startsWith('__') && !writtenKeys().has(key);
+    });
+  }
   // Reads of properties built-in globals lack (see absentBuiltin).
   const absentReads = new Set();
   // Strict comparisons whose operands never share a type (always unequal).
@@ -3595,6 +3643,11 @@ export function inferTypes(model, { seeds, imported, recordClasses = new Map(), 
     return undefined;
   }
   function deadBranch(condition, context, knownFacts) {
+    if (absentMethodTests.size) {
+      let tail = strip(condition);
+      while (ts.isBinaryExpression(tail) && tail.operatorToken.kind === K.AmpersandAmpersandToken) tail = strip(tail.right);
+      if (absentMethodTests.has(nodeId(tail) + sfx(tail, context))) return true;
+    }
     const builtin = builtinTypeof(condition);
     if (builtin !== undefined) return !builtin;
     const tag = tagTests.size ? tagTests.get(nodeId(condition) + sfx(condition, context)) : undefined;
@@ -3990,6 +4043,10 @@ export function inferTypes(model, { seeds, imported, recordClasses = new Map(), 
     }
     const direct = ts.isIdentifier(callee) || ts.isPropertyAccessExpression(callee) ? functionAt(callee) : undefined;
     if (direct) {
+      if (specializable(direct) && rejectsMissingMethod(direct, node, context)) {
+        absentMethodTests.add(nodeId(node) + sfx(node, context));
+        return ['false'];
+      }
       if (!specializable(direct)) {
         // A nested function of the copy the call runs in.
         const s = sfx(direct, context);
@@ -4666,6 +4723,7 @@ export function inferTypes(model, { seeds, imported, recordClasses = new Map(), 
     definiteReads.clear();
     deadCode.clear();
     tagTests.clear();
+    absentMethodTests.clear();
     methodCalls.clear();
     dictionaryWrites.clear();
     foldedComparisons.clear();
@@ -5815,8 +5873,10 @@ export function inferTypes(model, { seeds, imported, recordClasses = new Map(), 
     // The typed array kind of a list argument (`Uint8Array`), or `array`.
     listArgumentKind: (node, s = '') => listArguments.get(nodeId(node) + s),
     isNumberOperand: (node, s = '') => numberOperands.has(nodeId(node) + s),
+    isAbsentMethodTest: (node, s = '') => ts.isCallExpression(node) && absentMethodTests.has(nodeId(node) + s),
     isTagTest: (node, s = '') => ts.isCallExpression(node) && tagTests.has(nodeId(node) + s),
-    isPureCondition: (node, s = '') => pureCondition(node) || tagTests.has(nodeId(node) + s),
+    isPureCondition: (node, s = '') => pureCondition(node) || tagTests.has(nodeId(node) + s)
+      || absentMethodTests.has(nodeId(strip(node)) + s),
     assertsArgument: (node, s = '') => assertedArguments.has(nodeId(node) + s),
     // The element type of an array-like hierarchy root's index storage, or undefined.
     isStringReceiver: node => {

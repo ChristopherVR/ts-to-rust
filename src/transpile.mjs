@@ -816,7 +816,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
   // Fresh module symbols have declaration identity. Registry symbols share a key across
   // scopes and modules even when TypeScript gives each declaration its own unique type.
   const symbolFields = new Map();
-  const symbolNames = new Set();
+  const symbolNames = new Map();
   const occupiedSymbolNames = new Set();
   let nextSymbolField = 0;
 
@@ -871,7 +871,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       let field;
       do { field = '__tsr_symbol_' + nextSymbolField++; } while (occupiedSymbolNames.has(field));
       symbolFields.set(identity, field);
-      symbolNames.add(field);
+      symbolNames.set(field, identity);
     }
     return symbolFields.get(identity);
   }
@@ -5007,8 +5007,8 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
         // `in` also finds the names every object inherits from Object.prototype.
         return { type: 'bool', ir: { kind: 'dicthas', input: right.ir, key: left.ir, inherited: true } };
       }
-      if (operator === K.InKeyword && left.type === 'text' && recordOf(right.type) && !tupleOf(right.type)) {
-        return recordHasOwn(node, right, left, true);
+      if (operator === K.InKeyword && ['text', 'symbol'].includes(left.type) && recordOf(right.type) && !tupleOf(right.type)) {
+        return recordHasOwn(node, right, left, locals, true);
       }
       if (operator === K.InKeyword && left.type === 'symbol' && symbolDictionary(node.right)) {
         const name = '__tsr_symbol_key' + chainCount++;
@@ -5266,8 +5266,8 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       }
       if (ts.isPropertyAccessExpression(target) && !q(target) && ts.isIdentifier(target.expression)
           && target.expression.text === 'Object' && builtin(target.expression) && target.name.text === 'hasOwn'
-          && args.length === 2 && recordOf(args[0].type) && args[1].type === 'text') {
-        return recordHasOwn(node, args[0], args[1]);
+          && args.length === 2 && recordOf(args[0].type) && ['text', 'symbol'].includes(args[1].type)) {
+        return recordHasOwn(node, args[0], args[1], locals);
       }
       if (ts.isPropertyAccessExpression(target) && !q(target) && ts.isIdentifier(target.expression)
           && target.expression.text === 'Object' && builtin(target.expression) && target.name.text === 'hasOwn'
@@ -5761,20 +5761,29 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     unsupported(irType);
   }
 
-  function recordHasOwn(node, object, key, inherited = false) {
+  function recordHasOwn(node, object, key, locals, inherited = false) {
     const name = '__tsr_own' + chainCount++;
     const keyName = name + '_key';
     const source = checker.getNonNullableType(typeAt(inherited ? node.right : node.arguments[0]));
-    const fields = recordFields(object.type).filter(field => !symbolNames.has(field.name));
-    const matchesKey = text => ({ kind: 'binary', op: '===', left: { kind: 'variable', name: keyName },
-      right: { kind: 'textliteral', units: text.split('').map(char => char.charCodeAt(0)) } });
+    const symbol = key.type === 'symbol';
+    const fields = recordFields(object.type).filter(field => symbolNames.has(field.name) === symbol);
+    const literal = text => ({ kind: 'textliteral', units: text.split('').map(char => char.charCodeAt(0)) });
+    const matchesKey = field => {
+      // A registered key may have been declared in another function. Look it
+      // up by its fixed registry name. Fresh keys need the original binding.
+      const identity = symbolNames.get(field);
+      const right = !symbol ? literal(field) : typeof identity === 'string'
+        ? { kind: 'symbolcall', op: 'for', args: [literal(identity)] }
+        : expression(identity.valueDeclaration.name, locals).ir;
+      return { kind: 'binary', op: '===', left: { kind: 'variable', name: keyName }, right };
+    };
     const tests = fields.map(field => {
       const matches = matchesKey(field.name);
-      if (!(checker.getPropertyOfType(source, field.name)?.flags & ts.SymbolFlags.Optional)) return matches;
+      if (!(recordProperty(source, field.name)?.flags & ts.SymbolFlags.Optional)) return matches;
       return { kind: 'binary', op: '&&', left: matches,
         right: ownField(object.type, field, { kind: 'variable', name }) };
     });
-    if (inherited) tests.push(...Object.getOwnPropertyNames(Object.prototype).map(matchesKey));
+    if (inherited && !symbol) tests.push(...Object.getOwnPropertyNames(Object.prototype).map(matchesKey));
     const result = tests.length ? tests.reduce((left, right) => ({ kind: 'binary', op: '||', left, right })) : FALSE;
     if (inherited) return { type: 'bool', ir: { kind: 'bind', name: keyName, value: key.ir,
       then: { kind: 'bind', name, value: object.ir, then: result } } };
@@ -5810,13 +5819,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       return { type: 'bool', ir: { kind: 'dicthas', input: { kind: 'load', target: { kind: 'field', object: object.ir, field: field.ir } },
         key: { kind: 'numbertext', value: key.ir }, inherited: false } };
     }
-    const fields = recordOf(object.type) && recordFields(object.type);
-    if (fields && key.type === 'text') return recordHasOwn(node, object, key);
-    if (fields && isPure(objectNode) && symbolField(keyNode)) {
-      const name = symbolField(keyNode);
-      const field = fields.find(candidate => candidate.name === name);
-      return { type: 'bool', ir: field ? ownField(object.type, field, object.ir) : FALSE };
-    }
+    if (recordOf(object.type) && ['text', 'symbol'].includes(key.type)) return recordHasOwn(node, object, key, locals);
     fail(node, 'hasOwnProperty.call is supported on dictionaries, array-like objects and records');
   }
 
@@ -8554,14 +8557,15 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       fail(node, 'Invalid Date locale: ' + error.message);
     }
     if (!['en', 'en-US', 'en-GB', 'en-AU', 'en-CA', 'de', 'de-DE', 'fr', 'fr-FR',
-      'es', 'es-ES', 'it', 'it-IT', 'pt', 'pt-BR'].includes(locale)) {
+      'es', 'es-ES', 'it', 'it-IT', 'pt', 'pt-BR', 'nl', 'nl-NL', 'sv', 'sv-SE', 'pl', 'pl-PL',
+      'ru', 'ru-RU', 'ja', 'ja-JP', 'ko', 'ko-KR', 'zh', 'zh-CN', 'zh-TW'].includes(locale)) {
       fail(node, 'Unsupported Date locale: ' + (locale ?? tags.join(', ')));
     }
     const object = options && stripAssertions(options);
     if (more.length) fail(node, 'Date locale formatting takes at most two arguments');
     const date = ['year', 'month', 'day'];
     const time = ['hour', 'minute', 'second'];
-    const keys = [...date, ...time, 'weekday', 'era', 'fractionalSecondDigits', 'hour12', 'hourCycle',
+    const keys = [...date, ...time, 'weekday', 'era', 'fractionalSecondDigits', 'dayPeriod', 'hour12', 'hourCycle',
       'dateStyle', 'timeStyle', 'timeZone', 'timeZoneName', 'formatMatcher'];
     const config = Object.create(null);
     if (object && !(ts.isIdentifier(object) && isUndefined(object))) {
@@ -8595,7 +8599,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     const wantsDate = method !== 'toLocaleTimeString';
     const wantsTime = method !== 'toLocaleDateString';
     const hasDate = wantsDate && [...date, 'weekday'].some(key => key in config);
-    const hasTime = wantsTime && [...time, 'fractionalSecondDigits'].some(key => key in config);
+    const hasTime = wantsTime && [...time, 'fractionalSecondDigits', 'dayPeriod'].some(key => key in config);
     if (!hasDate && !hasTime && !config.dateStyle && !config.timeStyle) {
       if (wantsDate) for (const key of date) config[key] = 'numeric';
       if (wantsTime) for (const key of time) config[key] = 'numeric';
@@ -8618,6 +8622,14 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       }
       if (type === 'era') return { kind: 'era', names: [name(Date.UTC(-1, 0)), value] };
       if (type === 'dayPeriod') {
+        // Taiwanese time styles can use flexible periods without a dayPeriod option.
+        if (config.dayPeriod || locale === 'zh-TW') {
+          // These locales have whole-hour boundaries. ICU can distinguish noon from
+          // afternoon using only the minutes and/or seconds present in the pattern.
+          const names = Array.from({ length: 24 }, (_, hour) =>
+            [0, 1, 60, 61].map(seconds => name(Date.UTC(2024, 8, 3, hour, 0, seconds)).replaceAll('\u202f', ' ')));
+          return { kind: 'flexible', names };
+        }
         // Spanish also uses narrow no-break spaces inside the marker itself.
         return { kind: 'period', names: [value, name(sample + 43200000)].map(s => s.replaceAll('\u202f', ' ')) };
       }

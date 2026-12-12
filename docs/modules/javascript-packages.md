@@ -111,6 +111,8 @@ Runtime package functions can use [Node Buffer operations](../language/host-apis
 
 A package field can hold a compiled class instance or a promise. For example, a method can check `this.value instanceof Item`, handle the item immediately and otherwise return the stored promise. The test reads the field once and leaves the promise's reaction queue unchanged.
 
+For a test like `if (isStream(data))`, the compiler can rule out a stream when the helper starts with `return x && typeof x.on === "function"` and the incoming values lack that method. This covers primitive parameters, nullish values and Uint8Array inputs. An earlier condition in `if (start() && isStream(data))` still runs.
+
 A reader can distinguish ordinary arrays from typed views with `Array.isArray` or `instanceof`. On a field holding a Buffer or Uint8Array, `subarray(start, end)` keeps the byte view’s kind. The bounds can be omitted. If the same field can hold ordinary arrays, strings, `null` or `undefined`, a missing receiver throws before the bounds run. An ordinary array or string throws after evaluating the bounds. Storing a window as owned bytes requires that copying it cannot change observable behavior.
 
 ## Step 3: type inference

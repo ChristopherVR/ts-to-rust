@@ -4601,6 +4601,7 @@ impl<'m> Emitter<'m> {
                             P::Month { names } => format!("MonthName(&{names:?})"),
                             P::Weekday { names } => format!("Weekday(&{names:?})"),
                             P::Period { names } => format!("Period(&{names:?})"),
+                            P::Flexible { names } => format!("Flexible(&{names:?})"),
                             P::Era { names } => format!("Era(&{names:?})"),
                         };
                         Ok(format!("{module}::Part::{value}"))
@@ -5913,8 +5914,8 @@ impl<'m> Emitter<'m> {
                 // A parameter the body reassigns is read once, into the local that replaces it.
                 let rebound = name.starts_with("__tsr_in_")
                     && scope.get(name).is_some_and(|local| !local.borrowed);
-                let name = self.emitted_name(name, scope);
                 let global_data = scope.get(name).is_none() && is_data(ty) && !ty.is_owned();
+                let name = self.emitted_name(name, scope);
                 let value = if global_text {
                     format!("{name}.to_vec()")
                 } else if global_data {

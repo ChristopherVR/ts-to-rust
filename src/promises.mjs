@@ -697,14 +697,10 @@ export function createPromiseLowering(ctx) {
       if (!fn) fail(node, 'Promise.try needs a callback');
       const type = valueType(ctx.typeAt(node));
       if (!type) fail(node, 'unsupported Promise.try result');
-      const args = rest.map(arg => {
-        if (ts.isSpreadElement(arg)) fail(arg, 'spreading Promise.try arguments is unsupported');
-        return ctx.owned(ctx.expression(arg, locals), arg);
-      });
-      const target = plainFunction(fn, 'a Promise.try callback');
+      const target = plainFunction(fn, 'a Promise.try callback', true);
       const adopt = isAsync(target) || adopts(target);
-      const callback = detached(fn, locals, args.map(arg => arg.type), promisedOf(type), 'a Promise.try callback', adopt ? type : undefined);
-      return { type, ir: { kind: 'promisetry', callback, args: args.map(arg => arg.ir) } };
+      const ir = callbackCall(node, locals, 'Promise.try', fn, rest, { kind: 'promisetry' }, promisedOf(type), adopt ? type : undefined);
+      return { type, ir };
     }
     if (name === 'resolve') {
       const [arg, ...rest] = node.arguments;
@@ -814,6 +810,13 @@ export function createPromiseLowering(ctx) {
       if (value.type !== 'f64') fail(delay, 'a timer delay must be a number');
       ir.delay = value.ir;
     }
+    return callbackCall(node, locals, name, fn, args, ir);
+  }
+
+  // Promise.try invokes its callback immediately. Timers and ticks retain the
+  // same argument list for later, so they also need the async ownership checks.
+  function callbackCall(node, locals, name, fn, args, ir, result = 'void', adoptAs) {
+    const scheduled = ir.kind !== 'promisetry';
     const parameters = ctx.stripParens(fn).parameters;
     const rest = parameters?.at(-1);
     let gathered;
@@ -824,7 +827,7 @@ export function createPromiseLowering(ctx) {
       }
       const type = ctx.valueType(ctx.typeAt(rest.name));
       if (!['f64', 'bool', 'text', 'bigint'].includes(ctx.elementOf(type))) {
-        fail(rest, 'a scheduled rest parameter needs an array of primitive values');
+        fail(rest, `a ${name} rest parameter needs an array of primitive values`);
       }
       gathered = { type, ir: ctx.arrayElements(args.splice(fixed), type, locals) };
     }
@@ -843,14 +846,14 @@ export function createPromiseLowering(ctx) {
       bindings.push({ kind: 'bind', name, value });
       return { kind: 'variable', name };
     };
-    if (delay) ir.delay = hold(ir.delay);
+    if (ir.delay) ir.delay = hold(ir.delay);
     const values = [];
     for (const arg of fixedArgs) {
-      if (ts.isOmittedExpression(arg)) fail(arg, 'array holes are unsupported in scheduled arguments');
+      if (ts.isOmittedExpression(arg)) fail(arg, `array holes are unsupported in ${name} arguments`);
       if (!ts.isSpreadElement(arg)) {
-        checkAsyncArguments([arg], locals);
+        if (scheduled) checkAsyncArguments([arg], locals);
         const value = ctx.owned(ctx.expression(arg, locals), arg);
-        if (!value.ir || ['bytes', 'dataview', 'void'].includes(value.type) || ctx.hasFn(value.type)) {
+        if (scheduled && (!value.ir || ['bytes', 'dataview', 'void'].includes(value.type) || ctx.hasFn(value.type))) {
           fail(arg, `unsupported ${name} argument`);
         }
         const snapshot = spread && ctx.elementOf(value.type) ? { kind: 'arrayconcat', type: value.type, parts: [value.ir] } : value.ir;
@@ -868,14 +871,14 @@ export function createPromiseLowering(ctx) {
       for (let i = 0; i < tuple.target.fixedLength; i++) {
         const type = fields ? fields[i].type : element;
         if (!type || ctx.isComposite(type) || ctx.hasFn(type) || ctx.definedOf(type)) {
-          fail(arg, 'unsupported scheduled tuple element');
+          fail(arg, `unsupported ${name} tuple element`);
         }
         values.push({ type, ir: fields ? { kind: 'field', input, name: fields[i].name }
           : { kind: 'unwrap', value: { kind: 'arrayat', input, index: { kind: 'literal', type: 'f64', value: String(i) } } } });
       }
     }
     if (gathered) values.push(gathered);
-    ir.callback = detached(fn, locals, values.map(value => value.type), 'void', `a ${name} callback`, undefined, Boolean(gathered));
+    ir.callback = detached(fn, locals, values.map(value => value.type), result, `a ${name} callback`, adoptAs, Boolean(gathered));
     ir.args = values.map(value => value.ir);
     return bindings.reduceRight((then, binding) => ({ ...binding, then }), ir);
   }

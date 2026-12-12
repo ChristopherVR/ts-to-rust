@@ -540,6 +540,7 @@ pub(crate) enum DatePart {
     Weekday { names: Box<[String; 7]> },
     Era { names: [String; 2] },
     Period { names: [String; 2] },
+    Flexible { names: Box<[[String; 4]; 24]> },
 }
 
 #[derive(Debug, Deserialize)]

@@ -616,7 +616,7 @@ export function emitPackage(model, types, rootNames, { errors, memberNames, extr
       return;
     }
     (function visit(node) {
-      if (types.isTagTest(node, s)) {
+      if (types.isTagTest(node, s) || types.isAbsentMethodTest(node, s)) {
         foldedHelpers.add(specializedAt(node.expression));
         return;
       }
@@ -2263,6 +2263,18 @@ ${fields.map(field => `  ${field.key}: ${field.type} = undefined;\n`).join('')}}
           return;
         }
       }
+      // The guard itself is false, but a preceding call in a conjunction
+      // must still run. Keep that expression instead of emitting an empty if.
+      if (ts.isIfStatement(node) && !node.elseStatement && types.isDead(node.thenStatement, env.s)) {
+        const test = strip(node.expression);
+        if (ts.isBinaryExpression(test) && test.operatorToken.kind === K.AmpersandAmpersandToken
+            && types.isAbsentMethodTest(strip(test.right), env.s)) {
+          edits.push({ pos: node.getStart(source), end: test.left.getStart(source), text: '' });
+          edits.push({ pos: test.left.end, end: node.end, text: ';' });
+          visit(test.left);
+          return;
+        }
+      }
       // A branch inference proves unreachable is an empty block.
       // An `if` with a pure condition and an unreachable branch is its other branch (so
       // TypeScript sees, for one, that a function ends in its `return`).
@@ -2386,6 +2398,10 @@ ${fields.map(field => `  ${field.key}: ${field.type} = undefined;\n`).join('')}}
         return;
       }
       // `a === b` of pure operands that never share a type is always false (`!==` true).
+      if (types.isAbsentMethodTest(node, env.s)) {
+        edits.push({ pos: node.getStart(source), end: node.end, text: 'false' });
+        return;
+      }
       if (ts.isBinaryExpression(node) && types.isFoldedComparison(node, env.s)) {
         const value = node.operatorToken.kind === K.EqualsEqualsEqualsToken ? 'false' : 'true';
         edits.push({ pos: node.getStart(source), end: node.end, text: value });

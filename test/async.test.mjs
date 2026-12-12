@@ -753,6 +753,43 @@ export async function resolution(): Promise<string> {
 `, ['resolution']);
 });
 
+test('Promise.try spreads tuples once and gathers rest arguments before invoking the callback', async t => {
+  await compare(t, `/// <reference lib="esnext.promise" />
+` + LOG + `
+function pair(log: Log): [string, number] {
+  log.put('pair');
+  return ['value', 7];
+}
+function mark(log: Log, s: string): string { log.put(s); return s; }
+function bad(log: Log): [string, number] { log.put('bad'); throw new Error('argument'); }
+export async function trace(): Promise<string> {
+  const log = new Log();
+  const p = Promise.try((a: string, b: string, c: number, d: string) => {
+    log.put(a + b + c + d);
+    return c;
+  }, mark(log, 'first'), ...pair(log), mark(log, 'last'));
+  log.put('after');
+  const xs = [2, 3];
+  const q = Promise.try(async (label: string, ...ns: number[]) => {
+    log.put(label);
+    await 0;
+    return ns.join(',');
+  }, 'rest', 1, ...xs, 4);
+  xs.push(9);
+  const empty = Promise.try((...ns: number[]) => ns.length);
+  const numbers: [number, number] = [3, 4];
+  const sum = Promise.try((a: number, b: number) => a + b, ...numbers);
+  try {
+    Promise.try((a: string, b: number) => log.put(a + b), ...bad(log));
+    log.put('missed');
+  } catch (e) { log.put(String(e)); }
+  const r = Promise.try((a: string, b: number): string => { throw new Error(a + b); }, ...pair(log))
+    .catch(e => String(e));
+  return log.text + await p + await q + await empty + await sum + await r;
+}
+`, ['trace']);
+});
+
 test('Promise.try runs inline, rejects throws and adopts returned promises', async t => {
   await compare(t, `/// <reference lib="esnext.promise" />
 ` + LOG + `

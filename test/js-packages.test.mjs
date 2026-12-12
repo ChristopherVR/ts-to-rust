@@ -2795,6 +2795,40 @@ test('array tests narrow plain arrays away from typed windows in package code', 
   ['--compile-package', 'readers']);
 });
 
+test('package method guards short circuit for non-streams and preserve earlier calls', async t => {
+  await matchesNode(t, [{ readers: {
+    'package.json': JSON.stringify({ name: 'readers', main: 'index.js', types: 'index.d.ts' }),
+    'index.d.ts': 'export function read(x: string | null | undefined): number; export function bytes(x: Uint8Array): number;',
+    'guards.js': `
+      module.exports = {
+        isStream: function(x) {
+          return x && typeof x.on === 'function' && typeof x.pause === 'function';
+        }
+      };
+    `,
+    'index.js': `
+      var guards = require('./guards');
+      var calls = 0;
+      function count() { calls++; return true; }
+      function read(x) {
+        if (count() && guards.isStream(x)) return x.pause();
+        return calls;
+      }
+      function bytes(x) {
+        if (guards.isStream(x)) return x.pause();
+        return x.length;
+      }
+      exports.read = read;
+      exports.bytes = bytes;
+    `,
+  } }], `
+    import { read, bytes } from 'readers';
+    export function trace(): string {
+      return [read(null), read(undefined), read(''), read('abc'), bytes(new Uint8Array(7))].join(',');
+    }
+  `, ['--compile-package', 'readers']);
+});
+
 test('mixed byte reader windows preserve method errors and bound evaluation order', async t => {
   await matchesNode(t, [{ readers: {
     'package.json': JSON.stringify({ name: 'readers', main: 'index.js', types: 'index.d.ts' }),

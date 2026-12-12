@@ -164,6 +164,33 @@ export function fresh(): string {
 }
 `;
 
+test('record membership evaluates dynamic symbol keys once and compares identity', async t => {
+  await compareStrings(t, `
+import { EDGE } from './keys';
+const OTHER = Symbol('edge');
+const SHARED = Symbol.for('edge');
+type Item = { edge: string, [EDGE]?: string | undefined, [OTHER]: number, [SHARED]: number };
+function check(item: Item, key: symbol): string {
+  return [String(key in item), String(Object.hasOwn(item, key)),
+    String(Object.prototype.hasOwnProperty.call(item, key))].join(',');
+}
+let trace = '';
+function key(): symbol { trace += 'K'; return EDGE; }
+function item(): Item { trace += 'I'; return { edge: 'plain', [OTHER]: 1, [SHARED]: 2 }; }
+export function membership(): string {
+  const a = item();
+  const b: Item = { ...a, [EDGE]: undefined };
+  const local = Symbol('edge');
+  const pair = { [local]: 3, edge: 'plain' };
+  const plain = { edge: 'plain' };
+  return [check(a, EDGE), check(b, EDGE), check(a, OTHER), check(a, Symbol.for('edge')),
+    check(a, Symbol('edge')), check(b, Symbol.iterator), String(local in pair), String(Object.hasOwn(pair, EDGE)),
+    String(key() in plain), String(Object.hasOwn(plain, key())), String(Object.hasOwn(pair, 'edge')),
+    String(key() in item()), String(Object.hasOwn(item(), key())), String(Object.prototype.hasOwnProperty.call(item(), key())),
+    trace].join('|');
+}`, ['membership'], { 'keys.ts': "export const EDGE = Symbol('edge');" });
+});
+
 test('unique symbol properties match JavaScript', async t => {
   await compareStrings(t, KEYS, ['records', 'updates', 'classes', 'registered', 'fresh'], {
     'keys.ts': "export const EDGE = Symbol('edge'); export const SHARED = Symbol.for('edge');",
