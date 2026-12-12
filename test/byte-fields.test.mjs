@@ -92,6 +92,26 @@ test('owned byte arrays in fields, records and arrays match JavaScript', async t
   await compareStrings(t, SOURCE, ['writer', 'records', 'buffers']);
 });
 
+test('stored byte windows keep temporary receivers alive and evaluate them once', async t => {
+  await compareStrings(t, `
+class Source {
+  calls = 0;
+  next(): Uint8Array {
+    this.calls++;
+    return new Uint8Array([0, this.calls, 40, 50]);
+  }
+}
+export function trace(): string {
+  const source = new Source();
+  const first = source.next().subarray(source.calls);
+  const second = source.next().subarray(0, 3).subarray(1);
+  const view = new DataView(new ArrayBuffer(4));
+  const writable = new DataView(new ArrayBuffer(2));
+  writable.setUint8(1, 9);
+  return writable.getUint8(1) + '/' + source.calls + '/' + first[0] + '/' + second[0] + '/' + view.getUint8(1);
+}`, ['trace']);
+});
+
 test('ordinary array fields support indexed replacement and append', async t => {
   const source = `
 class Row {

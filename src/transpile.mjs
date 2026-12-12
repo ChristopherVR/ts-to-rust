@@ -10524,8 +10524,9 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
         // fresh buffer, so it owns the bytes.
         const buffer = expression(initializer.arguments[0], locals);
         if (buffer.type !== 'typed<u8>') fail(initializer.arguments[0], 'expected an ArrayBuffer');
-        const binding = bindLocal(decl.name, { type: 'typed<view>', mutable: true }, locals);
-        return [{ kind: 'let', name: binding.name, type: 'typed<view>', mutable: true, value: { kind: 'bufferview', input: buffer.ir } }];
+        const written = pushedArrays.has(checker.getSymbolAtLocation(decl.name));
+        const binding = bindLocal(decl.name, { type: 'typed<view>', mutable: written }, locals);
+        return [{ kind: 'let', name: binding.name, type: 'typed<view>', mutable: written, value: { kind: 'bufferview', input: buffer.ir } }];
       }
       const window = typedWindow(decl, locals);
       if (window) return window;

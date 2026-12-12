@@ -30619,8 +30619,9 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       if (!mutable && typescript_default.isIdentifier(decl.name) && typescript_default.isNewExpression(initializer) && typescript_default.isIdentifier(initializer.expression) && initializer.expression.text === "DataView" && builtin(initializer.expression) && initializer.arguments?.length === 1 && typescript_default.isNewExpression(stripParens3(initializer.arguments[0])) && isArrayBuffer(checker.getTypeAtLocation(initializer.arguments[0]))) {
         const buffer = expression(initializer.arguments[0], locals);
         if (buffer.type !== "typed<u8>") fail2(initializer.arguments[0], "expected an ArrayBuffer");
-        const binding = bindLocal(decl.name, { type: "typed<view>", mutable: true }, locals);
-        return [{ kind: "let", name: binding.name, type: "typed<view>", mutable: true, value: { kind: "bufferview", input: buffer.ir } }];
+        const written2 = pushedArrays.has(checker.getSymbolAtLocation(decl.name));
+        const binding = bindLocal(decl.name, { type: "typed<view>", mutable: written2 }, locals);
+        return [{ kind: "let", name: binding.name, type: "typed<view>", mutable: written2, value: { kind: "bufferview", input: buffer.ir } }];
       }
       const window = typedWindow(decl, locals);
       if (window) return window;

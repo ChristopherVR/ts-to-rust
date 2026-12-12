@@ -2713,6 +2713,30 @@ test('a later short-circuit read cannot disprove an earlier matching branch', as
   ['--compile-package', 'guards']);
 });
 
+test('reader subclasses take byte windows from constructor data', async t => {
+  await matchesNode(t, [{ readers: {
+    'package.json': JSON.stringify({ name: 'readers', main: 'index.js', types: 'index.d.ts' }),
+    'index.d.ts': 'export function run(): string;',
+    'index.js': `
+      function Reader(data) { this.data = data; this.index = 0; }
+      function ByteReader(data) { Reader.call(this, data); }
+      ByteReader.prototype = Object.create(Reader.prototype);
+      ByteReader.prototype.constructor = ByteReader;
+      ByteReader.prototype.read = function (size) {
+        var bytes = this.data.subarray(this.index, this.index + size);
+        this.index += size;
+        return bytes;
+      };
+      exports.run = function() {
+        var reader = new ByteReader(new Uint8Array([1,2,3,4]));
+        var first = reader.read(2);
+        var second = reader.read(2);
+        return first[0] + '/' + second[1];
+      };`,
+  } }], "import { run } from 'readers'; export function trace(): string { return run(); }",
+  ['--compile-package', 'readers']);
+});
+
 const copyOptions = `
   function own(o, k) { return Object.prototype.hasOwnProperty.call(o, k); }
   exports.merge = function(target) {

@@ -1898,6 +1898,8 @@ impl<'m> Emitter<'m> {
                 }
                 let expr = if data {
                     self.owned_value(value, scope)?
+                } else if !unread && matches!(*ty, Scalar::Bytes | Scalar::DataView) {
+                    self.local_byte_view(value, scope, depth)?
                 } else {
                     self.expression(value, scope)?
                 }
@@ -5021,6 +5023,34 @@ impl<'m> Emitter<'m> {
             self.expression(expression, scope)?
                 .expect(result, "return value")?
         })
+    }
+
+    /// A slice stored in a local can outlive its initializer. Keep an owned
+    /// temporary alive alongside it, evaluating the receiver before the bounds.
+    /// Existing places are borrowed directly so writes remain visible.
+    fn local_byte_view(&self, value: &Expr, scope: &Scopes, depth: usize) -> Result<Rendered> {
+        let mut view = value;
+        while let Expr::ByteSubarray { input, .. }
+        | Expr::ByteWindow { input, .. }
+        | Expr::DataView { input }
+        | Expr::Group { value: input } = view
+        {
+            view = input;
+        }
+        let Expr::ByteView { input } = view else {
+            return self.expression(value, scope);
+        };
+        if self.place(input, scope)?.is_some() {
+            return self.expression(value, scope);
+        }
+        let storage = self.expression(input, scope)?;
+        let name = self.fresh_local_name("__tsr_byte_storage", scope);
+        self.line(depth, &format!("let {name} = {};", storage.rust));
+        let address = std::ptr::from_ref(input.as_ref()) as usize;
+        let previous = self.in_place.replace(Some((address, name, storage.ty)));
+        let result = self.expression(value, scope);
+        *self.in_place.borrow_mut() = previous;
+        result
     }
 
     /// Borrow an array expression as a slice: a parameter is already one, an owned local is

@@ -26,6 +26,7 @@ Required parameters typed as the built-in `Uint8Array` (also `Uint8Array | Uint8
 - `.length`, `.byteLength`, element reads (`undefined` when out of range).
 - Element writes, `x[i] = f(x[i])` and `x[i]++`/`x[i]--` statements (also on number arrays, where they are `x[i] += 1`) with ToUint8/ToInt8/ToUint16/ToInt16/ToUint32/ToInt32 wrapping (writes outside the array are ignored, as in JavaScript).
 - `.set(source, offset?)` (a catchable `RangeError` before any writes when the source does not fit), `.fill(value, start?, end?)`, `.slice` (a copy), `.subarray` (a borrowed window), `for...of` and returning.
+- A read-only local such as `const part = makeBytes().subarray(start, end)` keeps the temporary byte array alive. The receiver runs once before the bounds, including for nested windows.
 - A returned `subarray` of a typed array local the function owns (also as a field of a returned object literal), when the return names the array nowhere else except for `.length` and element reads: nothing else can see the buffer afterwards, so the window is copied out.
 - `.join(separator?)`, `.indexOf(x, fromIndex?)`, `.lastIndexOf(x, fromIndex?)` and `.includes(x, fromIndex?)`, as on a number array of the elements (also on borrowed `Uint8Array`s).
 - `.reverse()` and `.sort()` (numeric order; for float arrays `-0` before `+0` and every NaN last) as statements on a local or a parameter the function changes; their result (the receiver itself) cannot be used, and `sort` with a comparator fails at conversion.
