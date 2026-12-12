@@ -1250,6 +1250,9 @@ export function inferTypes(model, { seeds, imported, recordClasses = new Map(), 
   const ownerOf = fn => owners.get(fn)?.[0]?.info;
   // Every copy of a function starts from these facts, except the parameters of a specialized
   // copy: they take the facts of its own call (a JSDoc `{string | number}` would undo it).
+  function mixedValues(facts) {
+    return new Set(facts.filter(fact => PRIMITIVES.includes(fact) || fact.startsWith('lib:'))).size > 1;
+  }
   const checkerSeeds = new Map();
   function seedFunction(fn, s) {
     if (methodCopies.has(fn)) return;
@@ -1266,7 +1269,12 @@ export function inferTypes(model, { seeds, imported, recordClasses = new Map(), 
   for (const fn of functionNodes) {
     const params = fn.parameters.map(parameter => {
       const type = checker.getTypeAtLocation(parameter);
-      return hasAny(type) ? [] : fromType(type, ownerOf(fn));
+      const owner = ownerOf(fn);
+      // A private constructor receives only package arguments. Its JSDoc
+      // union may describe the public inputs before a factory converts them.
+      const facts = hasAny(type) ? [] : fromType(type, owner);
+      if (owner?.decl === fn && type.isUnion() && mixedValues(facts) && !programCallable(owner.symbol)) return [];
+      return facts;
     });
     const signature = checker.getSignatureFromDeclaration(fn);
     const returned = signature && checker.getReturnTypeOfSignature(signature);
@@ -1283,11 +1291,10 @@ export function inferTypes(model, { seeds, imported, recordClasses = new Map(), 
   }
   // A property declared only by `this.key = value` assignments without a JSDoc type, which the
   // checker types as the union of the assigned values: inference follows those values itself,
-  // flow-sensitively, so a union of primitives there (`this.message = messageOrCode` of a
+  // flow-sensitively, so a union of primitives or library values there (`this.message = messageOrCode` of a
   // `{number | string}` parameter in a branch that only sees strings) is no evidence.
   function expandoUnion(property, type) {
-    const kinds = new Set(fromType(type).filter(fact => PRIMITIVES.includes(fact)));
-    return kinds.size > 1 && property.declarations?.length > 0 && property.declarations.every(decl => {
+    return mixedValues(fromType(type)) && property.declarations?.length > 0 && property.declarations.every(decl => {
       const assignment = ts.isBinaryExpression(decl) ? decl : ts.isPropertyAccessExpression(decl) && ts.isBinaryExpression(decl.parent)
         && decl.parent.left === decl ? decl.parent : undefined;
       return assignment && assignment.operatorToken.kind === K.EqualsToken && strip(assignment.left).kind === K.PropertyAccessExpression
@@ -2392,7 +2399,12 @@ export function inferTypes(model, { seeds, imported, recordClasses = new Map(), 
       return list.filter(fact => failed.includes(fact) || second.includes(fact));
     }
     if (operator === K.BarBarToken) {
-      return truth ? list : narrowBy(condition.right, false, ref, narrowBy(condition.left, false, ref, list));
+      const leftFalse = narrowBy(condition.left, false, ref, list);
+      if (!truth) return narrowBy(condition.right, false, ref, leftFalse);
+      // Only evaluate the second test on the path where the first failed.
+      const first = narrowBy(condition.left, true, ref, list);
+      const second = narrowBy(condition.right, true, ref, leftFalse);
+      return [...new Set([...first, ...second])];
     }
     if (operator === K.InstanceOfKeyword && sameRef(refOf(condition.left), ref)) {
       const info = model.classOfIdentifier(strip(condition.right));
@@ -3591,8 +3603,11 @@ export function inferTypes(model, { seeds, imported, recordClasses = new Map(), 
     (function visit(node) {
       node = strip(node);
       const ref = refOf(node);
-      if (ref) refs.push([node, ref]);
-      else if (!isFunctionNode(node)) ts.forEachChild(node, visit);
+      if (ref) {
+        // A repeated read on the right of && or || already assumes the
+        // left result. Only the first read can speak for the whole test.
+        if (!refs.some(([, seen]) => sameRef(seen, ref))) refs.push([node, ref]);
+      } else if (!isFunctionNode(node)) ts.forEachChild(node, visit);
     })(condition);
     for (const truth of [true, false]) {
       for (const [node, ref] of refs) {

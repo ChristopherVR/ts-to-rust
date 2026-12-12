@@ -6564,6 +6564,9 @@ function inferTypes(model, { seeds, imported, recordClasses = /* @__PURE__ */ ne
     })(module.source);
   }
   const ownerOf = (fn) => owners.get(fn)?.[0]?.info;
+  function mixedValues(facts2) {
+    return new Set(facts2.filter((fact) => PRIMITIVES.includes(fact) || fact.startsWith("lib:"))).size > 1;
+  }
   const checkerSeeds = /* @__PURE__ */ new Map();
   function seedFunction(fn, s) {
     if (methodCopies.has(fn)) return;
@@ -6580,7 +6583,10 @@ function inferTypes(model, { seeds, imported, recordClasses = /* @__PURE__ */ ne
   for (const fn of functionNodes) {
     const params = fn.parameters.map((parameter) => {
       const type = checker.getTypeAtLocation(parameter);
-      return hasAny(type) ? [] : fromType(type, ownerOf(fn));
+      const owner = ownerOf(fn);
+      const facts2 = hasAny(type) ? [] : fromType(type, owner);
+      if (owner?.decl === fn && type.isUnion() && mixedValues(facts2) && !programCallable(owner.symbol)) return [];
+      return facts2;
     });
     const signature2 = checker.getSignatureFromDeclaration(fn);
     const returned = signature2 && checker.getReturnTypeOfSignature(signature2);
@@ -6590,8 +6596,7 @@ function inferTypes(model, { seeds, imported, recordClasses = /* @__PURE__ */ ne
     seedFunction(fn, "");
   }
   function expandoUnion(property3, type) {
-    const kinds = new Set(fromType(type).filter((fact) => PRIMITIVES.includes(fact)));
-    return kinds.size > 1 && property3.declarations?.length > 0 && property3.declarations.every((decl) => {
+    return mixedValues(fromType(type)) && property3.declarations?.length > 0 && property3.declarations.every((decl) => {
       const assignment2 = typescript_default.isBinaryExpression(decl) ? decl : typescript_default.isPropertyAccessExpression(decl) && typescript_default.isBinaryExpression(decl.parent) && decl.parent.left === decl ? decl.parent : void 0;
       return assignment2 && assignment2.operatorToken.kind === K4.EqualsToken && strip2(assignment2.left).kind === K4.PropertyAccessExpression && strip2(assignment2.left).expression.kind === K4.ThisKeyword && !typescript_default.getJSDocTypeTag(assignment2.parent);
     });
@@ -7535,7 +7540,11 @@ function inferTypes(model, { seeds, imported, recordClasses = /* @__PURE__ */ ne
       return list.filter((fact) => failed.includes(fact) || second.includes(fact));
     }
     if (operator === K4.BarBarToken) {
-      return truth ? list : narrowBy(condition.right, false, ref, narrowBy(condition.left, false, ref, list));
+      const leftFalse = narrowBy(condition.left, false, ref, list);
+      if (!truth) return narrowBy(condition.right, false, ref, leftFalse);
+      const first = narrowBy(condition.left, true, ref, list);
+      const second = narrowBy(condition.right, true, ref, leftFalse);
+      return [.../* @__PURE__ */ new Set([...first, ...second])];
     }
     if (operator === K4.InstanceOfKeyword && sameRef(refOf(condition.left), ref)) {
       const info = model.classOfIdentifier(strip2(condition.right));
@@ -8541,8 +8550,9 @@ function inferTypes(model, { seeds, imported, recordClasses = /* @__PURE__ */ ne
     (function visit(node) {
       node = strip2(node);
       const ref = refOf(node);
-      if (ref) refs.push([node, ref]);
-      else if (!isFunctionNode(node)) typescript_default.forEachChild(node, visit);
+      if (ref) {
+        if (!refs.some(([, seen]) => sameRef(seen, ref))) refs.push([node, ref]);
+      } else if (!isFunctionNode(node)) typescript_default.forEachChild(node, visit);
     })(condition);
     for (const truth of [true, false]) {
       for (const [node, ref] of refs) {

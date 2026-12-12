@@ -2661,6 +2661,58 @@ test('materialized module arrays with aliases retain mutations across helper cal
   ['--compile-package', 'counts']);
 });
 
+test('a disjunction passes only the matching class instances to a helper', async t => {
+  await matchesNode(t, [{ pick: {
+    'package.json': JSON.stringify({ name: 'pick', main: 'index.js', types: 'index.d.ts' }),
+    'index.d.ts': 'export function run(): string;',
+    'index.js': `
+      function Item(n) { this.n = n; }
+      function Other(n) { this.n = n; }
+      function read(item) { return item.n; }
+      function choose(item) {
+        if (item instanceof Item || item instanceof Other) return String(read(item));
+        return 'none';
+      }
+      exports.run = function() {
+        return choose(new Item(1)) + choose(new Other(2)) + choose('missing');
+      };`,
+  } }], "import { run } from 'pick'; export function trace(): string { return run(); }",
+  ['--compile-package', 'pick']);
+});
+
+test('internal constructor calls supply the actual data behind a broad JSDoc union', async t => {
+  await matchesNode(t, [{ jobs: {
+    'package.json': JSON.stringify({ name: 'jobs', main: 'index.js', types: 'index.d.ts' }),
+    'index.d.ts': 'export function run(): Promise<string>;',
+    'index.js': `
+      /** @param {string|Uint8Array} input */
+      function Task(input) { this.input = input; }
+      Task.prototype.start = function() {
+        return this.input.then(function (value) { return value + '!'; });
+      };
+      exports.run = function() {
+        var task = new Task(Promise.resolve("done"));
+        return task.start();
+      };`,
+  } }], "import { run } from 'jobs'; export function trace(): Promise<string> { return run(); }",
+  ['--compile-package', 'jobs']);
+});
+
+test('a later short-circuit read cannot disprove an earlier matching branch', async t => {
+  await matchesNode(t, [{ guards: {
+    'package.json': JSON.stringify({ name: 'guards', main: 'index.js', types: 'index.d.ts' }),
+    'index.d.ts': 'export function run(): string;',
+    'index.js': `
+      function show(flag) {
+        var value = flag ? null : 'ok';
+        if (value === null || value === undefined) return 'empty';
+        return value;
+      }
+      exports.run = function() { return show(true) + '/' + show(false); };`,
+  } }], "import { run } from 'guards'; export function trace(): string { return run(); }",
+  ['--compile-package', 'guards']);
+});
+
 const copyOptions = `
   function own(o, k) { return Object.prototype.hasOwnProperty.call(o, k); }
   exports.merge = function(target) {
