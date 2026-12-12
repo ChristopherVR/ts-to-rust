@@ -511,6 +511,50 @@ export function presence(): string { return update(false) + '|' + update(true); 
 `, ['ordered', 'presence'], { 'keys.ts': "export const A = Symbol('edge');" });
 });
 
+test('Object.getOwnPropertySymbols preserves per-instance order through calls, copies and updates', async t => {
+  await compareStrings(t, `
+const A = Symbol('same'), B = Symbol('same'), C = Symbol.for('C'), ALIAS = Symbol.for('C');
+type Row = { [A]: number; [B]: number; name: string };
+let trace = '';
+function touch(s: string): number { trace += s; return s.length; }
+function make(swap: boolean): Row {
+  return swap ? { [A]: touch('a'), name: 'a', [B]: touch('b') }
+    : { [B]: touch('b'), [A]: touch('a'), name: 'b' };
+}
+function label(key: symbol): string { return key === A ? 'A' : key === B ? 'B' : 'C'; }
+function show(row: Row): string { return Object.getOwnPropertySymbols(row).map(label).join(''); }
+function inspect(swap: boolean): string {
+  const row = make(swap);
+  const copy = { ...row, [A]: 7 };
+  const extra = { ...row, [C]: 5, [ALIAS]: 6 };
+  const { name, ...rest } = row;
+  return [show(row), show(copy), Object.getOwnPropertySymbols(extra).map(label).join(''),
+    Object.getOwnPropertySymbols(rest).map(label).join(''), name, Object.keys(row).join(','), JSON.stringify(row)].join('/');
+}
+type Mutable = { [A]?: number | undefined; [B]?: number | undefined; [C]?: number; id: number };
+type Sparse = { [A]?: number | undefined; [B]?: number; name: string };
+function sparse(swap: boolean, present: boolean): string {
+  const row: Sparse = !present ? { [B]: 1, name: 'x' }
+    : swap ? { [B]: 1, [A]: undefined, name: 'x' } : { [A]: undefined, name: 'x', [B]: 1 };
+  const copy = { ...row };
+  return Object.getOwnPropertySymbols(copy).map(label).join('') + ':' + String(Object.hasOwn(row, A));
+}
+function mutable(swap: boolean): string {
+  const row: Mutable = swap ? { [B]: 2, id: 1, [A]: undefined } : { [A]: 1, [B]: 2, id: 1 };
+  const alias = row;
+  const first = Object.getOwnPropertySymbols(alias).map(label).join('');
+  alias[A] = 9;
+  row[C] = 3;
+  const copy = { ...row };
+  return first + '/' + Object.getOwnPropertySymbols(row).map(label).join('')
+    + '/' + Object.getOwnPropertySymbols(copy).map(label).join('') + '/' + String(Object.hasOwn(row, A));
+}
+export function order(): string {
+  return [inspect(true), inspect(false), trace, mutable(true), mutable(false),
+    sparse(true, true), sparse(false, true), sparse(false, false)].join('|');
+}`, ['order']);
+});
+
 test('Object.getOwnPropertySymbols lists instance fields in base-to-derived order', async t => {
   await compareStrings(t, `
 const A = Symbol('a'), B = Symbol('b'), C = Symbol.for('c'), D = Symbol('d'), E = Symbol('e');
@@ -729,10 +773,14 @@ test('classes implement string pattern protocols in JavaScript evaluation order'
 
 test('symbol features outside the supported subset fail at conversion', async t => {
   await rejects(t, [
-    ['records created with conflicting symbol order',
+    ['records whose symbol order depends on a later spread',
       "const A = Symbol('k'), B = Symbol('k'); type Row = { [A]: number, [B]: number }; "
-      + "export function f(swap: boolean): number { const r: Row = swap ? { [A]: 1, [B]: 2 } : { [B]: 2, [A]: 1 }; return Object.getOwnPropertySymbols(r).length; }",
-      /Object.getOwnPropertySymbols needs the property order.*different orders/u],
+      + "export function f(): number { const source = { [B]: 2 }; const r: Row = { [A]: 1, ...source }; return Object.getOwnPropertySymbols(r).length; }",
+      /Object.getOwnPropertySymbols needs the property order/u],
+    ['symbol order created by conflicting conditional spreads',
+      "const A = Symbol('k'), B = Symbol('k'); type Row = { [A]: number, [B]: number }; "
+      + "export function f(swap: boolean): number { const r: Row = { ...(swap ? { [A]: 1, [B]: 2 } : { [B]: 2, [A]: 1 }) }; return Object.getOwnPropertySymbols(r).length; }",
+      /Object.getOwnPropertySymbols cannot track the symbol order/u],
     ['a dynamic registry key on a class', "function key(): string { return 'key'; } const KEY = Symbol.for(key()); class A { [KEY] = 1; } export function f(): number { return new A()[KEY]; }",
       /computed member names are unsupported/u],
     ['conflicting registry fields', "const A = Symbol.for('key'), B = Symbol.for('key'); class Box { [A] = 1; [B] = 2; } export function f(): number { return new Box()[A]; }",

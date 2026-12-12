@@ -2163,6 +2163,104 @@ test('async generators and for await match Node', async t => {
     'forAwaitReturningGenerator', 'handWrittenAsync', 'literalAsync', 'forAwaitStrings', 'forAwaitEntries', 'delegateVoid']);
 });
 
+test('async generator yields and returns assimilate thenables in request order', async t => {
+  await compare(t, LOG + `
+class Source {
+  constructor(readonly log: Log, readonly n: number) {}
+  get then(): (ok: (v: number) => void, bad: (s: string) => void) => void {
+    const n = this.n;
+    this.log.put('get' + n);
+    if (n === -1) throw new Error('lookup');
+    return (ok, bad) => {
+      this.log.put('call' + n);
+      if (n < 0) bad('bad' + n);
+      ok(n);
+    };
+  }
+}
+async function* values(log: Log): AsyncGenerator<number, number> {
+  try {
+    yield new Source(log, 1);
+    return new Source(log, 2);
+  } finally { log.put('finally'); }
+}
+export async function queued(): Promise<string> {
+  const log = new Log();
+  const it = values(log);
+  const first = it.next().then(step => log.put('first' + step.value));
+  log.put('requested');
+  const last = it.next().then(step => log.put('last' + step.value));
+  queueMicrotask(() => log.put('tick'));
+  await first;
+  await last;
+  return log.text;
+}
+async function* recover(log: Log): AsyncGenerator<number, number> {
+  try { yield new Source(log, -1); } catch (e) { log.put(String(e)); }
+  try { yield new Source(log, -2); } catch (e) { log.put(String(e)); }
+  yield { then(ok: (v: number) => void) { queueMicrotask(() => ok(3)); } };
+  try { return new Source(log, -3); } finally { log.put('cleanup'); }
+}
+export async function failures(): Promise<string> {
+  const log = new Log();
+  const it = recover(log);
+  const first = it.next();
+  log.put('requested');
+  queueMicrotask(() => log.put('tick'));
+  log.put('first' + (await first).value);
+  try { await it.next(); } catch (e) { log.put(String(e)); }
+  log.put((await it.next()).done ? 'closed' : 'open');
+  return log.text;
+}
+async function* finish(log: Log): AsyncGenerator<number, void> {
+  return { then(ok: (v: void) => void) { log.put('finish'); ok(); } };
+}
+async function* fail(): AsyncGenerator<number, void> {
+  return Promise.reject<void>('failed');
+}
+export async function empty(): Promise<string> {
+  const log = new Log();
+  const last = finish(log).next();
+  queueMicrotask(() => log.put('tick'));
+  log.put((await last).done ? 'closed' : 'open');
+  try { await fail().next(); } catch (e) { log.put(String(e)); }
+  return log.text;
+}
+`, ['queued', 'failures', 'empty']);
+});
+
+test('async generators preserve both outcomes of explicitly resolved mixed then getters', async t => {
+  await compare(t, LOG + `
+class Toggle {
+  active = false;
+  constructor(readonly log: Log) {}
+  get then(): ((ok: (v: number) => void) => void) | null {
+    this.log.put('lookup');
+    if (!this.active) return null;
+    return ok => { this.log.put('invoke'); ok(9); };
+  }
+}
+async function* switching(item: Toggle): AsyncGenerator<Toggle | number, Toggle | number> {
+  yield Promise.resolve<Toggle | number>(item);
+  return Promise.resolve<Toggle | number>(item);
+}
+export async function mixed(): Promise<string> {
+  const log = new Log();
+  const item = new Toggle(log);
+  const it = switching(item);
+  const pending = it.next();
+  item.active = true;
+  log.put((await pending).value === item ? 'same' : 'different');
+  const last = it.next();
+  item.active = false;
+  queueMicrotask(() => log.put('tick'));
+  const value = (await last).value;
+  if (typeof value === 'number') log.put('value' + value);
+  return log.text;
+}
+`, ['mixed']);
+});
+
 test('async generators await promised returns in queue order and inject rejection at yield', async t => {
   await compare(t, LOG + `
 async function ticks(log: Log): Promise<void> {

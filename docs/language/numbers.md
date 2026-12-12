@@ -116,7 +116,9 @@ const largest = Math.max(...values, values.pop()! - 1); // 9
 
 **`Math.random()`** is V8's xorshift128+ generator with its 53-bit conversion to a double in [0, 1). Its seed comes from the standard library's randomly keyed hasher and the clock, once per thread, so the sequence differs from Node's as it does between Node runs. Module data that calls it at load time still fails at conversion.
 
-A `Math` function of one number can also be a function-typed parameter's default (`round: (n: number) => number = Math.round`); see [Functions](functions.md#function-values).
+You can pass a unary `Math` method directly when mapping numbers. For example, `[-2.5, 1.5].map(Math.round)` returns `[-2, 2]`. This also works with `Array.from(xs, Math.abs)` and `Uint8Array.from(xs, Math.round)` for a number array `xs`. For methods that take multiple arguments, use an arrow such as `xs.map(x => Math.pow(x, 2))` to choose the arguments explicitly.
+
+A unary `Math` method can also be a function-typed parameter's default (`round: (n: number) => number = Math.round`). See [Functions](functions.md#function-values).
 
 ## Comparisons
 

@@ -187,13 +187,45 @@ test('Math functions match V8 bit for bit', async t => {
   await compareStrings(t, SOURCE, ['trigonometry', 'hyperbolic', 'exponentials', 'pairs', 'powers', 'integers', 'spreads', 'defaults']);
 });
 
+test('unary Math methods map numbers directly in arrays and from calls', async t => {
+  const unary = ['abs', 'ceil', 'floor', 'round', 'sign', 'sqrt', 'trunc', 'clz32', 'fround',
+    'sin', 'cos', 'tan', 'asin', 'acos', 'atan', 'sinh', 'cosh', 'tanh', 'asinh', 'acosh', 'atanh',
+    'exp', 'expm1', 'log', 'log1p', 'log2', 'log10', 'cbrt'];
+  await compareStrings(t, `
+function show(values: readonly number[]): string {
+  return values.map(x => Object.is(x, -0) ? '-0' : String(x)).join(',');
+}
+export function mapped(): string {
+  const xs = [-Infinity, -2.5, -0.1, -0, 0, 0.5, 1.5, 255.5, 4294967297, Infinity, NaN];
+  const empty: number[] = [];
+  const set = new Set<number>([-1.5, 2, 0.5]);
+  const bytes = Uint8Array.from(xs, Math.round);
+  return [${unary.map(name => `show(xs.map(Math.${name}))`).join(',\n    ')},
+    show(empty.map(Math.floor)), show(Array.from(xs, (Math.abs))), show(Array.from(set, Math.ceil)),
+    show(Array.from(bytes, Math.sqrt)), show(Array.from(bytes))].join('|');
+}
+`, ['mapped']);
+});
+
+test('Math mapper recognition keeps shadowed methods and other callback signatures separate', async t => {
+  await rejects(t, [
+    ['shadowed Math', 'class Ops { round(n: number): number { return n + 1; } }\n'
+      + 'export function f(Math: Ops): number[] { return [1].map(Math.round); }', /a callback must be/u],
+    ['a binary method sees the index', 'export function f(): number[] { return [2, 3].map(Math.pow); }', /a callback must be/u],
+    ['a variadic method sees the index', 'export function f(): number[] { return Array.from([2, 3], Math.max); }', /a callback must be/u],
+    ['a missing element', 'export function f(): number[] { return Array.from({length: 3}, Math.abs); }', /a callback must be/u],
+    ['a reducer receives the accumulator first', 'export function f(): number { return [1, 2].reduce(Math.abs, -3); }', /a callback must be/u],
+  ]);
+});
+
 test('Math.f16round matches Node at half-precision boundaries', { skip: !Math.f16round }, async t => {
   await compareStrings(t, `/// <reference lib="esnext.float16" />
 ${SOURCE}
 export function halves(): string {
   const xs = [...args(), 65504, 65519, 65520, -65520, 2 ** -25, -(2 ** -25), 3 * 2 ** -25,
     2 ** -14 - 2 ** -25, 1 + 2 ** -11, 1 + 2 ** -11 + 2 ** -52, 1 + 3 * 2 ** -11 - 2 ** -52];
-  return xs.map(x => Object.is(Math.f16round(x), -0) ? '-0' : String(Math.f16round(x))).join(' ');
+  const mapped = xs.map(Math.f16round).map(x => Object.is(x, -0) ? '-0' : String(x)).join(' ');
+  return mapped + '|' + xs.map(x => Object.is(Math.f16round(x), -0) ? '-0' : String(Math.f16round(x))).join(' ');
 }
 `, ['halves']);
 });

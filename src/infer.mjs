@@ -32,6 +32,9 @@ const textFact = fact => fact === 'string' || fact === "''";
 // Built-in objects that are values of their declared library type (`lib:Uint8Array`): typed
 // arrays and text codecs. Their members' results come from the library declarations.
 const INDEXED_LIBRARIES = new Set([...TYPED_ARRAY_NAMES, 'Buffer']);
+// Constructors with ordinary instanceof behavior on primitive values.
+const INSTANCE_BUILTINS = new Set([...TYPED_ARRAY_NAMES, 'Array', 'ArrayBuffer', 'DataView', 'Blob',
+  'Object', 'String', 'Number', 'Boolean', 'Date', 'RegExp', 'Map', 'Set', 'WeakMap', 'WeakSet', 'Promise']);
 const LIBRARY_OBJECTS = new Set([...INDEXED_LIBRARIES, 'TextEncoder', 'TextDecoder', 'Date']);
 const nodeBufferDeclaration = decl => isNodeDeclarationFile(decl.getSourceFile());
 const BUFFER_RESULTS = new Map([
@@ -875,11 +878,16 @@ export function inferTypes(model, { seeds, imported, recordClasses = new Map(), 
   // ---- Errors ----
   // The built-in error class a constructor expression names (`Error`, `TypeError`, `RangeError`).
   const ERROR_CLASSES = ['Error', 'TypeError', 'RangeError'];
+  function defaultLibraryName(node) {
+    // Node's ambient declarations augment globals such as Blob from lib.dom.
+    const declarations = checker.getSymbolAtLocation(node)?.declarations;
+    return declarations?.every(decl => decl.getSourceFile().isDeclarationFile)
+      && declarations.some(decl => model.program.isSourceFileDefaultLibrary(decl.getSourceFile()));
+  }
   function builtinError(node) {
     node = strip(node);
     if (!ts.isIdentifier(node) || !ERROR_CLASSES.includes(node.text)) return undefined;
-    const declarations = checker.getSymbolAtLocation(node)?.declarations;
-    return declarations?.length && declarations.every(decl => model.program.isSourceFileDefaultLibrary(decl.getSourceFile())) ? node.text : undefined;
+    return defaultLibraryName(node) ? node.text : undefined;
   }
   // Error allocations (node id and copy suffix) -> record root.
   const errorAllocations = new Map();
@@ -3386,7 +3394,8 @@ export function inferTypes(model, { seeds, imported, recordClasses = new Map(), 
       // an OR chain of class tests. Neither identifier runs user code.
       if (ts.isIdentifier(node.left) && ts.isIdentifier(node.right)
           && left.length && left.every(fact => PRIMITIVES.includes(fact) || isEmpty(fact))
-          && model.classOfIdentifier(node.right)) {
+          && (model.classOfIdentifier(node.right)
+            || (INSTANCE_BUILTINS.has(node.right.text) || ERROR_CLASSES.includes(node.right.text)) && defaultLibraryName(node.right))) {
         primitiveInstances.add(nodeId(node) + sfx(node, context));
       }
     }

@@ -3463,6 +3463,29 @@ test('mixed string and class inputs keep missing length distinct from zero and n
   ['--compile-package', 'content']);
 });
 
+test('primitive instanceof checks recognize built-ins and keep shadowed constructors', async t => {
+  await matchesNode(t, [{ checks: {
+    'package.json': JSON.stringify({ name: 'checks', main: 'index.js', types: 'index.d.ts' }),
+    'index.d.ts': 'export function run(): string;',
+    'index.js': `
+      function check(value) {
+        return value instanceof Blob || value instanceof Array || value instanceof Uint8Array
+          || value instanceof ArrayBuffer || value instanceof RegExp || value instanceof Error
+          || value instanceof String || value instanceof Object;
+      }
+      function Date() { this.value = 7; }
+      Date.prototype.get = function() { return this.value; };
+      function local() {
+        var instance = new Date();
+        return instance instanceof Date && instance.get() === 7;
+      }
+      exports.run = function() {
+        return "" + check("x") + ":" + check(2) + ":" + check(false) + ":" + local();
+      };`,
+  } }], "import { run } from 'checks'; export function main(): string { return run(); }",
+  ['--compile-package', 'checks']);
+});
+
 test('CommonJS exports can shadow private helpers called with surplus arguments', async t => {
   await matchesNode(t, [{ codec: {
     'package.json': JSON.stringify({ name: 'codec', main: 'index.js', types: 'index.d.ts' }),

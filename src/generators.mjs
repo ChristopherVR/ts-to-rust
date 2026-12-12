@@ -156,7 +156,12 @@ export function createGeneratorLowering(ctx) {
         : 'a generator must return a Generator, Iterable or Iterator of a supported type');
     }
     const lowered = ctx.lowerList(fnNode.body.statements, scope, parts.returns);
-    if (parts.returns === 'void' && lowered.at(-1)?.kind === 'return') lowered.pop();
+    if (parts.returns === 'void' && lowered.at(-1)?.kind === 'return') {
+      // A final return is redundant, but an awaited void result can still
+      // suspend, run thenable callbacks or reject the last request.
+      const { value } = lowered.pop();
+      if (value.kind !== 'void') lowered.push({ kind: 'expr', value });
+    }
     return { kind: 'generator', type: result, body: [...prefix, ...lowered], owns: true };
   }
 
@@ -196,8 +201,9 @@ export function createGeneratorLowering(ctx) {
       const value = ctx.coerce({ type: 'undefined', ir: null }, yields, node);
       return async ? { kind: 'await', value, fresh: true } : value;
     }
-    const value = ctx.expression(node.expression, locals);
-    if (async && promisedOf(value.type) === yields) return { kind: 'await', value: value.ir, fresh: true };
+    const value = async ? ctx.awaitOperand(node.expression, locals, yields) : ctx.expression(node.expression, locals);
+    const inner = async && promisedOf(value.type);
+    if (inner) return ctx.coerce({ type: inner, ir: { kind: 'await', value: value.ir, fresh: true } }, yields, node.expression);
     const coerced = ctx.coerce(ctx.owned(value, node.expression), yields, node.expression);
     return async ? { kind: 'await', value: coerced, fresh: true } : coerced;
   }
@@ -207,7 +213,7 @@ export function createGeneratorLowering(ctx) {
     let fn = node.parent;
     while (fn && !ts.isFunctionLike(fn)) fn = fn.parent;
     if (!isGenerator(fn) || !fn.modifiers?.some(modifier => modifier.kind === K.AsyncKeyword) || !node.expression) return undefined;
-    const value = ctx.expression(node.expression, locals);
+    const value = ctx.awaitOperand(node.expression, locals, ctx.definedOf(result) ?? result);
     const inner = promisedOf(value.type);
     const awaited = inner
       ? { type: inner, ir: { kind: 'await', value: value.ir, fresh: true } }

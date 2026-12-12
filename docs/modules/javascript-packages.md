@@ -437,6 +437,9 @@ Class discriminants and calls (the DOM's `nodeType`):
   regular expressions without the `g` flag (`g.PI` of the grammar module) is `re.exec(s)`:
   String.prototype.match runs RegExpExec then, so the result is an exec array (with `index`).
   Other `match` calls keep the checker's `RegExpMatchArray`.
+- A primitive local tested with `instanceof` against a standard constructor such as `Array`,
+  `Uint8Array`, `Error` or `Blob` yields `false`. The compiler checks the constructor's
+  declaration so a package can still define a class with the same name.
 - A catch binding narrowed by `e instanceof C` (a class extending Error) holds an instance of
   `C`, so it may be passed on (`fatalError(message, e)` stores it as a `cause`). A `try`
   whose block and `catch` block (or whose `finally`) end abruptly ends abruptly.

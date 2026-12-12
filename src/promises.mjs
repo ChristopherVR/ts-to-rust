@@ -1052,25 +1052,31 @@ export function createPromiseLowering(ctx) {
         && isPromiseType(ctx.typeAt(callee.expression));
   }
 
+  // Both explicit await and an async generator's implicit awaits read then
+  // immediately and queue its invocation before suspending the body.
+  function awaitOperand(node, locals, expected) {
+    const adopted = assimilate(node, locals, false, expected);
+    if (adopted) return adopted;
+    if (!isThenable(ctx.typeAt(node))) return ctx.expression(node, locals);
+    // Package thenables are already assimilated by the interop boundary.
+    let value;
+    try {
+      value = ctx.expression(node, locals);
+    } catch {
+      value = undefined;
+    }
+    if (!promisedOf(value?.type)) fail(node, 'awaiting a thenable that is not a Promise is unsupported');
+    return value;
+  }
+
   // Promise expressions; undefined for anything else.
   function expression(node, locals) {
     if (ts.isAwaitExpression(node)) {
       let fn = node.parent;
       while (fn && !ts.isFunctionLike(fn)) fn = fn.parent;
       if (!isAsync(fn)) fail(node, 'await is only supported directly inside an async function');
-      const type = ctx.typeAt(node.expression);
-      let value = assimilate(node.expression, locals);
-      // Package thenables are already assimilated by the interop boundary.
-      if (!value && isThenable(type)) {
-        try {
-          value = ctx.expression(node.expression, locals);
-        } catch {
-          value = undefined;
-        }
-        if (!promisedOf(value?.type)) fail(node.expression, 'awaiting a thenable that is not a Promise is unsupported');
-      }
+      const value = awaitOperand(node.expression, locals);
       const operand = ctx.stripParens(node.expression);
-      value ??= ctx.expression(node.expression, locals);
       const settled = settleUnion(value, node, true);
       if (settled) return settled;
       const inner = promisedOf(value.type);
@@ -1152,5 +1158,5 @@ export function createPromiseLowering(ctx) {
 
   return { isAsync, valueType, coerce, asyncBody, asyncCallback, expression, statement, isPromiseType, errorValue,
     getterResult, getterReturn, checkGetterRead, getterTypeof,
-    defineThenable, returnedThenable, runsLater, withResolvers, hasSymbolReason: () => symbolReason };
+    defineThenable, returnedThenable, awaitOperand, runsLater, withResolvers, hasSymbolReason: () => symbolReason };
 }

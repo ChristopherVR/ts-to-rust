@@ -639,6 +639,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
   // Generators and iteration (see src/generators.mjs).
   const generators = createGeneratorLowering({
     unionAt,
+    awaitOperand: promises.awaitOperand,
     immediateCall(fn, call, locals) {
       const closure = closureExpression(fn, locals, undefined, false, { immediateGenerator: true });
       const signature = fnOf(closure.type);
@@ -1175,11 +1176,11 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     }
     return read;
   }
-  function recordLiteral(type, fields, own = () => TRUE) {
-    if (recordFields(type).some(field => mayBeUndefined(field.type))) {
+  function recordLiteral(type, fields, own = () => TRUE, symbols) {
+    if (recordFields(type).some(field => mayBeUndefined(field.type) || symbolNames.has(field.name))) {
       const name = recordOf(type);
       if (!recordCreations.has(name)) recordCreations.set(name, []);
-      recordCreations.get(name).push({ fields, own });
+      recordCreations.get(name).push({ fields, own, symbols });
     }
     recordFields(type).forEach((field, index) => {
       if (!funcOf(field.type)) return;
@@ -1229,6 +1230,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
   const ownTests = [];
   const ownBits = new Map();
   const insertionRanks = new WeakMap();
+  const rankedSymbols = new Map();
   const initialRank = { kind: 'literal', type: 'f64', value: '0' };
   const absentRank = { kind: 'literal', type: 'f64', value: '-1' };
   const presenceKey = (type, field) => recordOf(type) + '.' + field;
@@ -1240,16 +1242,48 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       let bit = 'tsrOwn' + record.fields.length;
       while (record.fields.some(f => f.name === bit)) bit += 'X';
       const shared = sharedRecords.get(name);
-      record.fields.push({ name: bit, type: shared ? 'f64' : 'bool' });
+      const ranked = Boolean(shared || rankedSymbols.has(name) && symbolNames.has(field));
+      record.fields.push({ name: bit, type: ranked ? 'f64' : 'bool' });
       if (shared) {
         const ir = fieldIrName(shared, bit);
         shared.fields.push({ ir, type: 'f64' });
         shared.members.get(field).presence = ir;
         bit = ir;
       }
-      ownBits.set(key, { name, field, bit });
+      ownBits.set(key, { name, field, bit, ranked });
     }
     return ownBits.get(key).bit;
+  }
+  function readRank(name, field, input) {
+    const bit = presenceBit(name, field);
+    return sharedRecords.has(name)
+      ? { kind: 'load', target: { kind: 'field', object: input, field: bit } }
+      : { kind: 'field', input, name: bit };
+  }
+  // A shape may be created in different orders. Only when symbol enumeration
+  // observes that difference do we add positions to its literals and copies.
+  function trackSymbolRanks(name, node) {
+    if (rankedSymbols.has(name)) return;
+    const fields = recordFields('record<' + name + '>').map(field => field.name).filter(key => symbolNames.has(key));
+    rankedSymbols.set(name, fields);
+    for (const field of fields) presenceBit(name, field);
+    for (const { symbols } of recordCreations.get(name) ?? []) {
+      if (!symbols) fail(node, 'Object.getOwnPropertySymbols cannot track the symbol order of this record creation');
+      if (symbols.source) trackSymbolRanks(recordOf(symbols.source.type), node);
+    }
+  }
+  function createdSymbolRank({ source, keys }, field) {
+    const sourceName = source && recordOf(source.type);
+    const copied = sourceName ? rankedSymbols.get(sourceName) : [];
+    if (copied.includes(field)) return readRank(sourceName, field, source.ir);
+    const index = keys.indexOf(field);
+    if (index < 0) return absentRank;
+    const position = { kind: 'literal', type: 'f64', value: String(index + 1) };
+    if (!copied.length) return position;
+    // New keys follow even the last insertion into a mutable source. A
+    // repeated key keeps the position it had when the spread copied it.
+    const ranks = copied.map(key => readRank(sourceName, key, source.ir));
+    return { kind: 'binary', op: '+', left: { kind: 'extremum', op: 'max', args: [initialRank, ...ranks] }, right: position };
   }
   function ownField(type, field, input) {
     if (!mayBeUndefined(field.type)) return TRUE;
@@ -1270,8 +1304,8 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
         if (!facts?.has('undefined')) continue;
         const name = recordOf(type);
         const bit = facts.has('missing') && presenceBit(name, field.name);
-        const rank = insertionRanks.get(test);
-        if (rank) Object.assign(rank, { kind: 'load', target: { kind: 'field', object: input, field: bit } });
+        const rank = bit && ownBits.get(name + '.' + field.name).ranked && readRank(name, field.name, input);
+        if (rank && insertionRanks.has(test)) Object.assign(insertionRanks.get(test), rank);
         const read = !bit ? TRUE : rank
           ? { kind: 'binary', op: '>=', left: rank, right: initialRank } : { kind: 'field', input, name: bit };
         for (const key of Object.keys(test)) delete test[key];
@@ -1281,9 +1315,13 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
         if (resolved.has(flag)) continue;
         resolved.add(flag);
         for (const creation of recordCreations.get(flag.name) ?? []) {
+          if (rankedSymbols.has(flag.name) && symbolNames.has(flag.field)) {
+            creation.fields.push(createdSymbolRank(creation.symbols, flag.field));
+            continue;
+          }
           const own = creation.own(flag.field);
-          // A rank below zero means absent. Keys in the original literal
-          // tie at zero and use source order. Later insertions sort last.
+          // A rank below zero means absent. Keys whose order is known
+          // statically tie at zero. Later insertions sort last.
           if (!sharedRecords.has(flag.name)) creation.fields.push(own);
           else if (insertionRanks.has(own)) creation.fields.push(insertionRanks.get(own));
           else creation.fields.push(own === TRUE ? initialRank : own === FALSE ? absentRank
@@ -4360,6 +4398,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       const written = value => ({ facts: mayBeUndefined(value.type) ? ['undefined'] : [], edges: [] });
       const MISSING = { facts: ['missing'], edges: [] };
       const seen = new Set();
+      let leadingSpread;
       for (const property of node.properties) {
         if (ts.isSpreadAssignment(property)) {
           const spread = stripAssertions(property.expression);
@@ -4410,6 +4449,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
           }
           if (!isPure(spread)) fail(spread, 'spread source must be a side-effect-free read');
           const input = expression(spread, locals);
+          if (property === node.properties[0]) leadingSpread = input;
           const sourceFields = recordFields(input.type);
           if (!sourceFields) fail(spread, 'only records can be spread into a record');
           if (sharedRecordOf(input.type) && sourceFields.some(field => isCollection(definedOf(field.type) ?? field.type))) {
@@ -4449,7 +4489,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
         const { value, pure } = plainValue(property);
         assign(name, { ir: coerce(value, field.type, property), pure, origin: written(value) }, property);
       }
-      noteLiteralOrder(type, node, fields, plainName);
+      const symbolKeys = noteLiteralOrder(type, node, fields, plainName);
       const values = fields.map(field => {
         const value = current.get(field.name);
         if (mayBeUndefined(field.type)) notePresence(presenceKey(type, field.name), value?.origin ?? MISSING);
@@ -4465,7 +4505,11 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
         .filter(index => !['literal', 'textliteral', 'nonfinite', 'undefined'].includes(values[index].kind));
       let prefix = order.length;
       while (prefix && (prefix === order.length || order[prefix - 1] < order[prefix])) prefix--;
-      let ir = recordLiteral(type, values, key => current.has(key) ? current.get(key).own?.() ?? TRUE : FALSE);
+      // A later initializer could mutate a shared source before the copy's
+      // position fields are read. Do not infer per-instance order there.
+      const stable = !leadingSpread || !sharedRecordOf(leadingSpread.type) || [...current.values()].every(value => value.pure);
+      const symbolOrder = stable && symbolKeys && { keys: symbolKeys, source: leadingSpread };
+      let ir = recordLiteral(type, values, key => current.has(key) ? current.get(key).own?.() ?? TRUE : FALSE, symbolOrder);
       for (let i = prefix - 1; i >= 0; i--) {
         const index = order[i];
         const name = '__tsr_property' + chainCount++;
@@ -5507,6 +5551,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     if (tupleOf(type)) return;
     const facts = orderFacts(name);
     const keys = [];
+    let conditionalSymbols = false;
     const uncertain = (key, property) => {
       if (symbolNames.has(key)) facts.unknownSymbols ??= property;
       else facts.unknownStrings ??= property;
@@ -5525,6 +5570,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
               if (key && !keys.includes(key)) keys.push(key);
               if (base?.fields.some(field => field.name === key)) uncertain(key, property);
             }
+            if (symbols.size) conditionalSymbols = true;
             noteChain(name, [...symbols]);
           }
           return;
@@ -5566,6 +5612,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       }
       noteChain(name, group);
     }
+    return conditionalSymbols ? undefined : keys.filter(key => symbolNames.has(key));
   }
 
   function fixedKeysArgument(node) {
@@ -5657,8 +5704,8 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     });
     const items = ordered.map(field => field.item);
     const order = sparse && shared && fields.length > 1 ? [] : undefined;
-    enumerations.push({ node, operation, shape: { name: recordOf(input.type), fields: ordered }, items, order });
     const then = sparse ? { kind: 'arrayconcat', type, parts: items } : { kind: 'arrayliteral', type, items };
+    enumerations.push({ node, operation, shape: { name: recordOf(input.type), fields: ordered }, items, order, then, name });
     if (order) then.order = order;
     return { type, ir: { kind: 'bind', name, value: input.ir, then } };
   }
@@ -5721,6 +5768,17 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
         }
       }
       if (order.length !== keys.length) {
+        if (operation === 'Object.getOwnPropertySymbols') {
+          trackSymbolRanks(shape.name, entry.node);
+          const array = entry.then;
+          if (array.kind === 'arrayliteral') {
+            array.kind = 'arrayconcat';
+            array.parts = array.items.map(item => ({ kind: 'arrayliteral', type: array.type, items: [item] }));
+            delete array.items;
+          }
+          array.order = keys.map(key => readRank(shape.name, key, { kind: 'variable', name: entry.name }));
+          continue;
+        }
         fail(entry.node, `${operation} needs the property order of ${shape.name} objects, but the program creates them in different orders`);
       }
       const index = key => /^(?:0|[1-9][0-9]{0,9})$/u.test(key) && Number(key) < 2 ** 32 - 1 ? Number(key) : undefined;
@@ -7063,6 +7121,18 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     }
     return { type: callType, ir };
   }
+
+  // Unary Math methods consume just the element. Binary and variadic methods
+  // can also consume the index.
+  function unaryMathReference(node) {
+    return ts.isPropertyAccessExpression(node) && !q(node) && ts.isIdentifier(node.expression)
+      && node.expression.text === 'Math' && builtin(node.expression) && mathMethods.has(node.name.text);
+  }
+
+  function unaryMathBody(node, name) {
+    return [{ kind: 'return', value: { kind: 'math', name: node.name.text, value: { kind: 'variable', name } } }];
+  }
+
   function lowerCallback(fnNode, locals, { element, result, reduce, truthy, void: isVoid, index: indexType = 'f64',
     owner = 'array', skipElement = false, spread = false }) {
     fnNode = stripParens(fnNode);
@@ -7071,6 +7141,11 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     const scope = new Map(locals);
     const callback = { type: result, body: [] };
     const supplied = reduce ? 4 : owner === 'sort' || owner === 'from' || skipElement ? 2 : 3;
+    if ((owner === 'array' || owner === 'from') && !reduce && !skipElement
+        && element === 'f64' && result === 'f64' && unaryMathReference(fnNode)) {
+      const name = '__tsr_element';
+      return { type: result, element: name, body: unaryMathBody(fnNode, name) };
+    }
     if (ts.isFunctionExpression(fnNode)) callbackCounts.set(fnNode, supplied);
     if (ts.isIdentifier(fnNode) && skipElement) fail(fnNode, 'Array.from({ length }) needs an arrow function callback');
     if (ts.isIdentifier(fnNode)) {
@@ -7240,12 +7315,10 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
   // one number (wrapped in a closure), or an arrow function that uses no locals.
   function functionDefault(node, type, locals) {
     const initializer = stripParens(node);
-    if (ts.isPropertyAccessExpression(initializer) && !q(initializer) && ts.isIdentifier(initializer.expression)
-        && initializer.expression.text === 'Math' && builtin(initializer.expression) && mathMethods.has(initializer.name.text)) {
+    if (unaryMathReference(initializer)) {
       if (type !== 'fn<f64;f64>') fail(node, `Math.${initializer.name.text} does not match the parameter's function type`);
       const name = '__tsr_value';
-      return { kind: 'closure', type, params: [{ name }],
-        body: [{ kind: 'return', value: { kind: 'math', name: initializer.name.text, value: { kind: 'variable', name } } }] };
+      return { kind: 'closure', type, params: [{ name }], body: unaryMathBody(initializer, name) };
     }
     if (isFunctionValue(initializer)) {
       if (closureCaptures(initializer, locals).reads.size) fail(node, 'a default function value cannot use parameters or locals');
@@ -10734,7 +10807,8 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
         const changes = mutable ?? assignedIn(checker.getSymbolAtLocation(item.name), currentFunction);
         const local = bindLocal(item.name, { type: restType, mutable: changes }, locals);
         statements.push({ kind: 'let', name: local.name, type: restType, mutable: changes,
-          value: recordLiteral(restType, values, key => ownField(expr.type, fields.find(field => field.name === key), source)) });
+          value: recordLiteral(restType, values, key => ownField(expr.type, fields.find(field => field.name === key), source),
+            { keys: [], source: { type: expr.type, ir: source } }) });
         continue;
       }
       const keyText = ts.isIdentifier(key) || ts.isStringLiteral(key) ? key.text : undefined;
