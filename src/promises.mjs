@@ -452,8 +452,14 @@ export function createPromiseLowering(ctx) {
     const wrapped = [];
     // import().then(m => ...) receives a static namespace. The promise carries
     // only the time of settlement and the callback reads live module bindings.
-    const declared = fnNode.parameters.filter(param => !ctx.namespaceImports.has(checker.getSymbolAtLocation(param.name))).map((param, index) => {
+    const declared = fnNode.parameters.filter(param => {
+      const symbol = checker.getSymbolAtLocation(param.name);
+      return !ctx.namespaceImports.has(symbol) || ctx.namespaceImports.get(symbol)?.choices;
+    }).map((param, index) => {
       const type = params[index];
+      if (ctx.namespaceImports.get(checker.getSymbolAtLocation(param.name))?.choices) {
+        return { name: ctx.bindLocal(param.name, { type, mutable: false }, scope).name, type };
+      }
       if (ctx.importGroups.has(param)) {
         if (ts.isIdentifier(param.name)) return { name: ctx.bindLocal(param.name, { type, mutable: false }, scope).name, type };
         const name = ctx.receiverName();

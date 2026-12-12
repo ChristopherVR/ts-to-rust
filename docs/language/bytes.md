@@ -8,7 +8,7 @@ title: Bytes and binary data
 
 After a null or undefined guard, a local holding an optional `Uint8Array` can pass its bytes to a function that changes them in place. The caller observes those writes through the same local.
 
-Required parameters typed as the built-in `Uint8Array` (also `Uint8Array | Uint8ClampedArray` and `Uint8Array | ArrayBuffer`: compiled code only makes `Uint8Array`s) accept Rust byte slices (`&[u8]`).
+Required parameters typed as the built-in `Uint8Array` (also `Uint8Array | Uint8ClampedArray`) accept Rust byte slices (`&[u8]`).
 
 - Supported: read-only length, numeric indexing, relative read-only subarray windows, and fixed-position `const` destructuring of a byte binding.
 - Missing bytes compare as JavaScript `undefined` against numeric values or other byte reads, and work with numeric `??` defaults.
@@ -77,7 +77,9 @@ An `ArrayBuffer` is its bytes: owned bytes (`Vec<u8>`) where a value keeps it (l
 - `x.buffer.slice(x.byteOffset, x.byteOffset + x.byteLength)` is a copy of the bytes `x` views.
 - A type assertion of owned bytes (`as ArrayBuffer`, `as Uint8Array`) keeps them owned.
 
-`ArrayBuffer | Uint8Array` is a `Uint8Array` (both are bytes), so `x instanceof Uint8Array` of such a value is `true`, `x instanceof ArrayBuffer` is `false`, and the conditional `x instanceof Uint8Array ? x : new Uint8Array(x)` is `x`. Passing two views of one buffer to a call that changes them, and keeping a view of a buffer that is used again, fail at conversion: the shared-buffer model behind them (a buffer handle with views of `(buffer, byteOffset, length)`) is not implemented yet.
+`ArrayBuffer | Uint8Array` uses a tagged union with owned bytes. `instanceof`, `ArrayBuffer.isView` and `Object.prototype.toString.call` distinguish the two members. Both support `byteLength`. Use `x instanceof Uint8Array ? x : new Uint8Array(x)` to read either as bytes.
+
+Passing two views of one buffer to a call that changes them, and keeping a view of a buffer that is used again, fail at conversion: the shared-buffer model behind them (a buffer handle with views of `(buffer, byteOffset, length)`) is not implemented yet.
 
 ### Not supported
 

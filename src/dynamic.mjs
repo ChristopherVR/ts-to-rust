@@ -41,9 +41,10 @@ export function createDynamic(ctx) {
         && !type.getConstructSignatures().length && !checker.getIndexInfosOfType(type).length) return true;
     if (checker.isTupleType(type)) return false;
     const indexes = checker.getIndexInfosOfType(type);
-    if (indexes.length === 1 && !checker.getPropertiesOfType(type).length && !type.getCallSignatures().length
-        && !type.getConstructSignatures().length && indexes[0].keyType.flags & (F.String | F.Number)) {
-      return isDynamic(indexes[0].type, depth + 1);
+    if (indexes.some(index => index.keyType.flags & (F.String | F.Number))
+        && !checker.getPropertiesOfType(type).length && !type.getCallSignatures().length
+        && !type.getConstructSignatures().length) {
+      return indexes.every(index => index.keyType.flags & (F.String | F.Number | F.ESSymbol) && isDynamic(index.type, depth + 1));
     }
     return false;
   }
@@ -194,7 +195,7 @@ export function createDynamic(ctx) {
       return { op: 'get', ir: textIr(node.name.text) };
     }
     const key = lower(node.argumentExpression, locals);
-    if (key.type === 'text') return { op: 'get', ir: key.ir };
+    if (key.type === 'text' || key.type === 'symbol') return { op: 'get', ir: key.ir };
     if (key.type === 'f64') return { op: 'getat', ir: key.ir };
     fail(node.argumentExpression, 'a key of a dynamically typed value must be a string or a number');
   }
@@ -226,7 +227,7 @@ export function createDynamic(ctx) {
         else if (ts.isNumericLiteral(name)) key = textIr(String(Number(name.text)));
         else if (ts.isComputedPropertyName(name)) {
           const computed = lower(name.expression, locals);
-          if (computed.type === 'text') key = computed.ir;
+          if (computed.type === 'text' || computed.type === 'symbol') key = computed.ir;
           else if (computed.type === 'f64') key = { kind: 'numbertext', value: computed.ir };
           else fail(name, 'a computed key of a dynamically typed object must be a string or a number');
         } else fail(name, 'unsupported property name in a dynamically typed object');
@@ -274,10 +275,14 @@ export function createDynamic(ctx) {
       if (value.type === DYN) return { type: 'bool', ir: dyn(callee.name.text.toLowerCase(), [value.ir]) };
       return undefined;
     }
-    if (builtinName(callee, 'Object', ['keys', 'values', 'entries']) && anyDynamic) {
+    if (builtinName(callee, 'Object', ['keys', 'values', 'entries', 'getOwnPropertySymbols']) && anyDynamic) {
       const value = lower(one(), locals);
       if (value.type !== DYN) return undefined;
       const name = callee.name.text;
+      if (name === 'getOwnPropertySymbols') {
+        const type = ctx.arrayOf('symbol');
+        return { type, ir: dyn('keys', [value.ir], { type }) };
+      }
       if (name === 'keys') return { type: ctx.arrayOf('text'), ir: dyn('keys', [value.ir]) };
       // A fresh array (of `[key, value]` arrays for entries).
       return { type: DYN, ir: dyn(name, [value.ir]) };
@@ -286,7 +291,7 @@ export function createDynamic(ctx) {
       const value = lower(args[0], locals);
       const key = lower(args[1], locals);
       if (value.type !== DYN) return undefined;
-      if (key.type !== 'text') fail(args[1], 'Object.hasOwn of a dynamically typed value needs a string key');
+      if (!['text', 'symbol'].includes(key.type)) fail(args[1], 'Object.hasOwn of a dynamically typed value needs a string or symbol key');
       return { type: 'bool', ir: dyn('hasown', [value.ir, key.ir]) };
     }
     if (ts.isIdentifier(callee) && ['String', 'Number', 'Boolean'].includes(callee.text) && ctx.builtin(callee)
@@ -323,7 +328,7 @@ export function createDynamic(ctx) {
         }
         const key = lower(one(), locals);
         if (key.type === 'f64') return { type: 'bool', ir: dyn('hasownproperty', [receiver.ir, { kind: 'numbertext', value: key.ir }], extra) };
-        if (key.type !== 'text') fail(args[0], 'hasOwnProperty of a dynamically typed value needs a string or number key');
+        if (!['text', 'symbol'].includes(key.type)) fail(args[0], 'hasOwnProperty of a dynamically typed value needs a string, number or symbol key');
         return { type: 'bool', ir: dyn('hasownproperty', [receiver.ir, key.ir], extra) };
       }
       // Array methods without callbacks, on the array itself.
@@ -442,7 +447,7 @@ export function createDynamic(ctx) {
       if (object.type !== DYN) return undefined;
       const key = lower(node.left, locals);
       if (key.type === 'f64') return { type: 'bool', ir: dyn('has', [object.ir, { kind: 'numbertext', value: key.ir }]) };
-      if (key.type !== 'text') fail(node.left, 'the key of `in` must be a string or a number');
+      if (!['text', 'symbol'].includes(key.type)) fail(node.left, 'the key of `in` must be a string, number or symbol');
       return { type: 'bool', ir: dyn('has', [object.ir, key.ir]) };
     }
     if (op === K.InstanceOfKeyword && leftDynamic) {
@@ -594,7 +599,7 @@ export function createDynamic(ctx) {
       ] }];
   }
 
-  return { viewable: target => target !== DYN && !unboxable(target) && !/^fn</u.test(target), snapshot, isDynamic, isDynamicNode, mark: symbol => marked.add(symbol), box, unbox, narrow, unboxable, expression, typeofTest, update, deletion, forOf,
+  return { boxable, viewable: target => target !== DYN && !unboxable(target) && !/^fn</u.test(target), snapshot, isDynamic, isDynamicNode, mark: symbol => marked.add(symbol), box, unbox, narrow, unboxable, expression, typeofTest, update, deletion, forOf,
     dataReason,
     fromOptional: ir => dyn('fromoptional', [ir]), truthy: value => ({ type: 'bool', ir: dyn('truthy', [value.ir]) }),
     text: value => dyn('text', [value.ir]), parse: (text, reviver) => ({ type: DYN, ir: dyn('parse', reviver ? [text.ir, reviver] : [text.ir]) }) };

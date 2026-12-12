@@ -27,7 +27,7 @@ export function names(json: string): string[] {
 | TypeScript | Compiled as |
 |---|---|
 | `unknown`, `object`, `{}` narrowed from `unknown` | a dynamic value |
-| `Record<string, unknown>`, `{ [key: string]: unknown }` | a dynamic value (an object at run time) |
+| `Record<string, unknown>`, `Record<PropertyKey, unknown>`, `{ [key: string]: unknown }` | a dynamic value (an object at run time) |
 | `unknown[]`, `readonly Record<string, unknown>[]` (arrays of dynamic values) | a dynamic value (an array at run time) |
 | A union with any of these (`Record<string, unknown> \| undefined`, `object \| null`) | a dynamic value (it holds `undefined` and `null` itself) |
 | The result of `JSON.parse`, `Object.values` and `Object.entries` of a dynamic value | a dynamic value |
@@ -43,6 +43,19 @@ Objects keep JavaScript's own-property order: keys that are array indexes (`"0"`
 Arrays have JavaScript's holes: writing past the end (`list[9] = x`), growing `length` and `delete list[i]` leave holes, which read as `undefined` but are not own properties (`i in list` is false, `Object.keys` skips them). `JSON.stringify` writes a hole as `null` and `join` as an empty string; `indexOf`, `lastIndexOf`, `forEach`, `filter`, `some`, `every`, `reduce` and `flatMap` skip holes, while `includes`, `find`, `findIndex` and `for...of` read them as `undefined`; `slice` and `concat` keep them. Setting `length` truncates or extends the array; a length that is not a whole number below 2^32 throws `RangeError: Invalid array length`, and deleting `length` throws a `TypeError`. An array longer than 2^26 elements (which JavaScript would store sparsely) panics.
 
 ## Records as dynamic values
+
+Plain dynamic objects can carry symbol keys. Use `Record<PropertyKey, unknown>` when both string and symbol keys are needed. A top-level [record with an open symbol index](records.md#dictionaries) can transfer its own entries when the index holds strings, numbers or booleans, including optional values. Use a fresh literal or a local initialized from a literal at its last typed use. Typed aliases, nested open indexes and collection-valued symbol entries cannot be transferred.
+
+```ts
+const key = Symbol('count');
+const row: { label: string; [k: symbol]: number } = { label: 'A', [key]: 1 };
+const data: Record<PropertyKey, unknown> = row;
+const alias = data;
+alias[key] = 2;
+// data[key] is 2, Object.keys(data) is ['label']
+```
+
+Symbol reads, assignment, deletion, `in`, `Object.hasOwn` and `Object.getOwnPropertySymbols` use symbol identity. Deleting a key and then assigning it again puts it last. String enumeration and JSON skip symbol entries. This support covers own keys on plain objects. Inherited symbol protocols and adding symbol properties to dynamic arrays are unsupported.
 
 A dynamic value TypeScript is told is a record, class or array type (`data as Config`, a local or callback parameter declared with such a type, a property of one) stays dynamic: it is a view of the same object, not a copy. Reading a property reads the object at that moment, so a missing property is `undefined` and reading through it throws JavaScript's `TypeError` (`config.child.id` with no `child`); a change through any alias is seen through all of them. A read TypeScript types as a primitive is read out as one (a value of another kind panics, as for any narrowed read). Such a view can be passed and returned only where a dynamic value is expected (`unknown`, `Record<string, unknown>`); calling its methods, `instanceof` of a class, and passing it as the static record type fail at conversion.
 

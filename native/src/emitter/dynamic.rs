@@ -128,7 +128,7 @@ impl Emitter<'_> {
             D::Undefined | D::Null => 0..=0,
             D::Array | D::Object => 0..=usize::MAX,
             D::Concat => 1..=usize::MAX,
-            D::Join => 1..=2,
+            D::Box | D::Join => 1..=2,
             D::IndexOf | D::LastIndexOf | D::Includes => 2..=3,
             D::Slice => 1..=3,
             D::Parse => 1..=2,
@@ -155,6 +155,14 @@ impl Emitter<'_> {
             ));
         }
         let receiver = || self.dyn_receiver(&args[0], scope);
+        let symbol = |index: usize| -> Result<Option<String>> {
+            let key = &args[index];
+            if self.expression_type(key, scope)? != Scalar::symbol() {
+                return Ok(None);
+            }
+            let key = self.expression(key, scope)?.rust;
+            Ok(Some(format!("({key}).id()")))
+        };
         let text = |index: usize| self.text_view(&args[index], scope);
         let number = |index: usize| {
             self.expression(&args[index], scope)?
@@ -163,10 +171,28 @@ impl Emitter<'_> {
         Ok(match op {
             D::Box => {
                 let rendered = self.owned_value(&args[0], scope)?;
-                (
-                    value,
-                    self.boxed(&rendered.rust, rendered.ty, null, 0, shape)?,
-                )
+                let boxed = self.boxed(&rendered.rust, rendered.ty, null, 0, shape)?;
+                if let Some(table) = args.get(1) {
+                    let table = self.expression(table, scope)?;
+                    if rendered.ty.record_name().is_none()
+                        || table.ty.map_key() != Some(Scalar::symbol())
+                    {
+                        return invalid("boxing symbol entries needs a record and a symbol map");
+                    }
+                    let Some(item) = table.ty.map_value() else {
+                        return invalid("boxing symbol entries needs a map value");
+                    };
+                    let item = self.boxed("__tsr_entry", item, null, 0, None)?;
+                    let table = table.rust;
+                    (
+                        value,
+                        format!(
+                            "({boxed}).with_symbols(({table}).iter().map(|(key, item)| {{ let __tsr_entry = item.to_owned(); (key.id(), {item}) }}).collect())"
+                        ),
+                    )
+                } else {
+                    (value, boxed)
+                }
             }
             D::Unbox => {
                 let Some(target) = ty else {
@@ -197,7 +223,9 @@ impl Emitter<'_> {
             }
             D::Get | D::GetAt => {
                 let target = receiver()?;
-                let (method, key) = if op == D::Get {
+                let (method, key) = if let Some(key) = symbol(1)? {
+                    ("get_symbol", key)
+                } else if op == D::Get {
                     ("get", text(1)?)
                 } else {
                     ("get_at", number(1)?)
@@ -223,9 +251,14 @@ impl Emitter<'_> {
             }
             D::Set | D::SetAt => {
                 let target = receiver()?;
-                let key = if op == D::Set { text(1)? } else { number(1)? };
+                let (method, key) = if let Some(key) = symbol(1)? {
+                    ("set_symbol", key)
+                } else if op == D::Set {
+                    ("set", text(1)?)
+                } else {
+                    ("set_at", number(1)?)
+                };
                 let item = self.dyn_value(&args[2], scope)?;
-                let method = if op == D::Set { "set" } else { "set_at" };
                 (
                     Scalar::Void,
                     self.dyn_throwing(format!("{target}.{method}({key}, {item})"), propagate),
@@ -243,7 +276,18 @@ impl Emitter<'_> {
                 } else {
                     String::new()
                 };
-                let call = format!("{}.{method}({}{callee})", receiver()?, text(1)?);
+                let call = if let Some(key) = symbol(1)? {
+                    if op == D::Has {
+                        format!(
+                            "{{ let __tsr_symbol_key = {key}; {}.has_symbol(__tsr_symbol_key) }}",
+                            receiver()?
+                        )
+                    } else {
+                        format!("{}.{method}_symbol({key}{callee})", receiver()?)
+                    }
+                } else {
+                    format!("{}.{method}({}{callee})", receiver()?, text(1)?)
+                };
                 (Scalar::Bool, self.dyn_throwing(call, propagate))
             }
             D::CallToString => (
@@ -321,6 +365,15 @@ impl Emitter<'_> {
                 };
                 (array, format!("{target}.snapshot()"))
             }
+            D::Keys if ty == Scalar::array(Scalar::symbol()) => {
+                let keys = self.dyn_throwing(format!("{}.symbol_keys()", receiver()?), true);
+                (
+                    ty.expect("symbol array"),
+                    format!(
+                        "{keys}.into_iter().map(self::__tsr_symbol::Symbol::from_id).collect::<::std::vec::Vec<_>>()"
+                    ),
+                )
+            }
             D::Keys => (
                 Scalar::TextArray,
                 self.dyn_throwing(format!("{}.keys()", receiver()?), propagate),
@@ -372,16 +425,20 @@ impl Emitter<'_> {
                 }
                 let mut entries = Vec::new();
                 for pair in args.chunks(2) {
-                    let key = self
-                        .expression(&pair[0], scope)?
-                        .expect(Scalar::Text, "object key")?;
+                    let key = self.expression(&pair[0], scope)?;
+                    let key = if key.ty == Scalar::symbol() {
+                        format!("{module}::PropertyKey::Symbol(({}).id())", key.rust)
+                    } else {
+                        let key = key.expect(Scalar::Text, "object key")?;
+                        format!("{module}::PropertyKey::Text({key})")
+                    };
                     let item = self.dyn_value(&pair[1], scope)?;
                     entries.push(format!("({key}, {item})"));
                 }
                 (
                     value,
                     format!(
-                        "{module}::Value::object(::std::vec![{}])",
+                        "{module}::Value::keyed_object(::std::vec![{}])",
                         entries.join(", ")
                     ),
                 )

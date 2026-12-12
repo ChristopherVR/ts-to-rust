@@ -27,7 +27,7 @@ const K = ts.SyntaxKind;
 // Unlike module decorators, local decorators cannot be evaluated once and
 // snapshotted. Specialize simple standard decorators on their fixed metadata,
 // leaving the actual calls in static blocks and field initializers.
-export function lowerLocalDecorators({ checker, files, edits, runtimeNodes, decoratorNodes, importer, fresh, fail, instanceHooks = new Map() }) {
+export function lowerLocalDecorators({ checker, files, edits, runtimeNodes, decoratorNodes, importer, fresh, fail, instanceHooks = new Map(), scriptTarget }) {
   let changed = false;
   for (const file of files) {
     (function visit(node) {
@@ -41,6 +41,7 @@ export function lowerLocalDecorators({ checker, files, edits, runtimeNodes, deco
 
     function lower(node, name) {
       const calls = [];
+      let storageOwner = node.name?.text;
       const lastField = node.members.findLast(m => ts.isPropertyDeclaration(m)
         && !m.modifiers?.some(mod => mod.kind === K.StaticKeyword));
       const finalFieldDecorated = !!(lastField && ts.getDecorators(lastField)?.length);
@@ -90,8 +91,22 @@ export function lowerLocalDecorators({ checker, files, edits, runtimeNodes, deco
           if (!target.initializer) fail(target, 'a local accessor field needs an initial value');
           current.get = fresh('__tsr_get');
           current.set = fresh('__tsr_set');
-          methods.push(`${statik}${current.get}(): ${type} { return this.${storage}; }`,
-            `${statik}${current.set}(v: ${type}): void { this.${storage} = v; }`);
+          // TypeScript binds static auto-accessor storage to the declaring
+          // class. An inherited decorator wrapper still gets the receiver.
+          if (metadata.static && !storageOwner) {
+            // With native private fields tsc can emit an unbound temporary
+            // for anonymous class expressions instead of a storage owner.
+            if (scriptTarget >= ts.ScriptTarget.ES2022) {
+              fail(target, 'give a local class expression with a static auto-accessor an inner class name');
+            }
+            storageOwner = fresh('__tsr_storage_owner');
+            const at = node.getChildren(file).find(token => token.kind === K.ClassKeyword).end;
+            edits.get(file).push({ start: at, end: at, text: ' ' + storageOwner });
+          }
+          const receiver = metadata.static ? storageOwner : 'this';
+          const value = fresh('__tsr_value');
+          methods.push(`${statik}${current.get}(): ${type} { return ${receiver}.${storage}; }`,
+            `${statik}${current.set}(${value}: ${type}): void { ${receiver}.${storage} = ${value}; }`);
         }
         for (const decorator of [...decorators].reverse()) {
           const factory = ts.isCallExpression(decorator.expression) && decorator.expression;

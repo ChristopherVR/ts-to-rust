@@ -184,6 +184,10 @@ Static initializers and methods can read `super.count`. Static methods and block
 
 Static methods can be inherited and overridden. In `Child.next()`, an inherited method sees `Child` as `this`, so `this.count` uses the child's field and `this.label()` calls its override. An explicit `Base.count` still reads the base field. In an override, `super.next()` selects the parent implementation and keeps the current receiver. A static block can make this call after the last field initializes. Call the methods directly, since detaching a method from its class is unsupported.
 
+Inherited static getters and setters keep the same receiver. In `Child.value += rhs()`, the getter runs first, followed by `rhs()` and the setter. If the getter throws, both later steps are skipped. In an override, `super.value` selects the parent accessor with the current class as `this`. Static blocks can use these accessors once all static fields have initialized.
+
+For a `static accessor` field, TypeScript keeps the backing value on the declaring class. A write through a subclass updates that shared value. Decorator wrappers still see the subclass as `this`. For ES2022 and newer targets, give a class expression with a static auto-accessor an inner name, as in `const Cell = class Inner { static accessor value = 1; };`. TypeScript can emit an unbound reference to the backing storage for an anonymous class.
+
 In `const Cell = class Inner { ... }`, use `Inner` inside methods that run during static initialization. The outer `Cell` binding becomes available only after the class expression finishes. An early read throws a `ReferenceError` in JavaScript, so the compiler rejects initialization paths that reference the outer binding.
 
 Captured variables must be declared before the class, keep their values and hold primitives or class instances. Constructors, field initializers, static and instance methods and accessors can use captures, including in arrow functions. Inherited methods keep the captures of the class that declared them. An instance field that reads a capture and subsequent initialized fields need identifier names. Their initializers run in order before the constructor body, after `super()` in a subclass. A constructor local that would shadow a name there fails at conversion. Local classes cannot be generic or passed as values. The function can construct the class, extend it with another local class, test `instanceof` on a variable, `this` or a property of them, access static members or use the class as a type.
@@ -284,7 +288,7 @@ function read(): number {
 }
 ```
 
-Local decorators cannot replace a class, use the decorated value outside the supported method and accessor calls, or use legacy `experimentalDecorators`. Inheriting static accessors from another local class remains unsupported. For classes with parameter properties, use direct field access in instance initializers and avoid early returns, even on the last field. The other restrictions on local classes still apply.
+Local decorators cannot replace a class, use the decorated value outside the supported method and accessor calls, or use legacy `experimentalDecorators`. For classes with parameter properties, use direct field access in instance initializers and avoid early returns, even on the last field. The other restrictions on local classes still apply.
 
 ## Error classes
 

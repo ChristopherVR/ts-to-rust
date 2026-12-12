@@ -470,9 +470,11 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     },
     nullishOf, definedOf, unionOf, elementOf, tupleOf: type => tupleOf(type), arrayOf,
     boxRecords: (value, node) => boxRecords(value, node) });
+  const selectedMembers = new Map();
   const { numbers: modules, namespaceImports, dependencies, dynamicImports, dynamicAliases, storedImports, importGroups, staticModules, asyncStatements } = discoverModules(source,
     program, project, allowPackages, fail, compilePackages, units, interop, isHostModule);
   const namespaceAliases = new Map();
+  const hasImportChoices = [...dynamicImports.values()].some(entry => entry.choices);
   let aliasAnalysis;
   const aliasesOf = () => aliasAnalysis ??= createAliases({ checker, files: new Set(modules.keys()), isDefaultLibrary, identity });
   const symbols = keyed();
@@ -795,6 +797,15 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
   const recordsByType = new Map();
   const recordsByShape = new Map();
   const recordNames = new Set();
+  // Byte views and whole buffers share storage types. Keep a distinct discriminant
+  // when both can reach the same expression.
+  let rawBufferName;
+  function rawBufferMember() {
+    rawBufferName ??= className('UnionArrayBuffer');
+    return 'class<' + rawBufferName + '>';
+  }
+  const isRawBufferMember = type => rawBufferName && type === rawBufferMember();
+  const rawBufferBytes = object => ({ kind: 'load', target: { kind: 'field', object, field: 'items' } });
   // Records being built by `recordType` (type -> { name }), and the names of records whose
   // fields hold records of their own type (directly or through other records): their objects
   // are shared handles (see `findSharedRecords`), as a Rust struct cannot contain itself.
@@ -1631,13 +1642,9 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       }
       let defined = type.types.filter(part => !(part.flags & (F.Undefined | F.Null)));
       const empty = defined.length !== type.types.length;
-      // `ArrayBuffer | Uint8Array`: compiled code only makes Uint8Arrays (an ArrayBuffer value has
-      // no lowering), so the value is the Uint8Array and `instanceof` tests fold.
       const libraryType = (part, name) => part.symbol?.name === name
         && part.symbol.declarations?.every(decl => isDefaultLibrary(decl.getSourceFile()));
-      if (defined.some(part => libraryType(part, 'Uint8Array')) && defined.some(part => libraryType(part, 'ArrayBuffer'))) {
-        defined = defined.filter(part => !libraryType(part, 'ArrayBuffer'));
-      }
+      const mixedBytes = defined.some(part => libraryType(part, 'Uint8Array')) && defined.some(isArrayBuffer);
       // `Uint8Array | Uint8ClampedArray`: likewise compiled code only makes Uint8Arrays (a
       // Uint8ClampedArray has no lowering), so the value is the Uint8Array.
       if (defined.some(part => libraryType(part, 'Uint8Array')) && defined.some(part => libraryType(part, 'Uint8ClampedArray'))) {
@@ -1699,7 +1706,8 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       }
       // `boolean` is the union `true | false`.
       // (A `Uint8Array` member is the union's own bytes.)
-      const types = new Set(defined.map(part => part.flags & F.BooleanLiteral ? 'bool' : valueType(part))
+      const types = new Set(defined.map(part => mixedBytes && isArrayBuffer(part) ? rawBufferMember()
+        : part.flags & F.BooleanLiteral ? 'bool' : valueType(part))
         .map(member => heldMember(member)));
       // A union of numbers, strings and booleans (`number | string`) is an enum.
       // Also with one array member (`string | readonly string[]`) or typed array member
@@ -1970,6 +1978,11 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
         || union?.members.some(member => sharedCollectionOf(member)?.sharedCollection === 'typed<view>'))) {
       fail(node, 'a shared DataView needs a fresh whole ArrayBuffer (new DataView(new ArrayBuffer(size)))');
     }
+    if (union?.members.some(isRawBufferMember) && node && ['bytes', 'typed<u8>'].includes(value.type)
+        && isArrayBuffer(checker.getNonNullableType(typeAt(ts.isPropertyAssignment(node) ? node.initializer : node)))) {
+      const bytes = value.type === 'bytes' ? coerce(value, 'typed<u8>', node) : owned(value, node).ir;
+      value = { type: rawBufferMember(), ir: { kind: 'objnew', class: rawBufferName, fields: [bytes] } };
+    }
     if (union && sharedCollections.has(value.type)) {
       const type = classType(sharedCollections.get(value.type));
       if (union.members.includes(type)) value = { type, ir: coerce(value, type, node) };
@@ -2188,6 +2201,9 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       const members = new Set(at.types.map(part => part.flags & ts.TypeFlags.Any ? undefined : valueType(part))
         .filter(member => unionAt(value.type).members.includes(member)));
       if (members.size === 1) [narrowed] = members;
+    }
+    if (isArrayBuffer(at) && unionAt(value.type).members.some(isRawBufferMember)) {
+      return { type: 'typed<u8>', ir: rawBufferBytes(unionNarrowed(value, rawBufferMember(), node)) };
     }
     // A Uint8Array read narrowed from a union is its bytes member.
     if (narrowed === 'bytes' && unionAt(value.type).members.includes('typed<u8>')) narrowed = 'typed<u8>';
@@ -3616,18 +3632,32 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
   function afterImport(member, locals, ir) {
     member = stripParens(member);
     if (!(ts.isPropertyAccessExpression(member) || ts.isElementAccessExpression(member))
-        || q(member) || !awaitedImport(member.expression)) return ir;
+        || q(member) || !awaitedImport(member.expression) || selectedMembers.has(member)) return ir;
     const promise = expression(stripParens(member.expression).expression, locals);
     const name = '__tsr_import_promise' + chainCount++;
     return { kind: 'bind', name, value: promise.ir,
       effects: [{ kind: 'await', value: { kind: 'variable', name }, fresh: true }], then: ir };
   }
 
-  // Only the promise's timing needs a runtime value. The namespace is linked statically.
-  function dynamicImport(call) {
-    const { target, loaded, height } = dynamicImports.get(call);
-    const ir = { kind: 'dynamicimport', module: modules.get(target), loaded, height };
-    return { type: 'promise<void>', ir };
+  const moduleId = target => numberIr('f64', String(modules.get(target)));
+  function selectImport(choices, key, test, value) {
+    const name = '__tsr_selection' + chainCount++;
+    const then = choices.slice(0, -1).reduceRight((no, item) => ({
+      kind: 'conditional', test: { kind: 'binary', op: '===', left: { kind: 'variable', name }, right: test(item) },
+      yes: value(item), no,
+    }), value(choices.at(-1)));
+    return { kind: 'bind', name, value: key, then };
+  }
+  // A finite choice carries its module number in the original loader promise.
+  // This keeps a mutable path from being read again after suspension.
+  function dynamicImport(call, locals) {
+    const entry = dynamicImports.get(call);
+    const load = ({ target, loaded, height }) => ({ kind: 'dynamicimport', module: modules.get(target), loaded, height });
+    if (!entry.choices) return { type: 'promise<void>', ir: load(entry) };
+    const key = expression(call.arguments[0], locals);
+    if (key.type !== 'text') fail(call, 'a dynamic import path must be a string');
+    return { type: 'promise<f64>', ir: selectImport(entry.choices, key.ir,
+      item => expression(item.specifier, locals).ir, item => ({ ...load(item), value: moduleId(item.target) })) };
   }
 
   // Keep a unit slot for each namespace. Promise.all still attaches a
@@ -3670,6 +3700,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
 
   function namespaceMember(node, module) {
     if (!module) return undefined;
+    if (module.choices) return undefined;
     const key = node.name ?? node.argumentExpression;
     // With a structural annotation the checker's property may belong to a
     // different module. Look up the runtime namespace's own export instead.
@@ -3683,11 +3714,13 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     if (!decl.initializer || !ts.isIdentifier(decl.name)) return false;
     const module = namespaceOf(decl.initializer);
     if (!module) return false;
+    if (module.choices) fail(decl, 'read a selected import through its original namespace name');
     namespaceAliases.set(checker.getSymbolAtLocation(decl.name), module);
     return true;
   }
 
   function targetSymbol(node) {
+    if (selectedMembers.has(node)) return selectedMembers.get(node);
     if (ts.isIdentifier(node)) {
       const symbol = checker.getSymbolAtLocation(node);
       if (dynamicAliases.has(symbol)) {
@@ -3705,6 +3738,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
         && !q(node)) {
       const call = awaitedImport(node.expression);
       if (!call) return namespaceMember(node, namespaceOf(node.expression));
+      if (dynamicImports.get(call).choices) return undefined;
       return dynamicImports.get(call).commonJs ? commonJsDefault(call)
         : namespaceMember(node, checker.getSymbolAtLocation(call.arguments[0]));
     }
@@ -3778,8 +3812,49 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     }
   }
 
+  // Link one member per possible module. Only the selected arm executes, so
+  // arguments and state reads stay on the correct side of the await.
+  function selectedImport(node, member, locals) {
+    const receiver = stripParens(member.expression);
+    const call = awaitedImport(receiver);
+    const choices = (call ? dynamicImports.get(call) : namespaceOf(receiver))?.choices;
+    if (!choices) return;
+    const key = call ? expression(receiver, locals).ir : namespaceId(receiver, locals);
+    let type;
+    const ir = selectImport(choices, key, item => moduleId(item.target), item => {
+      const target = namespaceMember(member, item.symbol);
+      if (!target) fail(member, 'missing export in dynamic import alternative ' + item.specifier.text);
+      selectedMembers.set(member, target);
+      try {
+        const value = lowerExpression(node, locals);
+        type ??= value.type;
+        if (value.type !== type || !value.ir) fail(member, 'dynamic import alternatives must give matching member types');
+        return value.ir;
+      } finally {
+        selectedMembers.delete(member);
+      }
+    });
+    return { type, ir, selectedCall: ts.isCallExpression(node) };
+  }
+
+  function namespaceId(node, locals) {
+    node = stripParens(node);
+    const module = namespaceOf(node);
+    if (!module.choices) return moduleId(module.declarations.find(ts.isSourceFile));
+    const local = locals.get(checker.getSymbolAtLocation(node));
+    if (!local) fail(node, 'selected module namespace is unavailable here');
+    return { kind: 'variable', name: local.name };
+  }
+
   // A dynamically typed value is read as the static type TypeScript narrowed it to here.
   function expression(node, locals) {
+    const member = ts.isCallExpression(node) || ts.isNewExpression(node) ? stripParens(node.expression) : node;
+    if (hasImportChoices && (ts.isPropertyAccessExpression(member)
+        || ts.isElementAccessExpression(member) && ts.isStringLiteralLike(member.argumentExpression))
+        && !q(member) && !selectedMembers.has(member)) {
+      const selected = selectedImport(node, member, locals);
+      if (selected) return selected;
+    }
     let value = lowerExpression(node, locals);
     const removal = value?.ir?.kind === 'mutate' && ['pop', 'shift'].includes(value.ir.op);
     if ((ts.isElementAccessExpression(node) || ts.isPropertyAccessExpression(node) || ts.isCallExpression(node))
@@ -3791,7 +3866,6 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
           ? { ...value.ir, op: value.ir.op + 'nullable' } : { ...value.ir, nullable: true } };
       }
     }
-    const member = ts.isCallExpression(node) || ts.isNewExpression(node) ? stripParens(node.expression) : node;
     if (ts.isPropertyAccessExpression(member) || ts.isElementAccessExpression(member)) {
       const ir = afterImport(member, locals, value.ir);
       if (ir !== value.ir) value = { ...value, ir };
@@ -4135,7 +4209,10 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     if (node.kind === K.ThisKeyword) return thisValue(node);
     if (node.kind === K.SuperKeyword) fail(node, '`super` is only supported in super(...) and super.method() calls');
     if (ts.isClassExpression(node)) fail(node, LOCAL_CLASS);
-    if (ts.isCallExpression(node) && dynamicImports.has(node)) return dynamicImport(node);
+    if (ts.isCallExpression(node) && dynamicImports.has(node)) return dynamicImport(node, locals);
+    if (hasImportChoices && ts.isIdentifier(node) && namespaceImports.get(checker.getSymbolAtLocation(node))?.choices) {
+      fail(node, 'a selected module namespace object used as a value is unsupported; read its members');
+    }
     if (ts.isCallExpression(node) && importGroups.has(node) && node.arguments.length && ts.isArrayLiteralExpression(node.arguments[0])) {
       return importGroup(node, locals);
     }
@@ -4860,6 +4937,16 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     if (ts.isPropertyAccessExpression(node) && node.name.text === 'byteLength' && !q(node)
         && !symbols.has(targetSymbol(node))) {
       const input = expression(node.expression, locals);
+      const members = unionOf(input.type);
+      if (members?.length === 2 && members.some(isRawBufferMember) && members.includes('typed<u8>')) {
+        const name = '__tsr_chain' + chainCount++;
+        const value = { kind: 'variable', name };
+        const get = type => ({ kind: 'union', op: 'get', value, type });
+        return { type: 'f64', ir: { kind: 'bind', name, value: input.ir, then: { kind: 'conditional',
+          test: { kind: 'union', op: 'is', value, type: rawBufferMember() },
+          yes: { kind: 'arraylength', input: rawBufferBytes(get(rawBufferMember())) },
+          no: { kind: 'arraylength', input: get('typed<u8>') } } } };
+      }
       if (input.type === 'bytes' || input.type === 'dataview') {
         const bytes = input.type === 'dataview' && input.ir.kind === 'dataview' ? input.ir.input : input.ir;
         if (input.type === 'dataview' && input.ir.kind !== 'dataview') fail(node, 'byteLength of a DataView parameter is unsupported');
@@ -5141,6 +5228,8 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       const right = left && namespaceOf(node.right);
       if (right) {
         const equal = [K.EqualsEqualsToken, K.EqualsEqualsEqualsToken].includes(node.operatorToken.kind);
+        if (left.choices || right.choices) return { type: 'bool', ir: { kind: 'binary', op: equal ? '===' : '!==',
+          left: namespaceId(node.left, locals), right: namespaceId(node.right, locals) } };
         return { type: 'bool', ir: (left === right) === equal ? TRUE : FALSE };
       }
     }
@@ -5532,13 +5621,15 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     }
     if (ts.isConditionalExpression(node)) {
       const test = condition(node.condition, locals);
-      if (constantOf(test.ir) !== undefined) {
+      const mixedBytes = isArrayBuffer(typeAt(node.whenTrue)) !== isArrayBuffer(typeAt(node.whenFalse))
+        && unionAt(safeValueType(typeAt(node)))?.members.some(isRawBufferMember);
+      if (!mixedBytes && constantOf(test.ir) !== undefined) {
         return expression(constantOf(test.ir) ? node.whenTrue : node.whenFalse, locals);
       }
       const yes = expression(node.whenTrue, locals);
       const no = expression(node.whenFalse, locals);
       if (test.type !== 'bool') fail(node, 'conditional requires a boolean test');
-      if (yes.type === no.type && yes.type !== 'undefined') {
+      if (!mixedBytes && yes.type === no.type && yes.type !== 'undefined') {
         return { type: yes.type, ir: { kind: 'conditional', test: test.ir, yes: yes.ir, no: no.ir } };
       }
       let type = valueType(checker.getTypeAtLocation(node));
@@ -6297,6 +6388,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
   function boxRecords(value, node) {
     if (!holdsRecords(value.type)) return undefined;
     const shape = jsonShape(checker.getTypeAtLocation(node), value.type, node);
+    const table = indexedRecords.get(recordOf(value.type));
     const seen = new Set();
     (function check(part) {
       if (['number', 'bool', 'text', 'union', 'dyn'].includes(part.t)) return;
@@ -6304,7 +6396,9 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       if (part.t === 'ref') {
         if (seen.has(part.id)) return;
         seen.add(part.id);
-        if (indexedRecords.has(jsonTable[part.id].name)) fail(node, 'an open symbol index cannot become a dynamically typed value');
+        if (indexedRecords.has(jsonTable[part.id].name) && (part !== shape || !table)) {
+          fail(node, 'boxing nested records with an open symbol index is unsupported');
+        }
         boxedRecords.add(part.id);
         return jsonTable[part.id].fields.forEach(field => check(field.v));
       }
@@ -6315,6 +6409,41 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     else if (value.ir.kind === 'variable') movedRecord(bare, node);
     else if (!ts.isObjectLiteralExpression(bare) && !ts.isCallExpression(bare) && !ts.isNewExpression(bare)) {
       fail(node, 'a record read from another value cannot become a dynamically typed value (JavaScript would share the object); copy it into a new object literal');
+    }
+    if (table) {
+      if (!dynamic.boxable(table.value) || isCollection(table.value)) {
+        fail(node, 'a dynamic symbol index needs primitive values');
+      }
+      // The static record carries a shared symbol table. A surviving typed
+      // alias would keep updating that table instead of the dynamic object.
+      if (ts.isIdentifier(bare)) {
+        const symbol = checker.getSymbolAtLocation(bare);
+        const initializer = symbol?.valueDeclaration?.initializer;
+        if (!initializer || !ts.isObjectLiteralExpression(stripAssertions(initializer))) {
+          fail(node, 'boxing an indexed record requires a fresh local without typed aliases');
+        }
+        indexIdentifiers();
+        for (const use of identifiersByName.get(bare.text) ?? []) {
+          if (use === bare || use === symbol.valueDeclaration.name || use.pos >= bare.pos) continue;
+          const parent = use.parent;
+          const ref = ts.isShorthandPropertyAssignment(parent)
+            ? checker.getShorthandAssignmentValueSymbol(parent) : checker.getSymbolAtLocation(use);
+          if (ref !== symbol) continue;
+          if ((ts.isPropertyAccessExpression(parent) || ts.isElementAccessExpression(parent)) && parent.expression === use
+              && ts.findAncestor(use, ts.isFunctionLike) === currentFunction) continue;
+          fail(use, 'a typed alias could outlive the dynamic symbol index conversion');
+        }
+      } else if (!ts.isObjectLiteralExpression(bare)) {
+        fail(node, 'boxing an indexed record requires a fresh literal or local without typed aliases');
+      }
+      const name = '__tsr_box_symbols' + chainCount++;
+      const input = { type: value.type, ir: { kind: 'variable', name } };
+      const signature = symbolSignature(checker.getNonNullableType(typeAt(bare)));
+      const parts = signature?.type.isUnion() ? signature.type.types : [];
+      const nullable = parts.some(part => part.flags & ts.TypeFlags.Null)
+        && !parts.some(part => part.flags & ts.TypeFlags.Undefined);
+      return { type: DYN, ir: { kind: 'bind', name, value: value.ir,
+        then: { kind: 'dyn', op: 'box', args: [input.ir, copySymbolMap(table, input)], shape, null: nullable } } };
     }
     return { type: DYN, ir: { kind: 'dyn', op: 'box', args: [value.ir], shape } };
   }
@@ -8804,6 +8933,11 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       if (node.arguments.length !== 1 || ts.isSpreadElement(node.arguments[0])) fail(node, 'Array.isArray takes one argument');
       return builtinInstanceTest(node.arguments[0], 'Array', locals);
     }
+    if (ts.isPropertyAccessExpression(target) && !q(target) && ts.isIdentifier(target.expression)
+        && target.expression.text === 'ArrayBuffer' && builtin(target.expression) && target.name.text === 'isView') {
+      if (node.arguments.length !== 1 || ts.isSpreadElement(node.arguments[0])) fail(node, 'ArrayBuffer.isView takes one argument');
+      return builtinInstanceTest(node.arguments[0], 'ArrayBufferView', locals);
+    }
     const args = () => node.arguments.map(arg => expression(arg, locals));
     const expectTypes = (values, types) => {
       if (values.length > types.length) fail(node, 'too many arguments');
@@ -10712,10 +10846,11 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       ['host<blob>', 'Blob'], ['host<buffer>', 'Uint8Array'], ['bytes', 'Uint8Array'], ['dataview', 'DataView']]);
     function tagOf(type, ir) {
       type = unshared(type);
+      if (isRawBufferMember(type)) return word('ArrayBuffer');
       if (type === 'undefined') return word(value.null ? 'Null' : 'Undefined');
       if (type === 'bytes' || type === 'typed<u8>') {
-        const data = parts.filter(part => !(part.flags & (ts.TypeFlags.Null | ts.TypeFlags.Undefined)));
-        if (data.some(isArrayBuffer)) {
+        const data = parts.filter(part => isArrayBuffer(part) || part.symbol?.name === 'Uint8Array');
+        if (data.some(isArrayBuffer) && !unionAt(value.type)?.members.some(isRawBufferMember)) {
           if (!data.every(isArrayBuffer)) fail(node, 'a union of ArrayBuffer and byte views loses its tag');
           return word('ArrayBuffer');
         }
@@ -11812,6 +11947,12 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       const imported = decl.initializer && awaitedImport(decl.initializer);
       const module = !mutable && decl.initializer && ts.isObjectBindingPattern(decl.name) && namespaceOf(decl.initializer);
       if (imported || module) {
+        if (module?.choices) fail(decl, 'read a selected import through its original namespace name');
+        if (dynamicImports.get(imported)?.choices) {
+          const value = expression(decl.initializer, locals);
+          const local = bindLocal(decl.name, { type: value.type, mutable: false }, locals);
+          return [{ kind: 'let', name: local.name, type: value.type, mutable: false, value: value.ir }];
+        }
         // `const m = await import('...')` or `const { a } = await import('...')`: the names
         // are the module's bindings (see `dynamicUse` in src/modules.mjs).
         const statements = imported ? [{ kind: 'expr', value: expression(decl.initializer, locals).ir }] : [];
@@ -12413,7 +12554,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     if (ts.isCallExpression(update)) {
       // A call for its effect: a function returning nothing, or a result left unused.
       const call = expression(update, locals);
-      if (call.ir.kind !== 'call' && call.ir.kind !== 'invoke' && call.ir.kind !== 'callfunc' && call.ir.kind !== 'mutate'
+      if (!call.selectedCall && call.ir.kind !== 'call' && call.ir.kind !== 'invoke' && call.ir.kind !== 'callfunc' && call.ir.kind !== 'mutate'
           && call.ir.kind !== 'arraypop' && call.ir.kind !== 'arraysplice' && call.ir.kind !== 'host' && !(call.ir.kind === 'datecall' && call.ir.op.startsWith('set'))
           && !(call.ir.kind === 'dyn' && ['push', 'pop', 'parse'].includes(call.ir.op))
           && call.ir.kind !== 'regexpcall' && call.ir.kind !== 'weakcall') {
@@ -13456,7 +13597,16 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       if (projected) return projected;
       const awaited = generators.asyncReturn(node, locals, result);
       if (awaited) return [{ kind: 'return', value: awaited }];
-      const adopted = promises.returnedThenable(node.expression, locals, result);
+      // TypeScript reports any for a computed import, even when every
+      // selected export is a scalar. Lower the linked member to check its
+      // actual type before applying the normal async return conversion.
+      const returnNode = stripParens(node.expression);
+      const member = ts.isCallExpression(returnNode) ? stripParens(returnNode.expression) : returnNode;
+      const receiver = ts.isPropertyAccessExpression(member) || ts.isElementAccessExpression(member)
+        ? member.expression : member;
+      const selected = hasImportChoices && (namespaceOf(receiver)?.choices
+        || dynamicImports.get(awaitedImport(receiver))?.choices);
+      const adopted = selected ? undefined : promises.returnedThenable(node.expression, locals, result);
       if (adopted) return [{ kind: 'return', value: adopted }];
       if (truthyReturn) return [{ kind: 'return', value: callbackReturn(node.expression, locals, result) }];
       // `return (x ??= v)`: the assignment, then the value.
@@ -14431,6 +14581,8 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     const tables = [...symbolTables.values()].map(({ name, type }) => ({
       name, abstract: false, error: false, fields: [{ name: 'items', type }],
     }));
+    if (rawBufferName) tables.push({ name: rawBufferName, abstract: false, error: false,
+      fields: [{ name: 'items', type: 'typed<u8>' }] });
     return tables.concat([...sharedRecords.values(), ...sharedCollections.values()].map(info => ({ name: info.name,
       ...(info.unionBase ? { base: info.unionBase.name } : {}),
       abstract: false, error: false, fields: info.fields.map(field => ({ name: field.ir, type: field.type,
@@ -15442,8 +15594,12 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     const base = nullishOf(type) ?? definedOf(type) ?? type;
     const members = unionOf(base);
     const target = TYPED_ARRAYS.get(name);
+    const declared = checker.getNonNullableType(typeAt(node));
+    const rawBytes = !members?.some(isRawBufferMember) && (declared.isUnion() ? declared.types : [declared]).some(isArrayBuffer);
     const matches = member => {
       member = unshared(member);
+      if (isRawBufferMember(member) || rawBytes && heldMember(member) === 'typed<u8>') return name === 'ArrayBuffer';
+      if (name === 'ArrayBufferView') return member === 'host<buffer>' || member === 'dataview' || typedOf(heldMember(member));
       if (name === 'Date') return member === 'date';
       if (name === 'DataView') return member === 'typed<view>' || member === 'dataview';
       if (name === 'Promise') return promisedOf(member);
@@ -15454,9 +15610,6 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
         || classOf(member) && classList.some(info => info.name === classOf(member) && info.items);
       if (member === 'host<blob>') return name === 'Blob';
       if (member === 'host<buffer>') return name === 'Uint8Array';
-      if (heldMember(member) === 'typed<u8>' && isArrayBuffer(checker.getNonNullableType(typeAt(node)))) {
-        return name === 'ArrayBuffer';
-      }
       return target && typedOf(heldMember(member)) === target;
     };
     const selected = (members ?? [base]).filter(matches);

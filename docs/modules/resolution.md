@@ -33,6 +33,18 @@ Every form of default export compiles, and `import x from`, `import x, { y } fro
 - A CommonJS module (checked `.cts` source with `export =`, or a package compiled from JavaScript) is one module of that graph, with no imports of its own: its requires are not part of it. Its first `import()` settles after 11 jobs (even when the program already required it), later ones after 8. Its namespace's `default` is its `module.exports`; read only that (`const { default: zip } = await import('./zip.cjs')`), since its other names depend on how Node scans the source.
 - An `import()` of the same module while that load runs settles when the load ends, but no earlier than eight jobs after its own call; once the load has ended, the module is loaded.
 
+A runtime path also works when TypeScript knows every possible string. Each alternative must resolve to a supported ES module. The path expression runs once, synchronously. Only the selected module loads, sharing its pending load, cache and live bindings with other imports of that module.
+
+```ts
+async function label(path: './first.js' | './second.js'): Promise<string> {
+  const pending = import(path);
+  const selected = await pending;
+  return selected.label;
+}
+```
+
+For a runtime choice, use a named namespace as above, read a member directly with `(await import(path)).label` or use a named `.then` parameter. A member must exist on every alternative and give the same compiled result type. Named namespaces support identity comparisons. Use the original namespace name for reads and calls. Destructuring, additional namespace aliases and `Promise.all` groups currently require constant paths.
+
 A namespace reads live bindings. These forms preserve the difference between reading a property later and taking a snapshot when the promise settles.
 
 - `const m = await import('./module.js')`, then members `m.name` (read live, as from a static `import * as m`).
@@ -46,7 +58,7 @@ A namespace reads live bindings. These forms preserve the difference between rea
 - A fulfillment handler can destructure the group or use literal indices. Both `group.then(([a, n]) => a.total + n)` and `group.then(async values => values[0].total + values[1])` produce ordinary promises. A rejection handler passed as the second argument can recover with a matching ordinary value.
 - `await import('./module.js');` as a statement.
 
-Conversion fails for runtime specifiers, escaping import promises, spread elements in import groups, recovery callbacks that replace a namespace, modules whose `then` export may be callable, overlapping dynamic targets with order-dependent timing, and dynamic imports from CommonJS. Import groups require a fixed array literal passed to `Promise.all`. Their result arrays support destructuring and literal index reads. Mutation, computed indices and passing the whole result to another function are unsupported. The loader also excludes interop packages and modules that load them statically. Initialization of dynamically loaded code must follow the module-data rules.
+Conversion fails for unbounded paths such as `path: string`, unresolved choices, escaping import promises, spread elements in import groups, recovery callbacks that replace a namespace, modules whose `then` export may be callable, overlapping dynamic targets with order-dependent timing, and dynamic imports from CommonJS. Import groups require a fixed array literal passed to `Promise.all`. Their result arrays support destructuring and literal index reads. Mutation, computed indices and passing the whole result to another function are unsupported. The loader also excludes interop packages and modules that load them statically. Initialization of dynamically loaded code must follow the module-data rules.
 
 ### Top-level await
 
@@ -109,7 +121,7 @@ For a bundler project with package maps, set `module` to `Preserve` and `moduleR
 
 The same TypeScript fixtures are bundled and executed with pinned esbuild, webpack, and Vite. They select separate browser and Node targets, and exercise named package subpath exports, private package imports, a TypeScript path alias, and multiple active conditions. The fixtures exercise wildcard precedence, including exact matches overriding patterns, and a dual import/require package with a transitive CommonJS dependency. The generated Rust is compiled and executed, and its result must match each JavaScript bundle. A separate fixture also runs JavaScript emitted by TypeScript directly in Node. Bundler configurations for the fixtures are explicit: in particular the Vite SSR test bundles the dependency instead of delegating its resolution to Node.
 
-The target array and private import tests compare generated Rust with Node’s package resolver. They check selection between nested installations of one dependency and failures for blocked paths, invalid package maps and missing files. Bundler-specific plugins and aliases configured outside tsconfig, arbitrary JavaScript CommonJS, ESM named/default imports from CommonJS, computed dynamic imports or require calls, initialization side effects or value cycles, and divergent type/runtime implementations remain unsupported.
+The target array and private import tests compare generated Rust with Node’s package resolver. They check selection between nested installations of one dependency and failures for blocked paths, invalid package maps and missing files. Bundler-specific plugins and aliases configured outside tsconfig, arbitrary JavaScript CommonJS, ESM named/default imports from CommonJS, unbounded dynamic imports or computed require calls, initialization side effects or value cycles, and divergent type/runtime implementations remain unsupported.
 
 ### The native graph resolver
 

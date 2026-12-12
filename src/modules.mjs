@@ -59,6 +59,12 @@ function resolverBinding(statement) {
   }
 }
 
+function importChoices(checker, argument) {
+  const type = checker.getTypeAtLocation(argument);
+  const choices = type.isUnion() ? type.types : [type];
+  if (choices.every(item => item.isStringLiteral())) return choices.map(item => item.value);
+}
+
 // TypeScript only links import() with a literal operand. Fold side-effect-free
 // strings before lowering so the checker also sees the target's real exports.
 export function linkConstantImports(program, host, fail) {
@@ -87,6 +93,7 @@ export function linkConstantImports(program, host, fail) {
       scanned.add(file.fileName);
       const edits = [];
       const strings = new Map();
+      const paths = new Set();
       function literal(node) {
         if (ts.isStringLiteralLike(node)) return node.text;
         if (ts.isParenthesizedExpression(node) || ts.isAsExpression(node) || ts.isSatisfiesExpression(node)) {
@@ -159,10 +166,19 @@ export function linkConstantImports(program, host, fail) {
           if (!ts.isStringLiteral(arg)) {
             const text = literal(arg);
             if (text !== undefined) edits.push({ start: arg.getStart(file), end: arg.end, text: JSON.stringify(text) });
+            else for (const path of importChoices(checker, arg) ?? []) paths.add(path);
           }
         }
         ts.forEachChild(node, scan);
       })(file);
+      if (paths.size) {
+        // Type-only edges let TypeScript resolve each candidate in the caller's
+        // project without turning a lazy load into a static dependency.
+        let name = '__tsr_import_paths';
+        while (file.text.includes(name)) name += '_';
+        const types = [...paths].map(path => 'typeof import(' + JSON.stringify(path) + ')');
+        edits.push({ start: file.end, end: file.end, text: '\ntype ' + name + ' = [' + types.join(', ') + '];\n' });
+      }
       pending.set(file, edits);
     }
     resolveSpecifiers(requests, fail);
@@ -431,16 +447,36 @@ export function discoverModules(source, program, project, allowPackages, fail, c
   // module of that graph has run, so an import of it is no load-time cycle edge.
   for (let index = 0; index < dynamicCalls.length; index++) {
     const call = dynamicCalls[index];
-    const specifier = call.arguments[0];
-    if (interop?.interopName(specifier.text)) {
-      fail(call, 'import() of a package kept as JavaScript is unsupported (its loading runs in the package engine); import it statically');
-    }
+    const argument = call.arguments[0];
     if (isCommonJs(call.getSourceFile())) {
       fail(call, 'import() in a CommonJS module is unsupported: TypeScript emits it as a require in a promise job, not as Node loads modules');
     }
-    const commonJs = dynamicUse(call);
-    visitDependency(specifier, call, false, true);
-    dynamicImports.set(call, { target: dependencies.get(specifier), commonJs });
+    const link = specifier => {
+      if (interop?.interopName(specifier.text)) {
+        fail(call, 'import() of a package kept as JavaScript is unsupported (its loading runs in the package engine); import it statically');
+      }
+      visitDependency(specifier, call, false, true);
+      return { target: dependencies.get(specifier), specifier, symbol: checker.getSymbolAtLocation(specifier) };
+    };
+    if (ts.isStringLiteralLike(argument)) {
+      const commonJs = dynamicUse(call);
+      dynamicImports.set(call, { ...link(argument), commonJs });
+    } else {
+      const paths = importChoices(checker, argument);
+      if (!paths) fail(call, 'dynamic import() needs one string literal specifier or a finite union of string literals');
+      const types = call.getSourceFile().statements.findLast(node => ts.isTypeAliasDeclaration(node)
+        && node.name.text.startsWith('__tsr_import_paths') && ts.isTupleTypeNode(node.type))?.type.elements;
+      const choices = paths.map(path => {
+        const literal = types?.find(type => ts.isImportTypeNode(type) && type.argument.literal?.text === path)?.argument.literal;
+        if (!literal) fail(argument, 'could not link dynamic import alternative ' + path);
+        const choice = link(literal);
+        if (choice.symbol?.exports?.has('export=')) fail(argument, 'dynamic import alternatives require ES modules');
+        checkThen(call, checker.getExportsOfModule(choice.symbol));
+        return choice;
+      });
+      dynamicImports.set(call, { choices });
+      dynamicUse(call);
+    }
   }
   for (const [module, members] of component) checkCycle(module, members);
   if (dynamicImports.size) timeDynamicImports();
@@ -450,6 +486,12 @@ export function discoverModules(source, program, project, allowPackages, fail, c
   // (`const m = await import(...)`, then `m.name`), names it destructures, one member it reads
   // (`(await import(...)).name`) or nothing (`await import(...);`). A namespace object is a
   // live view with its own identity, so it is not a value of the compiled program.
+  function checkThen(call, exports) {
+    const then = exports.find(symbol => symbol.name === 'then');
+    if (then && !(checker.getTypeOfSymbolAtLocation(then, call).flags & ts.TypeFlags.Primitive)) {
+      fail(call, 'import() of a module that exports then is unsupported: its namespace is a thenable, which the import adopts');
+    }
+  }
   function dynamicUse(call, reference = call, group) {
     if (group) importGroups.set(reference, group.slots);
     else if (reference !== call) storedImports.set(reference, call);
@@ -457,18 +499,16 @@ export function discoverModules(source, program, project, allowPackages, fail, c
       + '`const { a, b: c } = await import(...)`, `(await import(...)).name` or `await import(...);`';
     let operand = reference;
     while (ts.isParenthesizedExpression(operand.parent)) operand = operand.parent;
-    const moduleSymbol = checker.getSymbolAtLocation(call.arguments[0]);
+    const selection = dynamicImports.get(call);
+    const moduleSymbol = selection ?? checker.getSymbolAtLocation(call.arguments[0]);
     // A CommonJS module's namespace (with `export =`): `default` is its `module.exports`; which
     // other names it has depends on Node's scan of the source, so only `default` is read.
     const commonJs = Boolean(moduleSymbol?.exports?.has('export='));
     const defaultOnly = node => fail(node, 'import() of a CommonJS module (export =) gives its module.exports as default; '
       + 'read only that (const { default: x } = await import(...)): its other names depend on how Node scans the source');
-    const exports = moduleSymbol ? checker.getExportsOfModule(moduleSymbol) : [];
+    const exports = moduleSymbol && !selection ? checker.getExportsOfModule(moduleSymbol) : [];
     const exported = name => exports.find(symbol => symbol.name === name);
-    const then = exported('then');
-    if (then && !(checker.getTypeOfSymbolAtLocation(then, call).flags & ts.TypeFlags.Primitive)) {
-      fail(call, 'import() of a module that exports then is unsupported: its namespace is a thenable, which the import adopts');
-    }
+    checkThen(call, exports);
     const access = operand.parent;
     // These consumers preserve the fulfilled namespace. Keep each operation
     // as a real promise expression so callbacks, failures and jobs are retained.
@@ -510,7 +550,7 @@ export function discoverModules(source, program, project, allowPackages, fail, c
     if (ts.isBinaryExpression(access) && [K.EqualsEqualsEqualsToken, K.ExclamationEqualsEqualsToken].includes(access.operatorToken.kind)) {
       return commonJs;
     }
-    if (!group && !commonJs && ts.isArrayLiteralExpression(access) && ts.isCallExpression(access.parent)) {
+    if (!selection && !group && !commonJs && ts.isArrayLiteralExpression(access) && ts.isCallExpression(access.parent)) {
       const all = access.parent;
       const head = all.expression;
       if (ts.isPropertyAccessExpression(head) && head.name.text === 'all' && ts.isIdentifier(head.expression)
@@ -612,6 +652,7 @@ export function discoverModules(source, program, project, allowPackages, fail, c
       return commonJs;
     }
     if (!ts.isObjectBindingPattern(parent.name)) fail(parent.name, usage);
+    if (selection) fail(parent.name, 'bind a selected import namespace by name and read its members');
     for (const element of parent.name.elements) {
       if (element.dotDotDotToken || element.initializer || !ts.isIdentifier(element.name)
           || element.propertyName && !(ts.isIdentifier(element.propertyName) || ts.isStringLiteral(element.propertyName))) {
@@ -677,10 +718,12 @@ export function discoverModules(source, program, project, allowPackages, fail, c
       for (const next of isCommonJs(module) ? required(module) : requests(module)) evaluate(next);
     })(source);
     const targets = new Map();
-    for (const [call, entry] of dynamicImports) {
-      if (!targets.has(entry.target)) targets.set(entry.target, call);
-      entry.loaded = loaded.has(entry.target);
-      entry.height = entry.loaded ? 0 : height(entry.target);
+    for (const [call, imported] of dynamicImports) {
+      for (const entry of imported.choices ?? [imported]) {
+        if (!targets.has(entry.target)) targets.set(entry.target, call);
+        entry.loaded = loaded.has(entry.target);
+        entry.height = entry.loaded ? 0 : height(entry.target);
+      }
     }
     const name = module => module.fileName.split(/[\\/]/u).pop();
     for (const [module, node] of asyncModules) {
@@ -790,11 +833,10 @@ function checkModuleSyntax(module, fail, dynamicImport, asyncModule) {
     if (ts.isCallExpression(node) && node.expression.kind === K.ImportKeyword) {
       if (!inFunction) fail(node, 'import() at the top level is unsupported; import the module statically');
       const [specifier] = node.arguments;
-      if (!specifier || !ts.isStringLiteralLike(specifier) || node.arguments.length > 1) {
+      if (!specifier || node.arguments.length > 1) {
         fail(node, 'dynamic import() needs one string literal specifier; a computed specifier cannot be linked at compile time');
       }
       dynamicImport(node);
-      return;
     }
     // `import.meta.url`, `.dirname` and `.filename` are the host layer's (fixed at compile time);
     // anything else of `import.meta` needs a loader compiled code does not have.

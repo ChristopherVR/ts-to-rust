@@ -820,6 +820,103 @@ export function run(): string {
 }` });
 });
 
+test('inherited static accessors preserve receivers, lexical super and throwing update order', t => {
+  matchesNode(t, { 'entry.ts': `
+const trace: string[] = [];
+function rhs(): number { trace.push('rhs'); return 3; }
+function make(k: number): void {
+  class Base {
+    static n = k;
+    static label(): string { return 'base'; }
+    static get x(): number {
+      trace.push('get:' + this.label() + ':' + this.n);
+      if (this.n === 0) throw 'empty';
+      return this.n + k;
+    }
+    static set x(value: number) {
+      trace.push('set:' + this.label() + ':' + value);
+      if (value < 0) throw 'negative';
+      this.n = value - k;
+    }
+  }
+  class Child extends Base {
+    static override label(): string { return 'child'; }
+    static { super.x += rhs(); trace.push(String(this.x)); }
+  }
+  class Next extends Child {
+    static override get x(): number { trace.push('next'); return super.x * 2; }
+    static override set x(value: number) { super.x = value + 1; }
+    static take(): number { return super.x++; }
+  }
+  class Last extends Next { static override label(): string { return 'last'; } }
+  trace.push(String(Child.x++), String(Last.take()), String(Last.x));
+  Last.x += rhs();
+  trace.push(String(Base.x), String(Child.x), String(Next.x), String(Last.x));
+  try { Last.x = -2; } catch (error) { trace.push(String(error)); }
+  Last.n = 0;
+  try { Last.x += rhs(); } catch (error) { trace.push(String(error)); }
+  trace.push(String(Last.n), String(Base.n));
+}
+export function run(): string { make(2); make(4); return trace.join('|'); }
+` });
+});
+
+test('inherited static accessors short circuit logical writes and use the live receiver in static blocks', t => {
+  matchesNode(t, { 'entry.ts': `
+const trace: string[] = [];
+function rhs(): boolean { trace.push('rhs'); return false; }
+export function run(): string {
+  const Base = class {
+    static state = true;
+    static get active(): boolean { trace.push('get:' + this.state); return this.state; }
+    static set active(value: boolean) { trace.push('set:' + value); this.state = value; }
+    static disable(): void { this.active &&= rhs(); }
+  };
+  class Child extends Base {
+    static { super.active ||= rhs(); this.active &&= rhs(); }
+    static enable(): void { super.active ||= true; }
+  }
+  Child.disable();
+  Child.enable();
+  Child.active ||= rhs();
+  Child.disable();
+  trace.push(String(Base.active), String(Child.active));
+  return trace.join('|');
+}
+` });
+});
+
+test('inherited static auto-accessors share storage and dispatch decorator wrappers on the subclass', t => {
+  matchesNode(t, { 'entry.ts': `
+const trace: string[] = [];
+type State = { offset: number };
+function wrap(original: ClassAccessorDecoratorTarget<State, number>, _ctx: ClassAccessorDecoratorContext<State, number>) {
+  return {
+    get(this: State): number { return original.get.call(this) + this.offset; },
+    set(this: State, n: number): void { original.set.call(this, n + this.offset); }
+  };
+}
+function make(k: number): void {
+  const A = class Owner {
+    static offset = k;
+    static accessor plain = 1;
+    @wrap static accessor x = 5;
+    static { trace.push(String(this.x)); }
+  };
+  class B extends A {
+    static override offset = 10;
+    static { super.x = 2; }
+  }
+  class C extends B {}
+  C.plain = 7;
+  trace.push(String(A.plain), String(C.plain), String(A.x), String(B.x));
+  C.x += 4;
+  trace.push(String(A.x), String(B.x), String(C.x));
+}
+export function run(): string { make(2); make(3); return trace.join('|'); }
+` });
+});
+
 test('local static super updates read from the base and write to the subclass', t => {
   matchesNode(t, { 'entry.ts': `
 let effects = 0;
@@ -1437,8 +1534,10 @@ test('decorators, mixins and classes in functions fail closed where they would d
       /synchronous parameterless function/u],
     ['function dec(v: unknown) { return { init(this: unknown, v: number) { return this ? v : 0; } }; }\nexport function f(): number { class A { @dec accessor x = 1; } return new A().x; }',
       /a local initializer can read only earlier data fields/u],
-    ['export function f(): number { class A { static accessor x = 1; } class B extends A {} return B.x; }',
-      /inheriting static accessors/u],
+    ['export function f(): number { class A { static accessor x = 1; } class B extends A { static y = super.x; } return B.y; }',
+      /super accessor only after all fields/u],
+    ['export function f(): number { const A = class { static accessor x = 1; }; class B extends A {} return B.x; }',
+      /an inner class name/u],
     ['function d(m: () => number) { return function (): number { return m.call(null); }; }\nexport function f(): number { class A { @d m(): number { return 1; } } return new A().m(); }',
       /call a decorated local method with this as receiver/u],
     ['function d(m: (x?: number) => number) { return function (this: unknown, ...args: [number?]): number { return m.apply(this, args); }; }\nexport function f(): number { class A { @d m(x?: number): number { return x ?? 1; } } return new A().m(); }',

@@ -949,6 +949,77 @@ test('open symbol index rejects copies that would share or lose symbol entries',
   ], 'type Row = { title: string; [key: symbol]: string };\n');
 });
 
+test('dynamic boxing transfers symbol identity, order and sparse values to a shared object', async t => {
+  await compareStrings(t, `
+const a = Symbol('same'), b = Symbol('same'), c = Symbol.for('same');
+type Row = { title: string; [k: symbol]: number | undefined };
+type Data = Record<PropertyKey, unknown>;
+function keys(data: Data): string {
+  return Object.getOwnPropertySymbols(data).map(k => k === a ? 'a' : k === b ? 'b' : k === c ? 'c' : '?').join();
+}
+export function main(): string {
+  const row: Row = { [a]: 1, title: 'one', [b]: undefined };
+  row[c] = 3;
+  const data: Data = row;
+  const alias = data;
+  const before = [keys(alias), String(data[a]), String(data[Symbol.for('same')]), String(b in alias),
+    String(Object.hasOwn(data, b)), String(alias[b]), String(data[Symbol('same')])].join('|');
+  alias[a] = 'changed';
+  delete alias[b];
+  data[b] = 4;
+  alias.title = 'two';
+  return [before, keys(data), String(data[a]), String(alias[b]), String(data === alias),
+    Object.keys(data).join(), JSON.stringify(data)].join('/');
+}
+`, ['main']);
+});
+
+test('dynamic boxing keeps symbol keys separate from strings and runs computed operands once', async t => {
+  await compareStrings(t, `
+const key = Symbol('k');
+let log = '';
+type Data = Record<PropertyKey, unknown>;
+type Row = { label: string; [k: symbol]: string | null };
+function pick(): symbol { log += 'k'; return key; }
+function text(): string { log += 'v'; return 'value'; }
+function target(data: Data): Data { log += 'o'; return data; }
+export function main(): string {
+  const original: Row = { label: 'original', [key]: 'before' };
+  const copy: Row = { ...original, [key]: null };
+  const data: Data = copy;
+  const literal: Data = { 'Symbol(k)': 1, [pick()]: text() };
+  const before = String(data[key] === null);
+  const own = pick() in target(literal);
+  target(data)[pick()] = text();
+  delete literal[key];
+  return [log, before, String(own), String(data[key]), String(literal['Symbol(k)']),
+    String(Object.getOwnPropertySymbols(literal).length), original[key] ?? '-'].join('|');
+}
+`, ['main']);
+});
+
+test('dynamic boxing rejects live typed aliases and nested open symbol tables', async t => {
+  await rejects(t, [
+    ['later use', `export function f(): number {
+      const row: Row = { n: 1 };
+      const data: object = row;
+      return row.n + Object.keys(data).length;
+    }`, /cannot be used afterwards/u],
+    ['surviving alias', `export function f(): number {
+      const row: Row = { n: 1 };
+      const alias = row;
+      const data: object = row;
+      return alias.n + Object.keys(data).length;
+    }`, /typed alias/u],
+    ['nested table', `export function f(): number {
+      const row: Row = { n: 1 };
+      const holder = { row };
+      const data: object = holder;
+      return Object.keys(data).length;
+    }`, /nested records with an open symbol index/u],
+  ], 'type Row = { n: number; [k: symbol]: string };\n');
+});
+
 test('dynamic symbol dictionaries match JavaScript', async t => {
   await compareStrings(t, DYNAMIC, ['dynamic', 'fields', 'aliases', 'inferred', 'copies']);
 });

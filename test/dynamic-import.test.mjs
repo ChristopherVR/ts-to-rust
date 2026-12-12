@@ -139,6 +139,89 @@ async function traces(t, entry, modules, names, expected, nodeNext = false) {
 
 test('import() settles when Node 24 settles it', t => traces(t, ENTRY, MODULES, ['first', 'joined', 'again'], EXPECTED));
 
+test('finite import paths evaluate once and retain the selected live namespace', t => traces(t, LOG + `
+import * as loaded from './loaded.js';
+type Path = './loaded.js' | './lazy.js' | './other.js';
+function pick(path: Path, log: Log): Path { log.put('pick'); return path; }
+async function use(path: Path, log: Log): Promise<void> {
+  const pending = import(pick(path, log));
+  const m = await pending;
+  m.bump();
+  const again = await pending;
+  log.put(m.label + m.count + '/' + (m === again) + '/' + (m === loaded));
+}
+export async function run(): Promise<string> {
+  const log = new Log();
+  const clock = ticks(log, 30);
+  const a = use('./lazy.js', log);
+  const b = use('./loaded.js', log);
+  const c = use('./lazy.js', log);
+  await a; await b; await c;
+  await use('./lazy.js', log);
+  await clock;
+  return log.text;
+}
+async function fail(path: Path, log: Log): Promise<void> {
+  const p = import(path);
+  try {
+    const m = await p.finally(() => { log.put('cleanup'); throw new Error('lost'); });
+    log.put('wrong' + m.label);
+  } catch (e) { log.put(String(e)); }
+  await p.then(m => { log.put('retry' + m.label + m.count); });
+  log.put('read' + (await import(path)).count);
+}
+export async function errors(): Promise<string> {
+  const log = new Log();
+  const clock = ticks(log, 27);
+  await fail('./other.js', log);
+  await clock;
+  return log.text;
+}
+`, {
+  'loaded.ts': "export const label = 'L'; export let count = 0; export function bump(): void { count++; }",
+  'lazy.ts': "export const label = 'A'; export let count = 1; export function bump(): void { count++; }",
+  'other.ts': "export const label = 'B'; export let count = 9; export function bump(): void { count++; }",
+}, ['run', 'errors'], [
+  'run: pick pick pick 1 2 3 4 5 6 7 8 9 L1/true/true 10 11 12 A3/true/false A3/true/false 13 14 15 pick 16 17 18 19 20 21 22 23 24 A4/true/false 25 26 27 28 29 30',
+  'errors: 1 2 3 4 5 6 7 8 9 10 11 cleanup 12 Error: lost 13 retryB9 14 15 16 17 18 19 20 21 22 read9 23 24 25 26 27',
+]));
+
+test('finite import paths retain the original choice through mutations and throws', t => traces(t, LOG + `
+type Path = './one.js' | './two.js';
+async function label(path: Path): Promise<string> {
+  const selected = await import(path);
+  return selected.name;
+}
+function bad(log: Log): Path { log.put('choose'); throw new Error('path'); }
+async function read(path: Path, log: Log): Promise<void> {
+  let mutable = path;
+  const request = import(mutable);
+  mutable = './two.js';
+  const other = import(mutable);
+  try {
+    const invalid = import(bad(log));
+    log.put('unexpected');
+    await invalid;
+  } catch (error) { log.put(String(error)); }
+  const a = await request;
+  const b = await other;
+  log.put(a.name + b.name + '/' + (a !== b));
+  try { await request.then(m => { log.put(m.name); throw new Error('handler'); }); }
+  catch (error) { log.put(String(error)); }
+}
+export async function run(): Promise<string> {
+  const log = new Log();
+  const clock = ticks(log, 17);
+  await read('./one.js', log);
+  await clock;
+  log.put(await label('./two.js'));
+  return log.text;
+}
+`, {
+  'one.ts': "export const name = 'first';",
+  'two.ts': "export const name = 'second';",
+}, ['run'], ['run: choose Error: path 1 2 3 4 5 6 7 8 9 10 11 12 firstsecond/true 13 first 14 Error: handler 15 16 17 second']));
+
 // A CommonJS module is one module of the ES module graph (its requires are not): 11 jobs for
 // its first import, 8 after. Its namespace's `default` is its module.exports.
 test('import() of CommonJS settles when Node 24 settles it', t => traces(t, LOG + `
@@ -463,6 +546,14 @@ const USE = "export async function f(): Promise<number> {\n";
 test('import() that cannot settle exactly fails at conversion', t => rejects(t, [
   ['a runtime specifier', 'export async function f(path: string): Promise<number> { const m = await import(path); return m.N; }',
     /dynamic import\(\) needs one string literal specifier/u],
+  ['a missing import alternative', "export async function f(path: './entry.js' | './missing.js'): Promise<void> { await import(path); }",
+    /Cannot find module '.\/missing.js'/u],
+  ['a thenable import alternative', "export function then(): void {} export async function f(path: './entry.js'): Promise<void> { await import(path); }",
+    /import\(\) of a module that exports then is unsupported/u],
+  ['a missing selected member', "export async function f(path: './entry.js'): Promise<number> { const m = await import(path); return m.N; }",
+    /missing export in dynamic import alternative/u],
+  ['an escaping selected namespace', "export async function f(path: './entry.js'): Promise<number> { const m = await import(path); return m; }",
+    /selected module namespace object used as a value/u],
   ['a top-level import inside an expression', "export const x = (await import('./entry.js')).N; export const N = 1;",
     /import\(\) at the top level/u],
   ['spread in an import group', `${USE}const [m, n] = await Promise.all([import('./entry.js'), ...[2]]); return m.N + n!; }\nexport const N = 1;`,

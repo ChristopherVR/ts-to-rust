@@ -344,7 +344,8 @@ export function rewriteClasses(program, entry, host, fail, originals, instanceHo
   // Local decorators run on each execution of a declaration. Expose those
   // calls to the local-class pass before it moves the class to module scope.
   if (found.decorators && found.mixins && !program.getCompilerOptions().experimentalDecorators
-      && lowerLocalDecorators({ checker, files, edits, runtimeNodes, decoratorNodes, importer, fresh, fail, instanceHooks })) {
+      && lowerLocalDecorators({ checker, files, edits, runtimeNodes, decoratorNodes, importer, fresh, fail, instanceHooks,
+        scriptTarget: program.getCompilerOptions().target })) {
     addImports();
     eraseCompileTimeOnly({ checker, entry, files, edits, runtimeNodes, decoratorNodes, erased });
     const sources = originals ?? new Map([...files].map(file => [file.fileName, file.text]));

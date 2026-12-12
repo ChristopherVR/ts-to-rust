@@ -1,6 +1,25 @@
 import { test } from 'node:test';
 import { compareStrings, rejects } from './support/compare.mjs';
 
+test('whole buffers and byte views keep distinct runtime tags', async t => {
+  await compareStrings(t, `
+    function inspect(input: ArrayBuffer | Uint8Array): string {
+      const tag = Object.prototype.toString.call(input);
+      const kind = input instanceof ArrayBuffer ? 'raw' : 'view';
+      const data = input instanceof Uint8Array ? input : new Uint8Array(input);
+      return [tag, kind, String(ArrayBuffer.isView(input)), String(input.byteLength), String(data[0])].join(':');
+    }
+    function choose(raw: boolean): ArrayBuffer | Uint8Array {
+      return raw ? new ArrayBuffer(2) : new Uint8Array([65]);
+    }
+    export function run(): string {
+      return inspect(choose(true)) + '/' + inspect(choose(false))
+        + String(ArrayBuffer.isView(new DataView(new ArrayBuffer(4))))
+        + String(ArrayBuffer.isView(new Int16Array(1))) + String(ArrayBuffer.isView(new ArrayBuffer(0)));
+    }
+  `, ['run']);
+});
+
 // Owned Uint8Arrays in class fields, records and arrays; `ArrayBuffer | Uint8Array` and
 // optional Uint8Array parameters; typed arrays spread into number arrays.
 const SOURCE = `

@@ -9,7 +9,7 @@ pub mod __tsr_dyn {
     //! that may be a hole. Objects keep JavaScript's own-property order: integer keys
     //! ascending, then the other keys in insertion order. The built-in prototypes are modelled
     //! by name (the Node version the tables were checked against); accessors (`__proto__`),
-    //! symbols and calling built-in functions read as values are not, and panic instead of
+    //! inherited symbols and calling built-in functions read as values are not, and panic instead of
     //! guessing. Operations JavaScript throws a `TypeError` from return it as an `Err`.
 
     use ::std::sync::{Arc, PoisonError, RwLock};
@@ -36,9 +36,25 @@ pub mod __tsr_dyn {
         keys: Vec<Vec<u16>>,
         values: Vec<Value>,
         index: ::std::collections::HashMap<Vec<u16>, usize>,
+        // The program's symbol ids carry identity independently of their descriptions.
+        // String enumeration and JSON serialization never visit this insertion order.
+        symbols: Vec<(u64, Value)>,
+    }
+
+    pub enum PropertyKey {
+        Text(Vec<u16>),
+        Symbol(u64),
     }
 
     impl Object {
+        fn insert_symbol(&mut self, id: u64, item: Value) {
+            if let Some((_, existing)) = self.symbols.iter_mut().find(|(key, _)| *key == id) {
+                *existing = item;
+            } else {
+                self.symbols.push((id, item));
+            }
+        }
+
         fn get(&self, key: &[u16]) -> Option<&Value> {
             self.index.get(key).map(|&at| &self.values[at])
         }
@@ -458,6 +474,81 @@ pub mod __tsr_dyn {
                 object.insert(&key, value);
             }
             Self::Object(Arc::new(RwLock::new(object)))
+        }
+
+        pub fn keyed_object(entries: Vec<(PropertyKey, Value)>) -> Self {
+            let mut object = Object::default();
+            for (key, item) in entries {
+                match key {
+                    PropertyKey::Text(key) => object.insert(&key, item),
+                    PropertyKey::Symbol(id) => object.insert_symbol(id, item),
+                }
+            }
+            Self::Object(Arc::new(RwLock::new(object)))
+        }
+
+        pub fn with_symbols(self, entries: Vec<(u64, Value)>) -> Self {
+            let Self::Object(object) = &self else { unreachable!("boxed record") };
+            write(object).symbols = entries;
+            self
+        }
+
+        pub fn symbol_keys(&self) -> Result<Vec<u64>, Thrown> {
+            match self {
+                Self::Object(object) => Ok(read(object).symbols.iter().map(|(key, _)| *key).collect()),
+                Self::Undefined | Self::Null => Err(not_object()),
+                _ => Ok(Vec::new()),
+            }
+        }
+
+        pub fn get_symbol(&self, id: u64) -> Result<Value, Thrown> {
+            match self {
+                Self::Object(object) => Ok(read(object).symbols.iter()
+                    .find(|(key, _)| *key == id)
+                    .map_or(Self::Undefined, |(_, value)| value.clone())),
+                Self::Undefined | Self::Null => Err(not_object()),
+                _ => Ok(Self::Undefined),
+            }
+        }
+
+        pub fn set_symbol(&self, id: u64, item: Value) -> Result<(), Thrown> {
+            match self {
+                Self::Object(object) => {
+                    write(object).insert_symbol(id, item);
+                    Ok(())
+                }
+                Self::Undefined | Self::Null => Err(not_object()),
+                _ => panic!("symbol writes require a plain dynamic object"),
+            }
+        }
+
+        pub fn delete_symbol(&self, id: u64) -> Result<bool, Thrown> {
+            match self {
+                Self::Object(object) => write(object).symbols.retain(|(key, _)| *key != id),
+                Self::Undefined | Self::Null => return Err(not_object()),
+                _ => {}
+            }
+            Ok(true)
+        }
+
+        pub fn has_own_symbol(&self, id: u64) -> Result<bool, Thrown> {
+            match self {
+                Self::Object(object) => Ok(read(object).symbols.iter().any(|(key, _)| *key == id)),
+                Self::Undefined | Self::Null => Err(not_object()),
+                _ => Ok(false),
+            }
+        }
+
+        pub fn has_symbol(&self, id: u64) -> Result<bool, Thrown> {
+            match self {
+                Self::Object(_) | Self::Array(_) | Self::Function(_) => self.has_own_symbol(id),
+                _ => Err(type_error(units("Cannot use 'in' operator on a primitive"))),
+            }
+        }
+
+        pub fn has_own_property_symbol(&self, id: u64, callee: Option<&str>) -> Result<bool, Thrown> {
+            self.has_own_property(&[], callee)?;
+            self.has_own_symbol(id)
         }
 
         /// Refresh an existing interop handle without replacing its identity.
