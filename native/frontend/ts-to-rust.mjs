@@ -7137,7 +7137,7 @@ function inferTypes(model, { seeds, imported, recordClasses = /* @__PURE__ */ ne
   }
   const uncheckedElements = /* @__PURE__ */ new Set();
   const typedElements = /* @__PURE__ */ new Map();
-  const subarrayCalls = /* @__PURE__ */ new Map();
+  const readerCalls = /* @__PURE__ */ new Map();
   const isUnchecked = (node, context) => {
     node = strip2(node);
     return typescript_default.isElementAccessExpression(node) && uncheckedElements.has(nodeId(node) + sfx(node, context));
@@ -9138,7 +9138,10 @@ function inferTypes(model, { seeds, imported, recordClasses = /* @__PURE__ */ ne
     }
     const buffer = bufferMethod(callee);
     if (buffer) {
-      node.arguments.forEach((argument) => collectionUse(argument, typeOf(argument, context), context));
+      for (const argument of node.arguments) {
+        const facts3 = typeOf(argument, context);
+        if (buffer !== "isBuffer" || !facts3.includes("lib:Buffer")) collectionUse(argument, facts3, context);
+      }
       return [BUFFER_RESULTS.get(buffer)];
     }
     const promise = promiseCall(node, callee, context);
@@ -9286,13 +9289,20 @@ function inferTypes(model, { seeds, imported, recordClasses = /* @__PURE__ */ ne
       const receiver = typeOf(callee.expression, context);
       noteReceiver(callee, receiver);
       const key = callee.name.text;
-      if (key === "subarray" && !node.questionDotToken && !callee.questionDotToken && node.arguments.length <= 2 && !node.arguments.some(typescript_default.isSpreadElement) && receiver.some((fact) => fact === "lib:Uint8Array" || fact === "lib:Buffer") && new Set(receiver).size > 1 && receiver.every((fact) => fact === "lib:Uint8Array" || fact === "lib:Buffer" || fact.startsWith("array:") || textFact(fact) || isEmpty(fact))) {
+      const stringMethod = key === "charCodeAt" || key === "substring";
+      const window = key === "slice" || key === "subarray";
+      const byteView = (fact) => fact === "lib:Uint8Array" || fact === "lib:Buffer";
+      if ((window || stringMethod) && !node.questionDotToken && !callee.questionDotToken && node.arguments.length <= (key === "charCodeAt" ? 1 : 2) && !node.arguments.some(typescript_default.isSpreadElement) && new Set(receiver).size > 1 && receiver.every((fact) => byteView(fact) || fact.startsWith("array:") || textFact(fact) || isEmpty(fact)) && (stringMethod ? receiver.some(textFact) : key === "slice" ? receiver.some((f) => !isEmpty(f)) : receiver.some(byteView))) {
         const id = nodeId(node) + sfx(node, context);
-        const input = slot("subarray-input:" + id, "subarray receiver");
+        const input = slot("reader-input:" + id, "reader receiver");
         add(input, receiver.filter((fact) => !isEmpty(fact)));
-        subarrayCalls.set(id, { input, receiver });
-        for (const arg of node.arguments) typeOf(arg, context);
-        return receiver.filter((fact) => fact.startsWith("lib:"));
+        const bounds = node.arguments.map((arg) => typeOf(arg, context));
+        readerCalls.set(id, { input, receiver, key, bounds });
+        if (stringMethod) return [key === "charCodeAt" ? "number" : "string"];
+        if (key === "subarray") return receiver.filter(byteView);
+        const result = receiver.filter((fact) => !isEmpty(fact));
+        if (arrayElement(result) !== void 0) sharing.allocations.set(id, { node, facts: result });
+        return result;
       }
       if (["then", "catch", "finally"].includes(key) && receiver.length && receiver.every((f) => f.startsWith("promise:"))) {
         const id = fulfillmentSlot(node, context);
@@ -9893,7 +9903,7 @@ function inferTypes(model, { seeds, imported, recordClasses = /* @__PURE__ */ ne
     emptyAnds.clear();
     uncheckedElements.clear();
     typedElements.clear();
-    subarrayCalls.clear();
+    readerCalls.clear();
     listArguments.clear();
     numberOperands.clear();
     assertedArguments.clear();
@@ -10899,15 +10909,23 @@ function inferTypes(model, { seeds, imported, recordClasses = /* @__PURE__ */ ne
     copyLoop,
     isUncheckedElement: (node, s = "") => uncheckedElements.has(nodeId(node) + s),
     // The one typed array kind an element access reads (`Uint16Array`), or undefined.
-    subarrayCall(node, s, classRef) {
-      const call2 = subarrayCalls.get(nodeId(node) + s);
+    readerCall(node, s, classRef) {
+      const call2 = readerCalls.get(nodeId(node) + s);
       if (!call2) return;
-      const { input, receiver } = call2;
+      const { input, receiver, key } = call2;
+      const bounds = call2.bounds.map((facts2) => {
+        if (!facts2.length || !facts2.every((f) => isEmpty(f) || PRIMITIVES.includes(f))) return ["number"];
+        return [...new Set(facts2.map((f) => textFact(f) ? "string" : f === "false" ? "boolean" : f))].sort();
+      });
       return {
+        key,
+        bounds,
         input: resultFor(input, classRef),
         views: [...new Set(librariesOf(receiver))],
         empty: [...new Set(receiver.filter(isEmpty))],
-        checked: receiver.some((f) => textFact(f) || f.startsWith("array:"))
+        text: receiver.some(textFact),
+        array: receiver.some((f) => f.startsWith("array:")),
+        wrapper: wrappers.get(sharedKindOf(receiver))
       };
     },
     typedElementKind: (node, s = "") => {
@@ -11107,16 +11125,29 @@ function inferTypes(model, { seeds, imported, recordClasses = /* @__PURE__ */ ne
       const facts2 = sharing.uses.get(nodeId(strip2(node.expression)) + s);
       if (!facts2) return;
       const wrapper = wrappers.get(sharedKindOf(facts2));
-      if (!wrapper?.array) return;
+      const array = facts2.find((fact) => fact.startsWith("array:"));
+      if (!array) return;
+      const kind = canonicalFact(array);
       const indexed2 = typescript_default.isElementAccessExpression(node);
       const views = [...new Set(librariesOf(facts2))].sort();
       const text = facts2.some(textFact);
       const empty = facts2.filter(isEmpty).sort();
       if (!views.length && !text) return;
-      if (!facts2.every((fact) => canonicalFact(fact) === wrapper.kind || textFact(fact) || isEmpty(fact) || fact.startsWith("lib:") && INDEXED_LIBRARIES.has(fact.slice(4)))) return;
-      const elements = indexed2 ? read(Number(wrapper.kind.slice(6))) : [];
+      if (!facts2.every((fact) => canonicalFact(fact) === kind || textFact(fact) || isEmpty(fact) || fact.startsWith("lib:") && INDEXED_LIBRARIES.has(fact.slice(4)))) return;
+      const element = Number(kind.slice(6));
+      const elements = indexed2 ? read(element) : [];
       if (!elements.every((fact) => fact === "number" || textFact(fact) || fact === "undefined")) return;
-      return { array: classRef(wrapper), views, text, indexed: indexed2, empty, strings: text || elements.some(textFact) };
+      const item = wrapper ? void 0 : resultFor(element, classRef);
+      if (item?.error) return;
+      return {
+        array: wrapper ? classRef(wrapper) : "Array<" + item.text + ">",
+        shared: !!wrapper,
+        views,
+        text,
+        indexed: indexed2,
+        empty,
+        strings: text || elements.some(textFact)
+      };
     },
     // Whether an `Object.create(proto)` call's argument may be `undefined` (a TypeError).
     createsFromUndefined: (node, s = "") => createsFromUndefined.has(nodeId(node) + s),
@@ -12729,28 +12760,32 @@ ${fields.map((field) => `  ${field.key}: ${field.type} = undefined;
         code += `  if (${test}) return value${read};
 `;
       }
-      arrayLikeHelpers.set(key, { module, name, text: code + `  return value.items${read};
+      arrayLikeHelpers.set(key, { module, name, text: code + `  return value${spec.shared ? ".items" : ""}${read};
 }
 ` });
     }
     return arrayLikeHelpers.get(key).name;
   }
-  function subarrayHelper(node, spec, typed2) {
-    const module = [...model.modules.values()].find((candidate) => candidate.source === node.getSourceFile());
-    const { views, empty, checked } = spec;
-    const input = typed2(spec.input, node, "subarray receiver");
+  function readerHelper(node, spec, typed2, classRef) {
+    const module = moduleOf(node);
+    const { key: method, views, empty, array, wrapper, bounds } = spec;
+    const input = typed2(spec.input, node, method + " receiver");
     const arity = node.arguments.length;
     const label = strip2(node.expression).getText();
-    const key = JSON.stringify([module.file, "subarray", input, views, empty, arity, label]);
+    const key = JSON.stringify([module.file, method, input, empty, bounds, label]);
     if (!arrayLikeHelpers.has(key)) {
+      const slice = method === "slice";
+      const stringOnly = method === "charCodeAt" || method === "substring";
+      const checked = !slice && (stringOnly ? array || views.length : array || spec.text);
       const globals = [...views, ...checked || empty.length ? ["TypeError"] : []];
+      if (bounds.some((types2) => types2.some((t) => t !== "number"))) globals.push("Number");
       for (const global of globals) {
         const symbol = checker.resolveName(global, module.source, typescript_default.SymbolFlags.Value, false);
         if (symbol?.valueDeclaration?.getSourceFile() === module.source) {
-          jsFail(node, global + " is shadowed where a mixed subarray call needs the built-in");
+          jsFail(node, global + " is shadowed where a mixed " + method + " call needs the built-in");
         }
       }
-      let name = "tsrSubarray" + arrayLikeHelpers.size;
+      let name = "tsrReader" + arrayLikeHelpers.size;
       while (module.source.identifiers.has(name) || module.source.identifiers.has(name + "Receiver")) name += "_";
       const present = empty.length ? name + "Receiver" : void 0;
       let text = "";
@@ -12758,19 +12793,34 @@ ${fields.map((field) => `  ${field.key}: ${field.type} = undefined;
         text += `function ${present}(value: ${[input, ...empty].join(" | ")}): ${input} {
 `;
         for (const base of empty) {
-          text += `  if (value === ${base}) throw new TypeError("Cannot read properties of ${base} (reading 'subarray')");
+          text += `  if (value === ${base}) throw new TypeError("Cannot read properties of ${base} (reading '${method}')");
 `;
         }
         text += "  return value;\n}\n";
       }
       const args = ["start", "end"].slice(0, arity);
-      const params = ["value: " + input, ...args.map((arg) => arg + ": number")];
-      text += `function ${name}(${params.join(", ")}): ${views.join(" | ")} {
+      const params = ["value: " + input, ...args.map((arg, i) => arg + ": " + bounds[i].join(" | "))];
+      const result = slice ? input : stringOnly ? method === "charCodeAt" ? "number" : "string" : views.join(" | ");
+      text += `function ${name}(${params.join(", ")}): ${result} {
 `;
-      const call = "return value.subarray(" + args.join(", ") + ");\n";
-      if (views.includes("Buffer") && (views.length > 1 || checked)) text += "  if (Buffer.isBuffer(value)) " + call;
-      if (checked && views.includes("Uint8Array")) text += "  if (value instanceof Uint8Array) " + call;
-      text += checked ? "  throw new TypeError(" + JSON.stringify(label + " is not a function") + ");\n" : "  " + call;
+      const invoke = (receiver) => "." + method + "(" + args.map((arg, i) => {
+        const types2 = bounds[i];
+        if (types2.length === 1 && types2[0] === "number") return arg;
+        if (i === 1 && types2.includes("undefined")) {
+          return types2.length === 1 ? receiver + ".length" : "end === undefined ? " + receiver + ".length : Number(end)";
+        }
+        return "Number(" + arg + ")";
+      }).join(", ") + ")";
+      const call = "return value" + invoke("value") + ";\n";
+      if (spec.text && (slice || stringOnly) && (array || views.length)) text += '  if (typeof value === "string") ' + call;
+      if (!stringOnly) {
+        if (views.includes("Buffer") && (views.length > 1 || checked || array)) text += "  if (Buffer.isBuffer(value)) " + call;
+        if ((checked || array) && views.includes("Uint8Array")) text += "  if (value instanceof Uint8Array) " + call;
+      }
+      if (checked) text += "  throw new TypeError(" + JSON.stringify(label + " is not a function") + ");\n";
+      else if (slice && wrapper) text += `  return new ${classValue(wrapper, classRef)}(value.items${invoke("value.items")});
+`;
+      else text += "  " + call;
       arrayLikeHelpers.set(key, { name, module, present, text: text + "}\n" });
     }
     return arrayLikeHelpers.get(key);
@@ -12960,9 +13010,9 @@ ${fields.map((field) => `  ${field.key}: ${field.type} = undefined;
     const splitArguments = [];
     const mixedReceivers = /* @__PURE__ */ new Set();
     (function visit(node) {
-      const subarray = typescript_default.isCallExpression(node) && types.subarrayCall(node, env.s, classRef);
-      if (subarray) {
-        const { name, present } = subarrayHelper(node, subarray, typed2);
+      const reader = typescript_default.isCallExpression(node) && types.readerCall(node, env.s, classRef);
+      if (reader) {
+        const { name, present } = readerHelper(node, reader, typed2, classRef);
         const receiver = strip2(node.expression).expression;
         edits.push({ pos: node.getStart(source), end: receiver.getStart(source), text: name + "(" + (present ? present + "(" : "") });
         visit(receiver);
@@ -26178,7 +26228,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
         const { value, pure } = plainValue(property2);
         assign(name, { ir: coerce(value, field.type, property2), pure, origin: written2(value) }, property2);
       }
-      noteLiteralOrder(type, node, fields);
+      noteLiteralOrder(type, node, fields, plainName);
       const values = fields.map((field) => {
         const value = current.get(field.name);
         if (mayBeUndefined(field.type)) notePresence(presenceKey(type, field.name), value?.origin ?? MISSING);
@@ -26593,7 +26643,10 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
         return { type: "bool", ir: ir2 };
       }
       if (operator === K16.PlusToken && (left.type === "text" || right.type === "text")) {
-        if ((classOf(left.type) || left.type === "date" || definedOf(left.type) === "date" || nullishOf(left.type) === "date") && !isPure(node.right)) fail2(node.right, "an object added to a string needs a pure right operand");
+        if (classOf(left.type) && !isPure(node.right)) fail2(node.right, "an object added to a string needs a pure right operand");
+        if ((nullishOf(left.type) ?? definedOf(left.type) ?? left.type) === "date" && right.ir.kind !== "textliteral") {
+          return { type: "text", ir: dateOperands(left, right, (a, b) => ({ kind: "textconcat", left: toText(a, node.left), right: toText(b, node.right) })) };
+        }
         return { type: "text", ir: { kind: "textconcat", left: toText(left, node.left), right: toText(right, node.right) } };
       }
       if (left.type === "bigint" || right.type === "bigint") {
@@ -27007,8 +27060,12 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       }
       const owns = ownPropertyTest(node, locals);
       if (owns) return owns;
-      if (typescript_default.isPropertyAccessExpression(target) && !q(target) && typescript_default.isIdentifier(target.expression) && target.expression.text === "Object" && builtin(target.expression) && args.length === 1 && ["keys", "values", "entries"].includes(target.name.text) && recordOf(args[0].type) && !tupleOf(args[0].type)) {
-        return enumerateRecord(node, target.name.text, args[0]);
+      if (typescript_default.isPropertyAccessExpression(target) && !q(target) && typescript_default.isIdentifier(target.expression) && target.expression.text === "Object" && builtin(target.expression) && args.length === 1 && ["keys", "values", "entries", "getOwnPropertySymbols"].includes(target.name.text)) {
+        if (recordOf(args[0].type) && !tupleOf(args[0].type)) return enumerateRecord(node, target.name.text, args[0], locals);
+        if (target.name.text === "getOwnPropertySymbols" && classOf(args[0].type)) {
+          const info = classAtValue(node.arguments[0]);
+          if (info) return classOwnSymbols(info, args[0], locals);
+        }
       }
       if (typescript_default.isPropertyAccessExpression(target) && !q(target) && typescript_default.isIdentifier(target.expression) && target.expression.text === "Object" && builtin(target.expression) && args.length && symbolDictionary(node.arguments[0])) {
         if (target.name.text === "hasOwn" && args.length === 2 && args[1].type === "symbol") {
@@ -27092,11 +27149,15 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     };
     return { type, ir: ir2 };
   }
-  function noteLiteralOrder(type, node, fields) {
+  function noteLiteralOrder(type, node, fields, plainName) {
     const name = recordOf(type);
     if (tupleOf(type)) return;
     const facts = orderFacts(name);
     const keys = [];
+    const uncertain = (key, property2) => {
+      if (symbolNames.has(key)) facts.unknownSymbols ??= property2;
+      else facts.unknownStrings ??= property2;
+    };
     let base;
     node.properties.forEach((property2, index) => {
       if (typescript_default.isSpreadAssignment(property2)) {
@@ -27104,11 +27165,14 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
         if (typescript_default.isConditionalExpression(spread)) {
           for (const branch of [spread.whenTrue, spread.whenFalse].map(stripAssertions)) {
             if (!typescript_default.isObjectLiteralExpression(branch)) continue;
+            const symbols2 = /* @__PURE__ */ new Set();
             for (const inner of branch.properties) {
-              const key2 = inner.name && (typescript_default.isIdentifier(inner.name) || typescript_default.isStringLiteral(inner.name)) && inner.name.text;
+              const key2 = plainName(inner);
+              if (symbolNames.has(key2)) symbols2.add(key2);
               if (key2 && !keys.includes(key2)) keys.push(key2);
-              if (base?.fields.some((field) => field.name === key2)) facts.unknown ??= property2;
+              if (base?.fields.some((field) => field.name === key2)) uncertain(key2, property2);
             }
+            noteChain(name, [...symbols2]);
           }
           return;
         }
@@ -27127,34 +27191,70 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
         if (base.name !== name) facts.includes.add(base.name);
         return;
       }
-      const key = property2.name && (typescript_default.isIdentifier(property2.name) || typescript_default.isStringLiteral(property2.name)) ? property2.name.text : void 0;
-      if (key === void 0) return;
+      const key = plainName(property2);
       const inherited = base?.fields.find((field) => field.name === key);
       if (inherited) {
-        const optional = Boolean(checker.getPropertyOfType(base.type, key)?.flags & typescript_default.SymbolFlags.Optional);
-        if (optional) facts.unknown ??= property2;
+        const optional = Boolean(recordProperty(base.type, key)?.flags & typescript_default.SymbolFlags.Optional);
+        if (optional) uncertain(key, property2);
         return;
       }
       if (!keys.includes(key)) keys.push(key);
     });
-    if (base && keys.length) {
-      for (const field of base.fields) noteChain(name, [field.name, keys[0]]);
+    for (const symbols2 of [false, true]) {
+      const group = keys.filter((key) => symbolNames.has(key) === symbols2);
+      if (base && group.length) {
+        for (const field of base.fields) {
+          if (symbolNames.has(field.name) === symbols2) noteChain(name, [field.name, group[0]]);
+        }
+      }
+      noteChain(name, group);
     }
-    noteChain(name, keys);
   }
   function fixedKeysArgument(node) {
     let parent = node.parent;
     while (typescript_default.isParenthesizedExpression(parent)) parent = parent.parent;
     const target = typescript_default.isCallExpression(parent) && parent.expression;
-    return target && typescript_default.isPropertyAccessExpression(target) && target.name.text === "keys" && typescript_default.isIdentifier(target.expression) && target.expression.text === "Object" && builtin(target.expression) && node.properties.some((p) => p.name && typescript_default.isComputedPropertyName(p.name) && symbolField(p.name.expression));
+    return target && typescript_default.isPropertyAccessExpression(target) && ["keys", "getOwnPropertySymbols"].includes(target.name.text) && typescript_default.isIdentifier(target.expression) && target.expression.text === "Object" && builtin(target.expression) && node.properties.some((p) => p.name && typescript_default.isComputedPropertyName(p.name) && symbolField(p.name.expression));
   }
-  function enumerateRecord(node, method, input) {
+  function classOwnSymbols(info, input, locals) {
+    const type = arrayOf("symbol");
+    const name = "__tsr_symbols" + chainCount++;
+    const keys = (current) => current.fields.flatMap((field) => {
+      const key = field.key === "@@toStringTag" ? internSymbolField(Symbol.toStringTag) : field.key;
+      if (!symbolNames.has(key)) return [];
+      const options = optionsAt(field.decl);
+      if (!field.initializer && !(options.useDefineForClassFields ?? options.target >= typescript_default.ScriptTarget.ES2022)) {
+        fail2(field.decl, "enumerating an uninitialized symbol field requires define semantics for class fields");
+      }
+      return [recordKeyIr(key, locals)];
+    });
+    const cache2 = /* @__PURE__ */ new Map();
+    const all = (current) => {
+      if (!current) return [];
+      if (!cache2.has(current)) cache2.set(current, [...all(current.base), ...keys(current)]);
+      return cache2.get(current);
+    };
+    let then = { kind: "arrayliteral", type, items: all(info) };
+    for (const child of classList.filter((other) => other !== info && extendsClass(other, info)).sort((a, b) => a.depth - b.depth)) {
+      if (all(child).length === all(child.base).length) continue;
+      then = {
+        kind: "conditional",
+        test: { kind: "instanceof", value: { kind: "variable", name }, class: child.name },
+        yes: { kind: "arrayliteral", type, items: all(child) },
+        no: then
+      };
+    }
+    return { type, ir: { kind: "bind", name, value: input.ir, then } };
+  }
+  function enumerateRecord(node, method, input, locals) {
     const operation = "Object." + method;
-    const fields = recordFields(input.type).filter((field) => !symbolNames.has(field.name));
+    const symbols2 = method === "getOwnPropertySymbols";
+    const keysOnly = symbols2 || method === "keys";
+    const fields = recordFields(input.type).filter((field) => symbolNames.has(field.name) === symbols2);
     const source2 = checker.getNonNullableType(typeAt(node.arguments[0]));
-    const optional = (field) => Boolean(checker.getPropertyOfType(source2, field.name)?.flags & typescript_default.SymbolFlags.Optional);
+    const optional = (field) => Boolean(recordProperty(source2, field.name)?.flags & typescript_default.SymbolFlags.Optional);
     const sparse = fields.some(optional);
-    let type = method === "keys" ? arrayOf("text") : valueType(checker.getTypeAtLocation(node));
+    let type = keysOnly ? arrayOf(symbols2 ? "symbol" : "text") : valueType(checker.getTypeAtLocation(node));
     if (!elementOf(type)) {
       const types = [...new Set(fields.map((field) => field.type))];
       const fieldType = types.length > 1 ? unionType(types) : types[0] ?? "text";
@@ -27167,17 +27267,17 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     const element = elementOf(type ?? "");
     const pair = tupleOf(element);
     const value = method === "values" ? element : pair?.[0].type === "text" ? pair[1]?.type : elementOf(element ?? "") === "text" ? "text" : void 0;
-    if (!element || method !== "keys" && (!value || fields.some((field) => isCollection(field.type)))) {
+    if (!element || !keysOnly && (!value || fields.some((field) => isCollection(field.type)))) {
       fail2(node, operation + " needs record fields with a supported non-collection element type");
     }
     const name = "__tsr_enumerate" + chainCount++;
     const shared = sharedRecords.get(recordOf(input.type));
     const ordered = fields.map((field) => {
-      const key = { kind: "textliteral", units: Array.from(field.name, (char) => char.charCodeAt(0)) };
+      const key = recordKeyIr(field.name, locals);
       const object = { kind: "variable", name };
       const read = shared ? { kind: "load", target: { kind: "field", object, field: shared.members.get(field.name).ir } } : recordRead(field, object);
-      const itemValue = method !== "keys" && coerce({ type: field.type, ir: read }, value, node);
-      const item = method === "keys" ? key : method === "values" ? itemValue : pair ? { kind: "recordliteral", type: element, fields: [key, itemValue] } : { kind: "arrayliteral", type: element, items: [key, itemValue] };
+      const itemValue = !keysOnly && coerce({ type: field.type, ir: read }, value, node);
+      const item = keysOnly ? key : method === "values" ? itemValue : pair ? { kind: "recordliteral", type: element, fields: [key, itemValue] } : { kind: "arrayliteral", type: element, items: [key, itemValue] };
       if (!sparse) return { field: field.name, item };
       const part = { kind: "arrayliteral", type, items: [item] };
       const test = optional(field) && ownField(input.type, field, object);
@@ -27213,6 +27313,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
         if (interopRecords.has(name)) unknown ??= entry.node;
         const facts = recordOrders.get(name);
         if (!facts) return;
+        unknown ??= operation === "Object.getOwnPropertySymbols" ? facts.unknownSymbols : facts.unknownStrings;
         unknown ??= facts.unknown;
         for (const [from, to] of facts.edges) {
           if (!edges.has(from)) edges.set(from, /* @__PURE__ */ new Set());
@@ -30162,6 +30263,19 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     });
     return { zone, parts };
   }
+  function dateOperands(left, right, convert2) {
+    const a = "__tsr_dateLeft" + chainCount++;
+    const b = "__tsr_dateRight" + chainCount++;
+    return { kind: "bind", name: a, value: left.ir, then: {
+      kind: "bind",
+      name: b,
+      value: right.ir,
+      then: convert2(
+        { type: left.type, ir: { kind: "variable", name: a } },
+        { type: right.type, ir: { kind: "variable", name: b } }
+      )
+    } };
+  }
   function dateExpression(node, locals) {
     const dateCall = (op, args) => ({ kind: "datecall", op, args });
     const numbers = (args, what) => args.map((arg) => {
@@ -30240,18 +30354,20 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       K16.GreaterThanToken,
       K16.GreaterThanEqualsToken
     ].includes(node.operatorToken.kind) && [node.left, node.right].some((side) => valueType(typeAt(side)) === "date")) {
-      const right = stripParens3(node.right);
-      if (!isPure(right) && !(typescript_default.isNewExpression(right) && isDateGlobal(right.expression) && (right.arguments ?? []).every(isPure))) {
-        fail2(node.right, "comparing a Date needs a right operand without side effects");
-      }
-      const time = (side) => {
-        const value = expression(side, locals);
-        if (value.type === "date") return { type: "f64", ir: dateCall("gettime", [value.ir]) };
+      const time = (value, side) => {
+        if (value.type === "date") return dateCall("gettime", [value.ir]);
         if (value.type !== "f64") fail2(side, "a Date compares with a Date or a number");
-        return value;
+        return value.ir;
       };
-      const left = time(node.left);
-      return { type: "bool", ir: { kind: "binary", op: node.operatorToken.getText(), left: left.ir, right: time(node.right).ir } };
+      const compare2 = (a, b) => ({
+        kind: "binary",
+        op: node.operatorToken.getText(),
+        left: time(a, node.left),
+        right: time(b, node.right)
+      });
+      const left = expression(node.left, locals);
+      const right = expression(node.right, locals);
+      return { type: "bool", ir: left.type === "date" ? dateOperands(left, right, compare2) : compare2(left, right) };
     }
     return void 0;
   }
@@ -30484,11 +30600,19 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     if (name === "join" && node.arguments.length <= 1) {
       const items = expression(target.expression, locals);
       if (["text", "f64", "bool", "date", "optionaltext", "nullish<text>"].some((element) => items.type === arrayOf(element))) {
-        if (items.type === arrayOf("date") && node.arguments.length && !isPure(node.arguments[0])) {
-          fail2(node.arguments[0], "joining Dates needs a separator without side effects");
-        }
         const separator = node.arguments.length ? expression(node.arguments[0], locals) : { type: "text", ir: { kind: "textliteral", units: [44] } };
         if (separator.type !== "text") fail2(node, "join separator must be a string");
+        if (items.type === arrayOf("date") && separator.ir.kind !== "textliteral" && items.ir.kind !== "load") {
+          const join6 = (a, b) => ({ kind: "arrayjoin", input: a.ir, separator: b.ir });
+          if (items.ir.kind !== "variable") return { type: "text", ir: dateOperands(items, separator, join6) };
+          const name2 = "__tsr_separator" + chainCount++;
+          return { type: "text", ir: {
+            kind: "bind",
+            name: name2,
+            value: separator.ir,
+            then: join6(items, { ir: { kind: "variable", name: name2 } })
+          } };
+        }
         return { type: "text", ir: { kind: "arrayjoin", input: items.ir, separator: separator.ir } };
       }
     }
@@ -30736,7 +30860,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
         right: { kind: "textliteral", units: Array.from(empty, (char) => char.charCodeAt(0)) }
       };
     }
-    if (nullishOf(value.type) && (["text", "f64", "bool"].includes(nullishOf(value.type)) || unionOf(nullishOf(value.type))?.every((t) => ["text", "f64", "bool"].includes(t)))) {
+    if (nullishOf(value.type) && (["text", "f64", "bool", "date"].includes(nullishOf(value.type)) || unionOf(nullishOf(value.type))?.every((t) => ["text", "f64", "bool"].includes(t)))) {
       const name = "__tsr_chain" + chainCount++;
       const then = toText({ type: optionalOf(nullishOf(value.type)), ir: { kind: "variable", name } }, node, "null");
       const right = { kind: "textliteral", units: Array.from("undefined", (char) => char.charCodeAt(0)) };
@@ -31054,7 +31178,12 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     if (known || host.typeofPath([name])) return known;
     return chain.slice(1).every((link) => link.questionDotToken) ? "undefined" : void 0;
   }
-  function unionTypeof(value, union2, subject, result) {
+  function unionTypeof(value, union2, subject, emit) {
+    const outcomes = /* @__PURE__ */ new Map();
+    const result = (tag) => {
+      if (!outcomes.has(tag)) outcomes.set(tag, emit(tag));
+      return outcomes.get(tag);
+    };
     const kind = (type) => type === "f64" ? "number" : type === "bool" ? "boolean" : type === "text" ? "string" : "object";
     const name = "__tsr_typeof" + chainCount++;
     const input = value.ir.kind === "variable" ? value.ir : { kind: "variable", name };

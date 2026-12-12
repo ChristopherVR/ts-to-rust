@@ -270,12 +270,12 @@ pub mod __tsr_agen {
     impl<T: Clone + Send + 'static> AsyncGen<T> {
         /// `for await` over an array of values.
         pub fn from_values(items: Vec<T>) -> Self {
-            Self::from_sync(Gen::from_vec(items), false, Promise::resolved)
+            Self::from_sync(Gen::from_vec(items), Promise::resolved)
         }
 
         /// `for await` over an array of promises.
         pub fn from_promises(items: Vec<Promise<T>>) -> Self {
-            Self::from_sync(Gen::from_vec(items), false, Promise::adopt)
+            Self::from_sync(Gen::from_vec(items), Promise::adopt)
         }
     }
 
@@ -287,37 +287,27 @@ pub mod __tsr_agen {
     {
         /// `yield*` over an array of values, in a generator returning `R` and sent `N`.
         pub fn from_values_in(items: Vec<T>) -> Self {
-            Self::from_sync(Gen::from_items(items), false, Promise::resolved)
+            Self::from_sync(Gen::from_items(items), Promise::resolved)
         }
 
         /// `yield*` over an array of promises, in a generator returning `R` and sent `N`.
         pub fn from_promises_in(items: Vec<Promise<T>>) -> Self {
-            Self::from_sync(Gen::from_items(items), false, Promise::adopt)
+            Self::from_sync(Gen::from_items(items), Promise::adopt)
         }
 
         /// `for await` or `yield*` over a sync iterator of values.
         pub fn from_iterator(iterator: Gen<T, R, N>) -> Self {
-            Self::from_sync(iterator, true, Promise::resolved)
+            Self::from_sync(iterator, Promise::resolved)
         }
 
         /// `for await` or `yield*` over a sync iterator of promises.
         pub fn from_promise_iterator(iterator: Gen<Promise<T>, R, N>) -> Self {
-            Self::from_sync(iterator, true, Promise::adopt)
+            Self::from_sync(iterator, Promise::adopt)
         }
 
-        /// An async-from-sync iterator over `iterator` (which has `return()` and `throw()`
-        /// methods when `closable`: a generator; an array iterator has neither), whose values
-        /// `wrap` resolves to promises (PromiseResolve).
-        fn from_sync<P: Send + 'static>(
-            iterator: Gen<P, R, N>,
-            closable: bool,
-            wrap: fn(P) -> Promise<T>,
-        ) -> Self {
-            Self(Arc::new(FromSync {
-                iterator,
-                closable,
-                wrap,
-            }))
+        /// An async-from-sync iterator whose values `wrap` resolves to promises.
+        fn from_sync<P: Send + 'static>(iterator: Gen<P, R, N>, wrap: fn(P) -> Promise<T>) -> Self {
+            Self(Arc::new(FromSync { iterator, wrap }))
         }
     }
 
@@ -573,9 +563,6 @@ pub mod __tsr_agen {
     /// An async-from-sync iterator (CreateAsyncFromSyncIterator).
     struct FromSync<P, T, R, N> {
         iterator: Gen<P, R, N>,
-        /// The sync iterator has `return()` and `throw()` methods (a generator; an array
-        /// iterator has neither).
-        closable: bool,
         wrap: fn(P) -> Promise<T>,
     }
 
@@ -600,11 +587,10 @@ pub mod __tsr_agen {
                 Step::Yield(value) => value,
             };
             let iterator = self.iterator.clone();
-            let closable = self.closable;
             (self.wrap)(value).subscribe(Box::new(move |outcome| match outcome {
                 Ok(value) => settle(Ok(Step::Yield(value))),
                 Err(error) => {
-                    if close && closable {
+                    if close && iterator.has_return() {
                         // IteratorClose with a throw completion: its own failure is ignored.
                         let _ = iterator.finish();
                     }
@@ -622,14 +608,15 @@ pub mod __tsr_agen {
         N: Default + Send + 'static,
     {
         fn forwarded_return(&self) -> bool {
-            !self.closable || self.iterator.forwarded_return()
+            self.iterator.forwarded_return()
         }
 
         fn resume(&self, how: Resume<N, R>, settle: Settle<T, R>) -> Result<(), Error> {
             let (step, close) = match how {
                 Resume::Next(sent) => (self.iterator.step(sent), true),
-                // An array iterator has no `return()`: the result is done at once.
-                Resume::Return(value) if !self.closable => {
+                // Without return(), the wrapper resolves immediately. Only a
+                // real method result goes through the continuation job.
+                Resume::Return(value) if !self.iterator.has_return() => {
                     settle(Ok(Step::Done(value)));
                     return Ok(());
                 }

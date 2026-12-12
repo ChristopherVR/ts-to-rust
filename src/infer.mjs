@@ -1792,7 +1792,7 @@ export function inferTypes(model, { seeds, imported, recordClasses = new Map(), 
   const uncheckedElements = new Set();
   // Typed array element accesses: the typed array kinds of their receiver.
   const typedElements = new Map();
-  const subarrayCalls = new Map();
+  const readerCalls = new Map();
   const isUnchecked = (node, context) => {
     node = strip(node);
     return ts.isElementAccessExpression(node) && uncheckedElements.has(nodeId(node) + sfx(node, context));
@@ -4155,7 +4155,10 @@ export function inferTypes(model, { seeds, imported, recordClasses = new Map(), 
     }
     const buffer = bufferMethod(callee);
     if (buffer) {
-      node.arguments.forEach(argument => collectionUse(argument, typeOf(argument, context), context));
+      for (const argument of node.arguments) {
+        const facts = typeOf(argument, context);
+        if (buffer !== 'isBuffer' || !facts.includes('lib:Buffer')) collectionUse(argument, facts, context);
+      }
       return [BUFFER_RESULTS.get(buffer)];
     }
     const promise = promiseCall(node, callee, context);
@@ -4328,21 +4331,27 @@ export function inferTypes(model, { seeds, imported, recordClasses = new Map(), 
       const receiver = typeOf(callee.expression, context);
       noteReceiver(callee, receiver);
       const key = callee.name.text;
-      // A shared reader field can also hold ordinary arrays and strings.
-      // Only a byte view can return from subarray on this union. Preserve
-      // the other alternatives for the runtime method checks.
-      if (key === 'subarray' && !node.questionDotToken && !callee.questionDotToken
-          && node.arguments.length <= 2 && !node.arguments.some(ts.isSpreadElement)
-          && receiver.some(fact => fact === 'lib:Uint8Array' || fact === 'lib:Buffer')
+      // A reader can store several kinds of input in the same field. Only
+      // the receivers that implement a method contribute to its result.
+      const stringMethod = key === 'charCodeAt' || key === 'substring';
+      const window = key === 'slice' || key === 'subarray';
+      const byteView = fact => fact === 'lib:Uint8Array' || fact === 'lib:Buffer';
+      if ((window || stringMethod) && !node.questionDotToken && !callee.questionDotToken
+          && node.arguments.length <= (key === 'charCodeAt' ? 1 : 2) && !node.arguments.some(ts.isSpreadElement)
           && new Set(receiver).size > 1
-          && receiver.every(fact => fact === 'lib:Uint8Array' || fact === 'lib:Buffer'
-            || fact.startsWith('array:') || textFact(fact) || isEmpty(fact))) {
+          && receiver.every(fact => byteView(fact) || fact.startsWith('array:') || textFact(fact) || isEmpty(fact))
+          && (stringMethod ? receiver.some(textFact) : key === 'slice' ? receiver.some(f => !isEmpty(f)) : receiver.some(byteView))) {
         const id = nodeId(node) + sfx(node, context);
-        const input = slot('subarray-input:' + id, 'subarray receiver');
+        const input = slot('reader-input:' + id, 'reader receiver');
         add(input, receiver.filter(fact => !isEmpty(fact)));
-        subarrayCalls.set(id, { input, receiver });
-        for (const arg of node.arguments) typeOf(arg, context);
-        return receiver.filter(fact => fact.startsWith('lib:'));
+        const bounds = node.arguments.map(arg => typeOf(arg, context));
+        readerCalls.set(id, { input, receiver, key, bounds });
+        if (stringMethod) return [key === 'charCodeAt' ? 'number' : 'string'];
+        if (key === 'subarray') return receiver.filter(byteView);
+        // slice creates a fresh ordinary array, distinct from its source.
+        const result = receiver.filter(fact => !isEmpty(fact));
+        if (arrayElement(result) !== undefined) sharing.allocations.set(id, { node, facts: result });
+        return result;
       }
       if (['then', 'catch', 'finally'].includes(key) && receiver.length && receiver.every(f => f.startsWith('promise:'))) {
         const id = fulfillmentSlot(node, context);
@@ -5005,7 +5014,7 @@ export function inferTypes(model, { seeds, imported, recordClasses = new Map(), 
     emptyAnds.clear();
     uncheckedElements.clear();
     typedElements.clear();
-    subarrayCalls.clear();
+    readerCalls.clear();
     listArguments.clear();
     numberOperands.clear();
     assertedArguments.clear();
@@ -6128,12 +6137,17 @@ export function inferTypes(model, { seeds, imported, recordClasses = new Map(), 
     copyLoop,
     isUncheckedElement: (node, s = '') => uncheckedElements.has(nodeId(node) + s),
     // The one typed array kind an element access reads (`Uint16Array`), or undefined.
-    subarrayCall(node, s, classRef) {
-      const call = subarrayCalls.get(nodeId(node) + s);
+    readerCall(node, s, classRef) {
+      const call = readerCalls.get(nodeId(node) + s);
       if (!call) return;
-      const { input, receiver } = call;
-      return { input: resultFor(input, classRef), views: [...new Set(librariesOf(receiver))],
-        empty: [...new Set(receiver.filter(isEmpty))], checked: receiver.some(f => textFact(f) || f.startsWith('array:')) };
+      const { input, receiver, key } = call;
+      const bounds = call.bounds.map(facts => {
+        if (!facts.length || !facts.every(f => isEmpty(f) || PRIMITIVES.includes(f))) return ['number'];
+        return [...new Set(facts.map(f => textFact(f) ? 'string' : f === 'false' ? 'boolean' : f))].sort();
+      });
+      return { key, bounds, input: resultFor(input, classRef), views: [...new Set(librariesOf(receiver))],
+        empty: [...new Set(receiver.filter(isEmpty))], text: receiver.some(textFact),
+        array: receiver.some(f => f.startsWith('array:')), wrapper: wrappers.get(sharedKindOf(receiver)) };
     },
     typedElementKind: (node, s = '') => {
       const kinds = typedElements.get(nodeId(node) + s);
@@ -6335,17 +6349,23 @@ export function inferTypes(model, { seeds, imported, recordClasses = new Map(), 
       const facts = sharing.uses.get(nodeId(strip(node.expression)) + s);
       if (!facts) return;
       const wrapper = wrappers.get(sharedKindOf(facts));
-      if (!wrapper?.array) return;
+      const array = facts.find(fact => fact.startsWith('array:'));
+      if (!array) return;
+      const kind = canonicalFact(array);
       const indexed = ts.isElementAccessExpression(node);
       const views = [...new Set(librariesOf(facts))].sort();
       const text = facts.some(textFact);
       const empty = facts.filter(isEmpty).sort();
       if (!views.length && !text) return;
-      if (!facts.every(fact => canonicalFact(fact) === wrapper.kind || textFact(fact) || isEmpty(fact)
+      if (!facts.every(fact => canonicalFact(fact) === kind || textFact(fact) || isEmpty(fact)
           || fact.startsWith('lib:') && INDEXED_LIBRARIES.has(fact.slice(4)))) return;
-      const elements = indexed ? read(Number(wrapper.kind.slice(6))) : [];
+      const element = Number(kind.slice(6));
+      const elements = indexed ? read(element) : [];
       if (!elements.every(fact => fact === 'number' || textFact(fact) || fact === 'undefined')) return;
-      return { array: classRef(wrapper), views, text, indexed, empty, strings: text || elements.some(textFact) };
+      const item = wrapper ? undefined : resultFor(element, classRef);
+      if (item?.error) return;
+      return { array: wrapper ? classRef(wrapper) : 'Array<' + item.text + '>', shared: !!wrapper,
+        views, text, indexed, empty, strings: text || elements.some(textFact) };
     },
     // Whether an `Object.create(proto)` call's argument may be `undefined` (a TypeError).
     createsFromUndefined: (node, s = '') => createsFromUndefined.has(nodeId(node) + s),

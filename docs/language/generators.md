@@ -61,6 +61,7 @@ For `IterableIterator<T, TReturn, TNext>`, `next()` can take one optional or def
 - `map.keys().next()`, `map.values().next()` and `set.values().next()` read the first entry (the eviction idiom `cache.delete(cache.keys().next().value!)`).
 - `array.values()`, `array.keys()`, `map.keys()`, `map.values()` and `set.values()` as iterator objects (`const it = map.keys()`), and `entries()` of arrays, Maps and Sets (`[index, element]`, `[key, value]` and `[value, value]` tuples), iterate a copy of the values taken when they are made, exact only while nothing can change the collection (JavaScript's iterators see changes made while they are alive): the collection must be a local the function never changes, or module data.
 - `for (const [index, item] of array.entries())`, `for (const index of array.keys())` and `for (const item of array.values())` iterate arrays with their indices.
+- A collection iterator has no `return()` method. If a `for...of` or `for await` loop breaks, using that same iterator again starts at the next element. A `for await` loop that encounters a rejected promise also leaves later elements available.
 
 ## Parameters
 

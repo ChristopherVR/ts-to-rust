@@ -1748,45 +1748,65 @@ ${fields.map(field => `  ${field.key}: ${field.type} = undefined;\n`).join('')}}
         const test = view === 'Buffer' ? 'Buffer.isBuffer(value)' : 'value instanceof ' + view;
         code += `  if (${test}) return value${read};\n`;
       }
-      arrayLikeHelpers.set(key, { module, name, text: code + `  return value.items${read};\n}\n` });
+      arrayLikeHelpers.set(key, { module, name, text: code + `  return value${spec.shared ? '.items' : ''}${read};\n}\n` });
     }
     return arrayLikeHelpers.get(key).name;
   }
-  // A nullish receiver throws before the bounds are evaluated. A present
-  // receiver with no subarray method throws after evaluating both bounds.
-  function subarrayHelper(node, spec, typed) {
-    const module = [...model.modules.values()].find(candidate => candidate.source === node.getSourceFile());
-    const { views, empty, checked } = spec;
-    const input = typed(spec.input, node, 'subarray receiver');
+  // Property lookup on a nullish receiver fails before argument evaluation.
+  // Calling an absent method on a present receiver fails afterwards.
+  function readerHelper(node, spec, typed, classRef) {
+    const module = moduleOf(node);
+    const { key: method, views, empty, array, wrapper, bounds } = spec;
+    const input = typed(spec.input, node, method + ' receiver');
     const arity = node.arguments.length;
     const label = strip(node.expression).getText();
-    const key = JSON.stringify([module.file, 'subarray', input, views, empty, arity, label]);
+    const key = JSON.stringify([module.file, method, input, empty, bounds, label]);
     if (!arrayLikeHelpers.has(key)) {
+      const slice = method === 'slice';
+      const stringOnly = method === 'charCodeAt' || method === 'substring';
+      const checked = !slice && (stringOnly ? array || views.length : array || spec.text);
       const globals = [...views, ...(checked || empty.length ? ['TypeError'] : [])];
+      if (bounds.some(types => types.some(t => t !== 'number'))) globals.push('Number');
       for (const global of globals) {
         const symbol = checker.resolveName(global, module.source, ts.SymbolFlags.Value, false);
         if (symbol?.valueDeclaration?.getSourceFile() === module.source) {
-          jsFail(node, global + ' is shadowed where a mixed subarray call needs the built-in');
+          jsFail(node, global + ' is shadowed where a mixed ' + method + ' call needs the built-in');
         }
       }
-      let name = 'tsrSubarray' + arrayLikeHelpers.size;
+      let name = 'tsrReader' + arrayLikeHelpers.size;
       while (module.source.identifiers.has(name) || module.source.identifiers.has(name + 'Receiver')) name += '_';
       const present = empty.length ? name + 'Receiver' : undefined;
       let text = '';
       if (present) {
         text += `function ${present}(value: ${[input, ...empty].join(' | ')}): ${input} {\n`;
         for (const base of empty) {
-          text += `  if (value === ${base}) throw new TypeError("Cannot read properties of ${base} (reading 'subarray')");\n`;
+          text += `  if (value === ${base}) throw new TypeError("Cannot read properties of ${base} (reading '${method}')");\n`;
         }
         text += '  return value;\n}\n';
       }
       const args = ['start', 'end'].slice(0, arity);
-      const params = ['value: ' + input, ...args.map(arg => arg + ': number')];
-      text += `function ${name}(${params.join(', ')}): ${views.join(' | ')} {\n`;
-      const call = 'return value.subarray(' + args.join(', ') + ');\n';
-      if (views.includes('Buffer') && (views.length > 1 || checked)) text += '  if (Buffer.isBuffer(value)) ' + call;
-      if (checked && views.includes('Uint8Array')) text += '  if (value instanceof Uint8Array) ' + call;
-      text += checked ? '  throw new TypeError(' + JSON.stringify(label + ' is not a function') + ');\n' : '  ' + call;
+      const params = ['value: ' + input, ...args.map((arg, i) => arg + ': ' + bounds[i].join(' | '))];
+      const result = slice ? input : stringOnly ? method === 'charCodeAt' ? 'number' : 'string' : views.join(' | ');
+      text += `function ${name}(${params.join(', ')}): ${result} {\n`;
+      // Keep the arguments as values until after lookup. An undefined
+      // end means the full length, while null converts to zero.
+      const invoke = receiver => '.' + method + '(' + args.map((arg, i) => {
+        const types = bounds[i];
+        if (types.length === 1 && types[0] === 'number') return arg;
+        if (i === 1 && types.includes('undefined')) {
+          return types.length === 1 ? receiver + '.length' : 'end === undefined ? ' + receiver + '.length : Number(end)';
+        }
+        return 'Number(' + arg + ')';
+      }).join(', ') + ')';
+      const call = 'return value' + invoke('value') + ';\n';
+      if (spec.text && (slice || stringOnly) && (array || views.length)) text += '  if (typeof value === "string") ' + call;
+      if (!stringOnly) {
+        if (views.includes('Buffer') && (views.length > 1 || checked || array)) text += '  if (Buffer.isBuffer(value)) ' + call;
+        if ((checked || array) && views.includes('Uint8Array')) text += '  if (value instanceof Uint8Array) ' + call;
+      }
+      if (checked) text += '  throw new TypeError(' + JSON.stringify(label + ' is not a function') + ');\n';
+      else if (slice && wrapper) text += `  return new ${classValue(wrapper, classRef)}(value.items${invoke('value.items')});\n`;
+      else text += '  ' + call;
       arrayLikeHelpers.set(key, { name, module, present, text: text + '}\n' });
     }
     return arrayLikeHelpers.get(key);
@@ -1992,9 +2012,9 @@ ${fields.map(field => `  ${field.key}: ${field.type} = undefined;\n`).join('')}}
     const splitArguments = [];
     const mixedReceivers = new Set();
     (function visit(node) {
-      const subarray = ts.isCallExpression(node) && types.subarrayCall(node, env.s, classRef);
-      if (subarray) {
-        const { name, present } = subarrayHelper(node, subarray, typed);
+      const reader = ts.isCallExpression(node) && types.readerCall(node, env.s, classRef);
+      if (reader) {
+        const { name, present } = readerHelper(node, reader, typed, classRef);
         const receiver = strip(node.expression).expression;
         edits.push({ pos: node.getStart(source), end: receiver.getStart(source), text: name + '(' + (present ? present + '(' : '') });
         visit(receiver);

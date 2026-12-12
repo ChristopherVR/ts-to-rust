@@ -243,6 +243,20 @@ pub mod __tsr_gen {
             })))
         }
 
+        // A running generator holds its lock. Only generators have a running
+        // state, so a busy lock means there are no custom methods.
+        fn methods(&self) -> Option<Methods<T, R, N>> {
+            match self.0.try_lock() {
+                Ok(inner) => inner.methods.clone(),
+                Err(TryLockError::Poisoned(poisoned)) => poisoned.into_inner().methods.clone(),
+                Err(TryLockError::WouldBlock) => None,
+            }
+        }
+
+        pub fn has_return(&self) -> bool {
+            self.methods().is_none_or(|(_, ret, _)| ret.is_some())
+        }
+
         pub fn forwarded_return(&self) -> bool {
             let inner = lock(&self.0);
             match &inner.methods {
@@ -293,6 +307,20 @@ pub mod __tsr_gen {
         /// This generator as an iterator returning and sent nothing (where an `Iterable<T>`
         /// is expected): an adapter forwarding `next()`, `return()` and `throw()` to it.
         pub fn erased(&self) -> Gen<T> {
+            // An iterator literal need not be exhausted by a done result.
+            // Preserve absent methods as well, including across for-await.
+            if let Some((next, ret, throw)) = self.methods() {
+                let erase = |step: Step<T, R>| Step::from_option(step.into_option());
+                return Gen::from_methods(
+                    Arc::new(move |()| next(N::default()).map(erase)),
+                    ret.map(|f| -> Method<(), T, ()> {
+                        Arc::new(move |()| f(R::default()).map(erase))
+                    }),
+                    throw.map(|f| -> Method<Error, T, ()> {
+                        Arc::new(move |error| f(error).map(erase))
+                    }),
+                );
+            }
             let inner = self.clone();
             Gen::new(move |co| async move {
                 let mut step = inner.next()?;
@@ -314,13 +342,7 @@ pub mod __tsr_gen {
         }
 
         fn resume(&self, how: Resume<N, R>) -> Result<Step<T, R>, Error> {
-            // (A generator that is running holds its lock: it has no methods.)
-            let methods = match self.0.try_lock() {
-                Ok(inner) => inner.methods.clone(),
-                Err(TryLockError::Poisoned(poisoned)) => poisoned.into_inner().methods.clone(),
-                Err(TryLockError::WouldBlock) => None,
-            };
-            if let Some((next, ret, throw)) = methods {
+            if let Some((next, ret, throw)) = self.methods() {
                 return match (how, ret) {
                     (Resume::Next(sent), _) => next(sent),
                     (Resume::Return(value), Some(ret)) => ret(value),
@@ -385,27 +407,18 @@ pub mod __tsr_gen {
         /// An array iterator's values as an iterator typed to return `R` and be sent `N`
         /// (which it ignores; an async-from-sync iterator over an array in `yield*`).
         pub fn from_items(items: Vec<T>) -> Self {
-            Self::new(|co| async move {
-                for item in items {
-                    match co.suspend(item).await {
-                        Resume::Next(_) => {}
-                        Resume::Return(value) => {
-                            co.forward_return();
-                            return Ok(value);
-                        }
-                        // An array iterator has no `throw()` (`yield*` over one fails so).
-                        Resume::Throw(_) => {
-                            return Err(Error::new(
-                                "TypeError",
-                                "The iterator does not provide a 'throw' method."
-                                    .encode_utf16()
-                                    .collect(),
-                            ));
-                        }
-                    }
-                }
-                Ok(R::default())
-            })
+            // Collection iterators have neither return nor throw. Leaving a
+            // loop early must leave their remaining elements available.
+            let iter = Mutex::new(items.into_iter());
+            Self::from_methods(
+                Arc::new(move |_| {
+                    Ok(lock(&iter)
+                        .next()
+                        .map_or_else(|| Step::Done(R::default()), Step::Yield))
+                }),
+                None,
+                None,
+            )
         }
     }
 

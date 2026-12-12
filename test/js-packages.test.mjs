@@ -3192,12 +3192,12 @@ test('load-time package feature flags select ordinary and typed output arrays', 
   `, ['--compile-package', 'encoder']);
 });
 
-test('package tag guards reject stale flags, changed inputs and ambiguous labels', t => {
+function* staleTags(read) {
   for (const [update, fallback, label] of [
     ['text = true;', 'bytes'], ['input = new Uint8Array(2);', 'bytes'], ['', 'text'],
     ['input = new Uint8Array(2);', 'bytes', true], ['text = "text";', 'bytes', true],
   ]) {
-    const { write, compile } = workspace(t, [{ tags: {
+    yield [{ tags: {
       'package.json': JSON.stringify({ name: 'tags', main: 'index.js', types: 'index.d.ts' }),
       'index.d.ts': 'export function first(input: string | Uint8Array): number;',
       'index.js': `
@@ -3208,17 +3208,35 @@ test('package tag guards reject stale flags, changed inputs and ambiguous labels
         function first(input) {
           var text = kind(input)${label ? '' : " === 'text'"};
           ${update}
-          if (text${label ? " === 'text'" : ''}) return input.charCodeAt(0);
+          if (text${label ? " === 'text'" : ''}) return ${read};
           return 0;
         }
         exports.first = first;
       `,
-    } }]);
+    } }];
+  }
+}
+
+test('package tag guards dispatch stale flags, changed inputs and ambiguous labels at runtime', async t => {
+  for (const packages of staleTags('input.charCodeAt(0)')) {
+    await matchesNode(t, packages, `import { first } from 'tags';
+      function read(input: string | Uint8Array): string {
+        try { return String(first(input)); }
+        catch (e) { return e instanceof Error ? e.name + ':' + e.message : "unknown"; }
+      }
+      export function main(): string { return read('abc') + "|" + read(new Uint8Array(4)); }
+    `, ['--compile-package', 'tags']);
+  }
+});
+
+test('stale or ambiguous tag guards cannot narrow unsupported methods', t => {
+  for (const packages of staleTags('input.codePointAt(0) || 0')) {
+    const { write, compile } = workspace(t, packages);
     write('entry.ts', `import { first } from 'tags';
       export function main(): number { return first('abc') + first(new Uint8Array(4)); }`);
     const result = compile('--compile-package', 'tags');
     assert.notEqual(result.status, 0);
-    assert.match(result.stderr, /Property 'charCodeAt' does not exist/u);
+    assert.match(result.stderr, /Property 'codePointAt' does not exist/u);
   }
 });
 
@@ -3351,6 +3369,70 @@ test('mixed shared reads evaluate the index before a nullish receiver throws', a
     import { run } from 'lookup';
     export function main(): string { return run(); }
   `, ['--compile-package', 'lookup']);
+});
+
+test('mixed readers dispatch string methods and preserve failures before or after argument effects', async t => {
+  await matchesNode(t, [{ readers: {
+    'package.json': JSON.stringify({ name: 'readers', main: 'index.js', types: 'index.d.ts' }),
+    'index.d.ts': 'export function run(): string;',
+    'index.js': `
+      function Reader(data) { this.data = data; this.calls = 0; }
+      Reader.prototype.bound = function(n) { this.calls++; return n; };
+      Reader.prototype.read = function() {
+        var code = this.data.charCodeAt(this.bound(1));
+        return code + ":" + this.data.substring(this.bound(3), this.bound(0));
+      };
+      function read(reader) {
+        try { return reader.read() + ':' + reader.calls; }
+        catch (e) { return e.name + ':' + e.message + ':' + reader.calls; }
+      }
+      exports.run = function() {
+        return [read(new Reader('abcd')), read(new Reader('')), read(new Reader([1, 2])),
+          read(new Reader(new Uint8Array(2))), read(new Reader(Buffer.from('a'))),
+          read(new Reader(null)), read(new Reader(undefined))].join('|');
+      };`,
+  } }], "import { run } from 'readers'; export function trace(): string { return run(); }",
+  ['--compile-package', 'readers']);
+});
+
+test('plain array slices and byte windows retain their distinct tags and indexed reads', async t => {
+  await matchesNode(t, [{ windows: {
+    'package.json': JSON.stringify({ name: 'windows', main: 'index.js', types: 'index.d.ts' }),
+    'index.d.ts': 'export function run(): string;',
+    'index.js': `
+      function Reader(data) { this.data = data; }
+      Reader.prototype.read = function() {
+        var part = this.data.slice(1);
+        return typeof part + ':' + Buffer.isBuffer(part) + ':' + String(part[0]) + '/' + part.length;
+      };
+      exports.run = function() {
+        return [new Reader('abcd').read(), new Reader([7, 8, 9]).read(),
+          new Reader(new Uint8Array([4, 5, 6])).read(), new Reader(Buffer.from('abc')).read()].join('|');
+      };`,
+  } }], "import { run } from 'windows'; export function trace(): string { return run(); }",
+  ['--compile-package', 'windows']);
+});
+
+test('mixed reader slices preserve string, array, Uint8Array and Buffer results', async t => {
+  await matchesNode(t, [{ readers: {
+    'package.json': JSON.stringify({ name: 'readers', main: 'index.js', types: 'index.d.ts' }),
+    'index.d.ts': 'export function run(): string;',
+    'index.js': `
+      function Reader(data) { this.data = data; }
+      Reader.prototype.read = function(end) {
+        var part = this.data.slice("-3", end);
+        return typeof part + ':' + Buffer.isBuffer(part) + ':' + String(part[0]) + '/' + part.length;
+      };
+      exports.run = function() {
+        var list = [7, 8, 9];
+        var reader = new Reader(list);
+        list[0] = 17;
+        return [new Reader('abcd').read(-1), reader.read(undefined),
+          new Reader(new Uint8Array([4, 5, 6])).read(), new Reader(Buffer.from('abc')).read("-1"),
+          new Reader('abcd').read(null), new Reader('abcd').read(false)].join('|');
+      };`,
+  } }], "import { run } from 'readers'; export function trace(): string { return run(); }",
+  ['--compile-package', 'readers']);
 });
 
 test('mixed byte reader windows preserve method errors and bound evaluation order', async t => {

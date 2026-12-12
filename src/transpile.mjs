@@ -3850,7 +3850,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       const dom = host.domException(node, locals);
       if (dom) return { type: 'error', ir: { kind: 'newerror', ...dom } };
     }
-    // Object.keys accepts `object`, which normally asks for a dynamic literal.
+    // Object key enumeration accepts `object`, which normally asks for a dynamic literal.
     // A literal with fixed symbol keys needs its concrete record representation.
     const recordKeys = ts.isObjectLiteralExpression(node) && fixedKeysArgument(node);
     const dynamicValue = !recordKeys && dynamic.expression(node, locals);
@@ -4342,7 +4342,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
         const { value, pure } = plainValue(property);
         assign(name, { ir: coerce(value, field.type, property), pure, origin: written(value) }, property);
       }
-      noteLiteralOrder(type, node, fields);
+      noteLiteralOrder(type, node, fields, plainName);
       const values = fields.map(field => {
         const value = current.get(field.name);
         if (mayBeUndefined(field.type)) notePresence(presenceKey(type, field.name), value?.origin ?? MISSING);
@@ -4835,8 +4835,11 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       }
       if (operator === K.PlusToken && (left.type === 'text' || right.type === 'text')) {
         // JavaScript evaluates both operands before converting either; the left one converts first.
-        if ((classOf(left.type) || left.type === 'date' || definedOf(left.type) === 'date' || nullishOf(left.type) === 'date')
-            && !isPure(node.right)) fail(node.right, 'an object added to a string needs a pure right operand');
+        if (classOf(left.type) && !isPure(node.right)) fail(node.right, 'an object added to a string needs a pure right operand');
+        if ((nullishOf(left.type) ?? definedOf(left.type) ?? left.type) === 'date' && right.ir.kind !== 'textliteral') {
+          return { type: 'text', ir: dateOperands(left, right, (a, b) =>
+            ({ kind: 'textconcat', left: toText(a, node.left), right: toText(b, node.right) })) };
+        }
         return { type: 'text', ir: { kind: 'textconcat', left: toText(left, node.left), right: toText(right, node.right) } };
       }
       if (left.type === 'bigint' || right.type === 'bigint') {
@@ -5281,9 +5284,12 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       if (owns) return owns;
       if (ts.isPropertyAccessExpression(target) && !q(target) && ts.isIdentifier(target.expression)
           && target.expression.text === 'Object' && builtin(target.expression) && args.length === 1
-          && ['keys', 'values', 'entries'].includes(target.name.text)
-          && recordOf(args[0].type) && !tupleOf(args[0].type)) {
-        return enumerateRecord(node, target.name.text, args[0]);
+          && ['keys', 'values', 'entries', 'getOwnPropertySymbols'].includes(target.name.text)) {
+        if (recordOf(args[0].type) && !tupleOf(args[0].type)) return enumerateRecord(node, target.name.text, args[0], locals);
+        if (target.name.text === 'getOwnPropertySymbols' && classOf(args[0].type)) {
+          const info = classAtValue(node.arguments[0]);
+          if (info) return classOwnSymbols(info, args[0], locals);
+        }
       }
       if (ts.isPropertyAccessExpression(target) && !q(target) && ts.isIdentifier(target.expression)
           && target.expression.text === 'Object' && builtin(target.expression) && args.length && symbolDictionary(node.arguments[0])) {
@@ -5383,11 +5389,15 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
   // appearance. A leading spread of a record copies that record's keys first (its own order);
   // a later spread, a spread bringing keys the record does not have, or a key whose position
   // depends on whether a spread optional field is present leave the order unknown.
-  function noteLiteralOrder(type, node, fields) {
+  function noteLiteralOrder(type, node, fields, plainName) {
     const name = recordOf(type);
     if (tupleOf(type)) return;
     const facts = orderFacts(name);
     const keys = [];
+    const uncertain = (key, property) => {
+      if (symbolNames.has(key)) facts.unknownSymbols ??= property;
+      else facts.unknownStrings ??= property;
+    };
     let base;
     node.properties.forEach((property, index) => {
       if (ts.isSpreadAssignment(property)) {
@@ -5395,11 +5405,14 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
         if (ts.isConditionalExpression(spread)) {
           for (const branch of [spread.whenTrue, spread.whenFalse].map(stripAssertions)) {
             if (!ts.isObjectLiteralExpression(branch)) continue;
+            const symbols = new Set();
             for (const inner of branch.properties) {
-              const key = inner.name && (ts.isIdentifier(inner.name) || ts.isStringLiteral(inner.name)) && inner.name.text;
+              const key = plainName(inner);
+              if (symbolNames.has(key)) symbols.add(key);
               if (key && !keys.includes(key)) keys.push(key);
-              if (base?.fields.some(field => field.name === key)) facts.unknown ??= property;
+              if (base?.fields.some(field => field.name === key)) uncertain(key, property);
             }
+            noteChain(name, [...symbols]);
           }
           return;
         }
@@ -5418,42 +5431,80 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
         if (base.name !== name) facts.includes.add(base.name);
         return;
       }
-      const key = property.name && (ts.isIdentifier(property.name) || ts.isStringLiteral(property.name)) ? property.name.text : undefined;
-      if (key === undefined) return;
+      const key = plainName(property);
       const inherited = base?.fields.find(field => field.name === key);
       if (inherited) {
         // The spread object has the key, so it keeps its position there, unless it may be missing.
-        const optional = Boolean(checker.getPropertyOfType(base.type, key)?.flags & ts.SymbolFlags.Optional);
-        if (optional) facts.unknown ??= property;
+        const optional = Boolean(recordProperty(base.type, key)?.flags & ts.SymbolFlags.Optional);
+        if (optional) uncertain(key, property);
         return;
       }
       if (!keys.includes(key)) keys.push(key);
     });
-    if (base && keys.length) {
-      // Every key the spread copies comes before the new keys.
-      for (const field of base.fields) noteChain(name, [field.name, keys[0]]);
+    // ECMAScript orders string and symbol properties independently. Mixing
+    // their edges would invent constraints when the same shape is built in
+    // several different interleavings of the two kinds of key.
+    for (const symbols of [false, true]) {
+      const group = keys.filter(key => symbolNames.has(key) === symbols);
+      if (base && group.length) {
+        for (const field of base.fields) {
+          if (symbolNames.has(field.name) === symbols) noteChain(name, [field.name, group[0]]);
+        }
+      }
+      noteChain(name, group);
     }
-    noteChain(name, keys);
   }
 
   function fixedKeysArgument(node) {
     let parent = node.parent;
     while (ts.isParenthesizedExpression(parent)) parent = parent.parent;
     const target = ts.isCallExpression(parent) && parent.expression;
-    return target && ts.isPropertyAccessExpression(target) && target.name.text === 'keys'
+    return target && ts.isPropertyAccessExpression(target) && ['keys', 'getOwnPropertySymbols'].includes(target.name.text)
       && ts.isIdentifier(target.expression) && target.expression.text === 'Object' && builtin(target.expression)
       && node.properties.some(p => p.name && ts.isComputedPropertyName(p.name) && symbolField(p.name.expression));
   }
 
+  // Each constructor installs its own fields after those of its base. Methods
+  // and accessors are on prototypes, so this lookup must never invoke them.
+  function classOwnSymbols(info, input, locals) {
+    const type = arrayOf('symbol');
+    const name = '__tsr_symbols' + chainCount++;
+    const keys = current => current.fields.flatMap(field => {
+      const key = field.key === '@@toStringTag' ? internSymbolField(Symbol.toStringTag) : field.key;
+      if (!symbolNames.has(key)) return [];
+      const options = optionsAt(field.decl);
+      if (!field.initializer && !(options.useDefineForClassFields ?? options.target >= ts.ScriptTarget.ES2022)) {
+        fail(field.decl, 'enumerating an uninitialized symbol field requires define semantics for class fields');
+      }
+      return [recordKeyIr(key, locals)];
+    });
+    const cache = new Map();
+    const all = current => {
+      if (!current) return [];
+      if (!cache.has(current)) cache.set(current, [...all(current.base), ...keys(current)]);
+      return cache.get(current);
+    };
+    let then = { kind: 'arrayliteral', type, items: all(info) };
+    // A base-typed receiver can hold any subclass. The deepest match wins.
+    for (const child of classList.filter(other => other !== info && extendsClass(other, info)).sort((a, b) => a.depth - b.depth)) {
+      if (all(child).length === all(child.base).length) continue;
+      then = { kind: 'conditional', test: { kind: 'instanceof', value: { kind: 'variable', name }, class: child.name },
+        yes: { kind: 'arrayliteral', type, items: all(child) }, no: then };
+    }
+    return { type, ir: { kind: 'bind', name, value: input.ir, then } };
+  }
+
   // Bind the argument once, even for keys or a record with only symbols. Order the
   // array after lowering, once all creation sites for the record are known.
-  function enumerateRecord(node, method, input) {
+  function enumerateRecord(node, method, input, locals) {
     const operation = 'Object.' + method;
-    const fields = recordFields(input.type).filter(field => !symbolNames.has(field.name));
+    const symbols = method === 'getOwnPropertySymbols';
+    const keysOnly = symbols || method === 'keys';
+    const fields = recordFields(input.type).filter(field => symbolNames.has(field.name) === symbols);
     const source = checker.getNonNullableType(typeAt(node.arguments[0]));
-    const optional = field => Boolean(checker.getPropertyOfType(source, field.name)?.flags & ts.SymbolFlags.Optional);
+    const optional = field => Boolean(recordProperty(source, field.name)?.flags & ts.SymbolFlags.Optional);
     const sparse = fields.some(optional);
-    let type = method === 'keys' ? arrayOf('text') : valueType(checker.getTypeAtLocation(node));
+    let type = keysOnly ? arrayOf(symbols ? 'symbol' : 'text') : valueType(checker.getTypeAtLocation(node));
     // A direct literal with a symbol key can select the fallback any[] overload.
     // Recover the concrete element type from its visible fields.
     if (!elementOf(type)) {
@@ -5470,19 +5521,19 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     const pair = tupleOf(element);
     const value = method === 'values' ? element : pair?.[0].type === 'text' ? pair[1]?.type
       : elementOf(element ?? '') === 'text' ? 'text' : undefined;
-    if (!element || method !== 'keys' && (!value || fields.some(field => isCollection(field.type)))) {
+    if (!element || !keysOnly && (!value || fields.some(field => isCollection(field.type)))) {
       fail(node, operation + ' needs record fields with a supported non-collection element type');
     }
     const name = '__tsr_enumerate' + chainCount++;
     const shared = sharedRecords.get(recordOf(input.type));
     const ordered = fields.map(field => {
-      const key = { kind: 'textliteral', units: Array.from(field.name, char => char.charCodeAt(0)) };
+      const key = recordKeyIr(field.name, locals);
       const object = { kind: 'variable', name };
       const read = shared
         ? { kind: 'load', target: { kind: 'field', object, field: shared.members.get(field.name).ir } }
         : recordRead(field, object);
-      const itemValue = method !== 'keys' && coerce({ type: field.type, ir: read }, value, node);
-      const item = method === 'keys' ? key : method === 'values' ? itemValue
+      const itemValue = !keysOnly && coerce({ type: field.type, ir: read }, value, node);
+      const item = keysOnly ? key : method === 'values' ? itemValue
         : pair ? { kind: 'recordliteral', type: element, fields: [key, itemValue] }
         : { kind: 'arrayliteral', type: element, items: [key, itemValue] };
       if (!sparse) return { field: field.name, item };
@@ -5518,6 +5569,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
         if (interopRecords.has(name)) unknown ??= entry.node;
         const facts = recordOrders.get(name);
         if (!facts) return;
+        unknown ??= operation === 'Object.getOwnPropertySymbols' ? facts.unknownSymbols : facts.unknownStrings;
         unknown ??= facts.unknown;
         for (const [from, to] of facts.edges) {
           if (!edges.has(from)) edges.set(from, new Set());
@@ -8766,6 +8818,16 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     });
     return { zone, parts };
   }
+  // Capture the handle, not the time. Evaluating the right operand (including
+  // a property getter) can mutate the Date or replace the original reference.
+  function dateOperands(left, right, convert) {
+    const a = '__tsr_dateLeft' + chainCount++;
+    const b = '__tsr_dateRight' + chainCount++;
+    return { kind: 'bind', name: a, value: left.ir, then: { kind: 'bind', name: b, value: right.ir,
+      then: convert({ type: left.type, ir: { kind: 'variable', name: a } },
+        { type: right.type, ir: { kind: 'variable', name: b } }) } };
+  }
+
   function dateExpression(node, locals) {
     const dateCall = (op, args) => ({ kind: 'datecall', op, args });
     const numbers = (args, what) => args.map(arg => {
@@ -8845,21 +8907,16 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     if (ts.isBinaryExpression(node) && [K.LessThanToken, K.LessThanEqualsToken, K.GreaterThanToken,
       K.GreaterThanEqualsToken].includes(node.operatorToken.kind)
         && [node.left, node.right].some(side => valueType(typeAt(side)) === 'date')) {
-      // Each side converts to its time value after both are evaluated: the right side must not
-      // be able to change the left one.
-      const right = stripParens(node.right);
-      if (!isPure(right) && !(ts.isNewExpression(right) && isDateGlobal(right.expression)
-          && (right.arguments ?? []).every(isPure))) {
-        fail(node.right, 'comparing a Date needs a right operand without side effects');
-      }
-      const time = side => {
-        const value = expression(side, locals);
-        if (value.type === 'date') return { type: 'f64', ir: dateCall('gettime', [value.ir]) };
+      const time = (value, side) => {
+        if (value.type === 'date') return dateCall('gettime', [value.ir]);
         if (value.type !== 'f64') fail(side, 'a Date compares with a Date or a number');
-        return value;
+        return value.ir;
       };
-      const left = time(node.left);
-      return { type: 'bool', ir: { kind: 'binary', op: node.operatorToken.getText(), left: left.ir, right: time(node.right).ir } };
+      const compare = (a, b) => ({ kind: 'binary', op: node.operatorToken.getText(),
+        left: time(a, node.left), right: time(b, node.right) });
+      const left = expression(node.left, locals);
+      const right = expression(node.right, locals);
+      return { type: 'bool', ir: left.type === 'date' ? dateOperands(left, right, compare) : compare(left, right) };
     }
     return undefined;
   }
@@ -9126,12 +9183,17 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       const items = expression(target.expression, locals);
       // `null` and `undefined` elements join as empty strings.
       if (['text', 'f64', 'bool', 'date', 'optionaltext', 'nullish<text>'].some(element => items.type === arrayOf(element))) {
-        if (items.type === arrayOf('date') && node.arguments.length && !isPure(node.arguments[0])) {
-          fail(node.arguments[0], 'joining Dates needs a separator without side effects');
-        }
         const separator = node.arguments.length ? expression(node.arguments[0], locals)
           : { type: 'text', ir: { kind: 'textliteral', units: [44] } };
         if (separator.type !== 'text') fail(node, 'join separator must be a string');
+        // Field loads already evaluate their separator before locking and reading the items.
+        if (items.type === arrayOf('date') && separator.ir.kind !== 'textliteral' && items.ir.kind !== 'load') {
+          const join = (a, b) => ({ kind: 'arrayjoin', input: a.ir, separator: b.ir });
+          if (items.ir.kind !== 'variable') return { type: 'text', ir: dateOperands(items, separator, join) };
+          const name = '__tsr_separator' + chainCount++;
+          return { type: 'text', ir: { kind: 'bind', name, value: separator.ir,
+            then: join(items, { ir: { kind: 'variable', name } }) } };
+        }
         return { type: 'text', ir: { kind: 'arrayjoin', input: items.ir, separator: separator.ir } };
       }
     }
@@ -9418,7 +9480,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       return { kind: 'bytefallback', left: { kind: 'optionalchain', input: value.ir, name, then },
         right: { kind: 'textliteral', units: Array.from(empty, char => char.charCodeAt(0)) } };
     }
-    if (nullishOf(value.type) && (['text', 'f64', 'bool'].includes(nullishOf(value.type))
+    if (nullishOf(value.type) && (['text', 'f64', 'bool', 'date'].includes(nullishOf(value.type))
         || unionOf(nullishOf(value.type))?.every(t => ['text', 'f64', 'bool'].includes(t)))) {
       // "undefined", "null" or the defined value's text.
       const name = '__tsr_chain' + chainCount++;
@@ -9745,7 +9807,14 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
 
   // Use the same discriminants for a typeof word and its direct comparison.
   // Bind effectful receivers once before testing nullish and union tags.
-  function unionTypeof(value, union, subject, result) {
+  function unionTypeof(value, union, subject, emit) {
+    // Different union members can all have typeof "object". Reuse the
+    // same literal so choose can collapse identical outcomes.
+    const outcomes = new Map();
+    const result = tag => {
+      if (!outcomes.has(tag)) outcomes.set(tag, emit(tag));
+      return outcomes.get(tag);
+    };
     const kind = type => type === 'f64' ? 'number' : type === 'bool' ? 'boolean' : type === 'text' ? 'string' : 'object';
     const name = '__tsr_typeof' + chainCount++;
     const input = value.ir.kind === 'variable' ? value.ir : { kind: 'variable', name };

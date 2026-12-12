@@ -226,6 +226,86 @@ export function membership(): string {
 }`, ['membership'], { 'keys.ts': "export const EDGE = Symbol('edge');" });
 });
 
+test('Object.getOwnPropertySymbols preserves record identity, presence and insertion order', async t => {
+  await compareStrings(t, `
+import { A } from './keys';
+const B = Symbol('edge');
+const REG = Symbol.for('edge');
+const ALIAS = Symbol.for('edge');
+function label(key: symbol): string {
+  return key === A ? 'a' : key === B ? 'b' : key === Symbol.toStringTag ? 'tag' : Symbol.keyFor(key) ?? '?';
+}
+type Row = { first: string, [A]: number, [B]: number, last: string };
+function plain(row: Row): string {
+  return Object.keys(row).join(',') + '/' + Object.getOwnPropertySymbols(row).map(label).join(',');
+}
+function stringsOnly(flip: boolean): string {
+  const record = flip ? { x: 1, [A]: true, y: 2, [B]: false } : { [B]: false, x: 9, [A]: true, y: 2 };
+  return Object.keys(record).join(',') + JSON.stringify(record);
+}
+let calls = 0;
+function make(): Row { calls++; return { [B]: 1, first: 'x', [A]: 2, last: 'y' }; }
+let trace = '';
+function touch(letter: string): number { trace += letter; return 1; }
+export function ordered(): string {
+  const local = Symbol('edge');
+  const own = { [local]: 1, name: 'a' };
+  const mixed = { [REG]: true, [B]: 1, name: 'n', [ALIAS]: false, [Symbol.toStringTag]: 'tag' };
+  const extra = { ...mixed, [A]: 4 };
+  return [plain(make()), plain({ first: 'u', last: 'v', [B]: 3, [A]: 4 }),
+    Object.getOwnPropertySymbols(extra).map(label).join(','),
+    String(Object.getOwnPropertySymbols({ x: touch('z') }).length),
+    Object.getOwnPropertySymbols({ [A]: touch('a'), x: touch('x'), [B]: touch('b') }).map(label).join(','),
+    String(Object.getOwnPropertySymbols(own)[0] === local), String(calls), trace, stringsOnly(true), stringsOnly(false)].join('|');
+}
+type Mutable = { [A]?: number | undefined, id: number, [B]?: number, [REG]: string };
+function show(row: Mutable): string {
+  return Object.getOwnPropertySymbols(row).map(label).join(',');
+}
+function update(reverse: boolean): string {
+  const row: Mutable = { id: 3, [REG]: 'initial' };
+  const alias = row;
+  const before = show(row);
+  if (reverse) alias[B] = 1;
+  row[A] = undefined;
+  if (!reverse) alias[B] = 1;
+  const copy = { ...row };
+  row[B] = 2;
+  row[A] = 5;
+  return [before, show(alias), show(copy)].join('/');
+}
+export function presence(): string { return update(false) + '|' + update(true); }
+`, ['ordered', 'presence'], { 'keys.ts': "export const A = Symbol('edge');" });
+});
+
+test('Object.getOwnPropertySymbols lists instance fields in base-to-derived order', async t => {
+  await compareStrings(t, `
+const A = Symbol('a'), B = Symbol('b'), C = Symbol.for('c'), D = Symbol('d'), E = Symbol('e');
+let calls = 0;
+class Base {
+  static [D] = 1;
+  [A] = 1;
+  [B](): string { return 'method'; }
+  get [D](): string { calls++; return 'getter'; }
+}
+class Child extends Base {
+  readonly [Symbol.toStringTag] = 'Child';
+  [C] = 2;
+}
+class Leaf extends Child {
+  [E]?: number;
+}
+function make(): Base { calls++; return new Child(); }
+function show(item: Base): string {
+  const symbols = Object.getOwnPropertySymbols(item);
+  return symbols.map(s => String(s)).join(',');
+}
+export function run(): string {
+  return [show(new Base()), show(new Child()), show(new Leaf()),
+    String(Object.getOwnPropertySymbols(make())[0] === A), String(calls)].join('|');
+}`, ['run']);
+});
+
 test('runtime choices among declared symbol fields preserve identity and evaluation order', async t => {
   await compareStrings(t, `
 import { LEFT } from './keys';
@@ -416,6 +496,10 @@ test('classes implement string pattern protocols in JavaScript evaluation order'
 
 test('symbol features outside the supported subset fail at conversion', async t => {
   await rejects(t, [
+    ['records created with conflicting symbol order',
+      "const A = Symbol('k'), B = Symbol('k'); type Row = { [A]: number, [B]: number }; "
+      + "export function f(swap: boolean): number { const r: Row = swap ? { [A]: 1, [B]: 2 } : { [B]: 2, [A]: 1 }; return Object.getOwnPropertySymbols(r).length; }",
+      /Object.getOwnPropertySymbols needs the property order.*different orders/u],
     ['a dynamic registry key on a class', "function key(): string { return 'key'; } const KEY = Symbol.for(key()); class A { [KEY] = 1; } export function f(): number { return new A()[KEY]; }",
       /computed member names are unsupported/u],
     ['conflicting registry fields', "const A = Symbol.for('key'), B = Symbol.for('key'); class Box { [A] = 1; [B] = 2; } export function f(): number { return new Box()[A]; }",

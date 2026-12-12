@@ -189,7 +189,9 @@ try {
 
 An async generator that returns a value may use `yield* inner;` with a synchronous or async iterator returning nothing. An early `return(value)` carries the supplied value through the inner cleanup unless the inner iterator overrides it. See [Generators](generators.md) for details.
 
-`for await (const x of source)` awaits each `next()` result of an async iterator; of an array or sync iterator (of values or of promises) it goes through an async-from-sync iterator, which awaits each value. Leaving the loop early (`break`, `return`, a throw) calls `return()` and awaits it (on a throw, a failing `return()` is ignored); a sync iterator is closed as well when one of its promises rejects. An array is copied when the loop starts, exact only while nothing can change it.
+`for await (const x of source)` awaits each `next()` result of an async iterator. Leaving the loop early with `break`, `return` or a throw calls `return()` if present and awaits its result. If the loop body threw, its error takes precedence over a cleanup error.
+
+An array or sync iterator goes through an async-from-sync iterator, which awaits each value. If the sync iterator has no `return()`, the wrapper's `return()` fulfills immediately. The loop still awaits that promise for one job. If the method exists, the wrapper waits for the value it returns before settling. A rejected element also closes the sync iterator when it has a `return()` method. An array is copied when the loop starts, exact only while nothing can change it.
 
 An instance of a class with `[Symbol.asyncIterator]() { return this; }` and its own `next()` (an async method, or one returning a promise of an `IteratorResult`) and, optionally, `return()` (whose parameters must be optional: the loop calls them without arguments) is an async iterator written by hand: `for await` awaits what each `next()` call returns, and awaits `return()` when it leaves early.
 

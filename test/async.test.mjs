@@ -1654,6 +1654,106 @@ test('async generators and for await match Node', async t => {
     'forAwaitReturningGenerator', 'handWrittenAsync', 'literalAsync', 'forAwaitStrings', 'forAwaitEntries', 'delegateVoid']);
 });
 
+test('async iteration places cleanup jobs correctly when return is absent', async t => {
+  await compare(t, LOG + `
+async function ticks(log: Log): Promise<void> {
+  for (let i = 1; i <= 5; i++) { await 0; log.put('t' + i); }
+}
+function sync(): IterableIterator<number> {
+  return {
+    next(): IteratorResult<number> { return { value: 1, done: false }; },
+    [Symbol.iterator]() { return this; }
+  };
+}
+function source(): AsyncIterableIterator<number> {
+  return {
+    async next(): Promise<IteratorResult<number>> { return { value: 2, done: false }; },
+    [Symbol.asyncIterator]() { return this; }
+  };
+}
+async function* delegate(log: Log, mode: number): AsyncGenerator<number, string> {
+  try {
+    if (mode === 0) yield* source();
+    else if (mode === 1) yield* sync();
+    else yield* [3, 4];
+    return 'end';
+  } finally { log.put('cleanup'); }
+}
+async function close(mode: number): Promise<string> {
+  const log = new Log();
+  const it = delegate(log, mode);
+  await it.next();
+  const clock = ticks(log);
+  const pending = it.return('stop');
+  const queued = it.next();
+  const end = await pending;
+  if (end.done) log.put('returned ' + end.value);
+  await queued;
+  log.put('drained');
+  await clock;
+  return log.text;
+}
+export async function fromAsync(): Promise<string> { return close(0); }
+export async function fromSync(): Promise<string> { return close(1); }
+export async function fromArray(): Promise<string> { return close(2); }
+export async function loopBreak(): Promise<string> {
+  const log = new Log();
+  for await (const n of sync()) {
+    log.put('got ' + n);
+    void ticks(log);
+    break;
+  }
+  log.put('left');
+  await 0;
+  return log.text;
+}
+export async function typedBreak(): Promise<string> {
+  const log = new Log();
+  const it: IterableIterator<number, string> = {
+    next(): IteratorResult<number, string> { return { done: false, value: 7 }; },
+    [Symbol.iterator]() { return this; }
+  };
+  for await (const n of it) {
+    log.put('typed ' + n);
+    void ticks(log);
+    break;
+  }
+  log.put('left');
+  await 0;
+  return log.text;
+}
+export async function withReturn(): Promise<string> {
+  const log = new Log();
+  const it: IterableIterator<number, string> = {
+    next(): IteratorResult<number, string> { return { done: false, value: 7 }; },
+    return(): IteratorResult<number, string> { log.put('close'); return { done: true, value: 'closed' }; },
+    [Symbol.iterator]() { return this; }
+  };
+  for await (const n of it) {
+    log.put('typed ' + n);
+    void ticks(log);
+    break;
+  }
+  log.put('left');
+  await 0;
+  return log.text;
+}
+export async function reuse(): Promise<string> {
+  const log = new Log();
+  const it = [1, 2, 3, 4].values();
+  for (const n of it) { log.put('sync ' + n); break; }
+  for await (const n of it) { log.put('async ' + n); break; }
+  for (const n of it) log.put('remaining ' + n);
+  const promises = [Promise.reject<number>('bad'), Promise.resolve(5)].values();
+  try {
+    for await (const n of promises) log.put('unexpected ' + n);
+  } catch (e) { log.put(String(e)); }
+  for await (const n of promises) log.put('after rejection ' + n);
+  return log.text;
+}
+`, ['fromAsync', 'fromSync', 'fromArray', 'loopBreak', 'typedBreak', 'withReturn', 'reuse']);
+});
+
 test('async iterator literal methods can throw before returning a promise', async t => {
   await compare(t, LOG + `
 function feed(log: Log, mode: number): AsyncIterableIterator<number> {

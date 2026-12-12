@@ -19,13 +19,19 @@ title: Dates
 - `toJSON(key?)` and `JSON.stringify` of a Date produce the ISO representation for a valid date and `null` for an invalid one. This also applies to Dates inside arrays and records. The compiler declares `toJSON` as returning `string | null`, so a caller that needs a string must handle the invalid case, for example with `date.toJSON() ?? 'Invalid Date'`. The optional key is evaluated before reading the time.
 - `toUTCString()` and its legacy alias `toGMTString()` produce strings such as `Mon, 01 Jul 2024 00:00:00 GMT`, or `Invalid Date`.
 - A `Date` in a condition is always truthy, including an invalid date. The condition still evaluates its receiver.
-- `<`, `<=`, `>`, `>=` of Dates. The right operand must be free of side effects, since JavaScript reads both time values after evaluating both sides.
+- `<`, `<=`, `>`, `>=` of Dates. Both operands are evaluated from left to right before the comparison reads their time values.
 
 ## Strings with time zone names
 
 `date.toString()`, `date.toTimeString()` and `Date()` use the local time and include a time zone name. `Date()` reads the current clock. For example, with `TZ=America/New_York` and the US English locale, `new Date(0).toString()` gives `Wed Dec 31 1969 19:00:00 GMT-0500 (Eastern Standard Time)`. An invalid Date gives `Invalid Date`.
 
-`String(date)`, template substitutions, string concatenation and `Date[]` joins use the same representation. When a Date is the left operand of `+`, its right operand must be free of side effects, since JavaScript evaluates both operands before reading the time value. A Date array's join separator must also be free of side effects.
+`String(date)`, template substitutions, string concatenation and `Date[]` joins use the same representation. Concatenation evaluates both operands before converting the Date to text. A join evaluates its separator before formatting the dates. Both operations reflect changes made to the dates during that evaluation.
+
+```ts
+const date = new Date(0);
+const earlier = date < new Date(date.setTime(1000)); // false, both times are 1000
+const label = date + String(date.setTime(NaN)); // "Invalid DateNaN"
+```
 
 The compiler embeds US English names from Node.js 24.14.1's ICU 78.2, with the Unicode license. On Windows, `current_locale = "=0.1.1"` reads the user locale. Unix checks `LC_ALL`, `LC_MESSAGES` and `LANG` in that order. Supported locales are `en-US`, `en`, `C` and `POSIX`, including forms such as `en_US.UTF-8`. A valid Date in any other locale, or a zone without a known name, gives a runtime error. Use `toUTCString()` or `toISOString()` for locale-independent output.
 

@@ -232,6 +232,50 @@ export function current(): boolean {
   }
 });
 
+test('Date comparisons, concatenation and joins evaluate operands before reading time', async t => {
+  const source = `
+function tick(d: Date): Date {
+  d.setTime(d.getTime() + 1000);
+  return d;
+}
+function suffix(d: Date): string {
+  tick(d);
+  return "|" + d.getTime();
+}
+function optional(d: Date | null | undefined, clock: Date): string {
+  return d + suffix(clock);
+}
+class Clock {
+  date = new Date(0);
+  dates = [this.date, this.date];
+  get next(): Date {
+    this.date.setTime(3000);
+    this.date = new Date(2000);
+    return this.date;
+  }
+}
+export function order(): string {
+  const d = new Date(0);
+  const alias = d;
+  const out: string[] = [];
+  out.push(String(d < tick(alias)), String(d >= tick(alias)));
+  out.push(String(tick(d) > new Date(alias.setTime(-1))));
+  out.push(String(d <= new Date(alias.setTime(NaN))));
+  d.setTime(0);
+  out.push(tick(d) + suffix(alias), optional(d, alias), optional(null, alias), optional(undefined, alias));
+  const dates = [d, alias];
+  out.push(dates.join(suffix(alias)), [tick(d), alias].join(suffix(d)));
+  out.push(dates.join(String(dates.pop()!.setTime(9000))));
+  out.push(String(d.getTime()));
+  const clock = new Clock();
+  out.push(String(clock.date > clock.next), String(clock.date.getTime()));
+  out.push(clock.dates.join(suffix(clock.dates[0]!)));
+  out.push(d + String(d.setTime(NaN)));
+  return out.join("/");
+}`;
+  await matchesNodeIn(t, source, ['UTC', 'America/New_York'].map(TZ => ({ TZ, LC_ALL: 'en_US.UTF-8' })));
+});
+
 test('Date operations requiring other locales or options fail at conversion', async t => {
   await rejects(t, [
     ['default locale', 'export function f(d: Date): string { return d.toLocaleDateString(); }', /literal locale/u],
@@ -253,10 +297,6 @@ test('Date operations requiring other locales or options fail at conversion', as
     ['mixed style', 'export function f(d: Date): string { return d.toLocaleString("en-US", { dateStyle: "full", year: "numeric" }); }', /Invalid Date locale options/u],
     ['unexpected time style', 'export function f(d: Date): string { return d.toLocaleDateString("en-US", { timeStyle: "short" }); }', /Invalid Date locale options/u],
     ['unexpected date style', 'export function f(d: Date): string { return d.toLocaleTimeString("en-US", { dateStyle: "short" }); }', /Invalid Date locale options/u],
-    ['a concatenation that may change its left side', 'function g(d: Date): string { d.setTime(0); return ""; }\n'
-      + 'export function f(d: Date): string { return d + g(d); }', /pure right operand/u],
-    ['a comparison that may change its left side', 'function g(d: Date): Date { d.setTime(0); return d; }\n'
-      + 'export function f(d: Date): boolean { return d < g(d); }', /right operand without side effects/u],
   ]);
 });
 
