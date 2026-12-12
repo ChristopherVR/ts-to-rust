@@ -105,6 +105,12 @@ pub(super) fn lower(
                     json!({"kind": "bytefallback", "left": left, "right": right}),
                 ));
             }
+            if (op, left_type, right_type) == ("+", Ty::Text, Ty::Text) {
+                return Ok((
+                    Ty::Text,
+                    json!({"kind": "textconcat", "left": left, "right": right}),
+                ));
+            }
             let result = match (op, left_type, right_type) {
                 ("+" | "-" | "*" | "/" | "%", Ty::Number, Ty::Number) => Ty::Number,
                 ("<" | ">" | "<=" | ">=", Ty::Number, Ty::Number)

@@ -4277,3 +4277,51 @@ fn native_string_regex_replacement_rejects_invalid_literals_and_unsupported_shap
         assert!(output.stdout.is_empty(), "{source}");
     }
 }
+
+#[test]
+fn native_concatenates_checked_utf16_strings_without_coercion() {
+    let fixture = Fixture::create(&[
+        ("tsconfig.json", r#"{"files":["main.ts"]}"#),
+        (
+            "main.ts",
+            r#"
+            export function concatenate(a: string, b: string): string { return a + b; }
+            export function repeated(s: string): string { return s + "/" + s; }
+        "#,
+        ),
+    ]);
+    let output = fixture
+        .command("tsconfig.json")
+        .args(["--entry", "main.ts"])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let mut generated = String::from_utf8(output.stdout).unwrap();
+    generated.push_str(r#"
+        fn main() {
+            assert_eq!(concatenate(vec![0xD83D], vec![0xDE42, 0, 0xD800]), vec![0xD83D, 0xDE42, 0, 0xD800]);
+            assert_eq!(concatenate(vec![0xE9], vec![0x65, 0x301]), vec![0xE9, 0x65, 0x301]);
+            assert_eq!(repeated(vec![0xD800]), vec![0xD800, 47, 0xD800]);
+            assert_eq!(concatenate(vec![], vec![]), vec![]);
+        }
+    "#);
+    run_rust_probe(&fixture, &generated);
+    let invalid = Fixture::create(&[
+        ("tsconfig.json", r#"{"files":["main.ts"]}"#),
+        (
+            "main.ts",
+            "export function mixed(a: string): string { return a + 1; }",
+        ),
+    ]);
+    let output = invalid
+        .command("tsconfig.json")
+        .args(["--entry", "main.ts"])
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    assert!(output.stdout.is_empty());
+}
