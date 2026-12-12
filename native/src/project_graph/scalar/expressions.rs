@@ -110,7 +110,7 @@ pub(super) fn lower(
                 ("<" | ">" | "<=" | ">=", Ty::Number, Ty::Number)
                 | ("&&" | "||", Ty::Boolean, Ty::Boolean) => Ty::Boolean,
                 ("===" | "!==", lhs, rhs)
-                    if lhs == rhs && matches!(lhs, Ty::Number | Ty::Boolean) =>
+                    if lhs == rhs && matches!(lhs, Ty::Number | Ty::Boolean | Ty::Text) =>
                 {
                     Ty::Boolean
                 }

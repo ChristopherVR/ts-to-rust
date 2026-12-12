@@ -1637,6 +1637,59 @@ fn native_projects_one_defaulted_boolean_object_option() {
 }
 
 #[test]
+fn native_compares_typed_strings_by_utf16_code_units() {
+    let fixture = Fixture::create(&[
+        (
+            "tsconfig.json",
+            r#"{"files":["main.ts"],"compilerOptions":{"strict":true}}"#,
+        ),
+        (
+            "word.ts",
+            r#"export const marker: string = "\uD83D\uDE42"; export function echo(text: string): string { return text; }"#,
+        ),
+        (
+            "main.ts",
+            r#"
+            import { marker, echo } from './word.js';
+            export function equal(a: string, b: string): boolean { return a === b; }
+            export function different(a: string, b: string): boolean { return a !== b; }
+            export function sameMarker(a: string): boolean { return a === marker && echo(a) !== "\uFFFD"; }
+            export function escapedPair(): boolean { return "🙂" === "\uD83D\uDE42"; }
+        "#,
+        ),
+    ]);
+    let output = fixture
+        .command("tsconfig.json")
+        .args(["--entry", "main.ts"])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let rust = String::from_utf8(output.stdout).unwrap();
+    run_rust_probe(
+        &fixture,
+        &(rust
+            + r#"
+        fn main() {
+            assert!(equal(vec![], vec![]));
+            assert!(!different(vec![0, 65], vec![0, 65]));
+            assert!(different(vec![0, 65], vec![65]));
+            assert!(equal(vec![0xd800], vec![0xd800]));
+            assert!(!equal(vec![0xd800], vec![0xd801]));
+            assert!(!equal(vec![0xd800], vec![0xfffd]));
+            assert!(different(vec![0xe9], vec![0x65, 0x301]));
+            assert!(same_marker(vec![0xd83d, 0xde42]));
+            assert!(!same_marker(vec![0xd83d]));
+            assert!(escaped_pair());
+        }
+    "#),
+    );
+}
+
+#[test]
 fn scalar_semantic_failures_do_not_create_or_overwrite_rust_output() {
     let cases = [
         (
@@ -1822,6 +1875,18 @@ fn scalar_semantic_failures_do_not_create_or_overwrite_rust_output() {
         (
             "JS coercion",
             "export function wrong(a: boolean): number { return a + 2; }",
+            "",
+            "mismatched scalar operands",
+        ),
+        (
+            "loose string equality stays outside the boundary",
+            "export function wrong(a: string, b: string): boolean { return a == b; }",
+            "",
+            "mismatched scalar operands",
+        ),
+        (
+            "typed-array identity is not string equality",
+            "export function wrong(a: Uint8Array, b: Uint8Array): boolean { return a === b; }",
             "",
             "mismatched scalar operands",
         ),
