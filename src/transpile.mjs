@@ -55,9 +55,10 @@ const definedOf = type => type === 'optionalnumber' ? 'f64' : type === 'optional
 const nullishOf = type => /^nullish<(.*)>$/u.exec(type ?? '')?.[1];
 const recordOf = type => /^record<(.*)>$/u.exec(type ?? '')?.[1];
 // `union<f64;text>`: a union of `f64`, `bool`, `text` and `date`, or of the primitives and at
-// most one ordinary array, optionally alongside Uint8Array and Buffer.
+// most one ordinary array, optionally alongside a numeric typed array and Buffer.
 // A class handle or a Date can accompany primitives on its own.
-const UNION_ORDER = ['f64', 'bool', 'text', 'date', 'host<buffer>', 'typed<u8>'];
+const UNION_ORDER = ['f64', 'bool', 'text', 'date', 'host<buffer>',
+  ...['u8', 'i8', 'u16', 'i16', 'u32', 'i32', 'f16', 'f32', 'f64'].map(kind => `typed<${kind}>`)];
 // Split a type list at its top-level `;`.
 function splitTypes(inner) {
   const parts = [];
@@ -78,9 +79,10 @@ const unionOf = type => {
   if (!type?.startsWith('union<') || !type.endsWith('>')) return undefined;
   const members = splitTypes(type.slice(6, -1));
   const extra = members.filter(member => !UNION_ORDER.includes(member));
-  const bytes = members.includes('host<buffer>') || members.includes('typed<u8>');
-  if (members.length < 2 || extra.length > 1 || (bytes || extra.length) && members.includes('date')) return undefined;
-  if (extra.length && (members.at(-1) !== extra[0] || !heldObject(extra[0]) || bytes && typedOf(extra[0]))) return undefined;
+  const typed = members.filter(numericTyped);
+  if (members.length < 2 || extra.length > 1 || typed.length > 1
+      || (members.includes('host<buffer>') || typed.length || extra.length) && members.includes('date')) return undefined;
+  if (extra.length && (members.at(-1) !== extra[0] || !heldObject(extra[0]))) return undefined;
   return members;
 };
 const unionType = members => `union<${[...UNION_ORDER.filter(member => members.includes(member)),
@@ -92,7 +94,7 @@ const unionObject = type => unionOf(type)?.find(member => member.startsWith('cla
 // A member a union may hold besides primitives: an array (of no functions), a numeric typed
 // array or a class handle.
 const heldObject = member => elementOf(member) && !hasFn(member)
-  || /^typed<(u8|i8|u16|i16|u32|i32)>$/u.test(member) || /^(class|record)<[^<>]*>$/u.test(member);
+  || /^(class|record)<[^<>]*>$/u.test(member);
 // A union member's type: a `Uint8Array` (borrowed `bytes` where it is read) is held as owned bytes.
 const heldMember = member => member === 'bytes' ? 'typed<u8>' : member;
 const dictOf = type => /^dict<(.*)>$/u.exec(type ?? '')?.[1];
@@ -3931,6 +3933,19 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       if (index.type === 'f64' && numericTyped(input.type)) {
         return { type: 'optionalnumber', ir: { kind: 'typedat', input: input.ir, index: index.ir, float: floatTyped(input.type) } };
       }
+      const members = unionOf(input.type);
+      if (index.type === 'f64' && members?.every(member => elementOf(member) === 'f64' || numericTyped(member))) {
+        const name = '__tsr_indexed' + chainCount++;
+        const held = input.ir.kind === 'variable' ? input.ir : { kind: 'variable', name };
+        const read = member => {
+          const array = { kind: 'union', op: 'get', value: held, type: member };
+          return numericTyped(member) ? { kind: 'typedat', input: array, index: index.ir, float: floatTyped(member) }
+            : { kind: 'arrayat', input: array, index: index.ir };
+        };
+        const result = members.slice(0, -1).reduceRight((no, member) => ({ kind: 'conditional',
+          test: { kind: 'union', op: 'is', value: held, type: member }, yes: read(member), no }), read(members.at(-1)));
+        return { type: 'optionalnumber', ir: held === input.ir ? result : { kind: 'bind', name, value: input.ir, then: result } };
+      }
       const keyed = recordOf(input.type) && index.type === 'text' && recordKeyRead(node, input, index);
       if (keyed) return keyed;
       if (input.type !== 'bytes' || index.type !== 'f64') fail(node, 'expected a Uint8Array and a numeric index');
@@ -3979,7 +3994,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       // `typeof value` as a string: decided by the Rust type, and for an optional by which
       // value (if any) it holds.
       const value = expression(node.expression, locals);
-      const kindOf = type => type === 'f64' ? 'number' : type === 'bool' ? 'boolean' : type === 'text' ? 'string'
+      const kindOf = type => type === 'unit' ? 'undefined' : type === 'f64' ? 'number' : type === 'bool' ? 'boolean' : type === 'text' ? 'string'
         : type === 'bigint' ? 'bigint' : type === 'symbol' ? 'symbol' : fnOf(type) || funcOf(type) ? 'function' : 'object';
       const union = unionAt(value.type);
       if (union && !nullishOf(value.type)) {
@@ -9573,7 +9588,8 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       return { type: 'bool', ir };
     }
     const defined = definedOf(value.type);
-    const kind = type => type === 'f64' ? 'number' : type === 'bool' ? 'boolean' : type === 'text' ? 'string'
+    const kind = type => type === 'unit' || type === 'undefined' && !value.null ? 'undefined'
+      : type === 'f64' ? 'number' : type === 'bool' ? 'boolean' : type === 'text' ? 'string'
       : type === 'symbol' ? 'symbol' : fnOf(type) || funcOf(type) ? 'function' : 'object';
     const nullable = local?.nullable ?? Boolean(checker.getTypeAtLocation(subject).flags & ts.TypeFlags.Unknown
       ? false : (checker.getTypeAtLocation(subject).isUnion?.() && checker.getTypeAtLocation(subject).types

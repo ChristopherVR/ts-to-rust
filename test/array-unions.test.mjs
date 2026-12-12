@@ -2,6 +2,30 @@ import { test } from 'node:test';
 import { compareStrings, rejects } from './support/compare.mjs';
 import { matchesNodeIn } from './support/host.mjs';
 
+test('numeric array unions preserve element widths, tags, bounds and evaluation order', async t => {
+  await compareStrings(t, `
+type Table = number[] | Uint16Array;
+function describe(table: Table): string {
+  let i = 0;
+  const first = table[i++];
+  const next = table[i++];
+  return [Object.prototype.toString.call(table), String(Array.isArray(table)), String(table.length),
+    String(first), String(next), String(i), String(table[-1]), String(table[0.5]), String(table[20])].join('/');
+}
+function readTable(signed: boolean): number[] | Int32Array {
+  return signed ? new Int32Array([4294967295]) : [4294967295];
+}
+function floatAt(values: Float32Array | number[]): string {
+  return String(values[0]) + '/' + String(values[1]);
+}
+export function run(): string {
+  const out = [describe([65536, -1]), describe(new Uint16Array([65536, -1])), describe([]),
+    String(readTable(true)[0]), String(readTable(false)[0]),
+    floatAt([0.1, NaN]), floatAt(new Float32Array([0.1, NaN]))];
+  return out.join('|');
+}`, ['run']);
+});
+
 test('nullable array reads and pop preserve null separately from missing elements', async t => {
   await compareStrings(t, `
 class Queue {

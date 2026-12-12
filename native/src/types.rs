@@ -456,17 +456,23 @@ impl Scalar {
     }
 
     /// Primitives can be combined with a Date, a typed array, or any combination of
-    /// Buffer, Uint8Array and one ordinary array or class. Keep the traceable member last.
+    /// Buffer, one numeric typed array and one ordinary array or class. Keep the traceable member last.
     pub(crate) fn union(members: &[Self]) -> Option<Self> {
         let date = Self::date();
         let buffer = Self::host(Host::Buffer);
-        let bytes = Self::typed_of(Typed::U8);
-        let has_bytes = members.contains(&buffer) || members.contains(&bytes);
-        if members.contains(&date) && has_bytes {
+        let typed = members
+            .iter()
+            .find(|member| member.typed().is_some())
+            .copied();
+        if members.contains(&date) && (members.contains(&buffer) || typed.is_some()) {
             return None;
         }
-        let mut ordered: Vec<Self> = [Self::F64, Self::Bool, Self::Text, date, buffer, bytes]
+        if typed == Some(Self::typed_of(Typed::View)) {
+            return None;
+        }
+        let mut ordered: Vec<Self> = [Self::F64, Self::Bool, Self::Text, date, buffer]
             .into_iter()
+            .chain(typed)
             .filter(|member| members.contains(member))
             .collect();
         let mut rest = members.iter().filter(|member| !ordered.contains(member));
@@ -477,7 +483,6 @@ impl Scalar {
             match last.def() {
                 Def::Array(element) if !matches!(element.def(), Def::Fn(..) | Def::Func(..)) => {}
                 Def::Class(_) => {}
-                Def::Typed(kind) if !has_bytes && kind != Typed::View => {}
                 _ => return None,
             }
             ordered.push(last);
@@ -518,7 +523,7 @@ impl Scalar {
         }
     }
 
-    /// In a mixed byte union, Array holds the Uint8Array and List the ordinary array.
+    /// In a mixed union, Array holds the typed array and List the ordinary array.
     /// A lone array keeps its original Array variant.
     pub(crate) fn union_variant(self, member: Self) -> Option<&'static str> {
         let members = self.union_members()?;
@@ -537,7 +542,7 @@ impl Scalar {
             _ if member == Self::host(Host::Buffer) => Some("Buffer"),
             _ if member.element().is_some()
                 && (members.contains(&Self::host(Host::Buffer))
-                    || members.contains(&Self::typed_of(Typed::U8))) =>
+                    || members.iter().any(|ty| ty.typed().is_some())) =>
             {
                 Some("List")
             }
@@ -1149,15 +1154,14 @@ impl fmt::Display for Scalar {
                 if members.contains(&buffer) {
                     params.push(buffer.to_string());
                 }
-                // Uint8Array in a mixed union always holds Vec<u8>. Only a standalone
-                // array member needs a generic element type for a typed array.
+                if let Some(kind) = members.iter().find_map(|member| member.typed()) {
+                    params.push(kind.rust().to_owned());
+                }
                 if let Some(last) = members.last() {
                     if last.is_class() {
                         params.push(last.to_string());
-                    } else if (last.element().is_some() || params.is_empty())
-                        && let Some(element) = last.union_object_element()
-                    {
-                        params.push(element);
+                    } else if let Some(element) = last.element() {
+                        params.push(element.to_string());
                     }
                 }
                 if !params.is_empty() {

@@ -166,7 +166,7 @@ A property not assigned by every run of the constructor chain, and an element re
 
 Compiled JavaScript can use `async` functions and methods, `await`, inline promise executors, and `then`, `catch` and `finally` callbacks. The compiler tracks a promise's fulfillment type separately from its rejection reason. Resolving with another promise adopts its outcome. Array inputs to `Promise.all`, `Promise.race` and `Promise.any` work when the compiler can infer a common element type. The generated code uses the [async runtime](../language/async.md), including its rules for captures, rejection reasons and job order.
 
-A required module may choose the built-in constructor during initialization and export it as a property. For example, `new external.Promise(resolve => resolve(42))` can compile when the evaluator proves that the property holds the original constructor. Reassigning the exported constructor in package code prevents this substitution. Calling promise APIs during package initialization remains unsupported.
+A required module may choose the built-in constructor during initialization and export it as a property. For example, `new external.Promise(resolve => resolve(42))` can compile when the evaluator proves that the property holds the original constructor. The same check handles numeric typed arrays such as `new utils.Buf16(n)` when the export holds `Uint16Array`. A reachable configuration switch, reassignment, escaping namespace alias or shadowed global prevents substitution. Calling promise APIs during package initialization remains unsupported.
 
 ### Fields used through base classes
 
@@ -217,6 +217,10 @@ When callbacks share a signature and their calls supply a fixed number of argume
 A helper that invokes `callback.apply(self || null, args || [])` can also receive `obj.method, [], obj` when the method takes no parameters and the receiver is a stable read. The compiler preserves method overrides and checks for a missing receiver before scheduling a deferred call. Arbitrary unbound methods and computed receivers with side effects remain unsupported.
 
 The compiler also recognizes a variadic defaults loop over plain records. It visits `arguments` in order and copies each own field while `typeof result[key] === 'undefined'`. The first defined value wins, including `null`, zero, false and the empty string. Each call site gets its own result shape. A helper can receive a stable CommonJS exports object as a defaults source. Its fields keep their individual types, including a directly exported function passed as a callback. This requires identifier keys and a plain record for each input. Dynamic dictionaries and general loops over `arguments` remain unsupported.
+
+A second form starts with a fresh object literal and consumes `Array.prototype.slice.call(arguments, 1)` with `shift()`. In a loop that copies each own field to the destination, the last present field wins. For example, `merge({ size: 7 }, { size: undefined })` leaves an own field with value `undefined`, while `merge({ size: 7 }, {})` keeps 7. A shared destination or a source that is not a plain record cannot use this specialization.
+
+A dense, read-only configuration array can contain rows built by a constructor that assigns parameters to own fields. The compiler can lower immediate reads like `rows[i].size` and calls like `rows[i].fn(n)` when the callback is independent of `this`. This projection requires the field on every row. It cannot preserve row identity, writes or inherited members, so those uses disable it.
 
 ### When inference fails
 

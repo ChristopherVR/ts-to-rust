@@ -172,12 +172,12 @@ export function emitPackage(model, types, rootNames, { errors, memberNames, extr
     })(fn);
     return found;
   }
-  function unstableExports(folded) {
+  function unstableExports(folded, runtime) {
     const unstable = new Set();
     for (const module of model.modules.values()) {
       (function visit(node, inside) {
         if (folded.has(node)) return;
-        if (inside && ts.isIdentifier(node)) {
+        if (inside && ts.isIdentifier(node) && (!runtime || runtime.has(node))) {
           const symbol = checker.getSymbolAtLocation(node);
           const namespace = symbol && module.namespaces.get(symbol);
           if (namespace && namespace.declaration.name !== node) {
@@ -185,7 +185,8 @@ export function emitPackage(model, types, rootNames, { errors, memberNames, extr
             let ok = ts.isPropertyAccessExpression(access) && access.expression === node && !isWriteTarget(access)
               && !ts.isDeleteExpression(access.parent);
             if (ok && ts.isCallExpression(access.parent) && access.parent.expression === access) {
-              const decl = model.valueAt(access)?.valueDeclaration;
+              const value = runtime && namespace.target && model.exportsOf(namespace.target)?.props?.get(access.name.text)?.value;
+              const decl = value instanceof JsFunction ? value.node : model.valueAt(access)?.valueDeclaration;
               ok = Boolean(decl) && isFunctionNode(decl) && !usesThis(decl);
             }
             if (!ok) unstable.add(namespace.target);
@@ -393,16 +394,8 @@ export function emitPackage(model, types, rootNames, { errors, memberNames, extr
       scan(handler.fn);
     }
   }
-  const unstablePromises = types.promiseAliases.size ? unstableExports(new Set()) : new Set();
-  function promiseAlias(node) {
-    const target = types.promiseAliases.get(node);
-    if (!target) return false;
-    if (unstablePromises.has(target)) jsFail(node, 'the package can change its Promise constructor');
-    if (checker.resolveName('Promise', node, ts.SymbolFlags.Value, false)?.valueDeclaration?.getSourceFile() === node.getSourceFile()) {
-      jsFail(node, 'Promise is shadowed where its alias is used');
-    }
-    return true;
-  }
+  const runtimeNames = types.constructorAliases.size ? new Set() : undefined;
+  const usedConstructors = new Set();
   const queue = [];
   const names = memberNames === undefined ? undefined : new Set(memberNames);
   const liveMember = key => names === undefined || names.has(key);
@@ -444,7 +437,10 @@ export function emitPackage(model, types, rootNames, { errors, memberNames, extr
   }
   function scan(node) {
     (function visit(child) {
-      if (promiseAlias(child)) return;
+      if (types.constructorAliases.has(child)) {
+        usedConstructors.add(child);
+        return;
+      }
       const constructors = model.constructorTables.get(child);
       if (constructors) {
         if (unstableTables.has(constructors.ns.target)) jsFail(child, 'the CommonJS constructor table may change at runtime');
@@ -457,6 +453,7 @@ export function emitPackage(model, types, rootNames, { errors, memberNames, extr
       if (ts.isStatement(child) && (types.isDeadEverywhere(child) || types.isBuiltinDefault(child) || types.referenceError(child))) return;
       if (regexBuilder(child) && !foldRegex(child).error) return;
       if (ts.isIdentifier(child)) {
+        runtimeNames?.add(child);
         const symbol = checker.getSymbolAtLocation(child);
         if (symbol) mark(model.resolve(symbol));
         if (ts.isPropertyAccessExpression(child.parent) && child.parent.name === child && types.mayReachMember(child.parent)) {
@@ -488,6 +485,18 @@ export function emitPackage(model, types, rootNames, { errors, memberNames, extr
     else if (declaration.info.init && !declaration.info.constant) scan(declaration.info.init);
   }
 
+  // A selector can write exports during initialization. Only code still
+  // reachable at run time can invalidate the evaluated constructor.
+  if (usedConstructors.size) {
+    const unstable = unstableExports(foldedTables, runtimeNames);
+    for (const node of usedConstructors) {
+      const { target, name } = types.constructorAliases.get(node);
+      if (unstable.has(target)) jsFail(node, `the package can change its ${name} constructor`);
+      if (checker.resolveName(name, node, ts.SymbolFlags.Value, false)?.valueDeclaration?.getSourceFile() === node.getSourceFile()) {
+        jsFail(node, `${name} is shadowed where its alias is used`);
+      }
+    }
+  }
   // A Node.js built-in read at load time, or mutable module state, used by reachable code fails
   // here, before the inference of the code using it is reported.
   for (const declaration of reachable) {
@@ -593,6 +602,18 @@ export function emitPackage(model, types, rootNames, { errors, memberNames, extr
     work.push([decl, s]);
   }
   function scanCalls(root, s) {
+    if (types.defaultsBody(root, s)) {
+      // The own-key predicate in the original loop is replaced by
+      // field reads. Other callers can still require their own copies.
+      (function visit(node) {
+        if (ts.isIdentifier(node)) {
+          const helper = specializedAt(node);
+          if (helper) foldedHelpers.add(helper);
+        }
+        ts.forEachChild(node, visit);
+      })(root.body);
+      return;
+    }
     (function visit(node) {
       if (types.isTagTest(node, s)) {
         foldedHelpers.add(specializedAt(node.expression));
@@ -860,7 +881,7 @@ ${fields.map(field => `  ${field.key}: ${field.type} = undefined;\n`).join('')}}
     for (const [fn, method] of [...foreignMethods, ...[...tableHandlers].map(handler => [handler.fn, handler])]) {
       if (method.module !== module) continue;
       (function visit(node) {
-        if (promiseAlias(node) || foldedTables.has(node)) return;
+        if (types.constructorAliases.has(node) || foldedTables.has(node)) return;
         if (ts.isIdentifier(node)) used.set(checker.getSymbolAtLocation(node), true);
         ts.forEachChild(node, visit);
       })(fn);
@@ -877,7 +898,7 @@ ${fields.map(field => `  ${field.key}: ${field.type} = undefined;\n`).join('')}}
       }
       for (const root of nodes) {
         (function visit(child) {
-          if (promiseAlias(child) || foldedTables.has(child)) return;
+          if (types.constructorAliases.has(child) || foldedTables.has(child)) return;
           if (ts.isIdentifier(child)) used.set(checker.getSymbolAtLocation(child), true);
           ts.forEachChild(child, visit);
         })(root);
@@ -1249,10 +1270,24 @@ ${fields.map(field => `  ${field.key}: ${field.type} = undefined;\n`).join('')}}
   function emitFunction(fn, out, classRef, typed, name = fn.name.text) {
     const defaults = types.defaultsCopy(fn, env.s, classRef);
     if (defaults) {
-      const params = defaults.params.map((type, i) => `arg${i}: ${typed(type, fn, 'defaults argument')}`);
+      const params = defaults.params.map((type, i) => `arg${i}: ${type ? typed(type, fn, 'defaults argument') : 'boolean'}`);
       const result = typed(types.result(fn, classRef, env.s), fn, 'defaults result');
       const checks = [], entries = [];
       for (const [key, sources] of defaults.fields) {
+        if (defaults.assign) {
+          // A present undefined overwrites an earlier field. Only absence
+          // falls back to the previous source.
+          let value, present;
+          for (const { index, optional } of sources) {
+            const read = `arg${index}.${key}`;
+            const own = `Object.prototype.hasOwnProperty.call(arg${index}, ${JSON.stringify(key)})`;
+            value = optional && value ? `${own} ? ${read} : ${value}` : read;
+            present = !optional || present === true ? true : present ? `${present} || ${own}` : own;
+          }
+          const entry = `${key}: ${value}`;
+          entries.push(present === true ? entry : `...(${present} ? { ${entry} } : {})`);
+          continue;
+        }
         const values = [];
         for (const { index, maybe } of sources) {
           values.push(`arg${index}.${key}`);
@@ -1864,8 +1899,8 @@ ${fields.map(field => `  ${field.key}: ${field.type} = undefined;\n`).join('')}}
         edits.push({ pos: node.getStart(source), end: node.end, text: table.name });
         return;
       }
-      if (promiseAlias(node)) {
-        edits.push({ pos: node.getStart(source), end: node.end, text: 'Promise' });
+      if (types.constructorAliases.has(node)) {
+        edits.push({ pos: node.getStart(source), end: node.end, text: types.constructorAliases.get(node).name });
         return;
       }
       if (ts.isNewExpression(node)) {
@@ -2101,6 +2136,12 @@ ${fields.map(field => `  ${field.key}: ${field.type} = undefined;\n`).join('')}}
         edits.push({ pos: node.end, end: node.end, text: ' : null)', after: true });
         visit(node.left);
         visit(node.right);
+        return;
+      }
+      // A fresh {} has no fields or effects. Keep its argument position
+      // without having to infer a record type with no fields.
+      if (types.emptyCopyArgument(node)) {
+        edits.push({ pos: node.getStart(source), end: node.end, text: 'false' });
         return;
       }
       // An object literal that is an instance of a class: the class's factory for its fields.
@@ -2539,13 +2580,15 @@ ${fields.map(field => `  ${field.key}: ${field.type} = undefined;\n`).join('')}}
           && (ts.isExpressionStatement(node.parent) || ts.isForStatement(node.parent) && node.parent.incrementor === node)
           && types.updatesOptionalNumber(node, env.s)) {
         const operand = strip(node.operand);
-        const receiver = ts.isPropertyAccessExpression(operand) && !operand.questionDotToken ? strip(operand.expression) : undefined;
+        const indexed = ts.isElementAccessExpression(operand) && ts.isNumericLiteral(operand.argumentExpression);
+        const receiver = (ts.isPropertyAccessExpression(operand) || indexed) && !operand.questionDotToken ? strip(operand.expression) : undefined;
         const plainReceiver = receiver && (receiver.kind === K.ThisKeyword
           || ts.isIdentifier(receiver) && !types.changedByClosure(checker.getSymbolAtLocation(receiver)));
         // (One Get and one Set, as the update does, so an accessor sees the same calls.)
         if (!ts.isIdentifier(operand) && !plainReceiver) jsFail(node, 'an optional numeric update needs a binding or a field of a name or `this`');
+        const member = indexed ? '[' + operand.argumentExpression.getText() + ']' : '.' + (operand.name?.text ?? '');
         const copy = ts.isIdentifier(operand) ? operand.getText()
-          : `${receiver.kind === K.ThisKeyword ? 'this' : receiver.text}${types.mayBeEmpty(operand) ? '!' : ''}.${operand.name.text}`;
+          : `${receiver.kind === K.ThisKeyword ? 'this' : receiver.text}${types.mayBeEmpty(operand) ? '!' : ''}${member}`;
         const step = node.operator === K.PlusPlusToken ? '+' : '-';
         const update = ` = (${copy} ?? NaN) ${step} 1`;
         if (ts.isPrefixUnaryExpression(node)) {

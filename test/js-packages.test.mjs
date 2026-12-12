@@ -2607,6 +2607,164 @@ test('package promises follow a built-in constructor selected in a required modu
   `, ['--compile-package', 'jobs']);
 });
 
+test('load-time configuration arrays dispatch own callbacks on constructed rows', async t => {
+  await matchesNode(t, [{ levels: {
+    'package.json': JSON.stringify({ name: 'levels', main: 'index.js', types: 'index.d.ts' }),
+    'index.d.ts': 'export function run(): string;',
+    'index.js': `
+      function Config(n, f) { this.size = n; this.fn = f; }
+      function double(n) { return n * 2; }
+      function plus(n) { return n + 3; }
+      var rows;
+      rows = [new Config(5, double), new Config(2, plus), new Config(7, double)];
+      exports.run = function() {
+        var text = '';
+        for (var i = 0; i < 3; i++) text += '/' + rows[i].fn(rows[i].size);
+        return text;
+      };`,
+  } }], "import { run } from 'levels'; export function trace(): string { return run(); }",
+  ['--compile-package', 'levels']);
+});
+
+const copyOptions = `
+  function own(o, k) { return Object.prototype.hasOwnProperty.call(o, k); }
+  exports.merge = function(target) {
+    var rest = Array.prototype.slice.call(arguments, 1);
+    while (rest.length) {
+      var from = rest.shift();
+      if (!from) continue;
+      if (typeof from !== 'object') throw new TypeError('object required');
+      for (var key in from) {
+        if (own(from, key)) target[key] = from[key];
+      }
+    }
+    return target;
+  };`;
+
+test('variadic assignment copies own fields in order and keeps explicit undefined', async t => {
+  await matchesNode(t, [{ settings: {
+    'package.json': JSON.stringify({ name: 'settings', main: 'index.js', types: 'index.d.ts' }),
+    'index.d.ts': 'export function run(): string;',
+    'merge.js': copyOptions,
+    'index.js': `
+      var tools = require('./merge');
+      function apply(flag) {
+        var change = flag ? { size: 0 } : {};
+        return tools.merge({ size: 5, label: 'original' }, change).size;
+      }
+      exports.run = function() {
+        var n = 0;
+        var a = tools.merge({ size: ++n, label: 'x' }, { size: ++n, active: false }, { size: ++n, label: '' });
+        var b = tools.merge({ size: 7 }, { size: undefined });
+        var c = tools.merge({}, { size: 2 }, {});
+        return n + '/' + a.size + '/' + a.active + '/' + a.label + '/' + typeof b.size
+          + '/' + Object.prototype.hasOwnProperty.call(b, 'size') + '/' + apply(true) + '/' + apply(false) + '/' + c.size;
+      };`,
+  } }], "import { run } from 'settings'; export function trace(): string { return run(); }",
+  ['--compile-package', 'settings']);
+});
+
+test('variadic assignment rejects a shared destination and non-record sources', t => {
+  for (const [args, message] of [['target, { n: 2 }', /fresh object literal/u], ['{ n: 2 }, 1', /plain record/u]]) {
+    const { write, compile } = workspace(t, [{ settings: {
+      'package.json': JSON.stringify({ name: 'settings', main: 'index.js', types: 'index.d.ts' }),
+      'index.d.ts': 'export function run(): number;',
+      'merge.js': copyOptions,
+      'index.js': `var tools = require('./merge');
+        exports.run = function() { var target = { n: 1 }; return tools.merge(${args}).n; };`,
+    } }]);
+    write('entry.ts', "import { run } from 'settings'; export function trace(): number { return run(); }");
+    const result = compile('--compile-package', 'settings');
+    assert.notEqual(result.status, 0, args);
+    assert.match(result.stderr, message, args);
+  }
+});
+
+test('constructed rows reject identity escapes, writes and inherited reads', t => {
+  for (const body of ['var alias = rows[i]; return alias.n;', 'rows[i].n++; return rows[i].n;', 'return rows[i].other;']) {
+    const { write, compile } = workspace(t, [{ levels: {
+      'package.json': JSON.stringify({ name: 'levels', main: 'index.js', types: 'index.d.ts' }),
+      'index.d.ts': 'export function run(i: number): number;',
+      'index.js': `function double(n) { return n * 2; }
+        function Config(n, f) { this.n = n; this.fn = f; }
+        Config.prototype.other = 1;
+        var rows;
+        rows = [new Config(5, double), new Config(2, double)];
+        exports.run = function(i) { ${body} };`,
+    } }]);
+    write('entry.ts', "import { run } from 'levels'; export function trace(): number { return run(0); }");
+    const result = compile('--compile-package', 'levels');
+    assert.notEqual(result.status, 0, body);
+    assert.match(result.stderr, /prototype|instance|mutable|load time|class/u, body);
+  }
+});
+
+test('package array counters and numeric lookup tables preserve missing reads', async t => {
+  await matchesNode(t, [{ counts: {
+    'package.json': JSON.stringify({ name: 'counts', main: 'index.js', types: 'index.d.ts' }),
+    'index.d.ts': 'export function run(): string;',
+    'index.js': `
+      function read(flag, i) {
+        var a = flag ? [20, 10] : new Uint16Array([65535, 1]);
+        return String(a[i]);
+      }
+      exports.run = function() {
+        var counts = [2, 3];
+        counts[0]++;
+        --counts[1];
+        counts[2]++;
+        return counts.join('/') + '/' + read(true, 1) + '/' + read(false, 0) + '/' + read(false, 5);
+      };`,
+  } }], "import { run } from 'counts'; export function trace(): string { return run(); }",
+  ['--compile-package', 'counts']);
+});
+
+const byteConstructors = `
+  exports.setTyped = function (on) {
+    exports.Bytes = on ? Uint8Array : Array;
+    exports.Words = on ? Uint16Array : Array;
+    exports.Signed = on ? Int32Array : Array;
+  };
+  exports.setTyped(typeof Uint8Array !== 'undefined');`;
+
+test('package constructors selected during initialization retain typed array semantics', async t => {
+  await matchesNode(t, [{ packed: {
+    'package.json': JSON.stringify({ name: 'packed', main: 'index.js', types: 'index.d.ts' }),
+    'index.d.ts': 'export function run(): string;',
+    'types.js': byteConstructors,
+    'index.js': `
+      var types = require('./types');
+      exports.run = function() {
+        var size = 1;
+        var a = new types.Bytes(++size);
+        var b = new types.Words(size);
+        var c = new types.Signed(size);
+        a[1] = -3;
+        b[1] = 65538;
+        c[1] = 4294967295;
+        return size + '/' + a.length + '/' + a[0] + '/' + a[1] + '/' + b[1] + '/' + c[1];
+      };`,
+  } }], "import { run } from 'packed'; export function trace(): string { return run(); }",
+  ['--compile-package', 'packed']);
+});
+
+test('package constructors reject reachable switches, alias escapes and shadowing', t => {
+  for (const body of ['types.setTyped(false);', 'types.Bytes = Array;', 'var x = types; x.Bytes = Array;',
+    'var Uint8Array = Array;']) {
+    const { write, compile } = workspace(t, [{ packed: {
+      'package.json': JSON.stringify({ name: 'packed', main: 'index.js', types: 'index.d.ts' }),
+      'index.d.ts': 'export function run(): number;',
+      'types.js': byteConstructors,
+      'index.js': `var types = require('./types');
+        exports.run = function() { ${body} return new types.Bytes(2).length; };`,
+    } }]);
+    write('entry.ts', "import { run } from 'packed'; export function trace(): number { return run(); }");
+    const result = compile('--compile-package', 'packed');
+    assert.notEqual(result.status, 0, body);
+    assert.match(result.stderr, /can change its Uint8Array constructor|Uint8Array is shadowed/u, body);
+  }
+});
+
 test('package promises do not rewrite a mutable constructor binding', t => {
   const { write, compile } = workspace(t, [{ jobs: {
     'package.json': JSON.stringify({ name: 'jobs', main: 'index.js', types: 'index.d.ts' }),

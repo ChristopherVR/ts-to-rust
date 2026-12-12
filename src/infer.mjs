@@ -885,7 +885,7 @@ export function inferTypes(model, { seeds, imported, recordClasses = new Map(), 
   function libraryMember(list, key) {
     return [...new Set(librariesOf(list))].flatMap(name => libraryType(name) ? builtinResult(libraryType(name), key) : []);
   }
-  const promiseAliases = new Map();
+  const constructorAliases = new Map();
   const contextualCallbacks = new Set();
   const settlers = new Map();
   const fulfillmentSlot = (node, context) => slot('fulfill:' + nodeId(node) + sfx(node, context), 'fulfillment');
@@ -2863,6 +2863,12 @@ export function inferTypes(model, { seeds, imported, recordClasses = new Map(), 
       case K.AwaitExpression: return fulfilled(typeOf(node.expression, context));
       case K.CallExpression: return call(node, context);
       case K.NewExpression: {
+        const exported = model.exportedGlobal(strip(node.expression));
+        if (exported && TYPED_ARRAY_NAMES.includes(exported.name)) {
+          constructorAliases.set(strip(node.expression), exported);
+          for (const argument of node.arguments ?? []) typeOf(argument, context);
+          return ['lib:' + exported.name];
+        }
         if (ts.isIdentifier(node.expression) && node.expression.text === 'Array' && builtinPath(node.expression)
             && node.arguments?.length === 1) {
           const length = typeOf(node.arguments[0], context);
@@ -3246,6 +3252,7 @@ export function inferTypes(model, { seeds, imported, recordClasses = new Map(), 
     if (depth || !ts.isIdentifier(callee)) return undefined;
     const declaration = model.valueAt(callee)?.valueDeclaration;
     if (!declaration || !ts.isFunctionDeclaration(declaration) || declaration.parameters.length !== 2 || !declaration.body
+        || declaration.asteriskToken || isAsync(declaration) || declaration.parameters.some(p => p.initializer || p.dotDotDotToken)
         || declaration.body.statements.length !== 1 || !ts.isReturnStatement(declaration.body.statements[0])) return undefined;
     const name = declaration.name && checker.getSymbolAtLocation(declaration.name);
     if (!name || runtimeAssigned(name)) return undefined;
@@ -3260,9 +3267,71 @@ export function inferTypes(model, { seeds, imported, recordClasses = new Map(), 
   // and writes the first defined value for each key to a fresh object.
   // Recognize the complete loop, including the guard and traversal order.
   const defaultsCopies = new Map();
+  const emptyCopyArguments = new WeakSet();
   function defaultsHelper(fn) {
-    if (!defaultsHelpers.has(fn)) defaultsHelpers.set(fn, matchDefaults(fn));
+    if (!defaultsHelpers.has(fn)) defaultsHelpers.set(fn, matchDefaults(fn) || (matchAssign(fn) && 'assign'));
     return defaultsHelpers.get(fn);
+  }
+  // A second form copies own properties in order onto argument zero.
+  // Its return value can be built as a fresh record only at calls whose
+  // destination is itself a fresh literal. Sources must be plain records.
+  function matchAssign(fn) {
+    if (fn.parameters.length !== 1 || !fn.body || !ts.isBlock(fn.body) || fn.body.statements.length !== 3
+        || fn.asteriskToken || isAsync(fn) || ts.isArrowFunction(fn)) return false;
+    const [param] = fn.parameters;
+    if (!ts.isIdentifier(param.name) || param.initializer || param.dotDotDotToken) return false;
+    const same = (a, b) => ts.isIdentifier(a) && checker.getSymbolAtLocation(a) === checker.getSymbolAtLocation(b);
+    const single = statement => ts.isBlock(statement) && statement.statements.length === 1 ? statement.statements[0] : statement;
+    const variable = statement => {
+      const list = ts.isVariableStatement(statement) && statement.declarationList;
+      const decl = list && list.declarations.length === 1 && list.declarations[0];
+      return decl && ts.isIdentifier(decl.name) && decl.initializer && decl;
+    };
+    const [start, loop, end] = fn.body.statements;
+    const list = variable(start);
+    if (!list || !ts.isReturnStatement(end) || !end.expression || !same(end.expression, param.name)
+        || !ts.isWhileStatement(loop) || !ts.isBlock(loop.statement)) return false;
+    const slice = list.initializer;
+    if (!ts.isCallExpression(slice) || slice.questionDotToken || slice.arguments.length !== 2
+        || slice.expression.getText().replace(/\s+/gu, '') !== 'Array.prototype.slice.call'
+        || !builtinPath(slice.expression) || !ts.isIdentifier(slice.arguments[0]) || slice.arguments[0].text !== 'arguments'
+        || checker.getSymbolAtLocation(slice.arguments[0])?.valueDeclaration
+        || !ts.isNumericLiteral(slice.arguments[1]) || Number(slice.arguments[1].text) !== 1) return false;
+    const listMember = (node, key) => ts.isPropertyAccessExpression(node) && !node.questionDotToken
+      && node.name.text === key && same(node.expression, list.name);
+    if (!listMember(loop.expression, 'length')) return false;
+    const body = loop.statement.statements;
+    const source = body.length >= 2 && variable(body[0]);
+    if (!source || !ts.isCallExpression(source.initializer) || source.initializer.questionDotToken
+        || !listMember(source.initializer.expression, 'shift') || source.initializer.arguments.length) return false;
+    let i = 1;
+    const skip = body[i];
+    if (ts.isIfStatement(skip) && !skip.elseStatement && ts.isPrefixUnaryExpression(skip.expression)
+        && skip.expression.operator === K.ExclamationToken && same(skip.expression.operand, source.name)
+        && ts.isContinueStatement(single(skip.thenStatement)) && !single(skip.thenStatement).label) i++;
+    const check = body[i];
+    // The error branch cannot run for a plain record.
+    if (check && ts.isIfStatement(check) && !check.elseStatement && ts.isBinaryExpression(check.expression)
+        && check.expression.operatorToken.kind === K.ExclamationEqualsEqualsToken
+        && ts.isTypeOfExpression(check.expression.left) && same(check.expression.left.expression, source.name)
+        && ts.isStringLiteral(check.expression.right) && check.expression.right.text === 'object'
+        && ts.isThrowStatement(single(check.thenStatement))) i++;
+    const each = body[i];
+    if (i !== body.length - 1 || !ts.isForInStatement(each) || !same(each.expression, source.name)
+        || !ts.isVariableDeclarationList(each.initializer) || each.initializer.declarations.length !== 1) return false;
+    const [key] = each.initializer.declarations;
+    if (!ts.isIdentifier(key.name) || key.initializer
+        || new Set([param, list, source, key].map(d => d.name.text)).size !== 4) return false;
+    const guard = single(each.statement);
+    if (!ts.isIfStatement(guard) || guard.elseStatement) return false;
+    const own = ownKeyTest(guard.expression);
+    const store = single(guard.thenStatement);
+    const indexed = (node, base) => ts.isElementAccessExpression(node) && !node.questionDotToken
+      && same(node.expression, base) && same(node.argumentExpression, key.name);
+    return Boolean(own && same(own[0], source.name) && same(own[1], key.name)
+      && ts.isExpressionStatement(store) && ts.isBinaryExpression(store.expression)
+      && store.expression.operatorToken.kind === K.EqualsToken && indexed(store.expression.left, param.name)
+      && indexed(store.expression.right, source.name));
   }
   function matchDefaults(fn) {
     if (fn.parameters.length || !fn.body || !ts.isBlock(fn.body) || fn.body.statements.length !== 3
@@ -3313,22 +3382,27 @@ export function inferTypes(model, { seeds, imported, recordClasses = new Map(), 
       return id;
     });
     const root = slot('defaults-result:' + suffix, 'defaults result');
-    defaultsCopies.set(suffix, { inputs, fn, node });
+    const assign = defaultsHelper(fn) === 'assign';
+    defaultsCopies.set(suffix, { inputs, fn, node, assign });
+    for (const argument of node.arguments) {
+      const value = strip(argument);
+      if (ts.isObjectLiteralExpression(value) && !value.properties.length) emptyCopyArguments.add(value);
+    }
     const output = recordInfo(root);
     const supplied = new Set();
-    for (const id of inputs) {
+    for (const id of assign ? [...inputs].reverse() : inputs) {
       const facts = read(id);
       for (const source of recordsOf(facts)) {
         const record = recordInfo(source);
         for (const [key, field] of record.fields) {
-          if (supplied.has(key) || Object.hasOwn(Object.prototype, key)) continue;
+          if (supplied.has(key) || !assign && Object.hasOwn(Object.prototype, key)) continue;
           if (!output.fields.has(key)) {
             output.fields.set(key, slot('defaults-field:' + suffix + ':' + key, key));
             changed = true;
           }
           const values = read(field);
-          add(output.fields.get(key), values.filter(value => value !== 'undefined'));
-          if (values.length && !values.includes('undefined') && !record.optional.has(key) && !facts.some(isEmpty)) supplied.add(key);
+          add(output.fields.get(key), assign ? values : values.filter(value => value !== 'undefined'));
+          if (values.length && (assign || !values.includes('undefined')) && !record.optional.has(key) && !facts.some(isEmpty)) supplied.add(key);
         }
       }
     }
@@ -3595,7 +3669,9 @@ export function inferTypes(model, { seeds, imported, recordClasses = new Map(), 
   // extension): compiled code runs without a JavaScript host, so reading it gives `undefined`.
   // ECMAScript is what TypeScript's lib.es*.d.ts files declare; host typings (@types/node)
   // and undeclared names are not.
-  const ecmascript = decl => /(^|[\\/])lib\.es[\w.]*\.d\.ts$/u.test(decl.getSourceFile().fileName);
+  function ecmascript(decl) {
+    return /(^|[\\/])lib\.es[\w.]*\.d\.ts$/u.test(decl.getSourceFile().fileName);
+  }
   function absentBuiltin(node) {
     const global = node.expression;
     if (!ts.isIdentifier(global) || node.questionDotToken) return false;
@@ -3703,7 +3779,7 @@ export function inferTypes(model, { seeds, imported, recordClasses = new Map(), 
     }
     const exported = model.exportedGlobal(node);
     if (exported?.name !== 'Promise') return false;
-    promiseAliases.set(node, exported.target);
+    constructorAliases.set(node, exported);
     return true;
   }
   function fulfilled(list) {
@@ -5346,12 +5422,12 @@ export function inferTypes(model, { seeds, imported, recordClasses = new Map(), 
     // An ordinary array, Buffer and Uint8Array are three different runtime
     // alternatives (Array.isArray and Buffer.isBuffer can distinguish them).
     const arrays = [...new Set(rest.filter(fact => fact.startsWith('array:')).map(canonicalFact))];
-    const bytes = typedFacts.every(fact => fact === 'lib:Buffer' || fact === 'lib:Uint8Array');
+    const compatibleViews = typedFacts.filter(fact => fact !== 'lib:Buffer').length <= 1;
     // A class hierarchy has one identity-bearing handle in a value union.
     // A plain array would need the same slot, while byte views have their own.
     const handle = kinds.has('class') && !arrays.length && lowestCommonClass(classesOf(rest));
     const objects = typedFacts.length + arrays.length + (handle ? 1 : 0);
-    if (rest.length > 1 && arrays.length <= 1 && (objects <= 1 || bytes)
+    if (rest.length > 1 && arrays.length <= 1 && compatibleViews
         && (objects > 1 || rest.some(fact => PRIMITIVES.includes(fact)))
         && rest.every(fact => PRIMITIVES.includes(fact) || fact === 'lib:Date' || typedFacts.includes(fact)
           || fact.startsWith('array:') || handle && fact.startsWith('class:'))
@@ -5499,6 +5575,7 @@ export function inferTypes(model, { seeds, imported, recordClasses = new Map(), 
       if (Array.isArray(value)) return mutatedCollections.has('array:' + id) || value.some(modified);
       return mutatedCollections.has('record:' + id) || [...value.props.values()].some(prop => modified(prop.value));
     }
+    if (table.ns.rows) return modified(table.object);
     return read(tableSlots.get(table)).some(fact => mutatedCollections.has(canonicalFact(fact)))
       || [...table.object.props.values()].some(prop => modified(prop.value));
   }
@@ -5518,9 +5595,14 @@ export function inferTypes(model, { seeds, imported, recordClasses = new Map(), 
     unnamedPosition,
     callbackWidth,
     callbackArgument: (fn, s, i, classRef) => resultFor(callbackPosition(fn, s, i), classRef),
+    emptyCopyArgument: node => emptyCopyArguments.has(node),
+    defaultsBody: (fn, s) => defaultsCopies.get(s)?.fn === fn,
     defaultsCopy(fn, suffix, classRef) {
       const copy = defaultsCopies.get(suffix);
       if (copy?.fn !== fn) return;
+      if (copy.assign && (!copy.node.arguments.length || !ts.isObjectLiteralExpression(strip(copy.node.arguments[0])))) {
+        jsFail(copy.node, 'a variadic assignment needs a fresh object literal destination');
+      }
       const fields = new Map();
       const params = copy.inputs.map((id, index) => {
         const facts = read(id);
@@ -5530,15 +5612,17 @@ export function inferTypes(model, { seeds, imported, recordClasses = new Map(), 
         }
         const record = recordInfo(sources[0]);
         for (const [key, field] of record.fields) {
-          if (Object.hasOwn(Object.prototype, key)) continue;
+          if (copy.assign && key === '__proto__') jsFail(copy.node, 'assignment to __proto__ is unsupported');
+          if (!copy.assign && Object.hasOwn(Object.prototype, key)) continue;
           if (!/^[A-Za-z_$][\w$]*$/u.test(key)) jsFail(copy.node, 'defaults need identifier keys');
           if (!fields.has(key)) fields.set(key, []);
           const optional = record.optional.has(key);
           fields.get(key).push({ index, optional, maybe: optional || read(field).includes('undefined') });
         }
+        if (emptyCopyArguments.has(strip(copy.node.arguments[index]))) return undefined;
         return resultFor(id, classRef);
       });
-      return { fields, params };
+      return { fields, params, assign: copy.assign };
     },
     // The argument expressions a parameter of a nested function receives, when calls of the
     // package are the only way it gets values ('missing' for a left-out argument), or undefined.
@@ -5667,7 +5751,7 @@ export function inferTypes(model, { seeds, imported, recordClasses = new Map(), 
     consumerMethods,
     tableMutated,
     tableType: (table, classRef) => resultFor(tableSlots.get(table), classRef),
-    promiseAliases,
+    constructorAliases,
     contextualCallbacks,
     arrayElementType(node, classRef, s = '') {
       if (!ts.isIdentifier(node.expression) || node.expression.text !== 'Array' || !builtinPath(node.expression)) return;

@@ -974,7 +974,22 @@ function lookupTables(model, heap, fileOf, isDefaultsCall) {
     names.add(name);
     return name;
   }
-  function literal(value, table, seen) {
+  // Rebuild only dense constructor tables whose rows cannot escape from
+  // their constructor. Each assignment stores one argument as an own field.
+  function rowConstructor(entry) {
+    if (!ts.isNewExpression(entry) || !ts.isIdentifier(entry.expression)) return false;
+    const fn = model.valueAt(entry.expression)?.valueDeclaration;
+    if (!fn || !ts.isFunctionDeclaration(fn) || !fn.body
+        || fn.parameters.some(p => !ts.isIdentifier(p.name) || p.initializer || p.dotDotDotToken)) return false;
+    return fn.body.statements.every(statement => {
+      if (!ts.isExpressionStatement(statement)) return false;
+      const expr = statement.expression;
+      return ts.isBinaryExpression(expr) && expr.operatorToken.kind === K.EqualsToken
+        && ts.isPropertyAccessExpression(expr.left) && expr.left.expression.kind === K.ThisKeyword
+        && ts.isIdentifier(expr.right) && fn.parameters.some(p => p.name.text === expr.right.text);
+    });
+  }
+  function literal(value, table, seen, row = false) {
     if (value instanceof JsFunction) {
       const fn = value.node;
       if (usesThis(fn, true) || fn.asteriskToken || ts.findAncestor(fn.parent, ts.isFunctionLike)
@@ -987,12 +1002,13 @@ function lookupTables(model, heap, fileOf, isDefaultsCall) {
       return handler.name;
     }
     if (!(value instanceof JsObject)) return materialize(value, heap).text;
-    if (seen.has(value) || value.builtin || value.proto !== null && value.proto !== heap.ObjectPrototype) return;
+    if (seen.has(value) || value.builtin || !row && value.proto !== null && value.proto !== heap.ObjectPrototype) return;
     seen.add(value);
     const parts = [];
     for (const key of ownKeys(value)) {
       const prop = value.props.get(key);
       if (typeof key !== 'string' || key === '__proto__' || !prop.enumerable || !('value' in prop)) return;
+      if (row && (Array.isArray(prop.value) || prop.value instanceof JsObject && !(prop.value instanceof JsFunction))) return;
       const part = literal(prop.value, table, seen);
       if (part === undefined) return;
       parts.push(JSON.stringify(key) + ': ' + part);
@@ -1006,10 +1022,17 @@ function lookupTables(model, heap, fileOf, isDefaultsCall) {
     // the table, write through it, or expose the table itself.
     const locals = new SymbolMap();
     for (const { kind, info } of module.declarations) {
-      if (kind !== 'variable' || !info.failure || info.mutableState || !info.init
-          || !ts.isObjectLiteralExpression(strip(info.init))) continue;
+      if (kind !== 'variable' || !info.failure || info.mutableState) continue;
       const state = heap.modules.get(module.file);
       const object = state?.scope.vars.get(info.name)?.value;
+      const origin = Array.isArray(object) && heap.arrayOrigin(object);
+      if (origin && object.length && object.length === origin.elements.length && !heap.isMutatedArray(object)
+          && origin.elements.every(rowConstructor)
+          && object.every(row => row instanceof JsObject && !(row instanceof JsFunction) && !row.builtin)) {
+        locals.set(info.symbol, { object, declaration: info.declaration, rows: true, origin });
+        continue;
+      }
+      if (!info.init || !ts.isObjectLiteralExpression(strip(info.init))) continue;
       if (object instanceof JsObject && object.origin === strip(info.init) && object.mutated) {
         locals.set(info.symbol, { object, declaration: info.declaration });
       }
@@ -1025,6 +1048,21 @@ function lookupTables(model, heap, fileOf, isDefaultsCall) {
         if (!ns || !ns.target && !ns.object || node === ns.declaration.name) return;
         const parent = node.parent;
         const index = ts.isElementAccessExpression(parent) && parent.expression === node;
+        if (ns.rows) {
+          if (ts.isBinaryExpression(parent) && parent.left === node && parent.right === ns.origin
+              && parent.operatorToken.kind === K.EqualsToken && ts.isExpressionStatement(parent.parent)
+              && ts.isSourceFile(parent.parent.parent)) return;
+          // Project only immediate reads of own fields. The prototype,
+          // object identity and any inherited members must be unobservable.
+          const access = parent.parent;
+          if (!index || !ts.findAncestor(parent, ts.isFunctionLike)
+              || !ts.isPropertyAccessExpression(access) || access.expression !== parent
+              || ts.isAssignmentTarget(access) || ts.isDeleteExpression(access.parent)
+              || !ns.object.every(row => row.props.has(access.name.text))) {
+            escaped.add(ns);
+            return;
+          }
+        }
         const enumerate = ts.isForInStatement(parent) && parent.expression === node;
         const builtin = ts.isCallExpression(parent) && parent.arguments[0] === node
           && ['Object.keys', 'Object.values', 'Object.entries', 'Object.hasOwn', 'Object.prototype.hasOwnProperty.call']
@@ -1041,6 +1079,15 @@ function lookupTables(model, heap, fileOf, isDefaultsCall) {
     for (const [ns, reads] of [...uses, ...defaults]) {
       if (escaped.has(ns)) continue;
       const object = ns.object ?? heap.exportsOf(ns.target);
+      if (ns.rows) {
+        const table = { ns, module, object, record: true, name: fresh('tsrRows'), handlers: new Set() };
+        const rows = object.map(row => literal(row, table, new Set(), true));
+        if (rows.every(text => text !== undefined)) {
+          table.text = '[' + rows.join(', ') + ']';
+          for (const read of reads) tables.set(read, table);
+        }
+        continue;
+      }
       if (!(object instanceof JsObject) || object instanceof JsFunction || !object.props.size) continue;
       const record = defaults.get(ns) === reads;
       const table = { ns, module, object, record, name: fresh('tsrExportTable'), handlers: new Set() };

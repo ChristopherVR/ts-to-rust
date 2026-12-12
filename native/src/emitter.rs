@@ -9590,20 +9590,20 @@ fn union_module(output: &str) -> String {
             })
             .collect();
         // Buffers and class handles have identity. Owned vectors never compare by
-        // contents. In mixed unions the Array variant is reserved for Uint8Array.
+        // contents. In mixed unions Array holds typed elements and List ordinary ones.
         for (suffix, params, bounds) in [
             ("Buffer", "B", "B: PartialEq"),
-            ("BufferOrArray", "B", "B: PartialEq"),
+            ("BufferOrArray", "B, A", "B: PartialEq, A"),
             ("BufferOrList", "B, T", "B: PartialEq, T"),
-            ("BufferOrArrayOrList", "B, T", "B: PartialEq, T"),
-            ("ArrayOrList", "T", "T"),
+            ("BufferOrArrayOrList", "B, A, T", "B: PartialEq, A, T"),
+            ("ArrayOrList", "A, T", "A, T"),
             ("BufferOrObject", "B, O", "B: PartialEq, O: PartialEq"),
             (
                 "BufferOrArrayOrObject",
-                "B, O",
-                "B: PartialEq, O: PartialEq",
+                "B, A, O",
+                "B: PartialEq, A, O: PartialEq",
             ),
-            ("ArrayOrObject", "O", "O: PartialEq"),
+            ("ArrayOrObject", "A, O", "A, O: PartialEq"),
         ] {
             let mixed = name.replace("Array", suffix);
             if !output.contains(&format!("__tsr_union::{mixed}<"))
@@ -9616,7 +9616,7 @@ fn union_module(output: &str) -> String {
             for variant in suffix.split("Or") {
                 let ty = match variant {
                     "Buffer" => "B",
-                    "Array" => "::std::vec::Vec<u8>",
+                    "Array" => "::std::vec::Vec<A>",
                     "List" => "::std::vec::Vec<T>",
                     "Object" => "O",
                     _ => unreachable!(),
