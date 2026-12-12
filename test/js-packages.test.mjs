@@ -3057,6 +3057,103 @@ test('package method guards short circuit for non-streams and preserve earlier c
   `, ['--compile-package', 'readers']);
 });
 
+test('shared numeric arrays and byte views preserve indexed reads, bounds and alias mutations', async t => {
+  await matchesNode(t, [{ checksum: {
+    'package.json': JSON.stringify({ name: 'checksum', main: 'index.js', types: 'index.d.ts' }),
+    'index.d.ts': 'export function run(): string;',
+    'index.js': `
+      function Reader(data) { this.data = data; }
+      Reader.prototype.read = function() {
+        var i = 0;
+        var result = this.data.length + "/";
+        while (i < this.data.length) {
+          result += (this.data[i++] ^ 255) + ",";
+        }
+        return result + (this.data[i++] === undefined) + "/" + i;
+      };
+      function run() {
+        var list = [1, 256];
+        var a = new Reader(list);
+        var b = new Reader(new Uint8Array([0, 255]));
+        var c = new Reader(Buffer.from("ab"));
+        var first = a.read();
+        list.push(5);
+        return first + a.read() + b.read() + c.read();
+      }
+      exports.run = run;
+    `,
+  } }], `
+    import { run } from 'checksum';
+    export function main(): string { return run(); }
+  `, ['--compile-package', 'checksum']);
+});
+
+test('package checksum reads narrow shared arrays and convert string elements for bitwise math', async t => {
+  await matchesNode(t, [{ lookup: {
+    'package.json': JSON.stringify({ name: 'lookup', main: 'index.js', types: 'index.d.ts' }),
+    'index.d.ts': 'export function run(): string;',
+    'index.js': `
+      function kind(x) {
+        if (typeof x === "string") return "text";
+        return "bytes";
+      }
+      function sum(bytes) {
+        var crc = 255;
+        for (var i = 0; i < bytes.length; i++) crc = crc ^ bytes[i];
+        return crc;
+      }
+      function Reader(data) { this.data = data; }
+      Reader.prototype.check = function() {
+        var input = this.data;
+        var binary = kind(input) !== "text";
+        if (binary) return sum(input);
+        return input.charCodeAt(0);
+      };
+      function run() {
+        var list = [12, "5"];
+        var a = new Reader(list);
+        list.push("bad");
+        return [a.check(), new Reader("x").check(), new Reader(Buffer.from("6")).check(),
+          new Reader(new Uint8Array([4])).check()].join("|");
+      }
+      exports.run = run;
+    `,
+  } }], `
+    import { run } from 'lookup';
+    export function main(): string { return run(); }
+  `, ['--compile-package', 'lookup']);
+});
+
+test('mixed shared reads evaluate the index before a nullish receiver throws', async t => {
+  await matchesNode(t, [{ lookup: {
+    'package.json': JSON.stringify({ name: 'lookup', main: 'index.js', types: 'index.d.ts' }),
+    'index.d.ts': 'export function run(): string;',
+    'index.js': `
+      function Reader(data) { this.data = data; }
+      Reader.prototype.lookup = function() {
+        var i = 0;
+        try {
+          var item = this.data[i++];
+          return String(item) + "/" + this.data.length;
+        } catch (err) {
+          return String(err) + "/" + i;
+        }
+      };
+      function run() {
+        var list = [22];
+        var a = new Reader(list);
+        list.push(23);
+        return [a.lookup(), new Reader(new Uint8Array([9])).lookup(),
+          new Reader("hi").lookup(), new Reader(null).lookup(), new Reader(undefined).lookup()].join("|");
+      }
+      exports.run = run;
+    `,
+  } }], `
+    import { run } from 'lookup';
+    export function main(): string { return run(); }
+  `, ['--compile-package', 'lookup']);
+});
+
 test('mixed byte reader windows preserve method errors and bound evaluation order', async t => {
   await matchesNode(t, [{ readers: {
     'package.json': JSON.stringify({ name: 'readers', main: 'index.js', types: 'index.d.ts' }),

@@ -117,6 +117,8 @@ A package can store a type check in a local flag such as `var binary = kind(inpu
 
 An immutable boolean exported by a required module can select a branch during inference. For example, a feature check for `Uint8Array` can choose a typed output array while keeping the ordinary array fallback for environments where the check is false. A class extending another module’s constructor imports that constructor under a fresh name to avoid collisions with local bindings.
 
+A numeric index or `length` read can select between a shared array, a typed array, a Buffer and a string. The shared array keeps its identity when another reference changes its contents. The index runs once, even if the receiver is null or undefined. Missing elements read as `undefined` and numeric operators such as `^` convert numeric strings as in JavaScript.
+
 A reader can distinguish ordinary arrays from typed views with `Array.isArray` or `instanceof`. On a field holding a Buffer or Uint8Array, `subarray(start, end)` keeps the byte view’s kind. The bounds can be omitted. If the same field can hold ordinary arrays, strings, `null` or `undefined`, a missing receiver throws before the bounds run. An ordinary array or string throws after evaluating the bounds. Storing a window as owned bytes requires that copying it cannot change observable behavior.
 
 ## Step 3: type inference

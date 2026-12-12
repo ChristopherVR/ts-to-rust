@@ -486,8 +486,12 @@ export function createPromiseLowering(ctx) {
       const value = { kind: 'variable', name: argument };
       const settle = { kind: 'settle', name: resolver, reject };
       if (reject) {
-        if (input && !['text', 'f64', 'bool', 'bigint', 'symbol'].includes(input)) fail(node, 'unsupported then rejection type');
-        settle.value = primitiveReason(input, input ? value : { kind: 'void' });
+        if (input?.startsWith('class<') && input === `class<${ctx.errorRoot()?.name}>`) {
+          settle.value = { kind: 'errorobject', value };
+        } else {
+          if (input && !['text', 'f64', 'bool', 'bigint', 'symbol'].includes(input)) fail(node, 'unsupported then rejection type');
+          settle.value = primitiveReason(input, input ? value : { kind: 'void' });
+        }
       } else {
         if ((input ?? 'void') === inner || promisedOf(input) === inner) {
           if (input) settle.value = value;

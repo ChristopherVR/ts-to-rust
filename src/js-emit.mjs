@@ -1694,6 +1694,37 @@ ${fields.map(field => `  ${field.key}: ${field.type} = undefined;\n`).join('')}}
     }
     return arrayLikeHelpers.get(key).name;
   }
+  // The ordinary array is a shared handle. Read its storage only after
+  // evaluating the index, since the index expression can mutate an alias.
+  function mixedReadHelper(node, spec) {
+    const module = moduleOf(node);
+    const { array, views, text, indexed, empty } = spec;
+    const key = JSON.stringify([module.file, 'mixedRead', spec]);
+    if (!arrayLikeHelpers.has(key)) {
+      let name = 'tsrReadArray' + arrayLikeHelpers.size;
+      while (module.source.identifiers.has(name)) name += '_';
+      const input = [array, ...views, ...(text ? ['string'] : []), ...empty].join(' | ');
+      const read = indexed ? '[index]' : '.length';
+      const result = !indexed ? 'number' : spec.strings ? 'number | string | undefined' : 'number | undefined';
+      let code = `function ${name}(value: ${input}${indexed ? ', index: number' : ''}): ${result} {\n`;
+      const globals = [...views, ...(empty.length ? ['TypeError', ...(indexed ? ['String'] : [])] : [])];
+      for (const global of globals) {
+        const symbol = checker.resolveName(global, module.source, ts.SymbolFlags.Value, false);
+        if (symbol?.valueDeclaration?.getSourceFile() === module.source) jsFail(node, global + ' is shadowed in a mixed array read');
+      }
+      for (const base of empty) {
+        const key = indexed ? '" + String(index) + "' : 'length';
+        code += `  if (value === ${base}) throw new TypeError("Cannot read properties of ${base} (reading '${key}')");\n`;
+      }
+      if (text) code += `  if (typeof value === "string") return value${read};\n`;
+      for (const view of views) {
+        const test = view === 'Buffer' ? 'Buffer.isBuffer(value)' : 'value instanceof ' + view;
+        code += `  if (${test}) return value${read};\n`;
+      }
+      arrayLikeHelpers.set(key, { module, name, text: code + `  return value.items${read};\n}\n` });
+    }
+    return arrayLikeHelpers.get(key).name;
+  }
   // A nullish receiver throws before the bounds are evaluated. A present
   // receiver with no subarray method throws after evaluating both bounds.
   function subarrayHelper(node, spec, typed) {
@@ -1932,6 +1963,7 @@ ${fields.map(field => `  ${field.key}: ${field.type} = undefined;\n`).join('')}}
     const chained = [];
     const localChains = [];
     const splitArguments = [];
+    const mixedReceivers = new Set();
     (function visit(node) {
       const subarray = ts.isCallExpression(node) && types.subarrayCall(node, env.s, classRef);
       if (subarray) {
@@ -2125,7 +2157,7 @@ ${fields.map(field => `  ${field.key}: ${field.type} = undefined;\n`).join('')}}
       // guard call proved by constant arguments) asserts the narrower type.
       if ((ts.isIdentifier(node) || ts.isPropertyAccessExpression(node)) && !isWriteTarget(node)
           && !(ts.isPropertyAccessExpression(node.parent) && node.parent.name === node)) {
-        const narrowed = types.narrowedType(node, env.s);
+        const narrowed = types.narrowedType(node, env.s, classRef);
         if (narrowed) {
           edits.push({ pos: node.getStart(source), end: node.getStart(source), text: '(' });
           edits.push({ pos: node.end, end: node.end, text: ` as ${narrowed})`, after: true });
@@ -2627,6 +2659,23 @@ ${fields.map(field => `  ${field.key}: ${field.type} = undefined;\n`).join('')}}
         && !types.holdsEmptyElements(node, env.s)) {
         edits.push({ pos: node.end, end: node.end, text: '!', after: true });
       }
+      const mixed = (ts.isElementAccessExpression(node) || ts.isPropertyAccessExpression(node) && node.name.text === 'length')
+        && !node.questionDotToken && !isWriteTarget(node) && !ts.isDeleteExpression(node.parent)
+        && types.mixedArrayRead(node, env.s, classRef);
+      if (mixed) {
+        const name = mixedReadHelper(node, mixed);
+        const receiver = node.expression;
+        mixedReceivers.add(receiver);
+        edits.push({ pos: node.getStart(source), end: node.getStart(source), text: name + '(' });
+        visit(receiver);
+        if (mixed.indexed) {
+          const index = node.argumentExpression;
+          edits.push({ pos: receiver.end, end: index.getStart(source), text: ', ', after: true });
+          visit(index);
+          edits.push({ pos: index.end, end: node.end, text: ')', after: true });
+        } else edits.push({ pos: receiver.end, end: node.end, text: ')', after: true });
+        return;
+      }
       // A member access on a value that may be `null` or `undefined` throws a TypeError in
       // JavaScript; the access asserts its receiver (the native code panics, and a catch clause
       // around it fails closed).
@@ -2890,7 +2939,7 @@ ${fields.map(field => `  ${field.key}: ${field.type} = undefined;\n`).join('')}}
         }
       }
       if (ts.isExpression(node) && !(ts.isParenthesizedExpression(node.parent) || ts.isAsExpression(node.parent)
-          || ts.isNonNullExpression(node.parent)) && types.sharedUse(node, env.s)) {
+          || ts.isNonNullExpression(node.parent)) && !mixedReceivers.has(node) && types.sharedUse(node, env.s)) {
         const wrapper = types.sharedUse(node, env.s);
         const parent = node.parent;
         const read = (ts.isElementAccessExpression(parent) || ts.isPropertyAccessExpression(parent)) && parent.expression === node

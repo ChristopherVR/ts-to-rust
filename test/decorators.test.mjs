@@ -695,6 +695,43 @@ export function run(): string {
 ` });
 });
 
+test('local static fields are shared per declaration and survive the enclosing call', t => {
+  matchesNode(t, { 'entry.ts': `let log = '';
+function seed(label: string, n: number): number { log += label; return n; }
+function make(start: number, step: number) {
+  class Counter {
+    static total = seed('a', start);
+    static step = seed('b', step);
+    static next(): number { Counter.total += Counter.step; return Counter.total; }
+    read(): number { return Counter.total; }
+    advance(): number { return Counter.next() + step; }
+  }
+  const a = new Counter();
+  const b = new Counter();
+  Counter.total++;
+  return { read: () => a.read(), advance: () => b.advance(), next: () => Counter.next() };
+}
+function local(n: number): number {
+  const Local = class { static count = n; static bump(): number { return ++this.count; } };
+  Local.count += 3;
+  return Local.bump();
+}
+function sequence(start: number) {
+  class Counter {
+    static count = start;
+    static next() { return ++Counter.count; }
+  }
+  return () => Counter.next();
+}
+export function run(): string {
+  const left = make(1, 2);
+  const right = make(10, 3);
+  const next = sequence(10);
+  return [left.read(), right.advance(), left.next(), right.read(), left.advance(), right.next(),
+    left.read(), local(2), local(7), next(), next()].join(',') + ':' + log;
+}` });
+});
+
 test('replaced classes keep static writes; unrelated replacement classes; addInitializer once defined throws', t => {
   matchesNode(t, { 'entry.ts': `const log: string[] = [];
 
@@ -778,6 +815,8 @@ test('decorators, mixins and classes in functions fail closed where they would d
     ['export function f(k: number): number { let j = k; class P { n(): number { return j; } } j += 1; return new P().n(); }', /class declarations in functions are unsupported here/u],
     ['export function f(k: number): number { const P = class { n = k; }; return new P().n; }', /can use k from the function only in its constructor and instance methods/u],
     ['export function f(k: number): number { class P { n(): number { return k; } } const K = P; return new K().n(); }', /class declarations in functions are unsupported here/u],
+    ['export function f(): number { class C { static x = 1; static y = this.x; } return C.y; }', /class declarations in functions are unsupported here/u],
+    ['export function f(): number { class C { static n = 1; } class D extends C {} return D.n; }', /class declarations in functions are unsupported here/u],
   ]) {
     write('entry.ts', source);
     const result = compile();

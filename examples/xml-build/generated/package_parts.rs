@@ -3821,7 +3821,7 @@ fn __tsr_m3_find_node_list_builtin0(list: &NodeList, predicate: &mut dyn FnMut(&
 
 #[allow(clippy::unnecessary_unwrap)]
 fn __tsr_m5_is_valid_dom_exception_code(value: ::core::option::Option<self::__tsr_union::NumberOrString>) -> bool {
-    (((value.as_ref()).map(|__tsr_chain38| ::core::matches!(&__tsr_chain38, self::__tsr_union::NumberOrString::Number(_)))).unwrap_or(false) && (match &value.as_ref().expect("value is not undefined") { self::__tsr_union::NumberOrString::Number(value) => *value, _ => ::core::panic!("value is not a number") } >= 1_f64)) && (match &value.as_ref().expect("value is not undefined") { self::__tsr_union::NumberOrString::Number(value) => *value, _ => ::core::panic!("value is not a number") } <= 25_f64)
+    ((if value.is_none() { false } else { ::core::matches!(&value.as_ref().expect("value is not undefined"), self::__tsr_union::NumberOrString::Number(_)) }) && (match &value.as_ref().expect("value is not undefined") { self::__tsr_union::NumberOrString::Number(value) => *value, _ => ::core::panic!("value is not a number") } >= 1_f64)) && (match &value.as_ref().expect("value is not undefined") { self::__tsr_union::NumberOrString::Number(value) => *value, _ => ::core::panic!("value is not a number") } <= 25_f64)
 }
 
 #[allow(clippy::unnecessary_unwrap)]

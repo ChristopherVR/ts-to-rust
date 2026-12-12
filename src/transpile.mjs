@@ -18,7 +18,7 @@ import { alwaysCaptured, compileRegex, RegexError } from './regex.mjs';
 import { createAliases } from './aliases.mjs';
 
 const K = ts.SyntaxKind;
-const LOCAL_CLASS = 'class expressions are unsupported here (a class in a function compiles when the variables it uses from the function keep their values and hold primitives or class objects, it has no static fields and is not generic, and it is only constructed, extended, tested with instanceof or called for static methods; see Classes in functions in docs/language/classes.md)';
+const LOCAL_CLASS = 'class expressions are unsupported here (local classes require stable captures and cannot be generic or used as values. Static fields need initializers and a class without inheritance. See Classes in functions in docs/language/classes.md)';
 const NAME = /^[A-Za-z_][A-Za-z0-9_]*$/u;
 const RESERVED = new Set(('_ as break const continue crate else enum extern false fn for if impl in let loop match mod move mut pub ref return self Self static struct super trait true type unsafe use where while async await dyn abstract become box do final gen macro override priv try typeof unsized virtual yield').split(' '));
 const arithmetic = new Map([[K.PlusToken, '+'], [K.MinusToken, '-'], [K.AsteriskToken, '*'], [K.SlashToken, '/'], [K.PercentToken, '%']]);
@@ -1897,7 +1897,10 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     if (!inner) return value;
     const declared = checker.getTypeAtLocation(node);
     const narrowed = valueType(declared);
-    if (narrowed === inner) return { type: inner, ir: { kind: 'unwrap', value: { kind: 'unwrap', value: value.ir } } };
+    if (narrowed === inner || unionOf(inner)?.includes(heldMember(narrowed))) {
+      const present = { type: inner, ir: { kind: 'unwrap', value: { kind: 'unwrap', value: value.ir } } };
+      return narrowed === inner ? present : narrowUnion(present, node);
+    }
     if (narrowed === optionalOf(inner)) {
       const parts = declared.isUnion() ? declared.types : [declared];
       return parts.some(part => part.flags & ts.TypeFlags.Undefined)
@@ -4040,15 +4043,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       const kindOf = type => type === 'unit' ? 'undefined' : type === 'f64' ? 'number' : type === 'bool' ? 'boolean' : type === 'text' ? 'string'
         : type === 'bigint' ? 'bigint' : type === 'symbol' ? 'symbol' : fnOf(type) || funcOf(type) ? 'function' : 'object';
       const union = unionAt(value.type);
-      if (union && !nullishOf(value.type)) {
-        // The word of the member held (or "undefined" for an optional union that is empty).
-        if (!isPure(node.expression)) fail(node, 'typeof of an expression with side effects is unsupported');
-        const held = ir => union.members.slice(0, -1).reduceRight((rest, member) => ({ kind: 'conditional',
-          test: { kind: 'union', op: 'is', value: ir, type: member }, yes: word(kindOf(member)), no: rest }), word(kindOf(union.members.at(-1))));
-        if (unionOf(value.type)) return { type: 'text', ir: held(value.ir) };
-        return { type: 'text', ir: { kind: 'conditional', test: { kind: 'isundefined', value: value.ir, negate: false },
-          yes: word('undefined'), no: held({ kind: 'unwrap', value: value.ir }) } };
-      }
+      if (union) return { type: 'text', ir: unionTypeof(value, union, node.expression, word) };
       if (nullishOf(value.type)) {
         const test = { kind: 'isundefined', value: value.ir, negate: false };
         const isNull = { kind: 'nullish', op: 'isnull', value: value.ir };
@@ -5306,18 +5301,12 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
         const decls = checker.getSymbolAtLocation(target.expression)?.declarations;
         const name = target.name.text;
         if (decls?.length && decls.every(decl => isDefaultLibrary(decl.getSourceFile()))) {
-          if (mathMethods.has(name) && args.length === 1 && args[0].type === 'f64') {
-            return { type: 'f64', ir: { kind: 'math', name, value: args[0].ir } };
+          if (mathMethods.has(name) && args.length === 1) {
+            return { type: 'f64', ir: { kind: 'math', name, value: toNumber(args[0], node.arguments[0]).ir } };
           }
-          if (name === 'pow' && args.length === 2 && args.every(arg => arg.type === 'f64')) {
-            return { type: 'f64', ir: { kind: 'pow', left: args[0].ir, right: args[1].ir } };
-          }
-          if (extrema.has(name) && args.every(arg => arg.type === 'f64')) {
-            return { type: 'f64', ir: { kind: 'extremum', op: name, args: args.map(arg => arg.ir) } };
-          }
-          if (((name === 'atan2' || name === 'imul') && args.length === 2 || name === 'hypot' || name === 'random' && !args.length)
-              && args.every(arg => arg.type === 'f64')) {
-            return { type: 'f64', ir: { kind: 'mathcall', name, args: args.map(arg => arg.ir) } };
+          if (extrema.has(name) || name === 'hypot' || name === 'random' && !args.length
+              || ['pow', 'atan2', 'imul'].includes(name) && args.length === 2) {
+            return mathCall(name, node, args);
           }
         }
       }
@@ -7973,6 +7962,62 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     return values;
   }
 
+  function mathCall(name, node, values) {
+    // All arguments are evaluated before ToNumber can invoke a valueOf method,
+    // read a Date's timestamp or throw. Plain numeric calls need no temporaries.
+    const bind = values.length > 1 && values.some(value => value.type !== 'f64');
+    const bindings = [];
+    const args = values.map((value, index) => {
+      if (bind && value.ir) {
+        const local = '__tsr_math_arg' + chainCount++;
+        bindings.push({ kind: 'bind', name: local, value: value.ir });
+        value = { ...value, ir: { kind: 'variable', name: local } };
+      }
+      return toNumber(value, node.arguments[index]).ir;
+    });
+    const call = name === 'pow' ? { kind: 'pow', left: args[0], right: args[1] }
+      : extrema.has(name) ? { kind: 'extremum', op: name, args } : { kind: 'mathcall', name, args };
+    return { type: 'f64', ir: bindings.reduceRight((then, binding) => ({ ...binding, then }), call) };
+  }
+
+  function mathSpread(args, locals) {
+    // Converting primitive values during expansion is unobservable. Objects
+    // must wait until every iterable has been consumed, so reject them here.
+    const convert = (value, node) => {
+      const type = value.type;
+      if (!['f64', 'text', 'bool', 'undefined', 'unit', 'nullunit'].includes(type)
+          && !unionOf(type)?.every(member => ['f64', 'text', 'bool'].includes(member))) {
+        fail(node, 'Math spreads need numbers, strings or booleans');
+      }
+      return toNumber(value, node).ir;
+    };
+    const type = arrayOf('f64');
+    const parts = [];
+    let items;
+    for (const arg of args) {
+      if (!ts.isSpreadElement(arg)) {
+        if (!items) {
+          items = [];
+          parts.push({ kind: 'arrayliteral', type, items });
+        }
+        items.push(convert(expression(arg, locals), arg));
+        continue;
+      }
+      items = undefined;
+      const spread = stripAssertions(arg.expression);
+      if (ts.isArrayLiteralExpression(spread) && !spread.elements.length) continue;
+      const input = iterableArray(arg.expression, locals);
+      if (input.type === type) parts.push(input.ir);
+      else {
+        const element = '__tsr_math_item' + chainCount++;
+        const value = convert({ type: elementOf(input.type), ir: { kind: 'variable', name: element } }, arg);
+        parts.push({ kind: 'arraycallback', op: 'map', input: input.ir,
+          callback: { type: 'f64', element, body: [{ kind: 'return', value }] } });
+      }
+    }
+    return parts.length === 1 ? parts[0] : { kind: 'arrayconcat', type, parts };
+  }
+
   function builtinCall(node, locals) {
     const target = node.expression;
     if (ts.isPropertyAccessExpression(target) && !q(target) && ts.isIdentifier(target.expression)
@@ -7982,18 +8027,14 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       const name = target.name.text;
       // Expand in source order. In particular, hypot scales and compensates
       // the whole sequence, so folding the spreads separately changes rounding.
-      const args = node.arguments;
-      const spread = args.length === 1 && stripAssertions(args[0].expression);
-      const input = spread && !(ts.isArrayLiteralExpression(spread) && !spread.elements.length) ? iterableArray(args[0].expression, locals)
-        : { type: arrayOf('f64'), ir: arrayElements(args, arrayOf('f64'), locals) };
-      if (input.type !== arrayOf('f64')) fail(args[0], `Math.${name} spreads need a number array or numeric iterable`);
-      if (name === 'hypot') return { type: 'f64', ir: { kind: 'mathcall', name: 'hypotSpread', args: [input.ir] } };
+      const input = mathSpread(node.arguments, locals);
+      if (name === 'hypot') return { type: 'f64', ir: { kind: 'mathcall', name: 'hypotSpread', args: [input] } };
       // `Math.min(...xs)`: a fold from the identity (`Infinity` for min) with the same pairwise
       // JavaScript min/max (NaN wins, -0 is below +0), which is associative.
       const variable = name => ({ kind: 'variable', name });
       const callback = { type: 'f64', accumulator: '__tsr_extremum', element: '__tsr_item',
         body: [{ kind: 'return', value: { kind: 'extremum', op: name, args: [variable('__tsr_extremum'), variable('__tsr_item')] } }] };
-      return { type: 'f64', ir: { kind: 'arraycallback', op: 'reduce', input: input.ir, callback,
+      return { type: 'f64', ir: { kind: 'arraycallback', op: 'reduce', input, callback,
         initial: numberIr('f64', name === 'min' ? 'Infinity' : '-Infinity') } };
     }
     if (ts.isPropertyAccessExpression(target) && !q(target) && ts.isIdentifier(target.expression)
@@ -9539,6 +9580,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
   // accepts a bigint, handled before reaching this conversion.
   function toNumber(value, node, empty = undefined) {
     const { type, ir } = value;
+    if (type === 'f64') return value;
     if (type === DYN) return { type: 'f64', ir: { kind: 'dyn', op: 'number', args: [ir] } };
     if (type === 'undefined' || type === 'unit' || type === 'nullunit') {
       const result = numberIr('f64', value.null || type === 'nullunit' ? '0' : 'NaN');
@@ -9659,6 +9701,30 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     return chain.slice(1).every(link => link.questionDotToken) ? 'undefined' : undefined;
   }
 
+  // Use the same discriminants for a typeof word and its direct comparison.
+  // Bind effectful receivers once before testing nullish and union tags.
+  function unionTypeof(value, union, subject, result) {
+    const kind = type => type === 'f64' ? 'number' : type === 'bool' ? 'boolean' : type === 'text' ? 'string' : 'object';
+    const name = '__tsr_typeof' + chainCount++;
+    const input = value.ir.kind === 'variable' ? value.ir : { kind: 'variable', name };
+    const choose = (test, yes, no) => yes === no ? yes : yes === TRUE && no === FALSE ? test
+      : yes === FALSE && no === TRUE ? { kind: 'unary', op: '!', value: test } : { kind: 'conditional', test, yes, no };
+    const held = ir => union.members.slice(0, -1).reduceRight((rest, type) =>
+      choose({ kind: 'union', op: 'is', value: ir, type }, result(kind(type)), rest), result(kind(union.members.at(-1))));
+    const unwrap = value => ({ kind: 'unwrap', value });
+    const absent = { kind: 'isundefined', value: input, negate: false };
+    let ir;
+    if (nullishOf(value.type)) {
+      ir = choose(absent, result('undefined'), choose({ kind: 'nullish', op: 'isnull', value: input },
+        result('object'), held(unwrap(unwrap(input)))));
+    } else if (definedOf(value.type)) {
+      const declared = typeAt(subject);
+      const nullable = declared.isUnion() && declared.types.some(part => part.flags & ts.TypeFlags.Null);
+      ir = choose(absent, result(nullable ? 'object' : 'undefined'), held(unwrap(input)));
+    } else ir = held(input);
+    return input === value.ir ? ir : { kind: 'bind', name, value: value.ir, then: ir };
+  }
+
   function typeofTest(node, locals) {
     if (!ts.isBinaryExpression(node)) return undefined;
     const equality = new Map([[K.EqualsEqualsEqualsToken, true], [K.EqualsEqualsToken, true],
@@ -9679,27 +9745,10 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     const value = local ? { type: local.type, ir: { kind: 'variable', name: local.name } } : expression(subject, locals);
     if (value.type === DYN) return dynamic.typeofTest(value, literal.text, equality.get(node.operatorToken.kind));
     const union = unionAt(value.type);
-    if (union && !nullishOf(value.type)) {
-      // A primitive union: which member it holds (and, optional, whether it is undefined).
-      const primitive = { number: 'f64', boolean: 'bool', string: 'text' };
-      const matching = union.members.filter(type => literal.text === 'object'
-        ? !Object.values(primitive).includes(type) : type === primitive[literal.text]);
-      const holds = ir => {
-        if (!matching.length) return FALSE;
-        if (matching.length > 1 && ir.kind !== 'variable') fail(subject, 'test the type of a local holding the bytes');
-        return matching.map(type => ({ kind: 'union', op: 'is', value: ir, type }))
-          .reduce((left, right) => ({ kind: 'binary', op: '||', left, right }));
-      };
-      let ir;
-      if (unionOf(value.type)) ir = holds(value.ir);
-      else if (literal.text === 'undefined') ir = { kind: 'isundefined', value: value.ir, negate: false };
-      else {
-        const name = '__tsr_chain' + chainCount++;
-        const test = holds({ kind: 'variable', name });
-        ir = test === FALSE ? FALSE : { kind: 'bytefallback', left: { kind: 'optionalchain', input: value.ir, name, then: test }, right: FALSE };
-      }
-      if (!equality.get(node.operatorToken.kind)) ir = ir === FALSE ? TRUE : { kind: 'unary', op: '!', value: ir };
-      return { type: 'bool', ir };
+    if (union) {
+      const equal = equality.get(node.operatorToken.kind);
+      return { type: 'bool', ir: unionTypeof(value, union, subject,
+        kind => (kind === literal.text) === equal ? TRUE : FALSE) };
     }
     if (nullishOf(value.type)) {
       const kindOf = type => type === 'f64' ? 'number' : type === 'bool' ? 'boolean' : type === 'text' ? 'string'

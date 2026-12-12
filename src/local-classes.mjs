@@ -3,7 +3,7 @@
 // JavaScript makes a new class each time the declaration runs, closing over the function's
 // variables. A class compiles as one class at module level; what differs between the classes
 // one declaration makes is held in an environment object, made each time the declaration runs:
-// the values of the variables the class uses, and the environments of the other local classes
+// initialized static fields, the values of the variables the class uses, and the environments of the other local classes
 // it constructs or tests. Each object of the class keeps its environment in a private field, so
 //   - a method reading `k` reads `this.#env.k`;
 //   - `new C(a)` becomes `new C(env, a)`;
@@ -11,7 +11,7 @@
 //     made by the same run of the declaration (or a subclass of that class), as in JavaScript.
 // The variables a class uses must keep their value once it is declared (they are not assigned
 // again or changed in place), and hold primitives or objects of classes, which the environment
-// shares. A class using nothing and tested by no `instanceof` needs no environment: it only moves.
+// shares. Without static fields, captures or `instanceof`, a class only moves.
 import ts from 'typescript';
 import { blank, emitNode } from './source-edits.mjs';
 import { written } from './decorators.mjs';
@@ -45,16 +45,16 @@ export function lowerLocalClasses({ checker, files, fail, edits, fresh, mixinCla
       if (!ts.isBlock(statement.parent) && !ts.isCaseClause(statement.parent) && !ts.isDefaultClause(statement.parent)) continue;
       const symbol = checker.getSymbolAtLocation(binding);
       const classSymbol = ts.isClassExpression(node) && node.name ? checker.getSymbolAtLocation(node.name) : undefined;
-      hoisted.set(node, { node, binding, statement, symbol, classSymbol, captures: [], uses: new Set(), instanceofs: [] });
+      hoisted.set(node, { node, binding, statement, symbol, classSymbol, captures: [], uses: new Set(), instanceofs: [], statics: [] });
     }
     if (!hoisted.size) continue;
     const itemOf = symbol => symbol && [...hoisted.values()].find(item => item.symbol === symbol || item.classSymbol === symbol);
-    const reasons = new Map();
-    for (const item of hoisted.values()) reasons.set(item, whyNot(item));
     const baseOf = item => {
       const heritage = item.node.heritageClauses?.find(clause => clause.token === K.ExtendsKeyword)?.types[0];
       return heritage && ts.isIdentifier(heritage.expression) ? itemOf(checker.getSymbolAtLocation(heritage.expression)) : undefined;
     };
+    const reasons = new Map();
+    for (const item of hoisted.values()) reasons.set(item, whyNot(item));
     // A class extending, constructing or testing another local class moves only with it; it then
     // needs an environment when the other does.
     let changed = true;
@@ -69,7 +69,7 @@ export function lowerLocalClasses({ checker, files, fail, edits, fresh, mixinCla
           changed = true;
           continue;
         }
-        const needs = item.captures.length > 0 || item.instanceofs.length > 0
+        const needs = item.captures.length > 0 || item.instanceofs.length > 0 || item.statics.length > 0
           || [...item.uses].some(other => other.needsEnv) || Boolean(base?.needsEnv);
         if (needs && !item.needsEnv) {
           item.needsEnv = true;
@@ -88,24 +88,30 @@ export function lowerLocalClasses({ checker, files, fail, edits, fresh, mixinCla
       item.envVar = fresh(`__tsr_${item.binding.text}_env`);
       item.envOf = fresh('__tsr_env_of');
       // The environment's fields: captured variables, then the environments of local classes used.
-      const names = new Set();
+      const names = new Set(item.statics.length ? item.node.members.filter(isStaticMember).map(member => member.name.text) : []);
       item.fields = item.captures.map(capture => {
         let field = capture.name;
-        while (names.has(field)) field = `${capture.name}_${names.size}`;
+        while (names.has(field)) field += '_';
         names.add(field);
         return { ...capture, field };
       });
       for (const other of [...item.uses, baseOf(item)]) {
-        if (!other || other === item || item.fields.some(field => field.item === other)) continue;
+        if (!other?.needsEnv || other === item || item.fields.some(field => field.item === other)) continue;
         item.fields.push({ item: other, field: `__tsr_${other.binding.text}_env_${item.fields.length}` });
+      }
+      for (const member of item.statics) {
+        const type = checker.getTypeAtLocation(member.name);
+        item.fields.push({ field: member.name.text, initializer: member.initializer,
+          type: checker.typeToString(type, item.statement, ts.TypeFormatFlags.NoTruncation) });
       }
     }
     const lowered = [...hoisted.values()].filter(item => !reasons.get(item));
     if (!lowered.length) continue;
     const moved = new Set(lowered.map(item => item.statement));
-    for (const item of lowered) lower(item);
     // Uses of the classes in the functions, outside the classes that move.
     const outside = node => {
+      const owner = staticOwner(node);
+      if (owner?.name) return `${owner.envVar}.${node.name.text}`;
       if (ts.isIdentifier(node)) {
         const parent = node.parent;
         if (ts.isPropertyAccessExpression(parent) && parent.name === node) return undefined;
@@ -131,6 +137,7 @@ export function lowerLocalClasses({ checker, files, fail, edits, fresh, mixinCla
       }
       return undefined;
     };
+    for (const item of lowered) lower(item);
     (function visit(node) {
       if (moved.has(node)) return;
       const replaced = outside(node);
@@ -141,12 +148,25 @@ export function lowerLocalClasses({ checker, files, fail, edits, fresh, mixinCla
       ts.forEachChild(node, visit);
     })(file);
 
+    function isStaticMember(member) {
+      return member.modifiers?.some(modifier => modifier.kind === K.StaticKeyword);
+    }
+
+    // With per-declaration state, move static methods to the environment too.
+    // A call through the class name then uses the same state as its instances.
+    function staticOwner(node) {
+      if (!ts.isPropertyAccessExpression(node) || !ts.isIdentifier(node.expression)) return undefined;
+      const owner = itemOf(checker.getSymbolAtLocation(node.expression));
+      return owner?.statics.length && owner.node.members.some(member => isStaticMember(member) && member.name?.text === node.name.text)
+        ? owner : undefined;
+    }
+
     function lower(item) {
       const envText = (other, place) => {
         // The environment of local class `other`, from code at `place` (`function`: the
         // function's own code; else a member of `item`, `ctor` its constructor).
         if (place === 'function') return other.envVar;
-        const own = place === 'ctor' ? '__tsr_env' : `this.#__tsr_env_${item.name}`;
+        const own = place === 'ctor' ? '__tsr_env' : place === 'static' ? 'this' : `this.#__tsr_env_${item.name}`;
         if (other === item) return own;
         const field = item.fields.find(entry => entry.item === other);
         return `${own}.${field.field}`;
@@ -168,10 +188,12 @@ export function lowerLocalClasses({ checker, files, fail, edits, fresh, mixinCla
           current = current.parent;
         }
         const place = current ? memberPlace.get(current) : 'function';
-        if (crossed && place === 'member') return 'nested';
+        if (crossed && (place === 'member' || place === 'static')) return 'nested';
         return place;
       };
       const rewrite = (node, inClass) => {
+        const owner = staticOwner(node);
+        if (owner?.name) return `${envAt(owner, node, inClass)}.${node.name.text}`;
         if (ts.isIdentifier(node)) {
           const parent = node.parent;
           if (ts.isPropertyAccessExpression(parent) && parent.name === node) return undefined;
@@ -182,7 +204,7 @@ export function lowerLocalClasses({ checker, files, fail, edits, fresh, mixinCla
           const capture = inClass && item.fields?.find(field => field.symbol && field.symbol === symbol);
           if (capture) {
             const place = placeOf(node);
-            if (place !== 'member' && place !== 'ctor') {
+            if (place !== 'member' && place !== 'ctor' && !(place === 'static' && item.statics.length)) {
               fail(node, `a class in a function can use ${node.text} from the function only in its constructor and instance methods and accessors`
                 + (place === 'nested' ? ' (not in a function expression inside them, whose `this` differs: use an arrow function)' : ''));
             }
@@ -222,7 +244,7 @@ export function lowerLocalClasses({ checker, files, fail, edits, fresh, mixinCla
       const envAt = (other, node, inClass) => {
         if (!inClass) return other.envVar;
         const place = placeOf(node);
-        if (place !== 'member' && place !== 'ctor') {
+        if (place !== 'member' && place !== 'ctor' && !(place === 'static' && item.statics.length)) {
           fail(node, 'a class in a function can construct or test classes of the function only in its constructor and instance methods and accessors');
         }
         return envText(other, place);
@@ -247,7 +269,8 @@ export function lowerLocalClasses({ checker, files, fail, edits, fresh, mixinCla
       }
 
       const heritage = (item.node.heritageClauses ?? []).map(clause => emitNode(clause, child => rewrite(child, true))).join(' ');
-      const members = item.node.members.map(member => emitNode(member, child => rewrite(child, true)));
+      const members = item.node.members.filter(member => !item.statics.length || !isStaticMember(member))
+        .map(member => emitNode(member, child => rewrite(child, true)));
       if (item.needsEnv) {
         if (!ctor) members.unshift(implicitConstructor());
         members.unshift(`#__tsr_env_${item.name}!: ${item.envClass};`);
@@ -261,11 +284,14 @@ export function lowerLocalClasses({ checker, files, fail, edits, fresh, mixinCla
         const fields = item.fields.map(field => `${field.field}: ${field.item ? field.item.envClass : field.type};`).join(' ');
         const parameters = item.fields.map(field => `${field.field}: ${field.item ? field.item.envClass : field.type}`).join(', ');
         const assigned = item.fields.map(field => `this.${field.field} = ${field.field};`).join(' ');
-        text = `class ${item.envClass} { ${fields} constructor(${parameters}) { ${assigned} } }\n` + text;
+        const methods = item.statics.length ? item.node.members.filter(member => isStaticMember(member) && ts.isMethodDeclaration(member))
+          .map(member => emitNode(member, child => child.kind === K.StaticKeyword ? '' : rewrite(child, true))).join('\n') : '';
+        text = `class ${item.envClass} { ${fields} constructor(${parameters}) { ${assigned} } ${methods} }\n` + text;
       }
       edits.get(file).push({ start: at, end: at, text, order: 0 });
       // The declaration makes the environment where it runs.
-      const values = item.needsEnv ? item.fields.map(field => field.item ? field.item.envVar : field.name) : [];
+      const values = item.needsEnv ? item.fields.map(field => field.initializer ? emitNode(field.initializer, outside)
+        : field.item ? field.item.envVar : field.name) : [];
       edits.get(file).push(item.needsEnv
         ? { start: item.statement.getStart(file), end: item.statement.end, text: `const ${item.envVar} = new ${item.envClass}(${values.join(', ')});` }
         : blank(file.text, item.statement.getStart(file), item.statement.end));
@@ -298,15 +324,31 @@ export function lowerLocalClasses({ checker, files, fail, edits, fresh, mixinCla
       if (found.some(other => other !== node && other.pos >= node.pos && other.end <= node.end)) return 'it declares a class in itself';
       if (ts.canHaveDecorators(node) && ts.getDecorators(node)?.length) return 'it is decorated';
       for (const member of node.members) {
-        const isStatic = ts.isClassStaticBlockDeclaration(member) || member.modifiers?.some(modifier => modifier.kind === K.StaticKeyword);
-        if (isStatic && !ts.isMethodDeclaration(member)) return 'it has static state';
+        if (ts.isClassStaticBlockDeclaration(member)) return 'it has a static block';
+        if (isStaticMember(member)) {
+          if (!member.name || !ts.isIdentifier(member.name)) return 'it has a non-identifier static member';
+          if (ts.isPropertyDeclaration(member) && member.initializer) item.statics.push(member);
+          else if (!ts.isMethodDeclaration(member)) return 'it has an unsupported static member';
+        }
         if (ts.canHaveDecorators(member) && ts.getDecorators(member)?.length) return 'it is decorated';
         if (member.name && ts.isComputedPropertyName(member.name)) return 'it has computed member names';
       }
+      if (item.statics.length && (node.heritageClauses?.some(clause => clause.token === K.ExtendsKeyword)
+          || [...hoisted.values()].some(other => baseOf(other) === item))) return 'it combines static fields and inheritance';
+      // Constructor arguments run before the environment exists, so they cannot
+      // refer to the local class or depend on its partially initialized state.
+      function needsClass(child) {
+        return child.kind === K.ThisKeyword || child.kind === K.SuperKeyword
+          || ts.isIdentifier(child) && itemOf(checker.getSymbolAtLocation(child)) === item
+          || ts.forEachChild(child, needsClass);
+      }
+      if (item.statics.some(member => needsClass(member.initializer))) return 'a static initializer needs the class itself';
       // Captures: names declared in the enclosing functions; and the local classes it uses.
       let problem;
       (function visit(node) {
         if (problem) return;
+        // Static initializers stay at the declaration site. They need no captures.
+        if (item.statics.includes(node)) return;
         if (ts.isIdentifier(node) && !(ts.isPropertyAccessExpression(node.parent) && node.parent.name === node)
             && !(ts.isQualifiedName(node.parent) && node.parent.right === node)
             && !((ts.isPropertyAssignment(node.parent) || ts.isClassElement(node.parent) || ts.isMethodSignature(node.parent)
@@ -348,7 +390,7 @@ export function lowerLocalClasses({ checker, files, fail, edits, fresh, mixinCla
             && parent.parent.expression === parent;
           const tested = ts.isBinaryExpression(parent) && parent.right === node && parent.operatorToken.kind === K.InstanceOfKeyword;
           if (tested) item.instanceofs.push(parent);
-          if (!isTypePosition(node) && !constructed && !extended && !staticCall && !tested) misuse = node;
+          if (!isTypePosition(node) && !constructed && !extended && !staticCall && !tested && !staticOwner(parent)) misuse = node;
         }
         ts.forEachChild(node, visit);
       })(scopeOf(item.statement));

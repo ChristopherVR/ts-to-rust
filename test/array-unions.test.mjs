@@ -2,6 +2,30 @@ import { test } from 'node:test';
 import { compareStrings, rejects } from './support/compare.mjs';
 import { matchesNodeIn } from './support/host.mjs';
 
+test('typeof words and comparisons distinguish both empty values in effectful union reads', async t => {
+  await compareStrings(t, `
+type Data = number | string | Uint8Array | null | undefined;
+class Source {
+  calls = 0;
+  read(value: Data): Data { this.calls++; return value; }
+}
+function show(x: Data): string {
+  const s = new Source();
+  const label = typeof s.read(x);
+  const text = typeof s.read(x) === 'string';
+  const obj = 'object' === typeof s.read(x);
+  const missing = typeof s.read(x) === 'undefined';
+  const impossible = typeof s.read(x) === 'boolean';
+  return [label, String(text), String(obj), String(missing), String(impossible), String(s.calls)].join('/');
+}
+function nullable(x: number | string | null): string {
+  return typeof x + String(typeof x === 'object');
+}
+export function run(): string {
+  return [show(null), show(undefined), show(0), show(''), show(new Uint8Array(1)), nullable(null), nullable(2)].join('|');
+}`, ['run']);
+});
+
 test('numeric array unions preserve element widths, tags, bounds and evaluation order', async t => {
   await compareStrings(t, `
 type Table = number[] | Uint16Array;

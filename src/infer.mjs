@@ -2723,6 +2723,7 @@ export function inferTypes(model, { seeds, imported, recordClasses = new Map(), 
   // primitive union, or that a guard call narrowed: the lowered read asserts the narrower type,
   // which TypeScript's own narrowing does not see (a guard call, constant-argument evidence).
   const narrowedReads = new Map();
+  const narrowedArrays = new Set();
   const readFacts = new Map();
   // The facts an update (`x++`, `--x`) reads.
   const updateReads = new Map();
@@ -2749,6 +2750,10 @@ export function inferTypes(model, { seeds, imported, recordClasses = new Map(), 
         fact.startsWith('lib:') && INDEXED_LIBRARIES.has(fact.slice(4)))) {
       text = [...new Set(librariesOf(facts))].sort().join(' | ');
     }
+    if (extraNarrowings !== before && list.some(textFact) && facts.some(fact => fact.startsWith('array:'))
+        && facts.every(fact => isEmpty(fact) || fact.startsWith('array:')
+          || fact.startsWith('lib:') && INDEXED_LIBRARIES.has(fact.slice(4)))) narrowedArrays.add(key);
+    else narrowedArrays.delete(key);
     if (narrowedReads.has(key) && narrowedReads.get(key) !== text) narrowedReads.set(key, undefined);
     else narrowedReads.set(key, text);
     return facts;
@@ -2779,7 +2784,7 @@ export function inferTypes(model, { seeds, imported, recordClasses = new Map(), 
     const kinds = collectionFacts(list);
     if (!kinds.length) return;
     const key = nodeId(strip(node)) + sfx(node, context);
-    sharing.uses.set(key, [...new Set([...(sharing.uses.get(key) ?? []), ...kinds])]);
+    sharing.uses.set(key, [...new Set([...(sharing.uses.get(key) ?? []), ...list])]);
   }
   const enclosingFunction = node => ts.findAncestor(node.parent, isFunctionNode);
   const referencesOf = new Map();
@@ -3161,6 +3166,7 @@ export function inferTypes(model, { seeds, imported, recordClasses = new Map(), 
         if (element !== undefined && index.every(fact => fact === 'number')) {
           if (!model.inBounds(node) && constantIndexInBounds(node)) evidenceIndexes.add(nodeId(node) + sfx(node, context));
           const facts = read(element);
+          if (object.some(textFact) && !facts.includes('string')) return [...facts, 'string', 'undefined'];
           if (facts.some(fact => fact === 'undefined' || fact === 'null')) emptyElements.add(nodeId(node) + sfx(node, context));
           return model.inBounds(node) || constantIndexInBounds(node) ? facts : [...facts, 'undefined'];
         }
@@ -3266,10 +3272,15 @@ export function inferTypes(model, { seeds, imported, recordClasses = new Map(), 
     // A numeric operand that may be `undefined` converts it to NaN, as JavaScript's ToNumber does:
     // the lowering reads `(x ?? NaN)`.
     // A boolean operand is converted with `Number(x)` (also exact).
-    const numeric = facts => facts.length && facts.every(fact => ['number', 'undefined', 'boolean', 'false'].includes(fact));
+    // Addition may concatenate, and two strings compare lexicographically.
+    // Other arithmetic operations always convert string operands to numbers.
+    const coerceText = NUMERIC_OPERATORS.has(operator) && ![K.LessThanToken, K.GreaterThanToken,
+      K.LessThanEqualsToken, K.GreaterThanEqualsToken].includes(operator);
+    const numeric = facts => facts.length && facts.every(fact => ['number', 'undefined', 'boolean', 'false', 'null'].includes(fact)
+      || coerceText && textFact(fact));
     if ((NUMERIC_OPERATORS.has(operator) || operator === K.PlusToken) && numeric(left) && numeric(right)) {
       for (const [side, facts] of [[node.left, left], [node.right, right]]) {
-        if (facts.includes('boolean') || facts.includes('false')) numberOperands.add(nodeId(side) + sfx(node, context));
+        if (facts.includes('boolean') || facts.includes('false') || facts.includes('null') || facts.some(textFact)) numberOperands.add(nodeId(side) + sfx(node, context));
         else if (facts.includes('undefined') || isUnchecked(side, context)) nanOperands.add(nodeId(side) + sfx(node, context));
       }
     }
@@ -4874,6 +4885,7 @@ export function inferTypes(model, { seeds, imported, recordClasses = new Map(), 
     dictionaryWrites.clear();
     foldedComparisons.clear();
     narrowedReads.clear();
+    narrowedArrays.clear();
     nanOperands.clear();
     alwaysTaken.clear();
     nothingReads.clear();
@@ -6049,7 +6061,15 @@ export function inferTypes(model, { seeds, imported, recordClasses = new Map(), 
     methodCall: (node, s = '') => methodCalls.get(nodeId(node) + s),
     isFoldedComparison: (node, s = '') => foldedComparisons.has(nodeId(node) + s),
     // The type a read of a primitive union is narrowed to (`string`), or undefined.
-    narrowedType: (node, s = '') => narrowedReads.get(nodeId(node) + s),
+    narrowedType(node, s, classRef) {
+      const key = nodeId(node) + s;
+      if (narrowedArrays.has(key)) {
+        const facts = readFacts.get(key);
+        const wrapper = wrappers.get(sharedKindOf(facts));
+        if (wrapper?.array) return [classRef(wrapper), ...librariesOf(facts), ...facts.filter(isEmpty)].join(' | ');
+      }
+      return narrowedReads.get(key);
+    },
     isDead: (node, s = '') => deadCode.has(nodeId(node) + s),
     referenceError: node => referenceErrors.get(node),
     missingHostGlobal,
@@ -6197,6 +6217,22 @@ export function inferTypes(model, { seeds, imported, recordClasses = new Map(), 
     // The handle class a collection literal creates, or a collection use goes through.
     sharedAllocation: (node, s = '') => wrappers.get(sharedKindOf(sharing.allocations.get(nodeId(node) + s)?.facts)),
     sharedUse: (node, s = '') => wrappers.get(sharedKindOf(sharing.uses.get(nodeId(strip(node)) + s))),
+    mixedArrayRead(node, s, classRef) {
+      const facts = sharing.uses.get(nodeId(strip(node.expression)) + s);
+      if (!facts) return;
+      const wrapper = wrappers.get(sharedKindOf(facts));
+      if (!wrapper?.array) return;
+      const indexed = ts.isElementAccessExpression(node);
+      const views = [...new Set(librariesOf(facts))].sort();
+      const text = facts.some(textFact);
+      const empty = facts.filter(isEmpty).sort();
+      if (!views.length && !text) return;
+      if (!facts.every(fact => canonicalFact(fact) === wrapper.kind || textFact(fact) || isEmpty(fact)
+          || fact.startsWith('lib:') && INDEXED_LIBRARIES.has(fact.slice(4)))) return;
+      const elements = indexed ? read(Number(wrapper.kind.slice(6))) : [];
+      if (!elements.every(fact => fact === 'number' || textFact(fact) || fact === 'undefined')) return;
+      return { array: classRef(wrapper), views, text, indexed, empty, strings: text || elements.some(textFact) };
+    },
     // Whether an `Object.create(proto)` call's argument may be `undefined` (a TypeError).
     createsFromUndefined: (node, s = '') => createsFromUndefined.has(nodeId(node) + s),
     ownProperties: info => [...own.get(info)].filter(key => declaringClass(info, key) === info

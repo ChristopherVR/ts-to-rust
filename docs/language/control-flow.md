@@ -6,6 +6,8 @@ title: Values and control flow
 
 ## Locals and statements
 
+For a union like `number | string | Uint8Array | null | undefined`, both `typeof value` and a test such as `typeof value === "object"` inspect the current member. Null and typed arrays report `"object"`. Undefined reports `"undefined"`. An expression like `typeof source.read()` calls the method once.
+
 - Local scalar constants and mutable bindings, assignment, standalone prefix and postfix numeric increments and decrements, conditional branches, `while` loops, `do...while` (also with an assignment in the condition), C-style `for` loops, `break`/`continue`, explicit returns, scalar operators, and calls to the module's functions.
 - An increment or decrement must update a mutable numeric local and cannot supply a value to another expression (class fields are the exception: `object.n++` of a number field works as a value, see [Classes](classes.md)).
 - A `for` initializer declares locals or assigns existing ones, and its update is a comma list of such standalone updates; `continue` still runs the update, as in JavaScript.

@@ -164,7 +164,21 @@ function kennel(suffix: string) {
 
 The class compiles once, at module level. What differs between the classes one declaration makes is an environment object made each time the declaration runs: the values of the function's variables the class uses, and the environments of the other classes of the function it constructs, tests or extends. Each object keeps its class's environment, so methods read the variables from it, and `a instanceof Dog` is true only for objects made by the same run of the declaration (or of a subclass declared with it), as in JavaScript: `kennel('!').isDog(kennel('?').make('rex'))` is `false`.
 
-The variables a class uses must keep their values once it is declared (not assigned again or changed in place, and declared before it) and hold primitives or objects of classes; they may be used in the constructor and in instance methods and accessors (in arrow functions there too), not in field initializers or static methods. The class may have no static fields or blocks (static methods are fine), may not be generic or decorated, and the function may only construct it, extend it with another such class, test it with `instanceof` (on a variable, `this` or a property of them), call its static methods or name it as a type. Using such a class as a value fails at conversion.
+Local classes without inheritance can have initialized static fields. Each run of the declaration evaluates the initializers once in source order. All instances and static methods from that run share the fields, even after the function returns. A later call starts with fresh state.
+
+```ts
+function sequence(start: number) {
+  class Counter {
+    static count = start;
+    static next() { return ++Counter.count; }
+  }
+  return () => Counter.next();
+}
+```
+
+Static fields need identifier names and initializers that can run without `this`, `super` or the class itself. Static blocks, static accessors, `#private` static names and combining local static fields with inheritance are unsupported.
+
+Captured variables must be declared before the class, keep their values and hold primitives or class instances. Constructors, instance methods and accessors can use captures, including in arrow functions. Static methods can use captures when the class has static fields. Instance field initializers cannot use captures. Local classes cannot be generic, decorated or passed as values. The function can construct the class, extend it with another local class when neither has static fields, test `instanceof` on a variable, `this` or a property of them, access static members or use the class as a type.
 
 ## Error classes
 

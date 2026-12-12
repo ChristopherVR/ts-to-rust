@@ -285,6 +285,40 @@ export async function failedKey(): Promise<string> {
 `, ['copied', 'more', 'failedKey']);
 });
 
+test('thenable inline spreads copy methods onto the destination in evaluation order', async t => {
+  await compare(t, LOG + `
+function mark(log: Log, n: number): number { log.put('mark' + n); return n; }
+function key(log: Log): 'then' { log.put('key'); return 'then'; }
+export async function trace(): Promise<string> {
+  const log = new Log();
+  const item = {
+    before: mark(log, 1),
+    ...({
+      n: mark(log, 2),
+      step() { return ++this.n; },
+      [key(log)](ok: (value: number) => void) { ok(this.step()); }
+    }),
+    n: mark(log, 3)
+  };
+  const pending = Promise.resolve(item);
+  item.n = 9;
+  const first = await pending;
+  const second = await item;
+  const other = {
+    ...{ ...{ value: mark(log, 4), read() { return this.value; } } },
+    value: mark(log, 5),
+    then(ok: (n: number) => void) { ok(this.read()); }
+  };
+  const third = await other;
+  const data = { then: mark(log, 6), n: mark(log, 7) };
+  const replaced = { ...data, then(ok: (value: number) => void) { ok(this.n); } };
+  const fourth = await replaced;
+  const fifth = await { ...{ then(ok: (value: number) => void) { ok(8); } } };
+  return log.text + [first, second, third, item.n, fourth, fifth].join(',');
+}
+`, ['trace']);
+});
+
 test('optional spreads on thenables distinguish absence from an explicit undefined', async t => {
   await compare(t, `
 interface Patch { n?: number | undefined }
@@ -325,6 +359,34 @@ export async function delayedLiteral(): Promise<string> {
 }
 function mark(log: Log): number { log.put('init'); return 4; }
 `, ['delayedLiteral']);
+});
+
+test('class thenables preserve Error subclass rejection identity across assimilation', async t => {
+  await compare(t, `
+class Failure extends Error {
+  count = 0;
+  constructor(label: string) { super(label); this.name = 'Failure'; }
+}
+class Task {
+  constructor(readonly failure: Failure) {}
+  then(ok: (n: number) => void, reject: (reason: Failure) => void): void {
+    reject(this.failure);
+    ok(0);
+  }
+}
+export async function trace(): Promise<string> {
+  const failure = new Failure('broken');
+  const task = new Task(failure);
+  try { await task; } catch (e) {
+    if (e instanceof Failure) e.count++;
+  }
+  const message = await Promise.resolve(task).then(n => String(n), e => String(e));
+  try { await Promise.all([task, task]); } catch (e) {
+    if (e instanceof Failure) e.count++;
+  }
+  return String(message) + '/' + failure.count;
+}
+`, ['trace']);
 });
 
 test('structural thenable interfaces preserve method receivers and job order', async t => {

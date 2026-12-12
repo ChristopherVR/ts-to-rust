@@ -198,11 +198,39 @@ export function halves(): string {
 `, ['halves']);
 });
 
+test('Math converts values after argument evaluation and converts primitive spreads in order', async t => {
+  await compareStrings(t, `
+class Log {
+  trace = '';
+  n = 1;
+  next(): number { this.trace += 'n'; this.n = 4; return 3; }
+  valueOf(): number { this.trace += 'v'; return this.n; }
+}
+function* terms(): Generator<string> { yield '3'; yield '4'; }
+export function math(): string {
+  const log = new Log();
+  const date = new Date(0);
+  // @ts-expect-error Math declares only number arguments.
+  const calls = [Math.hypot(log, log.next()), Math.max(NaN, log), Math.min(date, date.setTime(23))];
+  const n = JSON.parse('"3"');
+  calls.push(Math.sin(n), Math.pow(n, 2), Math.imul(2, n), Math.atan2(n, 4), Math.abs(JSON.parse('null')));
+  const texts = ['0', '-0'];
+  const flags = new Set([false, true]);
+  const mixed: (number | string | boolean)[] = [false, 2, '10'];
+  // @ts-expect-error JavaScript converts each string, boolean or number.
+  calls.push(Math.hypot(...terms()), Math.max(...flags, '2', ...mixed), Math.min(...'72', 4), Math.max(...mixed));
+  // @ts-expect-error Numeric conversion preserves negative zero and hypot prioritizes infinity.
+  calls.push(1 / Math.min(...texts), 1 / Math.max(...texts), Math.hypot(...['bad', 'Infinity']), Math.sin('1'));
+  return log.trace + ':' + calls.join('|');
+}
+`, ['math']);
+});
+
 test('Math functions outside the supported set fail at conversion', async t => {
   await rejects(t, [
     ['imul of one argument', '// @ts-expect-error\nexport function f(x: number): number { return Math.imul(x); }\n', /unsupported call/u],
     ['atan2 of one argument', '// @ts-expect-error\nexport function f(x: number): number { return Math.atan2(x); }\n', /unsupported call/u],
-    ['hypot of a nonnumeric spread', '// @ts-expect-error\nexport function f(xs: string[]): number { return Math.hypot(...xs); }\n', /spreads need a number array/u],
-    ['sin of a string', '// @ts-expect-error\nexport function f(x: string): number { return Math.sin(x); }\n', /unsupported call/u],
+    ['hypot of Date objects', '// @ts-expect-error\nexport function f(xs: Date[]): number { return Math.hypot(...xs); }\n', /spreads need numbers/u],
+    ['sin of a bigint', '// @ts-expect-error\nexport function f(x: bigint): number { return Math.sin(x); }\n', /unsupported numeric conversion/u],
   ]);
 });

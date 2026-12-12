@@ -94,6 +94,10 @@ The other `Math` functions do not use the C library: they are ports of V8's own 
 
 ## `Math`
 
+The compiler applies [numeric conversion](#number-constants-and-tests) to `Math` arguments. For example, `Math.hypot(JSON.parse('"3"'), 4)` returns `5`. A call without spreads evaluates all arguments before converting any of them, so a later argument can change the value that an earlier object's `valueOf()` returns. TypeScript's standard declarations still require numbers for statically typed arguments.
+
+`Math.min`, `Math.max` and `Math.hypot` also accept spreads of numbers, strings, booleans and their primitive unions. These calls reject objects that require conversion after iteration, including Dates. The compiler rejects `bigint` arguments to `Math` functions.
+
 | Group | Functions | Behaviour |
 |---|---|---|
 | Constants | `Math.PI`, `Math.E` and the other `Math` constants | Literals. |
