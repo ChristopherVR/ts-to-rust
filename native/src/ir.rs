@@ -872,6 +872,8 @@ pub(crate) enum Expr {
     ByteAt {
         input: Box<Expr>,
         index: Box<Expr>,
+        #[serde(default)]
+        relative: bool,
     },
     ByteFallback {
         left: Box<Expr>,

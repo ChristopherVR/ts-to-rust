@@ -757,6 +757,7 @@ impl<'a> Effects<'a> {
             | Expr::ByteAt {
                 input: left,
                 index: right,
+                ..
             }
             | Expr::ArrayAt {
                 input: left,

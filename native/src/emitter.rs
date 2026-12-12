@@ -8499,13 +8499,27 @@ impl<'m> Emitter<'m> {
                     .expect(Scalar::Bytes, "byte input")?;
                 (Scalar::F64, wrap(format!("({value}).len() as f64")))
             }
-            Expr::ByteAt { input, index } => {
+            Expr::ByteAt {
+                input,
+                index,
+                relative,
+            } => {
                 let input = self
                     .expression(input, scope)?
                     .expect(Scalar::Bytes, "byte input")?;
                 let checked_index = self
                     .expression(index, scope)?
                     .expect(Scalar::F64, "byte index")?;
+                if *relative {
+                    let bytes = self.fresh_local_name("__tsr_byte_input", scope);
+                    let position = self.fresh_local_name("__tsr_byte_position", scope);
+                    return Ok(Rendered {
+                        ty: Scalar::OptionalNumber,
+                        rust: format!(
+                            "{{ let {bytes} = {input}; let {position} = {checked_index}; let {position} = if {position}.is_nan() {{ 0.0 }} else {{ {position}.trunc() }}; let {position} = if {position} < 0.0 {{ {bytes}.len() as f64 + {position} }} else {{ {position} }}; if {position} >= 0.0 && {position} < {bytes}.len() as f64 {{ {bytes}.get({position} as ::core::primitive::usize).copied().map(::core::primitive::f64::from) }} else {{ ::core::option::Option::None }} }}"
+                        ),
+                    });
+                }
                 if let Expr::Literal { value, .. } = &**index
                     && let Ok(number) = value.parse::<f64>()
                     && (0.0..=f64::from(u16::MAX)).contains(&number)

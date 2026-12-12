@@ -189,9 +189,11 @@ fn element_read(expr: &Expr) -> Option<(&Expr, &Expr, bool)> {
             index,
             float: false,
         } if matches!(&**input, Expr::Variable { .. }) => Some((input, index, false)),
-        Expr::ByteAt { input, index } if matches!(&**input, Expr::Variable { .. }) => {
-            Some((input, index, true))
-        }
+        Expr::ByteAt {
+            input,
+            index,
+            relative: false,
+        } if matches!(&**input, Expr::Variable { .. }) => Some((input, index, true)),
         _ => None,
     }
 }

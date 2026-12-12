@@ -385,8 +385,23 @@ pub(super) fn lower(
                         },
                     ));
                 }
-                if (method == "subarray" || integer.is_some()) && !direct {
+                if (matches!(method, "subarray" | "at") || integer.is_some()) && !direct {
                     return fail(target, "expected a direct byte intrinsic method call");
+                }
+                if method == "at" {
+                    let (ty, input) = visit(receiver)?;
+                    let args = children(args_node);
+                    let [index_arg] = args.as_slice() else {
+                        return fail(args_node, "byte at requires exactly one numeric index");
+                    };
+                    let (index_type, index) = visit(*index_arg)?;
+                    if ty != Ty::Bytes || index_type != Ty::Number {
+                        return fail(target, "byte at requires a Uint8Array and numeric index");
+                    }
+                    return Ok((
+                        Ty::OptionalNumber,
+                        json!({"kind": "byteat", "input": input, "index": index, "relative": true}),
+                    ));
                 }
                 if method == "subarray" {
                     let (ty, input) = visit(receiver)?;

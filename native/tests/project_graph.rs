@@ -2258,6 +2258,91 @@ fn fatal_decode_propagates_through_native_modules_without_making_replacement_fal
 }
 
 #[test]
+fn native_relative_byte_index_distinguishes_bracket_indexing() {
+    let fixture = Fixture::create(&[
+        ("tsconfig.json", r#"{"files":["main.ts"]}"#),
+        (
+            "main.ts",
+            r#"
+            export function relative(bytes: Uint8Array, index: number): number {
+                return bytes.at(index) ?? -1;
+            }
+            export function absolute(bytes: Uint8Array, index: number): number {
+                return bytes[index] ?? -1;
+            }
+            export function nested(bytes: Uint8Array, offset: number, index: number): boolean {
+                return bytes.subarray(offset).at(index) === 255;
+            }
+            "#,
+        ),
+    ]);
+    let run = || {
+        fixture
+            .command("tsconfig.json")
+            .args(["--entry", "main.ts"])
+            .output()
+            .unwrap()
+    };
+    let output = run();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(output.stdout, run().stdout);
+    let mut generated = String::from_utf8(output.stdout).unwrap();
+    generated.push_str(
+        r#"
+        fn main() {
+            let bytes = &[7, 0, 31, 255];
+            for (index, expected) in [
+                (-5.0, -1.0), (-4.0, 7.0), (-3.3, 0.0), (-1.9, 255.0),
+                (-0.5, 7.0), (-0.0, 7.0), (0.9, 7.0), (1.9, 0.0), (3.0, 255.0),
+                (4.0, -1.0), (f64::NAN, 7.0), (f64::INFINITY, -1.0),
+                (f64::NEG_INFINITY, -1.0), (f64::MAX, -1.0), (-f64::MAX, -1.0)
+            ] {
+                assert_eq!(relative(bytes, index), expected);
+                assert_eq!(relative(&[], index), -1.0);
+            }
+            for index in [-1.0, 0.9, f64::NAN, f64::INFINITY] {
+                assert_eq!(absolute(bytes, index), -1.0);
+            }
+            assert!(nested(bytes, 2.0, -1.0));
+            assert!(!nested(bytes, 2.0, -3.0));
+        }
+    "#,
+    );
+    run_rust_probe(&fixture, &generated);
+}
+
+#[test]
+fn native_relative_byte_index_rejects_unmodeled_coercion_and_dispatch() {
+    for input in [
+        "bytes.at(true)",
+        "bytes.at('1')",
+        "bytes.at()",
+        "bytes.at(0, 1)",
+        "bytes.at?.(0)",
+        "bytes?.at(0)",
+        "bytes['at'](0)",
+    ] {
+        let source =
+            format!("export function get(bytes: Uint8Array): number {{ return {input} ?? 0; }}");
+        let fixture = Fixture::create(&[
+            ("tsconfig.json", r#"{"files":["main.ts"]}"#),
+            ("main.ts", &source),
+        ]);
+        let output = fixture
+            .command("tsconfig.json")
+            .args(["--entry", "main.ts"])
+            .output()
+            .unwrap();
+        assert!(!output.status.success(), "unexpected support for {input}");
+        assert!(output.stdout.is_empty(), "partial output for {input}");
+    }
+}
+
+#[test]
 fn native_byte_windows_and_dataview_reads_match_javascript_semantics() {
     let fixture = Fixture::create(&[
         ("tsconfig.json", r#"{"files":["main.ts"]}"#),
