@@ -92,14 +92,145 @@ export function failure(): string {
 }`, ['order', 'failure']);
 });
 
+test('nullable await using and synchronous fallback match Node cleanup and microtask order', async t => {
+  await compareAwaited(t, `/// <reference lib="esnext.disposable" />
+class Log {
+  text = '';
+  append(s: string): void { this.text += s; }
+}
+function ticks(log: Log): void {
+  queueMicrotask(() => {
+    log.append('1');
+    queueMicrotask(() => {
+      log.append('2');
+      queueMicrotask(() => { log.append('3'); });
+    });
+  });
+}
+class Sync {
+  constructor(public log: Log, public id: string) {}
+  [Symbol.dispose](): void {
+    this.log.append(this.id);
+    if (this.id === 'F') throw new Error('sync');
+  }
+}
+class Inherited extends Sync {}
+class Preferred extends Sync {
+  async [Symbol.asyncDispose](): Promise<void> { this.log.append('preferred'); }
+}
+class EarlyThrow {
+  [Symbol.asyncDispose](): Promise<void> { throw new Error('before promise'); }
+}
+class ReturnsPromise {
+  constructor(public log: Log) {}
+  async [Symbol.dispose](): Promise<void> {
+    await Promise.resolve();
+    await Promise.resolve();
+    this.log.append('late');
+  }
+}
+function failAcquire(): Sync { throw new Error('acquire'); }
+class Async {
+  constructor(public log: Log) {}
+  async [Symbol.asyncDispose](): Promise<void> {
+    this.log.append('A');
+    await Promise.resolve();
+    this.log.append('B');
+  }
+}
+async function maybe(log: Log, present: boolean): Promise<void> {
+  {
+    await using sync = present ? new Sync(log, 'S') : null;
+    await using item = present ? new Async(log) : undefined;
+    ticks(log);
+  }
+  log.append('!');
+}
+export async function nullable(): Promise<string> {
+  const log = new Log();
+  await maybe(log, false);
+  await maybe(log, true);
+  return log.text;
+}
+export async function empty(): Promise<string> {
+  const log = new Log();
+  {
+    await using a = null;
+    using b = new Sync(log, 'T');
+    await using c = undefined;
+    await using d = null;
+    ticks(log);
+  }
+  return log.text;
+}
+export async function grouped(): Promise<string> {
+  const log = new Log();
+  {
+    await using a = null;
+    using b = new Sync(log, 'T');
+    await using c = undefined;
+    await using d = new Sync(log, 'S');
+    ticks(log);
+  }
+  return log.text;
+}
+async function dynamic(log: Log, resource: Sync | null | undefined): Promise<void> {
+  {
+    await using value = resource;
+    ticks(log);
+  }
+  log.append('!');
+}
+export async function dynamicCleanup(): Promise<string> {
+  const log = new Log();
+  await dynamic(log, new Preferred(log, 'wrong'));
+  await dynamic(log, new Inherited(log, 'inherited'));
+  await dynamic(log, null);
+  await dynamic(log, undefined);
+  return log.text;
+}
+export async function ignoredReturn(): Promise<string> {
+  const log = new Log();
+  {
+    await using value = new ReturnsPromise(log);
+    ticks(log);
+  }
+  log.append('!');
+  await Promise.resolve();
+  return log.text;
+}
+export async function failures(): Promise<string> {
+  const log = new Log();
+  try {
+    await using a = new Sync(log, 'S');
+    await using b = new Sync(log, 'F');
+    ticks(log);
+  } catch (e) { log.append(e instanceof Error ? e.message : '?'); }
+  try {
+    await using c = new Sync(log, 'F');
+    ticks(log);
+    throw new Error('body');
+  } catch (e) { log.append(e instanceof Error ? e.name + ':' + e.message : '?'); }
+  try {
+    await using a = undefined;
+    await using b = new EarlyThrow();
+    ticks(log);
+  } catch (e) { log.append(e instanceof Error ? e.message : '?'); }
+  try {
+    await using a = new Sync(log, 'F');
+    ticks(log);
+    await using b = failAcquire();
+  } catch (e) { log.append(e instanceof Error ? e.name : '?'); }
+  return log.text;
+}`, ['nullable', 'empty', 'grouped', 'dynamicCleanup', 'ignoredReturn', 'failures']);
+});
+
 test('unsupported resource declarations fail before replacing generated output', async t => {
   await rejects(t, [
     ['static disposer', 'class File { static [Symbol.dispose](): void {} } export function f(): number { return 1; }',
       /\[Symbol.dispose\] must be an instance method/],
-    ['async fallback to a synchronous disposer', 'class File { [Symbol.dispose](): void {} } export async function f(): Promise<void> { await using file = new File(); }',
-      /using needs a class instance with a zero-argument \[Symbol.asyncDispose\]/],
-    ['nullable async resource', 'class File { async [Symbol.asyncDispose](): Promise<void> {} } export async function f(flag: boolean): Promise<void> { await using file = flag ? new File() : null; }',
-      /await using needs a non-nullable async resource/],
+    ['static async disposer', 'class File { static async [Symbol.asyncDispose](): Promise<void> {} } export function f(): number { return 1; }',
+      /\[Symbol.asyncDispose\] must be an instance method/],
   ], '/// <reference lib="esnext.disposable" />\n');
 });
 

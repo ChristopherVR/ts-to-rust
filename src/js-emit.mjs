@@ -1885,6 +1885,17 @@ function ${name}(target: ${snapshot}, rhs: number): number {
     }
     return arrayLikeHelpers.get(key).name;
   }
+  function previousNumberHelper(node) {
+    const module = moduleOf(node);
+    const key = JSON.stringify([module.file, 'previousNumber']);
+    if (!arrayLikeHelpers.has(key)) {
+      let name = 'tsrPreviousNumber' + arrayLikeHelpers.size;
+      while (module.source.identifiers.has(name)) name += '_';
+      arrayLikeHelpers.set(key, { name, module, text:
+        `function ${name}(old: number, _next: number | undefined): number { return old; }\n` });
+    }
+    return arrayLikeHelpers.get(key).name;
+  }
   function incrementHelper(node, kind) {
     const module = [...model.modules.values()].find(candidate => candidate.source === node.getSourceFile());
     const key = JSON.stringify([module.file, 'increment', kind]);
@@ -3018,6 +3029,24 @@ ${checks}  list[index] = ${convert ? 'Number(value)' : 'value'};
           return;
         }
       }
+      // Prefix yields the new number. For postfix, save the old number before
+      // assigning, since reversing the arithmetic loses precision and -0.
+      if ((ts.isPostfixUnaryExpression(node) || ts.isPrefixUnaryExpression(node))
+          && (node.operator === K.PlusPlusToken || node.operator === K.MinusMinusToken)
+          && ts.isIdentifier(strip(node.operand)) && types.updatesOptionalNumber(node, env.s)
+          && !ts.isExpressionStatement(node.parent) && !(ts.isForStatement(node.parent) && node.parent.incrementor === node)) {
+        const operand = strip(node.operand);
+        const name = localName(checker.getSymbolAtLocation(operand)) ?? operand.text;
+        const op = node.operator === K.PlusPlusToken ? '+' : '-';
+        const write = `${name} = (${name} ?? NaN) ${op} 1`;
+        if (ts.isPrefixUnaryExpression(node)
+            && checker.resolveName('Number', node, ts.SymbolFlags.Value, false)?.valueDeclaration?.getSourceFile() === source) {
+          jsFail(node, 'Number is shadowed at a prefix update');
+        }
+        const text = ts.isPostfixUnaryExpression(node) ? `${previousNumberHelper(node)}(${name} ?? NaN, ${write})` : `Number(${write})`;
+        edits.push({ pos: node.getStart(source), end: node.end, text });
+        return;
+      }
       // `i++` or `o.f++` (as a statement) of a number or `undefined`:
       // `o.f = (o.f ?? NaN) + 1`, as JavaScript converts `undefined` to `NaN`.
       if ((ts.isPostfixUnaryExpression(node) || ts.isPrefixUnaryExpression(node))
@@ -3034,7 +3063,7 @@ ${checks}  list[index] = ${convert ? 'Number(value)' : 'value'};
         const member = indexed
           ? (types.sharedUse(operand.expression, env.s) ? '.items[' : '[') + operand.argumentExpression.getText() + ']'
           : '.' + (operand.name?.text ?? '');
-        const copy = ts.isIdentifier(operand) ? operand.getText()
+        const copy = ts.isIdentifier(operand) ? localName(checker.getSymbolAtLocation(operand)) ?? operand.text
           : `${receiver.kind === K.ThisKeyword ? 'this' : receiver.text}${types.mayBeEmpty(operand) ? '!' : ''}${member}`;
         const step = node.operator === K.PlusPlusToken ? '+' : '-';
         const update = ` = (${copy} ?? NaN) ${step} 1`;

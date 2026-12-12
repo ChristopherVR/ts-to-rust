@@ -4614,7 +4614,7 @@ impl<'m> Emitter<'m> {
             }
             D::New => (Scalar::date(), format!("{module}::Date::current()")),
             D::ToLocaleString | D::ToLocaleDateString | D::ToLocaleTimeString => {
-                use crate::ir::{DatePart as P, DateZone};
+                use crate::ir::{CalendarKind, DatePart as P, DateZone};
                 let (receiver, ty) = self.receiver(&args[0], scope)?;
                 if ty != Scalar::date() {
                     return invalid(format!("Date operation {op:?} needs a Date, got {ty}"));
@@ -4627,14 +4627,18 @@ impl<'m> Emitter<'m> {
                     || format!("{module}::LATIN_DIGITS"),
                     |digits| format!("&{digits:?}"),
                 );
+                let mut months = 12;
                 let calendar = if let Some(calendar) = &format.calendar {
                     let eras = &calendar.eras;
+                    if matches!(calendar.kind, CalendarKind::Alexandrian) {
+                        months = 13;
+                    }
                     if eras.is_empty() || eras.windows(2).any(|pair| pair[0].0 >= pair[1].0) {
                         return invalid("Date calendar needs an ordered list of eras");
                     }
                     format!(
-                        "::core::option::Option::Some(&{module}::Calendar {{ eras: &{eras:?}, negative: {:?}, first: {:?} }})",
-                        calendar.negative, calendar.first
+                        "::core::option::Option::Some(&{module}::Calendar {{ kind: {module}::CalendarKind::{:?}, eras: &{eras:?}, negative: {:?}, first: {:?} }})",
+                        calendar.kind, calendar.negative, calendar.first
                     )
                 } else {
                     "::core::option::Option::None".to_owned()
@@ -4659,7 +4663,10 @@ impl<'m> Emitter<'m> {
                                 format!("Fraction({digits})")
                             }
                             P::Fraction { .. } => return invalid("invalid Date fraction width"),
-                            P::Month { names } => format!("MonthName(&{names:?})"),
+                            P::Month { names } if names.len() == months => {
+                                format!("MonthName(&{names:?})")
+                            }
+                            P::Month { .. } => return invalid("invalid Date month name count"),
                             P::Weekday { names } => format!("Weekday(&{names:?})"),
                             P::Period { names } => format!("Period(&{names:?})"),
                             P::Flexible { names } => format!("Flexible(&{names:?})"),

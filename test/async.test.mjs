@@ -1217,10 +1217,103 @@ export async function single(): Promise<string> {
 `, ['trace', 'single']);
 });
 
+test('mixed then getters keep aliases to stored records and arrays across jobs', async t => {
+  await compare(t, LOG + `
+type Handler = (ok: (n: number) => void) => void;
+interface State { count: number }
+class RecordSource {
+  constructor(readonly log: Log, public mode: number, readonly state: State) {}
+  get then(): Handler | State {
+    const n = this.mode;
+    this.log.put('read' + n);
+    if (n === 0) return this.state;
+    if (n === 2) return { count: 3 };
+    if (n < 0) throw new Error('record');
+    return ok => { this.log.put('run' + this.state.count); ok(n); };
+  }
+}
+class RecordSlot { constructor(public saved: Handler | State) {} }
+export async function records(): Promise<string> {
+  const log = new Log();
+  const original: State = { count: 10 };
+  const item = new RecordSource(log, 0, original);
+  const slot = new RecordSlot(item.then);
+  const first = slot.saved;
+  if (typeof first !== 'function') first.count += 2;
+  log.put('original' + original.count);
+  log.put(first === item.then ? 'same' : 'other');
+  Promise.resolve<RecordSource | number>(item).then(x => log.put(x === item ? 'receiver' : 'other'));
+  item.mode = 1;
+  const callable = item.then;
+  Promise.resolve<RecordSource | number>(item).then(x => {
+    if (typeof x === 'number') log.put('result' + x);
+  });
+  original.count += 4;
+  item.mode = 2;
+  const fresh = item.then;
+  log.put(fresh === item.then ? 'same' : 'different');
+  if (typeof fresh !== 'function') log.put('fresh' + fresh.count);
+  item.mode = -1;
+  try { slot.saved = item.then; } catch (e) { log.put(String(e)); }
+  queueMicrotask(() => log.put('tick'));
+  await 0;
+  const last = slot.saved;
+  if (typeof last !== 'function') {
+    log.put(last === original ? 'same' : 'other');
+    log.put('count' + last.count);
+  }
+  if (typeof callable === 'function') callable(n => log.put('saved' + n));
+  await 0;
+  return log.text;
+}
+class ArraySource {
+  constructor(readonly log: Log, public mode: number, readonly items: number[]) {}
+  get then(): Handler | number[] {
+    const n = this.mode;
+    this.log.put('read' + n);
+    if (n === 0) return this.items;
+    if (n === 2) return [3, 4];
+    if (n < 0) throw new Error('array');
+    return ok => { this.log.put('run' + this.items.length); ok(n); };
+  }
+}
+class ArraySlot { constructor(public saved: Handler | number[]) {} }
+export async function arrays(): Promise<string> {
+  const log = new Log();
+  const original: number[] = [5];
+  const item = new ArraySource(log, 0, original);
+  const slot = new ArraySlot(item.then);
+  const first = slot.saved;
+  if (Array.isArray(first)) first.push(6);
+  log.put('original' + original.join(','));
+  log.put(first === item.then ? 'same' : 'other');
+  Promise.resolve<ArraySource | number>(item).then(x => log.put(x === item ? 'receiver' : 'other'));
+  item.mode = 1;
+  Promise.resolve<ArraySource | number>(item).then(x => {
+    if (typeof x === 'number') log.put('result' + x);
+  });
+  original.push(7);
+  item.mode = 2;
+  const fresh = item.then;
+  log.put(fresh === item.then ? 'same' : 'different');
+  queueMicrotask(() => log.put('tick'));
+  await 0;
+  const last = slot.saved;
+  if (typeof last !== 'function') {
+    log.put(last === original ? 'same' : 'other');
+    log.put('last' + last.join(','));
+  }
+  if (Array.isArray(fresh)) log.put('fresh' + fresh.join(','));
+  await 0;
+  return log.text;
+}
+`, ['records', 'arrays']);
+});
+
 test('mixed then getters reject direct reads of unrepresentable combinations', t => {
   rejects(t, `
     class Source {
-      get then(): ((ok: (n: number) => void) => void) | number[] {
+      get then(): ((ok: (n: number) => void) => void) | number[] | { id: number } {
         return [4];
       }
     }
@@ -1228,7 +1321,7 @@ test('mixed then getters reject direct reads of unrepresentable combinations', t
   `, /can only be read by promise resolution/);
   rejects(t, `
     class Source {
-      get then(): ((ok: (n: number) => void) => void) | number | { id: number } {
+      get then(): ((ok: (n: number) => void) => void) | number | { id: number } | number[] {
         return { id: 4 };
       }
     }

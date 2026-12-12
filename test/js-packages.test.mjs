@@ -3646,6 +3646,32 @@ test('typed updates evaluate computed indices once and return untruncated values
   });
 });
 
+test('optional updates preserve old and new values, signed zero and loop exit tests', async t => {
+  await matchesNode(t, [{ steps: {
+    'package.json': JSON.stringify({ name: 'steps', main: 'index.js', types: 'index.d.ts' }),
+    'index.d.ts': 'export function run(): string;',
+    'index.js': `
+      function report(has, value) {
+        var n = has ? value : undefined;
+        var old = n++;
+        var next = --n;
+        return String(1 / old) + "/" + String(old) + "/" + String(next) + "/" + String(n);
+      }
+      function repeat(has) {
+        var remaining = has ? 5 : undefined;
+        if (remaining < 10) remaining -= 2;
+        var count = 0;
+        do { count++; } while (--remaining > 0);
+        return count + "/" + remaining;
+      }
+      exports.run = function() {
+        return report(false, 0) + ":" + report(true, -0) + ":" + report(true, 9007199254740992)
+          + ":" + repeat(false) + ":" + repeat(true);
+      };`,
+  } }], "import { run } from 'steps'; export function main(): string { return run(); }",
+  ['--compile-package', 'steps']);
+});
+
 test('optional compound arithmetic reads the target before the right operand and preserves NaN', async t => {
   await matchesNode(t, [{ arithmetic: {
     'package.json': JSON.stringify({ name: 'arithmetic', main: 'index.js', types: 'index.d.ts' }),

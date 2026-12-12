@@ -1485,7 +1485,7 @@ pub mod __tsr_date {
         Minute(bool),
         Second(bool),
         Fraction(u32),
-        MonthName(&'static [&'static str; 12]),
+        MonthName(&'static [&'static str]),
         Weekday(&'static [&'static str; 7]),
         Period(&'static [&'static str; 2]),
         Flexible(&'static [[&'static str; 4]; 24]),
@@ -1502,7 +1502,16 @@ pub mod __tsr_date {
         out.push(digits[(value % 10) as usize]);
     }
 
+    pub enum CalendarKind {
+        Hybrid,
+        IslamicCivil,
+        IslamicTbla,
+        Alexandrian,
+        Indian,
+    }
+
     pub struct Calendar {
+        pub kind: CalendarKind,
         pub eras: &'static [(i32, i32, bool, &'static str)],
         pub negative: &'static str,
         pub first: &'static str,
@@ -1520,6 +1529,40 @@ pub mod __tsr_date {
         (year + i64::from(month >= 10), (month + 2) % 12, day - (153 * month + 2) / 5 + 1)
     }
 
+    // Both tabular Islamic calendars have 11 leap days per 30 years.
+    // Months alternate 30 and 29 days, with the leap day in month twelve.
+    fn islamic_date(elapsed: i64) -> (i64, i64, i64) {
+        let year = (30 * elapsed + 10_646).div_euclid(10_631);
+        let day = elapsed - 354 * (year - 1) - (3 + 11 * year).div_euclid(30);
+        let month = (2 * day / 59).min(11);
+        (year, month, day - (59 * month + 1) / 2 + 1)
+    }
+
+    // Coptic and Ethiopic calendars share twelve 30-day months and a final
+    // five- or six-day month. The era table converts the Coptic year.
+    fn alexandrian_date(days: i64) -> (i64, i64, i64) {
+        let elapsed = days + 615_558;
+        let year = (4 * elapsed + 1463).div_euclid(1461);
+        let day = elapsed - 365 * (year - 1) - year.div_euclid(4);
+        (year, day / 30, day % 30 + 1)
+    }
+
+    // Chaitra starts on day 81 of the Gregorian year. Its length changes
+    // in leap years so that the following month always starts on April 21.
+    fn indian_date(days: i64, mut year: i64) -> (i64, i64, i64) {
+        if days < days_from_civil(year, 1, 1) + 80 {
+            year -= 1;
+        }
+        let day = days - days_from_civil(year, 4, 21);
+        if day < 0 {
+            (year, 0, days - days_from_civil(year, 1, 1) - 79)
+        } else if day < 155 {
+            (year, 1 + day / 31, day % 31 + 1)
+        } else {
+            (year, 6 + (day - 155) / 30, (day - 155) % 30 + 1)
+        }
+    }
+
     pub fn format_locale(instant: f64, to_zone: fn(f64) -> f64, parts: &[Part], digits: &[char; 10], calendar: Option<&Calendar>) -> Vec<u16> {
         if instant.is_nan() {
             return "Invalid Date".encode_utf16().collect();
@@ -1529,9 +1572,14 @@ pub mod __tsr_date {
             Date::fields_at(time).map(|n| n as i64);
         let (era_year, era) = if let Some(calendar) = calendar {
             let days = (time as i64).div_euclid(86_400_000);
-            if days < -141_427 {
-                (year, month, day) = julian_date(days);
-            }
+            (year, month, day) = match calendar.kind {
+                CalendarKind::Hybrid if days < -141_427 => julian_date(days),
+                CalendarKind::Hybrid => (year, month, day),
+                CalendarKind::IslamicCivil => islamic_date(days + 492_148),
+                CalendarKind::IslamicTbla => islamic_date(days + 492_149),
+                CalendarKind::Alexandrian => alexandrian_date(days),
+                CalendarKind::Indian => indian_date(days, year),
+            };
             let index = calendar.eras.partition_point(|era| i64::from(era.0) <= days).saturating_sub(1);
             let (_, origin, reverse, name) = calendar.eras[index];
             let delta = year - i64::from(origin);

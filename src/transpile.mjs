@@ -85,7 +85,7 @@ const unionOf = type => {
   if (members.some(member => member.startsWith('func<'))) {
     const extra = members.filter(member => !CALLABLE_PRIMITIVES.includes(member));
     if (members.length < 2 || !extra[0].startsWith('func<') || extra.length > 2
-        || extra.length === 2 && !extra[1].startsWith('class<')) return;
+        || extra.length === 2 && !/^(class|record)</u.test(extra[1])) return;
     return members;
   }
   const extra = members.filter(member => !UNION_ORDER.includes(member));
@@ -1491,7 +1491,17 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
         const callable = functions.length === 1 && toFunc(valueType(functions[0]));
         if (funcOf(callable || undefined)?.params.some(funcOf)) {
           const others = [...new Set(defined.filter(part => part !== functions[0]).map(valueType))];
-          if (others.every(type => CALLABLE_PRIMITIVES.includes(type) || classOf(type))) {
+          const objects = others.filter(type => !CALLABLE_PRIMITIVES.includes(type));
+          if (objects.length <= 1) {
+            const [held] = objects;
+            // A saved getter result aliases the original object. Reuse the
+            // same shared handles as ordinary records and arrays with aliases.
+            const record = recordOf(held);
+            if (record && !tupleRecords.has(record) && !unionRecordNames.has(record)) shareRecord(record);
+            else if (elementOf(held) && shareableKind(held)) {
+              failShared(functions[0].getCallSignatures()[0].declaration, held,
+                'an array in a callable union must preserve its identity');
+            } else if (objects.length && !classOf(held)) return undefined;
             const union = unionType([callable, ...others]);
             if (unionOf(union)) return empty ? optionalOf(union) : union;
           }
@@ -1769,6 +1779,10 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       if (iterator?.type === target) return iterator.ir;
     }
     const union = unionAt(target);
+    if (union && union.members.some(funcOf) && sharedCollections.has(value.type)) {
+      const type = classType(sharedCollections.get(value.type));
+      if (union.members.includes(type)) value = { type, ir: coerce(value, type, node) };
+    }
     if (union && fnOf(value.type) && union.members.includes(toFunc(value.type))) {
       const type = toFunc(value.type);
       value = { type, ir: coerce(value, type, node) };
@@ -8829,6 +8843,36 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     return eras;
   }
 
+  // Days count from the Unix epoch. The Alexandrian calculation produces a
+  // Coptic year, so Ethiopic years add 276, plus 5500 in the Amete Alem era.
+  const calendarRules = new Map([
+    ['buddhist', { kind: 'hybrid', starts: [[-100000000, -543, false]] }],
+    ['roc', { kind: 'hybrid', starts: [[-100000000, 1912, true], [Date.UTC(1912, 0) / 86400000, 1911, false]] }],
+    ['japanese', { kind: 'hybrid' }],
+    ['islamic-civil', { kind: 'islamic-civil', starts: [[-100000000, 0, false]] }],
+    ['islamic-tbla', { kind: 'islamic-tbla', starts: [[-100000000, 0, false]] }],
+    ['coptic', { kind: 'alexandrian', starts: [[-100000000, 1, true], [-615558, 0, false]] }],
+    ['ethiopic', { kind: 'alexandrian', starts: [[-100000000, -5776, false], [-716367, -276, false]] }],
+    ['ethioaa', { kind: 'alexandrian', starts: [[-100000000, -5776, false]] }],
+    ['indian', { kind: 'indian', starts: [[-100000000, 78, false]] }],
+  ]);
+  // Probe day three of every month to distinguish padded dates. Stepping
+  // through Gregorian months would miss the short thirteenth month.
+  function calendarMonths(rule, reference, sample) {
+    if (rule.samples) return rule.samples;
+    const count = rule.kind === 'alexandrian' ? 13 : 12;
+    const samples = new Map();
+    for (let i = 0; i < 367 && samples.size < count; i++) {
+      const t = sample + i * 86400000;
+      const parts = reference.formatToParts(t);
+      if (parts.find(p => p.type === 'day')?.value === '3') {
+        samples.set(Number(parts.find(p => p.type === 'month')?.value), t);
+      }
+    }
+    rule.samples = Array.from({ length: count }, (_, i) => samples.get(i + 1));
+    return rule.samples;
+  }
+
   // Resolve a literal format once with the compiler's ICU. The runtime supplies
   // calendar fields in the requested zone, so always probe component widths in UTC.
   function dateLocale(node, method) {
@@ -8892,7 +8936,8 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     const format = new Intl.DateTimeFormat(tags, config);
     if (format.format(sample) !== expected) fail(node, 'Unsupported Date locale options');
     const resolved = format.resolvedOptions();
-    if (!['gregory', 'buddhist', 'roc', 'japanese'].includes(resolved.calendar)) {
+    const rule = calendarRules.get(resolved.calendar);
+    if (resolved.calendar !== 'gregory' && !rule) {
       fail(node, 'Unsupported Date calendar: ' + resolved.calendar);
     }
     // Ask ICU for the ten glyphs instead of assuming a contiguous code point
@@ -8902,35 +8947,45 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       numberingSystem: resolved.numberingSystem, useGrouping: false, minimumIntegerDigits: 10,
     }).format(123456789)];
     if (digits.length !== 10 || new Set(digits).size !== 10) fail(node, 'Unsupported Date numbering system');
-    const shape = format.formatToParts(sample);
+    const reference = rule && new Intl.DateTimeFormat('en', { calendar: resolved.calendar, timeZone: 'UTC',
+      year: 'numeric', month: 'numeric', day: 'numeric' });
+    const months = rule && rule.kind !== 'hybrid' ? calendarMonths(rule, reference, sample) : undefined;
+    if (months?.includes(undefined)) fail(node, 'Unsupported Date months for ' + resolved.calendar);
+    const shape = format.formatToParts(months?.[0] ?? sample);
     // V8 normalizes ICU's narrow no-break spaces in format() but not formatToParts().
     const normalize = text => text.replaceAll('\u202f', ' ');
     const unsupported = field => fail(node, 'Unsupported Date ' + field + ' format for ' + resolved.locale);
     const probe = t => {
-      const fields = format.formatToParts(t);
+      let fields = format.formatToParts(t);
+      // ICU can return an empty pre-epoch Coptic era. formatToParts omits
+      // that field and merges adjacent literals. Verify the reconstructed text.
+      if (resolved.calendar === 'coptic' && shape.some(p => p.type === 'era') && !fields.some(p => p.type === 'era')) {
+        const remaining = fields.filter(p => p.type !== 'literal');
+        const restored = shape.map(p => p.type === 'literal' ? p
+          : p.type === 'era' ? { type: 'era', value: '' } : remaining.shift());
+        if (remaining.length || restored.some(p => !p)
+            || restored.map(p => p.value).join('') !== fields.map(p => p.value).join('')) unsupported('era');
+        fields = restored;
+      }
       if (fields.length !== shape.length || fields.some((p, i) => p.type !== shape[i].type
           || p.type === 'literal' && p.value !== shape[i].value)) unsupported('field layout');
       return fields;
     };
     const localize = number => number.replace(/\d/gu, digit => digits[Number(digit)]);
-    let calendar, reference;
-    if (resolved.calendar !== 'gregory' && shape.some(p => [...date, 'era'].includes(p.type))) {
+    let calendar;
+    if (rule && shape.some(p => [...date, 'era'].includes(p.type))) {
       // Capture the localized era labels and first-year form independently
       // of how the requested formatter pads, abbreviates or omits the year.
       const eraIndex = shape.findIndex(p => p.type === 'era');
       const yearIndex = shape.findIndex(p => p.type === 'year');
-      const starts = resolved.calendar === 'buddhist' ? [[-100000000, -543, false]]
-        : resolved.calendar === 'roc' ? [[-100000000, 1912, true], [Date.UTC(1912, 0) / 86400000, 1911, false]]
-          : japaneseEraStarts();
+      const starts = rule.starts ?? japaneseEraStarts();
       const eras = starts.map(([day, origin, reverse]) => [day, origin, reverse,
         eraIndex < 0 ? '' : normalize(probe(day * 86400000)[eraIndex].value)]);
       const first = yearIndex >= 0 && resolved.calendar === 'japanese'
         ? normalize(probe(Date.UTC(2019, 4, 1))[yearIndex].value) : '';
       const negative = yearIndex >= 0 && resolved.calendar !== 'roc'
         ? [...normalize(probe(-8.64e15)[yearIndex].value)].filter(c => !digits.includes(c)).join('') : '';
-      calendar = { eras, first: [...first].some(c => !digits.includes(c)) ? first : '', negative };
-      reference = new Intl.DateTimeFormat('en', { calendar: resolved.calendar, timeZone: 'UTC',
-        year: 'numeric', month: 'numeric', day: 'numeric' });
+      calendar = { kind: rule.kind, eras, first: [...first].some(c => !digits.includes(c)) ? first : '', negative };
     }
     const parts = shape.map(({ type, value }, index) => {
       const name = t => normalize(probe(t)[index].value);
@@ -8969,7 +9024,8 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       }
       if (type === 'literal') return { kind: 'literal', value: normalize(value) };
       if (type === 'month' && ![...value].every(char => digits.includes(char))) {
-        return { kind: 'month', names: Array.from({ length: 12 }, (_, i) => name(Date.UTC(2024, i, 3))) };
+        return { kind: 'month', names: months ? months.map(name)
+          : Array.from({ length: 12 }, (_, i) => name(Date.UTC(2024, i, 3))) };
       }
       if (type === 'weekday') {
         // 1 September 2024 was a Sunday.
@@ -9027,6 +9083,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     for (let i = 0; i < 24; i++) check(Date.UTC(2024, i % 12, i + 1, i, i % 2 ? 59 : 30, 59, 9));
     for (const t of [0, Date.UTC(-1, 0), -62167219200000, -8.64e15, 8.64e15]) check(t);
     if (calendar) {
+      for (const t of months ?? []) check(t);
       for (const [day] of calendar.eras.slice(1)) {
         check(day * 86400000 - 1);
         check(day * 86400000);
@@ -11276,25 +11333,24 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
           && (child.operator === K.PlusPlusToken || child.operator === K.MinusMinusToken)) return true;
       return Boolean(ts.forEachChild(child, scan));
     })(node);
-    if (!assigns) {
-      const test = condition(node, locals);
-      if (test.type !== 'bool') fail(node, 'a loop condition must be a boolean');
-      return [set(test.ir)];
-    }
-    if (ts.isBinaryExpression(node) && logical.has(node.operatorToken.kind)) {
+    if (assigns && ts.isBinaryExpression(node) && logical.has(node.operatorToken.kind)) {
       const and = node.operatorToken.kind === K.AmpersandAmpersandToken;
       const variable = { kind: 'variable', name };
       return [...conditionStatements(node.left, locals, name),
         { kind: 'if', test: and ? variable : { kind: 'unary', op: '!', value: variable }, yes: conditionStatements(node.right, locals, name) }];
     }
-    if (ts.isPrefixUnaryExpression(node) && node.operator === K.ExclamationToken) {
+    if (assigns && ts.isPrefixUnaryExpression(node) && node.operator === K.ExclamationToken) {
       return [...conditionStatements(node.operand, locals, name), set({ kind: 'unary', op: '!', value: { kind: 'variable', name } })];
     }
     if (ts.isBinaryExpression(node) && node.operatorToken.kind === K.EqualsToken && readsBack(node.left, locals)) {
       const test = condition(node.left, locals);
       return [...updateIr(node, locals), set(test.ir)];
     }
-    fail(node, 'this condition changes state in a way that is unsupported');
+    // Nested assignments and numeric steps already produce their JavaScript
+    // value as expressions. Keep them in place within comparisons and calls.
+    const test = condition(node, locals);
+    if (test.type !== 'bool') fail(node, 'a loop condition must be a boolean');
+    return [set(test.ir)];
   }
 
   // An assignment target whose evaluation has no effect: a local, or a property of a name or
@@ -12077,15 +12133,87 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     if (last?.kind === 'return' && (result === 'void' || last.value === UNIT)) body.pop();
   }
 
+  // Empty async resources defer a single await until the next synchronous
+  // disposal or the end of this scope. Once an async disposal has awaited,
+  // later empty resources in this same stack need no extra turn.
+  function disposalState(statements) {
+    const nullable = statements.some(statement => ts.isVariableStatement(statement)
+      && (statement.declarationList.flags & ts.NodeFlags.BlockScoped) === ts.NodeFlags.AwaitUsing
+      && statement.declarationList.declarations.some(decl => {
+        const type = typeAt(decl.name);
+        return checker.getNonNullableType(type) !== type;
+      }));
+    if (!nullable) return undefined;
+    const name = '__tsr_disposal_state' + chainCount++;
+    const number = n => ({ kind: 'literal', type: 'f64', value: String(n) });
+    const set = n => ({ kind: 'assign', name, op: '=', value: number(n) });
+    const when = (n, ...yes) => ({ kind: 'if', test: { kind: 'binary', op: '===',
+      left: { kind: 'variable', name }, right: number(n) }, yes });
+    const pause = () => ({ kind: 'expr', value: { kind: 'await', value: { kind: 'void' }, fresh: true } });
+    // 0 = no await, 1 = pending, 2 = an async disposer has run.
+    return {
+      empty: () => when(0, set(1)),
+      async: () => set(2),
+      sync: () => when(1, set(0), pause()),
+      wrap: body => [{ kind: 'let', name, type: 'f64', mutable: true, value: number(0) },
+        { kind: 'try', body, finally: [when(1, pause())] }],
+    };
+  }
+
+  function resourceCleanup(decl, info, receiver, async, state) {
+    const lookup = (owner, key) => {
+      for (let current = owner; current; current = current.base) {
+        const member = current.members.get(key);
+        if (member) return member;
+      }
+      return undefined;
+    };
+    const invoke = (member, method) => {
+      if (!member || member.kind !== 'method' || member.binding.generic || member.binding.params.length) {
+        fail(decl, `using needs a class instance with a zero-argument [Symbol.${method}]() method`);
+      }
+      const fn = dispatch(member, 'method');
+      if (method === 'asyncDispose' && fn.result !== 'promise<void>') fail(decl, 'an async disposer must return Promise<void>');
+      return { kind: 'call', name: callName(fn, 0), args: [receiver] };
+    };
+    const wait = value => ({ kind: 'expr', value: { kind: 'await', value, fresh: true } });
+    const asynchronous = member => {
+      const promise = invoke(member, 'asyncDispose');
+      if (!state) return [wait(promise)];
+      // Calling a non-async implementation can throw before returning a promise.
+      // That throw does not satisfy an outstanding await from an empty resource.
+      const name = '__tsr_disposal_promise' + chainCount++;
+      return [{ kind: 'let', name, type: 'promise<void>', mutable: false, value: promise },
+        state.async(), wait({ kind: 'variable', name })];
+    };
+    const preferred = async && lookup(info, '@@asyncDispose');
+    if (preferred) return asynchronous(preferred);
+    const call = { kind: 'expr', value: invoke(lookup(info, '@@dispose'), 'dispose') };
+    if (!async) return state ? [state.sync(), call] : [call];
+    // Async-from-sync ignores the method's return value. A synchronous throw
+    // still reaches the handler only after a promise job.
+    let cleanup = [{ kind: 'try', body: [call], finally: [wait({ kind: 'void' })] }];
+    if (state) cleanup.unshift(state.async());
+    // A subclass may introduce async disposal on a synchronous base. Dispatch
+    // at the first implementation in each branch to include further overrides.
+    for (const child of classList) {
+      if (child === info || !extendsClass(child, info) || lookup(child.base, '@@asyncDispose')) continue;
+      const member = child.members.get('@@asyncDispose');
+      if (member) cleanup = [{ kind: 'if', test: { kind: 'instanceof', value: receiver, class: child.name },
+        yes: asynchronous(member), no: cleanup }];
+    }
+    return cleanup;
+  }
+
   function lowerList(statements, locals, result, inLoop) {
     const root = [];
     let lowered = root;
+    const state = disposalState(statements);
     if (currentFunction && statements.some(ts.isFunctionDeclaration)) statements = hoistDeclarations(statements);
     for (const statement of statements) {
       if (ts.isVariableStatement(statement) && statement.declarationList.flags & ts.NodeFlags.Using) {
         const list = statement.declarationList;
         const async = (list.flags & ts.NodeFlags.BlockScoped) === ts.NodeFlags.AwaitUsing;
-        const method = async ? 'asyncDispose' : 'dispose';
         if (!ts.isBlock(statement.parent)) fail(statement, 'using needs a local block');
         for (const decl of list.declarations) {
           if (!ts.isIdentifier(decl.name) || !decl.initializer) fail(decl, 'using needs a named resource');
@@ -12094,25 +12222,26 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
           lowered.push(...declarationsIr({ flags: ts.NodeFlags.Const, declarations: [decl] }, locals));
           const local = locals.get(checker.getSymbolAtLocation(decl.name));
           const type = typeAt(decl.name);
-          if (async && checker.getNonNullableType(type) !== type) {
-            fail(decl, 'await using needs a non-nullable async resource');
+          if (type.flags & ts.TypeFlags.Never) continue;
+          if (checker.getNonNullableType(type).flags & ts.TypeFlags.Never) {
+            if (async) {
+              const body = [];
+              lowered.push({ kind: 'try', body, finally: [state.empty()] });
+              lowered = body;
+            }
+            continue;
           }
-          if (type.flags & (ts.TypeFlags.Null | ts.TypeFlags.Undefined)) continue;
           const info = classInstance(checker.getNonNullableType(type));
-          const member = info?.members.get('@@' + method);
-          if (!local || !member || member.kind !== 'method' || member.binding.generic || member.binding.params.length) {
-            fail(decl, `using needs a class instance with a zero-argument [Symbol.${method}]() method`);
-          }
-          const fn = dispatch(member, 'method');
-          if (async && fn.result !== 'promise<void>') fail(decl, 'an async disposer must return Promise<void>');
-          const value = { kind: 'variable', name: local.name };
-          const optional = definedOf(local.type);
+          if (!local || !info) fail(decl, 'using needs a class instance with a disposal method');
+          const raw = { kind: 'variable', name: local.name };
+          const value = nullishOf(local.type) ? { kind: 'nullish', op: 'flatten', value: raw } : raw;
+          const optional = definedOf(local.type) || nullishOf(local.type);
           const receiver = optional ? { kind: 'unwrap', value } : value;
-          const invoke = { kind: 'call', name: callName(fn, 0), args: [receiver] };
-          const call = { kind: 'expr', value: async ? { kind: 'await', value: invoke, fresh: true } : invoke };
-          const cleanup = optional ? { kind: 'if', test: { kind: 'isundefined', value, negate: true }, yes: [call] } : call;
+          let cleanup = resourceCleanup(decl, info, receiver, async, state);
+          if (optional) cleanup = [{ kind: 'if', test: { kind: 'isundefined', value, negate: true },
+            yes: cleanup, no: async ? [state.empty()] : [] }];
           const body = [];
-          lowered.push({ kind: 'try', disposal: true, body, finally: [cleanup] });
+          lowered.push({ kind: 'try', disposal: true, body, finally: cleanup });
           lowered = body;
         }
         continue;
@@ -12123,7 +12252,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
         .includes(item.kind));
       if (exits) break;
     }
-    return root;
+    return state ? state.wrap(root) : root;
   }
 
   // How a writable window's name is used.
@@ -14367,7 +14496,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     const members = unionOf(base);
     const target = TYPED_ARRAYS.get(name);
     const matches = member => {
-      if (name === 'Array') return elementOf(member) || member === 'match'
+      if (name === 'Array') return elementOf(unshared(member)) || member === 'match'
         || classOf(member) && classList.some(info => info.name === classOf(member) && info.items);
       if (member === 'host<buffer>') return name === 'Uint8Array';
       if (heldMember(member) === 'typed<u8>' && isArrayBuffer(checker.getNonNullableType(typeAt(node)))) {
@@ -14834,7 +14963,14 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     let bare = stripParens(receiver);
     while (ts.isNonNullExpression(bare)) bare = stripParens(bare.expression);
     const local = ts.isIdentifier(bare) && locals.get(checker.getSymbolAtLocation(bare));
-    if (local) return local.cell ? undefined : sharedCollectionOf(nullishOf(local.type) ?? definedOf(local.type) ?? local.type);
+    if (local) {
+      if (local.cell) return undefined;
+      const type = nullishOf(local.type) ?? definedOf(local.type) ?? local.type;
+      const union = unionAt(type);
+      if (!union) return sharedCollectionOf(type);
+      const narrowed = sharedCollectionAt(receiver);
+      return narrowed && union.members.includes(classType(narrowed)) ? narrowed : undefined;
+    }
     return sharedCollectionAt(receiver);
   }
 

@@ -113,6 +113,20 @@ export function main(): string { return new Doc('a').kind; }
 `, /uses `this` before field kind is assigned/u);
 });
 
+test('do loops run nested numeric updates once after continue and short-circuit the next update', async t => {
+  await matches(t, `
+    function positive(n: number): boolean { return n > 0; }
+    export function main(): string {
+      let remaining = 4, checks = 0, trace = '';
+      do {
+        if (remaining === 3) continue;
+        trace += String(remaining);
+      } while (positive(--remaining) && checks++ < 5);
+      return trace + '/' + checks + '/' + remaining;
+    }
+  `);
+});
+
 // Arrays holding undefined and null, `delete` of dictionary keys and array-like indexes,
 // do...while loops whose condition assigns, chained assignments, \`(f || g)(x)\`, string index
 // reads, hasOwnProperty.call, switch over an optional number and asserted field increments.

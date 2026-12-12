@@ -8152,6 +8152,15 @@ function inferTypes(model, { seeds, imported, recordClasses = /* @__PURE__ */ ne
   const narrowedArrays = /* @__PURE__ */ new Set();
   const readFacts = /* @__PURE__ */ new Map();
   const updateReads = /* @__PURE__ */ new Map();
+  function updateFacts(node, facts2, context) {
+    const target = strip2(node);
+    if (!typescript_default.isIdentifier(target)) return facts2;
+    const symbol = checker.getSymbolAtLocation(target);
+    const decl = symbol?.valueDeclaration;
+    if (!decl || !(typescript_default.isParameter(decl) || typescript_default.isVariableDeclaration(decl))) return facts2;
+    const stored = bindingFacts(symbol, target, context);
+    return optionalNumeric(stored) ? stored : facts2;
+  }
   const forInReads = /* @__PURE__ */ new Set();
   const emptyReads = /* @__PURE__ */ new Set();
   const dereferencedReads = /* @__PURE__ */ new Set();
@@ -8405,7 +8414,9 @@ function inferTypes(model, { seeds, imported, recordClasses = /* @__PURE__ */ ne
         return [fnFact(node, sfx(node, context))];
       case K4.PrefixUnaryExpression: {
         const operand = typeOf(node.operand, context);
-        updateReads.set(nodeId(node) + sfx(node, context), operand);
+        if (node.operator === K4.PlusPlusToken || node.operator === K4.MinusMinusToken) {
+          updateReads.set(nodeId(node) + sfx(node, context), updateFacts(node.operand, operand, context));
+        }
         if (node.operator === K4.ExclamationToken) return ["boolean"];
         if ([K4.MinusToken, K4.PlusToken, K4.TildeToken].includes(node.operator) && (isUnchecked(node.operand, context) || optionalNumeric(operand))) {
           nanOperands.add(nodeId(node.operand) + sfx(node, context));
@@ -8414,7 +8425,7 @@ function inferTypes(model, { seeds, imported, recordClasses = /* @__PURE__ */ ne
         return operand.length || node.operator !== K4.PlusToken ? ["number"] : ["number"];
       }
       case K4.PostfixUnaryExpression:
-        updateReads.set(nodeId(node) + sfx(node, context), typeOf(node.operand, context));
+        updateReads.set(nodeId(node) + sfx(node, context), updateFacts(node.operand, typeOf(node.operand, context), context));
         assignTo(node.operand, ["number"], context);
         return ["number"];
       case K4.TypeOfExpression:
@@ -8645,7 +8656,7 @@ function inferTypes(model, { seeds, imported, recordClasses = /* @__PURE__ */ ne
         value = primitiveOperation(node, context, left2, right2) ?? ["string"];
       }
       if (!value.includes("string") && operator >= K4.FirstCompoundAssignment && operator <= K4.LastCompoundAssignment && ![K4.BarBarEqualsToken, K4.QuestionQuestionEqualsToken, K4.AmpersandAmpersandEqualsToken].includes(operator)) {
-        updateReads.set(nodeId(node) + sfx(node, context), left2);
+        updateReads.set(nodeId(node) + sfx(node, context), updateFacts(node.left, left2, context));
       }
       if (operator !== K4.EqualsToken && !value.includes("string") && (isUnchecked(node.right, context) || optionalNumeric(right2)) && !right2.every((fact) => fact === "boolean" || fact === "false" || fact === "lib:Date") && ![K4.BarBarEqualsToken, K4.QuestionQuestionEqualsToken, K4.AmpersandAmpersandEqualsToken].includes(operator)) {
         nanOperands.add(nodeId(node.right) + sfx(node, context));
@@ -13227,6 +13238,17 @@ function ${name}(target: ${snapshot}, rhs: number): number {
     }
     return arrayLikeHelpers.get(key).name;
   }
+  function previousNumberHelper(node) {
+    const module = moduleOf(node);
+    const key = JSON.stringify([module.file, "previousNumber"]);
+    if (!arrayLikeHelpers.has(key)) {
+      let name = "tsrPreviousNumber" + arrayLikeHelpers.size;
+      while (module.source.identifiers.has(name)) name += "_";
+      arrayLikeHelpers.set(key, { name, module, text: `function ${name}(old: number, _next: number | undefined): number { return old; }
+` });
+    }
+    return arrayLikeHelpers.get(key).name;
+  }
   function incrementHelper(node, kind) {
     const module = [...model.modules.values()].find((candidate) => candidate.source === node.getSourceFile());
     const key = JSON.stringify([module.file, "increment", kind]);
@@ -14205,6 +14227,18 @@ ${checks}  list[index] = ${convert2 ? "Number(value)" : "value"};
           return;
         }
       }
+      if ((typescript_default.isPostfixUnaryExpression(node) || typescript_default.isPrefixUnaryExpression(node)) && (node.operator === K5.PlusPlusToken || node.operator === K5.MinusMinusToken) && typescript_default.isIdentifier(strip2(node.operand)) && types.updatesOptionalNumber(node, env.s) && !typescript_default.isExpressionStatement(node.parent) && !(typescript_default.isForStatement(node.parent) && node.parent.incrementor === node)) {
+        const operand = strip2(node.operand);
+        const name = localName(checker.getSymbolAtLocation(operand)) ?? operand.text;
+        const op = node.operator === K5.PlusPlusToken ? "+" : "-";
+        const write = `${name} = (${name} ?? NaN) ${op} 1`;
+        if (typescript_default.isPrefixUnaryExpression(node) && checker.resolveName("Number", node, typescript_default.SymbolFlags.Value, false)?.valueDeclaration?.getSourceFile() === source) {
+          jsFail(node, "Number is shadowed at a prefix update");
+        }
+        const text = typescript_default.isPostfixUnaryExpression(node) ? `${previousNumberHelper(node)}(${name} ?? NaN, ${write})` : `Number(${write})`;
+        edits.push({ pos: node.getStart(source), end: node.end, text });
+        return;
+      }
       if ((typescript_default.isPostfixUnaryExpression(node) || typescript_default.isPrefixUnaryExpression(node)) && (node.operator === K5.PlusPlusToken || node.operator === K5.MinusMinusToken) && (typescript_default.isExpressionStatement(node.parent) || typescript_default.isForStatement(node.parent) && node.parent.incrementor === node) && types.updatesOptionalNumber(node, env.s)) {
         const operand = strip2(node.operand);
         const indexed = typescript_default.isElementAccessExpression(operand) && typescript_default.isNumericLiteral(operand.argumentExpression);
@@ -14212,7 +14246,7 @@ ${checks}  list[index] = ${convert2 ? "Number(value)" : "value"};
         const plainReceiver = receiver && (receiver.kind === K5.ThisKeyword || typescript_default.isIdentifier(receiver) && !types.changedByClosure(checker.getSymbolAtLocation(receiver)));
         if (!typescript_default.isIdentifier(operand) && !plainReceiver) jsFail(node, "an optional numeric update needs a binding or a field of a name or `this`");
         const member = indexed ? (types.sharedUse(operand.expression, env.s) ? ".items[" : "[") + operand.argumentExpression.getText() + "]" : "." + (operand.name?.text ?? "");
-        const copy = typescript_default.isIdentifier(operand) ? operand.getText() : `${receiver.kind === K5.ThisKeyword ? "this" : receiver.text}${types.mayBeEmpty(operand) ? "!" : ""}${member}`;
+        const copy = typescript_default.isIdentifier(operand) ? localName(checker.getSymbolAtLocation(operand)) ?? operand.text : `${receiver.kind === K5.ThisKeyword ? "this" : receiver.text}${types.mayBeEmpty(operand) ? "!" : ""}${member}`;
         const step = node.operator === K5.PlusPlusToken ? "+" : "-";
         const update = ` = (${copy} ?? NaN) ${step} 1`;
         if (typescript_default.isPrefixUnaryExpression(node)) {
@@ -23183,7 +23217,7 @@ var unionOf = (type) => {
   if (members.length === 2 && promisedOf(members[0]) && members[1].startsWith("class<")) return members;
   if (members.some((member) => member.startsWith("func<"))) {
     const extra2 = members.filter((member) => !CALLABLE_PRIMITIVES.includes(member));
-    if (members.length < 2 || !extra2[0].startsWith("func<") || extra2.length > 2 || extra2.length === 2 && !extra2[1].startsWith("class<")) return;
+    if (members.length < 2 || !extra2[0].startsWith("func<") || extra2.length > 2 || extra2.length === 2 && !/^(class|record)</u.test(extra2[1])) return;
     return members;
   }
   const extra = members.filter((member) => !UNION_ORDER.includes(member));
@@ -24481,7 +24515,18 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
         const callable = functions.length === 1 && toFunc(valueType(functions[0]));
         if (funcOf(callable || void 0)?.params.some(funcOf)) {
           const others = [...new Set(defined.filter((part) => part !== functions[0]).map(valueType))];
-          if (others.every((type2) => CALLABLE_PRIMITIVES.includes(type2) || classOf(type2))) {
+          const objects = others.filter((type2) => !CALLABLE_PRIMITIVES.includes(type2));
+          if (objects.length <= 1) {
+            const [held] = objects;
+            const record = recordOf(held);
+            if (record && !tupleRecords.has(record) && !unionRecordNames.has(record)) shareRecord(record);
+            else if (elementOf(held) && shareableKind(held)) {
+              failShared(
+                functions[0].getCallSignatures()[0].declaration,
+                held,
+                "an array in a callable union must preserve its identity"
+              );
+            } else if (objects.length && !classOf(held)) return void 0;
             const union2 = unionType([callable, ...others]);
             if (unionOf(union2)) return empty ? optionalOf(union2) : union2;
           }
@@ -24683,6 +24728,10 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       if (iterator?.type === target) return iterator.ir;
     }
     const union2 = unionAt(target);
+    if (union2 && union2.members.some(funcOf) && sharedCollections.has(value.type)) {
+      const type = classType(sharedCollections.get(value.type));
+      if (union2.members.includes(type)) value = { type, ir: coerce(value, type, node) };
+    }
     if (union2 && fnOf(value.type) && union2.members.includes(toFunc(value.type))) {
       const type = toFunc(value.type);
       value = { type, ir: coerce(value, type, node) };
@@ -30888,6 +30937,31 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     japaneseEras = eras;
     return eras;
   }
+  const calendarRules = /* @__PURE__ */ new Map([
+    ["buddhist", { kind: "hybrid", starts: [[-1e8, -543, false]] }],
+    ["roc", { kind: "hybrid", starts: [[-1e8, 1912, true], [Date.UTC(1912, 0) / 864e5, 1911, false]] }],
+    ["japanese", { kind: "hybrid" }],
+    ["islamic-civil", { kind: "islamic-civil", starts: [[-1e8, 0, false]] }],
+    ["islamic-tbla", { kind: "islamic-tbla", starts: [[-1e8, 0, false]] }],
+    ["coptic", { kind: "alexandrian", starts: [[-1e8, 1, true], [-615558, 0, false]] }],
+    ["ethiopic", { kind: "alexandrian", starts: [[-1e8, -5776, false], [-716367, -276, false]] }],
+    ["ethioaa", { kind: "alexandrian", starts: [[-1e8, -5776, false]] }],
+    ["indian", { kind: "indian", starts: [[-1e8, 78, false]] }]
+  ]);
+  function calendarMonths(rule, reference, sample) {
+    if (rule.samples) return rule.samples;
+    const count = rule.kind === "alexandrian" ? 13 : 12;
+    const samples = /* @__PURE__ */ new Map();
+    for (let i = 0; i < 367 && samples.size < count; i++) {
+      const t = sample + i * 864e5;
+      const parts = reference.formatToParts(t);
+      if (parts.find((p) => p.type === "day")?.value === "3") {
+        samples.set(Number(parts.find((p) => p.type === "month")?.value), t);
+      }
+    }
+    rule.samples = Array.from({ length: count }, (_, i) => samples.get(i + 1));
+    return rule.samples;
+  }
   function dateLocale(node, method) {
     const [locales, options, ...more] = node.arguments;
     const arg = locales && stripAssertions(locales);
@@ -30961,7 +31035,8 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     const format = new Intl.DateTimeFormat(tags, config);
     if (format.format(sample) !== expected) fail2(node, "Unsupported Date locale options");
     const resolved = format.resolvedOptions();
-    if (!["gregory", "buddhist", "roc", "japanese"].includes(resolved.calendar)) {
+    const rule = calendarRules.get(resolved.calendar);
+    if (resolved.calendar !== "gregory" && !rule) {
       fail2(node, "Unsupported Date calendar: " + resolved.calendar);
     }
     const digits = resolved.numberingSystem === "latn" ? [..."0123456789"] : [...new Intl.NumberFormat("en", {
@@ -30970,20 +31045,35 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       minimumIntegerDigits: 10
     }).format(123456789)];
     if (digits.length !== 10 || new Set(digits).size !== 10) fail2(node, "Unsupported Date numbering system");
-    const shape = format.formatToParts(sample);
+    const reference = rule && new Intl.DateTimeFormat("en", {
+      calendar: resolved.calendar,
+      timeZone: "UTC",
+      year: "numeric",
+      month: "numeric",
+      day: "numeric"
+    });
+    const months = rule && rule.kind !== "hybrid" ? calendarMonths(rule, reference, sample) : void 0;
+    if (months?.includes(void 0)) fail2(node, "Unsupported Date months for " + resolved.calendar);
+    const shape = format.formatToParts(months?.[0] ?? sample);
     const normalize2 = (text) => text.replaceAll("\u202F", " ");
     const unsupported2 = (field) => fail2(node, "Unsupported Date " + field + " format for " + resolved.locale);
     const probe = (t) => {
-      const fields = format.formatToParts(t);
+      let fields = format.formatToParts(t);
+      if (resolved.calendar === "coptic" && shape.some((p) => p.type === "era") && !fields.some((p) => p.type === "era")) {
+        const remaining = fields.filter((p) => p.type !== "literal");
+        const restored = shape.map((p) => p.type === "literal" ? p : p.type === "era" ? { type: "era", value: "" } : remaining.shift());
+        if (remaining.length || restored.some((p) => !p) || restored.map((p) => p.value).join("") !== fields.map((p) => p.value).join("")) unsupported2("era");
+        fields = restored;
+      }
       if (fields.length !== shape.length || fields.some((p, i) => p.type !== shape[i].type || p.type === "literal" && p.value !== shape[i].value)) unsupported2("field layout");
       return fields;
     };
     const localize = (number) => number.replace(/\d/gu, (digit) => digits[Number(digit)]);
-    let calendar, reference;
-    if (resolved.calendar !== "gregory" && shape.some((p) => [...date, "era"].includes(p.type))) {
+    let calendar;
+    if (rule && shape.some((p) => [...date, "era"].includes(p.type))) {
       const eraIndex = shape.findIndex((p) => p.type === "era");
       const yearIndex = shape.findIndex((p) => p.type === "year");
-      const starts = resolved.calendar === "buddhist" ? [[-1e8, -543, false]] : resolved.calendar === "roc" ? [[-1e8, 1912, true], [Date.UTC(1912, 0) / 864e5, 1911, false]] : japaneseEraStarts();
+      const starts = rule.starts ?? japaneseEraStarts();
       const eras = starts.map(([day, origin, reverse]) => [
         day,
         origin,
@@ -30992,14 +31082,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       ]);
       const first = yearIndex >= 0 && resolved.calendar === "japanese" ? normalize2(probe(Date.UTC(2019, 4, 1))[yearIndex].value) : "";
       const negative = yearIndex >= 0 && resolved.calendar !== "roc" ? [...normalize2(probe(-864e13)[yearIndex].value)].filter((c) => !digits.includes(c)).join("") : "";
-      calendar = { eras, first: [...first].some((c) => !digits.includes(c)) ? first : "", negative };
-      reference = new Intl.DateTimeFormat("en", {
-        calendar: resolved.calendar,
-        timeZone: "UTC",
-        year: "numeric",
-        month: "numeric",
-        day: "numeric"
-      });
+      calendar = { kind: rule.kind, eras, first: [...first].some((c) => !digits.includes(c)) ? first : "", negative };
     }
     const parts = shape.map(({ type, value }, index) => {
       const name = (t) => normalize2(probe(t)[index].value);
@@ -31038,7 +31121,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       }
       if (type === "literal") return { kind: "literal", value: normalize2(value) };
       if (type === "month" && ![...value].every((char) => digits.includes(char))) {
-        return { kind: "month", names: Array.from({ length: 12 }, (_, i) => name(Date.UTC(2024, i, 3))) };
+        return { kind: "month", names: months ? months.map(name) : Array.from({ length: 12 }, (_, i) => name(Date.UTC(2024, i, 3))) };
       }
       if (type === "weekday") {
         return { kind: "weekday", names: Array.from({ length: 7 }, (_, i) => name(Date.UTC(2024, 8, 1 + i))) };
@@ -31112,6 +31195,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     for (let i = 0; i < 24; i++) check(Date.UTC(2024, i % 12, i + 1, i, i % 2 ? 59 : 30, 59, 9));
     for (const t of [0, Date.UTC(-1, 0), -621672192e5, -864e13, 864e13]) check(t);
     if (calendar) {
+      for (const t of months ?? []) check(t);
       for (const [day] of calendar.eras.slice(1)) {
         check(day * 864e5 - 1);
         check(day * 864e5);
@@ -33110,12 +33194,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       if ((typescript_default.isPrefixUnaryExpression(child) || typescript_default.isPostfixUnaryExpression(child)) && (child.operator === K16.PlusPlusToken || child.operator === K16.MinusMinusToken)) return true;
       return Boolean(typescript_default.forEachChild(child, scan));
     })(node);
-    if (!assigns) {
-      const test = condition(node, locals);
-      if (test.type !== "bool") fail2(node, "a loop condition must be a boolean");
-      return [set(test.ir)];
-    }
-    if (typescript_default.isBinaryExpression(node) && logical.has(node.operatorToken.kind)) {
+    if (assigns && typescript_default.isBinaryExpression(node) && logical.has(node.operatorToken.kind)) {
       const and = node.operatorToken.kind === K16.AmpersandAmpersandToken;
       const variable = { kind: "variable", name };
       return [
@@ -33123,14 +33202,16 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
         { kind: "if", test: and ? variable : { kind: "unary", op: "!", value: variable }, yes: conditionStatements(node.right, locals, name) }
       ];
     }
-    if (typescript_default.isPrefixUnaryExpression(node) && node.operator === K16.ExclamationToken) {
+    if (assigns && typescript_default.isPrefixUnaryExpression(node) && node.operator === K16.ExclamationToken) {
       return [...conditionStatements(node.operand, locals, name), set({ kind: "unary", op: "!", value: { kind: "variable", name } })];
     }
     if (typescript_default.isBinaryExpression(node) && node.operatorToken.kind === K16.EqualsToken && readsBack(node.left, locals)) {
-      const test = condition(node.left, locals);
-      return [...updateIr(node, locals), set(test.ir)];
+      const test2 = condition(node.left, locals);
+      return [...updateIr(node, locals), set(test2.ir)];
     }
-    fail2(node, "this condition changes state in a way that is unsupported");
+    const test = condition(node, locals);
+    if (test.type !== "bool") fail2(node, "a loop condition must be a boolean");
+    return [set(test.ir)];
   }
   function simpleTarget(target, locals) {
     target = stripParens3(target);
@@ -33822,40 +33903,116 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     const last = body.at(-1);
     if (last?.kind === "return" && (result === "void" || last.value === UNIT)) body.pop();
   }
+  function disposalState(statements) {
+    const nullable = statements.some((statement) => typescript_default.isVariableStatement(statement) && (statement.declarationList.flags & typescript_default.NodeFlags.BlockScoped) === typescript_default.NodeFlags.AwaitUsing && statement.declarationList.declarations.some((decl) => {
+      const type = typeAt(decl.name);
+      return checker.getNonNullableType(type) !== type;
+    }));
+    if (!nullable) return void 0;
+    const name = "__tsr_disposal_state" + chainCount++;
+    const number = (n) => ({ kind: "literal", type: "f64", value: String(n) });
+    const set = (n) => ({ kind: "assign", name, op: "=", value: number(n) });
+    const when = (n, ...yes) => ({ kind: "if", test: {
+      kind: "binary",
+      op: "===",
+      left: { kind: "variable", name },
+      right: number(n)
+    }, yes });
+    const pause = () => ({ kind: "expr", value: { kind: "await", value: { kind: "void" }, fresh: true } });
+    return {
+      empty: () => when(0, set(1)),
+      async: () => set(2),
+      sync: () => when(1, set(0), pause()),
+      wrap: (body) => [
+        { kind: "let", name, type: "f64", mutable: true, value: number(0) },
+        { kind: "try", body, finally: [when(1, pause())] }
+      ]
+    };
+  }
+  function resourceCleanup(decl, info, receiver, async, state) {
+    const lookup = (owner, key) => {
+      for (let current = owner; current; current = current.base) {
+        const member = current.members.get(key);
+        if (member) return member;
+      }
+      return void 0;
+    };
+    const invoke = (member, method) => {
+      if (!member || member.kind !== "method" || member.binding.generic || member.binding.params.length) {
+        fail2(decl, `using needs a class instance with a zero-argument [Symbol.${method}]() method`);
+      }
+      const fn = dispatch(member, "method");
+      if (method === "asyncDispose" && fn.result !== "promise<void>") fail2(decl, "an async disposer must return Promise<void>");
+      return { kind: "call", name: callName(fn, 0), args: [receiver] };
+    };
+    const wait = (value) => ({ kind: "expr", value: { kind: "await", value, fresh: true } });
+    const asynchronous = (member) => {
+      const promise = invoke(member, "asyncDispose");
+      if (!state) return [wait(promise)];
+      const name = "__tsr_disposal_promise" + chainCount++;
+      return [
+        { kind: "let", name, type: "promise<void>", mutable: false, value: promise },
+        state.async(),
+        wait({ kind: "variable", name })
+      ];
+    };
+    const preferred = async && lookup(info, "@@asyncDispose");
+    if (preferred) return asynchronous(preferred);
+    const call = { kind: "expr", value: invoke(lookup(info, "@@dispose"), "dispose") };
+    if (!async) return state ? [state.sync(), call] : [call];
+    let cleanup = [{ kind: "try", body: [call], finally: [wait({ kind: "void" })] }];
+    if (state) cleanup.unshift(state.async());
+    for (const child of classList) {
+      if (child === info || !extendsClass(child, info) || lookup(child.base, "@@asyncDispose")) continue;
+      const member = child.members.get("@@asyncDispose");
+      if (member) cleanup = [{
+        kind: "if",
+        test: { kind: "instanceof", value: receiver, class: child.name },
+        yes: asynchronous(member),
+        no: cleanup
+      }];
+    }
+    return cleanup;
+  }
   function lowerList(statements, locals, result, inLoop) {
     const root2 = [];
     let lowered = root2;
+    const state = disposalState(statements);
     if (currentFunction && statements.some(typescript_default.isFunctionDeclaration)) statements = hoistDeclarations(statements);
     for (const statement of statements) {
       if (typescript_default.isVariableStatement(statement) && statement.declarationList.flags & typescript_default.NodeFlags.Using) {
         const list = statement.declarationList;
         const async = (list.flags & typescript_default.NodeFlags.BlockScoped) === typescript_default.NodeFlags.AwaitUsing;
-        const method = async ? "asyncDispose" : "dispose";
         if (!typescript_default.isBlock(statement.parent)) fail2(statement, "using needs a local block");
         for (const decl of list.declarations) {
           if (!typescript_default.isIdentifier(decl.name) || !decl.initializer) fail2(decl, "using needs a named resource");
           lowered.push(...declarationsIr({ flags: typescript_default.NodeFlags.Const, declarations: [decl] }, locals));
           const local = locals.get(checker.getSymbolAtLocation(decl.name));
           const type = typeAt(decl.name);
-          if (async && checker.getNonNullableType(type) !== type) {
-            fail2(decl, "await using needs a non-nullable async resource");
+          if (type.flags & typescript_default.TypeFlags.Never) continue;
+          if (checker.getNonNullableType(type).flags & typescript_default.TypeFlags.Never) {
+            if (async) {
+              const body2 = [];
+              lowered.push({ kind: "try", body: body2, finally: [state.empty()] });
+              lowered = body2;
+            }
+            continue;
           }
-          if (type.flags & (typescript_default.TypeFlags.Null | typescript_default.TypeFlags.Undefined)) continue;
           const info = classInstance(checker.getNonNullableType(type));
-          const member = info?.members.get("@@" + method);
-          if (!local || !member || member.kind !== "method" || member.binding.generic || member.binding.params.length) {
-            fail2(decl, `using needs a class instance with a zero-argument [Symbol.${method}]() method`);
-          }
-          const fn = dispatch(member, "method");
-          if (async && fn.result !== "promise<void>") fail2(decl, "an async disposer must return Promise<void>");
-          const value = { kind: "variable", name: local.name };
-          const optional = definedOf(local.type);
+          if (!local || !info) fail2(decl, "using needs a class instance with a disposal method");
+          const raw = { kind: "variable", name: local.name };
+          const value = nullishOf(local.type) ? { kind: "nullish", op: "flatten", value: raw } : raw;
+          const optional = definedOf(local.type) || nullishOf(local.type);
           const receiver = optional ? { kind: "unwrap", value } : value;
-          const invoke = { kind: "call", name: callName(fn, 0), args: [receiver] };
-          const call = { kind: "expr", value: async ? { kind: "await", value: invoke, fresh: true } : invoke };
-          const cleanup = optional ? { kind: "if", test: { kind: "isundefined", value, negate: true }, yes: [call] } : call;
+          let cleanup = resourceCleanup(decl, info, receiver, async, state);
+          if (optional) cleanup = [{
+            kind: "if",
+            test: { kind: "isundefined", value, negate: true },
+            yes: cleanup,
+            no: async ? [state.empty()] : []
+          }];
           const body = [];
-          lowered.push({ kind: "try", disposal: true, body, finally: [cleanup] });
+          lowered.push({ kind: "try", disposal: true, body, finally: cleanup });
           lowered = body;
         }
         continue;
@@ -33865,7 +34022,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       const exits = ir2.some((item) => ["return", "throw", "rethrow", "break", "continue", "breakto", "continueto"].includes(item.kind));
       if (exits) break;
     }
-    return root2;
+    return state ? state.wrap(root2) : root2;
   }
   function windowUse(node) {
     let child = node;
@@ -35982,7 +36139,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     const members = unionOf(base);
     const target = TYPED_ARRAYS.get(name);
     const matches = (member) => {
-      if (name === "Array") return elementOf(member) || member === "match" || classOf(member) && classList.some((info) => info.name === classOf(member) && info.items);
+      if (name === "Array") return elementOf(unshared(member)) || member === "match" || classOf(member) && classList.some((info) => info.name === classOf(member) && info.items);
       if (member === "host<buffer>") return name === "Uint8Array";
       if (heldMember(member) === "typed<u8>" && isArrayBuffer(checker.getNonNullableType(typeAt(node)))) {
         return name === "ArrayBuffer";
@@ -36458,7 +36615,14 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     let bare = stripParens3(receiver);
     while (typescript_default.isNonNullExpression(bare)) bare = stripParens3(bare.expression);
     const local = typescript_default.isIdentifier(bare) && locals.get(checker.getSymbolAtLocation(bare));
-    if (local) return local.cell ? void 0 : sharedCollectionOf(nullishOf(local.type) ?? definedOf(local.type) ?? local.type);
+    if (local) {
+      if (local.cell) return void 0;
+      const type = nullishOf(local.type) ?? definedOf(local.type) ?? local.type;
+      const union2 = unionAt(type);
+      if (!union2) return sharedCollectionOf(type);
+      const narrowed = sharedCollectionAt(receiver);
+      return narrowed && union2.members.includes(classType(narrowed)) ? narrowed : void 0;
+    }
     return sharedCollectionAt(receiver);
   }
   function deleteIr(node, locals) {

@@ -550,7 +550,7 @@ pub(crate) enum DatePart {
         digits: u8,
     },
     Month {
-        names: Box<[String; 12]>,
+        names: Vec<String>,
     },
     Weekday {
         names: Box<[String; 7]>,
@@ -579,9 +579,22 @@ pub(crate) enum DateZone {
     Named { id: String },
 }
 
+#[derive(Clone, Copy, Debug, Default, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub(crate) enum CalendarKind {
+    #[default]
+    Hybrid,
+    IslamicCivil,
+    IslamicTbla,
+    Alexandrian,
+    Indian,
+}
+
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct DateCalendar {
+    #[serde(default)]
+    pub kind: CalendarKind,
     /// Inclusive local epoch day, year origin, reverse count and localized label.
     pub eras: Vec<(i32, i32, bool, String)>,
     pub negative: String,

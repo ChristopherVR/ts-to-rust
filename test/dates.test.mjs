@@ -139,6 +139,54 @@ export function eras(): string {
 }`, [{ TZ: 'UTC' }]);
 });
 
+test('Tabular Islamic, Indian, Coptic and Ethiopic calendars match Node across eras and leap days', async t => {
+  const calendars = [['islamic-civil', 'ar-EG'], ['islamic-tbla', 'fr'], ['indian', 'hi-IN'],
+    ['coptic', 'ar-EG'], ['ethiopic', 'am-ET'], ['ethioaa', 'am-ET']];
+  const calls = calendars.flatMap(([calendar, locale]) => [
+    `d.toLocaleDateString('en-u-ca-${calendar}', { timeZone: 'UTC', dateStyle: 'full' })`,
+    `d.toLocaleDateString('${locale}', { timeZone: 'UTC', calendar: '${calendar}', dateStyle: 'long' })`,
+    `d.toLocaleDateString('${locale}', { timeZone: 'UTC', calendar: '${calendar}', era: 'narrow',
+      year: '2-digit', month: '2-digit', day: '2-digit' })`,
+    `d.toLocaleString('en', { timeZone: 'UTC', calendar: '${calendar}', dateStyle: 'short', timeStyle: 'short' })`,
+  ]);
+  const instants = ['0008-08-27', '0284-08-29', '0622-07-18', '0622-07-19', '1582-10-15',
+    '1900-03-22', '2000-03-21', '2023-09-06', '2023-09-11', '2023-09-12', '2024-09-11',
+    '2024-03-21', '2024-04-21', '2024-09-23', '2100-03-22'].flatMap(date => [Date.parse(date) - 1, Date.parse(date)]);
+  await matchesNodeIn(t, `
+export function calendars(): string {
+  const out: string[] = [];
+  for (const t of [-8.64e15, -62167219200000, ${instants.join(', ')}, 0, 8.64e15, NaN]) {
+    const d = new Date(t);
+    out.push(${calls.join(',\n      ')});
+  }
+  return out.join('|');
+}`, [{ TZ: 'UTC' }]);
+});
+
+test('Islamic cycle boundaries and a thirteenth month follow the selected local day', async t => {
+  // Find each New Year using ICU, independently of the runtime's cycle formula.
+  const format = new Intl.DateTimeFormat('en-u-ca-islamic-civil', { month: 'numeric', day: 'numeric', timeZone: 'UTC' });
+  const starts = [];
+  for (let day = 0; day < 10631; day++) {
+    const parts = format.formatToParts(day * 86400000);
+    if (['month', 'day'].every(type => parts.find(p => p.type === type)?.value === '1')) starts.push(day);
+  }
+  assert.equal(starts.length, 30);
+  await matchesNodeIn(t, `
+export function cycles(): string {
+  const out: string[] = [];
+  for (const day of [${starts.join(', ')}, 19611, 19612]) {
+    for (const delta of [-86400001, -86400000, -1, 0, 1]) {
+      const d = new Date(day * 86400000 - 10800000 + delta);
+      out.push(d.toLocaleString('en-u-ca-islamic-civil', { timeZone: '+03', dateStyle: 'long', timeStyle: 'medium' }),
+        d.toLocaleDateString('en-u-ca-islamic-tbla', { timeZone: 'Asia/Riyadh' }),
+        d.toLocaleDateString('am-ET-u-ca-ethiopic', { timeZone: 'Africa/Addis_Ababa', dateStyle: 'full' }));
+    }
+  }
+  return out.join('|');
+}`, [{ TZ: 'UTC' }]);
+});
+
 test('Japanese and ROC era transitions follow local midnight in the requested zone', async t => {
   await matchesNodeIn(t, `
 export function midnight(): string {
@@ -404,6 +452,7 @@ test('Date operations requiring other locales or options fail at conversion', as
     ['default locale', 'export function f(d: Date): string { return d.toLocaleDateString(); }', /literal locale/u],
     ['default Persian calendar', 'export function f(d: Date): string { return d.toLocaleTimeString("fa-IR"); }', /Unsupported Date calendar/u],
     ['unavailable calendar model', 'export function f(d: Date): string { return d.toLocaleDateString("en-u-ca-hebrew"); }', /Unsupported Date calendar/u],
+    ['non-tabular Islamic calendar', 'export function f(d: Date): string { return d.toLocaleDateString("en-u-ca-islamic"); }', /Unsupported Date calendar/u],
     ['other calendar', 'export function f(d: Date): string { return d.toLocaleString("ja-JP", { calendar: "chinese" }); }', /Unsupported Date calendar/u],
     ['invalid numbering system', 'export function f(d: Date): string { return d.toLocaleDateString("en", { numberingSystem: "bad_tag" }); }', /Invalid Date locale options/u],
     ['unavailable locale', 'export function f(d: Date): string { return d.toLocaleString(["zz-ZZ"]); }', /Unsupported Date locale/u],

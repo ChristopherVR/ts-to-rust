@@ -86,6 +86,9 @@ The `calendar` option changes how the locale methods display a date. It leaves t
 - `buddhist`, the default in `th-TH`, adds 543 to the year.
 - `roc` uses 1912 as year 1 of the Republic of China. The preceding year is year 1 of the earlier era.
 - `japanese` uses the era boundaries and localized names from the compiler's ICU data. The transition follows midnight in the requested time zone. For example, Reiwa begins on May 1, 2019 in Tokyo, at 15:00 UTC on April 30. Some Japanese formats display the first year as `元`.
+- `islamic-civil` and `islamic-tbla` use a 30-year cycle with 11 leap days. The tabular `islamic-tbla` calendar starts one day earlier. For example, January 1, 1970 is Shawwal 22, 1389 AH in `islamic-civil` and Shawwal 23 in `islamic-tbla`. Other Islamic calendar variants, including `islamic` and `islamic-umalqura`, remain unsupported.
+- `indian` uses the Indian national calendar. The first month, Chaitra, starts on March 21 in Gregorian leap years and March 22 in other years.
+- `coptic`, `ethiopic` and `ethioaa` share twelve 30-day months and a final month of five or six days. They differ in how they count years. For example, September 12, 2023 starts year 1740 in the Coptic calendar, year 2016 in the Ethiopic calendar and year 7516 in the Ethiopic Amete Alem calendar.
 
 For Buddhist, ROC and Japanese calendar output, ICU uses Julian dates through October 4, 1582 and Gregorian dates starting October 15, 1582. The runtime applies this cutover after converting the instant to the requested zone.
 
@@ -153,6 +156,6 @@ Scalar module constants can use `Date.UTC` with constant numbers and `Date.parse
 
 ## Not supported yet
 
-Locale methods reject omitted or dynamic locales, unavailable locales, dynamic options and options outside the [supported set](#locale-formatting), including SystemV time zones, regional names such as “Eastern Standard Time” and calendars outside the [four listed above](#calendars). [Strings with time zone names](#strings-with-time-zone-names) require one of the supported English or C locales at run time.
+Locale methods reject omitted or dynamic locales, unavailable locales, dynamic options and options outside the [supported set](#locale-formatting), including SystemV time zones, regional names such as “Eastern Standard Time” and calendars outside the [supported calendars](#calendars). [Strings with time zone names](#strings-with-time-zone-names) require one of the supported English or C locales at run time.
 
 Initializers that read the current time with `new Date()` or `Date.now()` remain unsupported. The separate compile-time evaluator used for top-level statements and [JavaScript packages](../modules/javascript-packages.md#step-2-compile-time-evaluation) does not expose `Date`.

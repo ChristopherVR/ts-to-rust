@@ -430,7 +430,9 @@ Class discriminants and calls (the DOM's `nodeType`):
 - An update as a statement (`o.f++`, `--this.f`, a `for` incrementor) of a local or field holding a
   number or `undefined` lowers to `o.f = (o.f ?? NaN) + 1`: JavaScript converts `undefined` to
   `NaN`, and the update's one Get and one Set are kept. The receiver must be a name no closure
-  assigns or `this`.
+  assigns or `this`. Prefix and postfix updates of optional numeric locals also work inside
+  expressions and `do...while` conditions. A postfix update saves the old numeric value before
+  the write, preserving negative zero and precision.
 - `s.match(re)` where `re` is a name or property path whose value folds at compile time to
   regular expressions without the `g` flag (`g.PI` of the grammar module) is `re.exec(s)`:
   String.prototype.match runs RegExpExec then, so the result is an exec array (with `index`).

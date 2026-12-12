@@ -2756,6 +2756,17 @@ export function inferTypes(model, { seeds, imported, recordClasses = new Map(), 
   const readFacts = new Map();
   // The facts an update (`x++`, `--x`) reads.
   const updateReads = new Map();
+  // Guards such as x < limit rule out undefined on entry, but the
+  // target of a write still has its declared storage type.
+  function updateFacts(node, facts, context) {
+    const target = strip(node);
+    if (!ts.isIdentifier(target)) return facts;
+    const symbol = checker.getSymbolAtLocation(target);
+    const decl = symbol?.valueDeclaration;
+    if (!decl || !(ts.isParameter(decl) || ts.isVariableDeclaration(decl))) return facts;
+    const stored = bindingFacts(symbol, target, context);
+    return optionalNumeric(stored) ? stored : facts;
+  }
   const forInReads = new Set();
   const emptyReads = new Set();
   const dereferencedReads = new Set();
@@ -3039,7 +3050,9 @@ export function inferTypes(model, { seeds, imported, recordClasses = new Map(), 
         return [fnFact(node, sfx(node, context))];
       case K.PrefixUnaryExpression: {
         const operand = typeOf(node.operand, context);
-        updateReads.set(nodeId(node) + sfx(node, context), operand);
+        if (node.operator === K.PlusPlusToken || node.operator === K.MinusMinusToken) {
+          updateReads.set(nodeId(node) + sfx(node, context), updateFacts(node.operand, operand, context));
+        }
         if (node.operator === K.ExclamationToken) return ['boolean'];
         if ([K.MinusToken, K.PlusToken, K.TildeToken].includes(node.operator)
             && (isUnchecked(node.operand, context) || optionalNumeric(operand))) {
@@ -3049,7 +3062,7 @@ export function inferTypes(model, { seeds, imported, recordClasses = new Map(), 
         return operand.length || node.operator !== K.PlusToken ? ['number'] : ['number'];
       }
       case K.PostfixUnaryExpression:
-        updateReads.set(nodeId(node) + sfx(node, context), typeOf(node.operand, context));
+        updateReads.set(nodeId(node) + sfx(node, context), updateFacts(node.operand, typeOf(node.operand, context), context));
         assignTo(node.operand, ['number'], context);
         return ['number'];
       case K.TypeOfExpression:
@@ -3315,7 +3328,7 @@ export function inferTypes(model, { seeds, imported, recordClasses = new Map(), 
       // An element read outside a typed array is `undefined`, which the operator makes NaN.
       if (!value.includes('string') && operator >= K.FirstCompoundAssignment && operator <= K.LastCompoundAssignment
           && ![K.BarBarEqualsToken, K.QuestionQuestionEqualsToken, K.AmpersandAmpersandEqualsToken].includes(operator)) {
-        updateReads.set(nodeId(node) + sfx(node, context), left);
+        updateReads.set(nodeId(node) + sfx(node, context), updateFacts(node.left, left, context));
       }
       if (operator !== K.EqualsToken && !value.includes('string') && (isUnchecked(node.right, context) || optionalNumeric(right))
           && !right.every(fact => fact === 'boolean' || fact === 'false' || fact === 'lib:Date')

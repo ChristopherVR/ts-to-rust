@@ -95,7 +95,7 @@ Optional chains (`a?.b.c`, `a?.[i]`, `a?.m()`) test their base once. `String(x)`
 
 ## Resource disposal
 
-With the TypeScript `ESNext.Disposable` library, use a local `using` declaration to run a class’s zero-argument `[Symbol.dispose]()` method when control leaves the enclosing block. In an async function, `await using` calls `[Symbol.asyncDispose]()` and waits for its `Promise<void>`. You can also call either method directly.
+With the TypeScript `ESNext.Disposable` library, use a local `using` declaration to run a class’s zero-argument `[Symbol.dispose]()` method when control leaves the enclosing block. In an async function, `await using` prefers `[Symbol.asyncDispose]()` and waits for its `Promise<void>`. You can also call either method directly.
 
 ~~~ts
 class Log { text = ''; }
@@ -120,7 +120,13 @@ Resources are acquired once, from left to right, and disposed in reverse order. 
 
 A cleanup failure propagates to the enclosing handler. If cleanup fails while another exception is pending, the handler sees a `SuppressedError` with Node’s name and message. Access to its nested `error` and `suppressed` values is unsupported.
 
-Synchronous `using` skips null and undefined resources. `await using` requires a non-nullable class instance with its own or inherited async disposer. Async fallback to a synchronous method, module-level declarations, loop-header declarations and arbitrary structural disposable objects are outside this subset.
+If an instance has only `[Symbol.dispose]()`, `await using` calls it synchronously, ignores its return value (even a promise), and resumes cleanup in a promise job. A synchronous throw from that fallback also reaches the handler after the pause. A subclass can add an async disposer to a synchronous base class. The actual instance determines which method runs.
+
+Both forms skip the method call for `null` and `undefined`. An empty `await using` still affects job order. Consecutive empty resources share one pause before the next synchronous disposal or before leaving the block. Awaiting an actual disposer in the same block satisfies that pause.
+
+Prefer declaring `[Symbol.asyncDispose]()` as an `async` method so failures reject its promise. In Node 24.14, a method that throws synchronously before returning a promise can run twice when a synchronous resource was acquired before it and an empty `await using` followed it. The compiled program calls the method once, so that case can report a different error.
+
+Module-level declarations, loop-header declarations and arbitrary structural disposable objects are outside this subset.
 
 ## Symbols
 
