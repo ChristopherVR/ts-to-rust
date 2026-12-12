@@ -215,10 +215,20 @@ export function buildModel(program, pkg, { errors } = {}) {
         const symbol = checker.getSymbolAtLocation(node.expression);
         used.set(symbol, true);
         // `var ParseError = errors.ParseError; ... new ParseError(...)` constructs the export.
-        const decl = symbol?.valueDeclaration;
+        const decl = symbol?.valueDeclaration ?? symbol?.declarations?.[0];
         if (decl && ts.isVariableDeclaration(decl) && decl.initializer && ts.isPropertyAccessExpression(strip(decl.initializer))) {
           const target = resolve(checker.getSymbolAtLocation(strip(decl.initializer).name));
           if (target) used.set(target, true);
+        }
+        // A constructor with only instance fields has no prototype writes
+        // to identify it in the exporting module.
+        if (decl && ts.isVariableDeclaration(decl) && decl.initializer && decl.parent.parent.parent === source) {
+          const required = requireOf(decl.initializer);
+          const file = required && pkg.modules.get(fileOf.get(source)).requires.get(required);
+          const value = file && heap.exportsOf(file);
+          if (value instanceof JsFunction && ts.isFunctionDeclaration(value.node) && value.node.name) {
+            used.set(checker.getSymbolAtLocation(value.node.name), true);
+          }
         }
       }
       ts.forEachChild(node, visit);
@@ -245,34 +255,24 @@ export function buildModel(program, pkg, { errors } = {}) {
     }
   }
 
-  // Writes to a binding; with `inFunctions`, only those inside function bodies (load-time
-  // writes at module level are evaluated).
-  function writesTo(symbol, except, inFunctions = false) {
-    let found = false;
-    for (const source of sources) {
-      (function visit(node) {
-        if (found) return;
-        if (inFunctions && node.parent === source && !isFunctionLike(node)) {
-          // Top-level statements: only function bodies inside them count.
-          (function inner(child) {
-            if (found) return;
-            if (isFunctionLike(child)) visit(child);
-            else ts.forEachChild(child, inner);
-          })(node);
-          return;
-        }
-        if ((ts.isBinaryExpression(node) && ts.isAssignmentOperator(node.operatorToken.kind) && node.left !== except
-            && ts.isIdentifier(strip(node.left)) && checker.getSymbolAtLocation(strip(node.left)) === symbol)
-            || ((ts.isPrefixUnaryExpression(node) || ts.isPostfixUnaryExpression(node))
-              && (node.operator === K.PlusPlusToken || node.operator === K.MinusMinusToken)
-              && ts.isIdentifier(strip(node.operand)) && checker.getSymbolAtLocation(strip(node.operand)) === symbol)) {
-          found = true;
-          return;
-        }
-        ts.forEachChild(node, visit);
-      })(source);
-    }
-    return found;
+  // Index writes once. Module initialization is evaluated at load time, so
+  // only writes in function bodies require mutable storage in the program.
+  const allWrites = new Set();
+  const runtimeWrites = new Set();
+  for (const source of sources) {
+    (function visit(node, inside) {
+      let target;
+      if (ts.isBinaryExpression(node) && ts.isAssignmentOperator(node.operatorToken.kind)) target = strip(node.left);
+      else if ((ts.isPrefixUnaryExpression(node) || ts.isPostfixUnaryExpression(node))
+          && (node.operator === K.PlusPlusToken || node.operator === K.MinusMinusToken)) target = strip(node.operand);
+      if (target && ts.isIdentifier(target)) {
+        const symbol = checker.getSymbolAtLocation(target);
+        allWrites.add(symbol);
+        if (inside) runtimeWrites.add(symbol);
+      }
+      const nested = inside || isFunctionLike(node);
+      ts.forEachChild(node, child => visit(child, nested));
+    })(source, false);
   }
 
   // Pass 2: the remaining top-level statements.
@@ -302,7 +302,7 @@ export function buildModel(program, pkg, { errors } = {}) {
             const symbol = checker.getSymbolAtLocation(declaration.name);
             const required = declaration.initializer && requireOf(declaration.initializer);
             if (required !== undefined) {
-              if (writesTo(symbol)) jsFail(declaration, 'a module binding holding require() must not be reassigned');
+              if (allWrites.has(symbol)) jsFail(declaration, 'a module binding holding require() must not be reassigned');
               module.namespaces.set(symbol, { symbol, name: declaration.name.text, target: pkg.modules.get(module.file).requires.get(required),
                 builtin: pkg.modules.get(module.file).builtins?.get(required), declaration });
               continue;
@@ -312,22 +312,22 @@ export function buildModel(program, pkg, { errors } = {}) {
               const namespace = module.namespaces.get(checker.getSymbolAtLocation(init.expression));
               const viaRequire = requireOf(init.expression);
               if (namespace || viaRequire !== undefined) {
-                if (writesTo(symbol)) jsFail(declaration, 'a module binding imported from another module must not be reassigned');
+                if (allWrites.has(symbol)) jsFail(declaration, 'a module binding imported from another module must not be reassigned');
                 module.named.set(symbol, { symbol, name: declaration.name.text, imported: init.name.text, namespace, declaration });
                 namedImports.add(declaration);
                 continue;
               }
             }
             if (init && ts.isPropertyAccessExpression(init) && requireOf(init.expression) !== undefined) {
-              if (writesTo(symbol)) jsFail(declaration, 'a module binding imported from another module must not be reassigned');
+              if (allWrites.has(symbol)) jsFail(declaration, 'a module binding imported from another module must not be reassigned');
               const target = pkg.modules.get(module.file).requires.get(requireOf(init.expression));
               module.named.set(symbol, { symbol, name: declaration.name.text, imported: init.name.text, target, declaration });
               namedImports.add(declaration);
               continue;
             }
-            // Mutable module state fails when code the program reaches uses it (src/js-emit.mjs).
-            const mutable = writesTo(symbol, undefined, true);
-            const loadTime = writesTo(symbol, undefined);
+            // Runtime writes need private storage initialized from the evaluated module.
+            const mutable = runtimeWrites.has(symbol);
+            const loadTime = allWrites.has(symbol);
             if ((!declaration.initializer || loadTime) && !evaluated(module, statement).ok) {
               jsFail(declaration, 'a module variable without an initializer or assigned at load time needs evaluation: '
                 + evaluated(module, statement).reason);
@@ -677,9 +677,25 @@ export function buildModel(program, pkg, { errors } = {}) {
     // Module variables: the binding's value at the end of initialization.
     for (const info of variables.values()) {
       const state = heap.modules.get(info.module.file);
-      if (state?.status !== 'done' || info.mutableState) continue;
+      if (state?.status !== 'done') continue;
       const value = state.scope.vars.get(info.name)?.value;
+      if (info.mutableState) {
+        // An exported CommonJS property is a snapshot, not a live binding.
+        // Keep those separate from the private scalar state supported here.
+        if (value !== null && !['undefined', 'string', 'number', 'boolean'].includes(typeof value)) continue;
+        if ([...info.module.exports.values()].some(exp => valueAt(strip(exp.value)) === info.symbol)) continue;
+        const initial = materialize(value, heap);
+        if (!initial.error) {
+          info.constant = { value, text: initial.text };
+          delete info.failure;
+        }
+        continue;
+      }
       const init = info.init && strip(info.init);
+      if (heap.isObjectToString(value)) {
+        info.builtinAlias = 'Object.prototype.toString';
+        continue;
+      }
       const fresh = init && !info.loadTime && (
         (ts.isObjectLiteralExpression(init) && value instanceof JsObject && value.origin === init && !value.mutated)
         || (ts.isArrayLiteralExpression(init) && heap.arrayOrigin(value) === init && !heap.isMutatedArray(value))
@@ -796,7 +812,7 @@ export function buildModel(program, pkg, { errors } = {}) {
       const exported = target?.exports.get('default');
       if (!exported?.derived) continue;
       const symbol = exported.symbol ?? resolve(checker.getSymbolAtLocation(exported.value));
-      const info = functions.get(symbol);
+      const info = functions.get(symbol) ?? classes.get(symbol);
       if (!info || info.module !== target) continue;
       callableImports.set(ns.symbol, symbol);
       ns.callable = true;
@@ -901,6 +917,30 @@ export function buildModel(program, pkg, { errors } = {}) {
   // A compile-time evaluation of an expression of run-time code (see heap.fold).
   model.fold = (node, bindings) => heap.fold(fileOf.get(node.getSourceFile()), node, bindings);
   model.exportsOf = file => heap.exportsOf(file);
+  // A constructor selected from a required module may have been re-exported
+  // through an object assembled by the package's initialization code.
+  model.constructorTables = new Map();
+  const constructors = new Map([...classes.values()].map(info => [info.decl, info]));
+  for (const module of modules.values()) {
+    if (!module.namespaces.size) continue;
+    (function visit(node) {
+      if (ts.isNewExpression(node) && ts.isElementAccessExpression(node.expression)
+          && ts.isIdentifier(node.expression.expression) && !node.arguments?.some(ts.isSpreadElement)) {
+        const base = node.expression.expression;
+        const ns = module.namespaces.get(checker.getSymbolAtLocation(base));
+        const object = ns?.target && heap.exportsOf(ns.target);
+        if (object instanceof JsObject && !(object instanceof JsFunction)) {
+          const choices = new Map();
+          for (const [key, desc] of object.props) {
+            const info = desc.value instanceof JsFunction && constructors.get(desc.value.node);
+            if (info) choices.set(key, info);
+          }
+          if (choices.size) model.constructorTables.set(base, { ns, choices });
+        }
+      }
+      ts.forEachChild(node, visit);
+    })(module.source);
+  }
   model.functionNames = new Map([...functions.values()].map(info => [info.decl, info.name]));
   model.lookupTables = isDefaultsCall => lookupTables(model, heap, fileOf, isDefaultsCall);
   // A data property of a required module may be the original host

@@ -2908,6 +2908,203 @@ test('numeric package dictionary keys use the same property names as Node', asyn
   ['--compile-package', 'metadata']);
 });
 
+test('a nullable package field holds unrelated state classes and preserves aliases', async t => {
+  await matchesNode(t, [{ states: {
+    'package.json': JSON.stringify({ name: 'states', main: 'index.js', types: 'index.d.ts' }),
+    'index.d.ts': 'export function run(): string;',
+    'index.js': `
+      function Writer() { this.position = 2; }
+      Writer.prototype.show = function() { return 'w' + this.position; };
+      function Reader() { this.position = 5; }
+      Reader.prototype.show = function() { return 'r' + this.position; };
+      function Stream() { this.state = null; }
+      Stream.prototype.show = function() {
+        var s = this.state;
+        if (s === null) return '-';
+        s.position++;
+        return s.show();
+      };
+      exports.run = function() {
+        var stream = new Stream();
+        var writer = new Writer();
+        var empty = stream.show();
+        stream.state = writer;
+        var first = stream.show();
+        stream.state = new Reader();
+        return empty + '/' + first + '/' + stream.show() + '/' + writer.position;
+      };`,
+  } }], `import { run } from 'states'; export function trace(): string { return run(); }`,
+  ['--compile-package', 'states']);
+});
+
+test('direct require identifies constructors with only instance fields across modules', async t => {
+  await matchesNode(t, [{ headers: {
+    'package.json': JSON.stringify({ name: 'headers', main: 'index.js', types: 'index.d.ts' }),
+    'index.d.ts': 'export function run(): string;',
+    'header.js': `function Header(label) { this.name = label; this.done = false; }
+      module.exports = Header;`,
+    'index.js': `
+      var Entry = require('./header');
+      exports.run = function() {
+        var a = new Entry('first');
+        var b = new Entry('other');
+        a.done = true;
+        return a.name + '/' + a.done + '/' + b.name + '/' + b.done;
+      };`,
+  } }], `import { run } from 'headers'; export function trace(): string { return run(); }`,
+  ['--compile-package', 'headers']);
+});
+
+test('CommonJS aliases of Object.prototype.toString distinguish byte inputs', async t => {
+  await matchesNode(t, [{ tags: {
+    'package.json': JSON.stringify({ name: 'tags', main: 'index.js', types: 'index.d.ts' }),
+    'index.d.ts': 'export function run(): string;',
+    'index.js': `
+      var tag = Object.prototype.toString;
+      exports.run = function() {
+        var data = new Uint8Array(2);
+        if (tag.call(data) === '[object ArrayBuffer]') return 'raw';
+        return tag.call(data) + '/' + tag.call([3]) + '/' + tag.call('hello');
+      };`,
+  } }], `import { run } from 'tags'; export function trace(): string { return run(); }`,
+  ['--compile-package', 'tags']);
+});
+
+test('private package state starts after initialization and is shared across callers', async t => {
+  await matchesNode(t, [{ stateful: {
+    'package.json': JSON.stringify({ name: 'stateful', main: 'index.js', types: 'index.d.ts' }),
+    'index.d.ts': 'export function step(): string; export function read(): string;',
+    'index.js': `
+      var n = 1, label = 'initial', last;
+      function step() {
+        n += 2;
+        last = label;
+        label = 'v' + n;
+        return last + ':' + label;
+      }
+      step();
+      exports.step = step;
+      exports.read = function() { return label + '/' + n; };`,
+  } }], `import { step, read } from 'stateful';
+    export function trace(): string { return read() + ':' + step() + ':' + step() + ':' + read(); }`,
+  ['--compile-package', 'stateful']);
+});
+
+test('instance callbacks shadow prototype methods and are selected before argument evaluation', async t => {
+  await matchesNode(t, [{ codec: {
+    'package.json': JSON.stringify({ name: 'codec', main: 'index.js', types: 'index.d.ts' }),
+    'index.d.ts': 'export function run(): string;',
+    'index.js': `
+      function Codec(base) { this.base = base; }
+      Codec.prototype.onData = function(data) { return this.base + data; };
+      Codec.prototype.push = function(n) { return this.onData(n); };
+      Codec.prototype.install = function(delta) { this.onData = data => delta - data; };
+      function replace(codec, delta) {
+        codec.onData = function(data) { return data + delta; };
+        return 4;
+      }
+      exports.run = function() {
+        var a = new Codec(10);
+        var b = new Codec(20);
+        var alias = a;
+        var first = a.onData(replace(alias, 30));
+        var second = a.onData(replace(alias, 40));
+        var before = b.push(5);
+        b.install(100);
+        return first + '/' + second + '/' + a.push(5) + '/' + before + '/' + b.push(6);
+      };`,
+  } }], `import { run } from 'codec'; export function trace(): string { return run(); }`,
+  ['--compile-package', 'codec']);
+});
+
+test('computed CommonJS constructors preserve dispatch, options and callback replacement', async t => {
+  await matchesNode(t, [{ workers: {
+    'package.json': JSON.stringify({ name: 'workers', main: 'index.js', types: 'index.d.ts' }),
+    'index.d.ts': 'export function run(): string;',
+    'codecs.js': `
+      function Encode(options) { this.level = options.level; }
+      Encode.prototype.onData = function(data) { return data + 1; };
+      Encode.prototype.push = function(n) { return this.onData(n + this.level); };
+      function Decode(options) { this.level = options.level; }
+      Decode.prototype.onData = function(data) { return data - 1; };
+      Decode.prototype.push = function(n) { return this.onData(n - this.level); };
+      exports.Encoder = Encode;
+      exports.Decoder = Decode;`,
+    'index.js': `
+      var codecs = require('./codecs');
+      function Base() { this.count = 0; }
+      function Worker(action) { Base.call(this); this.action = action; }
+      Worker.prototype = Object.create(Base.prototype);
+      Worker.prototype.constructor = Worker;
+      Worker.prototype.run = function() {
+        var codec = new codecs[this.action]({level: ++this.count});
+        var first = codec.push(4);
+        codec.onData = function(data) { return data * 10; };
+        return first + '/' + codec.push(4) + '/' + this.count;
+      };
+      exports.run = function() {
+        var a = new Worker('Encoder');
+        var b = new Worker('Decoder');
+        return a.run() + ':' + b.run() + ':' + a.run();
+      };`,
+  } }], `import { run } from 'workers'; export function trace(): string { return run(); }`,
+  ['--compile-package', 'workers']);
+});
+
+test('computed constructors reject unproven names and mutable CommonJS exports', t => {
+  for (const [body, reason] of [
+    ['return new codecs[key]().read();', /cannot prove that the computed name/u],
+    ["return new codecs['missing']().read();", /cannot prove that the computed name/u],
+    ["codecs.A = codecs.B; return new codecs['A']().read();", /constructor table may change/u],
+  ]) {
+    const { write, compile } = workspace(t, [{ choices: {
+      'package.json': JSON.stringify({ name: 'choices', main: 'index.js', types: 'index.d.ts' }),
+      'index.d.ts': 'export function run(key: string): string;',
+      'codecs.js': `
+        function A() {}
+        A.prototype.read = function() { return 'a'; };
+        function B() {}
+        B.prototype.read = function() { return 'b'; };
+        exports.A = A;
+        exports.B = B;`,
+      'index.js': `var codecs = require('./codecs'); exports.run = function(key) { ${body} };`,
+    } }]);
+    write('entry.ts', "import { run } from 'choices'; export function trace(): string { return run('B'); }");
+    const result = compile('--compile-package', 'choices');
+    assert.notEqual(result.status, 0, body);
+    assert.match(result.stderr, reason);
+  }
+});
+
+test('installed stream callbacks capture their worker and propagate errors', async t => {
+  await matchesNode(t, [{ streams: {
+    'package.json': JSON.stringify({ name: 'streams', main: 'index.js', types: 'index.d.ts' }),
+    'index.d.ts': 'export function run(): string;',
+    'index.js': `
+      function Codec() { this.total = 0; }
+      Codec.prototype.onData = function(data) { this.total += data[0]; };
+      Codec.prototype.send = function(n) { this.onData(new Uint8Array([n])); };
+      function Worker() { this.codec = new Codec(); this.log = ''; }
+      Worker.prototype.install = function() {
+        var self = this;
+        this.codec.onData = function(data) {
+          if (data[0] === 0) throw new Error('empty');
+          self.log += '/' + data[0];
+        };
+      };
+      exports.run = function() {
+        var w = new Worker();
+        w.codec.send(1);
+        w.install();
+        w.codec.send(2);
+        try { w.codec.send(0); } catch (e) { w.log += '/caught'; }
+        w.codec.send(3);
+        return w.codec.total + w.log;
+      };`,
+  } }], `import { run } from 'streams'; export function trace(): string { return run(); }`,
+  ['--compile-package', 'streams']);
+});
+
 test('event dictionaries reset to fresh empty arrays and retain their array tag', async t => {
   await matchesNode(t, [{ emitter: {
     'package.json': JSON.stringify({ name: 'emitter', main: 'index.js', types: 'index.d.ts' }),

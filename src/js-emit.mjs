@@ -375,7 +375,8 @@ export function emitPackage(model, types, rootNames, { errors, memberNames, extr
   const reachable = new Set();
   const tables = new Set();
   const tableHandlers = new Set();
-  const unstableTables = model.tables.size ? unstableExports(model.tables) : new Set();
+  const foldedTables = new Set([...model.tables.keys(), ...model.constructorTables.keys()]);
+  const unstableTables = foldedTables.size ? unstableExports(foldedTables) : new Set();
   function useTable(node, table) {
     const description = table.ns.target ? 'CommonJS export table' : 'local handler table';
     if (table.ns.target && unstableTables.has(table.ns.target)) jsFail(node, 'the CommonJS export table may change at runtime');
@@ -444,6 +445,12 @@ export function emitPackage(model, types, rootNames, { errors, memberNames, extr
   function scan(node) {
     (function visit(child) {
       if (promiseAlias(child)) return;
+      const constructors = model.constructorTables.get(child);
+      if (constructors) {
+        if (unstableTables.has(constructors.ns.target)) jsFail(child, 'the CommonJS constructor table may change at runtime');
+        for (const info of constructors.choices.values()) mark(info.symbol);
+        return;
+      }
       if (model.tables.has(child)) return useTable(child, model.tables.get(child));
       // Statements dead in every copy (and the opening default of an unpassed parameter) lower
       // to nothing: what only they name is not reachable.
@@ -484,7 +491,8 @@ export function emitPackage(model, types, rootNames, { errors, memberNames, extr
   // A Node.js built-in read at load time, or mutable module state, used by reachable code fails
   // here, before the inference of the code using it is reported.
   for (const declaration of reachable) {
-    if (!errors && declaration.kind === 'variable' && (declaration.info.nodeBuiltin || declaration.info.mutableState)) {
+    if (!errors && declaration.kind === 'variable' && declaration.info.failure
+        && (declaration.info.nodeBuiltin || declaration.info.mutableState)) {
       jsFail(declaration.info.declaration, declaration.info.failure);
     }
   }
@@ -661,8 +669,39 @@ export function emitPackage(model, types, rootNames, { errors, memberNames, extr
     return name;
   }
   function moduleEnv(module, imports) {
+    const factories = new Map();
+    const names = new Set();
+    function fresh(base) {
+      let name = base;
+      while (names.has(name) || module.source.identifiers.has(name)) name += '_';
+      names.add(name);
+      return name;
+    }
     return {
       s: '',
+      factories,
+      // A helper takes the key and arguments once, in source order. Import
+      // the actual constructor, even when its exported key is an alias.
+      factory(node, table, params) {
+        const id = JSON.stringify([node.pos, params]);
+        if (factories.has(id)) return factories.get(id).name;
+        const name = fresh('tsrConstruct' + factories.size);
+        const values = params.map((_, i) => 'arg' + i).join(', ');
+        const targets = new Map();
+        for (const info of new Set(table.choices.values())) {
+          const local = info.module === module ? info.name : fresh(name + '_' + info.name);
+          if (info.module !== module) imports.add(JSON.stringify([info.module.file, info.name, local]));
+          targets.set(info, local);
+        }
+        const returns = [...targets.values()].join(' | ');
+        let text = `function ${name}(${['key: string', ...params].join(', ')}): ${returns} {\n`;
+        for (const [tag, info] of table.choices) {
+          text += `  if (key === ${JSON.stringify(tag)}) return new ${targets.get(info)}(${values});\n`;
+        }
+        text += '  throw new TypeError("Unknown constructor");\n}\n';
+        factories.set(id, { name, text });
+        return name;
+      },
       importMethod(method) {
         imports.add(JSON.stringify([method.module.file, method.name, method.name]));
       },
@@ -821,7 +860,7 @@ ${fields.map(field => `  ${field.key}: ${field.type} = undefined;\n`).join('')}}
     for (const [fn, method] of [...foreignMethods, ...[...tableHandlers].map(handler => [handler.fn, handler])]) {
       if (method.module !== module) continue;
       (function visit(node) {
-        if (promiseAlias(node) || model.tables.has(node)) return;
+        if (promiseAlias(node) || foldedTables.has(node)) return;
         if (ts.isIdentifier(node)) used.set(checker.getSymbolAtLocation(node), true);
         ts.forEachChild(node, visit);
       })(fn);
@@ -838,7 +877,7 @@ ${fields.map(field => `  ${field.key}: ${field.type} = undefined;\n`).join('')}}
       }
       for (const root of nodes) {
         (function visit(child) {
-          if (promiseAlias(child) || model.tables.has(child)) return;
+          if (promiseAlias(child) || foldedTables.has(child)) return;
           if (ts.isIdentifier(child)) used.set(checker.getSymbolAtLocation(child), true);
           ts.forEachChild(child, visit);
         })(root);
@@ -930,7 +969,8 @@ ${fields.map(field => `  ${field.key}: ${field.type} = undefined;\n`).join('')}}
           }
           const annotation = inferred.error && (value instanceof RegExp || typeof value === 'object' && value !== null && !Array.isArray(value))
             ? '' : ': ' + typed(inferred, info.declaration, info.name);
-          out.add(`export const ${info.name}${annotation} = ${info.constant.text};\n`, info.declaration.getStart(source));
+          const binding = info.mutableState ? 'let' : 'export const';
+          out.add(`${binding} ${info.name}${annotation} = ${info.constant.text};\n`, info.declaration.getStart(source));
           return;
         }
         // An object literal or regular expression literal constant takes the checker's type.
@@ -975,6 +1015,7 @@ ${fields.map(field => `  ${field.key}: ${field.type} = undefined;\n`).join('')}}
         errors.push(error.message);
       }
     }
+    for (const factory of moduleScope.factories.values()) body.add(factory.text);
     for (const entry of [...imports].sort()) {
       const [from, name, local] = JSON.parse(entry);
       out.add(`import { ${name === local ? name : `${name} as ${local}`} } from '${specifierFrom(module.file, from)}';\n`);
@@ -1315,6 +1356,16 @@ ${fields.map(field => `  ${field.key}: ${field.type} = undefined;\n`).join('')}}
     const accessors = (key, type) => `  get ${key}(): ${type} { return this.__tsr_${key}; }\n`
       + `  set ${key}(value: ${typed(types.stored(info, key, classRef), info.decl, `property ${info.name}.${key}`)}) `
       + `{ this.__tsr_${key} = value; }\n`;
+    for (const { key, field, lookup, params } of types.methodOverrides.get(info) ?? []) {
+      if (!liveMember(key)) continue;
+      const type = typed(types.property(info, key, classRef), info.decl, 'instance callback ' + key);
+      const args = params.map((_, i) => 'arg' + i).join(', ');
+      out.add(`  ${field}?: ${type};\n`
+        + `  ${lookup}(): ${type} {\n`
+        + `    const callback = this.${field};\n`
+        + `    if (callback) return callback;\n`
+        + `    return (${args}) => this.${key}(${args});\n  }\n`);
+    }
     for (const key of types.ownProperties(info)) {
       if (info.members.get(key)?.kind === 'data' || types.isConstructorProperty(info, key)) continue;
       const inferred = types.property(info, key, classRef);
@@ -1769,6 +1820,10 @@ ${fields.map(field => `  ${field.key}: ${field.type} = undefined;\n`).join('')}}
     const localChains = [];
     const splitArguments = [];
     (function visit(node) {
+      const override = types.overrideAccess.get(node);
+      if (override) {
+        edits.push({ pos: node.name.getStart(source), end: node.name.end, text: override });
+      }
       if (types.resetValues.has(node)) {
         const pos = node.getStart(source);
         if (ts.isArrayLiteralExpression(node)) {
@@ -1814,6 +1869,20 @@ ${fields.map(field => `  ${field.key}: ${field.type} = undefined;\n`).join('')}}
         return;
       }
       if (ts.isNewExpression(node)) {
+        const table = ts.isElementAccessExpression(node.expression) && model.constructorTables.get(node.expression.expression);
+        if (table) {
+          const key = node.expression.argumentExpression;
+          const args = types.constructorArguments(node, table, classRef, env.s);
+          if (!args) jsFail(key, 'cannot prove that the computed name selects a known constructor');
+          const params = args.map((arg, i) => 'arg' + i + ': ' + typed(arg, node, 'constructor argument'));
+          const name = env.factory?.(node, table, params) ?? 'tsrConstruct' + node.pos;
+          edits.push({ pos: node.getStart(source), end: key.getStart(source), text: name + '(' });
+          edits.push({ pos: key.end, end: node.arguments?.[0]?.getStart(source) ?? node.end,
+            text: args.length ? ', ' : ')' });
+          visit(key);
+          for (const arg of node.arguments ?? []) visit(arg);
+          return;
+        }
         const element = types.arrayElementType(node, classRef, env.s);
         if (element) {
           const type = typed(element, node, 'the array element');
@@ -1916,7 +1985,7 @@ ${fields.map(field => `  ${field.key}: ${field.type} = undefined;\n`).join('')}}
         const alias = model.variables.get(model.resolve(checker.getSymbolAtLocation(node)))?.builtinAlias;
         if (alias && node !== model.variables.get(model.resolve(checker.getSymbolAtLocation(node))).declaration.name) {
           if (ts.isShorthandPropertyAssignment(node.parent)) jsFail(node, `a shorthand property of the alias ${node.text} of ${alias} is unsupported`);
-          if (checker.resolveName(alias, node, ts.SymbolFlags.Value, false)?.valueDeclaration?.getSourceFile() === source) {
+          if (checker.resolveName(alias.split('.')[0], node, ts.SymbolFlags.Value, false)?.valueDeclaration?.getSourceFile() === source) {
             jsFail(node, `${alias} is shadowed where its alias ${node.text} is used`);
           }
           edits.push({ pos: node.getStart(source), end: node.end, text: alias });

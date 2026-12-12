@@ -44,6 +44,31 @@ test('unions of classes match JavaScript', async t => {
   await compareStrings(t, SOURCE, ['main']);
 });
 
+test('writes through class unions dispatch to the right field or setter and evaluate once', async t => {
+  await compareStrings(t, `
+class Counter {
+  n = 1;
+  set amount(x: number) { this.n = x; }
+}
+class Scale {
+  n = 3;
+  set amount(x: number) { this.n = x * 10; }
+}
+function change(item: Counter | Scale): string {
+  let calls = 0;
+  const alias = item;
+  item.n++;
+  item.n += ++calls;
+  const first = alias.n;
+  item.amount = ++calls;
+  --item.n;
+  return first + '/' + alias.n + '/' + calls;
+}
+export function run(): string {
+  return change(new Counter()) + ':' + change(new Scale());
+}`, ['run']);
+});
+
 const PREFIX = `class A { n = 1; m(): number { return 1; } t = 'a'; }
 class B { n = 2; m(): number { return 2; } t = 3; }
 type U = A | B;
@@ -51,6 +76,7 @@ type U = A | B;
 test('union members that cannot be read exactly fail closed', async t => {
   await rejects(t, [
     ['a computed receiver', 'function get(): U { return new A(); }\nexport function f(): number { return get().n; }', /needs the object held by a name/u],
+    ['a computed write', 'function get(): U { return new A(); }\nexport function f(): void { get().n = 3; }', /needs the object held by a name/u],
     ['different member types', 'export function f(u: U): string { return String(u.t); }', /one type/u],
   ], PREFIX);
 });

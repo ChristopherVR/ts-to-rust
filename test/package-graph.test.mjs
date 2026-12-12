@@ -353,6 +353,7 @@ var umd = (typeof exports === 'undefined') ? {} : exports;
     function legacy() {
         if (!warned) {
             warned = true;
+            return 2;
         }
         return 1;
     }
@@ -367,17 +368,13 @@ var umd = (typeof exports === 'undefined') ? {} : exports;
 test('a module wrapped in a function called with its exports compiles as its body and matches Node', async t => {
   const space = workspace(t, {
     ...installed(UMD),
-    'app/entry.ts': `import { evaluate, Parser } from 'umd';
+    'app/entry.ts': `import { evaluate, Parser, legacy } from 'umd';
 export function run(): string {
   const p = new Parser();
-  return evaluate(3, 2, 5) + ' ' + evaluate(5, 2, 5) + ' ' + evaluate(4, 2, 5) + ' ' + p.run(3, 1, 1);
+  return evaluate(3, 2, 5) + ' ' + evaluate(5, 2, 5) + ' ' + evaluate(4, 2, 5) + ' ' + p.run(3, 1, 1)
+    + ' ' + legacy() + ':' + legacy();
 }
 `,
   });
   await compareWithNode(space, ['--compile-package', 'umd'], ['run']);
-  // Mutable module state (the warn-once flag) fails only where the program reaches it.
-  space.write('app/entry.ts', "import { legacy } from 'umd';\nexport function run(): number { return legacy(); }\n");
-  const result = space.compile(['--compile-package', 'umd']);
-  assert.notEqual(result.status, 0);
-  assert.match(result.stderr, /umd\.js:7:9: mutable module state is unsupported: warned/u);
 });

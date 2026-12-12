@@ -3796,6 +3796,16 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     if (js) return js;
     const date = dateExpression(node, locals);
     if (date) return date;
+    if (ts.isCallExpression(node) && !q(node) && ts.isPropertyAccessExpression(node.expression)
+        && !q(node.expression) && node.expression.name.text === 'call') {
+      const method = stripParens(node.expression.expression);
+      const proto = ts.isPropertyAccessExpression(method) && !q(method) && method.name.text === 'toString'
+        && stripParens(method.expression);
+      if (proto && ts.isPropertyAccessExpression(proto) && !q(proto) && proto.name.text === 'prototype'
+          && ts.isIdentifier(proto.expression) && proto.expression.text === 'Object' && builtin(proto.expression)) {
+        return objectTag(node, locals);
+      }
+    }
     const regexp = regexpExpression(node, locals);
     if (regexp) return regexp;
     const weak = weakExpression(node, locals);
@@ -9332,13 +9342,13 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       return { type: fn.result, ir: { kind: 'call', name: fn.name, args: [value.ir, ...args] } };
     };
     const text = words => ({ kind: 'textliteral', units: Array.from(words, char => char.charCodeAt(0)) });
-    const toPrimitive = member('@@toPrimitive');
+    const toPrimitive = hint !== 'tag' && member('@@toPrimitive');
     if (toPrimitive) {
       const fn = toPrimitive.kind === 'method' && dispatch(toPrimitive, 'method');
       if (fn && fn.params[0] !== 'text') fail(toPrimitive.decl, '[Symbol.toPrimitive] must take the hint as a string');
       return call(toPrimitive, [text(hint)]);
     }
-    const order = hint === 'string' ? ['toString', 'valueOf'] : ['valueOf', 'toString'];
+    const order = hint === 'tag' ? [] : hint === 'string' ? ['toString', 'valueOf'] : ['valueOf', 'toString'];
     for (const key of order) {
       const found = member(key);
       if (found) return call(found, []);
@@ -9346,7 +9356,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       if (key === 'toString') break;
     }
     const tag = member('@@toStringTag');
-    let tagText = text('Object');
+    let tagText = text(info.items ? 'Array' : 'Object');
     if (tag?.kind === 'accessor') {
       if (!tag.get) fail(node, '[Symbol.toStringTag] needs a getter');
       const fn = dispatch(tag, 'get');
@@ -9358,6 +9368,61 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     }
     return { type: 'text', ir: { kind: 'textconcat', left: { kind: 'textconcat', left: text('[object '), right: tagText },
       right: text(']') } };
+  }
+
+  // Object.prototype.toString.call reads Symbol.toStringTag directly. Even
+  // a statically known tag must evaluate its receiver exactly once.
+  function objectTag(node, locals) {
+    const [arg] = node.arguments;
+    if (node.arguments.length > 1 || arg && ts.isSpreadElement(arg)) fail(node, 'Object.prototype.toString.call takes one receiver');
+    const value = arg ? expression(arg, locals) : { type: 'undefined' };
+    const declared = arg && typeAt(arg);
+    const parts = declared?.isUnion() ? declared.types : declared ? [declared] : [];
+    const name = '__tsr_tag' + chainCount++;
+    const word = tag => ({ kind: 'textliteral', units: Array.from('[object ' + tag + ']', c => c.charCodeAt(0)) });
+    const tags = new Map([['text', 'String'], ['bool', 'Boolean'], ['f64', 'Number'], ['symbol', 'Symbol'],
+      ['bigint', 'BigInt'], ['unit', 'Undefined'], ['nullunit', 'Null'], ['date', 'Date'], ['regexp', 'RegExp'],
+      ['host<buffer>', 'Uint8Array'], ['bytes', 'Uint8Array'], ['dataview', 'DataView']]);
+    function tagOf(type, ir) {
+      type = unshared(type);
+      if (type === 'undefined') return word(value.null ? 'Null' : 'Undefined');
+      if (type === 'bytes' || type === 'typed<u8>') {
+        const data = parts.filter(part => !(part.flags & (ts.TypeFlags.Null | ts.TypeFlags.Undefined)));
+        if (data.some(isArrayBuffer)) {
+          if (!data.every(isArrayBuffer)) fail(node, 'a union of ArrayBuffer and byte views loses its tag');
+          return word('ArrayBuffer');
+        }
+      }
+      if (tags.has(type)) return word(tags.get(type));
+      if (nullishOf(type)) return { kind: 'conditional', test: { kind: 'isundefined', value: ir, negate: false },
+        yes: word('Undefined'), no: { kind: 'conditional', test: { kind: 'nullish', op: 'isnull', value: ir },
+          yes: word('Null'), no: tagOf(nullishOf(type), { kind: 'unwrap', value: { kind: 'unwrap', value: ir } }) } };
+      if (definedOf(type)) return { kind: 'conditional', test: { kind: 'isundefined', value: ir, negate: false },
+        yes: word(parts.some(part => part.flags & ts.TypeFlags.Null) ? 'Null' : 'Undefined'),
+        no: tagOf(definedOf(type), { kind: 'unwrap', value: ir }) };
+      const members = unionOf(type);
+      if (members) {
+        const tag = member => tagOf(member, { kind: 'union', op: 'get', value: ir, type: member });
+        return members.slice(0, -1).reduceRight((rest, member) => ({ kind: 'conditional',
+          test: { kind: 'union', op: 'is', value: ir, type: member }, yes: tag(member), no: rest }), tag(members.at(-1)));
+      }
+      if (classOf(type)) {
+        const result = objectPrimitive({ type, ir }, arg, 'tag');
+        if (result) return result.ir;
+      }
+      if (typedOf(type)) {
+        if (typedOf(type) === 'view') return word('DataView');
+        return word([...TYPED_ARRAYS].find(([, kind]) => kind === typedOf(type))[0]);
+      }
+      if (elementOf(type) || tupleOf(type)) return word('Array');
+      if (fnOf(type) || funcOf(type)) return word('Function');
+      if (keyOf(type)) return word(mapOf(type) ? 'Map' : 'Set');
+      if (recordOf(type) || dictOf(type) || sharedRecordOf(type)) return word('Object');
+      fail(node, 'unsupported Object.prototype.toString receiver: ' + type);
+    }
+    const result = tagOf(value.type, { kind: 'variable', name });
+    if (result.kind === 'textliteral' && value.ir?.kind === 'variable') return { type: 'text', ir: result };
+    return { type: 'text', ir: value.ir ? { kind: 'bind', name, value: value.ir, then: result } : result };
   }
 
   // ToNumber of a value converted to a primitive (a number, string or boolean).
@@ -12907,6 +12972,14 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
         forcedMember = saved;
       }
     });
+    if (branches.every(Array.isArray)) {
+      let statements = branches.at(-1);
+      for (let index = choices.length - 2; index >= 0; index--) {
+        statements = [{ kind: 'if', test: { kind: 'instanceof', value: object.ir, class: choices[index].info.name },
+          yes: branches[index], no: statements }];
+      }
+      return statements;
+    }
     if (branches.some(branch => !branch) || new Set(branches.map(branch => branch.type)).size !== 1) {
       fail(node, 'the classes of a union must give this member one type');
     }
@@ -13722,6 +13795,10 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
         { type: 'f64', ir: { kind: 'literal', type: 'f64', value: '1' } }, locals);
       if (keyed) return keyed;
       if (!namedAccess(operand) || q(operand)) return undefined;
+      if (forcedMember?.node !== operand) {
+        const union = unionDispatch(update, operand, locals, () => classUpdate(update, locals));
+        if (union) return union;
+      }
       const member = memberAt(operand);
       if (!member) return undefined;
       // A read the checker narrows to a number, as `memberRead` unwraps it.
@@ -13795,9 +13872,13 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
         return [{ kind: 'expr', value: { kind: 'call', name: set.name, args: [set.receiver,
           coerce(owned(expression(update.right, locals), update.right), set.params[0], update.right)] } }];
       }
+      const op = assignment.get(update.operatorToken.kind);
+      let value;
+      const union = unionDispatch(update, left, locals, () => assignMember(left, memberAt(left), op,
+        value ??= owned(expression(update.right, locals), update.right), update.right, locals));
+      if (union) return union;
       const member = memberAt(left);
       if (!member) return undefined;
-      const op = assignment.get(update.operatorToken.kind);
       return assignMember(left, member, op, owned(expression(update.right, locals), update.right), update.right, locals);
     }
     if (ts.isElementAccessExpression(left) && !q(left) && objectOf(valueType(typeAt(left.expression)))

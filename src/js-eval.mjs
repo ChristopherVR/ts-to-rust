@@ -1979,6 +1979,7 @@ export function evaluatePackage(pkg, sourceOf) {
     isSharedBuffer: buffer => sharedBuffers.has(buffer),
     arrayOrigin: array => arrayOrigins.get(array),
     builtinName: value => value instanceof JsBuiltin ? value.name : undefined,
+    isObjectToString: value => value !== undefined && value === hostValues.get(Object.prototype.toString),
     // The name of the global a value is (`Uint8Array`), when it is a built-in global function.
     globalName(value) {
       if (!isCallable(value)) return;

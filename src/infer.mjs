@@ -697,7 +697,8 @@ export function inferTypes(model, { seeds, imported, recordClasses = new Map(), 
         if (node !== fn && isFunctionNode(node) && !ts.isArrowFunction(node)) return;
         if (ts.isBinaryExpression(node) && ts.isAssignmentOperator(node.operatorToken.kind)) {
           const left = strip(node.left);
-          if (ts.isPropertyAccessExpression(left) && left.expression.kind === K.ThisKeyword) names.add(left.name.text);
+          if (ts.isPropertyAccessExpression(left) && left.expression.kind === K.ThisKeyword
+              && info.members.get(left.name.text)?.kind !== 'method') names.add(left.name.text);
         }
         ts.forEachChild(node, visit);
       })(fn);
@@ -1307,6 +1308,7 @@ export function inferTypes(model, { seeds, imported, recordClasses = new Map(), 
   const failures = new Map();
   // The facts of the receiver of each property access, from the last round.
   const receivers = new Map();
+  const constructorArgs = new Map();
   // Every copy of the code contributes.
   const noteReceiver = (node, list) => receivers.set(node, [...new Set([...(receivers.get(node) ?? []), ...list])]);
   function note(node, kind) {
@@ -1617,6 +1619,36 @@ export function inferTypes(model, { seeds, imported, recordClasses = new Map(), 
   function accessorNamed(key) {
     return [...classes.values()].some(info => info.members.get(key)?.kind === 'accessor');
   }
+  // Narrowing asks about the same blocks on every inference pass. The
+  // writes are syntactic, while whether they reach a particular use is not.
+  const regionWrites = new WeakMap();
+  const computedWrite = Symbol('computed property');
+  function writesIn(region) {
+    if (regionWrites.has(region)) return regionWrites.get(region);
+    const sites = new Map();
+    (function visit(node) {
+      let target;
+      const loop = ts.isForInStatement(node) || ts.isForOfStatement(node);
+      const assignment = ts.isBinaryExpression(node) && ts.isAssignmentOperator(node.operatorToken.kind);
+      if (assignment) target = strip(node.left);
+      else if (ts.isVariableDeclaration(node) && ts.isIdentifier(node.name)) target = node.name;
+      else if ((ts.isPrefixUnaryExpression(node) || ts.isPostfixUnaryExpression(node))
+          && (node.operator === K.PlusPlusToken || node.operator === K.MinusMinusToken)) target = strip(node.operand);
+      else if (loop && !ts.isVariableDeclarationList(node.initializer)) target = strip(node.initializer);
+      if (target) {
+        const key = ts.isIdentifier(target) ? model.resolve(checker.getSymbolAtLocation(target))
+          : ts.isPropertyAccessExpression(target) ? target.name.text
+            : assignment && ts.isElementAccessExpression(target) ? computedWrite : undefined;
+        if (key !== undefined) {
+          if (!sites.has(key)) sites.set(key, []);
+          sites.get(key).push(node);
+        }
+      }
+      ts.forEachChild(node, visit);
+    })(region);
+    regionWrites.set(region, sites);
+    return sites;
+  }
   function assigns(region, ref, use) {
     const loops = [];
     if (use) {
@@ -1625,29 +1657,12 @@ export function inferTypes(model, { seeds, imported, recordClasses = new Map(), 
         if (node === region) break;
       }
     }
-    const reaches = node => !use || node.end <= use.pos || loops.some(loop => node.pos >= loop.pos && node.end <= loop.end);
-    let found = false;
-    const hits = target => {
-      target = strip(target);
-      if (ref.symbol) return ts.isIdentifier(target) && model.resolve(checker.getSymbolAtLocation(target)) === ref.symbol;
-      if (ts.isPropertyAccessExpression(target) && target.name.text === ref.key) return true;
-      return ref.base !== 'this' && ts.isIdentifier(target) && model.resolve(checker.getSymbolAtLocation(target)) === ref.base;
-    };
-    (function visit(node) {
-      if (found) return;
-      if (ts.isBinaryExpression(node) && ts.isAssignmentOperator(node.operatorToken.kind) && hits(node.left)) found = reaches(node);
-      // `var x = v` again (a redeclaration) assigns `x` too.
-      if (ts.isVariableDeclaration(node) && node.initializer && ts.isIdentifier(node.name) && hits(node.name)) found = reaches(node);
-      if ((ts.isPrefixUnaryExpression(node) || ts.isPostfixUnaryExpression(node))
-          && (node.operator === K.PlusPlusToken || node.operator === K.MinusMinusToken) && hits(node.operand)) found = reaches(node);
-      if ((ts.isForInStatement(node) || ts.isForOfStatement(node)) && !ts.isVariableDeclarationList(node.initializer)
-          && hits(node.initializer)) found = true;
-      // A property can also change through an element write with a computed key.
-      if (!ref.symbol && ts.isBinaryExpression(node) && ts.isAssignmentOperator(node.operatorToken.kind)
-          && ts.isElementAccessExpression(strip(node.left))) found = reaches(node);
-      ts.forEachChild(node, visit);
-    })(region);
-    return found;
+    const sites = writesIn(region);
+    const reaches = node => !(ts.isVariableDeclaration(node) && !node.initializer)
+      && (!use || node.end <= use.pos || ts.isForInStatement(node) || ts.isForOfStatement(node)
+        || loops.some(loop => node.pos >= loop.pos && node.end <= loop.end));
+    const hits = key => sites.get(key)?.some(reaches) ?? false;
+    return ref.symbol ? hits(ref.symbol) : hits(ref.key) || hits(computedWrite) || ref.base !== 'this' && hits(ref.base);
   }
   // Operators that convert both operands to numbers (`+` only when neither is a string).
   const NUMERIC_OPERATORS = new Set([K.MinusToken, K.AsteriskToken, K.SlashToken, K.PercentToken, K.AsteriskAsteriskToken,
@@ -1726,17 +1741,7 @@ export function inferTypes(model, { seeds, imported, recordClasses = new Map(), 
   const assignmentFacts = new Map();
   const isSymbolAt = (node, symbol) => ts.isIdentifier(node) && model.resolve(checker.getSymbolAtLocation(node)) === symbol;
   function writesLocal(node, symbol) {
-    let found = false;
-    (function visit(child) {
-      if (found) return;
-      if (ts.isBinaryExpression(child) && ts.isAssignmentOperator(child.operatorToken.kind) && isSymbolAt(strip(child.left), symbol)) found = true;
-      else if ((ts.isPrefixUnaryExpression(child) || ts.isPostfixUnaryExpression(child))
-          && (child.operator === K.PlusPlusToken || child.operator === K.MinusMinusToken) && isSymbolAt(strip(child.operand), symbol)) found = true;
-      else if (ts.isVariableDeclaration(child) && isSymbolAt(child.name, symbol)) found = true;
-      else if ((ts.isForInStatement(child) || ts.isForOfStatement(child)) && isSymbolAt(strip(child.initializer), symbol)) found = true;
-      else ts.forEachChild(child, visit);
-    })(node);
-    return found;
+    return writesIn(node).has(symbol);
   }
   // The assignment a statement ends by giving the local its value, 'write' when it changes it
   // otherwise, or undefined.
@@ -2884,6 +2889,20 @@ export function inferTypes(model, { seeds, imported, recordClasses = new Map(), 
           typeOf(executor, context);
           return ['promise:' + find(id)];
         }
+        const table = ts.isElementAccessExpression(node.expression) && model.constructorTables.get(node.expression.expression);
+        if (table) {
+          typeOf(node.expression.argumentExpression, context);
+          const args = node.arguments ?? [];
+          const ids = args.map((arg, index) => {
+            const id = slot('constructor:' + nodeId(node) + sfx(node, context) + ':' + index, 'constructor argument');
+            add(id, typeOf(arg, context));
+            return id;
+          });
+          constructorArgs.set(nodeId(node) + sfx(node, context), ids);
+          const targets = [...new Set(table.choices.values())];
+          for (const target of targets) flowArguments(target.decl, args, context);
+          return targets.map(target => 'class:' + target.order);
+        }
         let info = ts.isIdentifier(node.expression) || ts.isPropertyAccessExpression(node.expression)
           ? model.classOfIdentifier(node.expression) : undefined;
         // `new this.domHandler(...)`: a property that only ever holds one constructor.
@@ -3003,14 +3022,16 @@ export function inferTypes(model, { seeds, imported, recordClasses = new Map(), 
 
   // The facts a value can have when it is truthy: `x && y` is then a truthy `y`, `x || y` a
   // truthy `x` or a truthy `y`, and a comparison `true`.
-  function truthyFacts(node, facts, context) {
+  // Reuse the facts just computed for both operands. Rewalking the left
+  // subtree at every || grows exponentially for long chains of guards.
+  const logicalOperands = new WeakMap();
+  function truthyFacts(node, facts) {
     node = strip(node);
-    if (ts.isBinaryExpression(node)) {
-      const operator = node.operatorToken.kind;
-      if (operator === K.AmpersandAmpersandToken) return truthyFacts(node.right, typeOf(node.right, context), context);
-      if (operator === K.BarBarToken) {
-        return [...truthyFacts(node.left, typeOf(node.left, context), context), ...truthyFacts(node.right, typeOf(node.right, context), context)];
-      }
+    const operands = logicalOperands.get(node);
+    if (operands) {
+      const right = truthyFacts(node.right, operands.right);
+      if (node.operatorToken.kind === K.AmpersandAmpersandToken) return right;
+      return [...truthyFacts(node.left, operands.left), ...right];
     }
     return facts.filter(fact => !isEmpty(fact) && fact !== "''");
   }
@@ -3054,6 +3075,7 @@ export function inferTypes(model, { seeds, imported, recordClasses = new Map(), 
     }
     const left = typeOf(node.left, context);
     const right = typeOf(node.right, context);
+    if (operator === K.BarBarToken || operator === K.AmpersandAmpersandToken) logicalOperands.set(node, { left, right });
     // A numeric operand that may be `undefined` converts it to NaN, as JavaScript's ToNumber does:
     // the lowering reads `(x ?? NaN)`.
     // A boolean operand is converted with `Number(x)` (also exact).
@@ -3107,12 +3129,13 @@ export function inferTypes(model, { seeds, imported, recordClasses = new Map(), 
       case K.BarBarToken: {
         if (left.length && left.every(truthyOnly)) return left;
         // A pure `a` that is always truthy (`!x` of an `x` always `undefined`): `b` never runs.
-        if (pureCondition(node.left) && deadBranch(node.left, context) === false) {
+        const dead = pureCondition(node.left) ? deadBranch(node.left, context, left) : undefined;
+        if (dead === false) {
           deadCode.add(nodeId(node.right) + sfx(node, context));
           return left;
         }
         // A pure `a` that is always falsy (`undefined`): the value is always `b`.
-        if (pureCondition(node.left) && deadBranch(node.left, context) === true) {
+        if (dead === true) {
           deadCode.add(nodeId(node.left) + sfx(node, context));
           return right;
         }
@@ -3124,9 +3147,9 @@ export function inferTypes(model, { seeds, imported, recordClasses = new Map(), 
         const empty = emptyInstanceClass(node, left);
         if (empty) {
           emptyFallbacks.set(nodeId(node) + sfx(node, context), empty);
-          return [...truthyFacts(node.left, left, context), 'class:' + empty.order];
+          return [...truthyFacts(node.left, left), 'class:' + empty.order];
         }
-        return [...truthyFacts(node.left, left, context), ...right];
+        return [...truthyFacts(node.left, left), ...right];
       }
       case K.QuestionQuestionToken: return [...left.filter(f => f !== 'null' && f !== 'undefined'), ...right];
       case K.CommaToken: return right;
@@ -3457,7 +3480,7 @@ export function inferTypes(model, { seeds, imported, recordClasses = new Map(), 
     }
     return undefined;
   }
-  function deadBranch(condition, context) {
+  function deadBranch(condition, context, knownFacts) {
     const builtin = builtinTypeof(condition);
     if (builtin !== undefined) return !builtin;
     const tag = tagTests.size ? tagTests.get(nodeId(condition) + sfx(condition, context)) : undefined;
@@ -3469,7 +3492,7 @@ export function inferTypes(model, { seeds, imported, recordClasses = new Map(), 
     }
     // A pure condition that is always `undefined` or `null` is always false.
     if (pureCondition(condition)) {
-      const facts = typeOf(condition, context);
+      const facts = knownFacts ?? typeOf(condition, context);
       if (facts.length && facts.every(fact => fact === 'undefined' || fact === 'null')) return true;
     }
     // `a === b` (or `!==`) of pure operands each always `undefined`, or always `null` (`this` of
@@ -3715,6 +3738,14 @@ export function inferTypes(model, { seeds, imported, recordClasses = new Map(), 
   const tupleApplications = new Map();
   function call(node, context) {
     const callee = strip(node.expression);
+    if (ts.isPropertyAccessExpression(callee) && callee.name.text === 'call') {
+      const fn = strip(callee.expression);
+      if (ts.isIdentifier(fn) && model.variables.get(model.valueAt(fn))?.builtinAlias === 'Object.prototype.toString'
+          || ts.isPropertyAccessExpression(fn) && fn.getText() === 'Object.prototype.toString' && builtinPath(fn)) {
+        for (const arg of node.arguments) typeOf(arg, context);
+        return ['string'];
+      }
+    }
     const buffer = bufferMethod(callee);
     if (buffer) {
       node.arguments.forEach(argument => collectionUse(argument, typeOf(argument, context), context));
@@ -3911,11 +3942,11 @@ export function inferTypes(model, { seeds, imported, recordClasses = new Map(), 
         for (const info of instances) {
           const methods = methodsOf(info, key).filter(member => member.kind === 'method');
           // A function value held by a property (`this.assign = options.assign || assign`).
-          const owner = !methods.length && declaringClass(info, key);
+          const owner = declaringClass(info, key);
           const held = owner ? functionsOf(read(propertySlot(owner, key))) : [];
           if (held.length) {
-            result.push(...callFunctions(held, node.arguments, context, node));
-            continue;
+            result.push(...callFunctions(held, node.arguments, context, methods.length ? undefined : node));
+            if (!methods.length) continue;
           }
           if (!methods.length) note(callee, `class ${info.name} has no method ${key}`);
           for (const method of methods) {
@@ -4422,6 +4453,7 @@ export function inferTypes(model, { seeds, imported, recordClasses = new Map(), 
         if (ts.isIdentifier(child)) {
           const symbol = checker.getSymbolAtLocation(child);
           if (symbol) mark(model.resolve(symbol));
+          for (const info of model.constructorTables.get(child)?.choices.values() ?? []) mark(info.symbol);
         }
         ts.forEachChild(child, visit);
       })(node);
@@ -5175,6 +5207,44 @@ export function inferTypes(model, { seeds, imported, recordClasses = new Map(), 
     return list.length && list.every(node => node !== undefined) ? [...new Set(list)] : undefined;
   }
 
+  // An assignment to an instance can shadow a prototype method. Keep the original
+  // method for explicit prototype calls and look up the current callback before
+  // evaluating a normal call's arguments.
+  const methodOverrides = new Map();
+  const overrideAccess = new Map();
+  function instanceOverride(info, key, member) {
+    const values = read(propertySlot(info, key));
+    if (!values.length || !values.every(f => f.startsWith('fn:')) || info.base || subclassesOf(info).length
+        || methodCopies.has(member.fn) || programCallable(info.symbol) || own.get(info).has(key)) return;
+    const params = member.fn.parameters;
+    if (params.some(p => p.initializer || p.dotDotDotToken) || functionsOf(values).some(({ node }) =>
+      usesThis(node) || node.parameters.length !== params.length)) return;
+    const writes = [], calls = [];
+    for (const [node, facts] of receivers) {
+      if (!ts.isPropertyAccessExpression(node) || node.name.text !== key || !classesOf(facts).includes(info)) continue;
+      if (classesOf(facts).length !== facts.length || node.questionDotToken) return;
+      const use = node.parent;
+      if (ts.isBinaryExpression(use) && use.left === node && use.operatorToken.kind === K.EqualsToken) writes.push(node);
+      else if (ts.isCallExpression(use) && use.expression === node && use.arguments.length === params.length) calls.push(node);
+      else return;
+    }
+    if (!writes.length || !calls.length) return;
+    const field = '__tsr_callback_' + key, lookup = '__tsr_lookup_' + key;
+    if ([field, lookup].some(name => info.members.has(name) || own.get(info).has(name))) return;
+    if (!methodOverrides.has(info)) methodOverrides.set(info, []);
+    methodOverrides.get(info).push({ key, field, lookup, params });
+    for (const node of writes) overrideAccess.set(node, field);
+    for (const node of calls) overrideAccess.set(node, lookup + '()');
+  }
+  for (const info of classes.values()) {
+    for (const [key, member] of info.members) if (member.kind === 'method') instanceOverride(info, key, member);
+  }
+  // A shared call or assignment must use the same representation on every branch.
+  for (const node of overrideAccess.keys()) {
+    if (classesOf(receivers.get(node)).some(info => !methodOverrides.get(info)?.some(m => m.key === node.name.text))) {
+      overrideAccess.delete(node);
+    }
+  }
   // A fresh empty array and an event dictionary can use the same entry
   // storage when every lookup is a data key. Preserve the Array.isArray
   // distinction separately. No alias may observe the representation.
@@ -5182,17 +5252,35 @@ export function inferTypes(model, { seeds, imported, recordClasses = new Map(), 
   const resetValues = new Set();
   const resetReads = new Set();
   const resetTests = new Set();
-  function dataKey(node, seen = new Set()) {
-    if (node === 'missing') return true;
+  function knownKey(node, choices, seen = new Set()) {
+    if (node === 'missing') return !choices;
     node = strip(node);
-    if (ts.isStringLiteralLike(node)) return node.text !== 'length' && !(node.text in Array.prototype);
+    if (ts.isStringLiteralLike(node)) return choices ? choices.has(node.text) : node.text !== 'length' && !(node.text in Array.prototype);
+    if (choices && ts.isPropertyAccessExpression(node) && node.expression.kind === K.ThisKeyword) {
+      const facts = receivers.get(node) ?? [];
+      const [info] = classesOf(facts);
+      const key = node.name.text;
+      if (!info || facts.length !== 1 || subclassesOf(info).length || programCallable(info.symbol)
+          || declaringClass(info, key) !== info || !definitelyAssigned(info).has(key)
+          || info.members.has(key) || seen.has(node)) return false;
+      let written = false;
+      for (const [access, owners] of receivers) {
+        if (!ts.isPropertyAccessExpression(access) || access.name.text !== key || !classesOf(owners).includes(info)
+            || readOnlyPosition(access)) continue;
+        const use = access.parent;
+        if (!ts.isBinaryExpression(use) || use.left !== access || use.operatorToken.kind !== K.EqualsToken
+            || !knownKey(use.right, choices, new Set(seen).add(node))) return false;
+        written = true;
+      }
+      return written;
+    }
     if (!ts.isIdentifier(node)) return false;
     const symbol = checker.getSymbolAtLocation(node);
     const decl = symbol?.valueDeclaration;
     if (!decl || !ts.isParameter(decl) || seen.has(decl) || decl.initializer || decl.dotDotDotToken
         || !decl.parent.body || assigns(decl.parent.body, { symbol }) || changedByClosure(symbol)) return false;
     const sources = argumentExpressions(decl, true);
-    return sources?.every(arg => dataKey(arg, new Set(seen).add(decl))) ?? false;
+    return sources?.every(arg => knownKey(arg, choices, new Set(seen).add(decl))) ?? false;
   }
   function checkResetField(info, key, id) {
     const values = read(id);
@@ -5214,7 +5302,7 @@ export function inferTypes(model, { seeds, imported, recordClasses = new Map(), 
         if (!ts.isObjectLiteralExpression(value) && !(ts.isArrayLiteralExpression(value) && !value.elements.length)) return;
         writes.push(value);
       } else if (ts.isElementAccessExpression(use) && use.expression === node && readOnlyPosition(use)
-          && dataKey(use.argumentExpression)) {
+          && knownKey(use.argumentExpression)) {
         reads.push(node);
       } else if (ts.isCallExpression(use) && use.arguments.length === 1 && use.arguments[0] === node
           && ts.isPropertyAccessExpression(use.expression) && use.expression.name.text === 'isArray'
@@ -5363,9 +5451,11 @@ export function inferTypes(model, { seeds, imported, recordClasses = new Map(), 
     if (text !== undefined) {
       // already typed
     } else if (kinds.has('class')) {
-      const common = lowestCommonClass(classesOf(rest));
-      if (!common) return { error: 'unrelated classes' };
-      text = classRef(common);
+      const instances = classesOf(rest);
+      const common = lowestCommonClass(instances);
+      // Keep unrelated alternatives explicit. The typed lane merges their
+      // handles and validates every member read, call and write on the union.
+      text = common ? classRef(common) : instances.map(classRef).join(' | ');
     } else if (kinds.has('array')) {
       stack.add(id);
       const element = typeOfSlot(Number(rest[0].slice(6)), classRef, stack);
@@ -5453,7 +5543,11 @@ export function inferTypes(model, { seeds, imported, recordClasses = new Map(), 
     // The argument expressions a parameter of a nested function receives, when calls of the
     // package are the only way it gets values ('missing' for a left-out argument), or undefined.
     argumentsOf: parameter => argumentExpressions(parameter),
-    resetValues, resetReads, resetTests,
+    resetValues, resetReads, resetTests, methodOverrides, overrideAccess,
+    constructorArguments(node, table, classRef, s) {
+      if (!knownKey(node.expression.argumentExpression, table.choices)) return;
+      return constructorArgs.get(nodeId(node) + s)?.map(id => resultFor(id, classRef));
+    },
     // The class an object literal is an instance of (see recordAsClass), or undefined.
     recordClass: node => recordClasses.get(node),
     // `s`: the variant suffix of the copy being lowered ('' for the shared copy).

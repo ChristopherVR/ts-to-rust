@@ -1,6 +1,36 @@
 import { test } from 'node:test';
 import { compareStrings, rejects } from './support/compare.mjs';
 
+test('Object.prototype.toString reads the tag once and bypasses primitive conversion', async t => {
+  await compareStrings(t, `
+class Tagged {
+  calls = 0;
+  get [Symbol.toStringTag](): string { this.calls++; return 'custom'; }
+  [Symbol.toPrimitive](hint: string): string { return 'wrong'; }
+  toString(): string { return 'wrong'; }
+}
+function which(value: number | string | boolean): string {
+  return Object.prototype.toString.call(value);
+}
+function maybe(value: string | null | undefined): string {
+  return Object.prototype.toString.call(value);
+}
+function buffer(value: ArrayBuffer): string { return Object.prototype.toString.call(value); }
+function nullable(value: string | null): string { return Object.prototype.toString.call(value); }
+export function tags(): string {
+  const x = new Tagged();
+  let n = 0;
+  const out = [Object.prototype.toString.call(x), String(x.calls),
+    Object.prototype.toString.call(++n), String(n), Object.prototype.toString.call(Symbol()),
+    Object.prototype.toString.call([1]), Object.prototype.toString.call(new Date(0)),
+    Object.prototype.toString.call(new Uint8Array(2)), Object.prototype.toString.call(new Uint16Array(3)),
+    Object.prototype.toString.call(new Map<string, string>()), Object.prototype.toString.call(new Set<number>()),
+    Object.prototype.toString.call(/ab/g), Object.prototype.toString.call(null), Object.prototype.toString.call(undefined),
+    buffer(new ArrayBuffer(3)), which(false), which(3), which('s'), maybe('x'), maybe(null), maybe(undefined), nullable(null)];
+  return out.join('/');
+}`, ['tags']);
+});
+
 test('nullable dictionary and Map entries distinguish null from absent keys', async t => {
   await compareStrings(t, `
 export function lookups(): string {
