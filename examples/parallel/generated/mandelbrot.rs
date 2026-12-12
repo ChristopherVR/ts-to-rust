@@ -33,7 +33,7 @@ pub fn render_row(view: &View, row: f64) -> ::std::vec::Vec<u8> {
         let mut column: f64 = 0_f64;
         while column < view.width {
             let n: f64 = escape_time(left + (column * step), cy, view.max_iterations);
-            { let __tsr_index = column; let __tsr_value = if n == view.max_iterations { 255_f64 } else { ((n * 254_f64) / view.max_iterations).floor() }; self::__tsr_typed_ops::set(pixels.as_mut_slice(), __tsr_index, self::__tsr_typed_ops::to_u8(__tsr_value)); }
+            { let __tsr_index = column; let __tsr_value = if n == view.max_iterations { 255_f64 } else { ((n * 254_f64) / view.max_iterations).floor() }; self::__tsr_typed_ops::set(&mut pixels[..], __tsr_index, self::__tsr_typed_ops::to_u8(__tsr_value)); }
             column += 1_f64;
         }
     }
