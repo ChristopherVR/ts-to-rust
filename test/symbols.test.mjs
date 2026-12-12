@@ -1015,6 +1015,71 @@ export function main(): string {
 `, ['main']);
 });
 
+test('record symbol receivers follow aliases, copies and direct calls', async t => {
+  await compareStrings(t, `
+interface Token {
+  name: string;
+  calls: number;
+  [Symbol.toPrimitive](hint: string): string;
+}
+let trace = '';
+function make(name: string): Token {
+  return { name, calls: 0, [Symbol.toPrimitive](hint: string): string {
+    this.calls++;
+    trace += this.name + hint + this.calls + ';';
+    return hint === 'number' ? String(this.calls) : this.name;
+  } };
+}
+function touch(item: Token): Token { trace += 'receiver;'; return item; }
+function arg(item: Token): string { trace += 'argument;'; item.name = 'after'; return 'direct'; }
+class Box { constructor(public n: number) {} }
+export function main(): string {
+  const token = make('original');
+  const alias = token;
+  const out = [String(token), String(Number(alias)), alias + '!'];
+  const copy: Token = { ...token, name: 'copy' };
+  out.push(String(copy), touch(alias)[Symbol.toPrimitive](arg(token)), String(token.calls), String(copy.calls), trace);
+  const matcher = { hits: 0, min: 3, [Symbol.hasInstance](value: Box): boolean {
+    this.hits++;
+    return value.n >= this.min;
+  } };
+  const second = matcher;
+  out.push(String(new Box(2) instanceof matcher), String(second[Symbol.hasInstance](new Box(4))));
+  const higher = { ...matcher, min: 6 };
+  out.push(String(new Box(5) instanceof higher), String(second.hits), String(higher.hits));
+  return out.join('|');
+}
+`, ['main']);
+});
+
+test('record symbol receivers can read immutable fields and captures', async t => {
+  await compareStrings(t, `
+export function main(): string {
+  const prefix = 'hello';
+  const item = { name: 'one', [Symbol.toPrimitive](): string { return prefix + this.name; } };
+  const copy = { ...item, name: 'two' };
+  return [String(item), String(copy), copy[Symbol.toPrimitive](), JSON.stringify(item)].join('/');
+}
+`, ['main']);
+});
+
+test('record symbol receivers share a shape with arrows and function properties', async t => {
+  await compareStrings(t, `
+type Amount = { n: number; [Symbol.toPrimitive](): number };
+function display(a: Amount): string { return String(a) + ':' + a.n; }
+class Source {
+  n = 42;
+  arrow(): Amount { return { n: 3, [Symbol.toPrimitive]: () => this.n }; }
+}
+export function main(): string {
+  const arrow = new Source().arrow();
+  const fn: Amount = { n: 1, [Symbol.toPrimitive]: function() { return ++this.n; } };
+  const method: Amount = { n: 5, [Symbol.toPrimitive]() { return this.n; } };
+  return [display(arrow), display(fn), display(method), display(fn)].join('|');
+}
+`, ['main']);
+});
+
 const PATTERNS = `
 class Pattern {
   constructor(public prefix: string) {}
@@ -1058,6 +1123,8 @@ test('classes implement string pattern protocols in JavaScript evaluation order'
 
 test('symbol features outside the supported subset fail at conversion', async t => {
   await rejects(t, [
+    ['a detached record hook', 'export function f(): number { const value = { n: 2, [Symbol.toPrimitive]() { return this.n; } }; '
+      + 'const hook = value[Symbol.toPrimitive]; return hook(); }', /must be called on its record/u],
     ['records whose symbol order depends on a later spread',
       "const A = Symbol('k'), B = Symbol('k'); type Row = { [A]: number, [B]: number }; "
       + "export function f(): number { const source = { [B]: 2 }; const r: Row = { [A]: 1, ...source }; return Object.getOwnPropertySymbols(r).length; }",

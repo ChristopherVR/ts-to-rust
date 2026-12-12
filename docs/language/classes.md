@@ -240,7 +240,25 @@ function total(): number {
 
 Static and instance methods can be wrapped, including overrides. Each wrapper calls the next through `method.call(this, ...)` or `method.apply(this, args)`. A wrapper with a single rest parameter can forward it or read its length or elements at fixed indices. The original method must be synchronous and non-generic, with a fixed number of required parameters. A replacement arrow cannot use `this`.
 
-Local decorators cannot replace a class or accessor, use the decorated value outside the supported method calls, or use legacy `experimentalDecorators`. Only method replacement functions can use `this`. The other restrictions on local classes still apply.
+Decorators on instance getters and setters can wrap each side independently with the same calling conventions as methods. An initialized `accessor` field has private storage for each object. Its decorator can return an object literal with any combination of `get`, `set` and `init` functions. For example, `new Item().price` in `total` below reads `11`.
+
+```ts
+function adjusted(original: ClassAccessorDecoratorTarget<unknown, number>) {
+  return {
+    init(n: number) { return n * 2; },
+    get(this: unknown) { return original.get.call(this) + 1; },
+    set(this: unknown, n: number) { original.set.call(this, Math.max(0, n)); },
+  };
+}
+function total(): number {
+  class Item { @adjusted accessor price = 5; }
+  return new Item().price;
+}
+```
+
+An `init` function receives the field's initial value once per instance. Stacked initializers run top to bottom, at the field's position in construction. Reading or assigning the property runs the outermost getter or setter first. Each wrapper can call the previous pair through `original.get.call(this)` and `original.set.call(this, value)`.
+
+Local decorators cannot replace a class, use the decorated value outside the supported method and accessor calls, or use legacy `experimentalDecorators`. Only method, getter and setter replacements can use `this`. Static accessors and member-level `context.addInitializer` remain unsupported on local classes. The other restrictions on local classes still apply.
 
 ## Error classes
 

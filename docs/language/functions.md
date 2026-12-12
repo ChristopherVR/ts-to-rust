@@ -7,7 +7,7 @@ title: Functions and closures
 ## Functions
 
 - Exported named functions and module-level `const` arrows with explicit parameter and return types.
-- A `void` expression with a numeric, string, boolean or null literal produces `undefined`. For example, `pick(void 0)` triggers the default for the first parameter.
+- `void` evaluates its operand once and produces `undefined`. For example, `pick(void counter.step())` runs `step` before using the default for the first parameter. If `step` throws, `pick` never runs.
 - Functions may return nothing (`void`), fall off the end when their result type includes `undefined`, and appear as call statements.
 - A parameter the body assigns (`namespace = namespace || null;`, `count += 1`), also one with a default (`if (n < 1) n = 16;`), is copied into a mutable local, as JavaScript parameters are locals. So is a `Uint8Array` parameter of an async function (which owns a copy of its argument) assigned other bytes (`data = padded`).
 - A local may reuse the name of a module function the current function does not call.

@@ -642,6 +642,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
   // Generators and iteration (see src/generators.mjs).
   const generators = createGeneratorLowering({
     unionAt,
+    asyncClassIterator,
     awaitOperand: promises.awaitOperand,
     immediateCall(fn, call, locals) {
       const closure = closureExpression(fn, locals, undefined, false, { immediateGenerator: true });
@@ -816,6 +817,10 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
   // holds them as shared objects.
   const sharedRecords = new Map();
   const unionRecordNames = new Set();
+  // The public signature excludes the receiver. Only shapes with a hook
+  // that uses this need a receiver in the stored closure's signature.
+  const receiverHooks = new WeakMap();
+  const receiverClosures = new WeakSet();
   // Collection kinds (compiler types such as `array<f64>`) whose values are shared handles: a
   // synthetic class holding the collection in its one field, `items`, so that every reference
   // sees every change and `===` compares identity, as in JavaScript (see `analyzeSource`).
@@ -1828,6 +1833,13 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     return info?.root ? info : undefined;
   }
 
+  // A known constant may still depend on effects, including calls returning
+  // unit. Bind the constant so Rust need not store the discarded result.
+  function constantAfter(constant, ...effects) {
+    const name = '__tsr_constant' + chainCount++;
+    return { kind: 'bind', name, value: constant, effects, then: { kind: 'variable', name } };
+  }
+
   // Convert a lowered value to `target` where TypeScript allows it: a defined value into an
   // optional, or `undefined` into an optional.
   function coerce(value, target, node) {
@@ -1996,6 +2008,11 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     // An optional `undefined` (a field `x?: undefined`) read as `undefined`: its only value.
     if (target === 'unit' && definedOf(value.type) === 'unit' && ['variable', 'field', 'get'].includes(value.ir?.kind)) return UNIT;
     if (target === 'nullunit' && value.type === 'undefined' && value.null) return UNIT;
+    // A call or void expression can produce undefined after running effects.
+    // Keep its evaluation when changing the representation to an empty option.
+    if (value.type === 'unit' && value.ir && value.ir !== UNIT && definedOf(target)) {
+      return constantAfter({ kind: 'undefined', type: target, annotated: true }, value.ir);
+    }
     if (value.type === 'unit') value = { type: 'undefined', ir: null };
     if (value.type === 'nullunit') value = { type: 'undefined', ir: null, null: true };
     if (nullishOf(target)) return toNullish(value, target, node);
@@ -4176,6 +4193,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
         const input = expression(node.expression, locals);
         const field = recordFields(input.type)?.find(candidate => candidate.name === key);
         if (!field) fail(node, 'unknown symbol property');
+        if (receiverHooks.has(field)) fail(node, 'a symbol hook using this must be called on its record');
         return narrowRead({ type: field.type, ir: recordRead(field, input.ir) }, node);
       }
     }
@@ -4368,11 +4386,14 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       const union = unionAt(value.type);
       if (union) return { type: 'text', ir: unionTypeof(value, union, node.expression, word) };
       if (nullishOf(value.type)) {
-        const test = { kind: 'isundefined', value: value.ir, negate: false };
-        const isNull = { kind: 'nullish', op: 'isnull', value: value.ir };
-        const defined = word(kindOf(nullishOf(value.type)));
-        return { type: 'text', ir: { kind: 'conditional', test, yes: word('undefined'), no: kindOf(nullishOf(value.type)) === 'object'
-          ? defined : { kind: 'conditional', test: isNull, yes: word('object'), no: defined } } };
+        const name = '__tsr_typeof' + chainCount++;
+        const subject = { kind: 'variable', name };
+        const test = { kind: 'isundefined', value: subject, negate: false };
+        const isNull = { kind: 'nullish', op: 'isnull', value: subject };
+        const kind = kindOf(nullishOf(value.type));
+        const then = { kind: 'conditional', test, yes: word('undefined'), no: kind === 'object'
+          ? word(kind) : { kind: 'conditional', test: isNull, yes: word('object'), no: word(kind) } };
+        return { type: 'text', ir: { kind: 'bind', name, value: value.ir, then } };
       }
       if (definedOf(value.type)) {
         const declared = checker.getTypeAtLocation(node.expression);
@@ -4382,8 +4403,8 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
           yes: word(empty), no: word(kindOf(definedOf(value.type))) } };
       }
       if (value.type === 'undefined') return { type: 'text', ir: word(value.null ? 'object' : 'undefined') };
-      if (!isPure(node.expression)) fail(node, 'typeof of an expression with side effects is unsupported');
-      return { type: 'text', ir: word(kindOf(value.type)) };
+      const result = word(value.type === 'void' ? 'undefined' : kindOf(value.type));
+      return { type: 'text', ir: value.ir && !isPure(node.expression) ? constantAfter(result, value.ir) : result };
     }
     if (ts.isNonNullExpression(node)) {
       const value = expression(node.expression, locals);
@@ -4410,6 +4431,11 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       return value;
     }
     if (isUndefined(node)) return { type: 'undefined', ir: null, null: stripParens(node).kind === K.NullKeyword };
+    if (ts.isVoidExpression(node)) {
+      const operand = expression(node.expression, locals);
+      if (!operand.ir) return { type: 'undefined', ir: null };
+      return { type: 'unit', ir: constantAfter(UNIT, operand.ir) };
+    }
     // `Object.create(null)` typed as a dictionary: an empty object without a prototype (a
     // dictionary inherits nothing either).
     if (ts.isCallExpression(node) && node.arguments.length === 1 && node.arguments[0].kind === K.NullKeyword
@@ -4500,7 +4526,16 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
           if (property.asteriskToken || property.modifiers?.length || property.questionToken) {
             fail(property, 'object literal methods must be plain (not async, generator or optional)');
           }
+          const field = fieldOf(plainName(property));
+          if (receiverHooks.has(field)) return { value: receiverClosure(property, field, type, locals), pure: true };
           return { value: owned(closureExpression(property, locals), property), pure: true };
+        }
+        if (ts.isPropertyAssignment(property) && ts.isComputedPropertyName(property.name)) {
+          const field = fieldOf(plainName(property));
+          const fn = stripParens(property.initializer);
+          if (receiverHooks.has(field) && isFunctionValue(fn)) {
+            return { value: receiverClosure(fn, field, type, locals), pure: true };
+          }
         }
         if (ts.isShorthandPropertyAssignment(property)) {
           // `{ name }` names the property; the value is the binding the checker resolves.
@@ -5035,10 +5070,12 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
         return { type: 'bool', ir: negated ? { kind: 'unary', op: '!', value: ir } : ir };
       }
       // A value that is only ever `undefined` (or only `null`): the comparison is a constant.
-      if (['unit', 'nullunit', 'undefined'].includes(value.type) && isPure(operand)) {
+      if (['unit', 'nullunit', 'undefined'].includes(value.type)) {
         const isNull = value.type === 'nullunit' || value.type === 'undefined' && Boolean(value.null);
         const equal = loose(node) || isNull === (stripParens(empty).kind === K.NullKeyword);
-        return { type: 'bool', ir: equal !== negated ? TRUE : FALSE };
+        const result = equal !== negated ? TRUE : FALSE;
+        return { type: 'bool', ir: !value.ir || isPure(operand) ? result
+          : constantAfter(result, value.ir) };
       }
       // A value TypeScript narrowed to a defined type (`x.item !== null` after assigning it).
       if (!definedOf(value.type) && value.type !== 'undefined' && isPure(operand)) {
@@ -7676,7 +7713,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     }
     const fnNode = closureNodes.get(value.ir);
     const captures = fnNode && closureInfo.get(fnNode);
-    if (fnNode) {
+    if (fnNode && !receiverClosures.has(value.ir)) {
       const lexicalThis = ts.isArrowFunction(fnNode) && currentThis && !ctorState;
       (function scan(child) {
         if (child.kind === K.SuperKeyword || child.kind === K.ThisKeyword && !lexicalThis) {
@@ -8687,11 +8724,9 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       const kind = value => value.type === 'undefined' ? value.null ? 'nullunit' : 'unit' : value.type;
       if (values.every(primitive) && (left.type !== right.type || ['undefined', 'unit', 'nullunit'].includes(left.type))) {
         // A statically known result still evaluates both arguments in order.
-        let ir = kind(left) === kind(right) ? TRUE : FALSE;
-        for (const value of [right, left]) {
-          if (value.ir) ir = { kind: 'bind', name: '__tsr_same' + chainCount++, value: value.ir, then: ir };
-        }
-        return { type: 'bool', ir };
+        const result = kind(left) === kind(right) ? TRUE : FALSE;
+        const effects = values.map(value => value.ir).filter(Boolean);
+        return { type: 'bool', ir: effects.length ? constantAfter(result, ...effects) : result };
       }
       if (left.type !== right.type) fail(node, 'Object.is requires compatible types');
       if (left.type === 'f64') return { type: 'bool', ir: { kind: 'samevalue', left: left.ir, right: right.ir } };
@@ -10223,8 +10258,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
         base = base.kind === 'field' ? base.input : base.value;
       }
       if (!base || ['literal', 'variable', 'undefined'].includes(base.kind)) return literal;
-      const name = '__tsr_empty' + chainCount++;
-      return { kind: 'bind', name, value: literal, effects: [value.ir], then: { kind: 'variable', name } };
+      return constantAfter(literal, value.ir);
     }
     // A class instance: ToPrimitive with hint "string", or "default" as an operand of `+`.
     const hint = ts.isBinaryExpression(node.parent) && [K.PlusToken, K.PlusEqualsToken].includes(node.parent.operatorToken.kind)
@@ -10234,19 +10268,71 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     fail(node, 'only strings, numbers and booleans convert to strings here');
   }
 
+  // Register before lowering calls. Every literal of one structural
+  // record type must store the same function signature.
+  function registerReceiverHook(property) {
+    if (!ts.isObjectLiteralExpression(property.parent) || !ts.isComputedPropertyName(property.name)) return;
+    const key = property.name.expression;
+    if (!wellKnownSymbol(key) || !['toPrimitive', 'hasInstance'].includes(key.name.text)) return;
+    function usesThis(node) {
+      if (node.kind === K.ThisKeyword) return true;
+      if (ts.isFunctionLike(node) && !ts.isArrowFunction(node) || ts.isClassLike(node)) return false;
+      return ts.forEachChild(node, usesThis);
+    }
+    const method = ts.isMethodDeclaration(property) ? property : stripParens(property.initializer);
+    if (!(ts.isMethodDeclaration(method) || ts.isFunctionExpression(method)) || !method.body || !usesThis(method.body)) return;
+    const literal = property.parent;
+    const context = checker.getContextualType(literal);
+    let type = context && safeValueType(checker.getNonNullableType(context));
+    if (!recordOf(type)) type = safeValueType(checker.getTypeAtLocation(literal));
+    const field = recordFields(type)?.find(field => field.name === symbolField(key));
+    if (!field || receiverHooks.has(field)) return;
+    const fn = funcOf(field.type);
+    if (!fn) fail(method, 'a symbol hook using this needs a required method');
+    receiverHooks.set(field, field.type);
+    field.type = 'func<' + [fn.result, type, ...fn.params].join(';') + '>';
+    const shared = sharedRecords.get(recordOf(type));
+    if (shared) Object.assign(shared.members.get(field.name), { type: field.type, receiverHook: true });
+  }
+
+  function receiverClosure(method, field, type, locals) {
+    const name = '__tsr_receiver' + chainCount++;
+    const saved = currentThis;
+    if (!ts.isArrowFunction(method)) currentThis = { type, ir: { kind: 'variable', name } };
+    try {
+      const closure = closureExpression(method, locals, fnFromFunc(receiverHooks.get(field)));
+      closure.type = closure.ir.type = fnFromFunc(field.type);
+      closure.ir.params.unshift({ name });
+      if (!ts.isArrowFunction(method)) receiverClosures.add(closure.ir);
+      return closure;
+    } finally {
+      currentThis = saved;
+    }
+  }
+
   // Well-known record methods are ordinary owned functions. Reading the
   // callable once also preserves a receiver with side effects.
   function recordHook(type, identity) {
     const key = symbolFields.get(identity);
     const field = key && recordFields(type)?.find(field => field.name === key);
     if (!field) return undefined;
-    const signature = funcOf(field.type);
+    const original = receiverHooks.get(field);
+    const signature = funcOf(original ?? field.type);
     const read = input => {
       const shared = sharedRecords.get(recordOf(type));
       return shared ? { kind: 'load', target: { kind: 'field', object: input, field: shared.members.get(key).ir } }
         : recordRead(field, input);
     };
-    return { signature, read };
+    const call = (input, args) => {
+      if (!original) return { kind: 'callfunc', callee: read(input), args };
+      // Look up the function before evaluating arguments, and pass the same
+      // object to its body. A spread copies the function, not its receiver.
+      const name = '__tsr_hook' + chainCount++;
+      const receiver = { kind: 'variable', name };
+      return { kind: 'bind', name, value: input,
+        then: { kind: 'callfunc', callee: read(receiver), args: [receiver, ...args] } };
+    };
+    return { signature, call, original };
   }
 
   const primitiveResult = type => (unionOf(type) ?? [type]).every(t => ['text', 'f64', 'bool'].includes(t));
@@ -10274,7 +10360,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       const hook = hint !== 'tag' && recordHook(value.type, Symbol.toPrimitive);
       if (hook) {
         const args = hintArguments(hook.signature, text(hint), node);
-        return { type: hook.signature.result, ir: { kind: 'callfunc', callee: hook.read(value.ir), args } };
+        return { type: hook.signature.result, ir: hook.call(value.ir, args) };
       }
       const tag = fields.find(field => field.name === symbolFields.get(Symbol.toStringTag));
       if (!tag) return undefined;
@@ -10418,7 +10504,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     if (type === DYN) return { type: 'f64', ir: { kind: 'dyn', op: 'number', args: [ir] } };
     if (type === 'undefined' || type === 'unit' || type === 'nullunit') {
       const result = numberIr('f64', value.null || type === 'nullunit' ? '0' : 'NaN');
-      return { type: 'f64', ir: ir ? { kind: 'bind', name: '__tsr_number' + chainCount++, value: ir, then: result } : result };
+      return { type: 'f64', ir: ir ? constantAfter(result, ir) : result };
     }
     const inner = nullishOf(type);
     const defined = inner ? optionalOf(inner) : definedOf(type);
@@ -10607,11 +10693,12 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
           : literal.text === 'object' ? { kind: 'nullish', op: 'isnull', value: value.ir }
             : literal.text === inner ? nullishTest(value, defined => ({ kind: 'isundefined', value: defined.ir, negate: true }))
               : FALSE;
+      if (ir === FALSE && !isPure(subject)) ir = constantAfter(FALSE, value.ir);
       if (!equality.get(node.operatorToken.kind)) ir = ir === FALSE ? TRUE : { kind: 'unary', op: '!', value: ir };
       return { type: 'bool', ir };
     }
     const defined = definedOf(value.type);
-    const kind = type => type === 'unit' || type === 'undefined' && !value.null ? 'undefined'
+    const kind = type => type === 'unit' || type === 'void' || type === 'undefined' && !value.null ? 'undefined'
       : type === 'f64' ? 'number' : type === 'bool' ? 'boolean' : type === 'text' ? 'string'
       : type === 'symbol' ? 'symbol' : fnOf(type) || funcOf(type) ? 'function' : 'object';
     const nullable = local?.nullable ?? Boolean(checker.getTypeAtLocation(subject).flags & ts.TypeFlags.Unknown
@@ -10633,6 +10720,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     if (!equality.get(node.operatorToken.kind)) {
       ir = constantOf(ir) === undefined ? { kind: 'unary', op: '!', value: ir } : constantOf(ir) ? FALSE : TRUE;
     }
+    if (constantOf(ir) !== undefined && value.ir && !isPure(subject)) ir = constantAfter(ir, value.ir);
     return { type: 'bool', ir };
   }
 
@@ -10673,6 +10761,9 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       if (type === 'unit' || type === 'nullunit') return { type: 'bool', ir: FALSE };
     }
     const value = expression(node, locals);
+    if (value.type === 'unit' || value.type === 'nullunit') {
+      return { type: 'bool', ir: constantAfter(FALSE, value.ir) };
+    }
     if (value.type === 'bool') return value;
     if (value.type === 'error') return dynamic.truthy({ type: DYN, ir: { kind: 'errorpart', value: value.ir, part: 'data' } });
     if (value.type === DYN) return dynamic.truthy(value);
@@ -12897,8 +12988,9 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       }
       let input = expression(iteratedNode, locals);
       // `for await` over an async iterator written by hand: its own next() and return().
-      const methods = node.awaitModifier && asyncClassIterator(input, node.expression);
-      if (!methods) input = classIterator(input, node.expression) ?? input;
+      const source = node.awaitModifier && asyncClassIterator(input, node.expression);
+      const methods = source?.methods;
+      input = source?.iterator ?? classIterator(input, node.expression) ?? input;
       // `for await`: an async iterator (an array or sync iterator through an async-from-sync
       // iterator), whose results the loop awaits.
       if (node.awaitModifier && !methods) input = generators.asyncIterable(input, node.expression);
@@ -13053,7 +13145,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       if (view) return [...settled, { kind: 'return', value: coerce(view, result, node.expression) }];
       const value = expression(node.expression, locals);
       // A void call still runs, even if the final bare return is removed.
-      if (result === 'void' && value.type === 'void') {
+      if (result === 'void' && (value.type === 'void' || value.type === 'unit' || value.type === 'undefined' && !value.null)) {
         if (value.ir && value.ir.kind !== 'void') settled.push({ kind: 'expr', value: value.ir });
         return [...settled, { kind: 'return', value: { kind: 'void' } }];
       }
@@ -13809,6 +13901,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     };
     for (const module of modules.keys()) {
       (function scan(node) {
+        if (ts.isMethodDeclaration(node) || ts.isPropertyAssignment(node)) registerReceiverHook(node);
         const object = changedObject(node);
         if (object) {
           const type = checker.getNonNullableType(checker.getTypeAtLocation(object));
@@ -13998,8 +14091,10 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       statics: new Map(), redeclared: [], methods: [], depth: 0, irNames: new Set() };
     info.root = unionBase ?? info;
     if (unionBase) info.unionBase = unionBase;
-    for (const { name: key, type } of record.fields) {
+    for (const property of record.fields) {
+      const { name: key, type } = property;
       const field = { kind: 'field', key, ir: fieldIrName(info, key), type, class: info };
+      if (receiverHooks.has(property)) field.receiverHook = true;
       info.fields.push(field);
       info.members.set(key, field);
     }
@@ -14329,12 +14424,12 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     fail(member.decl, '[Symbol.iterator]() must return an iterator (a generator, or an object with a next() method)');
   }
 
-  // `for await` over an instance of a class with `[Symbol.asyncIterator]() { return this; }`
-  // and its own async `next()` (and `return()`): the methods and the values they give.
-  function asyncClassIterator(value, node) {
+  // Evaluate the iterator factory once. An async generator is ready for use, while
+  // a class instance needs method dispatch on the object the factory returned.
+  function asyncClassIterator(value, node, delegate = false) {
     let type = checker.getNonNullableType(typeAt(node));
     if (type.flags & ts.TypeFlags.TypeParameter && type.isThisType) type = checker.getBaseConstraintOfType(type) ?? type;
-    const info = classInstance(type);
+    let info = classInstance(type);
     if (!info || !classOf(value.type)) return undefined;
     const find = key => {
       for (let current = info; current; current = current.base) if (current.members.has(key)) return current.members.get(key);
@@ -14342,23 +14437,29 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     };
     const member = find(ASYNC_ITERATOR_KEY);
     if (!member) return undefined;
-    const statements = member.decl.body?.statements;
-    if (!(statements?.length === 1 && ts.isReturnStatement(statements[0]) && statements[0].expression?.kind === K.ThisKeyword)) {
-      fail(member.decl, '[Symbol.asyncIterator]() of an iterated object must return this');
-    }
     const method = key => {
       const found = find(key);
       if (!found) return undefined;
       if (!ts.isMethodDeclaration(found.decl) || found.decl.modifiers?.some(modifier => modifier.kind === K.StaticKeyword)) {
         fail(found.decl, `an async iterator's ${key} must be an instance method`);
       }
-      if (!found.decl.parameters.every(param => param.questionToken || param.initializer)) {
+      if (delegate && key !== ASYNC_ITERATOR_KEY && found.decl.parameters.length > 1) {
+        fail(found.decl, `a delegated async iterator's ${key}() takes at most one parameter`);
+      }
+      if (!(delegate && key === 'throw') && !found.decl.parameters.every(param => param.questionToken || param.initializer)) {
         fail(found.decl, `an async iterator's ${key}() is called without arguments: its parameters must be optional`);
       }
       const fn = dispatch(found, 'method');
-      const args = fn.params.map((paramType, index) => coerce({ type: 'undefined', ir: null }, paramType, found.decl.parameters[index]));
+      const args = delegate && key !== ASYNC_ITERATOR_KEY ? [] :
+        fn.params.map((paramType, index) => coerce({ type: 'undefined', ir: null }, paramType, found.decl.parameters[index]));
       return { ...fn, args };
     };
+    const factory = method(ASYNC_ITERATOR_KEY);
+    const iterator = { type: factory.result, ir: { kind: 'call', name: factory.name, args: [value.ir, ...factory.args] } };
+    if (generatorParts(iterator.type)?.async) return { iterator };
+    const returned = checker.getReturnTypeOfSignature(checker.getSignatureFromDeclaration(member.decl));
+    info = classOf(iterator.type) && (returned.isThisType ? info : classInstance(returned));
+    if (!info) fail(member.decl, '[Symbol.asyncIterator]() must return an async iterator');
     const next = method('next');
     if (!next) fail(member.decl, 'an async iterator needs a next() method');
     const resultOf = fn => {
@@ -14369,7 +14470,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     };
     const close = method('return');
     if (close) resultOf(close);
-    return { next, close, ...resultOf(next), node };
+    return { iterator, methods: { next, close, throw: delegate && method('throw'), ...resultOf(next), node } };
   }
 
   // An instance of a class with its own `next()` method (and `return()`, if any) as an
@@ -14824,6 +14925,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     const member = memberAt(node);
     if (!member) return undefined;
     if (member.kind === 'method') fail(node, 'a method cannot be used as a value; wrap the call in an arrow function');
+    if (member.receiverHook) fail(node, 'a symbol hook using this must be called on its record');
     if (member.kind === 'accessor' && member.static) {
       if (!member.get) fail(node, 'reading a property that only has a setter is unsupported');
       staticReceiver(node.expression, member);
@@ -14877,6 +14979,21 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       fail(node, 'super(...) is only supported as a top-level statement of a derived class constructor');
     }
     if (!namedAccess(callee) || q(callee) || q(node)) return undefined;
+    if (ts.isElementAccessExpression(callee)) {
+      const identity = symbolNames.get(symbolAccess(callee));
+      if (identity === Symbol.toPrimitive || identity === Symbol.hasInstance) {
+        const type = safeValueType(checker.getNonNullableType(typeAt(callee.expression)));
+        const hook = recordOf(type) && recordHook(type, identity);
+        if (hook?.original) {
+          const receiver = expression(callee.expression, locals);
+          if (receiver.type !== type || node.arguments.length !== hook.signature.params.length) {
+            fail(node, 'a symbol hook using this requires a defined receiver and its declared arguments');
+          }
+          const args = node.arguments.map((arg, i) => coerce(expression(arg, locals), hook.signature.params[i], arg));
+          return { type: hook.signature.result, ir: hook.call(receiver.ir, args) };
+        }
+      }
+    }
     const isSuper = callee.expression.kind === K.SuperKeyword;
     if (!isSuper && forcedMember?.node !== callee) {
       const union = unionDispatch(node, callee, locals, () => classCall(node, locals));
@@ -15086,7 +15203,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       const args = [{ kind: 'variable', name }];
       const input = coerce(value, fn.params[0], node.left);
       const call = method ? { kind: 'call', name: fn.name, args }
-        : { kind: 'callfunc', callee: hook.read(expression(right, locals).ir), args };
+        : hook.call(expression(right, locals).ir, args);
       return { type: 'bool', ir: { kind: 'bind', name, value: input, then: method ? afterImport(right, locals, call) : call } };
     }
     if (!info) fail(node.right, 'instanceof requires a class declared in the compiled modules');

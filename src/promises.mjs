@@ -1178,11 +1178,8 @@ export function createPromiseLowering(ctx) {
   // their effect. Undefined for anything else.
   function statement(node, locals) {
     if (ts.isVoidExpression(node)) {
-      const value = expression(ctx.stripParens(node.expression), locals) ?? ctx.expression(node.expression, locals);
-      if (!promisedOf(value.type) && value.ir.kind !== 'call' && value.ir.kind !== 'invoke') {
-        fail(node, '`void` is supported for promises and calls only');
-      }
-      return [{ kind: 'expr', value: value.ir }];
+      const value = expression(ctx.stripParens(node.expression), locals) ?? ctx.expression(node, locals);
+      return value.ir ? [{ kind: 'expr', value: value.ir }] : [];
     }
     if (isGlobalCall(node, 'queueMicrotask') || isGlobalCall(node, 'setTimeout') || isGlobalCall(node, 'setInterval')
         || isGlobalCall(node, 'setImmediate') || ts.isCallExpression(node) && isNextTick(node.expression)) {

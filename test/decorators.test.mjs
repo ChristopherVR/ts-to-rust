@@ -1149,6 +1149,71 @@ export function run(): string { make(2); make(4); return trace.join('|'); }
 ` });
 });
 
+test('local getter and setter replacements stack on the original receiver', t => {
+  matchesNode(t, { 'entry.ts': `
+const trace: string[] = [];
+function read(original: () => number, context: ClassGetterDecoratorContext) {
+  trace.push(context.kind + ':' + String(context.name));
+  return function (this: unknown): number { trace.push('read'); return original.call(this) + 2; };
+}
+function write(original: (n: number) => void, context: ClassSetterDecoratorContext) {
+  trace.push(context.kind + ':' + String(context.name));
+  return function (this: unknown, n: number): void { trace.push('write:' + n); original.call(this, n * 2); };
+}
+export function run(): string {
+  class Local {
+    n = 2;
+    @read @read get x(): number { return this.n; }
+    @write @write set x(v: number) { this.n = v; }
+  }
+  const a = new Local();
+  const b = new Local();
+  a.x = 3;
+  return [a.x, b.x, a.n, b.n].join(',') + ':' + trace.join('|');
+}
+` });
+});
+
+test('local auto-accessors apply stacked init, get and set functions in TypeScript order', t => {
+  matchesNode(t, { 'entry.ts': `
+const trace: string[] = [];
+function layer(n: number) {
+  return (original: ClassAccessorDecoratorTarget<unknown, number>, ctx: ClassAccessorDecoratorContext<unknown, number>) => {
+    trace.push('apply:' + ctx.kind + ':' + String(ctx.name) + ':' + n);
+    return {
+      init(v: number) { trace.push('init:' + v + ':' + n); return 2 * v + n; },
+      get(this: unknown): number { trace.push('get:' + n); return original.get.call(this) + n; },
+      set(this: unknown, v: number): void { trace.push('set:' + n); original.set.call(this, 2 * v + n); },
+    };
+  };
+}
+function step(v: number): number { trace.push('step:' + v); return v; }
+function clamp(original: ClassAccessorDecoratorTarget<unknown, number>) {
+  return { set(this: unknown, v: number): void { original.set.call(this, Math.max(0, v)); } };
+}
+function inc(original: ClassAccessorDecoratorTarget<unknown, number>) {
+  return { get(this: unknown): number { return original.get.call(this) + 1; } };
+}
+function make(k: number): void {
+  class Local {
+    a = step(0);
+    @layer(k) @layer(3) accessor x = step(1)
+    b = step(2);
+    accessor plain = 6;
+    @inc @clamp accessor limited = 10;
+    constructor() { trace.push('construct'); }
+  }
+  const a = new Local();
+  const b = new Local();
+  a.x = 5;
+  a.limited = -4;
+  a.plain = a.x;
+  trace.push(String(a.x), String(b.x), String(a.plain), String(b.plain), String(a.limited), String(b.limited));
+}
+export function run(): string { make(1); make(2); return trace.join('|'); }
+` });
+});
+
 test('local field captures initialize in order before the constructor body', t => {
   matchesNode(t, { 'entry.ts': `
 const trace: string[] = [];
@@ -1185,6 +1250,10 @@ test('decorators, mixins and classes in functions fail closed where they would d
   const { write, compile } = workspace(t);
   const method = 'class A { y = 1; @dec m(): number { return 1; } }\nexport function f(): number { return new A().m(); }';
   for (const [source, message] of [
+    ['function dec(v: unknown) { return { init(this: unknown, v: number) { return this ? v : 0; } }; }\nexport function f(): number { class A { @dec accessor x = 1; } return new A().x; }',
+      /a local accessor initializer needs one parameter and cannot use this/u],
+    ['function dec(v: unknown) {}\nexport function f(): number { class A { @dec static accessor x = 1; } return A.x; }',
+      /cannot be a static accessor/u],
     ['function d(m: () => number) { return function (): number { return m.call(null); }; }\nexport function f(): number { class A { @d m(): number { return 1; } } return new A().m(); }',
       /call a decorated local method with this as receiver/u],
     ['function d(m: (x?: number) => number) { return function (this: unknown, ...args: [number?]): number { return m.apply(this, args); }; }\nexport function f(): number { class A { @d m(x?: number): number { return x ?? 1; } } return new A().m(); }',

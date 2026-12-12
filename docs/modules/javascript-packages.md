@@ -191,6 +191,8 @@ A class whose instances are indexed with numbers (`this[this.length++] = node`, 
 
 ### Function values and specialization
 
+A function can return a value on one path and the result of a method with no return value on another. For example, `return this.push(chunk)` still runs `push` and returns `undefined` if the method falls through.
+
 A function value has the function type of its parameter and result slots; functions flowing into one slot share them, and calls through parameters, locals, record fields, `f.call(thisArg, ...)` and expressions such as `(f || g)(x)` reach them (a non-arrow function using `this` is not a value).
 
 A call such as `options.decode(bytes)` can select a function, `undefined` or `null`.

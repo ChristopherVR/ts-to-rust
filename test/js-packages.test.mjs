@@ -3982,6 +3982,25 @@ test('optional compound arithmetic reads the target before the right operand and
   ['--compile-package', 'arithmetic']);
 });
 
+test('a package method can return a value or the result of a void method', async t => {
+  await matchesNode(t, [{ worker: {
+    'package.json': JSON.stringify({ name: 'worker', main: 'index.js', types: 'index.d.ts' }),
+    'index.d.ts': 'export function run(): string;',
+    'index.js': `
+      function Worker() { this.n = 0; }
+      Worker.prototype.push = function() { this.n++; };
+      Worker.prototype.step = function(done) {
+        if (done) return true;
+        return this.push();
+      };
+      exports.run = function() {
+        var w = new Worker();
+        return String(w.step(false)) + ":" + w.n + ":" + String(w.step(true));
+      };`,
+  } }], "import { run } from 'worker'; export function main(): string { return run(); }",
+  ['--compile-package', 'worker']);
+});
+
 test('mixed array lookup keys use canonical numeric strings and evaluate once', async t => {
   await matchesNode(t, [{ tables: {
     'package.json': JSON.stringify({ name: 'tables', main: 'index.js', types: 'index.d.ts' }),

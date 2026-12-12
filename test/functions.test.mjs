@@ -13,6 +13,62 @@ const require = createRequire(import.meta.url);
 const TSCONFIG = JSON.stringify({ compilerOptions: { strict: true, noUncheckedIndexedAccess: true,
   exactOptionalPropertyTypes: true, target: 'ES2022', module: 'ESNext', moduleResolution: 'Bundler' }, include: ['*.ts'] });
 
+test('typeof evaluates calls once even when their tag is statically known or nullish', async t => {
+  await compareStrings(t, `
+    class Source {
+      calls: number = 0;
+      read(): number | null | undefined {
+        this.calls++;
+        if (this.calls === 1) return null;
+        if (this.calls === 2) return undefined;
+        return this.calls;
+      }
+      next(): number { return ++this.calls; }
+    }
+    export function tags(): string {
+      const s = new Source();
+      return [typeof s.read(), typeof s.read(), typeof s.read(), typeof s.next(),
+        String(typeof s.read() === "string"), String(s.calls)].join(",");
+    }
+  `, ['tags']);
+});
+
+test('void expressions run their operand once before returning undefined', async t => {
+  await compareStrings(t, `
+    class Counter {
+      n: number = 0;
+      step(): number { this.n++; return this.n; }
+      bump(): void { this.n++; }
+      fail(): number { this.n++; throw new Error("oops"); }
+      maybe(ok: boolean): number | undefined {
+        if (ok) return this.step();
+        return void this.bump();
+      }
+      stop(): void { return void this.step(); }
+    }
+    function pick(n: number = 7): number { return n; }
+    export function values(): string {
+      const c = new Counter();
+      const a = pick(void c.step());
+      const b = String(void c.step());
+      const d = c.maybe(false);
+      c.stop();
+      void 0;
+      void c.n;
+      void (c.step() + c.step());
+      void c.n++;
+      void undefined;
+      const tag = typeof void c.step();
+      if (tag !== "undefined" || typeof void c.step() !== "undefined") return "bad tag";
+      if (!Object.is(void c.step(), undefined)) return "not undefined";
+      if (typeof c.step() !== "number") return "bad number";
+      if (void c.step() !== undefined) return "unexpected";
+      try { return String(void c.fail()); }
+      catch { return [String(a), b, String(d), String(c.n)].join(","); }
+    }
+  `, ['values']);
+});
+
 test('void literals pass undefined to defaults and compare as undefined', async t => {
   await compareStrings(t, `
     function pick(n: number = 7): number { return n; }

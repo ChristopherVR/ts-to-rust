@@ -2345,6 +2345,7 @@ export function inferTypes(model, { seeds, imported, recordClasses = new Map(), 
   const emptyFallbacks = new Map();
   // Statements walked in some copy: a dead statement never walked is dead in every copy.
   const walkedStatements = new Set();
+  const voidReturns = new Set();
   const deadStatements = new Set();
   function markDead(statement, suffix) {
     deadCode.add(nodeId(statement) + suffix);
@@ -5007,6 +5008,10 @@ export function inferTypes(model, { seeds, imported, recordClasses = new Map(), 
       case K.ReturnStatement: {
         const value = statement.expression ? typeOf(statement.expression, context) : ['undefined'];
         if (statement.expression) flowsFrom(statement.expression, value, statement);
+        if (statement.expression && ts.isCallExpression(strip(statement.expression)) && value.length
+            && value.every(fact => fact === 'undefined')) {
+          voidReturns.add(nodeId(statement) + sfx(statement, context));
+        }
         addResult(context.fn, sfx(context.fn, context), value);
         return;
       }
@@ -5238,6 +5243,7 @@ export function inferTypes(model, { seeds, imported, recordClasses = new Map(), 
     emptyFallbacks.clear();
     emptyElements.clear();
     walkedStatements.clear();
+    voidReturns.clear();
     deadStatements.clear();
     walkedVariants.clear();
     sharing.mutated.length = 0;
@@ -6349,6 +6355,7 @@ export function inferTypes(model, { seeds, imported, recordClasses = new Map(), 
     // Whether the receiver of a property or element access may be `null` or `undefined` (in
     // some copy): JavaScript throws a TypeError there.
     mayBeEmpty: node => (receivers.get(node) ?? []).some(isEmpty),
+    isVoidReturn: (node, s = '') => voidReturns.has(nodeId(node) + s),
     isMixedIndexKey: (node, s = '') => mixedIndexKeys.has(nodeId(node) + s),
     isNanOperand: (node, s = '') => nanOperands.has(nodeId(node) + s),
     isAlwaysTaken: (node, s = '') => alwaysTaken.has(nodeId(node) + s),

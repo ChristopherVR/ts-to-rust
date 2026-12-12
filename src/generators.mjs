@@ -258,7 +258,9 @@ export function createGeneratorLowering(ctx) {
   // The iterator (or array) a `yield*` delegates to.
   function delegated(node, locals) {
     const { yields, returns, sent, async } = bodyType(node);
-    const input = stringIteratorInput(ctx.owned(ctx.expression(node.expression, locals), node.expression));
+    let input = stringIteratorInput(ctx.owned(ctx.expression(node.expression, locals), node.expression));
+    const source = async && ctx.asyncClassIterator(input, node.expression, true);
+    if (source) input = source.methods ? asyncAdapter(source.iterator, source.methods) : source.iterator;
     // In an async generator, an array or sync iterator goes through an async-from-sync
     // iterator, which awaits each value: of values or of promises of them.
     const awaited = type => async && promisedOf(type ?? '') || type;
@@ -782,10 +784,30 @@ export function createGeneratorLowering(ctx) {
     return { type, ir };
   }
 
-  // `array.values()`, `array.keys()`, `map.keys()`, `map.values()`, `set.values()` as iterator
-  // objects (outside for...of and spread, which read them directly): an iterator over a copy
-  // of the values, exact only while nothing can change the collection (JavaScript's iterators
-  // see changes made while they are alive). Undefined for other calls.
+  // Delegate directly through the same method table as an iterator literal. A
+  // wrapper generator would add extra awaits and change the order of queued jobs.
+  function asyncAdapter(iterator, methods) {
+    const { next, awaited, yields, node } = methods;
+    const returns = stepOf(awaited)?.returns ?? 'void';
+    const sent = next.args.length ? 'unit' : next.params[0] ?? 'unit';
+    const type = generatorType({ yields, returns, sent, async: true });
+    const name = `__tsr_delegate${adapters++}`;
+    const method = (fn, key, input) => {
+      if (!fn) return undefined;
+      if (promisedOf(fn.result) !== awaited) fail(node, `a delegated async iterator's ${key}() must return a promise of the same IteratorResult as next()`);
+      const forward = fn.params.length && !fn.args.length;
+      if (forward && fn.params[0] !== input) fail(node, `unsupported delegated async iterator ${key}() parameter`);
+      const params = forward ? [{ name: '__tsr_argument' }] : [];
+      const args = [{ kind: 'variable', name }, ...fn.args, ...params.map(param => ({ kind: 'variable', name: param.name }))];
+      const signature = forward ? `${fn.result};${input}` : fn.result;
+      const body = [{ kind: 'return', value: { kind: 'call', name: fn.name, args } }];
+      return { kind: 'func', type: `func<${signature}>`, value: { kind: 'closure', type: `fn<${signature}>`, params, body } };
+    };
+    const then = { kind: 'genmethods', type, next: method(next, 'next', sent),
+      return: method(methods.close, 'return', returns) ?? null, throw: method(methods.throw, 'throw', 'error') };
+    return { type, ir: { kind: 'bind', name, value: iterator.ir, then } };
+  }
+
   // An object literal with its own `next()` and optional `return()` and `throw()`, and a
   // `[Symbol.iterator]() { return this; }`, where an iterator of `type` is expected: each
   // request calls its method (owned function values, which share the locals they change).
@@ -865,6 +887,10 @@ export function createGeneratorLowering(ctx) {
     return { type, ir: { kind: 'genentries', input: input.ir, entry } };
   }
 
+  // `array.values()`, `array.keys()`, `map.keys()`, `map.values()`, `set.values()` as iterator
+  // objects (outside for...of and spread, which read them directly): an iterator over a copy
+  // of the values, exact only while nothing can change the collection (JavaScript's iterators
+  // see changes made while they are alive). Undefined for other calls.
   function collectionIterator(node, locals) {
     const callee = node.expression;
     if (!ts.isPropertyAccessExpression(callee) || callee.questionDotToken || node.questionDotToken || node.arguments.length
@@ -905,6 +931,9 @@ export function createGeneratorLowering(ctx) {
   // awaits what its `next()` returns (no async-from-sync wrapping: the value is not awaited
   // again); leaving early awaits `return()` (ignoring its failure when the body threw).
   function forAwaitMethods(source, methods, step, body) {
+    if (promisedOf(methods.next.result) && (!methods.close || methods.close.result === methods.next.result)) {
+      return forOf(asyncAdapter(source, methods), step, body);
+    }
     const id = loops++;
     const object = `__tsr_iter${id}`;
     const open = `__tsr_open${id}`;

@@ -257,7 +257,22 @@ This includes the final `{ done: true, value: promise }` from a sync iterator. A
 
 In an async generator, `yield* source()` evaluates to the fulfilled completion value of a sync generator. For example, `function* source(): Generator<number, Promise<number>>` can supply the result of `return yield* source()` in an `AsyncGenerator<number, number>`. An early `return(7)` carries 7 through the sync generator's `finally` unless cleanup overrides it. When the outer generator returns a value and the sync iterator returns a promise, use a direct sync generator call. A custom iterator could inspect the plain return argument even though its declared parameter expects a promise.
 
-An instance of a class with `[Symbol.asyncIterator]() { return this; }` and its own `next()` (an async method, or one returning a promise of an `IteratorResult`) and, optionally, `return()` (whose parameters must be optional: the loop calls them without arguments) is an async iterator written by hand: `for await` awaits what each `next()` call returns, and awaits `return()` when it leaves early.
+Both `for await` and async `yield*` call a class's `[Symbol.asyncIterator]()` once. It can be an async generator method, or a factory returning an async generator, a separate iterator instance or `this`. The returned object receives every request, so a factory can start a fresh cursor for each loop.
+
+For a hand-written class iterator, `for await` calls `next()` and, on early exit, `return()` without arguments. Make their parameters optional or give them defaults. Async `yield*` forwards sent values to `next()` and early completion values to `return()`. Each can take one optional or defaulted parameter. A class can also handle a delegated error with a parameterless `throw()`. All delegated methods must return promises of the same `IteratorResult` type.
+
+```ts
+class Sequence {
+  async *[Symbol.asyncIterator](): AsyncGenerator<number, string, number | undefined> {
+    const sent = yield 4;
+    return 'end' + String(sent);
+  }
+}
+
+async function* relay(): AsyncGenerator<number, string, number> {
+  return yield* new Sequence();
+}
+```
 
 An object literal in an `AsyncIterableIterator<T>` context can keep its state in captured locals. The loop calls `next()` on every step. If it leaves early, it awaits the optional `return()` method. Without that method the loop exits immediately.
 
@@ -294,7 +309,7 @@ Async arrows and promise callbacks run later, so they own copies of the locals t
 
 ## Not supported
 
-- Class-based async iterators outside `for await` and iterator literals with additional properties.
+- Passing a class instance as a general `AsyncIterable` value outside `for await` and async `yield*`, and iterator literals with additional properties. To inspect a delegated `throw(reason)` argument, use an iterator literal or an async generator method.
 - Recursive thenable definitions and ambient declarations with no implementation or interop binding. To combine several callable signatures in a class getter, return inline functions with a void result and one or two callbacks. Each callback takes one number, string, boolean or union of these and returns void. A previously stored function with a narrower signature cannot be widened automatically. For combinations that cannot be stored, such as a handler mixed with a `DataView` and an array, promise resolution and direct `typeof` checks still work when the check does not need to distinguish non-callable alternatives. Stateful literals cannot copy reassigned methods, use runtime-dependent field names or use a `then` arrow capturing lexical `this`. Stateful literals follow the capture restrictions for [local classes](classes.md). Class methods need supported callback signatures. Their rejection callback can take a string, number, boolean, bigint, symbol, compiled `Error` subclass instance or no argument.
 - Async function values outside supported callback positions.
 - Host APIs such as `fetch`, workers and streams. See the [host platform layer](host-apis.md).

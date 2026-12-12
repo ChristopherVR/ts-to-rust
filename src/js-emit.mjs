@@ -2289,6 +2289,12 @@ ${checks}  list[index] = ${convert ? 'Number(value)' : 'value'};
     const splitArguments = [];
     const mixedReceivers = new Set();
     (function visit(node) {
+      // JS can return a void call on one path and a value on another.
+      // Make the undefined result explicit without discarding the call.
+      if (ts.isReturnStatement(node) && types.isVoidReturn(node, env.s)) {
+        const pos = node.expression.getStart(source);
+        edits.push({ pos, end: pos, text: 'void ' });
+      }
       const operand = ts.isExpression(node) && types.recordOperand(node, env.s, classRef);
       if (operand) {
         const helper = recordOperandHelper(node, operand, typed);

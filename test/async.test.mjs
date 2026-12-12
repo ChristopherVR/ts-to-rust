@@ -3229,7 +3229,136 @@ export async function trace(): Promise<string> {
 `, ['trace']);
 });
 
+test('class async iterator factories delegate and close with their original receiver', async t => {
+  await compare(t, LOG + `
+class Sequence {
+  constructor(public log: Log) {}
+  async *[Symbol.asyncIterator](): AsyncGenerator<number, string, number | undefined> {
+    try {
+      this.log.put('start');
+      const sent = yield 4;
+      return 'end' + String(sent);
+    } finally { await 0; this.log.put('closed'); }
+  }
+}
+async function* delegate(log: Log): AsyncGenerator<number, string, number> {
+  return yield* new Sequence(log);
+}
+export async function trace(): Promise<string> {
+  const log = new Log();
+  const it = delegate(log);
+  const first = it.next();
+  const last = it.next(7);
+  log.put('queued');
+  log.put(String((await first).value));
+  log.put(String((await last).value));
+  for await (const x of new Sequence(log)) { log.put('loop' + x); break; }
+  return log.text;
+}
+`, ['trace']);
+});
+
+test('class async iterator methods observe queue order and awaited cleanup failures', async t => {
+  await compare(t, LOG + `
+class Cursor {
+  n = 0;
+  constructor(public log: Log, public fail: boolean) {}
+  async next(by = 1): Promise<IteratorResult<number, string>> {
+    this.n += by;
+    this.log.put('next' + this.n);
+    await 0;
+    return { value: this.n, done: false };
+  }
+  async return(label = 'break'): Promise<IteratorResult<number, string>> {
+    this.log.put(label + this.n);
+    await 0;
+    if (this.fail) throw new Error('cleanup failed');
+    this.log.put('closed');
+    return { value: 'done', done: true };
+  }
+}
+class Feed {
+  constructor(public log: Log, public fail: boolean) {}
+  [Symbol.asyncIterator](): Cursor {
+    this.log.put('open');
+    return new Cursor(this.log, this.fail);
+  }
+}
+async function* delegate(log: Log, fail: boolean): AsyncGenerator<number, string | undefined, number> {
+  try { return yield* new Feed(log, fail); }
+  finally { log.put('finally'); }
+}
+async function run(fail: boolean): Promise<string> {
+  const log = new Log();
+  const it = delegate(log, fail);
+  const first = it.next();
+  const second = it.next(3);
+  const last = it.return('stop');
+  log.put('queued');
+  await 0;
+  log.put('tick');
+  log.put(String((await first).value));
+  log.put(String((await second).value));
+  try { log.put(String((await last).value)); }
+  catch (e) { log.put((e as Error).message); }
+  for await (const x of new Feed(log, false)) { log.put('loop' + x); break; }
+  return log.text;
+}
+export async function success(): Promise<string> { return run(false); }
+export async function failure(): Promise<string> { return run(true); }
+`, ['success', 'failure']);
+});
+
+test('async yield* calls a class iterator factory once and forwards throw to the same instance', async t => {
+  await compare(t, LOG + `
+class Feed {
+  n = 0;
+  constructor(public log: Log, public fail: boolean) {}
+  [Symbol.asyncIterator]() {
+    this.log.put('factory');
+    if (this.fail) throw new Error('open failed');
+    return this;
+  }
+  async next(): Promise<IteratorResult<number>> {
+    this.n++;
+    this.log.put('next' + this.n);
+    return { done: false, value: this.n };
+  }
+  async throw(): Promise<IteratorResult<number>> {
+    this.log.put('throw' + this.n);
+    await 0;
+    return { done: true, value: undefined };
+  }
+}
+async function* delegate(feed: Feed): AsyncGenerator<number, void> {
+  try { yield* feed; }
+  finally { feed.log.put('finally'); }
+}
+export async function trace(): Promise<string> {
+  const log = new Log();
+  const feed = new Feed(log, false);
+  const it = delegate(feed);
+  await it.next();
+  const result = it.throw('stop');
+  log.put('sent');
+  await result;
+  log.put('count' + feed.n);
+  const failed = delegate(new Feed(log, true)).next();
+  log.put('requested');
+  try { await failed; } catch (e) { log.put((e as Error).message); }
+  return log.text;
+}
+`, ['trace']);
+});
+
 test('unsupported async forms fail closed', t => {
+  rejects(t, `class Feed {
+    [Symbol.asyncIterator]() { return this; }
+    async next(): Promise<IteratorResult<number>> { return { done: false, value: 1 }; }
+    async return(): Promise<IteratorResult<number, string>> { return { done: true, value: 'closed' }; }
+  }
+  export async function* items(): AsyncGenerator<number, void> { yield* new Feed(); }`,
+  /return\(\) must return a promise of the same IteratorResult as next\(\)/u);
   rejects(t, `export function feed(): AsyncIterableIterator<number> {
     return {
       async next(n = 1): Promise<IteratorResult<number>> { return { value: n, done: false }; },

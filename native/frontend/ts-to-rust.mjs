@@ -7837,6 +7837,7 @@ function inferTypes(model, { seeds, imported, recordClasses = /* @__PURE__ */ ne
   ]);
   const emptyFallbacks = /* @__PURE__ */ new Map();
   const walkedStatements = /* @__PURE__ */ new Set();
+  const voidReturns = /* @__PURE__ */ new Set();
   const deadStatements = /* @__PURE__ */ new Set();
   function markDead(statement, suffix) {
     deadCode.add(nodeId(statement) + suffix);
@@ -10088,6 +10089,9 @@ function inferTypes(model, { seeds, imported, recordClasses = /* @__PURE__ */ ne
       case K4.ReturnStatement: {
         const value = statement.expression ? typeOf(statement.expression, context) : ["undefined"];
         if (statement.expression) flowsFrom(statement.expression, value, statement);
+        if (statement.expression && typescript_default.isCallExpression(strip2(statement.expression)) && value.length && value.every((fact) => fact === "undefined")) {
+          voidReturns.add(nodeId(statement) + sfx(statement, context));
+        }
         addResult(context.fn, sfx(context.fn, context), value);
         return;
       }
@@ -10317,6 +10321,7 @@ function inferTypes(model, { seeds, imported, recordClasses = /* @__PURE__ */ ne
     emptyFallbacks.clear();
     emptyElements.clear();
     walkedStatements.clear();
+    voidReturns.clear();
     deadStatements.clear();
     walkedVariants.clear();
     sharing.mutated.length = 0;
@@ -11311,6 +11316,7 @@ function inferTypes(model, { seeds, imported, recordClasses = /* @__PURE__ */ ne
     // Whether the receiver of a property or element access may be `null` or `undefined` (in
     // some copy): JavaScript throws a TypeError there.
     mayBeEmpty: (node) => (receivers.get(node) ?? []).some(isEmpty),
+    isVoidReturn: (node, s = "") => voidReturns.has(nodeId(node) + s),
     isMixedIndexKey: (node, s = "") => mixedIndexKeys.has(nodeId(node) + s),
     isNanOperand: (node, s = "") => nanOperands.has(nodeId(node) + s),
     isAlwaysTaken: (node, s = "") => alwaysTaken.has(nodeId(node) + s),
@@ -13776,6 +13782,10 @@ ${checks}  list[index] = ${convert2 ? "Number(value)" : "value"};
     const splitArguments = [];
     const mixedReceivers = /* @__PURE__ */ new Set();
     (function visit(node) {
+      if (typescript_default.isReturnStatement(node) && types.isVoidReturn(node, env.s)) {
+        const pos = node.expression.getStart(source);
+        edits.push({ pos, end: pos, text: "void " });
+      }
       const operand = typescript_default.isExpression(node) && types.recordOperand(node, env.s, classRef);
       if (operand) {
         const helper = recordOperandHelper(node, operand, typed2);
@@ -17594,14 +17604,15 @@ function lowerLocalDecorators({ checker, files, edits, runtimeNodes, decoratorNo
       const factories = [];
       for (const field of [false, true]) for (const stat of [true, false]) {
         for (const member of node.members) {
-          if (typescript_default.isPropertyDeclaration(member) !== field || !!member.modifiers?.some((m) => m.kind === K8.StaticKeyword) !== stat) continue;
+          const accessor = member.modifiers?.some((m) => m.kind === K8.AccessorKeyword);
+          if ((typescript_default.isPropertyDeclaration(member) && !accessor) !== field || !!member.modifiers?.some((m) => m.kind === K8.StaticKeyword) !== stat) continue;
           const decorators = typescript_default.canHaveDecorators(member) && typescript_default.getDecorators(member);
-          if (!decorators?.length) continue;
-          const kind = field ? "field" : typescript_default.isMethodDeclaration(member) ? "method" : typescript_default.isGetAccessorDeclaration(member) ? "getter" : typescript_default.isSetAccessorDeclaration(member) ? "setter" : void 0;
-          if (!kind || !typescript_default.isIdentifier(member.name) || member.modifiers?.some((m) => m.kind === K8.AccessorKeyword)) {
-            fail3(member, "a decorated local member needs an ordinary field, method or getter/setter with an identifier name");
+          if (!decorators?.length && !accessor) continue;
+          const kind = accessor ? "accessor" : field ? "field" : typescript_default.isMethodDeclaration(member) ? "method" : typescript_default.isGetAccessorDeclaration(member) ? "getter" : typescript_default.isSetAccessorDeclaration(member) ? "setter" : void 0;
+          if (!kind || !typescript_default.isIdentifier(member.name) || stat && kind !== "field" && kind !== "method") {
+            fail3(member, "a decorated local member needs an identifier name and cannot be a static accessor");
           }
-          apply(member, decorators, { kind, name: member.name.text, static: stat, private: false });
+          apply(member, decorators ?? [], { kind, name: member.name.text, static: stat, private: false });
         }
       }
       apply(node, typescript_default.getDecorators(node) ?? [], { kind: "class", name });
@@ -17619,6 +17630,20 @@ function lowerLocalDecorators({ checker, files, edits, runtimeNodes, decoratorNo
       function apply(target, decorators, metadata) {
         const initializers = [];
         const wrappers = [];
+        const accessor = metadata.kind === "accessor";
+        const type = accessor && (target.type?.getText() ?? checker.typeToString(checker.getTypeAtLocation(target.name)));
+        const storage = accessor && "#" + fresh("__tsr_storage_" + metadata.name);
+        const methods = [];
+        const current = {};
+        if (accessor) {
+          if (!target.initializer) fail3(target, "a local accessor field needs an initial value");
+          current.get = fresh("__tsr_get");
+          current.set = fresh("__tsr_set");
+          methods.push(
+            `${current.get}(): ${type} { return this.${storage}; }`,
+            `${current.set}(v: ${type}): void { this.${storage} = v; }`
+          );
+        }
         for (const decorator of [...decorators].reverse()) {
           const factory = typescript_default.isCallExpression(decorator.expression) && decorator.expression;
           const ref = factory ? factory.expression : decorator.expression;
@@ -17676,7 +17701,7 @@ function lowerLocalDecorators({ checker, files, edits, runtimeNodes, decoratorNo
               }
             });
           };
-          const helper = (params, type, body) => {
+          const helper = (params, type2, body) => {
             const name2 = fresh("__tsr_local_decorator");
             const remote = fn.parent !== file;
             if (remote) {
@@ -17693,7 +17718,7 @@ import { ${name2} } from ${imported.parent.parent.parent.moduleSpecifier.getText
               start: fn.parent.end,
               end: fn.parent.end,
               text: `
-${remote ? "export " : ""}function ${name2}(${signature2.join(", ")}): ${type} { ${body} }
+${remote ? "export " : ""}function ${name2}(${signature2.join(", ")}): ${type2} { ${body} }
 `
             });
             const args = [...captures.values()].map((c) => c.variable);
@@ -17720,7 +17745,52 @@ ${remote ? "export " : ""}function ${name2}(${signature2.join(", ")}): ${type} {
               const body = render(init.body);
               after.push(helper("", "void", typescript_default.isBlock(init.body) ? body.slice(1, -1) : body + ";"));
             } else if (typescript_default.isExpressionStatement(statement)) effects.push(render(statement));
-            else if ((typescript_default.isReturnStatement(statement) || statement === action.body) && statement === statements.at(-1) && metadata.kind === "method") {
+            else if ((typescript_default.isReturnStatement(statement) || statement === action.body) && statement === statements.at(-1) && accessor) {
+              let result = statement === action.body ? statement : statement.expression;
+              while (result && typescript_default.isParenthesizedExpression(result)) result = result.expression;
+              if (!result || !typescript_default.isObjectLiteralExpression(result)) fail3(statement, "a local accessor decorator must return a literal object");
+              const previous = { ...current };
+              const seen = /* @__PURE__ */ new Set();
+              for (const prop of result.properties) {
+                const slot = prop.name && typescript_default.isIdentifier(prop.name) && prop.name.text;
+                const replacement = typescript_default.isMethodDeclaration(prop) ? prop : typescript_default.isPropertyAssignment(prop) && prop.initializer;
+                if (!["get", "set", "init"].includes(slot) || seen.has(slot) || !replacement || !(typescript_default.isMethodDeclaration(replacement) || typescript_default.isFunctionExpression(replacement) || typescript_default.isArrowFunction(replacement))) {
+                  fail3(prop, "a local accessor replacement needs get, set or init functions");
+                }
+                seen.add(slot);
+                if (slot === "init") {
+                  const params = replacement.parameters.filter((p) => !(typescript_default.isIdentifier(p.name) && p.name.text === "this"));
+                  const param = params[0];
+                  if (params.length !== 1 || !typescript_default.isIdentifier(param.name) || param.initializer || param.dotDotDotToken || replacement.modifiers?.length || replacement.asteriskToken || usesThis2(replacement)) {
+                    fail3(prop, "a local accessor initializer needs one parameter and cannot use this");
+                  }
+                  const body = render(replacement.body);
+                  initializers.push(helper(
+                    `${param.name.text}: ${type}`,
+                    type,
+                    typescript_default.isBlock(replacement.body) ? body.slice(1, -1) : `return ${body};`
+                  ));
+                } else {
+                  const text = localMethodReplacement({
+                    target,
+                    replacement,
+                    previous,
+                    value,
+                    context,
+                    captures,
+                    render,
+                    checker,
+                    importer,
+                    files,
+                    fresh,
+                    fail: fail3,
+                    auto: { slot, type }
+                  });
+                  current[slot] = fresh("__tsr_" + slot);
+                  methods.push(text(current[slot]));
+                }
+              }
+            } else if ((typescript_default.isReturnStatement(statement) || statement === action.body) && statement === statements.at(-1) && ["method", "getter", "setter"].includes(metadata.kind)) {
               const replacement = statement === action.body ? statement : statement.expression;
               const previous = fresh("__tsr_original_" + metadata.name);
               const text = localMethodReplacement({
@@ -17756,10 +17826,26 @@ ${remote ? "export " : ""}function ${name2}(${signature2.join(", ")}): ${type} {
           edits.get(file).push(blank(file.text, decorator.getStart(file), decorator.end));
           changed = true;
         }
+        if (accessor) {
+          const modifiers = target.modifiers.filter((m) => !typescript_default.isDecorator(m));
+          const prefix = modifiers.filter((m) => m.kind !== K8.AccessorKeyword).map((m) => m.getText() + " ").join("");
+          edits.get(file).push({ start: modifiers[0].getStart(file), end: target.name.end, text: storage });
+          methods.push(
+            `${prefix}get ${metadata.name}(): ${type} { return this.${current.get}(); }`,
+            `${prefix}set ${metadata.name}(v: ${type}) { this.${current.set}(v); }`
+          );
+          edits.get(file).push({ start: target.end, end: target.end, text: "\n" + methods.join("\n") + "\n" });
+          changed = true;
+        }
         if (wrappers.length) {
           const override = target.modifiers?.find((m) => m.kind === K8.OverrideKeyword);
           if (override) edits.get(file).push(blank(file.text, override.getStart(file), override.end));
-          edits.get(file).push({ start: target.name.getStart(file), end: target.name.end, text: wrappers[0].previous });
+          const keyword = metadata.kind === "method" ? target.name : target.getChildren(file).find((token) => token.kind === (metadata.kind === "getter" ? K8.GetKeyword : K8.SetKeyword));
+          edits.get(file).push({ start: keyword.getStart(file), end: target.name.end, text: wrappers[0].previous });
+          if (metadata.kind === "setter") {
+            const at = target.body.getStart(file);
+            edits.get(file).push({ start: at, end: at, text: ": void " });
+          }
           const text = wrappers.map(({ text: text2 }, i) => text2(wrappers[i + 1]?.previous)).join("\n");
           edits.get(file).push({ start: target.end, end: target.end, text: "\n" + text + "\n" });
         }
@@ -17767,7 +17853,7 @@ ${remote ? "export " : ""}function ${name2}(${signature2.join(", ")}): ${type} {
           const start = target.initializer.getStart(file);
           const end = target.initializer.end;
           edits.get(file).push({ start, end: start, text: initializers.join("") });
-          edits.get(file).push({ start: end, end, text: ")".repeat(initializers.length) });
+          edits.get(file).push({ start: end, end, text: ")".repeat(initializers.length), order: -1 });
         }
       }
     };
@@ -17791,26 +17877,30 @@ function localMethodReplacement({
   importer,
   files,
   fresh,
-  fail: fail3
+  fail: fail3,
+  auto
 }) {
-  if (!replacement || !(typescript_default.isFunctionExpression(replacement) || typescript_default.isArrowFunction(replacement)) || replacement.name || replacement.asteriskToken || replacement.modifiers?.length || replacement.typeParameters || typescript_default.isArrowFunction(replacement) && usesThis2(replacement)) {
+  if (!replacement || !(typescript_default.isFunctionExpression(replacement) || typescript_default.isArrowFunction(replacement) || typescript_default.isMethodDeclaration(replacement)) || replacement.name && !typescript_default.isMethodDeclaration(replacement) || replacement.asteriskToken || replacement.modifiers?.length || replacement.typeParameters || typescript_default.isArrowFunction(replacement) && usesThis2(replacement)) {
     fail3(target, "a local method decorator must return an anonymous function or an arrow without this");
   }
-  if (!target.body || target.asteriskToken || target.typeParameters || target.modifiers?.some((m) => m.kind === K8.AsyncKeyword) || target.parameters.some((p) => !typescript_default.isIdentifier(p.name) || p.name.text === "this" || p.initializer || p.questionToken || p.dotDotDotToken)) {
+  if (!auto && (!target.body || target.asteriskToken || target.typeParameters || target.modifiers?.some((m) => m.kind === K8.AsyncKeyword) || target.parameters.some((p) => !typescript_default.isIdentifier(p.name) || p.name.text === "this" || p.initializer || p.questionToken || p.dotDotDotToken))) {
     fail3(target, "a replaced local method needs fixed, required parameters and a synchronous body");
   }
   const file = target.getSourceFile();
   const own = replacement.parameters.filter((p) => !(typescript_default.isIdentifier(p.name) && p.name.text === "this"));
   const rest = own.length === 1 && own[0].dotDotDotToken && checker.getSymbolAtLocation(own[0].name);
-  if (!rest && own.length > target.parameters.length || own.some((p) => !typescript_default.isIdentifier(p.name) || p.initializer || p.questionToken || p.dotDotDotToken && !rest)) {
+  const types = auto ? auto.slot === "get" ? [] : [auto.type] : target.parameters.map((p) => p.type?.getText() ?? checker.typeToString(checker.getTypeAtLocation(p)));
+  if (!rest && own.length > types.length || own.some((p) => !typescript_default.isIdentifier(p.name) || p.initializer || p.questionToken || p.dotDotDotToken && !rest)) {
     fail3(replacement, "a local method replacement needs plain parameters or a single rest parameter");
   }
-  const slots = target.parameters.map(() => fresh("__tsr_arg"));
-  const signature2 = target.parameters.map((p, i) => `${slots[i]}: ${p.type?.getText() ?? checker.typeToString(checker.getTypeAtLocation(p))}`);
+  const slots = types.map(() => fresh("__tsr_arg"));
+  const signature2 = types.map((type, i) => `${slots[i]}: ${type}`);
   const prefix = rest ? "" : own.map((p, i) => `let ${p.name.text} = ${slots[i]};`).join("\n");
   const isRest = (n) => rest && typescript_default.isIdentifier(n) && checker.getSymbolAtLocation(n) === rest;
   function transform(child) {
-    if (typescript_default.isCallExpression(child) && value && typescript_default.isPropertyAccessExpression(child.expression) && typescript_default.isIdentifier(child.expression.expression) && checker.getSymbolAtLocation(child.expression.expression) === value && ["call", "apply"].includes(child.expression.name.text)) {
+    const callee = typescript_default.isCallExpression(child) && typescript_default.isPropertyAccessExpression(child.expression) && ["call", "apply"].includes(child.expression.name.text) && child.expression.expression;
+    const ref = callee && (auto ? typescript_default.isPropertyAccessExpression(callee) && ["get", "set"].includes(callee.name.text) && callee.expression : callee);
+    if (ref && value && typescript_default.isIdentifier(ref) && checker.getSymbolAtLocation(ref) === value) {
       const [receiver, ...args] = child.arguments;
       if (receiver?.kind !== K8.ThisKeyword) fail3(child, "call a decorated local method with this as receiver");
       let forwarded;
@@ -17820,7 +17910,7 @@ function localMethodReplacement({
       } else {
         forwarded = args.flatMap((arg) => typescript_default.isSpreadElement(arg) && isRest(arg.expression) ? slots : [render(arg, transform)]);
       }
-      return `this.${previous}(${forwarded.join(", ")})`;
+      return `this.${auto ? previous[callee.name.text] : previous}(${forwarded.join(", ")})`;
     }
     if (rest && (typescript_default.isPropertyAccessExpression(child) || typescript_default.isElementAccessExpression(child)) && isRest(child.expression) && !typescript_default.isAssignmentTarget(child)) {
       if (typescript_default.isPropertyAccessExpression(child) && child.name.text === "length") return String(slots.length);
@@ -17846,9 +17936,14 @@ function localMethodReplacement({
   const body = render(replacement.body, transform);
   const code = typescript_default.isBlock(replacement.body) ? body.slice(1, -1) : `return ${body};`;
   return (next) => {
+    if (auto) return `${next}(${signature2.join(", ")}): ${auto.slot === "get" ? auto.type : "void"} { ${prefix}
+${code}
+}`;
     const modifiers = (target.modifiers ?? []).filter((m) => !typescript_default.isDecorator(m) && !(next && m.kind === K8.OverrideKeyword)).map((m) => m.getText() + " ").join("");
-    const type = target.type ? ": " + target.type.getText() : "";
-    return `${modifiers}${next ?? target.name.text}(${signature2.join(", ")})${type} { ${prefix}
+    const setter = typescript_default.isSetAccessorDeclaration(target);
+    const keyword = next ? "" : setter ? "set " : typescript_default.isGetAccessorDeclaration(target) ? "get " : "";
+    const type = setter ? next ? ": void" : "" : target.type ? ": " + target.type.getText() : "";
+    return `${modifiers}${keyword}${next ?? target.name.text}(${signature2.join(", ")})${type} { ${prefix}
 ${code}
 }`;
   };
@@ -21371,11 +21466,8 @@ function createPromiseLowering(ctx) {
   }
   function statement(node, locals) {
     if (typescript_default.isVoidExpression(node)) {
-      const value = expression(ctx.stripParens(node.expression), locals) ?? ctx.expression(node.expression, locals);
-      if (!promisedOf(value.type) && value.ir.kind !== "call" && value.ir.kind !== "invoke") {
-        fail3(node, "`void` is supported for promises and calls only");
-      }
-      return [{ kind: "expr", value: value.ir }];
+      const value = expression(ctx.stripParens(node.expression), locals) ?? ctx.expression(node, locals);
+      return value.ir ? [{ kind: "expr", value: value.ir }] : [];
     }
     if (isGlobalCall(node, "queueMicrotask") || isGlobalCall(node, "setTimeout") || isGlobalCall(node, "setInterval") || isGlobalCall(node, "setImmediate") || typescript_default.isCallExpression(node) && isNextTick(node.expression)) {
       return [{ kind: "expr", value: scheduling(node, locals) }];
@@ -21611,7 +21703,9 @@ function createGeneratorLowering(ctx) {
   }
   function delegated(node, locals) {
     const { yields, returns, sent, async } = bodyType(node);
-    const input = stringIteratorInput(ctx.owned(ctx.expression(node.expression, locals), node.expression));
+    let input = stringIteratorInput(ctx.owned(ctx.expression(node.expression, locals), node.expression));
+    const source = async && ctx.asyncClassIterator(input, node.expression, true);
+    if (source) input = source.methods ? asyncAdapter(source.iterator, source.methods) : source.iterator;
     const awaited = (type) => async && promisedOf(type ?? "") || type;
     if (awaited(ctx.elementOf(input.type)) === yields) {
       if (async) checkCopied(node.expression, "yield* over an array");
@@ -21621,8 +21715,8 @@ function createGeneratorLowering(ctx) {
     if (async && inner && !inner.async) {
       const completion = asyncCompletion(inner);
       if (returns !== "void" && completion) {
-        const source = ctx.stripParens(node.expression);
-        if (!typescript_default.isCallExpression(source) || !isGenerator(checker.getResolvedSignature(source)?.declaration)) {
+        const source2 = ctx.stripParens(node.expression);
+        if (!typescript_default.isCallExpression(source2) || !isGenerator(checker.getResolvedSignature(source2)?.declaration)) {
           fail3(node.expression, "yield* with a typed return and a promised completion needs a direct sync generator call");
         }
       }
@@ -22051,6 +22145,32 @@ function createGeneratorLowering(ctx) {
     }
     return { type, ir };
   }
+  function asyncAdapter(iterator, methods) {
+    const { next, awaited, yields, node } = methods;
+    const returns = stepOf(awaited)?.returns ?? "void";
+    const sent = next.args.length ? "unit" : next.params[0] ?? "unit";
+    const type = generatorType({ yields, returns, sent, async: true });
+    const name = `__tsr_delegate${adapters++}`;
+    const method = (fn, key, input) => {
+      if (!fn) return void 0;
+      if (promisedOf(fn.result) !== awaited) fail3(node, `a delegated async iterator's ${key}() must return a promise of the same IteratorResult as next()`);
+      const forward = fn.params.length && !fn.args.length;
+      if (forward && fn.params[0] !== input) fail3(node, `unsupported delegated async iterator ${key}() parameter`);
+      const params = forward ? [{ name: "__tsr_argument" }] : [];
+      const args = [{ kind: "variable", name }, ...fn.args, ...params.map((param) => ({ kind: "variable", name: param.name }))];
+      const signature2 = forward ? `${fn.result};${input}` : fn.result;
+      const body2 = [{ kind: "return", value: { kind: "call", name: fn.name, args } }];
+      return { kind: "func", type: `func<${signature2}>`, value: { kind: "closure", type: `fn<${signature2}>`, params, body: body2 } };
+    };
+    const then = {
+      kind: "genmethods",
+      type,
+      next: method(next, "next", sent),
+      return: method(methods.close, "return", returns) ?? null,
+      throw: method(methods.throw, "throw", "error")
+    };
+    return { type, ir: { kind: "bind", name, value: iterator.ir, then } };
+  }
   function objectIterator(node, locals, type) {
     const parts = generatorParts(type);
     const key = parts.async ? "asyncIterator" : "iterator";
@@ -22145,6 +22265,9 @@ function createGeneratorLowering(ctx) {
     return input;
   }
   function forAwaitMethods(source, methods, step, body2) {
+    if (promisedOf(methods.next.result) && (!methods.close || methods.close.result === methods.next.result)) {
+      return forOf(asyncAdapter(source, methods), step, body2);
+    }
     const id = loops++;
     const object = `__tsr_iter${id}`;
     const open = `__tsr_open${id}`;
@@ -24629,6 +24752,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
   });
   const generators = createGeneratorLowering({
     unionAt,
+    asyncClassIterator,
     awaitOperand: promises.awaitOperand,
     immediateCall(fn, call, locals) {
       const closure2 = closureExpression(fn, locals, void 0, false, { immediateGenerator: true });
@@ -24813,6 +24937,8 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
   };
   const sharedRecords = /* @__PURE__ */ new Map();
   const unionRecordNames = /* @__PURE__ */ new Set();
+  const receiverHooks = /* @__PURE__ */ new WeakMap();
+  const receiverClosures = /* @__PURE__ */ new WeakSet();
   const sharedCollections = /* @__PURE__ */ new Map();
   for (const kind of sharedKinds) {
     const name = "Shared" + { array: "Array", dict: "Dict", map: "Map", set: "Set", typed: "Typed" }[/^[a-z]+/u.exec(kind)[0]] + (sharedCollections.size + 1);
@@ -25651,6 +25777,10 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     const info = classOfType(type);
     return info?.root ? info : void 0;
   }
+  function constantAfter(constant, ...effects) {
+    const name = "__tsr_constant" + chainCount++;
+    return { kind: "bind", name, value: constant, effects, then: { kind: "variable", name } };
+  }
   function coerce(value, target, node) {
     if (value.type === target) return value.ir;
     if ((definedOf(target) ?? target) === "weakkey" && (value.type === "symbol" || value.type === "weakkey" || objectOf(value.type) || sharedRecordOf(value.type)) && !definedOf(value.type)) {
@@ -25799,6 +25929,9 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     if (target === "unit" && value.type === "undefined" && !value.null) return UNIT;
     if (target === "unit" && definedOf(value.type) === "unit" && ["variable", "field", "get"].includes(value.ir?.kind)) return UNIT;
     if (target === "nullunit" && value.type === "undefined" && value.null) return UNIT;
+    if (value.type === "unit" && value.ir && value.ir !== UNIT && definedOf(target)) {
+      return constantAfter({ kind: "undefined", type: target, annotated: true }, value.ir);
+    }
     if (value.type === "unit") value = { type: "undefined", ir: null };
     if (value.type === "nullunit") value = { type: "undefined", ir: null, null: true };
     if (nullishOf(target)) return toNullish(value, target, node);
@@ -27614,6 +27747,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
         const input = expression(node.expression, locals);
         const field = recordFields(input.type)?.find((candidate) => candidate.name === key);
         if (!field) fail2(node, "unknown symbol property");
+        if (receiverHooks.has(field)) fail2(node, "a symbol hook using this must be called on its record");
         return narrowRead({ type: field.type, ir: recordRead(field, input.ir) }, node);
       }
     }
@@ -27789,10 +27923,13 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       const union2 = unionAt(value.type);
       if (union2) return { type: "text", ir: unionTypeof(value, union2, node.expression, word) };
       if (nullishOf(value.type)) {
-        const test = { kind: "isundefined", value: value.ir, negate: false };
-        const isNull = { kind: "nullish", op: "isnull", value: value.ir };
-        const defined = word(kindOf(nullishOf(value.type)));
-        return { type: "text", ir: { kind: "conditional", test, yes: word("undefined"), no: kindOf(nullishOf(value.type)) === "object" ? defined : { kind: "conditional", test: isNull, yes: word("object"), no: defined } } };
+        const name = "__tsr_typeof" + chainCount++;
+        const subject = { kind: "variable", name };
+        const test = { kind: "isundefined", value: subject, negate: false };
+        const isNull = { kind: "nullish", op: "isnull", value: subject };
+        const kind = kindOf(nullishOf(value.type));
+        const then = { kind: "conditional", test, yes: word("undefined"), no: kind === "object" ? word(kind) : { kind: "conditional", test: isNull, yes: word("object"), no: word(kind) } };
+        return { type: "text", ir: { kind: "bind", name, value: value.ir, then } };
       }
       if (definedOf(value.type)) {
         const declared = checker.getTypeAtLocation(node.expression);
@@ -27805,8 +27942,8 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
         } };
       }
       if (value.type === "undefined") return { type: "text", ir: word(value.null ? "object" : "undefined") };
-      if (!isPure(node.expression)) fail2(node, "typeof of an expression with side effects is unsupported");
-      return { type: "text", ir: word(kindOf(value.type)) };
+      const result = word(value.type === "void" ? "undefined" : kindOf(value.type));
+      return { type: "text", ir: value.ir && !isPure(node.expression) ? constantAfter(result, value.ir) : result };
     }
     if (typescript_default.isNonNullExpression(node)) {
       const value = expression(node.expression, locals);
@@ -27832,6 +27969,11 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       return value;
     }
     if (isUndefined(node)) return { type: "undefined", ir: null, null: stripParens3(node).kind === K16.NullKeyword };
+    if (typescript_default.isVoidExpression(node)) {
+      const operand = expression(node.expression, locals);
+      if (!operand.ir) return { type: "undefined", ir: null };
+      return { type: "unit", ir: constantAfter(UNIT, operand.ir) };
+    }
     if (typescript_default.isCallExpression(node) && node.arguments.length === 1 && node.arguments[0].kind === K16.NullKeyword && typescript_default.isPropertyAccessExpression(node.expression) && node.expression.name.text === "create" && typescript_default.isIdentifier(node.expression.expression) && node.expression.expression.text === "Object" && builtin(node.expression.expression)) {
       const contextual = checker.getContextualType(node);
       const type = contextual && unshared(definedOf(valueType(contextual)) || valueType(contextual));
@@ -27914,7 +28056,16 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
           if (property2.asteriskToken || property2.modifiers?.length || property2.questionToken) {
             fail2(property2, "object literal methods must be plain (not async, generator or optional)");
           }
+          const field = fieldOf(plainName(property2));
+          if (receiverHooks.has(field)) return { value: receiverClosure(property2, field, type, locals), pure: true };
           return { value: owned(closureExpression(property2, locals), property2), pure: true };
+        }
+        if (typescript_default.isPropertyAssignment(property2) && typescript_default.isComputedPropertyName(property2.name)) {
+          const field = fieldOf(plainName(property2));
+          const fn = stripParens3(property2.initializer);
+          if (receiverHooks.has(field) && isFunctionValue2(fn)) {
+            return { value: receiverClosure(fn, field, type, locals), pure: true };
+          }
         }
         if (typescript_default.isShorthandPropertyAssignment(property2)) {
           const symbol2 = checker.getShorthandAssignmentValueSymbol(property2);
@@ -28390,10 +28541,11 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
         const ir2 = loose(node) ? { kind: "nullish", op: "isempty", value: value.ir } : stripParens3(empty).kind === K16.NullKeyword ? { kind: "nullish", op: "isnull", value: value.ir } : { kind: "isundefined", value: value.ir, negate: false };
         return { type: "bool", ir: negated ? { kind: "unary", op: "!", value: ir2 } : ir2 };
       }
-      if (["unit", "nullunit", "undefined"].includes(value.type) && isPure(operand)) {
+      if (["unit", "nullunit", "undefined"].includes(value.type)) {
         const isNull = value.type === "nullunit" || value.type === "undefined" && Boolean(value.null);
         const equal = loose(node) || isNull === (stripParens3(empty).kind === K16.NullKeyword);
-        return { type: "bool", ir: equal !== negated ? TRUE : FALSE };
+        const result = equal !== negated ? TRUE : FALSE;
+        return { type: "bool", ir: !value.ir || isPure(operand) ? result : constantAfter(result, value.ir) };
       }
       if (!definedOf(value.type) && value.type !== "undefined" && isPure(operand)) {
         return { type: "bool", ir: negated ? TRUE : FALSE };
@@ -30740,7 +30892,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     }
     const fnNode = closureNodes.get(value.ir);
     const captures = fnNode && closureInfo.get(fnNode);
-    if (fnNode) {
+    if (fnNode && !receiverClosures.has(value.ir)) {
       const lexicalThis = typescript_default.isArrowFunction(fnNode) && currentThis && !ctorState;
       (function scan(child) {
         if (child.kind === K16.SuperKeyword || child.kind === K16.ThisKeyword && !lexicalThis) {
@@ -31591,11 +31743,9 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       const primitive = (value) => ["f64", "text", "bool", "symbol", "bigint", "undefined", "unit", "nullunit"].includes(value.type);
       const kind = (value) => value.type === "undefined" ? value.null ? "nullunit" : "unit" : value.type;
       if (values.every(primitive) && (left.type !== right.type || ["undefined", "unit", "nullunit"].includes(left.type))) {
-        let ir2 = kind(left) === kind(right) ? TRUE : FALSE;
-        for (const value of [right, left]) {
-          if (value.ir) ir2 = { kind: "bind", name: "__tsr_same" + chainCount++, value: value.ir, then: ir2 };
-        }
-        return { type: "bool", ir: ir2 };
+        const result = kind(left) === kind(right) ? TRUE : FALSE;
+        const effects = values.map((value) => value.ir).filter(Boolean);
+        return { type: "bool", ir: effects.length ? constantAfter(result, ...effects) : result };
       }
       if (left.type !== right.type) fail2(node, "Object.is requires compatible types");
       if (left.type === "f64") return { type: "bool", ir: { kind: "samevalue", left: left.ir, right: right.ir } };
@@ -33085,24 +33235,73 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
         base = base.kind === "field" ? base.input : base.value;
       }
       if (!base || ["literal", "variable", "undefined"].includes(base.kind)) return literal;
-      const name = "__tsr_empty" + chainCount++;
-      return { kind: "bind", name, value: literal, effects: [value.ir], then: { kind: "variable", name } };
+      return constantAfter(literal, value.ir);
     }
     const hint = typescript_default.isBinaryExpression(node.parent) && [K16.PlusToken, K16.PlusEqualsToken].includes(node.parent.operatorToken.kind) ? "default" : "string";
     const primitive = objectPrimitive(value, node, hint);
     if (primitive) return toText(primitive, node);
     fail2(node, "only strings, numbers and booleans convert to strings here");
   }
+  function registerReceiverHook(property2) {
+    if (!typescript_default.isObjectLiteralExpression(property2.parent) || !typescript_default.isComputedPropertyName(property2.name)) return;
+    const key = property2.name.expression;
+    if (!wellKnownSymbol(key) || !["toPrimitive", "hasInstance"].includes(key.name.text)) return;
+    function usesThis3(node) {
+      if (node.kind === K16.ThisKeyword) return true;
+      if (typescript_default.isFunctionLike(node) && !typescript_default.isArrowFunction(node) || typescript_default.isClassLike(node)) return false;
+      return typescript_default.forEachChild(node, usesThis3);
+    }
+    const method = typescript_default.isMethodDeclaration(property2) ? property2 : stripParens3(property2.initializer);
+    if (!(typescript_default.isMethodDeclaration(method) || typescript_default.isFunctionExpression(method)) || !method.body || !usesThis3(method.body)) return;
+    const literal = property2.parent;
+    const context = checker.getContextualType(literal);
+    let type = context && safeValueType(checker.getNonNullableType(context));
+    if (!recordOf(type)) type = safeValueType(checker.getTypeAtLocation(literal));
+    const field = recordFields(type)?.find((field2) => field2.name === symbolField(key));
+    if (!field || receiverHooks.has(field)) return;
+    const fn = funcOf(field.type);
+    if (!fn) fail2(method, "a symbol hook using this needs a required method");
+    receiverHooks.set(field, field.type);
+    field.type = "func<" + [fn.result, type, ...fn.params].join(";") + ">";
+    const shared = sharedRecords.get(recordOf(type));
+    if (shared) Object.assign(shared.members.get(field.name), { type: field.type, receiverHook: true });
+  }
+  function receiverClosure(method, field, type, locals) {
+    const name = "__tsr_receiver" + chainCount++;
+    const saved = currentThis;
+    if (!typescript_default.isArrowFunction(method)) currentThis = { type, ir: { kind: "variable", name } };
+    try {
+      const closure2 = closureExpression(method, locals, fnFromFunc(receiverHooks.get(field)));
+      closure2.type = closure2.ir.type = fnFromFunc(field.type);
+      closure2.ir.params.unshift({ name });
+      if (!typescript_default.isArrowFunction(method)) receiverClosures.add(closure2.ir);
+      return closure2;
+    } finally {
+      currentThis = saved;
+    }
+  }
   function recordHook(type, identity2) {
     const key = symbolFields.get(identity2);
     const field = key && recordFields(type)?.find((field2) => field2.name === key);
     if (!field) return void 0;
-    const signature2 = funcOf(field.type);
+    const original = receiverHooks.get(field);
+    const signature2 = funcOf(original ?? field.type);
     const read = (input) => {
       const shared = sharedRecords.get(recordOf(type));
       return shared ? { kind: "load", target: { kind: "field", object: input, field: shared.members.get(key).ir } } : recordRead(field, input);
     };
-    return { signature: signature2, read };
+    const call = (input, args) => {
+      if (!original) return { kind: "callfunc", callee: read(input), args };
+      const name = "__tsr_hook" + chainCount++;
+      const receiver = { kind: "variable", name };
+      return {
+        kind: "bind",
+        name,
+        value: input,
+        then: { kind: "callfunc", callee: read(receiver), args: [receiver, ...args] }
+      };
+    };
+    return { signature: signature2, call, original };
   }
   const primitiveResult = (type) => (unionOf(type) ?? [type]).every((t) => ["text", "f64", "bool"].includes(t));
   function hintArguments(signature2, hint, node) {
@@ -33124,7 +33323,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       const hook = hint !== "tag" && recordHook(value.type, Symbol.toPrimitive);
       if (hook) {
         const args = hintArguments(hook.signature, text(hint), node);
-        return { type: hook.signature.result, ir: { kind: "callfunc", callee: hook.read(value.ir), args } };
+        return { type: hook.signature.result, ir: hook.call(value.ir, args) };
       }
       const tag2 = fields.find((field) => field.name === symbolFields.get(Symbol.toStringTag));
       if (!tag2) return void 0;
@@ -33295,7 +33494,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     if (type === DYN) return { type: "f64", ir: { kind: "dyn", op: "number", args: [ir2] } };
     if (type === "undefined" || type === "unit" || type === "nullunit") {
       const result = numberIr("f64", value.null || type === "nullunit" ? "0" : "NaN");
-      return { type: "f64", ir: ir2 ? { kind: "bind", name: "__tsr_number" + chainCount++, value: ir2, then: result } : result };
+      return { type: "f64", ir: ir2 ? constantAfter(result, ir2) : result };
     }
     const inner = nullishOf(type);
     const defined = inner ? optionalOf(inner) : definedOf(type);
@@ -33471,11 +33670,12 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       const kindOf = (type) => type === "f64" ? "number" : type === "bool" ? "boolean" : type === "text" ? "string" : type === "symbol" ? "symbol" : fnOf(type) || funcOf(type) ? "function" : "object";
       const inner = kindOf(nullishOf(value.type));
       let ir3 = literal.text === "undefined" ? { kind: "isundefined", value: value.ir, negate: false } : literal.text === "object" && inner === "object" ? { kind: "isundefined", value: value.ir, negate: true } : literal.text === "object" ? { kind: "nullish", op: "isnull", value: value.ir } : literal.text === inner ? nullishTest(value, (defined2) => ({ kind: "isundefined", value: defined2.ir, negate: true })) : FALSE;
+      if (ir3 === FALSE && !isPure(subject)) ir3 = constantAfter(FALSE, value.ir);
       if (!equality.get(node.operatorToken.kind)) ir3 = ir3 === FALSE ? TRUE : { kind: "unary", op: "!", value: ir3 };
       return { type: "bool", ir: ir3 };
     }
     const defined = definedOf(value.type);
-    const kind = (type) => type === "unit" || type === "undefined" && !value.null ? "undefined" : type === "f64" ? "number" : type === "bool" ? "boolean" : type === "text" ? "string" : type === "symbol" ? "symbol" : fnOf(type) || funcOf(type) ? "function" : "object";
+    const kind = (type) => type === "unit" || type === "void" || type === "undefined" && !value.null ? "undefined" : type === "f64" ? "number" : type === "bool" ? "boolean" : type === "text" ? "string" : type === "symbol" ? "symbol" : fnOf(type) || funcOf(type) ? "function" : "object";
     const nullable = local?.nullable ?? Boolean(checker.getTypeAtLocation(subject).flags & typescript_default.TypeFlags.Unknown ? false : checker.getTypeAtLocation(subject).isUnion?.() && checker.getTypeAtLocation(subject).types.some((part) => part.flags & typescript_default.TypeFlags.Null));
     const empty = nullable ? "object" : "undefined";
     let ir2;
@@ -33493,6 +33693,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     if (!equality.get(node.operatorToken.kind)) {
       ir2 = constantOf(ir2) === void 0 ? { kind: "unary", op: "!", value: ir2 } : constantOf(ir2) ? FALSE : TRUE;
     }
+    if (constantOf(ir2) !== void 0 && value.ir && !isPure(subject)) ir2 = constantAfter(ir2, value.ir);
     return { type: "bool", ir: ir2 };
   }
   function condition(node, locals) {
@@ -33524,6 +33725,9 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       if (type === "unit" || type === "nullunit") return { type: "bool", ir: FALSE };
     }
     const value = expression(node, locals);
+    if (value.type === "unit" || value.type === "nullunit") {
+      return { type: "bool", ir: constantAfter(FALSE, value.ir) };
+    }
     if (value.type === "bool") return value;
     if (value.type === "error") return dynamic.truthy({ type: DYN, ir: { kind: "errorpart", value: value.ir, part: "data" } });
     if (value.type === DYN) return dynamic.truthy(value);
@@ -35454,8 +35658,9 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
         }
       }
       let input = expression(iteratedNode, locals);
-      const methods = node.awaitModifier && asyncClassIterator(input, node.expression);
-      if (!methods) input = classIterator(input, node.expression) ?? input;
+      const source2 = node.awaitModifier && asyncClassIterator(input, node.expression);
+      const methods = source2?.methods;
+      input = source2?.iterator ?? classIterator(input, node.expression) ?? input;
       if (node.awaitModifier && !methods) input = generators.asyncIterable(input, node.expression);
       const statements = typescript_default.isBlock(node.statement) ? node.statement.statements : [node.statement];
       if (input.type === DYN && !node.awaitModifier) {
@@ -35607,7 +35812,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       const view = viewReturn(node.expression, locals, result);
       if (view) return [...settled, { kind: "return", value: coerce(view, result, node.expression) }];
       const value = expression(node.expression, locals);
-      if (result === "void" && value.type === "void") {
+      if (result === "void" && (value.type === "void" || value.type === "unit" || value.type === "undefined" && !value.null)) {
         if (value.ir && value.ir.kind !== "void") settled.push({ kind: "expr", value: value.ir });
         return [...settled, { kind: "return", value: { kind: "void" } }];
       }
@@ -36312,6 +36517,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     };
     for (const module of modules.keys()) {
       (function scan(node) {
+        if (typescript_default.isMethodDeclaration(node) || typescript_default.isPropertyAssignment(node)) registerReceiverHook(node);
         const object = changedObject(node);
         if (object) {
           const type = checker.getNonNullableType(checker.getTypeAtLocation(object));
@@ -36484,8 +36690,10 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     };
     info.root = unionBase ?? info;
     if (unionBase) info.unionBase = unionBase;
-    for (const { name: key, type } of record.fields) {
+    for (const property2 of record.fields) {
+      const { name: key, type } = property2;
       const field = { kind: "field", key, ir: fieldIrName(info, key), type, class: info };
+      if (receiverHooks.has(property2)) field.receiverHook = true;
       info.fields.push(field);
       info.members.set(key, field);
     }
@@ -36813,10 +37021,10 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     if (returned2 && find(returned2, "next")) return handWritten(iterator, returned2, find, member.decl);
     fail2(member.decl, "[Symbol.iterator]() must return an iterator (a generator, or an object with a next() method)");
   }
-  function asyncClassIterator(value, node) {
+  function asyncClassIterator(value, node, delegate = false) {
     let type = checker.getNonNullableType(typeAt(node));
     if (type.flags & typescript_default.TypeFlags.TypeParameter && type.isThisType) type = checker.getBaseConstraintOfType(type) ?? type;
-    const info = classInstance(type);
+    let info = classInstance(type);
     if (!info || !classOf(value.type)) return void 0;
     const find = (key) => {
       for (let current = info; current; current = current.base) if (current.members.has(key)) return current.members.get(key);
@@ -36824,23 +37032,28 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     };
     const member = find(ASYNC_ITERATOR_KEY);
     if (!member) return void 0;
-    const statements = member.decl.body?.statements;
-    if (!(statements?.length === 1 && typescript_default.isReturnStatement(statements[0]) && statements[0].expression?.kind === K16.ThisKeyword)) {
-      fail2(member.decl, "[Symbol.asyncIterator]() of an iterated object must return this");
-    }
     const method = (key) => {
       const found = find(key);
       if (!found) return void 0;
       if (!typescript_default.isMethodDeclaration(found.decl) || found.decl.modifiers?.some((modifier) => modifier.kind === K16.StaticKeyword)) {
         fail2(found.decl, `an async iterator's ${key} must be an instance method`);
       }
-      if (!found.decl.parameters.every((param) => param.questionToken || param.initializer)) {
+      if (delegate && key !== ASYNC_ITERATOR_KEY && found.decl.parameters.length > 1) {
+        fail2(found.decl, `a delegated async iterator's ${key}() takes at most one parameter`);
+      }
+      if (!(delegate && key === "throw") && !found.decl.parameters.every((param) => param.questionToken || param.initializer)) {
         fail2(found.decl, `an async iterator's ${key}() is called without arguments: its parameters must be optional`);
       }
       const fn = dispatch(found, "method");
-      const args = fn.params.map((paramType, index) => coerce({ type: "undefined", ir: null }, paramType, found.decl.parameters[index]));
+      const args = delegate && key !== ASYNC_ITERATOR_KEY ? [] : fn.params.map((paramType, index) => coerce({ type: "undefined", ir: null }, paramType, found.decl.parameters[index]));
       return { ...fn, args };
     };
+    const factory = method(ASYNC_ITERATOR_KEY);
+    const iterator = { type: factory.result, ir: { kind: "call", name: factory.name, args: [value.ir, ...factory.args] } };
+    if (generatorParts(iterator.type)?.async) return { iterator };
+    const returned2 = checker.getReturnTypeOfSignature(checker.getSignatureFromDeclaration(member.decl));
+    info = classOf(iterator.type) && (returned2.isThisType ? info : classInstance(returned2));
+    if (!info) fail2(member.decl, "[Symbol.asyncIterator]() must return an async iterator");
     const next = method("next");
     if (!next) fail2(member.decl, "an async iterator needs a next() method");
     const resultOf = (fn) => {
@@ -36851,7 +37064,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     };
     const close = method("return");
     if (close) resultOf(close);
-    return { next, close, ...resultOf(next), node };
+    return { iterator, methods: { next, close, throw: delegate && method("throw"), ...resultOf(next), node } };
   }
   function handWritten(value, info, find, node) {
     const method = (key) => {
@@ -37287,6 +37500,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     const member = memberAt(node);
     if (!member) return void 0;
     if (member.kind === "method") fail2(node, "a method cannot be used as a value; wrap the call in an arrow function");
+    if (member.receiverHook) fail2(node, "a symbol hook using this must be called on its record");
     if (member.kind === "accessor" && member.static) {
       if (!member.get) fail2(node, "reading a property that only has a setter is unsupported");
       staticReceiver(node.expression, member);
@@ -37334,6 +37548,21 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       fail2(node, "super(...) is only supported as a top-level statement of a derived class constructor");
     }
     if (!namedAccess(callee) || q(callee) || q(node)) return void 0;
+    if (typescript_default.isElementAccessExpression(callee)) {
+      const identity2 = symbolNames.get(symbolAccess(callee));
+      if (identity2 === Symbol.toPrimitive || identity2 === Symbol.hasInstance) {
+        const type = safeValueType(checker.getNonNullableType(typeAt(callee.expression)));
+        const hook = recordOf(type) && recordHook(type, identity2);
+        if (hook?.original) {
+          const receiver2 = expression(callee.expression, locals);
+          if (receiver2.type !== type || node.arguments.length !== hook.signature.params.length) {
+            fail2(node, "a symbol hook using this requires a defined receiver and its declared arguments");
+          }
+          const args2 = node.arguments.map((arg, i) => coerce(expression(arg, locals), hook.signature.params[i], arg));
+          return { type: hook.signature.result, ir: hook.call(receiver2.ir, args2) };
+        }
+      }
+    }
     const isSuper = callee.expression.kind === K16.SuperKeyword;
     if (!isSuper && forcedMember?.node !== callee) {
       const union2 = unionDispatch(node, callee, locals, () => classCall(node, locals));
@@ -37543,7 +37772,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       const name = "__tsr_instance_input" + chainCount++;
       const args = [{ kind: "variable", name }];
       const input = coerce(value2, fn.params[0], node.left);
-      const call = method ? { kind: "call", name: fn.name, args } : { kind: "callfunc", callee: hook.read(expression(right, locals).ir), args };
+      const call = method ? { kind: "call", name: fn.name, args } : hook.call(expression(right, locals).ir, args);
       return { type: "bool", ir: { kind: "bind", name, value: input, then: method ? afterImport(right, locals, call) : call } };
     }
     if (!info) fail2(node.right, "instanceof requires a class declared in the compiled modules");

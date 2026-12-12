@@ -7662,7 +7662,15 @@ impl<'m> Emitter<'m> {
                 let emitted = self.emitted_name(name, &inner).to_owned();
                 let mut text = format!("{{ let {emitted} = {};", value.rust);
                 for effect in effects {
-                    text.push_str(&format!(" {};", self.expression(effect, &inner)?.rust));
+                    let effect = self.expression(effect, &inner)?;
+                    // Discard a computed value explicitly, including must-use
+                    // results and arithmetic containing observable calls.
+                    let discard = if effect.ty == Scalar::Void || effect.ty == Scalar::unit() {
+                        ""
+                    } else {
+                        "let _ = "
+                    };
+                    text.push_str(&format!(" {discard}{};", effect.rust));
                 }
                 let result = self.expression(then, &inner)?;
                 // A function pointer cast in tail position needs no parentheses.
