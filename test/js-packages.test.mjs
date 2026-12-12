@@ -2906,6 +2906,39 @@ test('aliased package tag tests distinguish strings and byte inputs across loops
   `, ['--compile-package', 'tags']);
 });
 
+test('package arithmetic dispatches primitive unions after evaluating both operands once', async t => {
+  await matchesNode(t, [{ combine: {
+    'package.json': JSON.stringify({ name: 'combine', main: 'index.js', types: 'index.d.ts' }),
+    'index.d.ts': 'export function run(a: number | string | boolean | undefined | null, b: number | string | boolean | undefined | null): string;',
+    'index.js': `
+      function State(value) { this.value = value; this.calls = 0; this.order = ''; }
+      State.prototype.take = function(x) {
+        this.calls++;
+        this.order += ":" + x;
+        if (this.calls === 3) this.value = "changed";
+        return x;
+      };
+      State.prototype.update = function(x) {
+        this.value += this.take(x);
+        return this.value;
+      };
+      exports.run = function(a, b) {
+        var s = new State(a);
+        var sum = s.take(a) + s.take(b);
+        var n = a;
+        n += b;
+        return typeof sum + ":" + sum + "/" + n + "/" + s.update(b) + "/" + s.calls + "/" + s.order
+          + "/" + (a < b) + "/" + (a >= b) + "/" + (a + 1 + b) + "/" + (a < 10);
+      };
+    `,
+  } }], `
+    import { run } from 'combine';
+    export function main(): string {
+      return run(2, 10) + "|" + run("2", "10") + "|" + run(2, "10") + "|" + run("x", 4) + "|" + run(null, 5) + "|" + run("hi", undefined) + "|" + run(true, false) + "|" + run(undefined, null);
+    }
+  `, ['--compile-package', 'combine']);
+});
+
 test('subarray feature tests select typed windows and ordinary array fallbacks', async t => {
   await matchesNode(t, [{ windows: {
     'package.json': JSON.stringify({ name: 'windows', main: 'index.js', types: 'index.d.ts' }),

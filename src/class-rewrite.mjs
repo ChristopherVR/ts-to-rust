@@ -39,6 +39,8 @@ function receiverKey(prop, checker) {
   if (key.isStringLiteral()) return key.value;
 }
 
+const validReceiverKey = key => key && ts.isIdentifierText(key, ts.ScriptTarget.Latest) && !['constructor', '__proto__'].includes(key);
+
 // An inline spread creates an unobserved temporary. Its methods are copied
 // unbound, so they receive the final object as `this`. Accessors instead run
 // on the temporary during the copy and cannot be moved to the receiver.
@@ -59,7 +61,7 @@ function receiverProperties(node, checker) {
 // Reuse method bodies only within the same block, where references to
 // captured locals resolve to the original bindings. Snapshot data separately
 // at each spread, without rerunning the source's initializers.
-function receiverSource(spread, checker) {
+function receiverSource(spread, checker, fail) {
   const name = ts.skipParentheses(spread.expression);
   let literal = name;
   if (ts.isIdentifier(name)) {
@@ -71,27 +73,42 @@ function receiverSource(spread, checker) {
     literal = ts.skipParentheses(decl.initializer);
   }
   if (!ts.isObjectLiteralExpression(literal)) return;
-  const getters = literal.properties.filter(ts.isGetAccessorDeclaration);
-  if (!getters.length && literal === name) return;
+  const accessors = literal.properties.some(p => ts.isGetAccessorDeclaration(p) || ts.isSetAccessorDeclaration(p));
+  if (!accessors && literal === name) return;
   const methods = [];
+  const fields = new Map();
+  const source = checker.getTypeAtLocation(literal);
   for (const prop of literal.properties) {
-    if (!prop.name || !ts.isIdentifier(prop.name)) return;
-    if (ts.isGetAccessorDeclaration(prop)) continue;
-    if (ts.isSetAccessorDeclaration(prop)) {
-      if (!getters.some(g => g.name.text === prop.name.text)) return;
+    const key = receiverKey(prop, checker);
+    if ((ts.isGetAccessorDeclaration(prop) || ts.isSetAccessorDeclaration(prop)) && !validReceiverKey(key)) {
+      fail(prop.name, 'a spread accessor key must resolve to one supported identifier');
+    }
+    if (!validReceiverKey(key)) return;
+    if (ts.isMethodDeclaration(prop) || key === 'then' && ts.isPropertyAssignment(prop)
+        && (ts.isFunctionExpression(prop.initializer) || ts.isArrowFunction(prop.initializer))) {
+      methods.push(prop);
       continue;
     }
-    if (ts.isMethodDeclaration(prop) || prop.name.text === 'then' && ts.isPropertyAssignment(prop)
-        && (ts.isFunctionExpression(prop.initializer) || ts.isArrowFunction(prop.initializer))) methods.push(prop);
-    else if (prop.name.text === 'then' || !(ts.isShorthandPropertyAssignment(prop) || ts.isPropertyAssignment(prop))
-        || checker.getTypeAtLocation(prop.name).getCallSignatures().length) return;
+    const member = source.getProperty(key);
+    // A call returning a literal string can name an accessor without adding
+    // a symbol to TS's inferred object type. The accessor still runs.
+    const type = member ? checker.getTypeOfSymbolAtLocation(member, prop)
+      : ts.isGetAccessorDeclaration(prop) ? checker.getReturnTypeOfSignature(checker.getSignatureFromDeclaration(prop))
+      : ts.isSetAccessorDeclaration(prop) ? checker.getTypeAtLocation(prop.parameters[0])
+      : undefined;
+    if (!type) return;
+    if (!ts.isGetAccessorDeclaration(prop) && !ts.isSetAccessorDeclaration(prop)
+        && (key === 'then' || type.getCallSignatures().length)) return;
+    // A pair of accessors contributes one key at its first declaration.
+    // Reading a setter without a getter produces undefined, even if the
+    // setter parameter's TypeScript type excludes it.
+    if (!ts.isSetAccessorDeclaration(prop) || !fields.has(key)) {
+      fields.set(key, { type, setterOnly: ts.isSetAccessorDeclaration(prop) });
+    }
   }
   if (methods.length && literal !== name && ts.findAncestor(spread, n => ts.isBlock(n) || ts.isFunctionLike(n))
       !== ts.findAncestor(literal, ts.isBlock)) return;
-  if (!methods.length && !getters.length) return;
-  // A getter and setter describe one key, in the position of its first declaration.
-  const fields = literal.properties.filter((p, index) => !methods.includes(p)
-    && literal.properties.findIndex(other => other.name.text === p.name.text) === index);
+  if (!methods.length && !accessors) return;
   return { literal, methods, name, fields };
 }
 
@@ -108,10 +125,9 @@ function receiverLiteral(node, checker, fresh, sources, asSource) {
   });
   // A later method replaces a copied method with the same name. Its
   // definition has no side effects at the spread site.
-  const supplies = (prop, key) => receiverKey(prop, checker) === key
-    || sources.get(prop)?.fields.some(field => field.name.text === key);
+  const supplies = (prop, key) => receiverKey(prop, checker) === key || sources.get(prop)?.fields.has(key);
   const properties = all.filter((prop, index) => !copied.has(prop)
-    || all.findLastIndex(other => supplies(other, prop.name.text)) === index);
+    || all.findLastIndex(other => supplies(other, receiverKey(prop, checker))) === index);
   const then = properties.find(p => !ts.isSetAccessorDeclaration(p) && receiverKey(p, checker) === 'then');
   if (!asSource && !properties.some(prop => supplies(prop, 'then'))) return;
   const method = then && ts.isPropertyAssignment(then) ? then.initializer : then;
@@ -132,12 +148,12 @@ function receiverLiteral(node, checker, fresh, sources, asSource) {
     statement = statement.parent;
   }
   const fields = new Map();
+  const spreadTypes = new Map();
   const snapshots = [];
   const params = [];
   const args = [];
   const methods = [];
   const render = t => checker.typeToString(t, statement, ts.TypeFormatFlags.NoTruncation);
-  const valid = key => key && ts.isIdentifierText(key, ts.ScriptTarget.Latest) && !['constructor', '__proto__'].includes(key);
   function argument(text, annotation) {
     const name = fresh('thenInput');
     params.push(`${name}: ${annotation}`);
@@ -159,19 +175,17 @@ function receiverLiteral(node, checker, fresh, sources, asSource) {
           const snapshot = fresh('ThenSpread');
           receiver = argument(`new ${snapshot}(${source.expression})`, snapshot);
           const copy = [], declarations = [];
-          for (const field of named.fields) {
-            const key = field.name.text;
-            declarations.push(`${key}: ${render(checker.getTypeAtLocation(field.name))};`);
+          for (const [key, field] of named.fields) {
+            if (field.setterOnly) continue;
+            declarations.push(`${key}: ${render(field.type)};`);
             copy.push(`this.${key} = source.${key};`);
           }
           snapshots.push(`class ${snapshot} { ${declarations.join(' ')} constructor(source: ${source.name}) { ${copy.join(' ')} } }`);
         }
-        for (const field of named.fields) {
-          const key = field.name.text;
-          if (!valid(key)) return;
-          const type = checker.getTypeAtLocation(field.name);
+        for (const [key, field] of named.fields) {
           const read = `${receiver}.${key}`;
-          const value = inline ? read : argument(read, render(checker.getBaseTypeOfLiteralType(type)));
+          const value = field.setterOnly ? 'undefined' : inline ? read : argument(read, render(checker.getBaseTypeOfLiteralType(field.type)));
+          spreadTypes.set(key, field.setterOnly ? 'undefined' : render(field.type));
           if (key !== 'then' || !then) fields.set(key, value);
         }
         continue;
@@ -181,7 +195,7 @@ function receiverLiteral(node, checker, fresh, sources, asSource) {
       const source = checker.getTypeAtLocation(prop.expression);
       if (source.isUnion() || source.isClass() || source.getStringIndexType() || source.getNumberIndexType()) return;
       const members = source.getProperties();
-      if (!members.length || members.some(member => !valid(member.name) || member.name === 'then' && (!then || prop.pos > then.pos)
+      if (!members.length || members.some(member => !validReceiverKey(member.name) || member.name === 'then' && (!then || prop.pos > then.pos)
           || member.flags & (ts.SymbolFlags.Method | ts.SymbolFlags.Accessor)
           || checker.getTypeOfSymbolAtLocation(member, prop).getCallSignatures().length)) return;
       const snapshot = fresh('ThenSpread');
@@ -207,8 +221,8 @@ function receiverLiteral(node, checker, fresh, sources, asSource) {
       continue;
     }
     const key = receiverKey(prop, checker);
-    if (!valid(key)) return;
-    if (ts.isComputedPropertyName(prop.name) && !ts.isStringLiteralLike(prop.name.expression)) {
+    if (!validReceiverKey(key)) return;
+    if (!copied.has(prop) && ts.isComputedPropertyName(prop.name) && !ts.isStringLiteralLike(prop.name.expression)) {
       argument(prop.name.expression.getText(), 'string');
     }
     const namedMethod = () => prop.getText().slice(0, prop.name.getStart() - prop.getStart())
@@ -225,6 +239,10 @@ function receiverLiteral(node, checker, fresh, sources, asSource) {
     }
     if (ts.isMethodDeclaration(prop) || ts.isGetAccessorDeclaration(prop) || ts.isSetAccessorDeclaration(prop)) {
       fields.delete(key);
+      if (ts.isSetAccessorDeclaration(prop)
+          && !properties.some(other => ts.isGetAccessorDeclaration(other) && receiverKey(other, checker) === key)) {
+        methods.push(`get ${key}(): undefined { return undefined; }`);
+      }
       methods.push(namedMethod());
       continue;
     }
@@ -235,8 +253,9 @@ function receiverLiteral(node, checker, fresh, sources, asSource) {
   const declarations = [], assignments = [];
   for (const [key, value] of fields) {
     const field = type.getProperty(key);
-    if (!field) return;
-    declarations.push(`${key}: ${render(checker.getTypeOfSymbolAtLocation(field, node))};`);
+    const annotation = field ? render(checker.getTypeOfSymbolAtLocation(field, node)) : spreadTypes.get(key);
+    if (!annotation) return;
+    declarations.push(`${key}: ${annotation};`);
     assignments.push(`this.${key} = ${value};`);
   }
   const name = fresh('ThenReceiver');
@@ -261,11 +280,11 @@ export function rewriteClasses(program, entry, host, fail, originals) {
         receivers.add(node);
         for (const prop of node.properties) {
           if (!ts.isSpreadAssignment(prop)) continue;
-          const source = receiverSource(prop, checker);
-          if (!source) continue;
           const type = checker.getTypeAtLocation(node);
           const awaited = checker.getAwaitedType(type);
           if (!awaited || awaited === type) continue;
+          const source = receiverSource(prop, checker, fail);
+          if (!source) continue;
           spreadSources.set(prop, source);
           methodSources.add(source.literal);
           receivers.add(source.literal);

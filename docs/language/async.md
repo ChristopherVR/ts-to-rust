@@ -41,7 +41,7 @@ export async function twice(): Promise<number> {
 
 A structural interface such as `interface Task<T> { then(ok: (value: T) => void): void }` can describe a class instance or a local object literal. A class method sees the original instance, even after the value passes through a parameter or an alias. A callback can resolve with another thenable. Its getter runs only if the resolution is accepted.
 
-An inline object literal spread can supply `then` or helper methods. You can also spread a local `const` initialized with an object literal in the same block. For a named source, let TypeScript infer its type and use plain identifier keys. The spread reads the current fields once. Copied methods keep their captured locals and use the destination as their receiver. A later method can replace a copied method. A spread can also supply a non-callable `then` field before a later method replaces it.
+An inline object literal spread can supply `then` or helper methods. You can also spread a local `const` initialized with an object literal in the same block. For a named source, let TypeScript infer its type. The spread reads the current fields once. Copied methods keep their captured locals and use the destination as their receiver. A later method can replace a copied method. A spread can also supply a non-callable `then` field before a later method replaces it.
 
 ```ts
 const source = {
@@ -53,6 +53,8 @@ const value = await item; // 11, source.n is still 1
 ```
 
 Spreading a source with getters first finishes initializing the source. The spread then reads each field and getter in property order, using the source as the receiver. A getter runs once per spread, even if another property later replaces its value. A throw stops the spread and skips later initializers. The destination gets ordinary writable fields. A paired setter stays on the source.
+
+An accessor or method can use a computed key whose type is one string literal naming a supported identifier. Its key expression runs once when the source is created. If it throws, later initializers and the spread's getter reads are skipped. A getter and setter for the same key occupy one position in the spread, set by the first declaration. A setter without a getter contributes `undefined` and the spread never calls the setter.
 
 ```ts
 const source = {
@@ -227,6 +229,6 @@ Async arrows and promise callbacks run later, so they own copies of the locals t
 ## Not supported
 
 - Class-based async iterators outside `for await` and iterator literals with additional properties.
-- A `then` getter that can alternate between callable and non-callable values, recursive literal definitions and ambient declarations with no implementation or interop binding. Stateful literals cannot spread setter-only properties, copy reassigned methods, use runtime-dependent field names or use a `then` arrow capturing lexical `this`. Spread sources with getters need plain identifier keys. Stateful literals follow the capture restrictions for [local classes](classes.md). Class methods need supported callback signatures. Their rejection callback can take a string, number, boolean, bigint, symbol, compiled `Error` subclass instance or no argument.
+- A `then` getter that can alternate between callable and non-callable values, recursive literal definitions and ambient declarations with no implementation or interop binding. Stateful literals cannot copy reassigned methods, use runtime-dependent field names or use a `then` arrow capturing lexical `this`. Stateful literals follow the capture restrictions for [local classes](classes.md). Class methods need supported callback signatures. Their rejection callback can take a string, number, boolean, bigint, symbol, compiled `Error` subclass instance or no argument.
 - Async function values outside supported callback positions.
 - Host APIs such as `fetch`, workers and streams. See the [host platform layer](host-apis.md).

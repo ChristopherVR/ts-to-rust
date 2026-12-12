@@ -210,6 +210,8 @@ A parameter that only ever holds a record of functions (`walkDOM(node, ctx, { en
 
 Regular expression values are `RegExp`; `Symbol()` values are `symbol`.
 
+For primitive unions such as `string | number`, `+` evaluates both operands in order and concatenates if either one is a string. Otherwise it adds their numeric values. The same rule applies to `+=` on a local or a field of `this`. Relational operators compare two strings lexicographically and convert other primitive pairs to numbers. These operations distinguish `null` from `undefined` when both can occur.
+
 The falsy value `a && b` keeps of a string `a` is `''`, as `false` is of a boolean: `ms = m && m.length` is `number | '' | undefined`, so `ms || 0` is a number. Values of primitive kinds with a `Date` or one typed array are a primitive union (`Date | string | number`, `Uint8Array | ''`).
 
 ### Narrowing

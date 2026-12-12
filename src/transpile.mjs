@@ -1724,6 +1724,22 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     // Rewrap each possible member, keeping undefined. A narrower target is
     // valid only for a package assertion proved by flow analysis.
     const from = unionAt(value.type);
+    if (union && from && nullishOf(target) && from.type !== union.type
+        && from.members.every(member => union.members.includes(member))) {
+      // Repack only the defined member. Keep the two layers for null and
+      // undefined independent, even when the source already carries both.
+      if (nullishOf(value.type)) {
+        const name = '__tsr_chain' + chainCount++;
+        const held = { kind: 'variable', name };
+        const inner = { type: optionalOf(from.type), ir: { kind: 'unwrap', value: held } };
+        return { kind: 'bind', name, value: value.ir, then: { kind: 'conditional',
+          test: { kind: 'isundefined', value: held, negate: false },
+          yes: { kind: 'undefined', type: target },
+          no: { kind: 'some', value: coerce(inner, optionalOf(union.type), node) } } };
+      }
+      const type = definedOf(value.type) ? optionalOf(union.type) : union.type;
+      return toNullish({ type, ir: coerce(value, type, node) }, target, node);
+    }
     if (union && from && !nullishOf(value.type) && !nullishOf(target) && from.type !== union.type
         && (definedOf(target) || !definedOf(value.type))) {
       const wider = from.members.every(member => union.members.includes(member));
@@ -7979,60 +7995,68 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     return values;
   }
 
+  function bindMathValue(value, bindings, spread = false) {
+    if (!value.ir) return value;
+    const name = '__tsr_math_arg' + chainCount++;
+    // A spread snapshots the sequence while keeping the objects' shared handles.
+    const input = spread ? { kind: 'arrayconcat', type: value.type, parts: [value.ir] } : value.ir;
+    bindings.push({ kind: 'bind', name, value: input });
+    return { ...value, ir: { kind: 'variable', name } };
+  }
+
   function mathCall(name, node, values) {
     // All arguments are evaluated before ToNumber can invoke a valueOf method,
     // read a Date's timestamp or throw. Plain numeric calls need no temporaries.
     const bind = values.length > 1 && values.some(value => value.type !== 'f64');
     const bindings = [];
-    const args = values.map((value, index) => {
-      if (bind && value.ir) {
-        const local = '__tsr_math_arg' + chainCount++;
-        bindings.push({ kind: 'bind', name: local, value: value.ir });
-        value = { ...value, ir: { kind: 'variable', name: local } };
-      }
-      return toNumber(value, node.arguments[index]).ir;
-    });
+    const args = values.map((value, index) =>
+      toNumber(bind ? bindMathValue(value, bindings) : value, node.arguments[index]).ir);
     const call = name === 'pow' ? { kind: 'pow', left: args[0], right: args[1] }
       : extrema.has(name) ? { kind: 'extremum', op: name, args } : { kind: 'mathcall', name, args };
     return { type: 'f64', ir: bindings.reduceRight((then, binding) => ({ ...binding, then }), call) };
   }
 
   function mathSpread(args, locals) {
-    // Converting primitive values during expansion is unobservable. Objects
-    // must wait until every iterable has been consumed, so reject them here.
-    const convert = (value, node) => {
-      const type = value.type;
-      if (!['f64', 'text', 'bool', 'undefined', 'unit', 'nullunit'].includes(type)
-          && !unionOf(type)?.every(member => ['f64', 'text', 'bool'].includes(member))) {
-        fail(node, 'Math spreads need numbers, strings or booleans');
-      }
-      return toNumber(value, node).ir;
-    };
+    const inputs = [];
+    for (const arg of args) {
+      const spread = ts.isSpreadElement(arg);
+      const source = spread && stripAssertions(arg.expression);
+      if (source && ts.isArrayLiteralExpression(source) && !source.elements.length) continue;
+      const value = spread ? iterableArray(arg.expression, locals) : expression(arg, locals);
+      const item = spread ? elementOf(value.type) : value.type;
+      inputs.push({ arg, spread, value, item });
+    }
+    // Snapshot a spread before a later argument can mutate its source. For
+    // objects, exhaust all iterators before reading timestamps or calling valueOf.
+    const firstSpread = inputs.findIndex(input => input.spread);
+    const bind = inputs.some(({ item, spread, arg }, index) =>
+      !(unionOf(item) ?? [item]).every(t => ['f64', 'text', 'bool', 'undefined', 'unit', 'nullunit'].includes(t))
+      || firstSpread >= 0 && index > firstSpread && !isPure(spread ? arg.expression : arg));
+    const bindings = [];
     const type = arrayOf('f64');
     const parts = [];
     let items;
-    for (const arg of args) {
-      if (!ts.isSpreadElement(arg)) {
+    for (const { arg, spread, value, item } of inputs) {
+      const input = bind ? bindMathValue(value, bindings, spread) : value;
+      if (!spread) {
         if (!items) {
           items = [];
           parts.push({ kind: 'arrayliteral', type, items });
         }
-        items.push(convert(expression(arg, locals), arg));
+        items.push(toNumber(input, arg).ir);
         continue;
       }
       items = undefined;
-      const spread = stripAssertions(arg.expression);
-      if (ts.isArrayLiteralExpression(spread) && !spread.elements.length) continue;
-      const input = iterableArray(arg.expression, locals);
       if (input.type === type) parts.push(input.ir);
       else {
         const element = '__tsr_math_item' + chainCount++;
-        const value = convert({ type: elementOf(input.type), ir: { kind: 'variable', name: element } }, arg);
+        const converted = toNumber({ type: item, ir: { kind: 'variable', name: element } }, arg);
         parts.push({ kind: 'arraycallback', op: 'map', input: input.ir,
-          callback: { type: 'f64', element, body: [{ kind: 'return', value }] } });
+          callback: { type: 'f64', element, body: [{ kind: 'return', value: converted.ir }] } });
       }
     }
-    return parts.length === 1 ? parts[0] : { kind: 'arrayconcat', type, parts };
+    const converted = parts.length === 1 ? parts[0] : { kind: 'arrayconcat', type, parts };
+    return bindings.reduceRight((then, binding) => ({ ...binding, then }), converted);
   }
 
   function builtinCall(node, locals) {
@@ -9394,7 +9418,8 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       return { kind: 'bytefallback', left: { kind: 'optionalchain', input: value.ir, name, then },
         right: { kind: 'textliteral', units: Array.from(empty, char => char.charCodeAt(0)) } };
     }
-    if (nullishOf(value.type) && ['text', 'f64', 'bool'].includes(nullishOf(value.type))) {
+    if (nullishOf(value.type) && (['text', 'f64', 'bool'].includes(nullishOf(value.type))
+        || unionOf(nullishOf(value.type))?.every(t => ['text', 'f64', 'bool'].includes(t)))) {
       // "undefined", "null" or the defined value's text.
       const name = '__tsr_chain' + chainCount++;
       const then = toText({ type: optionalOf(nullishOf(value.type)), ir: { kind: 'variable', name } }, node, 'null');

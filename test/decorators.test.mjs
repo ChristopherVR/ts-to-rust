@@ -871,6 +871,52 @@ function family(start: number): string {
 export function run(): string { return family(4) + '|' + family(12); }` });
 });
 
+test('inherited static methods keep the receiver through overrides and lexical super calls', t => {
+  matchesNode(t, { 'entry.ts': `
+function labels(prefix: string): string {
+  class Plain {
+    static nameOf(): string { return prefix + 'base'; }
+    static both(): string { return this.nameOf() + '/' + Plain.nameOf(); }
+  }
+  class Named extends Plain {
+    static override nameOf(): string { return super.nameOf() + '-child'; }
+  }
+  class Last extends Named {}
+  return Last.both();
+}
+function family(start: number, step: number) {
+  class Base {
+    static count = start;
+    static label(): string { return 'base'; }
+    static describe(): string { return this.label() + ':' + this.count + '/' + Base.count; }
+    static next(): string { this.count += step; return this.describe(); }
+    static take(): number { return this.count++; }
+  }
+  class Child extends Base {
+    static override label(): string { return 'child'; }
+    static override next(): string { return '>' + super.next(); }
+    static reset(): void { super.count += step; }
+    static baseLabel(): string { return super.label(); }
+  }
+  class Leaf extends Child {
+    static override label(): string { return 'leaf'; }
+    static override next(): string { return '!' + super.next(); }
+    static { super.next(); }
+  }
+  return {
+    base: () => Base.next(), child: () => Child.next(), leaf: () => Leaf.next(),
+    take: () => Leaf.take(), reset: () => { Leaf.reset(); return Leaf.describe(); },
+    read: () => [Base.describe(), Child.describe(), Leaf.describe(), Leaf.baseLabel()].join(','),
+  };
+}
+export function run(): string {
+  const a = family(2, 3);
+  const b = family(8, 1);
+  return [a.read(), a.child(), a.leaf(), String(a.take()), a.base(), a.read(), a.reset(), a.read(),
+    b.read(), b.leaf(), b.child(), b.read(), labels('a'), labels('b')].join('|');
+}` });
+});
+
 test('a static block cannot indirectly read the outer class expression binding during initialization', t => {
   const { write, compile, reference } = workspace(t);
   write('entry.ts', `export function run(): number {
@@ -979,6 +1025,11 @@ test('decorators, mixins and classes in functions fail closed where they would d
       /before its initialization|only earlier static fields/u],
     ['export function f(): number { class Base { static x = 1; } class Child extends Base { static { super.x = 2; } static y = 0; } return Child.x; }',
       /can write through super only after all fields are initialized/u],
+    ['export function f(): number { class Base { static init(): number { return 1; } } class Child extends Base { static x = super.init(); } return Child.x; }',
+      /can call a super method only after all fields are initialized/u],
+    ['export function f(): number { class Base { static run(): number { return this.get(); } static get(): number { return 1; } } '
+      + 'const Child = class extends Base { static x = 2; static get(): number { return Child.x; } static { this.run(); } }; return Child.x; }',
+      /cannot access Child before its binding is initialized/u],
     ['export function f(): number { class C { static x = 1; static read = () => C.x; } C.x++; return C.read(); }',
       /cannot capture local static state before all fields are initialized/u],
   ]) {

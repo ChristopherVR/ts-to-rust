@@ -60,17 +60,27 @@ export function lowerLocalClasses({ checker, files, fail, edits, fresh, mixinCla
       item.statics = own.filter(ts.isPropertyDeclaration);
       const names = new Set(own.map(member => member.name?.text));
       item.inherited = new Map();
+      // Specialize a method for each receiver class. Keep overridden bodies
+      // under fresh names so super calls can select their lexical implementation
+      // while this continues to dispatch on the receiver.
+      item.methods = new Map(own.filter(ts.isMethodDeclaration).map(member => [member.name.text, member]));
+      item.implementations = new Map([...item.methods].map(([name, member]) => [member, name]));
       const seen = new Set([item]);
       for (let base = baseOf(item); base && !seen.has(base); base = baseOf(base)) {
         seen.add(base);
         for (const member of base.node.members.filter(isStaticMember)) {
           const key = member.name?.text;
-          if (!key || names.has(key)) continue;
+          if (!key) continue;
+          if (ts.isMethodDeclaration(member)) {
+            item.implementations.set(member, names.has(key) ? fresh('__tsr_super_' + key) : key);
+            if (!names.has(key)) item.methods.set(key, member);
+          }
+          if (names.has(key)) continue;
           names.add(key);
           if (ts.isPropertyDeclaration(member)) item.inherited.set(key, member);
         }
       }
-      item.staticState = item.statics.length > 0 || item.inherited.size > 0;
+      item.staticState = item.statics.length > 0 || item.inherited.size > 0 || item.methods.size > 0;
       item.increments = new Map();
       const numericTargets = new Map(item.inherited);
       if (baseOf(item)) for (const member of item.statics) numericTargets.set(member.name.text, member);
@@ -117,6 +127,7 @@ export function lowerLocalClasses({ checker, files, fail, edits, fresh, mixinCla
       // The environment's fields: captured variables, then the environments of local classes used.
       const names = new Set(item.node.members.filter(isStaticMember).map(member => member.name.text));
       for (const key of item.inherited.keys()) names.add(key);
+      for (const key of item.methods.keys()) names.add(key);
       item.fields = item.captures.map(capture => {
         let field = capture.name;
         while (names.has(field)) field += '_';
@@ -187,7 +198,7 @@ export function lowerLocalClasses({ checker, files, fail, edits, fresh, mixinCla
     function staticOwner(node) {
       if (!ts.isPropertyAccessExpression(node) || !ts.isIdentifier(node.expression)) return undefined;
       const owner = itemOf(checker.getSymbolAtLocation(node.expression));
-      return owner?.staticState && (owner.inherited.has(node.name.text)
+      return owner?.staticState && (owner.inherited.has(node.name.text) || owner.methods.has(node.name.text)
         || owner.node.members.some(member => isStaticMember(member) && member.name?.text === node.name.text))
         ? owner : undefined;
     }
@@ -195,7 +206,7 @@ export function lowerLocalClasses({ checker, files, fail, edits, fresh, mixinCla
     // The compiler's ordinary accessors accept simple writes. Expand a
     // compound operation only for these stable environment references, and
     // read the old value before any effects of the right operand.
-    function inheritedUpdate(node, visit, throughSuper) {
+    function inheritedUpdate(node, visit, throughSuper, staticReceiver) {
       const statement = ts.isExpressionStatement(node);
       if (statement) node = node.expression;
       const binary = ts.isBinaryExpression(node) && ts.isAssignmentOperator(node.operatorToken.kind);
@@ -216,9 +227,10 @@ export function lowerLocalClasses({ checker, files, fail, edits, fresh, mixinCla
         ({ owner, target, read } = pair);
       } else {
         if (binary && node.operatorToken.kind === K.EqualsToken) return undefined;
-        owner = receiver.kind === K.ThisKeyword ? itemOf(checker.getTypeAtLocation(receiver).symbol) : staticOwner(access);
+        owner = receiver.kind === K.ThisKeyword ? staticReceiver ?? itemOf(checker.getTypeAtLocation(receiver).symbol) : staticOwner(access);
         if (!owner?.name || !owner.inherited.has(key)
-            || owner.inherited.get(key) !== checker.getSymbolAtLocation(access.name)?.valueDeclaration) return undefined;
+            || !(staticReceiver && receiver.kind === K.ThisKeyword)
+              && owner.inherited.get(key) !== checker.getSymbolAtLocation(access.name)?.valueDeclaration) return undefined;
         target = read = emitNode(access, visit);
       }
       if (binary) {
@@ -238,19 +250,26 @@ export function lowerLocalClasses({ checker, files, fail, edits, fresh, mixinCla
     }
 
     function lower(item) {
+      // The method's declaring class determines captures and super lookup.
+      // Its receiver is always item, including when emitting a base method.
+      let home = item;
       const envText = (other, place) => {
         // The environment of local class `other`, from code at `place` (`function`: the
         // function's own code; else a member of `item`, `ctor` its constructor).
         if (place === 'function') return other.envVar;
-        const own = place === 'ctor' ? '__tsr_env' : place === 'static' ? 'this' : `this.#__tsr_env_${item.name}`;
-        if (other === item) return own;
-        const field = item.fields.find(entry => entry.item === other);
+        let own = place === 'ctor' ? '__tsr_env' : place === 'static' ? 'this' : `this.#__tsr_env_${item.name}`;
+        for (let current = item; current !== home; current = baseOf(current)) {
+          own += '.' + current.fields.find(field => field.item === baseOf(current)).field;
+        }
+        if (other === home) return own;
+        const field = home.fields.find(entry => entry.item === other);
         return `${own}.${field.field}`;
       };
       const heritageType = item.node.heritageClauses?.find(clause => clause.token === K.ExtendsKeyword)?.types[0];
       const base = baseOf(item);
       const ctor = item.node.members.find(member => ts.isConstructorDeclaration(member) && member.body);
       const memberPlace = new Map();
+      for (const method of item.implementations.keys()) memberPlace.set(method, 'static');
       for (const member of item.node.members) {
         const statik = member.modifiers?.some(modifier => modifier.kind === K.StaticKeyword);
         memberPlace.set(member, ts.isConstructorDeclaration(member) ? 'ctor'
@@ -268,13 +287,23 @@ export function lowerLocalClasses({ checker, files, fail, edits, fresh, mixinCla
         return place;
       };
       const superField = (node, place, update = false) => {
-        if (!base?.staticState || !ts.isPropertyAccessExpression(node) || node.expression.kind !== K.SuperKeyword) return undefined;
+        if (!ts.isPropertyAccessExpression(node) || node.expression.kind !== K.SuperKeyword) return undefined;
+        const parent = baseOf(home);
+        if (!parent?.staticState) return undefined;
         const key = node.name.text;
-        if (!base.inherited.has(key) && !base.statics.some(member => member.name.text === key)) return undefined;
-        const read = `${envText(base, place)}.${key}`;
+        const receiver = place === 'function' ? item.envVar : 'this';
+        const method = parent.methods.get(key);
+        if (method) {
+          if (update || !ts.isCallExpression(node.parent) || node.parent.expression !== node) {
+            fail(node, 'a local static super method must be called directly');
+          }
+          return `${receiver}.${item.implementations.get(method)}`;
+        }
+        if (!parent.inherited.has(key) && !parent.statics.some(member => member.name.text === key)) return undefined;
+        const read = `${envText(parent, place)}.${key}`;
         // Even after shadowing, a compound super assignment still reads
         // from the base. Only the write goes to the current class.
-        if (update) return { owner: item, read, target: `${envText(item, place)}.${key}` };
+        if (update) return { owner: item, read, target: `${receiver}.${key}` };
         if (written(node)) fail(node, 'unsupported write through a local static super field');
         return read;
       };
@@ -283,7 +312,8 @@ export function lowerLocalClasses({ checker, files, fail, edits, fresh, mixinCla
           return superField(node, 'static');
         }
         const updated = inheritedUpdate(node, child => rewrite(child, inClass),
-          access => placeOf(access) === 'static' && superField(access, 'static', true));
+          access => placeOf(access) === 'static' && superField(access, 'static', true),
+          home !== item ? item : undefined);
         if (updated) return updated;
         const owner = staticOwner(node);
         if (owner?.name) return `${envAt(owner, node, inClass)}.${node.name.text}`;
@@ -294,14 +324,14 @@ export function lowerLocalClasses({ checker, files, fail, edits, fresh, mixinCla
             || ts.isMethodSignature(parent)) && parent.name === node) return undefined;
           const symbol = ts.isShorthandPropertyAssignment(parent) && parent.name === node
             ? checker.getShorthandAssignmentValueSymbol(parent) : checker.getSymbolAtLocation(node);
-          const capture = inClass && item.fields?.find(field => field.symbol && field.symbol === symbol);
+          const capture = inClass && home.fields?.find(field => field.symbol && field.symbol === symbol);
           if (capture) {
             const place = placeOf(node);
             if (place !== 'member' && place !== 'ctor' && !(place === 'static' && item.staticState)) {
               fail(node, `a class in a function can use ${node.text} from the function only in its constructor and instance methods and accessors`
                 + (place === 'nested' ? ' (not in a function expression inside them, whose `this` differs: use an arrow function)' : ''));
             }
-            const text = `${envText(item, place)}.${capture.field}`;
+            const text = `${envText(home, place)}.${capture.field}`;
             return ts.isShorthandPropertyAssignment(parent) ? `${node.text}: ${text}` : text;
           }
           const other = itemOf(symbol);
@@ -378,8 +408,16 @@ export function lowerLocalClasses({ checker, files, fail, edits, fresh, mixinCla
         const fields = item.fields.map(field => `${field.field}: ${field.item ? field.item.envClass : field.type};`).join(' ');
         const parameters = item.fields.map(field => `${field.field}: ${field.item ? field.item.envClass : field.type}`).join(', ');
         const assigned = item.fields.map(field => `this.${field.field} = ${field.field};`).join(' ');
-        const methods = item.staticState ? item.node.members.filter(member => isStaticMember(member) && ts.isMethodDeclaration(member))
-          .map(member => emitNode(member, child => child.kind === K.StaticKeyword ? '' : rewrite(child, true))).join('\n') : '';
+        const methods = [];
+        for (const [member, name] of item.implementations) {
+          home = hoisted.get(member.parent);
+          methods.push(emitNode(member, child => {
+            if (child.kind === K.StaticKeyword || child.kind === K.OverrideKeyword) return '';
+            if (child === member.name) return name;
+            return rewrite(child, true);
+          }));
+        }
+        home = item;
         const inherited = [];
         for (const [key, member] of item.inherited) {
           const type = checker.typeToString(checker.getTypeAtLocation(member.name), item.statement, ts.TypeFormatFlags.NoTruncation);
@@ -396,7 +434,7 @@ export function lowerLocalClasses({ checker, files, fail, edits, fresh, mixinCla
             const next = old + delta; this.${key} = next; return post ? old : next;
           }`);
         }
-        text = `class ${item.envClass} { ${fields} constructor(${parameters}) { ${assigned} } ${inherited.join('\n')} ${methods} }\n` + text;
+        text = `class ${item.envClass} { ${fields} constructor(${parameters}) { ${assigned} } ${inherited.join('\n')} ${methods.join('\n')} }\n` + text;
       }
       edits.get(file).push({ start: at, end: at, text, order: 0 });
       // Run static fields and blocks where the declaration ran. Earlier fields
@@ -425,7 +463,9 @@ export function lowerLocalClasses({ checker, files, fail, edits, fresh, mixinCla
             }
             if (ts.isPropertyAccessExpression(child)) {
               const decl = checker.getSymbolAtLocation(child.name)?.valueDeclaration;
-              if (decl?.parent === item.node) inspect(decl);
+              if (isStaticMember(member) && child.expression.kind === K.ThisKeyword && item.methods.has(child.name.text)) {
+                inspect(item.methods.get(child.name.text));
+              } else if (decl?.parent === item.node || item.implementations.has(decl)) inspect(decl);
             }
             if (ts.isNewExpression(child) && ts.isIdentifier(child.expression)
                 && itemOf(checker.getSymbolAtLocation(child.expression)) === item) inspectConstruction();
@@ -448,6 +488,10 @@ export function lowerLocalClasses({ checker, files, fail, edits, fresh, mixinCla
           return superField(access, 'function', true);
         });
         if (updated) return updated;
+        if (ts.isPropertyAccessExpression(node) && node.expression.kind === K.SuperKeyword && base?.methods.has(node.name.text)) {
+          if (!full) fail(node, 'a local static block can call a super method only after all fields are initialized');
+          checkClassBinding(node, base.methods.get(node.name.text));
+        }
         const inherited = superField(node, 'function');
         if (inherited) return inherited;
         const construct = ts.isNewExpression(node) && node.expression;
@@ -459,7 +503,7 @@ export function lowerLocalClasses({ checker, files, fail, edits, fresh, mixinCla
         }
         if (full && ts.isClassExpression(item.node) && ts.isPropertyAccessExpression(node)) {
           const decl = checker.getSymbolAtLocation(node.name)?.valueDeclaration;
-          if (decl?.parent === item.node && ts.isMethodDeclaration(decl)) checkClassBinding(node, decl);
+          if (item.implementations.has(decl) || decl?.parent === item.node && ts.isMethodDeclaration(decl)) checkClassBinding(node, decl);
         }
         if (ts.isPropertyAccessExpression(node) && (node.expression.kind === K.ThisKeyword
             || ts.isIdentifier(node.expression) && itemOf(checker.getSymbolAtLocation(node.expression)) === item)) {
@@ -472,7 +516,7 @@ export function lowerLocalClasses({ checker, files, fail, edits, fresh, mixinCla
             }
           }
           const member = item.node.members.find(member => isStaticMember(member) && member.name.text === key);
-          if (full && (member || item.inherited.has(key))) {
+          if (full && (member || item.inherited.has(key) || item.methods.has(key))) {
             return `${item.staticState ? item.envVar : item.name}.${key}`;
           }
           if (item.inherited.has(key) && !written(node)) return `${base.envVar}.${key}`;

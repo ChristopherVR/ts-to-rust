@@ -210,6 +210,19 @@ export function main(): string {
 }
 `;
 
+test('widening primitive unions keeps null and undefined distinct', t => compareStrings(t, `
+  type Small = number | string;
+  type Wide = number | string | boolean | null | undefined;
+  function show(value: Wide): string { return String(value); }
+  function both(x: Small | null | undefined): string { return show(x); }
+  function nullable(x: Small | null): string { return show(x); }
+  function optional(x: Small | undefined): string { return show(x); }
+  export function trace(): string {
+    return both(7) + "/" + both("x") + "/" + both(null) + "/" + both(undefined)
+      + "/" + nullable(null) + "/" + optional(undefined) + "/" + nullable(3) + "/" + optional("a");
+  }
+`, ['trace']));
+
 test('records in primitive unions retain identity and updates through dictionary reads', t => compareStrings(t, `
   type Meta = { size: number };
   type Entry = number | Meta;

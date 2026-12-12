@@ -226,11 +226,59 @@ export function math(): string {
 `, ['math']);
 });
 
+test('Math exhausts spreads before converting dates and objects in argument order', async t => {
+  await compareStrings(t, `
+class Trace {
+  text = '';
+  item(name: string, n: number): Item { this.text += name; return new Item(this, name, n); }
+}
+class Item {
+  constructor(public trace: Trace, public name: string, public n: number) {}
+  valueOf(): number {
+    const trace = this.trace;
+    trace.text += ':' + this.name;
+    if (this.n < 0) throw new RangeError(this.name);
+    return this.n;
+  }
+}
+function* later(trace: Trace): Generator<number> { trace.text += 'g'; yield 2; trace.text += 'G'; }
+function* dates(d: Date): Generator<Date> { yield d; d.setTime(4); yield new Date(3); }
+function min(values: readonly Date[], date: Date): number {
+  // @ts-expect-error The date changes after its handle is copied from the array.
+  return Math.min(...values, date.setTime(8));
+}
+export function delayed(): string {
+  const d = new Date(1);
+  const values = [d, new Date(10)];
+  const mixed: (number | Date | string)[] = [d, '2', 3];
+  const nullable: (string | null)[] = ['4', null];
+  const optional: (string | undefined)[] = ['4', undefined];
+  // @ts-expect-error The runtime converts dates and primitive unions.
+  const numbers = [min(values, d), Math.hypot(...dates(d)), Math.max(...mixed, d.setTime(7)), Math.min(...values)];
+  const changing = [1, 9];
+  numbers.push(Math.max(...changing, changing.pop()! - 1));
+  // @ts-expect-error Empty members convert to 0 for null and NaN for undefined.
+  numbers.push(Math.min(...nullable), Math.min(...optional));
+  const trace = new Trace();
+  const first = trace.item('a', 5);
+  const group = [trace.item('b', 6), first];
+  // @ts-expect-error Object conversions run after later arguments and generators.
+  numbers.push(Math.max(first, ...group, ...later(trace), trace.item('c', 9)), Math.hypot(...group));
+  const failing = [trace.item('bad', -1), first];
+  try {
+    // @ts-expect-error The throw should skip later conversions but still evaluate every argument.
+    numbers.push(Math.min(...failing, ...later(trace), trace.item('last', 1)));
+  } catch (e) { trace.text += '/' + String(e); }
+  return trace.text + '|' + numbers.join('|');
+}
+`, ['delayed']);
+});
+
 test('Math functions outside the supported set fail at conversion', async t => {
   await rejects(t, [
     ['imul of one argument', '// @ts-expect-error\nexport function f(x: number): number { return Math.imul(x); }\n', /unsupported call/u],
     ['atan2 of one argument', '// @ts-expect-error\nexport function f(x: number): number { return Math.atan2(x); }\n', /unsupported call/u],
-    ['hypot of Date objects', '// @ts-expect-error\nexport function f(xs: Date[]): number { return Math.hypot(...xs); }\n', /spreads need numbers/u],
+    ['hypot of bigints', '// @ts-expect-error\nexport function f(xs: bigint[]): number { return Math.hypot(...xs); }\n', /unsupported numeric conversion/u],
     ['sin of a bigint', '// @ts-expect-error\nexport function f(x: bigint): number { return Math.sin(x); }\n', /unsupported numeric conversion/u],
   ]);
 });

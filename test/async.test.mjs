@@ -457,6 +457,92 @@ export async function repeated(): Promise<string> {
 `, ['named', 'inline', 'failure', 'callable', 'repeated']);
 });
 
+test('computed accessor keys run once and setter-only spreads copy writable undefined', async t => {
+  await compare(t, LOG + `
+function key(log: Log): 'amount' { log.put('amount key'); return 'amount'; }
+function sink(log: Log): 'sink' { log.put('sink key'); return 'sink'; }
+function method(log: Log): 'then' { log.put('then key'); return 'then'; }
+function init(log: Log): number { log.put('init'); return 2; }
+function stop(log: Log): 'amount' { log.put('stop'); throw new Error('key'); }
+export async function computed(): Promise<string> {
+  const log = new Log();
+  const source = {
+    get [key(log)](): number { log.put('read'); return ++this.n; },
+    set [sink(log)](v: number) { log.put('setter'); },
+    n: init(log)
+  };
+  const first = {
+    ...source,
+    amount: init(log),
+    then(ok: (value: number) => void) { ok(this.n); }
+  };
+  const second = { ...source, then(ok: (value: number) => void) { ok(this.n); } };
+  const a = await first;
+  const b = await second;
+  return log.text + [a,b,source.n].join(',');
+}
+export async function named(): Promise<string> {
+  const log = new Log();
+  const source = {
+    get ['amount'](): number { log.put('get amount'); return ++this.n; },
+    n: init(log),
+    set ['amount'](v: number) { log.put('set amount'); this.n = v; },
+    set ['sink'](v: number) { log.put('set sink'); this.n = v; },
+    [method(log)](ok: (value: string) => void) { ok(String(this.sink) + '/' + this.amount); }
+  };
+  const a = { ...source };
+  source.sink = 8;
+  const b = { ...source };
+  b.sink = undefined;
+  const first = await a;
+  const second = await b;
+  return log.text + first + '/' + second + '/' + source.n;
+}
+export async function inline(): Promise<string> {
+  const log = new Log();
+  const item = {
+    ...{
+      set ['sink'](v: number) { log.put('setter'); },
+      get ['amount'](): number { log.put('read'); return this.n; },
+      n: init(log)
+    },
+    then(ok: (value: string) => void) { ok(String(this.sink) + '/' + this.amount); }
+  };
+  const a = await item;
+  item.sink = undefined;
+  const b = await item;
+  return log.text + a + '/' + b;
+}
+export async function failure(): Promise<string> {
+  const log = new Log();
+  try {
+    const item = {
+      ...{
+        get [stop(log)](): number { log.put('getter'); return 1; },
+        n: init(log)
+      },
+      then(ok: (n: number) => void) { ok(this.n); }
+    };
+    await item;
+  } catch (e) { log.put(String(e)); }
+  return log.text;
+}
+export async function writeOnly(): Promise<string> {
+  const log = new Log();
+  const source = { set sink(v: number) { log.put('write' + v); } };
+  const item = { ...source, then(ok: (s: string) => void) { ok(String(this.sink)); } };
+  source.sink = 3;
+  const value = await item;
+  return log.text + '/' + value;
+}
+`, ['named', 'inline', 'computed', 'failure', 'writeOnly']);
+  rejects(t, `export async function invalid(key: string): Promise<number> {
+    const source = { get [key](): number { return 1; }, n: 2 };
+    const item = { ...source, then(ok: (v: number) => void) { ok(this.n); } };
+    return await item;
+  }`, /a spread accessor key must resolve to one supported identifier/u);
+});
+
 test('optional spreads on thenables distinguish absence from an explicit undefined', async t => {
   await compare(t, `
 interface Patch { n?: number | undefined }

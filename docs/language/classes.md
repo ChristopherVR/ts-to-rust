@@ -182,11 +182,11 @@ When one local class extends another, `Child.count` follows changes to `Base.cou
 
 Static initializers and methods can read `super.count`. Static methods and blocks after the last field can also write through `super`. A statement such as `super.count += 2` reads the base value and writes the sum to the child, even when the child already has its own value. Numeric `++` and `--` support prefix and postfix results. Logical assignments (`??=`, `||=`, `&&=`) skip both the right operand and the write when their condition fails.
 
-Call a static method of a local base with static fields through the declaring class. Inherited calls that would bind the method to a different class are unsupported.
+Static methods can be inherited and overridden. In `Child.next()`, an inherited method sees `Child` as `this`, so `this.count` uses the child's field and `this.label()` calls its override. An explicit `Base.count` still reads the base field. In an override, `super.next()` selects the parent implementation and keeps the current receiver. A static block can make this call after the last field initializes. Call the methods directly, since detaching a method from its class is unsupported.
 
 In `const Cell = class Inner { ... }`, use `Inner` inside methods that run during static initialization. The outer `Cell` binding becomes available only after the class expression finishes. An early read throws a `ReferenceError` in JavaScript, so the compiler rejects initialization paths that reference the outer binding.
 
-Captured variables must be declared before the class, keep their values and hold primitives or class instances. Constructors, instance methods and accessors can use captures, including in arrow functions. Static methods can use captures when the class has static fields. Instance field initializers cannot use captures. Local classes cannot be generic, decorated or passed as values. The function can construct the class, extend it with another local class, test `instanceof` on a variable, `this` or a property of them, access static members or use the class as a type.
+Captured variables must be declared before the class, keep their values and hold primitives or class instances. Constructors, static and instance methods and accessors can use captures, including in arrow functions. Inherited methods keep the captures of the class that declared them. Instance field initializers cannot use captures. Local classes cannot be generic, decorated or passed as values. The function can construct the class, extend it with another local class, test `instanceof` on a variable, `this` or a property of them, access static members or use the class as a type.
 
 ## Error classes
 

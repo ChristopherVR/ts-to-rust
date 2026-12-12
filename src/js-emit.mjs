@@ -1699,6 +1699,28 @@ ${fields.map(field => `  ${field.key}: ${field.type} = undefined;\n`).join('')}}
     }
     return arrayLikeHelpers.get(key).name;
   }
+  function primitiveHelper(node, spec) {
+    const module = moduleOf(node);
+    const { left, right, operator } = spec;
+    const key = JSON.stringify([module.file, 'primitive', spec]);
+    if (!arrayLikeHelpers.has(key)) {
+      const symbol = checker.resolveName('Number', module.source, ts.SymbolFlags.Value, false);
+      if (symbol?.valueDeclaration?.getSourceFile() === module.source) jsFail(node, 'Number is shadowed in primitive arithmetic');
+      let name = 'tsrPrimitive' + arrayLikeHelpers.size;
+      while (module.source.identifiers.has(name)) name += '_';
+      const add = operator === '+';
+      const result = add ? 'string | number' : 'boolean';
+      let text = `function ${name}(a: ${left.join(' | ')}, b: ${right.join(' | ')}): ${result} {\n`;
+      if (add) text += '  if (typeof a === "string" || typeof b === "string") return "" + a + b;\n';
+      else if (left.includes('string') && right.includes('string')) {
+        text += `  if (typeof a === "string" && typeof b === "string") return a ${operator} b;\n`;
+      }
+      text += `  return Number(a) ${operator} Number(b);\n}\n`;
+      arrayLikeHelpers.set(key, { name, module, text });
+    }
+    return arrayLikeHelpers.get(key).name;
+  }
+
   // The ordinary array is a shared handle. Read its storage only after
   // evaluating the index, since the index expression can mutate an alias.
   function mixedReadHelper(node, spec) {
@@ -2652,6 +2674,23 @@ ${fields.map(field => `  ${field.key}: ${field.type} = undefined;\n`).join('')}}
         edits.push({ pos: node.getStart(source), end: node.getStart(source), text: 'Number(' });
         // (It wraps every edit inside the operand: its parenthesis closes last.)
         edits.push({ pos: node.end, end: node.end, text: ')', after: true, outermost: true });
+      }
+      const operation = ts.isBinaryExpression(node) && types.primitiveOperation(node, env.s);
+      if (operation) {
+        const name = primitiveHelper(node, operation);
+        const assign = node.operatorToken.kind === K.PlusEqualsToken;
+        const target = strip(node.left);
+        if (assign && !ts.isIdentifier(target) && !(ts.isPropertyAccessExpression(target)
+            && target.expression.kind === K.ThisKeyword)) jsFail(node, 'mixed += needs a local or a field of this');
+        const start = node.getStart(source);
+        const renamed = assign && ts.isIdentifier(target) && localName(checker.getSymbolAtLocation(target));
+        const prefix = assign ? (renamed || target.getText(source)) + ' = ' : '';
+        edits.push({ pos: start, end: start, text: prefix + name + '(' });
+        visit(node.left);
+        edits.push({ pos: node.operatorToken.getStart(source), end: node.operatorToken.end, text: ',' });
+        visit(node.right);
+        edits.push({ pos: node.end, end: node.end, text: ')', after: true, outermost: true });
+        return;
       }
       // `String.fromCharCode.apply(null, list)` of a built-in that ignores its receiver, over an
       // array or typed array: `String.fromCharCode(...list)` reads the same elements.

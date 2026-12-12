@@ -3255,6 +3255,22 @@ export function inferTypes(model, { seeds, imported, recordClasses = new Map(), 
     return facts.filter(fact => !isEmpty(fact) && fact !== "''");
   }
 
+  // The string alternatives of + and the relational operators have
+  // different dispatch rules. Delay the choice until both operands ran.
+  const primitiveOperations = new Map();
+  function primitiveOperation(node, context, left, right) {
+    const addition = [K.PlusToken, K.PlusEqualsToken].includes(node.operatorToken.kind);
+    const scalar = facts => facts.length && facts.every(f => PRIMITIVES.includes(f) || isEmpty(f));
+    if (!scalar(left) || !scalar(right) || !left.some(textFact) && !right.some(textFact)) return;
+    if (addition && (left.every(textFact) || right.every(textFact))) return;
+    if (!addition && left.every(textFact) && right.every(textFact)) return;
+    const type = facts => [...new Set(facts.map(f => textFact(f) ? 'string' : f === 'false' ? 'boolean' : f))].sort();
+    primitiveOperations.set(nodeId(node) + sfx(node, context), {
+      left: type(left), right: type(right), operator: addition ? '+' : node.operatorToken.getText(),
+    });
+    return addition ? ['number', 'string'] : ['boolean'];
+  }
+
   function binary(node, context) {
     const operator = node.operatorToken.kind;
     if (operator === K.EqualsToken) {
@@ -3271,7 +3287,9 @@ export function inferTypes(model, { seeds, imported, recordClasses = new Map(), 
       const left = typeOf(node.left, context);
       const right = typeOf(node.right, context);
       let value = ['number'];
-      if (operator === K.PlusEqualsToken && (left.some(textFact) || right.some(textFact))) value = ['string'];
+      if (operator === K.PlusEqualsToken && (left.some(textFact) || right.some(textFact))) {
+        value = primitiveOperation(node, context, left, right) ?? ['string'];
+      }
       // An element read outside a typed array is `undefined`, which the operator makes NaN.
       if (operator !== K.EqualsToken && !value.includes('string') && isUnchecked(node.right, context)
           && !right.every(fact => fact === 'boolean' || fact === 'false' || fact === 'lib:Date')
@@ -3300,6 +3318,10 @@ export function inferTypes(model, { seeds, imported, recordClasses = new Map(), 
     // A boolean operand is converted with `Number(x)` (also exact).
     // Addition may concatenate, and two strings compare lexicographically.
     // Other arithmetic operations always convert string operands to numbers.
+    if ([K.PlusToken, K.LessThanToken, K.GreaterThanToken, K.LessThanEqualsToken, K.GreaterThanEqualsToken].includes(operator)) {
+      const result = primitiveOperation(node, context, left, right);
+      if (result) return result;
+    }
     const coerceText = NUMERIC_OPERATORS.has(operator) && ![K.LessThanToken, K.GreaterThanToken,
       K.LessThanEqualsToken, K.GreaterThanEqualsToken].includes(operator);
     const numeric = facts => facts.length && facts.every(fact => ['number', 'undefined', 'boolean', 'false', 'null'].includes(fact)
@@ -4968,6 +4990,7 @@ export function inferTypes(model, { seeds, imported, recordClasses = new Map(), 
     tagTests.clear();
     absentMethodTests.clear();
     viewTests.clear();
+    primitiveOperations.clear();
     methodCalls.clear();
     dictionaryWrites.clear();
     foldedComparisons.clear();
@@ -6120,6 +6143,7 @@ export function inferTypes(model, { seeds, imported, recordClasses = new Map(), 
     // The typed array kind of a list argument (`Uint8Array`), or `array`.
     listArgumentKind: (node, s = '') => listArguments.get(nodeId(node) + s),
     isNumberOperand: (node, s = '') => numberOperands.has(nodeId(node) + s),
+    primitiveOperation: (node, s) => primitiveOperations.get(nodeId(node) + s),
     viewTest: (node, s) => viewTests.get(nodeId(node) + s),
     isAbsentMethodTest: (node, s = '') => ts.isCallExpression(node) && absentMethodTests.has(nodeId(node) + s),
     isTagTest: (node, s = '') => ts.isCallExpression(node) && tagTests.has(nodeId(node) + s),
